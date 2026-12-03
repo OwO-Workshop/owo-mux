@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# ship.sh: build code-buddy in release mode, publish play-kit/code-buddy + play-kit/VERSION,
-# and atomically update ~/.cargo/bin/code-buddy. Remote machines can pull via update-from-remote.sh.
+# ship.sh: build owo-mux in release mode, publish play-kit/owo-mux + play-kit/VERSION,
+# and atomically update ~/.cargo/bin/owo-mux. Remote machines can pull via update-from-remote.sh.
 set -euo pipefail
 
 usage() {
@@ -9,7 +9,7 @@ Usage:
   $0 [--no-build]
 
 Options:
-  --no-build   Skip \`cargo build --release --bin code-buddy\` and publish the existing binary
+  --no-build   Skip \`cargo build --release --bin owo-mux\` and publish the existing binary
   -h, --help   Print this help message
 USAGE
 }
@@ -44,9 +44,9 @@ if ! command -v rsync >/dev/null 2>&1; then
 fi
 
 SCRIPT_PATH="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
-REPO_ROOT="${CODE_BUDDY_REPO_ROOT:-$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)}"
-PLAY_KIT_DIR="${CODE_BUDDY_PLAY_KIT_DIR:-${REPO_ROOT}/play-kit}"
-INSTALL_BIN="${CODE_BUDDY_INSTALL_BIN:-${HOME}/.cargo/bin/code-buddy}"
+REPO_ROOT="${OWO_MUX_REPO_ROOT:-$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)}"
+PLAY_KIT_DIR="${OWO_MUX_PLAY_KIT_DIR:-${REPO_ROOT}/play-kit}"
+INSTALL_BIN="${OWO_MUX_INSTALL_BIN:-${HOME}/.cargo/bin/owo-mux}"
 
 if [[ -d "${INSTALL_BIN}" ]]; then
     echo "error: install target is a directory: ${INSTALL_BIN}" >&2
@@ -57,8 +57,8 @@ fi
 # without emitting M4-only ARMv9.2/SME instructions (`-C target-cpu=native` would SIGILL on older Apple Silicon Macs).
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=apple-m1}"
 
-XCRUN_BIN="${CODE_BUDDY_XCRUN_BIN:-xcrun}"
-PRECOMPILED_SHADERS_MODE="${CODE_BUDDY_PRECOMPILED_SHADERS:-auto}"
+XCRUN_BIN="${OWO_MUX_XCRUN_BIN:-xcrun}"
+PRECOMPILED_SHADERS_MODE="${OWO_MUX_PRECOMPILED_SHADERS:-auto}"
 
 has_metal_toolchain() {
     command -v "${XCRUN_BIN}" >/dev/null 2>&1 \
@@ -82,7 +82,7 @@ case "${PRECOMPILED_SHADERS_MODE}" in
             if has_metal_toolchain; then
                 USE_PRECOMPILED_SHADERS=1
             else
-                echo "error: CODE_BUDDY_PRECOMPILED_SHADERS=1 requested, but Xcode Metal Toolchain is unavailable; run: xcodebuild -downloadComponent MetalToolchain" >&2
+                echo "error: OWO_MUX_PRECOMPILED_SHADERS=1 requested, but Xcode Metal Toolchain is unavailable; run: xcodebuild -downloadComponent MetalToolchain" >&2
                 exit 1
             fi
         fi
@@ -91,16 +91,16 @@ case "${PRECOMPILED_SHADERS_MODE}" in
         USE_PRECOMPILED_SHADERS=0
         ;;
     *)
-        echo "error: invalid CODE_BUDDY_PRECOMPILED_SHADERS=${PRECOMPILED_SHADERS_MODE} (expected auto, 1, or 0)" >&2
+        echo "error: invalid OWO_MUX_PRECOMPILED_SHADERS=${PRECOMPILED_SHADERS_MODE} (expected auto, 1, or 0)" >&2
         exit 2
         ;;
 esac
 
-export TMPDIR="${CODE_BUDDY_TMPDIR:-${TMPDIR:-/tmp}}"
+export TMPDIR="${OWO_MUX_TMPDIR:-${TMPDIR:-/tmp}}"
 
 resolve_cargo_bin() {
-    if [[ -n "${CODE_BUDDY_CARGO_BIN:-}" ]]; then
-        printf '%s' "${CODE_BUDDY_CARGO_BIN}"
+    if [[ -n "${OWO_MUX_CARGO_BIN:-}" ]]; then
+        printf '%s' "${OWO_MUX_CARGO_BIN}"
         return 0
     fi
     if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
@@ -120,13 +120,13 @@ git_short_sha="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
 built_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 CARGO_BIN=""
-if [[ "${NO_BUILD}" -eq 0 || -z "${CODE_BUDDY_BIN:-}" ]]; then
+if [[ "${NO_BUILD}" -eq 0 || -z "${OWO_MUX_BIN:-}" ]]; then
     CARGO_BIN="$(resolve_cargo_bin)"
 fi
 
-if [[ "${NO_BUILD}" -eq 1 && -n "${CODE_BUDDY_BIN:-}" ]]; then
-    if [[ ! -f "${CODE_BUDDY_BIN}" || ! -x "${CODE_BUDDY_BIN}" ]]; then
-        echo "error: built code-buddy binary not found or not executable: ${CODE_BUDDY_BIN}" >&2
+if [[ "${NO_BUILD}" -eq 1 && -n "${OWO_MUX_BIN:-}" ]]; then
+    if [[ ! -f "${OWO_MUX_BIN}" || ! -x "${OWO_MUX_BIN}" ]]; then
+        echo "error: built owo-mux binary not found or not executable: ${OWO_MUX_BIN}" >&2
         exit 1
     fi
 fi
@@ -136,14 +136,14 @@ mkdir -p "${TMPDIR}"
 if [[ "${NO_BUILD}" -eq 0 ]]; then
     build_args=(build --release)
     if [[ "${USE_PRECOMPILED_SHADERS}" -eq 1 ]]; then
-        build_args+=(-p code-buddy-app --no-default-features)
+        build_args+=(-p owo-mux-app --no-default-features)
     fi
-    build_args+=(--bin code-buddy)
+    build_args+=(--bin owo-mux)
     (cd "${REPO_ROOT}" && "${CARGO_BIN}" "${build_args[@]}")
 fi
 
-if [[ -n "${CODE_BUDDY_BIN:-}" ]]; then
-    SRC_BIN="${CODE_BUDDY_BIN}"
+if [[ -n "${OWO_MUX_BIN:-}" ]]; then
+    SRC_BIN="${OWO_MUX_BIN}"
 else
     target_dir="$(
         cd "${REPO_ROOT}" && "${CARGO_BIN}" metadata --no-deps --format-version 1 \
@@ -153,15 +153,15 @@ else
         echo "error: cargo metadata returned empty target_directory" >&2
         exit 1
     fi
-    SRC_BIN="${target_dir}/release/code-buddy"
+    SRC_BIN="${target_dir}/release/owo-mux"
 fi
 
 if [[ ! -f "${SRC_BIN}" || ! -x "${SRC_BIN}" ]]; then
-    echo "error: built code-buddy binary not found or not executable: ${SRC_BIN}" >&2
+    echo "error: built owo-mux binary not found or not executable: ${SRC_BIN}" >&2
     exit 1
 fi
 
-version_tmp="$(mktemp "${TMPDIR}/code-buddy-version.XXXXXX")"
+version_tmp="$(mktemp "${TMPDIR}/owo-mux-version.XXXXXX")"
 cleanup() {
     rm -f "${version_tmp}"
 }
@@ -176,7 +176,7 @@ chmod 0644 "${version_tmp}"
 
 mkdir -p "${PLAY_KIT_DIR}" "$(dirname "${INSTALL_BIN}")"
 # -L dereferences symlinks; --ignore-times forces rsync to stage a temp file and atomically rename(), never mutating a running binary in place.
-rsync -aL --ignore-times "${SRC_BIN}" "${PLAY_KIT_DIR}/code-buddy"
+rsync -aL --ignore-times "${SRC_BIN}" "${PLAY_KIT_DIR}/owo-mux"
 rsync -a --ignore-times "${version_tmp}" "${PLAY_KIT_DIR}/VERSION"
 rsync -aL --ignore-times "${SRC_BIN}" "${INSTALL_BIN}"
 

@@ -4,7 +4,7 @@ status: accepted
 
 # GPUI panel host, libghostty-vt terminal engine, and docked wry WebView panels
 
-Code Buddy is a native macOS Apple Silicon Rust desktop housing for modular panels (Sidebar, Terminal, Animal Buddies sliver, Tickets, and Artifact/Visualization WebViews). We use **GPUI** (`zed-industries/gpui`, pinned rev) as the Metal GPU panel host, **`libghostty-vt 1.0`** behind a `TerminalBackend` trait (with `alacritty_terminal` as a pure-Rust swap-in) for raw terminal emulation, native GPUI Metal pixel-art sprite sheets for the always-on **Animal Buddies** strip, and lazily-mounted **`wry` (`WKWebView`)** docked leaf panels to render both **Artifacts** (live URLs for Claude Code and local HTML files/folders for Gemini/Antigravity) and custom **Rust → WASM** visualization panels.
+OwO Mux is a native macOS Apple Silicon Rust desktop housing for modular panels (Sidebar, Terminal, Animal Buddies sliver, Tickets, and Artifact/Visualization WebViews). We use **GPUI** (`zed-industries/gpui`, pinned rev) as the Metal GPU panel host, **`libghostty-vt 1.0`** behind a `TerminalBackend` trait (with `alacritty_terminal` as a pure-Rust swap-in) for raw terminal emulation, native GPUI Metal pixel-art sprite sheets for the always-on **Animal Buddies** strip, and lazily-mounted **`wry` (`WKWebView`)** docked leaf panels to render both **Artifacts** (live URLs for Claude Code and local HTML files/folders for Gemini/Antigravity) and custom **Rust → WASM** visualization panels.
 
 ## Considered Options
 

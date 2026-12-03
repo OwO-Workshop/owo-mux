@@ -121,7 +121,7 @@ jobs:
       - name: Run CI and packaging script tests
         shell: bash
         env:
-          CODE_BUDDY_TEST_TMP_ROOT: ${{ runner.temp }}
+          OWO_MUX_TEST_TMP_ROOT: ${{ runner.temp }}
         run: |
           set -euo pipefail
           ./scripts/ci.sh check
@@ -141,8 +141,8 @@ jobs:
           set -euo pipefail
           umask 077
 
-          SIGNING_DIR="${RUNNER_TEMP}/code-buddy-signing"
-          KEYCHAIN_PATH="${SIGNING_DIR}/code-buddy-signing.keychain-db"
+          SIGNING_DIR="${RUNNER_TEMP}/owo-mux-signing"
+          KEYCHAIN_PATH="${SIGNING_DIR}/owo-mux-signing.keychain-db"
           CERT_P12_PATH="${SIGNING_DIR}/signing-cert.p12"
           NOTARY_KEY_PATH="${SIGNING_DIR}/notary-api-key.p8"
 
@@ -196,16 +196,16 @@ jobs:
           fi
 
           echo "APPLE_NOTARY_KEY_PATH=${NOTARY_KEY_PATH}" >> "${GITHUB_ENV}"
-          echo "CODE_BUDDY_SIGNING_KEYCHAIN=${KEYCHAIN_PATH}" >> "${GITHUB_ENV}"
+          echo "OWO_MUX_SIGNING_KEYCHAIN=${KEYCHAIN_PATH}" >> "${GITHUB_ENV}"
 
       - name: Build, sign, notarize, and package DMG
         shell: bash
         env:
           CI: 'true'
-          CODE_BUDDY_SKIP_FINDER_LAYOUT: '1'
+          OWO_MUX_SKIP_FINDER_LAYOUT: '1'
           SIGNED_MODE: ${{ steps.config.outputs.signed_mode }}
           RELEASE_VERSION: ${{ steps.config.outputs.release_version }}
-          CODE_BUDDY_SIGN_IDENTITY: ${{ steps.config.outputs.signed_mode == 'true' && secrets.MACOS_SIGN_IDENTITY || '' }}
+          OWO_MUX_SIGN_IDENTITY: ${{ steps.config.outputs.signed_mode == 'true' && secrets.MACOS_SIGN_IDENTITY || '' }}
           APPLE_NOTARY_KEY_ID: ${{ steps.config.outputs.signed_mode == 'true' && secrets.APPLE_NOTARY_KEY_ID || '' }}
           APPLE_NOTARY_ISSUER_ID: ${{ steps.config.outputs.signed_mode == 'true' && secrets.APPLE_NOTARY_ISSUER_ID || '' }}
         run: |
@@ -221,7 +221,7 @@ jobs:
 
           ./scripts/package-dmg.sh "${pkg_args[@]}"
 
-          dmg_name="CodeBuddy-${RELEASE_VERSION}-arm64.dmg"
+          dmg_name="OwOMux-${RELEASE_VERSION}-arm64.dmg"
           [[ -f "${GITHUB_WORKSPACE}/dist/${dmg_name}" ]] || { echo "error: missing ${dmg_name}" >&2; exit 1; }
           [[ -f "${GITHUB_WORKSPACE}/dist/SHA256SUMS.txt" ]] || { echo "error: missing SHA256SUMS.txt" >&2; exit 1; }
           (cd "${GITHUB_WORKSPACE}/dist" && shasum -a 256 -c SHA256SUMS.txt)
@@ -231,8 +231,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          SIGNING_DIR="${RUNNER_TEMP}/code-buddy-signing"
-          KEYCHAIN_PATH="${CODE_BUDDY_SIGNING_KEYCHAIN:-${SIGNING_DIR}/code-buddy-signing.keychain-db}"
+          SIGNING_DIR="${RUNNER_TEMP}/owo-mux-signing"
+          KEYCHAIN_PATH="${OWO_MUX_SIGNING_KEYCHAIN:-${SIGNING_DIR}/owo-mux-signing.keychain-db}"
 
           if [[ -e "${KEYCHAIN_PATH}" ]]; then
             security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
@@ -243,9 +243,9 @@ jobs:
       - name: Upload packaged DMG artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: CodeBuddy-${{ steps.config.outputs.release_version }}-arm64
+          name: OwOMux-${{ steps.config.outputs.release_version }}-arm64
           path: |
-            dist/CodeBuddy-${{ steps.config.outputs.release_version }}-arm64.dmg
+            dist/OwOMux-${{ steps.config.outputs.release_version }}-arm64.dmg
             dist/SHA256SUMS.txt
           retention-days: 14
           if-no-files-found: error
@@ -260,25 +260,25 @@ jobs:
         run: |
           set -euo pipefail
 
-          DMG_NAME="CodeBuddy-${RELEASE_VERSION}-arm64.dmg"
+          DMG_NAME="OwOMux-${RELEASE_VERSION}-arm64.dmg"
           DMG_PATH="${GITHUB_WORKSPACE}/dist/${DMG_NAME}"
           SUMS_PATH="${GITHUB_WORKSPACE}/dist/SHA256SUMS.txt"
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
 
           cat > "${NOTES_FILE}" <<EOF
-          ## Code Buddy ${RELEASE_TAG} (macOS Apple Silicon)
+          ## OwO Mux ${RELEASE_TAG} (macOS Apple Silicon)
 
           Signed with Developer ID Application, Apple-notarized, and stapled for macOS 13+ (Apple Silicon).
 
           ### Install
           1. Download \`${DMG_NAME}\` and open it.
-          2. Drag **Code Buddy.app** into **Applications**.
+          2. Drag **OwO Mux.app** into **Applications**.
 
           ### Verify
           \`\`\`bash
           shasum -a 256 -c SHA256SUMS.txt
           spctl --assess --type open --context context:primary-signature --verbose=2 "${DMG_NAME}"
-          codesign --verify --deep --strict "/Applications/Code Buddy.app"
+          codesign --verify --deep --strict "/Applications/OwO Mux.app"
           \`\`\`
           EOF
 
@@ -287,7 +287,7 @@ jobs:
             gh release edit "${RELEASE_TAG}" --notes-file "${NOTES_FILE}"
           else
             gh release create "${RELEASE_TAG}" "${DMG_PATH}" "${SUMS_PATH}" \
-              --title "Code Buddy ${RELEASE_TAG}" \
+              --title "OwO Mux ${RELEASE_TAG}" \
               --notes-file "${NOTES_FILE}" \
               --verify-tag
           fi

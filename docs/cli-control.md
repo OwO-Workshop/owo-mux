@@ -1,6 +1,6 @@
-# Code Buddy CLI Control & Health Reference
+# OwO Mux CLI Control & Health Reference
 
-Code Buddy exposes a native, machine-readable CLI (`code-buddy health` and `code-buddy ctl`) over its user-only `0o600` Unix domain socket (`~/Library/Application Support/code-buddy/control.sock`). Every subcommand writes a single compact JSON object to `stdout` and returns deterministic exit codes so `3-key Claude`, shell automation, and Tier 4 `/agent-fuzzing` agents can inspect and drive the entire cockpit without AppleScript or simulated clicks (`PROG-008`, `PROG-010`, `PROG-012`, `PROG-013`).
+OwO Mux exposes a native, machine-readable CLI (`owo-mux health` and `owo-mux ctl`) over its user-only `0o600` Unix domain socket (`~/Library/Application Support/owo-mux/control.sock`). Every subcommand writes a single compact JSON object to `stdout` and returns deterministic exit codes so `3-key Claude`, shell automation, and Tier 4 `/agent-fuzzing` agents can inspect and drive the entire cockpit without AppleScript or simulated clicks (`PROG-008`, `PROG-010`, `PROG-012`, `PROG-013`).
 
 ## Socket, Config & Security Policy
 
@@ -9,12 +9,12 @@ Code Buddy exposes a native, machine-readable CLI (`code-buddy health` and `code
 Socket paths resolve in priority order:
 
 1. Explicit CLI flag `--socket <path>` (accepted anywhere after `ctl`, `health`, or `mcp`).
-2. `[mcp].socket_path` in `~/.config/code-buddy/config.toml` (`~/` expansion supported).
-3. Default macOS path: `~/Library/Application Support/code-buddy/control.sock`.
+2. `[mcp].socket_path` in `~/.config/owo/mux.toml` (`~/` expansion supported).
+3. Default macOS path: `~/Library/Application Support/owo-mux/control.sock`.
 
 All socket paths must fit macOS's 103-byte `sun_path` limit, must be direct non-symlink Unix domain sockets, and must carry user-only `0o600` permissions (refusing group/other-accessible sockets fail-closed).
 
-### Config (`~/.config/code-buddy/config.toml`)
+### Config (`~/.config/owo/mux.toml`)
 
 ```toml
 [local]
@@ -25,18 +25,18 @@ label = "Local"
 # Cross-session MCP orchestrate tools stay disabled fail-closed by default.
 allow_orchestrate = false
 # Optional custom 0o600 control socket path (<= 103 bytes):
-# socket_path = "~/Library/Application Support/code-buddy/control.sock"
+# socket_path = "~/Library/Application Support/owo-mux/control.sock"
 ```
 
 ### Channel & Capability Separation (`ADR-0004`)
 
-Code Buddy separates local CLI automation from untrusted agent MCP sessions on the same `0o600` socket:
+OwO Mux separates local CLI automation from untrusted agent MCP sessions on the same `0o600` socket:
 
-- **`code-buddy health`** sends JSON-RPC `"health"`, answered directly from a lock-free `UiHeartbeat` (plus a dedicated 4-slot overflow pool) without touching or blocking on the GPUI main thread (`PROG-013`).
-- **`code-buddy ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 37-command CLI allowlist with full parameter validation before any mutation (`PROG-064`), plus client-side `code-buddy ctl screenshot` backed by `get_state` / `navigate_ui` and macOS `/usr/sbin/screencapture`. It does not require `--allow-orchestrate`, so local tools like `3-key Claude` work out of the box without exposing `orchestrate` tools to agents.
-- **`code-buddy mcp`** sends JSON-RPC `"tools/call"`, strictly enforcing `McpPolicy` fail-closed:
+- **`owo-mux health`** sends JSON-RPC `"health"`, answered directly from a lock-free `UiHeartbeat` (plus a dedicated 4-slot overflow pool) without touching or blocking on the GPUI main thread (`PROG-013`).
+- **`owo-mux ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 37-command CLI allowlist with full parameter validation before any mutation (`PROG-064`), plus client-side `owo-mux ctl screenshot` backed by `get_state` / `navigate_ui` and macOS `/usr/sbin/screencapture`. It does not require `--allow-orchestrate`, so local tools like `3-key Claude` work out of the box without exposing `orchestrate` tools to agents.
+- **`owo-mux mcp`** sends JSON-RPC `"tools/call"`, strictly enforcing `McpPolicy` fail-closed:
   - **Default (`read` + `customize`, 30 tools):** `get_state`, `get_settings`, `update_settings`, `send_toast`, `dismiss_toasts`, `navigate_ui`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
-  - **Opt-in (`orchestrate`, 12 tools — disabled by default):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `capture_screenshot`, `quit`. Enabling requires `[mcp] allow_orchestrate = true` (or `--allow-orchestrate` on both `code-buddy` and `code-buddy mcp`).
+  - **Opt-in (`orchestrate`, 12 tools — disabled by default):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `capture_screenshot`, `quit`. Enabling requires `[mcp] allow_orchestrate = true` (or `--allow-orchestrate` on both `owo-mux` and `owo-mux mcp`).
 
 ## Exit Codes & Error Envelope
 
@@ -44,9 +44,9 @@ Code Buddy separates local CLI automation from untrusted agent MCP sessions on t
 |-----------|---------|---------------|
 | `0` | Command succeeded (`health` returned `status: "ok"`) | Command result JSON object |
 | `1` | Runtime/control failure or non-`ok` `health` status | `{"error":{"code":"<type>","message":"<detail>"}}` (or `HealthReport` for `health`) |
-| `2` | Invalid CLI flags, missing arguments, or unknown subcommand (`code-buddy ctl`) | `{"error":{"code":"invalid_arguments","message":"<detail>"}}` |
+| `2` | Invalid CLI flags, missing arguments, or unknown subcommand (`owo-mux ctl`) | `{"error":{"code":"invalid_arguments","message":"<detail>"}}` |
 
-Typed error `code` values emitted by `code-buddy ctl`:
+Typed error `code` values emitted by `owo-mux ctl`:
 
 - `invalid_arguments` — CLI flag or positional validation error (exit `2`).
 - `invalid_params` — Server-side parameter schema validation error or disallowed tool (exit `1`).
@@ -60,10 +60,10 @@ Typed error `code` values emitted by `code-buddy ctl`:
 
 ---
 
-## `code-buddy health`
+## `owo-mux health`
 
 ```bash
-code-buddy health [--socket <path>]
+owo-mux health [--socket <path>]
 ```
 
 Returns a single read-only JSON snapshot with a closed `status` enum (`ok`, `ui_stalled`, `not_running`, `disabled`, `error`):
@@ -73,7 +73,7 @@ Returns a single read-only JSON snapshot with a closed `status` enum (`ok`, `ui_
   "allow_orchestrate": false,
   "heartbeat_age_ms": 12,
   "pid": 48210,
-  "socket_path": "~/Library/Application Support/code-buddy/control.sock",
+  "socket_path": "~/Library/Application Support/owo-mux/control.sock",
   "status": "ok",
   "version": "0.1.0"
 }
@@ -83,12 +83,12 @@ On non-`ok` states, `detail` explains the failure (for example socket missing, t
 
 ---
 
-## `code-buddy ctl` Commands
+## `owo-mux ctl` Commands
 
 ### 1. Unified Cockpit State Read
 
 ```bash
-code-buddy ctl state [--socket <path>]
+owo-mux ctl state [--socket <path>]
 ```
 
 Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of every cockpit subsystem:
@@ -180,7 +180,7 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
       "status": "running",
       "title": "zsh",
       "unread_attention": false,
-      "working_directory": "/workspace/code-buddy"
+      "working_directory": "/workspace/owo-mux"
     }
   ],
   "settings": {
@@ -215,16 +215,16 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "session_override_count": 0,
     "show_inline_buddies": true,
     "terminal_font_size_px": 13,
-    "theme_preset": "midnight"
+    "theme_preset": "owo-brass"
   },
   "theme": {
-    "colors": { "bg_window": "#0B0E14", "...": "..." },
-    "preset": "midnight"
+    "colors": { "bg_window": "#101113", "...": "..." },
+    "preset": "owo-brass"
   },
   "tickets": {
     "config_error": null,
     "counts": {"active": 0, "blocked": 0, "frontier": 1, "total": 1},
-    "current_repo": "constdecimalserrno/code-buddy",
+    "current_repo": "OwO-Workshop/owo-mux",
     "dispatch_launcher": {
       "agent": null,
       "branch": null,
@@ -241,10 +241,10 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "filter": "all",
     "items": [
       {
-        "id": "constdecimalserrno/code-buddy#37",
+        "id": "OwO-Workshop/owo-mux#37",
         "linked_session_id": null,
         "number": 37,
-        "repository": "constdecimalserrno/code-buddy",
+        "repository": "OwO-Workshop/owo-mux",
         "state": "frontier",
         "title": "Build: Full cockpit state inspection & CLI parity"
       }
@@ -257,7 +257,7 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "sync_phase": "idle",
     "sync_total": 0,
     "syncing_repo": null,
-    "watched_repos": ["constdecimalserrno/code-buddy"]
+    "watched_repos": ["OwO-Workshop/owo-mux"]
   },
   "tmux_hosts_synced": true,
   "ui": {
@@ -282,8 +282,8 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
 ### 2. Window & App Lifecycle
 
 ```bash
-code-buddy ctl activate
-code-buddy ctl quit
+owo-mux ctl activate
+owo-mux ctl quit
 ```
 
 - `activate` -> `{"activated": true, "active_session_id": 1 | null}`
@@ -292,14 +292,14 @@ code-buddy ctl quit
 ### 3. Sessions & Terminal I/O
 
 ```bash
-code-buddy ctl sessions list [--host <id>] [--status <running|needs_attention|stopped|error>]
-code-buddy ctl sessions focus (<id> | --index <1..N>) [--no-activate]
-code-buddy ctl sessions cycle (next | prev) [--no-activate]
-code-buddy ctl sessions next-attention [--no-activate]
-code-buddy ctl sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--program <p>] [--arg <a>]... [--no-activate]
-code-buddy ctl sessions close [<id>]
-code-buddy ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
-code-buddy ctl read [--session <id>]
+owo-mux ctl sessions list [--host <id>] [--status <running|needs_attention|stopped|error>]
+owo-mux ctl sessions focus (<id> | --index <1..N>) [--no-activate]
+owo-mux ctl sessions cycle (next | prev) [--no-activate]
+owo-mux ctl sessions next-attention [--no-activate]
+owo-mux ctl sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--program <p>] [--arg <a>]... [--no-activate]
+owo-mux ctl sessions close [<id>]
+owo-mux ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
+owo-mux ctl read [--session <id>]
 ```
 
 - `sessions list` -> `{"active_session_id": 1 | null, "sessions": [...]}`
@@ -314,11 +314,11 @@ code-buddy ctl read [--session <id>]
 ### 4. Panels, Layout & Theme
 
 ```bash
-code-buddy ctl panels list
-code-buddy ctl panels toggle <sidebar|buddies|terminal|tickets|artifact>
-code-buddy ctl panels set-layout [--preset <default|focus|review>] [--sidebar <bool>] [--buddies <bool>] [--tickets <bool>] [--artifact <bool>]
-code-buddy ctl panels reset-layout
-code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>
+owo-mux ctl panels list
+owo-mux ctl panels toggle <sidebar|buddies|terminal|tickets|artifact>
+owo-mux ctl panels set-layout [--preset <default|focus|review>] [--sidebar <bool>] [--buddies <bool>] [--tickets <bool>] [--artifact <bool>]
+owo-mux ctl panels reset-layout
+owo-mux ctl theme set <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>
 ```
 
 - `panels list` -> `{"panels": [...], "wasm_panels": [...]}`
@@ -330,9 +330,9 @@ code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|tokyo_night|monochrom
 ### 5. Keep Alive
 
 ```bash
-code-buddy ctl keep-alive status
-code-buddy ctl keep-alive toggle
-code-buddy ctl keep-alive popover (open | close | toggle)
+owo-mux ctl keep-alive status
+owo-mux ctl keep-alive toggle
+owo-mux ctl keep-alive popover (open | close | toggle)
 ```
 
 All three return the Keep Alive status object (`enabled`, `popover_open`, `power_source`, `power_source_label`, `external_display_connected`, `clamshell_behavior`, `button_label`, `headline`, `lid_warning`, `remote_lid_safe_sessions`, `remote_lid_safe_hosts`, `remote_persistence_note`, `error`). Lid-safe Keep Alive is enabled by default on startup; the Keep Alive popover UI has been removed, so `popover close` is an idempotent no-op (`popover_open: false`) while `popover open` and `popover toggle` return `execution_failed`.
@@ -340,10 +340,10 @@ All three return the Keep Alive status object (`enabled`, `popover_open`, `power
 ### 6. Artifacts & Rust -> WASM Panels
 
 ```bash
-code-buddy ctl artifact open (--url <url> | --path <path>) [--title <t>]
-code-buddy ctl artifact reload [--panel <id>]
-code-buddy ctl artifact close
-code-buddy ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]
+owo-mux ctl artifact open (--url <url> | --path <path>) [--title <t>]
+owo-mux ctl artifact reload [--panel <id>]
+owo-mux ctl artifact close
+owo-mux ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]
 ```
 
 - `artifact open` -> `{"kind": "live_url|local_html_file|local_html_directory|wasm_module_directory", "opened": true, "revision": 1 | null, "target": "...", "title": "...", "url": "..."}` (`--url` requires `http://` or `https://`; `--path` expands leading `~/` and requires a local `.html`/`.htm`/`.svg`/`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`/`.pdf` file, HTML directory with `index.html`, or WASM directory).
@@ -354,23 +354,23 @@ code-buddy ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-ope
 ### 7. Tickets & Dispatch Launcher
 
 ```bash
-code-buddy ctl tickets list [--state <frontier|active|blocked|closed>] [--repo <owner/repo>]
-code-buddy ctl tickets filter (all | current-repo | frontier | active | blocked)
-code-buddy ctl tickets refresh
-code-buddy ctl tickets focus <ticket_id> [--no-activate]
-code-buddy ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
-code-buddy ctl tickets launcher open <ticket_id>
-code-buddy ctl tickets launcher select-host <id>
-code-buddy ctl tickets launcher select-agent <agent>
-code-buddy ctl tickets launcher confirm
-code-buddy ctl tickets launcher cancel
+owo-mux ctl tickets list [--state <frontier|active|blocked|closed>] [--repo <owner/repo>]
+owo-mux ctl tickets filter (all | current-repo | frontier | active | blocked)
+owo-mux ctl tickets refresh
+owo-mux ctl tickets focus <ticket_id> [--no-activate]
+owo-mux ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
+owo-mux ctl tickets launcher open <ticket_id>
+owo-mux ctl tickets launcher select-host <id>
+owo-mux ctl tickets launcher select-agent <agent>
+owo-mux ctl tickets launcher confirm
+owo-mux ctl tickets launcher cancel
 ```
 
 - `tickets list` -> `{"tickets": [...]}`
 - `tickets filter <mode>` -> full `tickets` state object with updated `filter`, `counts`, and filtered `items`.
 - `tickets refresh` -> `{"panel_id": "tickets", "reloaded": true}` (triggers async `gh` ticket sync).
 - `tickets focus <ticket_id>` -> `{"activated": true, "active_session_id": 2, "focused": true, "ticket_id": "owner/repo#37"}` (fails with `execution_failed` if the Ticket is not linked to an active Session).
-- `tickets dispatch <ticket_id>` -> `{"branch": "cb/37-...", "host_id": "devbox", "session_id": 2, "ticket_id": "owner/repo#37", "worktree_path": "..."}` (prepares git worktree, spawns & links agent Session, and claims the issue).
+- `tickets dispatch <ticket_id>` -> `{"branch": "owo/37-...", "host_id": "devbox", "session_id": 2, "ticket_id": "owner/repo#37", "worktree_path": "..."}` (prepares git worktree, spawns & links agent Session, and claims the issue).
 - `tickets launcher open|select-host|select-agent` -> returns the `dispatch_launcher` state object (`open`, `ticket_id`, `ticket_title`, `host_id`, `agent`, `repo_root`, `branch`, `worktree_path`, `preview_error`, `launching`, `error`).
 - `tickets launcher confirm` -> same response schema as `tickets dispatch`.
 - `tickets launcher cancel` -> `{"open": false, "was_open": true}`.
@@ -378,9 +378,9 @@ code-buddy ctl tickets launcher cancel
 ### 8. Settings (`AppSettings` & Ambient Bar)
 
 ```bash
-code-buddy ctl settings get
-code-buddy ctl settings set \
-  [--theme <midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>] \
+owo-mux ctl settings get
+owo-mux ctl settings set \
+  [--theme <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>] \
   [--attention-color <#RRGGBB|amber|cyan|violet|emerald|coral|crisp-white|crisp-ink|default>] \
   [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] \
   [--show-inline-buddies <true|false>] \
@@ -446,19 +446,19 @@ code-buddy ctl settings set \
 - Every mutation updates live UI state across the main cockpit and any open Settings window, clears terminal `shaped_row_cache` where needed, and persists atomically to `settings.json` / `ambient.json`.
 - `--apply-to-all` clears all per-Session Buddy sprite overrides immediately so every open Session uses the active Icon Pack (preserving custom Buddy notes).
 - Pass `--attention-color default` (or JSON `"default"` / `null` in MCP) to clear the custom Needs-Attention override back to the active theme preset's default. The same `#RRGGBB`, named swatch, or `"default"` / `null` syntax works for `--toast-info-color`, `--toast-attention-color`, `--toast-error-color`, and `--toast-success-color`.
-- Updating `dangerously_skip_permissions` via MCP `update_settings` requires the opt-in `orchestrate` tier (`--allow-orchestrate` or `[mcp] allow_orchestrate = true`), while local `code-buddy ctl settings set --dangerously-skip-permissions <true|false>` is always permitted.
+- Updating `dangerously_skip_permissions` via MCP `update_settings` requires the opt-in `orchestrate` tier (`--allow-orchestrate` or `[mcp] allow_orchestrate = true`), while local `owo-mux ctl settings set --dangerously-skip-permissions <true|false>` is always permitted.
 
 ### 8b. Toast Notifications & Bell (`customize` tier)
 
 ```bash
-code-buddy ctl toast send \
+owo-mux ctl toast send \
   [--kind <info|attention|error|success>] \
   --title <text> \
   [--body <text>] \
   [--session <id>] \
   [--action <open_settings|configure>] \
   [--action-label <text>]
-code-buddy ctl toast dismiss [<toast_id>]
+owo-mux ctl toast dismiss [<toast_id>]
 ```
 
 Maps to MCP `send_toast` and `dismiss_toasts` (`CapabilityTier::Customize`, enabled by default):
@@ -470,15 +470,15 @@ Maps to MCP `send_toast` and `dismiss_toasts` (`CapabilityTier::Customize`, enab
 ### 9. UI Navigation
 
 ```bash
-code-buddy ctl ui settings (open | close)
-code-buddy ctl ui kanban (open | close)
-code-buddy ctl ui system-monitor (open | close)
-code-buddy ctl ui ticket-detail (open --ticket <ticket_id> | close)
-code-buddy ctl ui command-palette (open [--query <text>] | close)
-code-buddy ctl ui icon-picker (open [--session <id>] | close)
-code-buddy ctl ui ambient-picker (open | close)
-code-buddy ctl ui sidebar-mode (expanded | condensed)
-code-buddy ctl ui right-tab (tickets | artifacts)
+owo-mux ctl ui settings (open | close)
+owo-mux ctl ui kanban (open | close)
+owo-mux ctl ui system-monitor (open | close)
+owo-mux ctl ui ticket-detail (open --ticket <ticket_id> | close)
+owo-mux ctl ui command-palette (open [--query <text>] | close)
+owo-mux ctl ui icon-picker (open [--session <id>] | close)
+owo-mux ctl ui ambient-picker (open | close)
+owo-mux ctl ui sidebar-mode (expanded | condensed)
+owo-mux ctl ui right-tab (tickets | artifacts)
 ```
 
 Maps to MCP `navigate_ui` (`CapabilityTier::Customize`). Every command returns the target/action echo plus live `ui` overlay state and macOS `windows` (`CGWindowID`) metadata:
@@ -508,21 +508,21 @@ Maps to MCP `navigate_ui` (`CapabilityTier::Customize`). Every command returns t
 ### 10. macOS Window Screenshots
 
 ```bash
-code-buddy ctl screenshot [--window main|settings] [--open] [--output <path>]
+owo-mux ctl screenshot [--window main|settings] [--open] [--output <path>]
 ```
 
 Also available via MCP `capture_screenshot` (`CapabilityTier::Orchestrate`, requiring `--allow-orchestrate`).
 
 - Queries the running desktop app over `control.sock` for the target window's macOS `CGWindowID` (`windows.main_window_id` or `windows.settings_window_id`).
 - If `--window settings` is requested while Settings is closed: fails cleanly with `execution_failed` unless `--open` is passed, in which case the CLI opens Settings first and waits briefly for `settings_window_id`.
-- Runs `/usr/sbin/screencapture -l <window_id> -x -o <path>` **client-side** in the calling CLI/MCP process so macOS Screen Recording TCC attributes to the calling terminal/agent rather than breaking across app rebuilds (override binary path via `CODE_BUDDY_SCREENCAPTURE_BIN` for offline tests).
-- Defaults `--output` to `~/Library/Caches/code-buddy/screenshots/code-buddy-<window>-<epoch_ms>.png` (`0o700` directory).
+- Runs `/usr/sbin/screencapture -l <window_id> -x -o <path>` **client-side** in the calling CLI/MCP process so macOS Screen Recording TCC attributes to the calling terminal/agent rather than breaking across app rebuilds (override binary path via `OWO_MUX_SCREENCAPTURE_BIN` for offline tests).
+- Defaults `--output` to `~/Library/Caches/owo-mux/screenshots/owo-mux-<window>-<epoch_ms>.png` (`0o700` directory).
 - Validates exit status, non-empty output, and the 8-byte PNG signature (`\x89PNG\r\n\x1a\n`), returning an actionable Screen Recording permission hint (*System Settings -> Privacy & Security -> Screen & System Audio Recording*) on TCC denial:
 
 ```json
 {
   "bytes": 184320,
-  "path": "~/Library/Caches/code-buddy/screenshots/code-buddy-main-1764734000000.png",
+  "path": "~/Library/Caches/owo-mux/screenshots/owo-mux-main-1764734000000.png",
   "window": "main",
   "window_id": 4242
 }
@@ -534,24 +534,24 @@ Also available via MCP `capture_screenshot` (`CapabilityTier::Orchestrate`, requ
 
 `3-key Claude` executes scripts under `launchd`'s minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), so always reference the installed binary path in `~/.config/uwu/actions.json` or helper scripts:
 
-- Local build (published by `./scripts/ship.sh`): `~/.cargo/bin/code-buddy` (or `<repo>/play-kit/code-buddy`).
-- Remote pull install (pulled by `./scripts/update-from-remote.sh`): `$HOME/.local/bin/code-buddy` (symlink to `$HOME/.local/share/owo-mux/code-buddy`).
+- Local build (published by `./scripts/ship.sh`): `~/.cargo/bin/owo-mux` (or `<repo>/play-kit/owo-mux`).
+- Remote pull install (pulled by `./scripts/update-from-remote.sh`): `$HOME/.local/bin/owo-mux` (symlink to `$HOME/.local/share/owo-mux/owo-mux`).
 
 ### Hop Key (F13): Attention-First Hop with Deterministic Cycle Fallback
 
-Save as `~/.config/uwu/code-buddy-hop.sh` (`chmod +x`):
+Save as `~/.config/uwu/owo-mux-hop.sh` (`chmod +x`):
 
 ```bash
 #!/bin/sh
 set -eu
-if [ -n "${CODE_BUDDY_BIN:-}" ]; then
-    CB="$CODE_BUDDY_BIN"
-elif [ -x "$HOME/.local/bin/code-buddy" ]; then
-    CB="$HOME/.local/bin/code-buddy"
-elif [ -x "$HOME/.cargo/bin/code-buddy" ]; then
-    CB="$HOME/.cargo/bin/code-buddy"
+if [ -n "${OWO_MUX_BIN:-}" ]; then
+    CB="$OWO_MUX_BIN"
+elif [ -x "$HOME/.local/bin/owo-mux" ]; then
+    CB="$HOME/.local/bin/owo-mux"
+elif [ -x "$HOME/.cargo/bin/owo-mux" ]; then
+    CB="$HOME/.cargo/bin/owo-mux"
 else
-    CB="/Applications/Code Buddy.app/Contents/MacOS/code-buddy"
+    CB="/Applications/OwO Mux.app/Contents/MacOS/owo-mux"
 fi
 
 # Prefer any Session waiting for attention; otherwise step cleanly to the next Sidebar Session.
@@ -569,31 +569,31 @@ Controls both local and remote `devbox` Sessions side-by-side (Macro 1 = new Cla
 ```json
 [
   {
-    "run": "\"$HOME/.local/bin/code-buddy\" ctl sessions create --host devbox --cwd ~/projects --program /bin/zsh --arg -lic --arg 'claude; exec zsh -l'"
+    "run": "\"$HOME/.local/bin/owo-mux\" ctl sessions create --host devbox --cwd ~/projects --program /bin/zsh --arg -lic --arg 'claude; exec zsh -l'"
   },
   {
-    "run": "\"$HOME/.local/bin/code-buddy\" ctl send --text yes --enter"
+    "run": "\"$HOME/.local/bin/owo-mux\" ctl send --text yes --enter"
   },
   {
-    "run": "\"$HOME/.local/bin/code-buddy\" ctl send --key ctrl-c"
+    "run": "\"$HOME/.local/bin/owo-mux\" ctl send --key ctrl-c"
   }
 ]
 ```
 
 ### Workstation (`devbox`) — `~/.config/uwu/actions.json`
 
-When running Code Buddy natively on `devbox` with `[local] id = "devbox"` in `~/.config/code-buddy/config.toml` (Macro 1 = new local `devbox` agent session, Macro 2 = jump to next attention or cycle, Macro 3 = send `Escape` / interrupt):
+When running OwO Mux natively on `devbox` with `[local] id = "devbox"` in `~/.config/owo/mux.toml` (Macro 1 = new local `devbox` agent session, Macro 2 = jump to next attention or cycle, Macro 3 = send `Escape` / interrupt):
 
 ```json
 [
   {
-    "run": "\"$HOME/.cargo/bin/code-buddy\" ctl sessions create --host devbox --cwd ~/projects --program /bin/zsh --arg -lic --arg 'claude; exec zsh -l'"
+    "run": "\"$HOME/.cargo/bin/owo-mux\" ctl sessions create --host devbox --cwd ~/projects --program /bin/zsh --arg -lic --arg 'claude; exec zsh -l'"
   },
   {
-    "script": "code-buddy-hop.sh"
+    "script": "owo-mux-hop.sh"
   },
   {
-    "run": "\"$HOME/.cargo/bin/code-buddy\" ctl send --key escape"
+    "run": "\"$HOME/.cargo/bin/owo-mux\" ctl send --key escape"
   }
 ]
 ```
@@ -601,5 +601,5 @@ When running Code Buddy natively on `devbox` with `[local] id = "devbox"` in `~/
 ### Quick Health & Fuzzing Sanity Check
 
 ```bash
-code-buddy health && code-buddy ctl state
+owo-mux health && owo-mux ctl state
 ```

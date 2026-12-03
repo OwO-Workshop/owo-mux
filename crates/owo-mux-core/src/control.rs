@@ -1,0 +1,8285 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::ambient::{AmbientPreset, AmbientSliverState};
+use crate::artifact_discovery::DiscoveredArtifact;
+#[cfg(any(test, feature = "sim"))]
+use crate::artifacts::ArtifactResolver;
+use crate::artifacts::{ArtifactError, ArtifactKind};
+use crate::buddies::{
+    BuddyError, BuddyStateController, BuddyViewState, CustomSpriteGrid, MAX_CUSTOM_NOTE_CHARS,
+    parse_species_name,
+};
+use crate::controller::CockpitController;
+#[cfg(any(test, feature = "sim"))]
+use crate::domain::{ArtifactTarget, Host};
+use crate::domain::{
+    HostId, HostKind, Panel, PanelSlot, RightDrawerTab, Session, SessionId, SessionStatus, Ticket,
+    TicketId, TicketState,
+};
+use crate::error::CoreError;
+use crate::host_config::{
+    OwoMuxConfig, parse_toml_string, read_default_config_with_fallback, strip_toml_comment,
+    warn_legacy_config_once,
+};
+use crate::icon_packs::{BuddyIconId, IconPackId};
+use crate::input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
+use crate::json::{JsonValue, decode_base64, parse_json};
+#[cfg(any(test, feature = "sim"))]
+use crate::notifications::SimBellPlayer;
+use crate::notifications::{
+    MAX_TOAST_ACTION_LABEL_CHARS, MAX_TOAST_BODY_CHARS, MAX_TOAST_TITLE_CHARS, Toast, ToastAction,
+    ToastActionButton, ToastCenter, ToastId, ToastKind, ToastPushOutcome, ToastRequest,
+    resolve_toast_accent_color, serialize_toast_payload,
+};
+use crate::power::KeepAliveSummary;
+#[cfg(any(test, feature = "sim"))]
+use crate::power::{KeepAliveController, PowerEnvironment, SimPowerAssertion};
+use crate::runtime::CockpitRuntime;
+use crate::session_backend::SessionBackend;
+#[cfg(any(test, feature = "sim"))]
+use crate::session_backend::SimSessionBackend;
+use crate::session_persistence::SidebarMode;
+use crate::settings::{
+    AppSettings, DefaultSidebarMode, MAX_TERMINAL_FONT_SIZE_PX, MAX_TOAST_AUTO_DISMISS_SECS,
+    MIN_TERMINAL_FONT_SIZE_PX, MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings,
+    clamp_terminal_font_size_px, clamp_toast_auto_dismiss_secs, notification_settings_to_json_map,
+};
+use crate::terminal::TerminalBackend;
+#[cfg(any(test, feature = "sim"))]
+use crate::terminal::{SimTerminalBackend, TerminalSize};
+use crate::theme::{
+    ThemeColors, ThemeOverrides, ThemePreset, format_hex_rgb_color, parse_hex_rgb_color,
+};
+#[cfg(any(test, feature = "sim"))]
+use crate::tickets::{
+    DEFAULT_DISPATCH_AGENT, DEFAULT_DISPATCH_HOST, DispatchRequest, TicketRecord, group_tickets,
+    plan_worktree_dispatch,
+};
+use crate::tickets::{
+    DispatchPlan, RepoSlug, TicketFilter, TicketSyncPhase, is_valid_agent_command,
+};
+
+/// Supported MCP JSON-RPC protocol revision advertised during `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Canonical MCP server name advertised in `initialize.result.serverInfo.name`.
+pub const MCP_SERVER_NAME: &str = "owo-mux";
+/// Relative path under `$HOME` for the user-only `0o600` macOS control Unix domain socket.
+pub const DEFAULT_CONTROL_SOCKET_RELATIVE_PATH: &str =
+    "Library/Application Support/owo-mux/control.sock";
+/// Maximum byte length of a Unix socket path that fits macOS's 104-byte `sockaddr_un.sun_path` with NUL terminator.
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+/// Maximum byte length of a single newline-delimited JSON-RPC control or MCP message (1 MiB).
+pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1_048_576;
+/// Maximum number of discovered chat artifacts included in a `get_state` response (64 items * 4 KiB stays well below the 1 MiB socket message cap while counts remain exact).
+pub const MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS: usize = 64;
+/// Maximum byte length accepted in a single `send_keys` payload (64 KiB).
+pub const MAX_SEND_KEYS_BYTES: usize = 65_536;
+/// Maximum number of named special/control key events accepted in a single `send_keys` request (`PROG-051`).
+pub const MAX_SEND_KEY_EVENTS: usize = 256;
+/// Maximum byte length of a registered custom Rust -> WASM Panel identifier.
+pub const MAX_WASM_PANEL_ID_LEN: usize = 64;
+/// Maximum GPUI main-thread heartbeat age in milliseconds before `health` reports `ui_stalled` (`PROG-013`, `PROG-051`).
+///
+/// Five seconds absorbs transient macOS window occlusion or render spikes while still flagging a wedged UI loop.
+pub const DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS: u64 = 5_000;
+/// Standard JSON-RPC 2.0 parse error code.
+pub const JSONRPC_PARSE_ERROR: i64 = -32700;
+/// Standard JSON-RPC 2.0 invalid request error code.
+pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
+/// Standard JSON-RPC 2.0 method not found error code.
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+/// Standard JSON-RPC 2.0 invalid params error code.
+pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
+/// Standard JSON-RPC 2.0 internal error code.
+pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
+/// Application JSON-RPC error code returned fail-closed when an `orchestrate` tool is called without opt-in.
+pub const JSONRPC_CAPABILITY_DENIED: i64 = -32001;
+/// Application JSON-RPC error code returned when a tool fails at execution time (unknown Session, bad path, etc.).
+pub const JSONRPC_EXECUTION_ERROR: i64 = -32002;
+/// Built-in Panel identifiers reserved so custom WASM Panel ids can never shadow `reload_panel` targets.
+const RESERVED_PANEL_IDS: &[&str] = &[
+    "sidebar",
+    "buddies-sliver",
+    "buddies_sliver",
+    "terminal",
+    "tickets",
+    "artifact",
+];
+/// Default terminal columns used by `SimControlServer`.
+#[cfg(any(test, feature = "sim"))]
+const SIM_TERMINAL_COLS: u16 = 80;
+/// Default terminal rows used by `SimControlServer`.
+#[cfg(any(test, feature = "sim"))]
+const SIM_TERMINAL_ROWS: u16 = 24;
+/// Default terminal cell width in pixels used by `SimControlServer`.
+#[cfg(any(test, feature = "sim"))]
+const SIM_CELL_WIDTH_PX: u32 = 8;
+/// Default terminal cell height in pixels used by `SimControlServer`.
+#[cfg(any(test, feature = "sim"))]
+const SIM_CELL_HEIGHT_PX: u32 = 16;
+
+/// Typed domain errors returned across MCP protocol parsing, capability checks, and Unix control socket seams (`PROG-069`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlError {
+    /// Input JSON failed RFC 8259 parsing or exceeded message size/depth limits.
+    ParseError(String),
+    /// JSON-RPC 2.0 envelope was malformed (missing `jsonrpc: "2.0"`, `method`, or invalid `id` type).
+    InvalidRequest(String),
+    /// Requested JSON-RPC method is not supported by the MCP server.
+    MethodNotFound(String),
+    /// Requested MCP tool name is not recognized.
+    UnknownTool(String),
+    /// Tool arguments failed schema or boundary validation before any mutation (`PROG-064`).
+    InvalidParams { tool: String, message: String },
+    /// Tool requires a higher capability tier (such as `orchestrate`) that is disabled fail-closed.
+    CapabilityDenied {
+        tool: String,
+        tier: CapabilityTier,
+        reason: String,
+    },
+    /// Unix domain socket path exceeded macOS's `sun_path` limit or contained invalid bytes.
+    SocketPathTooLong {
+        path: PathBuf,
+        byte_len: usize,
+        max_bytes: usize,
+    },
+    /// Another live OwO Mux instance is already listening on the target control socket.
+    AlreadyListening { path: PathBuf },
+    /// Control socket path pointed to an unsafe file type (symlink or non-socket) or failed mode verification.
+    UnsafeSocketPath { path: PathBuf, reason: String },
+    /// Running OwO Mux desktop app was not reachable on `control.sock`.
+    ServerUnavailable { path: PathBuf, message: String },
+    /// A control command failed during execution against the live cockpit state.
+    ExecutionFailed(String),
+    /// Wrapped core domain error.
+    Core(CoreError),
+    /// Wrapped Artifact validation error.
+    Artifact(ArtifactError),
+    /// Wrapped Buddy validation error.
+    Buddy(BuddyError),
+    /// Underlying OS I/O error with context.
+    Io { context: String, message: String },
+}
+
+impl ControlError {
+    /// Maps this error to its stable JSON-RPC 2.0 numeric error code (`PROG-069`).
+    pub const fn jsonrpc_code(&self) -> i64 {
+        match self {
+            Self::ParseError(_) => JSONRPC_PARSE_ERROR,
+            Self::InvalidRequest(_) => JSONRPC_INVALID_REQUEST,
+            Self::MethodNotFound(_) => JSONRPC_METHOD_NOT_FOUND,
+            Self::UnknownTool(_) | Self::InvalidParams { .. } => JSONRPC_INVALID_PARAMS,
+            Self::CapabilityDenied { .. } => JSONRPC_CAPABILITY_DENIED,
+            Self::ExecutionFailed(_)
+            | Self::Core(_)
+            | Self::Artifact(_)
+            | Self::Buddy(_)
+            | Self::ServerUnavailable { .. } => JSONRPC_EXECUTION_ERROR,
+            Self::SocketPathTooLong { .. }
+            | Self::AlreadyListening { .. }
+            | Self::UnsafeSocketPath { .. }
+            | Self::Io { .. } => JSONRPC_INTERNAL_ERROR,
+        }
+    }
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ParseError(msg) => write!(f, "JSON parse error: {msg}"),
+            Self::InvalidRequest(msg) => write!(f, "invalid JSON-RPC request: {msg}"),
+            Self::MethodNotFound(method) => write!(f, "unknown JSON-RPC method: {method}"),
+            Self::UnknownTool(tool) => write!(f, "unknown MCP tool: {tool}"),
+            Self::InvalidParams { tool, message } => {
+                write!(f, "invalid parameters for tool `{tool}`: {message}")
+            }
+            Self::CapabilityDenied { tool, tier, reason } => {
+                write!(
+                    f,
+                    "capability denied for `{tool}` (requires `{}` tier): {reason}",
+                    tier.as_str()
+                )
+            }
+            Self::SocketPathTooLong {
+                path,
+                byte_len,
+                max_bytes,
+            } => write!(
+                f,
+                "Unix socket path {} is {byte_len} bytes (max {max_bytes})",
+                path.display()
+            ),
+            Self::AlreadyListening { path } => {
+                write!(
+                    f,
+                    "another live OwO Mux instance is already listening on {}",
+                    path.display()
+                )
+            }
+            Self::UnsafeSocketPath { path, reason } => {
+                write!(f, "unsafe control socket path {}: {reason}", path.display())
+            }
+            Self::ServerUnavailable { path, message } => {
+                write!(
+                    f,
+                    "OwO Mux control socket {} is unavailable ({message}); launch OwO Mux first",
+                    path.display()
+                )
+            }
+            Self::ExecutionFailed(msg) => write!(f, "{msg}"),
+            Self::Core(err) => write!(f, "{err}"),
+            Self::Artifact(err) => write!(f, "{err}"),
+            Self::Buddy(err) => write!(f, "{err}"),
+            Self::Io { context, message } => write!(f, "{context}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+impl From<CoreError> for ControlError {
+    fn from(value: CoreError) -> Self {
+        Self::Core(value)
+    }
+}
+
+impl From<ArtifactError> for ControlError {
+    fn from(value: ArtifactError) -> Self {
+        Self::Artifact(value)
+    }
+}
+
+impl From<BuddyError> for ControlError {
+    fn from(value: BuddyError) -> Self {
+        Self::Buddy(value)
+    }
+}
+
+/// Capability tier governing each OwO Mux MCP tool per `ADR-0004`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CapabilityTier {
+    /// Read-only inspection and non-mutating focus/window navigation (`focus_session`, `cycle_session`, `focus_next_attention`, `activate`, enabled by default).
+    Read,
+    /// Visual customization: Panels, Artifacts, Rust -> WASM Panels, themes, and Buddies (enabled by default).
+    Customize,
+    /// High-privilege cross-session orchestration and Ticket dispatch/launcher control (fail-closed by default in MCP).
+    Orchestrate,
+}
+
+impl CapabilityTier {
+    /// Lowercase wire name for error reporting and tool metadata.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Customize => "customize",
+            Self::Orchestrate => "orchestrate",
+        }
+    }
+}
+
+/// Returns the capability tier for a known MCP tool name before parameter parsing (`PROG-064`).
+///
+/// `activate`, `focus_session`, `cycle_session`, `focus_next_attention`, and `focus_ticket` belong
+/// to `CapabilityTier::Read` because navigating focus does not mutate sessions or send input.
+/// `create_session`, `close_session`, `dispatch_ticket`, all Ticket Dispatch launcher tools,
+/// `send_keys`, `read_terminal`, and `quit` belong to `CapabilityTier::Orchestrate` so
+/// `owo-mux mcp` stays fail-closed against cross-session exfiltration, command substitution, or
+/// destructive actions (`ADR-0004`).
+pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
+    match tool_name {
+        "get_state"
+        | "get_settings"
+        | "list_panels"
+        | "get_keep_alive_status"
+        | "list_sessions"
+        | "get_session_status"
+        | "focus_session"
+        | "cycle_session"
+        | "focus_next_attention"
+        | "activate"
+        | "list_tickets"
+        | "focus_ticket" => Some(CapabilityTier::Read),
+        "update_settings"
+        | "send_toast"
+        | "dismiss_toasts"
+        | "navigate_ui"
+        | "toggle_panel"
+        | "reset_layout"
+        | "open_artifact"
+        | "close_artifact"
+        | "register_wasm_panel"
+        | "reload_panel"
+        | "set_layout"
+        | "set_theme"
+        | "toggle_keep_alive"
+        | "set_keep_alive_popover"
+        | "set_ticket_filter"
+        | "set_buddy_species"
+        | "set_buddy_sprite"
+        | "set_buddy_note" => Some(CapabilityTier::Customize),
+        "create_session"
+        | "close_session"
+        | "dispatch_ticket"
+        | "open_ticket_launcher"
+        | "select_launcher_host"
+        | "select_launcher_agent"
+        | "confirm_ticket_launcher"
+        | "cancel_ticket_launcher"
+        | "send_keys"
+        | "read_terminal"
+        | "capture_screenshot"
+        | "quit" => Some(CapabilityTier::Orchestrate),
+        _ => None,
+    }
+}
+
+/// Fail-closed capability policy controlling whether high-privilege `orchestrate` tools are permitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct McpPolicy {
+    /// Whether high-privilege `orchestrate` MCP tools (`create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit`) are enabled (defaults to `false`).
+    pub allow_orchestrate: bool,
+}
+
+impl McpPolicy {
+    /// Constructs an explicit `McpPolicy` with `allow_orchestrate` set to `enabled`.
+    pub const fn with_orchestrate(enabled: bool) -> Self {
+        Self {
+            allow_orchestrate: enabled,
+        }
+    }
+
+    /// Returns `true` when `tier` is permitted under this policy.
+    pub const fn allows(&self, tier: CapabilityTier) -> bool {
+        match tier {
+            CapabilityTier::Read | CapabilityTier::Customize => true,
+            CapabilityTier::Orchestrate => self.allow_orchestrate,
+        }
+    }
+
+    /// Authorizes a known tool name fail-closed before argument parsing runs (`PROG-064`).
+    pub fn authorize_tool_name(&self, tool_name: &str) -> Result<(), ControlError> {
+        let Some(tier) = tool_tier_by_name(tool_name) else {
+            return Err(ControlError::UnknownTool(tool_name.to_string()));
+        };
+        if self.allows(tier) {
+            return Ok(());
+        }
+        Err(ControlError::CapabilityDenied {
+            tool: tool_name.to_string(),
+            tier,
+            reason: "orchestrate tier is disabled by default; opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/owo/mux.toml`".into(),
+        })
+    }
+
+    /// Authorizes a parsed `ControlCommand` against `self`, enforcing parameter-dependent tier escalations (`PROG-064`).
+    pub fn authorize_command(&self, command: &ControlCommand) -> Result<(), ControlError> {
+        let tier = command.tier();
+        if self.allows(tier) {
+            return Ok(());
+        }
+        Err(ControlError::CapabilityDenied {
+            tool: command.tool_name().to_string(),
+            tier,
+            reason: "orchestrate tier is disabled by default; opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/owo/mux.toml`".into(),
+        })
+    }
+}
+
+/// Parsed `[mcp]` configuration loaded from `~/.config/owo/mux.toml`
+/// (with 1-release fallback to `~/.config/code-buddy/config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpConfig {
+    /// Explicitly opts into `orchestrate` MCP tools (`create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit`). Defaults to `false`.
+    pub allow_orchestrate: bool,
+    /// Optional override for the control Unix domain socket path.
+    pub socket_path: Option<PathBuf>,
+}
+
+impl McpConfig {
+    /// Resolves the canonical config path via `OwoMuxConfig::default_path()` (`RULE-027`).
+    pub fn default_config_path() -> Option<PathBuf> {
+        OwoMuxConfig::default_path()
+    }
+
+    /// Loads `[mcp]` config from the default path (with 1-release legacy fallback), returning fail-closed defaults when missing (`PROG-074`).
+    pub fn load_default() -> Result<Self, CoreError> {
+        let Some(primary) = Self::default_config_path() else {
+            return Ok(Self::default());
+        };
+        let legacy = OwoMuxConfig::legacy_default_path();
+        let (config, warning) = Self::load_from_paths(&primary, legacy.as_deref())?;
+        if warning.is_some() {
+            warn_legacy_config_once();
+        }
+        Ok(config)
+    }
+
+    /// Loads `[mcp]` config from `primary`, falling back to `legacy` when `primary` is absent (`RULE-027`).
+    pub fn load_from_paths(
+        primary: &Path,
+        legacy: Option<&Path>,
+    ) -> Result<(Self, Option<&'static str>), CoreError> {
+        match read_default_config_with_fallback(primary, legacy) {
+            Ok(Some(loaded)) => {
+                let parsed = parse_mcp_config(&loaded.content)?;
+                let warning = loaded
+                    .used_legacy
+                    .then_some(crate::host_config::LEGACY_CONFIG_DEPRECATION_WARNING);
+                Ok((parsed, warning))
+            }
+            Ok(None) => Ok((Self::default(), None)),
+            Err((path, err)) => Err(CoreError::InvalidConfig {
+                key: path.display().to_string(),
+                message: format!("failed to read config: {err}"),
+            }),
+        }
+    }
+
+    /// Loads and validates `[mcp]` config from `path`, treating missing files as fail-closed defaults (`PROG-074`).
+    pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
+        let (config, _) = Self::load_from_paths(path, None)?;
+        Ok(config)
+    }
+
+    /// Loads and validates an explicitly requested `--config <path>` file, failing loudly if missing (`PROG-075`).
+    pub fn load_required_from_path(path: &Path) -> Result<Self, CoreError> {
+        let content = std::fs::read_to_string(path).map_err(|err| CoreError::InvalidConfig {
+            key: path.display().to_string(),
+            message: format!("failed to read explicit config file: {err}"),
+        })?;
+        parse_mcp_config(&content)
+    }
+
+    /// Resolves and validates the Unix control socket path using CLI override > config.toml > macOS default.
+    pub fn resolve_socket_path(
+        &self,
+        cli_override: Option<&Path>,
+    ) -> Result<PathBuf, ControlError> {
+        let path = if let Some(override_path) = cli_override {
+            expand_tilde_path(override_path)?
+        } else if let Some(configured) = &self.socket_path {
+            expand_tilde_path(configured)?
+        } else {
+            let home = read_home_dir()?;
+            default_app_control_socket_path(Path::new(&home))
+        };
+        validate_unix_socket_path(&path)?;
+        Ok(path)
+    }
+}
+
+/// Reads `$HOME` from the environment, failing with `UnsafeSocketPath` if unset or blank.
+fn read_home_dir() -> Result<String, ControlError> {
+    let home = std::env::var("HOME").map_err(|_| ControlError::UnsafeSocketPath {
+        path: PathBuf::from(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH),
+        reason: "HOME environment variable is not set".into(),
+    })?;
+    if home.trim().is_empty() {
+        return Err(ControlError::UnsafeSocketPath {
+            path: PathBuf::from(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH),
+            reason: "HOME environment variable is empty".into(),
+        });
+    }
+    Ok(home)
+}
+
+/// Expands a leading `~` or `~/` prefix using `$HOME`, leaving all other paths untouched.
+fn expand_tilde_path(path: &Path) -> Result<PathBuf, ControlError> {
+    let Some(raw) = path.to_str() else {
+        return Ok(path.to_path_buf());
+    };
+    if raw == "~" {
+        return Ok(PathBuf::from(read_home_dir()?));
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return Ok(PathBuf::from(read_home_dir()?).join(rest));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Computes the canonical macOS Application Support control socket path under `home_dir`.
+pub fn default_app_control_socket_path(home_dir: &Path) -> PathBuf {
+    home_dir.join(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH)
+}
+
+/// Validates that `path` is non-empty, NUL-free, and fits macOS's `sun_path` ceiling (`MAX_UNIX_SOCKET_PATH_BYTES`).
+pub fn validate_unix_socket_path(path: &Path) -> Result<(), ControlError> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(ControlError::UnsafeSocketPath {
+            path: path.to_path_buf(),
+            reason: "socket path cannot be empty or contain NUL bytes".into(),
+        });
+    }
+    if raw.len() > MAX_UNIX_SOCKET_PATH_BYTES {
+        return Err(ControlError::SocketPathTooLong {
+            path: path.to_path_buf(),
+            byte_len: raw.len(),
+            max_bytes: MAX_UNIX_SOCKET_PATH_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Parses and strictly validates the `[mcp]` table from `~/.config/owo/mux.toml` (`PROG-075`).
+///
+/// Sibling tables (`[hosts]`, `[tickets]`, `[dispatch]`, `[repos]`) are skipped cleanly so all OwO Mux
+/// subsystems share one configuration file without adding a third-party TOML dependency (`PROG-026`).
+pub fn parse_mcp_config(toml_source: &str) -> Result<McpConfig, CoreError> {
+    let mut config = McpConfig::default();
+    let mut in_mcp_section = false;
+    let mut seen_allow_orchestrate = false;
+    let mut seen_socket_path = false;
+
+    for (index, raw_line) in toml_source.lines().enumerate() {
+        let line_number = index + 1;
+        let stripped = strip_toml_comment(raw_line).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+
+        if let Some(section_name) = parse_toml_table_header(stripped) {
+            in_mcp_section = section_name == "mcp";
+            continue;
+        }
+
+        if !in_mcp_section {
+            continue;
+        }
+
+        let Some((raw_key, raw_value)) = stripped.split_once('=') else {
+            return Err(CoreError::InvalidConfig {
+                key: format!("line {line_number}"),
+                message: "expected `key = value` inside [mcp]".into(),
+            });
+        };
+        let key = raw_key.trim();
+        let value = raw_value.trim();
+
+        match key {
+            "allow_orchestrate" => {
+                if seen_allow_orchestrate {
+                    return Err(CoreError::InvalidConfig {
+                        key: "mcp.allow_orchestrate".into(),
+                        message: format!("duplicate key on line {line_number}"),
+                    });
+                }
+                seen_allow_orchestrate = true;
+                config.allow_orchestrate = match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(CoreError::InvalidConfig {
+                            key: "mcp.allow_orchestrate".into(),
+                            message: format!(
+                                "expected boolean true/false on line {line_number}, got {value:?}"
+                            ),
+                        });
+                    }
+                };
+            }
+            "socket_path" => {
+                if seen_socket_path {
+                    return Err(CoreError::InvalidConfig {
+                        key: "mcp.socket_path".into(),
+                        message: format!("duplicate key on line {line_number}"),
+                    });
+                }
+                seen_socket_path = true;
+                let parsed = parse_toml_string(value, line_number).map_err(|err| {
+                    CoreError::InvalidConfig {
+                        key: "mcp.socket_path".into(),
+                        message: err.to_string(),
+                    }
+                })?;
+                let trimmed = parsed.trim();
+                if trimmed.is_empty() || trimmed.contains('\0') {
+                    return Err(CoreError::InvalidConfig {
+                        key: "mcp.socket_path".into(),
+                        message: format!(
+                            "socket_path cannot be empty or contain NUL on line {line_number}"
+                        ),
+                    });
+                }
+                if !trimmed.starts_with('/') && !trimmed.starts_with("~/") {
+                    return Err(CoreError::InvalidConfig {
+                        key: "mcp.socket_path".into(),
+                        message: format!(
+                            "socket_path must be an absolute or ~/... path on line {line_number}"
+                        ),
+                    });
+                }
+                if trimmed.starts_with('/') {
+                    validate_unix_socket_path(Path::new(trimmed)).map_err(|err| {
+                        CoreError::InvalidConfig {
+                            key: "mcp.socket_path".into(),
+                            message: err.to_string(),
+                        }
+                    })?;
+                }
+                config.socket_path = Some(PathBuf::from(trimmed));
+            }
+            other => {
+                return Err(CoreError::InvalidConfig {
+                    key: format!("mcp.{other}"),
+                    message: format!("unknown key inside [mcp] on line {line_number}"),
+                });
+            }
+        }
+    }
+
+    Ok(config)
+}
+
+/// Recognizes valid TOML `[table]` or `[[array-table]]` headers without misparsing sibling array literals.
+fn parse_toml_table_header(stripped: &str) -> Option<&str> {
+    if let Some(inner) = stripped
+        .strip_prefix("[[")
+        .and_then(|rest| rest.strip_suffix("]]"))
+    {
+        let trimmed = inner.trim();
+        if is_valid_table_name(trimmed) {
+            return Some(trimmed);
+        }
+        return None;
+    }
+    if let Some(inner) = stripped
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        let trimmed = inner.trim();
+        if is_valid_table_name(trimmed) {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+/// Returns `true` if `name` is a non-empty, comma-free TOML table header identifier.
+fn is_valid_table_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'"' | b'\'' | b' ')
+        })
+        && !name.contains(',')
+}
+
+/// Named Panel layout presets applied by `set_layout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutPreset {
+    /// Sidebar, inline Buddies, and Tickets visible; Artifact hidden.
+    Default,
+    /// Sidebar visible (condensed in the desktop shell), inline Buddies enabled; Tickets and Artifact hidden for Terminal focus.
+    Focus,
+    /// Sidebar, inline Buddies, and Artifact visible; Tickets hidden for side-by-side review.
+    Review,
+}
+
+impl LayoutPreset {
+    /// Parses a case-insensitive layout preset name.
+    pub fn parse(raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" => Ok(Self::Default),
+            "focus" => Ok(Self::Focus),
+            "review" => Ok(Self::Review),
+            _ => Err(ControlError::InvalidParams {
+                tool: "set_layout".into(),
+                message: format!(
+                    "unknown layout preset `{raw}` (expected default, focus, or review)"
+                ),
+            }),
+        }
+    }
+
+    /// Lowercase wire identifier for this layout preset.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Focus => "focus",
+            Self::Review => "review",
+        }
+    }
+
+    /// Returns `(sidebar, buddies_sliver, tickets, artifact)` default visibilities for this preset.
+    pub const fn panel_visibility(self) -> (bool, bool, bool, bool) {
+        match self {
+            Self::Default => (true, true, true, false),
+            Self::Focus => (true, true, false, false),
+            Self::Review => (true, true, false, true),
+        }
+    }
+}
+
+/// Metadata for a Rust -> WASM visualization Panel registered via `register_wasm_panel`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredWasmPanel {
+    /// Unique identifier used to address or reload this WASM Panel.
+    pub id: String,
+    /// Human-readable header label shown when the Panel is active.
+    pub title: String,
+    /// Validated local filesystem path to the built WASM bundle or HTML entry point.
+    pub path: String,
+}
+
+/// Sprite customization payload validated for `set_buddy_sprite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuddySpriteCommand {
+    /// Switches the Session's Buddy to a built-in Fitness Frenzy species sprite.
+    Species(crate::domain::BuddySpecies),
+    /// Switches the Session's Buddy to any built-in icon across registered Icon Packs (`"<pack>:<slug>"`).
+    Icon(BuddyIconId),
+    /// Replaces the Session's Buddy sprite with a validated custom RGBA bitmap.
+    CustomRgba {
+        /// Sprite width in pixels.
+        width: u32,
+        /// Sprite height in pixels.
+        height: u32,
+        /// Original base64-encoded RGBA payload preserved for persistence/wire echo.
+        rgba_base64: String,
+        /// Decoded RGBA bytes (`width * height * 4` bytes) ready for GPUI rendering.
+        rgba: Vec<u8>,
+    },
+    /// Clears any species or custom sprite override, reverting to the deterministic default.
+    Clear,
+}
+
+/// Pure-Rust Host transport connection state serialized in `get_state` (`PROG-012`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostConnectionStatus {
+    /// Local macOS Host running direct native PTYs.
+    Local,
+    /// Remote SSH Host establishing its initial `tmux -C` control-mode handshake.
+    Connecting,
+    /// Remote SSH Host with a live, handshaken `tmux -C` control-mode stream.
+    Connected,
+    /// Remote SSH Host backing off and retrying after a dropped socket or transport error.
+    Reconnecting {
+        /// Consecutive reconnect attempt counter (1-based).
+        attempt: u32,
+        /// Most recent transport or handshake error message, if any.
+        last_error: Option<String>,
+    },
+    /// Remote SSH Host worker is stopped or unavailable.
+    Disconnected,
+}
+
+impl HostConnectionStatus {
+    /// Lowercase machine-readable wire identifier for JSON responses.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Reconnecting { .. } => "reconnecting",
+            Self::Disconnected => "disconnected",
+        }
+    }
+}
+
+/// Requested state transition for the Keep Alive clamshell status popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopoverAction {
+    /// Open the Keep Alive popover and refresh live power/display telemetry.
+    Open,
+    /// Close the Keep Alive popover.
+    Close,
+    /// Toggle the Keep Alive popover open or closed.
+    Toggle,
+}
+
+impl PopoverAction {
+    /// Parses a case-insensitive `"open"`, `"close"`, or `"toggle"` popover action string.
+    pub fn parse(raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" => Ok(Self::Open),
+            "close" => Ok(Self::Close),
+            "toggle" => Ok(Self::Toggle),
+            _ => Err(ControlError::InvalidParams {
+                tool: "set_keep_alive_popover".into(),
+                message: format!(
+                    "unknown popover action `{raw}` (expected `open`, `close`, or `toggle`)"
+                ),
+            }),
+        }
+    }
+
+    /// Lowercase wire identifier (`"open"`, `"close"`, or `"toggle"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Close => "close",
+            Self::Toggle => "toggle",
+        }
+    }
+}
+
+/// Parses a panel slot identifier (`sidebar`, `buddies`/`buddies_sliver`, `terminal`, `tickets`, `artifact`) (`RULE-027`).
+pub fn parse_panel_slot(tool: &str, raw: &str) -> Result<PanelSlot, ControlError> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "sidebar" => Ok(PanelSlot::Sidebar),
+        "buddies" | "buddies_sliver" => Ok(PanelSlot::BuddiesSliver),
+        "terminal" => Ok(PanelSlot::Terminal),
+        "tickets" => Ok(PanelSlot::Tickets),
+        "artifact" | "artifacts" => Ok(PanelSlot::Artifact),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!(
+                "unknown panel slot `{raw}` (expected sidebar, buddies, terminal, tickets, or artifact)"
+            ),
+        }),
+    }
+}
+
+/// Parses a Tickets Panel filter identifier (`all`, `current-repo`, `frontier`, `active`, or `blocked`) (`RULE-027`).
+pub fn parse_ticket_filter(tool: &str, raw: &str) -> Result<TicketFilter, ControlError> {
+    TicketFilter::parse(raw).ok_or_else(|| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: format!(
+            "unknown ticket filter `{raw}` (expected all, current-repo, frontier, active, or blocked)"
+        ),
+    })
+}
+
+/// Target selector for `focus_session`, addressing a Session by stable ID or 1-based Sidebar index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTarget {
+    /// Focus a specific Session by its numeric `SessionId`.
+    SessionId(SessionId),
+    /// Focus a Session by its 1-based position in deterministic Sidebar order.
+    Index(usize),
+}
+
+/// Deterministic Sidebar traversal direction for `cycle_session` (never MRU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CycleDirection {
+    /// Advance to the next Session in Sidebar order, wrapping to the first.
+    Next,
+    /// Move to the previous Session in Sidebar order, wrapping to the last.
+    Prev,
+}
+
+impl CycleDirection {
+    /// Parses a case-insensitive `"next"` or `"prev"` cycle direction string.
+    pub fn parse(raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "next" => Ok(Self::Next),
+            "prev" => Ok(Self::Prev),
+            _ => Err(ControlError::InvalidParams {
+                tool: "cycle_session".into(),
+                message: format!("unknown cycle direction `{raw}` (expected `next` or `prev`)"),
+            }),
+        }
+    }
+
+    /// Returns the lowercase wire identifier (`"next"` or `"prev"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Next => "next",
+            Self::Prev => "prev",
+        }
+    }
+}
+
+/// Parses a human-readable special or control key name (such as `ctrl-c`, `escape`, `page-up`,
+/// `shift-tab`, or `up`) into a validated `TerminalKeyInput` backed by `encode_key_input` (`PROG-064`).
+pub fn parse_terminal_key_name(raw: &str) -> Result<TerminalKeyInput, ControlError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ControlError::InvalidParams {
+            tool: "send_keys".into(),
+            message: "key name cannot be empty".into(),
+        });
+    }
+
+    let normalized = trimmed.to_ascii_lowercase();
+    let mut modifiers = KeyModifiers::default();
+    let mut rest = normalized.as_str();
+
+    loop {
+        if let Some(after) = rest.strip_prefix("ctrl-") {
+            if modifiers.control {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("duplicate `ctrl-` modifier in key `{raw}`"),
+                });
+            }
+            modifiers.control = true;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("alt-") {
+            if modifiers.alt {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("duplicate `alt-` modifier in key `{raw}`"),
+                });
+            }
+            modifiers.alt = true;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("shift-") {
+            if modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("duplicate `shift-` modifier in key `{raw}`"),
+                });
+            }
+            modifiers.shift = true;
+            rest = after;
+        } else {
+            break;
+        }
+    }
+
+    let key = match rest {
+        "enter" | "return" => {
+            if modifiers.control || (modifiers.alt && modifiers.shift) {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "enter"
+        }
+        "escape" | "esc" => {
+            if modifiers.control || modifiers.alt || modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "escape"
+        }
+        "tab" => {
+            if modifiers.control || modifiers.alt {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "tab"
+        }
+        "backtab" => {
+            if modifiers.control || modifiers.alt || modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            modifiers.shift = true;
+            "tab"
+        }
+        "backspace" | "bs" => {
+            if modifiers.control || modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "backspace"
+        }
+        "space" => {
+            if modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "space"
+        }
+        "up" => "up",
+        "down" => "down",
+        "left" => "left",
+        "right" => "right",
+        "home" => "home",
+        "end" => "end",
+        "insert" => "insert",
+        "delete" | "del" => "delete",
+        "page-up" | "pageup" => "pageup",
+        "page-down" | "pagedown" => "pagedown",
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
+            rest
+        }
+        other
+            if (modifiers.control || modifiers.alt)
+                && other.len() == 1
+                && other.as_bytes()[0].is_ascii_graphic() =>
+        {
+            if modifiers.control && modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            other
+        }
+        _ => {
+            return Err(ControlError::InvalidParams {
+                tool: "send_keys".into(),
+                message: format!(
+                    "unsupported key name `{raw}` (expected ctrl-<key>, escape, tab, enter, backspace, space, up, down, left, right, home, end, page-up, page-down, insert, delete, or f1..f12)"
+                ),
+            });
+        }
+    };
+
+    let input = TerminalKeyInput {
+        key: key.to_string(),
+        key_char: None,
+        modifiers,
+    };
+
+    if encode_key_input(&input, false).is_none() || encode_key_input(&input, true).is_none() {
+        return Err(ControlError::InvalidParams {
+            tool: "send_keys".into(),
+            message: format!("unsupported key combination `{raw}`"),
+        });
+    }
+
+    Ok(input)
+}
+
+/// Requested mutation to the custom Needs-Attention highlight color in `update_settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionColorUpdate {
+    /// Clears any custom override so the active Theme Preset's default `status_attention` applies.
+    Default,
+    /// Applies an explicit `0xRRGGBB` highlight color override.
+    Color(u32),
+}
+
+impl AttentionColorUpdate {
+    /// Converts this update into the `Option<u32>` stored in `AppSettings::attention_color`.
+    pub const fn to_option(self) -> Option<u32> {
+        match self {
+            Self::Default => None,
+            Self::Color(rgb) => Some(rgb),
+        }
+    }
+
+    /// Formats this update as its canonical wire string (`"default"` or `"#RRGGBB"`).
+    pub fn to_wire_string(self) -> String {
+        match self {
+            Self::Default => "default".into(),
+            Self::Color(rgb) => format_hex_rgb_color(rgb),
+        }
+    }
+}
+
+/// Partial notification settings patch accepted by `update_settings` and `owo-mux ctl settings set`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NotificationSettingsUpdate {
+    /// Optional master toggle for bottom-right toast overlays.
+    pub toast_enabled: Option<bool>,
+    /// Optional master toggle for non-blocking macOS Bell chimes.
+    pub bell_enabled: Option<bool>,
+    /// Optional toggle between auto-dismiss (`true`) and click-to-dismiss (`false`).
+    pub auto_dismiss: Option<bool>,
+    /// Optional auto-dismiss lifetime in seconds (`2..=60`).
+    pub auto_dismiss_secs: Option<u64>,
+    /// Optional toggle for `NeedsAttention` notifications.
+    pub notify_on_attention: Option<bool>,
+    /// Optional toggle for `Error` notifications.
+    pub notify_on_error: Option<bool>,
+    /// Optional toggle for `Info` and Ticket-Done completion notifications.
+    pub notify_on_info: Option<bool>,
+    /// Optional custom `#RRGGBB` override (or `Default` reset) for `Info` toasts.
+    pub toast_info_color: Option<AttentionColorUpdate>,
+    /// Optional custom `#RRGGBB` override (or `Default` reset) for `NeedsAttention` toasts.
+    pub toast_attention_color: Option<AttentionColorUpdate>,
+    /// Optional custom `#RRGGBB` override (or `Default` reset) for `Error` toasts.
+    pub toast_error_color: Option<AttentionColorUpdate>,
+    /// Optional custom `#RRGGBB` override (or `Default` reset) for `Success` toasts.
+    pub toast_success_color: Option<AttentionColorUpdate>,
+}
+
+impl NotificationSettingsUpdate {
+    /// Returns `true` when no notification fields were specified in the patch.
+    pub const fn is_empty(&self) -> bool {
+        self.toast_enabled.is_none()
+            && self.bell_enabled.is_none()
+            && self.auto_dismiss.is_none()
+            && self.auto_dismiss_secs.is_none()
+            && self.notify_on_attention.is_none()
+            && self.notify_on_error.is_none()
+            && self.notify_on_info.is_none()
+            && self.toast_info_color.is_none()
+            && self.toast_attention_color.is_none()
+            && self.toast_error_color.is_none()
+            && self.toast_success_color.is_none()
+    }
+
+    /// Applies every specified field in `self` onto `target` in place (`RULE-027`).
+    pub fn apply_to(&self, target: &mut NotificationSettings) {
+        if let Some(enabled) = self.toast_enabled {
+            target.toast_enabled = enabled;
+        }
+        if let Some(enabled) = self.bell_enabled {
+            target.bell_enabled = enabled;
+        }
+        if let Some(enabled) = self.auto_dismiss {
+            target.auto_dismiss = enabled;
+        }
+        if let Some(secs) = self.auto_dismiss_secs {
+            target.auto_dismiss_secs = clamp_toast_auto_dismiss_secs(secs);
+        }
+        if let Some(enabled) = self.notify_on_attention {
+            target.notify_on_attention = enabled;
+        }
+        if let Some(enabled) = self.notify_on_error {
+            target.notify_on_error = enabled;
+        }
+        if let Some(enabled) = self.notify_on_info {
+            target.notify_on_info = enabled;
+        }
+        if let Some(color) = self.toast_info_color {
+            target.toast_info_color = color.to_option();
+        }
+        if let Some(color) = self.toast_attention_color {
+            target.toast_attention_color = color.to_option();
+        }
+        if let Some(color) = self.toast_error_color {
+            target.toast_error_color = color.to_option();
+        }
+        if let Some(color) = self.toast_success_color {
+            target.toast_success_color = color.to_option();
+        }
+    }
+}
+
+/// Action button target supported by MCP/CLI `send_toast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastActionRequest {
+    /// Opens the native Settings window (defaults to label `"Configure"`).
+    OpenSettings,
+}
+
+impl ToastActionRequest {
+    /// Lowercase wire name for `send_toast` serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenSettings => "open_settings",
+        }
+    }
+
+    /// Builds the corresponding `ToastActionButton` using `custom_label` or the default label.
+    pub fn into_button(self, custom_label: Option<&str>) -> ToastActionButton {
+        match self {
+            Self::OpenSettings => match custom_label.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(label) => ToastActionButton::new(label, ToastAction::OpenSettings),
+                None => ToastActionButton::configure_settings(),
+            },
+        }
+    }
+}
+
+/// Parses an optional `send_toast` `action` wire value (`open_settings` or `configure`) (`RULE-027`).
+pub fn parse_toast_action_arg(tool: &str, raw: &str) -> Result<ToastActionRequest, ControlError> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "open_settings" | "configure" | "settings" => Ok(ToastActionRequest::OpenSettings),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("unknown toast action `{raw}` (expected open_settings or configure)"),
+        }),
+    }
+}
+
+/// Validates a numeric `auto_dismiss_secs` in `2.0..=60.0` seconds (`RULE-027`, `PROG-064`).
+pub fn parse_toast_auto_dismiss_secs_f64(tool: &str, value: f64) -> Result<u64, ControlError> {
+    let min = MIN_TOAST_AUTO_DISMISS_SECS as f64;
+    let max = MAX_TOAST_AUTO_DISMISS_SECS as f64;
+    if !value.is_finite() || value < min || value > max {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!(
+                "auto_dismiss_secs must be within {MIN_TOAST_AUTO_DISMISS_SECS}..={MAX_TOAST_AUTO_DISMISS_SECS}, got `{value}`"
+            ),
+        });
+    }
+    Ok(clamp_toast_auto_dismiss_secs(value.round() as u64))
+}
+
+/// Parses a Needs-Attention color specification (`#RRGGBB`, named swatch, or `"default"`) (`RULE-027`).
+pub fn parse_attention_color_spec(
+    tool: &str,
+    raw: &str,
+) -> Result<AttentionColorUpdate, ControlError> {
+    let trimmed = raw.trim();
+    if let Some(rgb) = parse_hex_rgb_color(trimmed) {
+        return Ok(AttentionColorUpdate::Color(rgb));
+    }
+    let normalized = trimmed.to_ascii_lowercase().replace(['_', ' '], "-");
+    match normalized.as_str() {
+        "default" | "palette-default" | "none" => Ok(AttentionColorUpdate::Default),
+        "amber" => Ok(AttentionColorUpdate::Color(0xFBBF24)),
+        "cyan" => Ok(AttentionColorUpdate::Color(0x22D3EE)),
+        "violet" => Ok(AttentionColorUpdate::Color(0xA78BFA)),
+        "emerald" => Ok(AttentionColorUpdate::Color(0x34D399)),
+        "coral" => Ok(AttentionColorUpdate::Color(0xFF7A59)),
+        "crisp-white" | "white" => Ok(AttentionColorUpdate::Color(0xF5F5F5)),
+        "crisp-ink" | "ink" => Ok(AttentionColorUpdate::Color(0x18181B)),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!(
+                "invalid attention_color `{raw}` (expected #RRGGBB, default, amber, cyan, violet, emerald, coral, crisp-white, or crisp-ink)"
+            ),
+        }),
+    }
+}
+
+/// Parses an `AmbientPreset` wire name (`aurora_drift`, `liquid_plasma`, `breathing_moire`, `lava_flow`, `aquarium`, `space`), normalizing hyphens and spaces (`RULE-027`).
+pub fn parse_ambient_preset_arg(tool: &str, raw: &str) -> Result<AmbientPreset, ControlError> {
+    let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    AmbientPreset::from_slug(&normalized).ok_or_else(|| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: format!(
+            "unknown ambient preset `{raw}` (expected aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, or space)"
+        ),
+    })
+}
+
+/// Parses a strict `DefaultSidebarMode` argument (`expanded` or `condensed`) (`RULE-027`).
+pub fn parse_default_sidebar_mode_arg(
+    tool: &str,
+    raw: &str,
+) -> Result<DefaultSidebarMode, ControlError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "expanded" => Ok(DefaultSidebarMode::Expanded),
+        "condensed" => Ok(DefaultSidebarMode::Condensed),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("unknown sidebar mode `{raw}` (expected expanded or condensed)"),
+        }),
+    }
+}
+
+/// Parses a strict live `SidebarMode` argument (`expanded` or `condensed`) (`RULE-027`).
+pub fn parse_sidebar_mode_arg(tool: &str, raw: &str) -> Result<SidebarMode, ControlError> {
+    parse_default_sidebar_mode_arg(tool, raw).map(DefaultSidebarMode::to_sidebar_mode)
+}
+
+/// Parses a right-drawer tab argument (`tickets` or `artifacts`/`artifact`) (`RULE-027`).
+pub fn parse_right_drawer_tab_arg(tool: &str, raw: &str) -> Result<RightDrawerTab, ControlError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tickets" => Ok(RightDrawerTab::Tickets),
+        "artifact" | "artifacts" => Ok(RightDrawerTab::Artifact),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("unknown right drawer tab `{raw}` (expected tickets or artifacts)"),
+        }),
+    }
+}
+
+/// Validates a numeric terminal font size in `9.0..=28.0` logical pixels and rounds to `u8` (`RULE-027`, `PROG-064`).
+pub fn parse_terminal_font_size_f64(tool: &str, value: f64) -> Result<u8, ControlError> {
+    let min = f64::from(MIN_TERMINAL_FONT_SIZE_PX);
+    let max = f64::from(MAX_TERMINAL_FONT_SIZE_PX);
+    if !value.is_finite() || value < min || value > max {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!(
+                "terminal_font_size_px must be within {MIN_TERMINAL_FONT_SIZE_PX}..={MAX_TERMINAL_FONT_SIZE_PX}, got `{value}`"
+            ),
+        });
+    }
+    Ok(clamp_terminal_font_size_px(value.round() as u8))
+}
+
+/// Strongly-typed UI navigation directive executed by `navigate_ui` (`owo-mux ctl ui ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiNavigationTarget {
+    /// Open or close the native macOS Settings window.
+    Settings {
+        /// `true` to open/focus Settings, `false` to close it.
+        open: bool,
+    },
+    /// Open or close the 4-column Tickets Kanban board zoom modal.
+    Kanban {
+        /// `true` to open Kanban, `false` to close it.
+        open: bool,
+    },
+    /// Open (targeting `ticket_id`) or close the Ticket Detail zoom modal.
+    TicketDetail {
+        /// `true` to open Ticket Detail, `false` to close it.
+        open: bool,
+        /// Target Ticket ID when `open` is `true`.
+        ticket_id: Option<TicketId>,
+    },
+    /// Open (with optional initial `query`) or close the Cmd+K Command Palette modal.
+    CommandPalette {
+        /// `true` to open Command Palette, `false` to close it.
+        open: bool,
+        /// Optional initial search query prefilled when opening.
+        query: Option<String>,
+    },
+    /// Open (targeting optional `session_id`, defaulting to active Session) or close the Buddy Character Picker popover.
+    IconPicker {
+        /// `true` to open the Buddy icon picker, `false` to close it.
+        open: bool,
+        /// Optional target Session ID when opening.
+        session_id: Option<SessionId>,
+    },
+    /// Open or close the floating Ambient Style Picker popover beneath the ambient bar.
+    AmbientPicker {
+        /// `true` to open the ambient style picker (showing the bar if hidden), `false` to close it.
+        open: bool,
+    },
+    /// Open or close the multi-Host System Monitor modal overlay (`⌘⇧M`).
+    SystemMonitor {
+        /// `true` to open the System Monitor modal, `false` to close it.
+        open: bool,
+    },
+    /// Switch the Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
+    SidebarMode(SidebarMode),
+    /// Open the unified right drawer on `Tickets` or `Artifact` (`artifacts`).
+    RightTab(RightDrawerTab),
+}
+
+impl UiNavigationTarget {
+    /// Returns the canonical snake_case target identifier for wire serialization.
+    pub const fn target_wire_name(&self) -> &'static str {
+        match self {
+            Self::Settings { .. } => "settings",
+            Self::Kanban { .. } => "kanban",
+            Self::TicketDetail { .. } => "ticket_detail",
+            Self::CommandPalette { .. } => "command_palette",
+            Self::IconPicker { .. } => "icon_picker",
+            Self::AmbientPicker { .. } => "ambient_picker",
+            Self::SystemMonitor { .. } => "system_monitor",
+            Self::SidebarMode(_) => "sidebar_mode",
+            Self::RightTab(_) => "right_tab",
+        }
+    }
+
+    /// Returns the canonical action wire identifier (`open`, `close`, `expanded`, `condensed`, `tickets`, `artifacts`).
+    pub const fn action_wire_name(&self) -> &'static str {
+        match self {
+            Self::Settings { open }
+            | Self::Kanban { open }
+            | Self::TicketDetail { open, .. }
+            | Self::CommandPalette { open, .. }
+            | Self::IconPicker { open, .. }
+            | Self::AmbientPicker { open }
+            | Self::SystemMonitor { open } => {
+                if *open {
+                    "open"
+                } else {
+                    "close"
+                }
+            }
+            Self::SidebarMode(SidebarMode::Expanded) => "expanded",
+            Self::SidebarMode(SidebarMode::Condensed) => "condensed",
+            Self::RightTab(RightDrawerTab::Tickets) => "tickets",
+            Self::RightTab(RightDrawerTab::Artifact) => "artifacts",
+        }
+    }
+}
+
+/// Target OwO Mux macOS window captured by `capture_screenshot` (`owo-mux ctl screenshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenshotWindow {
+    /// Primary OwO Mux cockpit window (`CockpitShell`).
+    #[default]
+    Main,
+    /// Native macOS Settings window (`SettingsWindow`).
+    Settings,
+}
+
+impl ScreenshotWindow {
+    /// Parses a case-insensitive screenshot target window (`main` or `settings`).
+    pub fn parse(tool: &str, raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "main" | "cockpit" => Ok(Self::Main),
+            "settings" => Ok(Self::Settings),
+            _ => Err(ControlError::InvalidParams {
+                tool: tool.into(),
+                message: format!("unknown screenshot window `{raw}` (expected main or settings)"),
+            }),
+        }
+    }
+
+    /// Returns the canonical lowercase wire identifier (`"main"` or `"settings"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Settings => "settings",
+        }
+    }
+}
+
+/// Strongly-typed control command covering all 40 OwO Mux control/MCP tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlCommand {
+    /// Reads the complete live cockpit state snapshot (Hosts, Sessions, Panels, Layout, Theme, Settings, UI overlays, Windows, Keep Alive, Artifacts, Tickets, Dispatch Launcher, and `last_error`).
+    GetState,
+    /// Reads all live `AppSettings` and ambient bar preferences alongside per-Session Buddy override count.
+    GetSettings,
+    /// Updates and persists one or more `AppSettings` or ambient bar preferences live across all windows.
+    UpdateSettings {
+        /// Optional Theme Preset update.
+        theme_preset: Option<ThemePreset>,
+        /// Optional custom Needs-Attention highlight color update (explicit RGB or reset to palette default).
+        attention_color: Option<AttentionColorUpdate>,
+        /// Optional workspace-wide Buddy Icon Pack update.
+        icon_pack: Option<IconPackId>,
+        /// When `true`, clears all per-Session Buddy sprite overrides so every Session uses the active Icon Pack.
+        apply_to_all: bool,
+        /// Optional inline Sidebar Buddy sprite visibility update.
+        show_inline_buddies: Option<bool>,
+        /// Optional persisted default Left Sessions Sidebar mode (`Expanded` or `Condensed`).
+        default_sidebar_mode: Option<DefaultSidebarMode>,
+        /// Optional terminal monospace font size in logical pixels (`9..=28`).
+        terminal_font_size_px: Option<u8>,
+        /// Optional top-middle ambient visualization bar visibility.
+        ambient_visible: Option<bool>,
+        /// Optional ambient visualization preset selection.
+        ambient_preset: Option<AmbientPreset>,
+        /// Optional opt-in flag passing skip-permissions flags to supported coding agents on launch.
+        dangerously_skip_permissions: Option<bool>,
+        /// Optional flag gating interactive UI Session closes behind a confirmation dialog.
+        confirm_close_session: Option<bool>,
+        /// Optional flag enabling or disabling OwO Mux's macOS Keep Alive ("caffeine") assertion.
+        keep_alive_enabled: Option<bool>,
+        /// Optional toast notification and macOS Bell preference updates.
+        notifications: NotificationSettingsUpdate,
+    },
+    /// Enqueues a bottom-right toast notification and optional Bell alert honoring `NotificationSettings`.
+    SendToast {
+        /// Visual and Bell notification category (`Info`, `NeedsAttention`, `Error`, `Success`).
+        kind: ToastKind,
+        /// Non-empty toast heading.
+        title: String,
+        /// Optional detail body line.
+        body: Option<String>,
+        /// Optional target Session ID focused when clicking the toast body.
+        session_id: Option<SessionId>,
+        /// Optional action button target (for example `OpenSettings`).
+        action: Option<ToastActionRequest>,
+        /// Optional custom action button label (defaults to `"Configure"` for `OpenSettings`).
+        action_label: Option<String>,
+    },
+    /// Dismisses one toast by `toast_id` or clears all active toasts when omitted.
+    DismissToasts {
+        /// Optional target toast ID; when `None`, clears all active toasts.
+        toast_id: Option<ToastId>,
+    },
+    /// Navigates cockpit UI overlays, modals, popovers, Sidebar mode, right-drawer tab, or Settings window.
+    NavigateUi {
+        /// Validated UI navigation target and action.
+        target: UiNavigationTarget,
+    },
+    /// Captures a PNG screenshot of the main cockpit or Settings macOS window client-side via `screencapture -l <window_id>`.
+    CaptureScreenshot {
+        /// Target macOS window (`Main` or `Settings`).
+        window: ScreenshotWindow,
+        /// When `true` and targeting `Settings` while closed, opens Settings before capturing.
+        open: bool,
+        /// Optional explicit output PNG path (defaults under `~/Library/Caches/owo-mux/screenshots/`).
+        output: Option<String>,
+    },
+    /// Lists all 5 built-in Panel slots and any registered WASM Panels with visibility metadata.
+    ListPanels,
+    /// Toggles visibility of a single built-in Panel slot (`sidebar`, `buddies_sliver`, `tickets`, `artifact`).
+    TogglePanel {
+        /// Canonical Panel slot to toggle.
+        slot: PanelSlot,
+    },
+    /// Resets Panel layout visibility to the default preset (`Cmd+Shift+0` equivalent) and dismisses transient popovers.
+    ResetLayout,
+    /// Opens a URL or local HTML/WASM artifact inside the right-drawer Artifacts tab.
+    OpenArtifact {
+        /// HTTP(S) URL or local filesystem path to load.
+        target: String,
+        /// Optional display title overriding the derived artifact label.
+        title: Option<String>,
+    },
+    /// Tears down the active Artifact `WKWebView` and loopback asset server cleanly.
+    CloseArtifact,
+    /// Registers a local Rust -> WASM Panel bundle and optionally opens it immediately.
+    RegisterWasmPanel {
+        /// Unique identifier for referencing or reloading this WASM Panel.
+        id: String,
+        /// Local filesystem path to the WASM artifact directory or HTML entry file.
+        path: String,
+        /// Optional display title shown in the Artifacts header.
+        title: Option<String>,
+        /// When `true`, immediately opens the registered Panel in the right drawer.
+        open: bool,
+    },
+    /// Reloads the active Artifact Panel or a specific registered WASM Panel by ID.
+    ReloadPanel {
+        /// Optional registered WASM Panel ID; `None` reloads whichever Artifact is active.
+        panel_id: Option<String>,
+    },
+    /// Applies a named layout preset and/or explicit per-Panel visibility overrides.
+    SetLayout {
+        /// Optional preset (`default`, `focus`, `review`) applied before individual slot overrides.
+        preset: Option<LayoutPreset>,
+        /// Optional explicit visibility override for the left Sidebar Panel.
+        sidebar: Option<bool>,
+        /// Optional explicit visibility override for inline Sidebar Buddies.
+        buddies_sliver: Option<bool>,
+        /// Optional explicit visibility override for the right-drawer Tickets tab.
+        tickets: Option<bool>,
+        /// Optional explicit visibility override for the right-drawer Artifacts tab.
+        artifact: Option<bool>,
+    },
+    /// Switches the active color theme preset and/or applies hex color token overrides.
+    SetTheme {
+        /// Optional built-in theme preset applied before token overrides.
+        preset: Option<ThemePreset>,
+        /// Optional per-token hex color overrides layered onto the resolved theme.
+        overrides: ThemeOverrides,
+    },
+    /// Reads the live Keep Alive status, clamshell classification, lid-safe remote summary, popover state, and probe error.
+    GetKeepAliveStatus,
+    /// Toggles the unprivileged macOS Keep Alive idle-sleep assertion on or off and refreshes power telemetry.
+    ToggleKeepAlive,
+    /// Opens, closes, or toggles the Keep Alive clamshell status popover.
+    SetKeepAlivePopover {
+        /// Popover transition (`open`, `close`, or `toggle`).
+        action: PopoverAction,
+    },
+    /// Sets or clears a Session's Buddy species or custom RGBA sprite.
+    SetBuddySprite {
+        /// Target Session whose Buddy sprite is updated.
+        session_id: SessionId,
+        /// Validated species, custom RGBA bitmap, or clear directive.
+        sprite: BuddySpriteCommand,
+    },
+    /// Sets or clears the short text note displayed alongside a Session's Buddy.
+    SetBuddyNote {
+        /// Target Session whose Buddy note is updated.
+        session_id: SessionId,
+        /// Non-empty note text to set, or `None` to clear the note.
+        note: Option<String>,
+    },
+    /// Lists open Sessions, optionally filtered by Host ID and/or lifecycle status.
+    ListSessions {
+        /// Optional Host ID filter.
+        host_id: Option<HostId>,
+        /// Optional lifecycle status filter.
+        status: Option<SessionStatus>,
+    },
+    /// Returns full metadata and status for a single Session by ID.
+    GetSessionStatus {
+        /// Target Session ID to query.
+        session_id: SessionId,
+    },
+    /// Focuses a Session by stable ID or 1-based Sidebar index, optionally foregrounding the app window.
+    FocusSession {
+        /// Session selector (`SessionId` or 1-based Sidebar `Index`).
+        target: FocusTarget,
+        /// Whether to bring the macOS OwO Mux window to the foreground (defaults to `true`).
+        activate: bool,
+    },
+    /// Cycles focus forward or backward in deterministic Sidebar order with wraparound.
+    CycleSession {
+        /// Wraparound direction (`Next` or `Prev`) in Sidebar order.
+        direction: CycleDirection,
+        /// Whether to bring the macOS OwO Mux window to the foreground (defaults to `true`).
+        activate: bool,
+    },
+    /// Jumps focus to the next `NeedsAttention` Session, returning `focused: false` when none need attention.
+    FocusNextAttention {
+        /// Whether to bring the macOS OwO Mux window to the foreground (defaults to `true`).
+        activate: bool,
+    },
+    /// Raises the macOS OwO Mux window to the foreground and focuses the active terminal pane.
+    Activate,
+    /// Lists cached Tickets, optionally filtered by state (`frontier`/`active`/`blocked`/`closed`) and/or repository slug.
+    ListTickets {
+        /// Optional Ticket state filter.
+        state: Option<TicketState>,
+        /// Optional `owner/repo` filter.
+        repository: Option<RepoSlug>,
+    },
+    /// Switches the Tickets Panel filter (`all`, `current-repo`, `frontier`, `active`, or `blocked`).
+    SetTicketFilter {
+        /// Target Tickets Panel filter mode.
+        filter: TicketFilter,
+    },
+    /// Focuses the live Session linked to `ticket_id`, optionally bringing the app window to the foreground.
+    FocusTicket {
+        /// Canonical Ticket ID (`owner/repo#number`) linked to an active Session.
+        ticket_id: TicketId,
+        /// Whether to bring the macOS OwO Mux window to the foreground (defaults to `true`).
+        activate: bool,
+    },
+    /// Opens the pre-filled worktree Dispatch launcher for `ticket_id` inside the Tickets Panel.
+    OpenTicketLauncher {
+        /// Canonical Ticket ID (`owner/repo#number`) to load into the Dispatch launcher.
+        ticket_id: TicketId,
+    },
+    /// Selects the target Host inside the open Dispatch launcher and recomputes its worktree preview.
+    SelectLauncherHost {
+        /// Registered Host ID to target in the Dispatch launcher.
+        host_id: HostId,
+    },
+    /// Selects the coding-agent CLI command inside the open Dispatch launcher and recomputes its worktree preview.
+    SelectLauncherAgent {
+        /// Validated coding-agent CLI command (`agy`, `claude`, `codex`, etc.).
+        agent: String,
+    },
+    /// Confirms and launches the currently open Dispatch launcher, preparing a git worktree and linked Session.
+    ConfirmTicketLauncher,
+    /// Closes the currently open Dispatch launcher and cancels any pending worktree launch.
+    CancelTicketLauncher,
+    /// Spawns a new local or remote SSH Session and focuses it.
+    CreateSession {
+        /// Optional target Host ID; `None` defaults to the local Host.
+        host_id: Option<HostId>,
+        /// Optional custom display title for the new Session.
+        title: Option<String>,
+        /// Optional initial working directory on the target Host.
+        working_directory: Option<String>,
+        /// Optional executable path to run instead of the default login shell.
+        program: Option<String>,
+        /// Command-line arguments forwarded to `program` or the login shell.
+        args: Vec<String>,
+        /// Whether to bring the macOS OwO Mux window to the foreground (defaults to `true`).
+        activate: bool,
+    },
+    /// Closes the specified Session (or the currently active Session when `session_id` is `None`).
+    CloseSession {
+        /// Target Session ID to close, or `None` to close the currently active Session.
+        session_id: Option<SessionId>,
+    },
+    /// Dispatches an open Ticket into a fresh git worktree Session on the chosen Host.
+    DispatchTicket {
+        /// Target Ticket ID (`owner/repo#number`) to dispatch.
+        ticket_id: TicketId,
+        /// Optional target Host ID; `None` uses the Ticket's default Host.
+        host_id: Option<HostId>,
+        /// Optional coding-agent CLI name (`agy`, `claude`, `codex`) to launch in the worktree.
+        agent: Option<String>,
+    },
+    /// Sends text, validated special/control keys, and/or Enter to a target or active Session PTY.
+    SendKeys {
+        /// Target Session ID, or `None` to send to the currently active Session.
+        session_id: Option<SessionId>,
+        /// Raw text written to the Session PTY (optionally wrapped in bracketed paste).
+        text: String,
+        /// Validated special/control key names sent after `text` and before `enter`.
+        keys: Vec<String>,
+        /// When `true`, appends a carriage return (`\r`) after `text` and `keys`.
+        enter: bool,
+        /// When `true`, encodes `text` using DECSET 2004 bracketed paste framing when enabled.
+        bracketed_paste: bool,
+    },
+    /// Reads the visible viewport text and terminal grid dimensions for a target or active Session.
+    ReadTerminal {
+        /// Target Session ID, or `None` to read the currently active Session's visible viewport.
+        session_id: Option<SessionId>,
+    },
+    /// Cleanly quits the running OwO Mux desktop application and unlinks `control.sock`.
+    Quit,
+}
+
+impl ControlCommand {
+    /// Returns the capability tier required to execute this command.
+    pub const fn tier(&self) -> CapabilityTier {
+        match self {
+            Self::GetState
+            | Self::GetSettings
+            | Self::ListPanels
+            | Self::GetKeepAliveStatus
+            | Self::ListSessions { .. }
+            | Self::GetSessionStatus { .. }
+            | Self::FocusSession { .. }
+            | Self::CycleSession { .. }
+            | Self::FocusNextAttention { .. }
+            | Self::Activate
+            | Self::ListTickets { .. }
+            | Self::FocusTicket { .. } => CapabilityTier::Read,
+            Self::UpdateSettings {
+                dangerously_skip_permissions: Some(_),
+                ..
+            } => CapabilityTier::Orchestrate,
+            Self::UpdateSettings {
+                dangerously_skip_permissions: None,
+                ..
+            }
+            | Self::SendToast { .. }
+            | Self::DismissToasts { .. }
+            | Self::NavigateUi { .. }
+            | Self::TogglePanel { .. }
+            | Self::ResetLayout
+            | Self::OpenArtifact { .. }
+            | Self::CloseArtifact
+            | Self::RegisterWasmPanel { .. }
+            | Self::ReloadPanel { .. }
+            | Self::SetLayout { .. }
+            | Self::SetTheme { .. }
+            | Self::ToggleKeepAlive
+            | Self::SetKeepAlivePopover { .. }
+            | Self::SetTicketFilter { .. }
+            | Self::SetBuddySprite { .. }
+            | Self::SetBuddyNote { .. } => CapabilityTier::Customize,
+            Self::CreateSession { .. }
+            | Self::CloseSession { .. }
+            | Self::DispatchTicket { .. }
+            | Self::OpenTicketLauncher { .. }
+            | Self::SelectLauncherHost { .. }
+            | Self::SelectLauncherAgent { .. }
+            | Self::ConfirmTicketLauncher
+            | Self::CancelTicketLauncher
+            | Self::SendKeys { .. }
+            | Self::ReadTerminal { .. }
+            | Self::CaptureScreenshot { .. }
+            | Self::Quit => CapabilityTier::Orchestrate,
+        }
+    }
+
+    /// Returns the canonical MCP tool name for this command.
+    pub const fn tool_name(&self) -> &'static str {
+        match self {
+            Self::GetState => "get_state",
+            Self::GetSettings => "get_settings",
+            Self::UpdateSettings { .. } => "update_settings",
+            Self::SendToast { .. } => "send_toast",
+            Self::DismissToasts { .. } => "dismiss_toasts",
+            Self::NavigateUi { .. } => "navigate_ui",
+            Self::CaptureScreenshot { .. } => "capture_screenshot",
+            Self::ListPanels => "list_panels",
+            Self::TogglePanel { .. } => "toggle_panel",
+            Self::ResetLayout => "reset_layout",
+            Self::OpenArtifact { .. } => "open_artifact",
+            Self::CloseArtifact => "close_artifact",
+            Self::RegisterWasmPanel { .. } => "register_wasm_panel",
+            Self::ReloadPanel { .. } => "reload_panel",
+            Self::SetLayout { .. } => "set_layout",
+            Self::SetTheme { .. } => "set_theme",
+            Self::GetKeepAliveStatus => "get_keep_alive_status",
+            Self::ToggleKeepAlive => "toggle_keep_alive",
+            Self::SetKeepAlivePopover { .. } => "set_keep_alive_popover",
+            Self::SetBuddySprite { .. } => "set_buddy_sprite",
+            Self::SetBuddyNote { .. } => "set_buddy_note",
+            Self::ListSessions { .. } => "list_sessions",
+            Self::GetSessionStatus { .. } => "get_session_status",
+            Self::FocusSession { .. } => "focus_session",
+            Self::CycleSession { .. } => "cycle_session",
+            Self::FocusNextAttention { .. } => "focus_next_attention",
+            Self::Activate => "activate",
+            Self::ListTickets { .. } => "list_tickets",
+            Self::SetTicketFilter { .. } => "set_ticket_filter",
+            Self::FocusTicket { .. } => "focus_ticket",
+            Self::OpenTicketLauncher { .. } => "open_ticket_launcher",
+            Self::SelectLauncherHost { .. } => "select_launcher_host",
+            Self::SelectLauncherAgent { .. } => "select_launcher_agent",
+            Self::ConfirmTicketLauncher => "confirm_ticket_launcher",
+            Self::CancelTicketLauncher => "cancel_ticket_launcher",
+            Self::CreateSession { .. } => "create_session",
+            Self::CloseSession { .. } => "close_session",
+            Self::DispatchTicket { .. } => "dispatch_ticket",
+            Self::SendKeys { .. } => "send_keys",
+            Self::ReadTerminal { .. } => "read_terminal",
+            Self::Quit => "quit",
+        }
+    }
+
+    /// Validates an MCP tool name and JSON arguments into a typed `ControlCommand` (`PROG-064`).
+    pub fn from_tool_call(name: &str, arguments: &JsonValue) -> Result<Self, ControlError> {
+        let empty = BTreeMap::new();
+        let args = match arguments {
+            JsonValue::Null => &empty,
+            JsonValue::Object(map) => map,
+            _ => {
+                return Err(ControlError::InvalidParams {
+                    tool: name.into(),
+                    message: "arguments must be a JSON object".into(),
+                });
+            }
+        };
+
+        match name {
+            "get_state" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::GetState)
+            }
+            "get_settings" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::GetSettings)
+            }
+            "update_settings" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &[
+                        "theme_preset",
+                        "attention_color",
+                        "icon_pack",
+                        "apply_to_all",
+                        "show_inline_buddies",
+                        "default_sidebar_mode",
+                        "terminal_font_size_px",
+                        "ambient_visible",
+                        "ambient_preset",
+                        "dangerously_skip_permissions",
+                        "confirm_close_session",
+                        "keep_alive_enabled",
+                        "toast_enabled",
+                        "bell_enabled",
+                        "auto_dismiss",
+                        "auto_dismiss_secs",
+                        "notify_on_attention",
+                        "notify_on_error",
+                        "notify_on_info",
+                        "toast_info_color",
+                        "toast_attention_color",
+                        "toast_error_color",
+                        "toast_success_color",
+                    ],
+                )?;
+                let theme_preset = optional_non_empty_string(name, args, "theme_preset")?
+                    .map(|raw| {
+                        ThemePreset::parse(&raw).map_err(|err| ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        })
+                    })
+                    .transpose()?;
+                let attention_color = match args.get("attention_color") {
+                    None => None,
+                    Some(JsonValue::Null) => Some(AttentionColorUpdate::Default),
+                    Some(JsonValue::String(raw)) => Some(parse_attention_color_spec(name, raw)?),
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message:
+                                "`attention_color` must be a #RRGGBB/swatch/default string or null"
+                                    .into(),
+                        });
+                    }
+                };
+                let icon_pack = optional_non_empty_string(name, args, "icon_pack")?
+                    .map(|raw| {
+                        IconPackId::parse(&raw).map_err(|err| ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        })
+                    })
+                    .transpose()?;
+                let apply_to_all = optional_bool(name, args, "apply_to_all")?.unwrap_or(false);
+                let show_inline_buddies = optional_bool(name, args, "show_inline_buddies")?;
+                let default_sidebar_mode =
+                    optional_non_empty_string(name, args, "default_sidebar_mode")?
+                        .map(|raw| parse_default_sidebar_mode_arg(name, &raw))
+                        .transpose()?;
+                let terminal_font_size_px = match args.get("terminal_font_size_px") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Integer(num)) => {
+                        Some(parse_terminal_font_size_f64(name, *num as f64)?)
+                    }
+                    Some(JsonValue::Float(num)) => Some(parse_terminal_font_size_f64(name, *num)?),
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`terminal_font_size_px` must be a number in 9..=28".into(),
+                        });
+                    }
+                };
+                let ambient_visible = optional_bool(name, args, "ambient_visible")?;
+                let ambient_preset = optional_non_empty_string(name, args, "ambient_preset")?
+                    .map(|raw| parse_ambient_preset_arg(name, &raw))
+                    .transpose()?;
+                let dangerously_skip_permissions =
+                    optional_bool(name, args, "dangerously_skip_permissions")?;
+                let confirm_close_session = optional_bool(name, args, "confirm_close_session")?;
+                let keep_alive_enabled = optional_bool(name, args, "keep_alive_enabled")?;
+                let toast_enabled = optional_bool(name, args, "toast_enabled")?;
+                let bell_enabled = optional_bool(name, args, "bell_enabled")?;
+                let auto_dismiss = optional_bool(name, args, "auto_dismiss")?;
+                let auto_dismiss_secs = match args.get("auto_dismiss_secs") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Integer(num)) => {
+                        Some(parse_toast_auto_dismiss_secs_f64(name, *num as f64)?)
+                    }
+                    Some(JsonValue::Float(num)) => {
+                        Some(parse_toast_auto_dismiss_secs_f64(name, *num)?)
+                    }
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`auto_dismiss_secs` must be a number in 2..=60".into(),
+                        });
+                    }
+                };
+                let notify_on_attention = optional_bool(name, args, "notify_on_attention")?;
+                let notify_on_error = optional_bool(name, args, "notify_on_error")?;
+                let notify_on_info = optional_bool(name, args, "notify_on_info")?;
+                let toast_info_color = optional_color_update(name, args, "toast_info_color")?;
+                let toast_attention_color =
+                    optional_color_update(name, args, "toast_attention_color")?;
+                let toast_error_color = optional_color_update(name, args, "toast_error_color")?;
+                let toast_success_color = optional_color_update(name, args, "toast_success_color")?;
+                let notifications = NotificationSettingsUpdate {
+                    toast_enabled,
+                    bell_enabled,
+                    auto_dismiss,
+                    auto_dismiss_secs,
+                    notify_on_attention,
+                    notify_on_error,
+                    notify_on_info,
+                    toast_info_color,
+                    toast_attention_color,
+                    toast_error_color,
+                    toast_success_color,
+                };
+
+                if theme_preset.is_none()
+                    && attention_color.is_none()
+                    && icon_pack.is_none()
+                    && !apply_to_all
+                    && show_inline_buddies.is_none()
+                    && default_sidebar_mode.is_none()
+                    && terminal_font_size_px.is_none()
+                    && ambient_visible.is_none()
+                    && ambient_preset.is_none()
+                    && dangerously_skip_permissions.is_none()
+                    && confirm_close_session.is_none()
+                    && keep_alive_enabled.is_none()
+                    && notifications.is_empty()
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "specify at least one setting field to update".into(),
+                    });
+                }
+
+                Ok(Self::UpdateSettings {
+                    theme_preset,
+                    attention_color,
+                    icon_pack,
+                    apply_to_all,
+                    show_inline_buddies,
+                    default_sidebar_mode,
+                    terminal_font_size_px,
+                    ambient_visible,
+                    ambient_preset,
+                    dangerously_skip_permissions,
+                    confirm_close_session,
+                    keep_alive_enabled,
+                    notifications,
+                })
+            }
+            "send_toast" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &[
+                        "kind",
+                        "title",
+                        "body",
+                        "session_id",
+                        "action",
+                        "action_label",
+                    ],
+                )?;
+                let kind = optional_non_empty_string(name, args, "kind")?
+                    .map(|raw| ToastKind::parse(name, &raw))
+                    .transpose()?
+                    .unwrap_or(ToastKind::Info);
+                let title = require_non_empty_string(name, args, "title")?;
+                if title.chars().count() > MAX_TOAST_TITLE_CHARS {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: format!(
+                            "`title` exceeds maximum length of {MAX_TOAST_TITLE_CHARS} characters"
+                        ),
+                    });
+                }
+                let body = optional_non_empty_string(name, args, "body")?;
+                if let Some(text) = &body
+                    && text.chars().count() > MAX_TOAST_BODY_CHARS
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: format!(
+                            "`body` exceeds maximum length of {MAX_TOAST_BODY_CHARS} characters"
+                        ),
+                    });
+                }
+                let session_id = optional_session_id(name, args)?;
+                let action = optional_non_empty_string(name, args, "action")?
+                    .map(|raw| parse_toast_action_arg(name, &raw))
+                    .transpose()?;
+                let action_label = optional_non_empty_string(name, args, "action_label")?;
+                if let Some(label) = &action_label {
+                    if action.is_none() {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`action_label` requires `action` to be specified".into(),
+                        });
+                    }
+                    if label.chars().count() > MAX_TOAST_ACTION_LABEL_CHARS {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: format!(
+                                "`action_label` exceeds maximum length of {MAX_TOAST_ACTION_LABEL_CHARS} characters"
+                            ),
+                        });
+                    }
+                }
+                Ok(Self::SendToast {
+                    kind,
+                    title,
+                    body,
+                    session_id,
+                    action,
+                    action_label,
+                })
+            }
+            "dismiss_toasts" => {
+                reject_unknown_keys(name, args, &["toast_id"])?;
+                let toast_id = match args.get("toast_id") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Integer(num)) if *num > 0 => Some(ToastId::new(*num as u64)),
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`toast_id` must be a positive integer or null".into(),
+                        });
+                    }
+                };
+                Ok(Self::DismissToasts { toast_id })
+            }
+            "navigate_ui" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &["target", "action", "ticket_id", "query", "session_id"],
+                )?;
+                let raw_target = require_non_empty_string(name, args, "target")?;
+                let raw_action = require_non_empty_string(name, args, "action")?;
+                let normalized_target = raw_target.to_ascii_lowercase().replace('-', "_");
+                let normalized_action = raw_action.to_ascii_lowercase();
+                let has_ticket_id =
+                    matches!(args.get("ticket_id"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_query =
+                    matches!(args.get("query"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_session_id =
+                    matches!(args.get("session_id"), Some(v) if !matches!(v, JsonValue::Null));
+
+                let parse_open_close = |action: &str| -> Result<bool, ControlError> {
+                    match action {
+                        "open" => Ok(true),
+                        "close" => Ok(false),
+                        _ => Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: format!(
+                                "invalid action `{raw_action}` for `{normalized_target}` (expected `open` or `close`)"
+                            ),
+                        }),
+                    }
+                };
+
+                let target = match normalized_target.as_str() {
+                    "settings" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`settings` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                            });
+                        }
+                        UiNavigationTarget::Settings {
+                            open: parse_open_close(&normalized_action)?,
+                        }
+                    }
+                    "kanban" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message:
+                                    "`kanban` does not accept `ticket_id`, `query`, or `session_id`"
+                                        .into(),
+                            });
+                        }
+                        UiNavigationTarget::Kanban {
+                            open: parse_open_close(&normalized_action)?,
+                        }
+                    }
+                    "ticket_detail" => {
+                        if has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`ticket_detail` does not accept `query` or `session_id`"
+                                    .into(),
+                            });
+                        }
+                        let open = parse_open_close(&normalized_action)?;
+                        let ticket_id = if open {
+                            Some(TicketId::new(require_non_empty_string(
+                                name,
+                                args,
+                                "ticket_id",
+                            )?))
+                        } else {
+                            if has_ticket_id {
+                                return Err(ControlError::InvalidParams {
+                                    tool: name.into(),
+                                    message:
+                                        "`ticket_id` is only valid when opening `ticket_detail`"
+                                            .into(),
+                                });
+                            }
+                            None
+                        };
+                        UiNavigationTarget::TicketDetail { open, ticket_id }
+                    }
+                    "command_palette" => {
+                        if has_ticket_id || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message:
+                                    "`command_palette` does not accept `ticket_id` or `session_id`"
+                                        .into(),
+                            });
+                        }
+                        let open = parse_open_close(&normalized_action)?;
+                        let query = if open {
+                            match args.get("query") {
+                                None | Some(JsonValue::Null) => None,
+                                Some(JsonValue::String(text)) => Some(text.clone()),
+                                Some(_) => {
+                                    return Err(ControlError::InvalidParams {
+                                        tool: name.into(),
+                                        message: "field `query` must be a string".into(),
+                                    });
+                                }
+                            }
+                        } else {
+                            if has_query {
+                                return Err(ControlError::InvalidParams {
+                                    tool: name.into(),
+                                    message: "`query` is only valid when opening `command_palette`"
+                                        .into(),
+                                });
+                            }
+                            None
+                        };
+                        UiNavigationTarget::CommandPalette { open, query }
+                    }
+                    "icon_picker" => {
+                        if has_ticket_id || has_query {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`icon_picker` does not accept `ticket_id` or `query`"
+                                    .into(),
+                            });
+                        }
+                        let open = parse_open_close(&normalized_action)?;
+                        let session_id = if open {
+                            optional_session_id(name, args)?
+                        } else {
+                            if has_session_id {
+                                return Err(ControlError::InvalidParams {
+                                    tool: name.into(),
+                                    message:
+                                        "`session_id` is only valid when opening `icon_picker`"
+                                            .into(),
+                                });
+                            }
+                            None
+                        };
+                        UiNavigationTarget::IconPicker { open, session_id }
+                    }
+                    "ambient_picker" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`ambient_picker` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                            });
+                        }
+                        UiNavigationTarget::AmbientPicker {
+                            open: parse_open_close(&normalized_action)?,
+                        }
+                    }
+                    "system_monitor" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`system_monitor` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                            });
+                        }
+                        UiNavigationTarget::SystemMonitor {
+                            open: parse_open_close(&normalized_action)?,
+                        }
+                    }
+                    "sidebar_mode" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`sidebar_mode` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                            });
+                        }
+                        UiNavigationTarget::SidebarMode(parse_sidebar_mode_arg(
+                            name,
+                            &normalized_action,
+                        )?)
+                    }
+                    "right_tab" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`right_tab` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                            });
+                        }
+                        UiNavigationTarget::RightTab(parse_right_drawer_tab_arg(
+                            name,
+                            &normalized_action,
+                        )?)
+                    }
+                    _ => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: format!(
+                                "unknown UI navigation target `{raw_target}` (expected settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, sidebar_mode, or right_tab)"
+                            ),
+                        });
+                    }
+                };
+                Ok(Self::NavigateUi { target })
+            }
+            "capture_screenshot" => {
+                reject_unknown_keys(name, args, &["window", "open", "output"])?;
+                let window = optional_non_empty_string(name, args, "window")?
+                    .map(|raw| ScreenshotWindow::parse(name, &raw))
+                    .transpose()?
+                    .unwrap_or(ScreenshotWindow::Main);
+                let open = optional_bool(name, args, "open")?.unwrap_or(false);
+                let output = optional_non_empty_string(name, args, "output")?;
+                Ok(Self::CaptureScreenshot {
+                    window,
+                    open,
+                    output,
+                })
+            }
+            "list_panels" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ListPanels)
+            }
+            "toggle_panel" => {
+                reject_unknown_keys(name, args, &["slot"])?;
+                let raw_slot = require_non_empty_string(name, args, "slot")?;
+                let slot = parse_panel_slot(name, &raw_slot)?;
+                Ok(Self::TogglePanel { slot })
+            }
+            "reset_layout" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ResetLayout)
+            }
+            "open_artifact" => {
+                reject_unknown_keys(name, args, &["target", "title"])?;
+                let target = require_non_empty_string(name, args, "target")?;
+                let title = optional_non_empty_string(name, args, "title")?;
+                Ok(Self::OpenArtifact { target, title })
+            }
+            "close_artifact" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::CloseArtifact)
+            }
+            "register_wasm_panel" => {
+                reject_unknown_keys(name, args, &["id", "path", "title", "open"])?;
+                let id = require_non_empty_string(name, args, "id")?;
+                validate_wasm_panel_id(&id)?;
+                let path = require_non_empty_string(name, args, "path")?;
+                let title = optional_non_empty_string(name, args, "title")?;
+                let open = optional_bool(name, args, "open")?.unwrap_or(true);
+                Ok(Self::RegisterWasmPanel {
+                    id,
+                    path,
+                    title,
+                    open,
+                })
+            }
+            "reload_panel" => {
+                reject_unknown_keys(name, args, &["panel_id"])?;
+                let panel_id = optional_non_empty_string(name, args, "panel_id")?;
+                Ok(Self::ReloadPanel { panel_id })
+            }
+            "set_layout" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &["preset", "sidebar", "buddies_sliver", "tickets", "artifact"],
+                )?;
+                let preset = optional_non_empty_string(name, args, "preset")?
+                    .map(|raw| LayoutPreset::parse(&raw))
+                    .transpose()?;
+                let sidebar = optional_bool(name, args, "sidebar")?;
+                let buddies_sliver = optional_bool(name, args, "buddies_sliver")?;
+                let tickets = optional_bool(name, args, "tickets")?;
+                let artifact = optional_bool(name, args, "artifact")?;
+                if preset.is_none()
+                    && sidebar.is_none()
+                    && buddies_sliver.is_none()
+                    && tickets.is_none()
+                    && artifact.is_none()
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "specify at least one of preset, sidebar, buddies_sliver, tickets, or artifact".into(),
+                    });
+                }
+                Ok(Self::SetLayout {
+                    preset,
+                    sidebar,
+                    buddies_sliver,
+                    tickets,
+                    artifact,
+                })
+            }
+            "set_theme" => {
+                reject_unknown_keys(name, args, &["preset", "overrides"])?;
+                let preset = optional_non_empty_string(name, args, "preset")?
+                    .map(|raw| ThemePreset::parse(&raw))
+                    .transpose()?;
+                let overrides = match args.get("overrides") {
+                    None | Some(JsonValue::Null) => ThemeOverrides::default(),
+                    Some(JsonValue::Object(map)) => ThemeOverrides::from_json_object(map)?,
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "overrides must be a JSON object mapping token names to #RRGGBB hex strings".into(),
+                        });
+                    }
+                };
+                if preset.is_none() && overrides.is_empty() {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "specify at least one of preset or overrides".into(),
+                    });
+                }
+                Ok(Self::SetTheme { preset, overrides })
+            }
+            "get_keep_alive_status" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::GetKeepAliveStatus)
+            }
+            "toggle_keep_alive" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ToggleKeepAlive)
+            }
+            "set_keep_alive_popover" => {
+                reject_unknown_keys(name, args, &["action"])?;
+                let raw_action = require_non_empty_string(name, args, "action")?;
+                let action = PopoverAction::parse(&raw_action)?;
+                Ok(Self::SetKeepAlivePopover { action })
+            }
+            "set_buddy_species" => {
+                reject_unknown_keys(name, args, &["session_id", "species"])?;
+                let session_id = require_session_id(name, args)?;
+                let species = require_buddy_species(name, args)?;
+                Ok(Self::SetBuddySprite {
+                    session_id,
+                    sprite: BuddySpriteCommand::Species(species),
+                })
+            }
+            "set_buddy_sprite" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &["session_id", "species", "icon", "custom_rgba", "clear"],
+                )?;
+                let session_id = require_session_id(name, args)?;
+                let has_species =
+                    matches!(args.get("species"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_icon = matches!(args.get("icon"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_custom =
+                    matches!(args.get("custom_rgba"), Some(v) if !matches!(v, JsonValue::Null));
+                let clear = optional_bool(name, args, "clear")?.unwrap_or(false);
+                let chosen = usize::from(has_species)
+                    + usize::from(has_icon)
+                    + usize::from(has_custom)
+                    + usize::from(clear);
+                if chosen != 1 {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message:
+                            "specify exactly one of `species`, `icon`, `custom_rgba`, or `clear: true`"
+                                .into(),
+                    });
+                }
+                let sprite = if clear {
+                    BuddySpriteCommand::Clear
+                } else if has_species {
+                    BuddySpriteCommand::Species(require_buddy_species(name, args)?)
+                } else if has_icon {
+                    BuddySpriteCommand::Icon(require_buddy_icon(name, args)?)
+                } else {
+                    let Some(custom_map) = args.get("custom_rgba").and_then(JsonValue::as_object)
+                    else {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message:
+                                "custom_rgba must be an object with width, height, and rgba_base64"
+                                    .into(),
+                        });
+                    };
+                    reject_unknown_keys(name, custom_map, &["width", "height", "rgba_base64"])?;
+                    let width = require_u32(name, custom_map, "width")?;
+                    let height = require_u32(name, custom_map, "height")?;
+                    let rgba_base64 = require_non_empty_string(name, custom_map, "rgba_base64")?;
+                    let rgba = decode_base64(&rgba_base64)?;
+                    // Validate dimensions and exact RGBA byte count before execution (`PROG-064`).
+                    let grid = CustomSpriteGrid::new(width, height, rgba).map_err(|err| {
+                        ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        }
+                    })?;
+                    BuddySpriteCommand::CustomRgba {
+                        width: grid.width(),
+                        height: grid.height(),
+                        rgba_base64,
+                        rgba: grid.rgba().to_vec(),
+                    }
+                };
+                Ok(Self::SetBuddySprite { session_id, sprite })
+            }
+            "set_buddy_note" => {
+                reject_unknown_keys(name, args, &["session_id", "note"])?;
+                let session_id = require_session_id(name, args)?;
+                let note = match args.get("note") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(text)) => {
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message:
+                                    "`note` cannot be empty or whitespace-only (pass null to clear)"
+                                        .into(),
+                            });
+                        }
+                        let char_count = trimmed.chars().count();
+                        if char_count > MAX_CUSTOM_NOTE_CHARS {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: format!(
+                                    "`note` length {char_count} exceeds maximum {MAX_CUSTOM_NOTE_CHARS} characters"
+                                ),
+                            });
+                        }
+                        Some(trimmed.to_string())
+                    }
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`note` must be a string or null".into(),
+                        });
+                    }
+                };
+                Ok(Self::SetBuddyNote { session_id, note })
+            }
+            "list_sessions" => {
+                reject_unknown_keys(name, args, &["host_id", "status"])?;
+                let host_id = optional_non_empty_string(name, args, "host_id")?.map(HostId::new);
+                let status = optional_non_empty_string(name, args, "status")?
+                    .map(|raw| parse_session_status(&raw))
+                    .transpose()?;
+                Ok(Self::ListSessions { host_id, status })
+            }
+            "get_session_status" => {
+                reject_unknown_keys(name, args, &["session_id"])?;
+                let session_id = require_session_id(name, args)?;
+                Ok(Self::GetSessionStatus { session_id })
+            }
+            "focus_session" => {
+                reject_unknown_keys(name, args, &["session_id", "index", "activate"])?;
+                let has_session_id =
+                    matches!(args.get("session_id"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_index =
+                    matches!(args.get("index"), Some(v) if !matches!(v, JsonValue::Null));
+                if has_session_id == has_index {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "specify exactly one of `session_id` or `index`".into(),
+                    });
+                }
+                let target = if has_session_id {
+                    FocusTarget::SessionId(require_session_id(name, args)?)
+                } else {
+                    FocusTarget::Index(require_one_based_index(name, args, "index")?)
+                };
+                let activate = optional_bool(name, args, "activate")?.unwrap_or(true);
+                Ok(Self::FocusSession { target, activate })
+            }
+            "cycle_session" => {
+                reject_unknown_keys(name, args, &["direction", "activate"])?;
+                let raw_direction = require_non_empty_string(name, args, "direction")?;
+                let direction = CycleDirection::parse(&raw_direction)?;
+                let activate = optional_bool(name, args, "activate")?.unwrap_or(true);
+                Ok(Self::CycleSession {
+                    direction,
+                    activate,
+                })
+            }
+            "focus_next_attention" => {
+                reject_unknown_keys(name, args, &["activate"])?;
+                let activate = optional_bool(name, args, "activate")?.unwrap_or(true);
+                Ok(Self::FocusNextAttention { activate })
+            }
+            "activate" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::Activate)
+            }
+            "list_tickets" => {
+                reject_unknown_keys(name, args, &["state", "repository"])?;
+                let state = optional_non_empty_string(name, args, "state")?
+                    .map(|raw| parse_ticket_state(&raw))
+                    .transpose()?;
+                let repository = optional_non_empty_string(name, args, "repository")?
+                    .map(|raw| {
+                        RepoSlug::parse(&raw).map_err(|err| ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        })
+                    })
+                    .transpose()?;
+                Ok(Self::ListTickets { state, repository })
+            }
+            "set_ticket_filter" => {
+                reject_unknown_keys(name, args, &["filter"])?;
+                let raw_filter = require_non_empty_string(name, args, "filter")?;
+                let filter = parse_ticket_filter(name, &raw_filter)?;
+                Ok(Self::SetTicketFilter { filter })
+            }
+            "focus_ticket" => {
+                reject_unknown_keys(name, args, &["ticket_id", "activate"])?;
+                let ticket_id = TicketId::new(require_non_empty_string(name, args, "ticket_id")?);
+                let activate = optional_bool(name, args, "activate")?.unwrap_or(true);
+                Ok(Self::FocusTicket {
+                    ticket_id,
+                    activate,
+                })
+            }
+            "open_ticket_launcher" => {
+                reject_unknown_keys(name, args, &["ticket_id"])?;
+                let ticket_id = TicketId::new(require_non_empty_string(name, args, "ticket_id")?);
+                Ok(Self::OpenTicketLauncher { ticket_id })
+            }
+            "select_launcher_host" => {
+                reject_unknown_keys(name, args, &["host_id"])?;
+                let host_id = HostId::new(require_non_empty_string(name, args, "host_id")?);
+                Ok(Self::SelectLauncherHost { host_id })
+            }
+            "select_launcher_agent" => {
+                reject_unknown_keys(name, args, &["agent"])?;
+                let agent = require_non_empty_string(name, args, "agent")?;
+                if !is_valid_agent_command(&agent) {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: format!(
+                            "invalid agent command `{agent}` (must be a single non-empty command without whitespace or control characters)"
+                        ),
+                    });
+                }
+                Ok(Self::SelectLauncherAgent { agent })
+            }
+            "confirm_ticket_launcher" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ConfirmTicketLauncher)
+            }
+            "cancel_ticket_launcher" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::CancelTicketLauncher)
+            }
+            "create_session" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &[
+                        "host_id",
+                        "title",
+                        "working_directory",
+                        "program",
+                        "args",
+                        "activate",
+                    ],
+                )?;
+                let host_id = optional_non_empty_string(name, args, "host_id")?.map(HostId::new);
+                let title = optional_non_empty_string(name, args, "title")?;
+                let working_directory = optional_non_empty_string(name, args, "working_directory")?;
+                let program = optional_non_empty_string(name, args, "program")?;
+                let cmd_args = optional_string_array(name, args, "args")?;
+                let activate = optional_bool(name, args, "activate")?.unwrap_or(true);
+                Ok(Self::CreateSession {
+                    host_id,
+                    title,
+                    working_directory,
+                    program,
+                    args: cmd_args,
+                    activate,
+                })
+            }
+            "close_session" => {
+                reject_unknown_keys(name, args, &["session_id"])?;
+                let session_id = optional_session_id(name, args)?;
+                Ok(Self::CloseSession { session_id })
+            }
+            "dispatch_ticket" => {
+                reject_unknown_keys(name, args, &["ticket_id", "host_id", "agent"])?;
+                let ticket_id = TicketId::new(require_non_empty_string(name, args, "ticket_id")?);
+                let host_id = optional_non_empty_string(name, args, "host_id")?.map(HostId::new);
+                let agent = optional_non_empty_string(name, args, "agent")?;
+                Ok(Self::DispatchTicket {
+                    ticket_id,
+                    host_id,
+                    agent,
+                })
+            }
+            "send_keys" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &[
+                        "session_id",
+                        "text",
+                        "key",
+                        "keys",
+                        "enter",
+                        "bracketed_paste",
+                    ],
+                )?;
+                let session_id = optional_session_id(name, args)?;
+                let text = match args.get("text") {
+                    None | Some(JsonValue::Null) => String::new(),
+                    Some(JsonValue::String(value)) => value.clone(),
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "field `text` must be a string".into(),
+                        });
+                    }
+                };
+                if text.len() > MAX_SEND_KEYS_BYTES {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: format!(
+                            "`text` exceeds maximum {MAX_SEND_KEYS_BYTES} bytes ({})",
+                            text.len()
+                        ),
+                    });
+                }
+                let has_single_key =
+                    matches!(args.get("key"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_keys_array =
+                    matches!(args.get("keys"), Some(v) if !matches!(v, JsonValue::Null));
+                if has_single_key && has_keys_array {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "specify either `key` or `keys`, not both".into(),
+                    });
+                }
+                let raw_keys = if has_single_key {
+                    vec![require_non_empty_string(name, args, "key")?]
+                } else {
+                    optional_string_array(name, args, "keys")?
+                };
+                if raw_keys.len() > MAX_SEND_KEY_EVENTS {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: format!(
+                            "`keys` exceeds maximum {MAX_SEND_KEY_EVENTS} events ({})",
+                            raw_keys.len()
+                        ),
+                    });
+                }
+                let mut keys = Vec::with_capacity(raw_keys.len());
+                for raw_key in raw_keys {
+                    let _validated = parse_terminal_key_name(&raw_key)?;
+                    keys.push(raw_key.trim().to_ascii_lowercase());
+                }
+                let enter = optional_bool(name, args, "enter")?.unwrap_or(false);
+                if text.is_empty() && keys.is_empty() && !enter {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message:
+                            "specify non-empty `text`, at least one `key`/`keys`, or `enter: true`"
+                                .into(),
+                    });
+                }
+                let bracketed_paste =
+                    optional_bool(name, args, "bracketed_paste")?.unwrap_or(false);
+                Ok(Self::SendKeys {
+                    session_id,
+                    text,
+                    keys,
+                    enter,
+                    bracketed_paste,
+                })
+            }
+            "read_terminal" => {
+                reject_unknown_keys(name, args, &["session_id"])?;
+                let session_id = optional_session_id(name, args)?;
+                Ok(Self::ReadTerminal { session_id })
+            }
+            "quit" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::Quit)
+            }
+            _ => Err(ControlError::UnknownTool(name.to_string())),
+        }
+    }
+
+    /// Serializes this validated command back into JSON arguments for proxying over `control.sock`.
+    pub fn to_wire_params(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        match self {
+            Self::GetState
+            | Self::GetSettings
+            | Self::ListPanels
+            | Self::ResetLayout
+            | Self::CloseArtifact
+            | Self::GetKeepAliveStatus
+            | Self::ToggleKeepAlive
+            | Self::ConfirmTicketLauncher
+            | Self::CancelTicketLauncher => {}
+            Self::UpdateSettings {
+                theme_preset,
+                attention_color,
+                icon_pack,
+                apply_to_all,
+                show_inline_buddies,
+                default_sidebar_mode,
+                terminal_font_size_px,
+                ambient_visible,
+                ambient_preset,
+                dangerously_skip_permissions,
+                confirm_close_session,
+                keep_alive_enabled,
+                notifications,
+            } => {
+                if let Some(preset) = theme_preset {
+                    map.insert(
+                        "theme_preset".into(),
+                        JsonValue::String(preset.as_str().into()),
+                    );
+                }
+                if let Some(color) = attention_color {
+                    map.insert(
+                        "attention_color".into(),
+                        JsonValue::String(color.to_wire_string()),
+                    );
+                }
+                if let Some(pack) = icon_pack {
+                    map.insert("icon_pack".into(), JsonValue::String(pack.slug().into()));
+                }
+                if *apply_to_all {
+                    map.insert("apply_to_all".into(), JsonValue::Bool(true));
+                }
+                if let Some(show) = show_inline_buddies {
+                    map.insert("show_inline_buddies".into(), JsonValue::Bool(*show));
+                }
+                if let Some(mode) = default_sidebar_mode {
+                    map.insert(
+                        "default_sidebar_mode".into(),
+                        JsonValue::String(mode.slug().into()),
+                    );
+                }
+                if let Some(font_px) = terminal_font_size_px {
+                    map.insert(
+                        "terminal_font_size_px".into(),
+                        JsonValue::Integer(i64::from(*font_px)),
+                    );
+                }
+                if let Some(visible) = ambient_visible {
+                    map.insert("ambient_visible".into(), JsonValue::Bool(*visible));
+                }
+                if let Some(preset) = ambient_preset {
+                    map.insert(
+                        "ambient_preset".into(),
+                        JsonValue::String(preset.slug().into()),
+                    );
+                }
+                if let Some(skip_permissions) = dangerously_skip_permissions {
+                    map.insert(
+                        "dangerously_skip_permissions".into(),
+                        JsonValue::Bool(*skip_permissions),
+                    );
+                }
+                if let Some(confirm_close) = confirm_close_session {
+                    map.insert(
+                        "confirm_close_session".into(),
+                        JsonValue::Bool(*confirm_close),
+                    );
+                }
+                if let Some(keep_alive) = keep_alive_enabled {
+                    map.insert("keep_alive_enabled".into(), JsonValue::Bool(*keep_alive));
+                }
+                if let Some(enabled) = notifications.toast_enabled {
+                    map.insert("toast_enabled".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = notifications.bell_enabled {
+                    map.insert("bell_enabled".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = notifications.auto_dismiss {
+                    map.insert("auto_dismiss".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(secs) = notifications.auto_dismiss_secs {
+                    map.insert(
+                        "auto_dismiss_secs".into(),
+                        JsonValue::Integer(clamp_toast_auto_dismiss_secs(secs) as i64),
+                    );
+                }
+                if let Some(enabled) = notifications.notify_on_attention {
+                    map.insert("notify_on_attention".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = notifications.notify_on_error {
+                    map.insert("notify_on_error".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = notifications.notify_on_info {
+                    map.insert("notify_on_info".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(color) = notifications.toast_info_color {
+                    map.insert(
+                        "toast_info_color".into(),
+                        JsonValue::String(color.to_wire_string()),
+                    );
+                }
+                if let Some(color) = notifications.toast_attention_color {
+                    map.insert(
+                        "toast_attention_color".into(),
+                        JsonValue::String(color.to_wire_string()),
+                    );
+                }
+                if let Some(color) = notifications.toast_error_color {
+                    map.insert(
+                        "toast_error_color".into(),
+                        JsonValue::String(color.to_wire_string()),
+                    );
+                }
+                if let Some(color) = notifications.toast_success_color {
+                    map.insert(
+                        "toast_success_color".into(),
+                        JsonValue::String(color.to_wire_string()),
+                    );
+                }
+            }
+            Self::SendToast {
+                kind,
+                title,
+                body,
+                session_id,
+                action,
+                action_label,
+            } => {
+                map.insert("kind".into(), JsonValue::String(kind.as_str().into()));
+                map.insert("title".into(), JsonValue::String(title.clone()));
+                if let Some(body_text) = body {
+                    map.insert("body".into(), JsonValue::String(body_text.clone()));
+                }
+                if let Some(sid) = session_id {
+                    map.insert("session_id".into(), session_id_to_json(*sid));
+                }
+                if let Some(act) = action {
+                    map.insert("action".into(), JsonValue::String(act.as_str().into()));
+                }
+                if let Some(label) = action_label {
+                    map.insert("action_label".into(), JsonValue::String(label.clone()));
+                }
+            }
+            Self::DismissToasts { toast_id } => {
+                if let Some(id) = toast_id {
+                    map.insert(
+                        "toast_id".into(),
+                        JsonValue::Integer(id.as_u64().min(i64::MAX as u64) as i64),
+                    );
+                }
+            }
+            Self::NavigateUi { target } => {
+                map.insert(
+                    "target".into(),
+                    JsonValue::String(target.target_wire_name().into()),
+                );
+                map.insert(
+                    "action".into(),
+                    JsonValue::String(target.action_wire_name().into()),
+                );
+                match target {
+                    UiNavigationTarget::TicketDetail {
+                        ticket_id: Some(id),
+                        ..
+                    } => {
+                        map.insert("ticket_id".into(), JsonValue::String(id.as_str().into()));
+                    }
+                    UiNavigationTarget::CommandPalette {
+                        query: Some(text), ..
+                    } => {
+                        map.insert("query".into(), JsonValue::String(text.clone()));
+                    }
+                    UiNavigationTarget::IconPicker {
+                        session_id: Some(id),
+                        ..
+                    } => {
+                        map.insert("session_id".into(), session_id_to_json(*id));
+                    }
+                    _ => {}
+                }
+            }
+            Self::CaptureScreenshot {
+                window,
+                open,
+                output,
+            } => {
+                map.insert("window".into(), JsonValue::String(window.as_str().into()));
+                if *open {
+                    map.insert("open".into(), JsonValue::Bool(true));
+                }
+                if let Some(path) = output {
+                    map.insert("output".into(), JsonValue::String(path.clone()));
+                }
+            }
+            Self::TogglePanel { slot } => {
+                map.insert("slot".into(), JsonValue::String(slot.as_str().into()));
+            }
+            Self::SetKeepAlivePopover { action } => {
+                map.insert("action".into(), JsonValue::String(action.as_str().into()));
+            }
+            Self::SetTicketFilter { filter } => {
+                map.insert("filter".into(), JsonValue::String(filter.as_str().into()));
+            }
+            Self::FocusTicket {
+                ticket_id,
+                activate,
+            } => {
+                map.insert(
+                    "ticket_id".into(),
+                    JsonValue::String(ticket_id.as_str().to_string()),
+                );
+                if !*activate {
+                    map.insert("activate".into(), JsonValue::Bool(false));
+                }
+            }
+            Self::OpenTicketLauncher { ticket_id } => {
+                map.insert(
+                    "ticket_id".into(),
+                    JsonValue::String(ticket_id.as_str().to_string()),
+                );
+            }
+            Self::SelectLauncherHost { host_id } => {
+                map.insert("host_id".into(), JsonValue::String(host_id.to_string()));
+            }
+            Self::SelectLauncherAgent { agent } => {
+                map.insert("agent".into(), JsonValue::String(agent.clone()));
+            }
+            Self::OpenArtifact { target, title } => {
+                map.insert("target".into(), JsonValue::String(target.clone()));
+                if let Some(title) = title {
+                    map.insert("title".into(), JsonValue::String(title.clone()));
+                }
+            }
+            Self::RegisterWasmPanel {
+                id,
+                path,
+                title,
+                open,
+            } => {
+                map.insert("id".into(), JsonValue::String(id.clone()));
+                map.insert("path".into(), JsonValue::String(path.clone()));
+                if let Some(title) = title {
+                    map.insert("title".into(), JsonValue::String(title.clone()));
+                }
+                map.insert("open".into(), JsonValue::Bool(*open));
+            }
+            Self::ReloadPanel { panel_id } => {
+                if let Some(panel_id) = panel_id {
+                    map.insert("panel_id".into(), JsonValue::String(panel_id.clone()));
+                }
+            }
+            Self::SetLayout {
+                preset,
+                sidebar,
+                buddies_sliver,
+                tickets,
+                artifact,
+            } => {
+                if let Some(preset) = preset {
+                    map.insert("preset".into(), JsonValue::String(preset.as_str().into()));
+                }
+                if let Some(val) = sidebar {
+                    map.insert("sidebar".into(), JsonValue::Bool(*val));
+                }
+                if let Some(val) = buddies_sliver {
+                    map.insert("buddies_sliver".into(), JsonValue::Bool(*val));
+                }
+                if let Some(val) = tickets {
+                    map.insert("tickets".into(), JsonValue::Bool(*val));
+                }
+                if let Some(val) = artifact {
+                    map.insert("artifact".into(), JsonValue::Bool(*val));
+                }
+            }
+            Self::SetTheme { preset, overrides } => {
+                if let Some(preset) = preset {
+                    map.insert("preset".into(), JsonValue::String(preset.as_str().into()));
+                }
+                if !overrides.is_empty() {
+                    map.insert(
+                        "overrides".into(),
+                        JsonValue::Object(overrides.to_json_object()),
+                    );
+                }
+            }
+            Self::SetBuddySprite { session_id, sprite } => {
+                map.insert("session_id".into(), session_id_to_json(*session_id));
+                match sprite {
+                    BuddySpriteCommand::Species(species) => {
+                        map.insert("species".into(), JsonValue::String(species.slug().into()));
+                    }
+                    BuddySpriteCommand::Icon(icon) => {
+                        map.insert("icon".into(), JsonValue::String(icon.wire_id()));
+                    }
+                    BuddySpriteCommand::CustomRgba {
+                        width,
+                        height,
+                        rgba_base64,
+                        ..
+                    } => {
+                        let mut custom = BTreeMap::new();
+                        custom.insert("width".into(), JsonValue::Integer(i64::from(*width)));
+                        custom.insert("height".into(), JsonValue::Integer(i64::from(*height)));
+                        custom.insert("rgba_base64".into(), JsonValue::String(rgba_base64.clone()));
+                        map.insert("custom_rgba".into(), JsonValue::Object(custom));
+                    }
+                    BuddySpriteCommand::Clear => {
+                        map.insert("clear".into(), JsonValue::Bool(true));
+                    }
+                }
+            }
+            Self::SetBuddyNote { session_id, note } => {
+                map.insert("session_id".into(), session_id_to_json(*session_id));
+                match note {
+                    Some(text) => map.insert("note".into(), JsonValue::String(text.clone())),
+                    None => map.insert("note".into(), JsonValue::Null),
+                };
+            }
+            Self::ListSessions { host_id, status } => {
+                if let Some(host_id) = host_id {
+                    map.insert("host_id".into(), JsonValue::String(host_id.to_string()));
+                }
+                if let Some(status) = status {
+                    map.insert("status".into(), JsonValue::String(status.as_str().into()));
+                }
+            }
+            Self::GetSessionStatus { session_id } => {
+                map.insert("session_id".into(), session_id_to_json(*session_id));
+            }
+            Self::FocusSession { target, activate } => {
+                match target {
+                    FocusTarget::SessionId(session_id) => {
+                        map.insert("session_id".into(), session_id_to_json(*session_id));
+                    }
+                    FocusTarget::Index(index) => {
+                        let wire_idx = i64::try_from(*index).unwrap_or(i64::MAX);
+                        map.insert("index".into(), JsonValue::Integer(wire_idx));
+                    }
+                }
+                // Omit default `activate: true` on the wire so newer CLI clients remain compatible with older listeners.
+                if !*activate {
+                    map.insert("activate".into(), JsonValue::Bool(false));
+                }
+            }
+            Self::CycleSession {
+                direction,
+                activate,
+            } => {
+                map.insert(
+                    "direction".into(),
+                    JsonValue::String(direction.as_str().into()),
+                );
+                if !*activate {
+                    map.insert("activate".into(), JsonValue::Bool(false));
+                }
+            }
+            Self::FocusNextAttention { activate } => {
+                if !*activate {
+                    map.insert("activate".into(), JsonValue::Bool(false));
+                }
+            }
+            Self::Activate => {}
+            Self::ListTickets { state, repository } => {
+                if let Some(state) = state {
+                    map.insert("state".into(), JsonValue::String(state.as_str().into()));
+                }
+                if let Some(repo) = repository {
+                    map.insert("repository".into(), JsonValue::String(repo.full_name()));
+                }
+            }
+            Self::CreateSession {
+                host_id,
+                title,
+                working_directory,
+                program,
+                args,
+                activate,
+            } => {
+                if let Some(host_id) = host_id {
+                    map.insert("host_id".into(), JsonValue::String(host_id.to_string()));
+                }
+                if let Some(title) = title {
+                    map.insert("title".into(), JsonValue::String(title.clone()));
+                }
+                if let Some(dir) = working_directory {
+                    map.insert("working_directory".into(), JsonValue::String(dir.clone()));
+                }
+                if let Some(program) = program {
+                    map.insert("program".into(), JsonValue::String(program.clone()));
+                }
+                if !args.is_empty() {
+                    map.insert(
+                        "args".into(),
+                        JsonValue::Array(args.iter().cloned().map(JsonValue::String).collect()),
+                    );
+                }
+                // Omit default `activate: true` on the wire so newer CLI clients remain compatible with older listeners.
+                if !*activate {
+                    map.insert("activate".into(), JsonValue::Bool(false));
+                }
+            }
+            Self::CloseSession { session_id } => {
+                if let Some(session_id) = session_id {
+                    map.insert("session_id".into(), session_id_to_json(*session_id));
+                }
+            }
+            Self::DispatchTicket {
+                ticket_id,
+                host_id,
+                agent,
+            } => {
+                map.insert(
+                    "ticket_id".into(),
+                    JsonValue::String(ticket_id.as_str().to_string()),
+                );
+                if let Some(host_id) = host_id {
+                    map.insert("host_id".into(), JsonValue::String(host_id.to_string()));
+                }
+                if let Some(agent) = agent {
+                    map.insert("agent".into(), JsonValue::String(agent.clone()));
+                }
+            }
+            Self::SendKeys {
+                session_id,
+                text,
+                keys,
+                enter,
+                bracketed_paste,
+            } => {
+                if let Some(session_id) = session_id {
+                    map.insert("session_id".into(), session_id_to_json(*session_id));
+                }
+                if !text.is_empty() || keys.is_empty() {
+                    map.insert("text".into(), JsonValue::String(text.clone()));
+                }
+                if !keys.is_empty() {
+                    map.insert(
+                        "keys".into(),
+                        JsonValue::Array(keys.iter().cloned().map(JsonValue::String).collect()),
+                    );
+                }
+                map.insert("enter".into(), JsonValue::Bool(*enter));
+                map.insert("bracketed_paste".into(), JsonValue::Bool(*bracketed_paste));
+            }
+            Self::ReadTerminal { session_id } => {
+                if let Some(session_id) = session_id {
+                    map.insert("session_id".into(), session_id_to_json(*session_id));
+                }
+            }
+            Self::Quit => {}
+        }
+        JsonValue::Object(map)
+    }
+}
+
+/// Validates that a custom WASM Panel `id` does not shadow a built-in Panel and uses 1..=64 ASCII `[A-Za-z0-9_-]` chars (`RULE-027`).
+pub fn validate_wasm_panel_id(id: &str) -> Result<(), ControlError> {
+    let lower = id.to_ascii_lowercase();
+    if RESERVED_PANEL_IDS.contains(&lower.as_str()) {
+        return Err(ControlError::InvalidParams {
+            tool: "register_wasm_panel".into(),
+            message: format!("`id` `{id}` is reserved for a built-in Panel"),
+        });
+    }
+    if id.is_empty()
+        || id.len() > MAX_WASM_PANEL_ID_LEN
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(ControlError::InvalidParams {
+            tool: "register_wasm_panel".into(),
+            message: format!(
+                "`id` must be 1..={MAX_WASM_PANEL_ID_LEN} ASCII alphanumeric, '-', or '_' characters"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Rejects any argument key not listed in `allowed` with `ControlError::InvalidParams`.
+fn reject_unknown_keys(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    allowed: &[&str],
+) -> Result<(), ControlError> {
+    for key in args.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ControlError::InvalidParams {
+                tool: tool.into(),
+                message: format!("unknown parameter `{key}`"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Extracts and trims a required non-empty string field `key`, returning `InvalidParams` if absent, non-string, or blank.
+fn require_non_empty_string(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<String, ControlError> {
+    let Some(value) = args.get(key).and_then(JsonValue::as_str) else {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("missing required string field `{key}`"),
+        });
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` cannot be empty"),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Extracts an optional non-empty string field `key` (`None`/`null` -> `Ok(None)`), failing on blank or non-string values.
+fn optional_non_empty_string(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<String>, ControlError> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(ControlError::InvalidParams {
+                    tool: tool.into(),
+                    message: format!("field `{key}` cannot be empty"),
+                });
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be a string"),
+        }),
+    }
+}
+
+/// Extracts an optional boolean field `key` (`None`/`null` -> `Ok(None)`), failing with `InvalidParams` on other types.
+fn optional_bool(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<bool>, ControlError> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be a boolean"),
+        }),
+    }
+}
+
+/// Extracts an optional `#RRGGBB`/swatch/`"default"`/`null` color override field `key` (`RULE-027`).
+fn optional_color_update(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<AttentionColorUpdate>, ControlError> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(JsonValue::Null) => Ok(Some(AttentionColorUpdate::Default)),
+        Some(JsonValue::String(raw)) => Ok(Some(parse_attention_color_spec(tool, raw)?)),
+        Some(_) => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("`{key}` must be a #RRGGBB/swatch/default string or null"),
+        }),
+    }
+}
+
+/// Extracts an optional array-of-strings field `key` (`None`/`null` -> empty `Vec`), failing if any element is not a string.
+fn optional_string_array(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Vec<String>, ControlError> {
+    match args.get(key) {
+        None | Some(JsonValue::Null) => Ok(Vec::new()),
+        Some(JsonValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(ControlError::InvalidParams {
+                        tool: tool.into(),
+                        message: format!("every entry in `{key}` must be a string"),
+                    });
+                };
+                out.push(text.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be an array of strings"),
+        }),
+    }
+}
+
+/// Extracts a required unsigned 32-bit integer field `key`, returning `InvalidParams` if absent, negative, or above `u32::MAX`.
+fn require_u32(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<u32, ControlError> {
+    let Some(raw) = args.get(key).and_then(JsonValue::as_u64) else {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("missing required unsigned integer field `{key}`"),
+        });
+    };
+    u32::try_from(raw).map_err(|_| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: format!("field `{key}` exceeds u32 range"),
+    })
+}
+
+/// Extracts a required `session_id` accepting a positive integer or `"session-<n>"` / `"<n>"` string.
+fn require_session_id(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+) -> Result<SessionId, ControlError> {
+    let Some(value) = args.get("session_id") else {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: "missing required field `session_id`".into(),
+        });
+    };
+    parse_session_id_json_value(tool, value)
+}
+
+/// Extracts an optional `session_id` (`None`/`null` -> `Ok(None)`), failing on invalid non-null values.
+fn optional_session_id(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+) -> Result<Option<SessionId>, ControlError> {
+    match args.get("session_id") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(value) => parse_session_id_json_value(tool, value).map(Some),
+    }
+}
+
+/// Parses a string session identifier (`"<n>"` or `"session-<n>"`, ASCII digits only, `>= 1`) into a `SessionId` (`RULE-027`).
+pub fn parse_session_id_str(tool: &str, raw: &str) -> Result<SessionId, ControlError> {
+    let trimmed = raw.trim();
+    let numeric = trimmed.strip_prefix("session-").unwrap_or(trimmed);
+    let parsed = if !numeric.is_empty() && numeric.bytes().all(|byte| byte.is_ascii_digit()) {
+        numeric.parse::<u64>().ok().filter(|id| *id > 0)
+    } else {
+        None
+    };
+    let Some(raw_id) = parsed else {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: "`session_id` must be a positive integer or `session-<n>`".into(),
+        });
+    };
+    Ok(SessionId::new(raw_id))
+}
+
+/// Parses a JSON integer or `"session-<n>"` / `"<n>"` string into a validated `SessionId`.
+fn parse_session_id_json_value(tool: &str, value: &JsonValue) -> Result<SessionId, ControlError> {
+    match value {
+        JsonValue::Integer(num) if *num > 0 => {
+            u64::try_from(*num)
+                .map(SessionId::new)
+                .map_err(|_| ControlError::InvalidParams {
+                    tool: tool.into(),
+                    message: "`session_id` must be a positive integer or `session-<n>`".into(),
+                })
+        }
+        JsonValue::String(raw) => parse_session_id_str(tool, raw),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: "`session_id` must be a positive integer or `session-<n>`".into(),
+        }),
+    }
+}
+
+/// Parses a 1-based positive integer index string (`1..=i64::MAX`, ASCII digits only) (`RULE-027`).
+pub fn parse_one_based_index_str(tool: &str, raw: &str) -> Result<usize, ControlError> {
+    let trimmed = raw.trim();
+    let parsed_i64 = if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        trimmed.parse::<i64>().ok().filter(|idx| *idx >= 1)
+    } else {
+        None
+    };
+    let Some(valid_i64) = parsed_i64 else {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!(
+                "expected 1-based positive integer <= {}, got `{raw}`",
+                i64::MAX
+            ),
+        });
+    };
+    usize::try_from(valid_i64).map_err(|_| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: "index exceeds platform range".into(),
+    })
+}
+
+/// Extracts a required 1-based positive integer index field `key` (`1..=i64::MAX`).
+fn require_one_based_index(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<usize, ControlError> {
+    let Some(raw) = args.get(key).and_then(JsonValue::as_i64) else {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be a positive integer >= 1"),
+        });
+    };
+    if raw < 1 {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be >= 1"),
+        });
+    }
+    usize::try_from(raw).map_err(|_| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: format!("field `{key}` exceeds index range"),
+    })
+}
+
+/// Parses a `list_sessions` status filter string (`running`, `needs_attention`, `stopped`, or `error`), normalizing hyphens (`RULE-027`).
+pub fn parse_session_status(raw: &str) -> Result<SessionStatus, ControlError> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "running" => Ok(SessionStatus::Running),
+        "needs_attention" => Ok(SessionStatus::NeedsAttention),
+        "stopped" => Ok(SessionStatus::Stopped),
+        "error" => Ok(SessionStatus::Error),
+        _ => Err(ControlError::InvalidParams {
+            tool: "list_sessions".into(),
+            message: format!(
+                "unknown status `{raw}` (expected running, needs_attention, stopped, or error)"
+            ),
+        }),
+    }
+}
+
+/// Parses a `list_tickets` state filter string (`frontier`, `active`, `blocked`, or `closed`) (`RULE-027`).
+pub fn parse_ticket_state(raw: &str) -> Result<TicketState, ControlError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "frontier" => Ok(TicketState::Frontier),
+        "active" => Ok(TicketState::Active),
+        "blocked" => Ok(TicketState::Blocked),
+        "closed" => Ok(TicketState::Closed),
+        _ => Err(ControlError::InvalidParams {
+            tool: "list_tickets".into(),
+            message: format!(
+                "unknown ticket state `{raw}` (expected frontier, active, blocked, or closed)"
+            ),
+        }),
+    }
+}
+
+/// Converts a `SessionId` into a JSON integer (falling back to `"session-N"` if above `i64::MAX`).
+pub fn session_id_to_json(session_id: SessionId) -> JsonValue {
+    match i64::try_from(session_id.raw()) {
+        Ok(int_val) => JsonValue::Integer(int_val),
+        Err(_) => JsonValue::String(session_id.to_string()),
+    }
+}
+
+/// Wire identifier for an `ArtifactKind` returned in MCP JSON payloads.
+pub const fn artifact_kind_wire_name(kind: ArtifactKind) -> &'static str {
+    match kind {
+        ArtifactKind::LiveUrl => "live_url",
+        ArtifactKind::LocalHtmlFile => "local_html_file",
+        ArtifactKind::LocalHtmlDirectory => "local_html_directory",
+        ArtifactKind::WasmModuleDirectory => "wasm_module_directory",
+    }
+}
+
+/// Shared layout application helper used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+///
+/// Validates non-hideable panel overrides before applying any preset changes (`PROG-064`).
+pub fn apply_layout_to_runtime<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    preset: Option<LayoutPreset>,
+    sidebar: Option<bool>,
+    buddies_sliver: Option<bool>,
+    tickets: Option<bool>,
+    artifact: Option<bool>,
+) -> Result<JsonValue, ControlError> {
+    if let Some(visible) = sidebar {
+        runtime.set_panel_visible(PanelSlot::Sidebar, visible)?;
+    }
+    if let Some(layout_preset) = preset {
+        let (preset_sidebar, preset_buddies, preset_tickets, preset_artifact) =
+            layout_preset.panel_visibility();
+        runtime.set_panel_visible(PanelSlot::Sidebar, preset_sidebar)?;
+        runtime.set_panel_visible(PanelSlot::BuddiesSliver, preset_buddies)?;
+        runtime.set_panel_visible(PanelSlot::Tickets, preset_tickets)?;
+        runtime.set_panel_visible(PanelSlot::Artifact, preset_artifact)?;
+    }
+    if let Some(visible) = buddies_sliver {
+        runtime.set_panel_visible(PanelSlot::BuddiesSliver, visible)?;
+    }
+    if let Some(visible) = tickets {
+        runtime.set_panel_visible(PanelSlot::Tickets, visible)?;
+    }
+    if let Some(visible) = artifact {
+        runtime.set_panel_visible(PanelSlot::Artifact, visible)?;
+    }
+
+    Ok(serialize_layout_payload(runtime.controller()))
+}
+
+/// Shared handler for `ControlCommand::SetKeepAlivePopover` after removal of the Keep Alive popover UI (`RULE-027`).
+///
+/// Accepts idempotent `PopoverAction::Close` with `popover_open: false` and rejects `Open` / `Toggle`.
+pub fn handle_removed_keep_alive_popover(
+    action: PopoverAction,
+    summary: &KeepAliveSummary,
+    error: Option<&str>,
+) -> Result<JsonValue, ControlError> {
+    match action {
+        PopoverAction::Close => Ok(serialize_keep_alive_payload(summary, false, error)),
+        PopoverAction::Open | PopoverAction::Toggle => Err(ControlError::ExecutionFailed(
+            "Keep Alive popover UI has been removed; lid-safe Keep Alive is always on by default"
+                .into(),
+        )),
+    }
+}
+
+/// Derives the active named `LayoutPreset` from current panel visibilities, or `None` when custom.
+pub fn detect_layout_preset(controller: &CockpitController) -> Option<LayoutPreset> {
+    let current = (
+        controller.is_panel_visible(PanelSlot::Sidebar),
+        controller.is_panel_visible(PanelSlot::BuddiesSliver),
+        controller.is_panel_visible(PanelSlot::Tickets),
+        controller.is_panel_visible(PanelSlot::Artifact),
+    );
+    if current == LayoutPreset::Default.panel_visibility() {
+        Some(LayoutPreset::Default)
+    } else if current == LayoutPreset::Focus.panel_visibility() {
+        Some(LayoutPreset::Focus)
+    } else if current == LayoutPreset::Review.panel_visibility() {
+        Some(LayoutPreset::Review)
+    } else {
+        None
+    }
+}
+
+/// Wire identifier for a `RightDrawerTab` (`"tickets"` or `"artifact"`).
+const fn right_drawer_tab_wire_name(tab: RightDrawerTab) -> &'static str {
+    match tab {
+        RightDrawerTab::Tickets => "tickets",
+        RightDrawerTab::Artifact => "artifact",
+    }
+}
+
+/// Shared serializer for cockpit layout visibility and preset metadata (`RULE-027`).
+pub fn serialize_layout_payload(controller: &CockpitController) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert(
+        "preset".into(),
+        JsonValue::String(
+            detect_layout_preset(controller)
+                .map_or("custom", LayoutPreset::as_str)
+                .into(),
+        ),
+    );
+    out.insert(
+        "sidebar".into(),
+        JsonValue::Bool(controller.is_panel_visible(PanelSlot::Sidebar)),
+    );
+    out.insert(
+        "buddies_sliver".into(),
+        JsonValue::Bool(controller.is_panel_visible(PanelSlot::BuddiesSliver)),
+    );
+    out.insert(
+        "terminal".into(),
+        JsonValue::Bool(controller.is_panel_visible(PanelSlot::Terminal)),
+    );
+    out.insert(
+        "tickets".into(),
+        JsonValue::Bool(controller.is_panel_visible(PanelSlot::Tickets)),
+    );
+    out.insert(
+        "artifact".into(),
+        JsonValue::Bool(controller.is_panel_visible(PanelSlot::Artifact)),
+    );
+    out.insert(
+        "right_drawer_tab".into(),
+        match controller.active_right_drawer_tab() {
+            Some(tab) => JsonValue::String(right_drawer_tab_wire_name(tab).into()),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "last_right_drawer_tab".into(),
+        JsonValue::String(right_drawer_tab_wire_name(controller.last_right_drawer_tab()).into()),
+    );
+    JsonValue::Object(out)
+}
+
+/// Pure-Rust snapshot of the active Artifact / WASM Panel state serialized in `get_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ArtifactStateSnapshot {
+    /// Whether an active Artifact (URL, local HTML, or WASM) is currently loaded.
+    pub open: bool,
+    /// Whether the right-drawer Artifacts tab is currently visible.
+    pub panel_visible: bool,
+    /// Classification of the active Artifact, if any.
+    pub kind: Option<ArtifactKind>,
+    /// Display title of the active Artifact (custom title override or derived label), if any.
+    pub title: Option<String>,
+    /// Active URL currently loaded in `WKWebView` (remote or loopback), if any.
+    pub url: Option<String>,
+    /// Canonical root directory path for local/WASM Artifacts, if any.
+    pub root_dir: Option<String>,
+    /// Relative entry filename (such as `index.html`) for local/WASM Artifacts, if any.
+    pub entry_relative_path: Option<String>,
+    /// Monotonic hot-reload revision for local/WASM Artifacts, if any.
+    pub revision: Option<u64>,
+    /// Registered WASM Panel identifier currently loaded in the Artifact host, if any.
+    pub active_wasm_panel_id: Option<String>,
+    /// Latest user-visible Artifact error banner message, if any.
+    pub error: Option<String>,
+    /// Number of discovered chat artifacts tracked for the currently active Session.
+    pub active_session_discovered_count: usize,
+    /// Total number of discovered chat artifacts across all open Sessions.
+    pub total_discovered_count: usize,
+    /// Discovered chat artifacts across all open Sessions ordered newest-first.
+    pub discovered: Vec<DiscoveredArtifact>,
+}
+
+/// Pure-Rust snapshot of the Enter-to-go Ticket Dispatch launcher state serialized in `get_state` and launcher commands.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DispatchLauncherSnapshot {
+    /// Whether the Dispatch launcher is currently open.
+    pub open: bool,
+    /// Canonical Ticket ID loaded into the launcher, if open.
+    pub ticket_id: Option<TicketId>,
+    /// Human-readable title of the Ticket loaded into the launcher, if open.
+    pub ticket_title: Option<String>,
+    /// Currently selected target Host ID, if open.
+    pub host_id: Option<HostId>,
+    /// Currently selected coding-agent CLI command, if open.
+    pub agent: Option<String>,
+    /// Resolved repository checkout root path for the selected Host, if known.
+    pub repo_root: Option<String>,
+    /// Previewed git branch name (`owo/<n>-<slug>`), if preview succeeded.
+    pub branch: Option<String>,
+    /// Previewed git worktree path, if preview succeeded.
+    pub worktree_path: Option<String>,
+    /// Preview validation error blocking launch (for example missing `[repos]` path), if any.
+    pub preview_error: Option<String>,
+    /// `true` while background worktree creation is currently in flight.
+    pub launching: bool,
+    /// Latest runtime launch error displayed inside the launcher, if any.
+    pub error: Option<String>,
+}
+
+/// Pure-Rust snapshot of the Tickets Panel state serialized in `get_state` and `set_ticket_filter`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketsStateSnapshot {
+    /// Active Tickets Panel filter (`all`, `current-repo`, `frontier`, `active`, or `blocked`).
+    pub filter: TicketFilter,
+    /// Repository resolved for the active Session (used by `current-repo`), if any.
+    pub current_repo: Option<RepoSlug>,
+    /// Deduplicated watched and discovered repository slugs.
+    pub watched_repos: Vec<RepoSlug>,
+    /// Derived loading indicator while a sync, auto-fetch, or active-Session repo probe is running.
+    pub loading: bool,
+    /// `true` while a full `refresh_tickets` sweep is in flight.
+    pub refresh_in_flight: bool,
+    /// Current Ticket sync lifecycle phase (`Idle`, `DiscoveringRepos`, `SyncingRepos`, or `SyncingRepo`).
+    pub sync_phase: TicketSyncPhase,
+    /// Number of repositories completed in the active sync sweep (`0` when idle or discovering).
+    pub sync_completed: usize,
+    /// Total number of repositories or discovery targets in the active sync sweep (`0` when idle).
+    pub sync_total: usize,
+    /// Repository currently being fetched during a sync sweep or single-repo refresh, if any.
+    pub syncing_repo: Option<RepoSlug>,
+    /// Monotonic millisecond timestamp of the most recent completed Ticket sync, if any.
+    pub last_synced_at_ms: Option<u64>,
+    /// Persistent config parse error from `~/.config/owo/mux.toml`, if any.
+    pub config_error: Option<String>,
+    /// Transient error from `gh` sync or claim operations, if any.
+    pub status_error: Option<String>,
+    /// Visible open Tickets matching `filter` in panel order (Frontier, Active, Blocked).
+    pub visible_tickets: Vec<Ticket>,
+    /// Number of visible Frontier Tickets under `filter`.
+    pub frontier_count: usize,
+    /// Number of visible Active Tickets under `filter`.
+    pub active_count: usize,
+    /// Number of visible Blocked Tickets under `filter`.
+    pub blocked_count: usize,
+    /// Current state of the Enter-to-go Dispatch launcher.
+    pub dispatch_launcher: DispatchLauncherSnapshot,
+}
+
+/// Pure-Rust snapshot of all live `AppSettings` and ambient bar preferences serialized by `get_settings`, `update_settings`, and `get_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsStateSnapshot {
+    /// Active cockpit Theme Preset.
+    pub theme_preset: ThemePreset,
+    /// Optional explicit Needs-Attention `0xRRGGBB` override (`None` = active palette default).
+    pub attention_color: Option<u32>,
+    /// Effective resolved `status_attention` RGB color (`attention_color` or active preset default).
+    pub effective_attention_color: u32,
+    /// Active workspace-wide Buddy Icon Pack.
+    pub icon_pack: IconPackId,
+    /// Whether inline Sidebar Buddy sprites are currently visible.
+    pub show_inline_buddies: bool,
+    /// Persisted preferred Left Sessions Sidebar mode (`Expanded` or `Condensed`).
+    pub default_sidebar_mode: DefaultSidebarMode,
+    /// Active terminal monospace font size in logical pixels (`9..=28`).
+    pub terminal_font_size_px: u8,
+    /// Whether the top-middle ambient visualization bar is currently visible.
+    pub ambient_visible: bool,
+    /// Currently selected slow ambient visualization preset.
+    pub ambient_preset: AmbientPreset,
+    /// Whether supported coding agents launch with skip-permissions flags enabled (off by default).
+    pub dangerously_skip_permissions: bool,
+    /// Whether interactive UI close triggers prompt for confirmation before closing a Session (on by default).
+    pub confirm_close_session: bool,
+    /// Whether OwO Mux's macOS Keep Alive ("caffeine") assertion is enabled (on by default).
+    pub keep_alive_enabled: bool,
+    /// Toast overlay and macOS Bell notification preferences.
+    pub notifications: NotificationSettings,
+    /// Count of live Sessions carrying a per-Session Buddy sprite override.
+    pub session_override_count: usize,
+}
+
+impl Default for SettingsStateSnapshot {
+    fn default() -> Self {
+        let defaults = AppSettings::default();
+        let colors = ThemeColors::resolve(defaults.theme_preset, defaults.attention_color);
+        Self {
+            theme_preset: defaults.theme_preset,
+            attention_color: defaults.attention_color,
+            effective_attention_color: colors.status_attention,
+            icon_pack: defaults.icon_pack,
+            show_inline_buddies: defaults.show_inline_buddies,
+            default_sidebar_mode: defaults.default_sidebar_mode,
+            terminal_font_size_px: defaults.terminal_font_size_px,
+            ambient_visible: false,
+            ambient_preset: AmbientPreset::default(),
+            dangerously_skip_permissions: defaults.dangerously_skip_permissions,
+            confirm_close_session: defaults.confirm_close_session,
+            keep_alive_enabled: defaults.keep_alive_enabled,
+            notifications: defaults.notifications,
+            session_override_count: 0,
+        }
+    }
+}
+
+/// Live snapshot of cockpit UI overlays, modals, Sidebar mode, and right-drawer tab serialized in `get_state` and `navigate_ui`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UiStateSnapshot {
+    /// Whether the native macOS Settings window is currently open.
+    pub settings_open: bool,
+    /// Whether the 4-column Tickets Kanban board zoom modal is open/visible.
+    pub kanban_open: bool,
+    /// Canonical Ticket ID displayed inside the Ticket Detail zoom modal, if open.
+    pub ticket_detail_id: Option<TicketId>,
+    /// Whether the Cmd+K Command Palette modal is currently open.
+    pub command_palette_open: bool,
+    /// Whether the floating Buddy Character Picker popover is currently open.
+    pub icon_picker_open: bool,
+    /// Whether the floating Ambient Style Picker popover is currently open.
+    pub ambient_picker_open: bool,
+    /// Whether the Cmd+Shift+M System Monitor modal is currently open.
+    pub system_monitor_open: bool,
+    /// Current live 2-state Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
+    pub sidebar_mode: SidebarMode,
+    /// Currently visible right-drawer tab (`Tickets` or `Artifact`), or `None` when collapsed.
+    pub right_tab: Option<RightDrawerTab>,
+}
+
+/// Live macOS `CGWindowID` metadata serialized under `windows` in `get_state` and `navigate_ui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowsStateSnapshot {
+    /// CoreGraphics `CGWindowID` (`NSWindow.windowNumber`) for the main `CockpitShell` window, if available.
+    pub main_window_id: Option<u32>,
+    /// CoreGraphics `CGWindowID` (`NSWindow.windowNumber`) for the native `SettingsWindow` while open.
+    pub settings_window_id: Option<u32>,
+}
+
+/// Shared serializer for `SettingsStateSnapshot` (`RULE-027`).
+pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert(
+        "theme_preset".into(),
+        JsonValue::String(settings.theme_preset.as_str().into()),
+    );
+    out.insert(
+        "attention_color".into(),
+        match settings.attention_color {
+            Some(rgb) => JsonValue::String(format_hex_rgb_color(rgb)),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "effective_attention_color".into(),
+        JsonValue::String(format_hex_rgb_color(settings.effective_attention_color)),
+    );
+    out.insert(
+        "icon_pack".into(),
+        JsonValue::String(settings.icon_pack.slug().into()),
+    );
+    out.insert(
+        "show_inline_buddies".into(),
+        JsonValue::Bool(settings.show_inline_buddies),
+    );
+    out.insert(
+        "default_sidebar_mode".into(),
+        JsonValue::String(settings.default_sidebar_mode.slug().into()),
+    );
+    out.insert(
+        "terminal_font_size_px".into(),
+        JsonValue::Integer(i64::from(clamp_terminal_font_size_px(
+            settings.terminal_font_size_px,
+        ))),
+    );
+    out.insert(
+        "ambient_visible".into(),
+        JsonValue::Bool(settings.ambient_visible),
+    );
+    out.insert(
+        "ambient_preset".into(),
+        JsonValue::String(settings.ambient_preset.slug().into()),
+    );
+    out.insert(
+        "dangerously_skip_permissions".into(),
+        JsonValue::Bool(settings.dangerously_skip_permissions),
+    );
+    out.insert(
+        "confirm_close_session".into(),
+        JsonValue::Bool(settings.confirm_close_session),
+    );
+    let base_colors = ThemeColors::resolve(settings.theme_preset, settings.attention_color);
+    out.insert(
+        "notifications".into(),
+        serialize_notification_settings_snapshot(&settings.notifications, base_colors),
+    );
+    out.insert(
+        "keep_alive_enabled".into(),
+        JsonValue::Bool(settings.keep_alive_enabled),
+    );
+    out.insert(
+        "session_override_count".into(),
+        usize_to_json(settings.session_override_count),
+    );
+    JsonValue::Object(out)
+}
+
+/// Serializes `NotificationSettings` alongside resolved effective `#RRGGBB` toast colors (`RULE-027`).
+fn serialize_notification_settings_snapshot(
+    notifications: &NotificationSettings,
+    colors: ThemeColors,
+) -> JsonValue {
+    let mut out = notification_settings_to_json_map(notifications);
+    let mut effective = BTreeMap::new();
+    for kind in ToastKind::ALL {
+        effective.insert(
+            kind.as_str().to_string(),
+            JsonValue::String(format_hex_rgb_color(resolve_toast_accent_color(
+                notifications,
+                kind,
+                colors,
+            ))),
+        );
+    }
+    out.insert("effective_colors".into(), JsonValue::Object(effective));
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `send_toast` MCP and CLI responses (`RULE-027`).
+pub fn serialize_send_toast_payload(
+    outcome: ToastPushOutcome,
+    toast: Option<&Toast>,
+    active_count: usize,
+) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("shown".into(), JsonValue::Bool(outcome.shown));
+    out.insert(
+        "suppressed".into(),
+        JsonValue::Bool(outcome.suppressed_toast),
+    );
+    out.insert("bell_played".into(), JsonValue::Bool(outcome.bell_played));
+    out.insert(
+        "toast".into(),
+        match toast {
+            Some(item) => serialize_toast_payload(item),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert("active_count".into(), usize_to_json(active_count));
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `dismiss_toasts` MCP and CLI responses (`RULE-027`).
+pub fn serialize_dismiss_toasts_payload(dismissed: usize, remaining: usize) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("dismissed".into(), usize_to_json(dismissed));
+    out.insert("remaining".into(), usize_to_json(remaining));
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `UiStateSnapshot` (`RULE-027`).
+pub fn serialize_ui_state_payload(ui: &UiStateSnapshot) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("settings_open".into(), JsonValue::Bool(ui.settings_open));
+    out.insert("kanban_open".into(), JsonValue::Bool(ui.kanban_open));
+    out.insert(
+        "ticket_detail_id".into(),
+        optional_str_to_json(ui.ticket_detail_id.as_ref().map(TicketId::as_str)),
+    );
+    out.insert(
+        "command_palette_open".into(),
+        JsonValue::Bool(ui.command_palette_open),
+    );
+    out.insert(
+        "icon_picker_open".into(),
+        JsonValue::Bool(ui.icon_picker_open),
+    );
+    out.insert(
+        "ambient_picker_open".into(),
+        JsonValue::Bool(ui.ambient_picker_open),
+    );
+    out.insert(
+        "system_monitor_open".into(),
+        JsonValue::Bool(ui.system_monitor_open),
+    );
+    out.insert(
+        "sidebar_mode".into(),
+        JsonValue::String(ui.sidebar_mode.as_str().into()),
+    );
+    out.insert(
+        "right_tab".into(),
+        match ui.right_tab {
+            Some(RightDrawerTab::Tickets) => JsonValue::String("tickets".into()),
+            Some(RightDrawerTab::Artifact) => JsonValue::String("artifacts".into()),
+            None => JsonValue::Null,
+        },
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `WindowsStateSnapshot` (`RULE-027`).
+pub fn serialize_windows_state_payload(windows: &WindowsStateSnapshot) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert(
+        "main_window_id".into(),
+        match windows.main_window_id {
+            Some(id) => JsonValue::Integer(i64::from(id)),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "settings_window_id".into(),
+        match windows.settings_window_id {
+            Some(id) => JsonValue::Integer(i64::from(id)),
+            None => JsonValue::Null,
+        },
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `navigate_ui` responses (`RULE-027`).
+pub fn serialize_navigate_ui_payload(
+    target: &str,
+    action: &str,
+    ui: &UiStateSnapshot,
+    windows: &WindowsStateSnapshot,
+) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("target".into(), JsonValue::String(target.into()));
+    out.insert("action".into(), JsonValue::String(action.into()));
+    out.insert("ui".into(), serialize_ui_state_payload(ui));
+    out.insert("windows".into(), serialize_windows_state_payload(windows));
+    JsonValue::Object(out)
+}
+
+/// Borrowed snapshot of all live cockpit subsystems serialized by `serialize_cockpit_state` (`RULE-027`).
+pub struct CockpitStateSnapshot<'a> {
+    /// Core cockpit state machine owning Hosts, Sessions, Panels, and Tickets.
+    pub controller: &'a CockpitController,
+    /// Buddy state controller projecting species, notes, and custom sprite flags.
+    pub buddies: &'a BuddyStateController,
+    /// Monotonic timestamp in milliseconds for Buddy projection.
+    pub now_ms: u64,
+    /// Per-Host live connection statuses keyed by `HostId`.
+    pub host_statuses: &'a BTreeMap<HostId, HostConnectionStatus>,
+    /// Whether every configured persistent `tmux` Host has completed initial `list-panes` adoption.
+    pub tmux_hosts_synced: bool,
+    /// Active named theme preset.
+    pub theme_preset: ThemePreset,
+    /// Active resolved theme RGB palette.
+    pub theme_colors: ThemeColors,
+    /// Live application settings and ambient preferences snapshot.
+    pub settings: &'a SettingsStateSnapshot,
+    /// Live UI overlays, modals, Sidebar mode, and right-drawer tab snapshot.
+    pub ui: &'a UiStateSnapshot,
+    /// Live macOS window `CGWindowID` metadata snapshot.
+    pub windows: &'a WindowsStateSnapshot,
+    /// Registered Rust -> WASM visualization Panels keyed by Panel ID.
+    pub wasm_panels: &'a BTreeMap<String, RegisteredWasmPanel>,
+    /// Registered WASM Panel ID currently loaded in the Artifact Panel, if any.
+    pub active_wasm_panel_id: Option<&'a str>,
+    /// Computed Keep Alive status summary including lid-safe remote Sessions.
+    pub keep_alive_summary: &'a KeepAliveSummary,
+    /// Whether the Keep Alive clamshell status popover is open.
+    pub keep_alive_popover_open: bool,
+    /// Latest IOKit power/display probe error, if any.
+    pub keep_alive_error: Option<&'a str>,
+    /// Active Artifact / WASM Panel metadata snapshot.
+    pub artifact: &'a ArtifactStateSnapshot,
+    /// Tickets Panel filter, sync, list, and Dispatch launcher snapshot.
+    pub tickets: &'a TicketsStateSnapshot,
+    /// Latest top-level cockpit runtime or startup error banner, if any.
+    pub last_error: Option<&'a str>,
+}
+
+/// Converts an optional string slice into a `JsonValue::String` or `JsonValue::Null`.
+fn optional_str_to_json(value: Option<&str>) -> JsonValue {
+    match value {
+        Some(text) => JsonValue::String(text.to_string()),
+        None => JsonValue::Null,
+    }
+}
+
+/// Converts an unsigned integer count into a signed JSON integer, clamping at `i64::MAX`.
+fn usize_to_json(count: usize) -> JsonValue {
+    JsonValue::Integer(i64::try_from(count).unwrap_or(i64::MAX))
+}
+
+/// Converts a `u64` timestamp or counter into a signed JSON integer, clamping at `i64::MAX`.
+fn u64_to_json(value: u64) -> JsonValue {
+    JsonValue::Integer(i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+/// Shared serializer for Keep Alive status, popover, lid-safe remote Sessions, and probe error (`RULE-027`).
+pub fn serialize_keep_alive_payload(
+    summary: &KeepAliveSummary,
+    popover_open: bool,
+    error: Option<&str>,
+) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("enabled".into(), JsonValue::Bool(summary.enabled));
+    out.insert("popover_open".into(), JsonValue::Bool(popover_open));
+    out.insert(
+        "power_source".into(),
+        JsonValue::String(summary.power_source.as_str().into()),
+    );
+    out.insert(
+        "power_source_label".into(),
+        JsonValue::String(summary.power_source.label().into()),
+    );
+    out.insert(
+        "external_display_connected".into(),
+        JsonValue::Bool(summary.external_display_connected),
+    );
+    out.insert(
+        "clamshell_behavior".into(),
+        JsonValue::String(summary.clamshell_behavior.as_str().into()),
+    );
+    out.insert(
+        "button_label".into(),
+        JsonValue::String(summary.button_label.clone()),
+    );
+    out.insert(
+        "headline".into(),
+        JsonValue::String(summary.headline.into()),
+    );
+    out.insert(
+        "lid_warning".into(),
+        JsonValue::String(summary.lid_warning.into()),
+    );
+    out.insert(
+        "remote_lid_safe_sessions".into(),
+        usize_to_json(summary.remote_lid_safe_sessions),
+    );
+    out.insert(
+        "remote_lid_safe_hosts".into(),
+        JsonValue::Array(
+            summary
+                .remote_lid_safe_hosts
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        ),
+    );
+    out.insert(
+        "remote_persistence_note".into(),
+        JsonValue::String(summary.remote_persistence_note.clone()),
+    );
+    out.insert("error".into(), optional_str_to_json(error));
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for an `ArtifactStateSnapshot` (`RULE-027`).
+pub fn serialize_artifact_state_payload(artifact: &ArtifactStateSnapshot) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("open".into(), JsonValue::Bool(artifact.open));
+    out.insert(
+        "panel_visible".into(),
+        JsonValue::Bool(artifact.panel_visible),
+    );
+    out.insert(
+        "kind".into(),
+        match artifact.kind {
+            Some(kind) => JsonValue::String(artifact_kind_wire_name(kind).into()),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "title".into(),
+        optional_str_to_json(artifact.title.as_deref()),
+    );
+    out.insert("url".into(), optional_str_to_json(artifact.url.as_deref()));
+    out.insert(
+        "root_dir".into(),
+        optional_str_to_json(artifact.root_dir.as_deref()),
+    );
+    out.insert(
+        "entry_relative_path".into(),
+        optional_str_to_json(artifact.entry_relative_path.as_deref()),
+    );
+    out.insert(
+        "revision".into(),
+        match artifact.revision {
+            Some(rev) => JsonValue::Integer(i64::try_from(rev).unwrap_or(i64::MAX)),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "active_wasm_panel_id".into(),
+        optional_str_to_json(artifact.active_wasm_panel_id.as_deref()),
+    );
+    out.insert(
+        "error".into(),
+        optional_str_to_json(artifact.error.as_deref()),
+    );
+    out.insert(
+        "active_session_discovered_count".into(),
+        usize_to_json(artifact.active_session_discovered_count),
+    );
+    out.insert(
+        "total_discovered_count".into(),
+        usize_to_json(artifact.total_discovered_count),
+    );
+    let discovered_items: Vec<JsonValue> = artifact
+        .discovered
+        .iter()
+        .take(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS)
+        .map(serialize_discovered_artifact_payload)
+        .collect();
+    out.insert("discovered".into(), JsonValue::Array(discovered_items));
+    JsonValue::Object(out)
+}
+
+/// Serializes one `DiscoveredArtifact` entry for `get_state` (`RULE-027`).
+fn serialize_discovered_artifact_payload(item: &DiscoveredArtifact) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("session_id".into(), session_id_to_json(item.session_id));
+    out.insert(
+        "host_id".into(),
+        JsonValue::String(item.host_id.as_str().into()),
+    );
+    out.insert(
+        "is_remote_file".into(),
+        JsonValue::Bool(item.is_remote_file),
+    );
+    out.insert(
+        "kind".into(),
+        JsonValue::String(item.kind.wire_name().into()),
+    );
+    out.insert(
+        "source".into(),
+        JsonValue::String(item.source.wire_name().into()),
+    );
+    out.insert("title".into(), JsonValue::String(item.title.clone()));
+    out.insert(
+        "target".into(),
+        JsonValue::String(item.target.display_target()),
+    );
+    out.insert(
+        "last_seen_seq".into(),
+        JsonValue::Integer(i64::try_from(item.last_seen_seq).unwrap_or(i64::MAX)),
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for a `DispatchLauncherSnapshot` (`RULE-027`).
+pub fn serialize_dispatch_launcher_payload(launcher: &DispatchLauncherSnapshot) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("open".into(), JsonValue::Bool(launcher.open));
+    out.insert(
+        "ticket_id".into(),
+        optional_str_to_json(launcher.ticket_id.as_ref().map(TicketId::as_str)),
+    );
+    out.insert(
+        "ticket_title".into(),
+        optional_str_to_json(launcher.ticket_title.as_deref()),
+    );
+    out.insert(
+        "host_id".into(),
+        optional_str_to_json(launcher.host_id.as_ref().map(HostId::as_str)),
+    );
+    out.insert(
+        "agent".into(),
+        optional_str_to_json(launcher.agent.as_deref()),
+    );
+    out.insert(
+        "repo_root".into(),
+        optional_str_to_json(launcher.repo_root.as_deref()),
+    );
+    out.insert(
+        "branch".into(),
+        optional_str_to_json(launcher.branch.as_deref()),
+    );
+    out.insert(
+        "worktree_path".into(),
+        optional_str_to_json(launcher.worktree_path.as_deref()),
+    );
+    out.insert(
+        "preview_error".into(),
+        optional_str_to_json(launcher.preview_error.as_deref()),
+    );
+    out.insert("launching".into(), JsonValue::Bool(launcher.launching));
+    out.insert(
+        "error".into(),
+        optional_str_to_json(launcher.error.as_deref()),
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for a single `Ticket` JSON object (`RULE-027`).
+fn serialize_ticket_item(ticket: &Ticket) -> JsonValue {
+    let mut obj = BTreeMap::new();
+    obj.insert("id".into(), JsonValue::String(ticket.id.as_str().into()));
+    obj.insert(
+        "number".into(),
+        match i64::try_from(ticket.number) {
+            Ok(n) => JsonValue::Integer(n),
+            Err(_) => JsonValue::String(ticket.number.to_string()),
+        },
+    );
+    obj.insert(
+        "repository".into(),
+        JsonValue::String(ticket.repository.clone()),
+    );
+    obj.insert("title".into(), JsonValue::String(ticket.title.clone()));
+    obj.insert(
+        "state".into(),
+        JsonValue::String(ticket.state.as_str().into()),
+    );
+    obj.insert(
+        "linked_session_id".into(),
+        match ticket.linked_session_id {
+            Some(session_id) => session_id_to_json(session_id),
+            None => JsonValue::Null,
+        },
+    );
+    JsonValue::Object(obj)
+}
+
+/// Shared serializer for `dispatch_ticket` and `confirm_ticket_launcher` responses (`RULE-027`).
+pub fn serialize_dispatch_result(session_id: SessionId, plan: &DispatchPlan) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("session_id".into(), session_id_to_json(session_id));
+    out.insert(
+        "ticket_id".into(),
+        JsonValue::String(plan.ticket_id.as_str().into()),
+    );
+    out.insert(
+        "host_id".into(),
+        JsonValue::String(plan.host_id.to_string()),
+    );
+    out.insert("branch".into(), JsonValue::String(plan.branch_name.clone()));
+    out.insert(
+        "worktree_path".into(),
+        JsonValue::String(plan.worktree_path.clone()),
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for a `TicketsStateSnapshot` (`RULE-027`).
+pub fn serialize_tickets_state_payload(tickets: &TicketsStateSnapshot) -> JsonValue {
+    let mut counts = BTreeMap::new();
+    counts.insert("total".into(), usize_to_json(tickets.visible_tickets.len()));
+    counts.insert("frontier".into(), usize_to_json(tickets.frontier_count));
+    counts.insert("active".into(), usize_to_json(tickets.active_count));
+    counts.insert("blocked".into(), usize_to_json(tickets.blocked_count));
+
+    let items: Vec<JsonValue> = tickets
+        .visible_tickets
+        .iter()
+        .map(serialize_ticket_item)
+        .collect();
+
+    let mut out = BTreeMap::new();
+    out.insert(
+        "filter".into(),
+        JsonValue::String(tickets.filter.as_str().into()),
+    );
+    out.insert(
+        "current_repo".into(),
+        match &tickets.current_repo {
+            Some(slug) => JsonValue::String(slug.full_name()),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "watched_repos".into(),
+        JsonValue::Array(
+            tickets
+                .watched_repos
+                .iter()
+                .map(|slug| JsonValue::String(slug.full_name()))
+                .collect(),
+        ),
+    );
+    out.insert("loading".into(), JsonValue::Bool(tickets.loading));
+    out.insert(
+        "refresh_in_flight".into(),
+        JsonValue::Bool(tickets.refresh_in_flight),
+    );
+    out.insert(
+        "sync_phase".into(),
+        JsonValue::String(tickets.sync_phase.as_str().into()),
+    );
+    out.insert(
+        "sync_completed".into(),
+        usize_to_json(tickets.sync_completed),
+    );
+    out.insert("sync_total".into(), usize_to_json(tickets.sync_total));
+    out.insert(
+        "syncing_repo".into(),
+        match &tickets.syncing_repo {
+            Some(slug) => JsonValue::String(slug.full_name()),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "last_synced_at_ms".into(),
+        match tickets.last_synced_at_ms {
+            Some(timestamp_ms) => u64_to_json(timestamp_ms),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "config_error".into(),
+        optional_str_to_json(tickets.config_error.as_deref()),
+    );
+    out.insert(
+        "status_error".into(),
+        optional_str_to_json(tickets.status_error.as_deref()),
+    );
+    out.insert("counts".into(), JsonValue::Object(counts));
+    out.insert("items".into(), JsonValue::Array(items));
+    out.insert(
+        "dispatch_launcher".into(),
+        serialize_dispatch_launcher_payload(&tickets.dispatch_launcher),
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for unified `get_state` responses across `CockpitShell` and `SimControlServer` (`RULE-027`).
+pub fn serialize_cockpit_state(snapshot: &CockpitStateSnapshot<'_>) -> JsonValue {
+    let hosts: Vec<JsonValue> = snapshot
+        .controller
+        .hosts()
+        .iter()
+        .map(|host| {
+            let status = snapshot
+                .host_statuses
+                .get(&host.id)
+                .cloned()
+                .unwrap_or(match host.kind {
+                    HostKind::Local => HostConnectionStatus::Local,
+                    HostKind::RemoteSsh { .. } => HostConnectionStatus::Disconnected,
+                });
+            let (kind_str, ssh_alias) = match &host.kind {
+                HostKind::Local => ("local", None),
+                HostKind::RemoteSsh { alias } => ("remote_ssh", Some(alias.as_str())),
+            };
+            let (reconnect_attempt, connection_error) = match &status {
+                HostConnectionStatus::Reconnecting {
+                    attempt,
+                    last_error,
+                } => (
+                    JsonValue::Integer(i64::from(*attempt)),
+                    optional_str_to_json(last_error.as_deref()),
+                ),
+                _ => (JsonValue::Null, JsonValue::Null),
+            };
+            let mut obj = BTreeMap::new();
+            obj.insert("id".into(), JsonValue::String(host.id.to_string()));
+            obj.insert("label".into(), JsonValue::String(host.label.clone()));
+            obj.insert("kind".into(), JsonValue::String(kind_str.into()));
+            obj.insert("ssh_alias".into(), optional_str_to_json(ssh_alias));
+            obj.insert("is_lid_safe".into(), JsonValue::Bool(host.is_lid_safe));
+            obj.insert(
+                "connection_status".into(),
+                JsonValue::String(status.as_str().into()),
+            );
+            obj.insert("reconnect_attempt".into(), reconnect_attempt);
+            obj.insert("connection_error".into(), connection_error);
+            JsonValue::Object(obj)
+        })
+        .collect();
+
+    let sessions_payload = execute_list_sessions(
+        snapshot.controller,
+        snapshot.buddies,
+        snapshot.now_ms,
+        None,
+        None,
+    );
+    let sessions_array = sessions_payload
+        .get("sessions")
+        .cloned()
+        .unwrap_or_else(|| JsonValue::Array(Vec::new()));
+    let active_session_id = sessions_payload
+        .get("active_session_id")
+        .cloned()
+        .unwrap_or(JsonValue::Null);
+
+    let panels_payload = serialize_panels_payload(
+        snapshot.controller.panels(),
+        snapshot.wasm_panels,
+        snapshot.active_wasm_panel_id,
+    );
+    let panels_array = panels_payload
+        .get("panels")
+        .cloned()
+        .unwrap_or_else(|| JsonValue::Array(Vec::new()));
+    let wasm_panels_array = panels_payload
+        .get("wasm_panels")
+        .cloned()
+        .unwrap_or_else(|| JsonValue::Array(Vec::new()));
+
+    let mut theme = BTreeMap::new();
+    theme.insert(
+        "preset".into(),
+        JsonValue::String(snapshot.theme_preset.as_str().into()),
+    );
+    theme.insert("colors".into(), snapshot.theme_colors.to_json());
+
+    let mut out = BTreeMap::new();
+    out.insert("hosts".into(), JsonValue::Array(hosts));
+    out.insert("sessions".into(), sessions_array);
+    out.insert("active_session_id".into(), active_session_id);
+    out.insert("panels".into(), panels_array);
+    out.insert("wasm_panels".into(), wasm_panels_array);
+    out.insert(
+        "layout".into(),
+        serialize_layout_payload(snapshot.controller),
+    );
+    out.insert("theme".into(), JsonValue::Object(theme));
+    out.insert(
+        "settings".into(),
+        serialize_settings_state_payload(snapshot.settings),
+    );
+    out.insert("ui".into(), serialize_ui_state_payload(snapshot.ui));
+    out.insert(
+        "windows".into(),
+        serialize_windows_state_payload(snapshot.windows),
+    );
+    out.insert(
+        "keep_alive".into(),
+        serialize_keep_alive_payload(
+            snapshot.keep_alive_summary,
+            snapshot.keep_alive_popover_open,
+            snapshot.keep_alive_error,
+        ),
+    );
+    out.insert(
+        "artifact".into(),
+        serialize_artifact_state_payload(snapshot.artifact),
+    );
+    out.insert(
+        "tickets".into(),
+        serialize_tickets_state_payload(snapshot.tickets),
+    );
+    out.insert(
+        "tmux_hosts_synced".into(),
+        JsonValue::Bool(snapshot.tmux_hosts_synced),
+    );
+    out.insert(
+        "last_error".into(),
+        optional_str_to_json(snapshot.last_error),
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared `set_theme` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+pub fn execute_set_theme(
+    current_preset: &mut ThemePreset,
+    current_colors: &mut ThemeColors,
+    preset: Option<ThemePreset>,
+    overrides: &ThemeOverrides,
+) -> JsonValue {
+    if let Some(next_preset) = preset {
+        *current_preset = next_preset;
+        *current_colors = ThemeColors::from_preset(next_preset);
+    }
+    *current_colors = current_colors.with_overrides(overrides);
+    let mut out = BTreeMap::new();
+    out.insert(
+        "preset".into(),
+        JsonValue::String(current_preset.as_str().into()),
+    );
+    out.insert("colors".into(), current_colors.to_json());
+    JsonValue::Object(out)
+}
+
+/// Shared `list_sessions` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+pub fn execute_list_sessions(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    now_ms: u64,
+    host_filter: Option<&HostId>,
+    status_filter: Option<SessionStatus>,
+) -> JsonValue {
+    let active_id = controller.active_session_id();
+    let projected = buddies.project_buddies(controller, now_ms);
+    let sessions: Vec<JsonValue> = controller
+        .sessions()
+        .iter()
+        .filter(|session| host_filter.is_none_or(|filter_host| &session.host_id == filter_host))
+        .filter(|session| status_filter.is_none_or(|filter_status| session.status == filter_status))
+        .map(|session| {
+            let buddy_view = projected
+                .iter()
+                .find(|buddy| buddy.session_id == session.id);
+            serialize_session_payload(session, active_id, buddy_view)
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    out.insert("sessions".into(), JsonValue::Array(sessions));
+    out.insert(
+        "active_session_id".into(),
+        match active_id {
+            Some(id) => session_id_to_json(id),
+            None => JsonValue::Null,
+        },
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared `get_session_status` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+pub fn execute_get_session_status(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    now_ms: u64,
+    session_id: SessionId,
+) -> Result<JsonValue, ControlError> {
+    let session = controller
+        .session(session_id)
+        .ok_or(CoreError::UnknownSession(session_id))?;
+    let projected = buddies.project_buddies(controller, now_ms);
+    let buddy_view = projected
+        .iter()
+        .find(|buddy| buddy.session_id == session_id);
+    Ok(serialize_session_payload(
+        session,
+        controller.active_session_id(),
+        buddy_view,
+    ))
+}
+
+/// Resolves an optional `SessionId` against `controller`, defaulting to the active Session.
+pub fn resolve_target_session_id(
+    controller: &CockpitController,
+    session_id: Option<SessionId>,
+    empty_error: &str,
+) -> Result<SessionId, ControlError> {
+    let candidate = match session_id {
+        Some(explicit) => explicit,
+        None => controller
+            .active_session_id()
+            .ok_or_else(|| ControlError::ExecutionFailed(empty_error.into()))?,
+    };
+    if controller.session(candidate).is_none() {
+        return Err(ControlError::Core(CoreError::UnknownSession(candidate)));
+    }
+    Ok(candidate)
+}
+
+/// Shared `send_keys` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+///
+/// Validates all key names, resolves the target Session, and queries terminal modes BEFORE writing
+/// any bytes (`PROG-064`), then sends the combined encoded payload in a single `send_raw_input` write.
+pub fn execute_send_keys<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    session_id: Option<SessionId>,
+    text: String,
+    keys: &[String],
+    enter: bool,
+    bracketed_paste: bool,
+) -> Result<JsonValue, ControlError> {
+    let target_id = resolve_target_session_id(
+        runtime.controller(),
+        session_id,
+        "no active session to receive keys",
+    )?;
+    let parsed_keys: Vec<TerminalKeyInput> = keys
+        .iter()
+        .map(|name| parse_terminal_key_name(name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (terminal_bracketed_paste, app_cursor_keys) = runtime.session_terminal_modes(target_id)?;
+
+    let mut payload = Vec::new();
+    if !text.is_empty() {
+        if bracketed_paste {
+            payload.extend_from_slice(&encode_paste_bytes(&text, terminal_bracketed_paste));
+        } else {
+            payload.extend_from_slice(text.as_bytes());
+        }
+    }
+    for key_input in &parsed_keys {
+        let Some(encoded) = encode_key_input(key_input, app_cursor_keys) else {
+            return Err(ControlError::InvalidParams {
+                tool: "send_keys".into(),
+                message: format!("unsupported key `{}`", key_input.key),
+            });
+        };
+        payload.extend_from_slice(&encoded);
+    }
+    if enter {
+        payload.push(b'\r');
+    }
+
+    let sent_bytes = payload.len();
+    if !payload.is_empty() {
+        runtime.send_raw_input(target_id, &payload)?;
+    }
+
+    let mut out = BTreeMap::new();
+    out.insert("session_id".into(), session_id_to_json(target_id));
+    out.insert(
+        "sent_bytes".into(),
+        JsonValue::Integer(i64::try_from(sent_bytes).unwrap_or(i64::MAX)),
+    );
+    Ok(JsonValue::Object(out))
+}
+
+/// Shared `read_terminal` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+pub fn execute_read_terminal<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    session_id: Option<SessionId>,
+) -> Result<JsonValue, ControlError> {
+    let target_id = resolve_target_session_id(
+        runtime.controller(),
+        session_id,
+        "no active session to read",
+    )?;
+    let text = runtime.session_visible_text(target_id)?;
+    let size = runtime.session_terminal_size(target_id)?;
+    let session = runtime
+        .controller()
+        .session(target_id)
+        .ok_or(CoreError::UnknownSession(target_id))?;
+
+    let mut out = BTreeMap::new();
+    out.insert("session_id".into(), session_id_to_json(session.id));
+    out.insert("title".into(), JsonValue::String(session.title.clone()));
+    out.insert(
+        "host_id".into(),
+        JsonValue::String(session.host_id.to_string()),
+    );
+    out.insert(
+        "status".into(),
+        JsonValue::String(session.status.as_str().into()),
+    );
+    out.insert(
+        "working_directory".into(),
+        match &session.working_directory {
+            Some(dir) => JsonValue::String(dir.clone()),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert("cols".into(), JsonValue::Integer(i64::from(size.cols())));
+    out.insert("rows".into(), JsonValue::Integer(i64::from(size.rows())));
+    out.insert("text".into(), JsonValue::String(text));
+    Ok(JsonValue::Object(out))
+}
+
+/// Serializes an optional Session ID with its live Buddy view, returning `JsonValue::Null` if absent (`RULE-027`).
+fn serialize_optional_session_by_id(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    now_ms: u64,
+    session_id: Option<SessionId>,
+) -> JsonValue {
+    session_id
+        .and_then(|id| execute_get_session_status(controller, buddies, now_ms, id).ok())
+        .unwrap_or(JsonValue::Null)
+}
+
+/// Shared serializer for `cycle_session` responses (`RULE-027`).
+pub fn serialize_cycle_result(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    now_ms: u64,
+    direction: CycleDirection,
+    focused_id: SessionId,
+    activated: bool,
+) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("focused".into(), JsonValue::Bool(true));
+    out.insert(
+        "direction".into(),
+        JsonValue::String(direction.as_str().into()),
+    );
+    out.insert("active_session_id".into(), session_id_to_json(focused_id));
+    out.insert(
+        "session".into(),
+        serialize_optional_session_by_id(controller, buddies, now_ms, Some(focused_id)),
+    );
+    out.insert("activated".into(), JsonValue::Bool(activated));
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `focus_next_attention` responses (`RULE-027`).
+pub fn serialize_attention_result(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    now_ms: u64,
+    focused_id: Option<SessionId>,
+    activated: bool,
+) -> JsonValue {
+    let active_id = controller.active_session_id();
+    let mut out = BTreeMap::new();
+    out.insert("focused".into(), JsonValue::Bool(focused_id.is_some()));
+    out.insert(
+        "active_session_id".into(),
+        match active_id {
+            Some(id) => session_id_to_json(id),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "session".into(),
+        serialize_optional_session_by_id(controller, buddies, now_ms, focused_id),
+    );
+    out.insert(
+        "activated".into(),
+        JsonValue::Bool(focused_id.is_some() && activated),
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `close_session` responses (`RULE-027`).
+pub fn serialize_close_result(controller: &CockpitController, closed_id: SessionId) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("closed".into(), JsonValue::Bool(true));
+    out.insert("session_id".into(), session_id_to_json(closed_id));
+    out.insert(
+        "active_session_id".into(),
+        match controller.active_session_id() {
+            Some(id) => session_id_to_json(id),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "remaining_sessions".into(),
+        JsonValue::Integer(i64::try_from(controller.sessions().len()).unwrap_or(i64::MAX)),
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `list_panels` responses (`RULE-027`).
+pub fn serialize_panels_payload(
+    panels: &[Panel],
+    wasm_panels: &BTreeMap<String, RegisteredWasmPanel>,
+    active_wasm_id: Option<&str>,
+) -> JsonValue {
+    let serialized_panels: Vec<JsonValue> = panels
+        .iter()
+        .map(|panel| {
+            let mut obj = BTreeMap::new();
+            obj.insert("id".into(), JsonValue::String(panel.id.as_str().into()));
+            obj.insert("slot".into(), JsonValue::String(panel.slot.as_str().into()));
+            obj.insert("title".into(), JsonValue::String(panel.title.clone()));
+            obj.insert("visible".into(), JsonValue::Bool(panel.visible));
+            JsonValue::Object(obj)
+        })
+        .collect();
+
+    let serialized_wasm: Vec<JsonValue> = wasm_panels
+        .values()
+        .map(|entry| {
+            let mut obj = BTreeMap::new();
+            obj.insert("id".into(), JsonValue::String(entry.id.clone()));
+            obj.insert("title".into(), JsonValue::String(entry.title.clone()));
+            obj.insert("path".into(), JsonValue::String(entry.path.clone()));
+            obj.insert(
+                "active".into(),
+                JsonValue::Bool(active_wasm_id == Some(entry.id.as_str())),
+            );
+            JsonValue::Object(obj)
+        })
+        .collect();
+
+    let mut root = BTreeMap::new();
+    root.insert("panels".into(), JsonValue::Array(serialized_panels));
+    root.insert("wasm_panels".into(), JsonValue::Array(serialized_wasm));
+    JsonValue::Object(root)
+}
+
+/// Shared serializer for a single Session + Buddy status object (`RULE-027`).
+pub fn serialize_session_payload(
+    session: &Session,
+    active_session_id: Option<SessionId>,
+    buddy_view: Option<&BuddyViewState>,
+) -> JsonValue {
+    let mut obj = BTreeMap::new();
+    obj.insert("session_id".into(), session_id_to_json(session.id));
+    obj.insert("title".into(), JsonValue::String(session.title.clone()));
+    obj.insert(
+        "host_id".into(),
+        JsonValue::String(session.host_id.to_string()),
+    );
+    obj.insert(
+        "working_directory".into(),
+        match &session.working_directory {
+            Some(dir) => JsonValue::String(dir.clone()),
+            None => JsonValue::Null,
+        },
+    );
+    obj.insert(
+        "status".into(),
+        JsonValue::String(session.status.as_str().into()),
+    );
+    obj.insert(
+        "unread_attention".into(),
+        JsonValue::Bool(session.unread_attention),
+    );
+    obj.insert(
+        "active".into(),
+        JsonValue::Bool(active_session_id == Some(session.id)),
+    );
+    obj.insert(
+        "linked_ticket_id".into(),
+        match &session.linked_ticket_id {
+            Some(ticket_id) => JsonValue::String(ticket_id.as_str().into()),
+            None => JsonValue::Null,
+        },
+    );
+    obj.insert(
+        "context_used_percent".into(),
+        match session.telemetry.context_used_percent {
+            Some(percent) => JsonValue::Integer(i64::from(percent)),
+            None => JsonValue::Null,
+        },
+    );
+    obj.insert(
+        "active_subagents".into(),
+        match session.telemetry.active_subagents {
+            Some(count) => JsonValue::Integer(i64::from(count)),
+            None => JsonValue::Null,
+        },
+    );
+    obj.insert(
+        "detected_agent".into(),
+        JsonValue::String(session.detected_agent.slug().into()),
+    );
+    if let Some(view) = buddy_view {
+        obj.insert(
+            "buddy_species".into(),
+            JsonValue::String(view.species.slug().into()),
+        );
+        obj.insert("buddy_icon".into(), JsonValue::String(view.icon.wire_id()));
+        obj.insert(
+            "buddy_note".into(),
+            match &view.note {
+                Some(note) => JsonValue::String(note.clone()),
+                None => JsonValue::Null,
+            },
+        );
+        obj.insert(
+            "has_custom_sprite".into(),
+            JsonValue::Bool(view.custom_sprite.is_some()),
+        );
+    }
+    JsonValue::Object(obj)
+}
+
+/// Shared serializer for `list_tickets` responses (`RULE-027`).
+pub fn serialize_tickets_payload(
+    tickets: &[Ticket],
+    state_filter: Option<TicketState>,
+    repo_filter: Option<&RepoSlug>,
+) -> JsonValue {
+    let items: Vec<JsonValue> = tickets
+        .iter()
+        .filter(|ticket| state_filter.is_none_or(|state| ticket.state == state))
+        .filter(|ticket| {
+            repo_filter.is_none_or(|slug| ticket.repository.eq_ignore_ascii_case(&slug.full_name()))
+        })
+        .map(serialize_ticket_item)
+        .collect();
+
+    let mut root = BTreeMap::new();
+    root.insert("tickets".into(), JsonValue::Array(items));
+    JsonValue::Object(root)
+}
+
+/// Shared Buddy sprite override execution helper (`RULE-027`).
+pub fn apply_buddy_sprite_command(
+    controller: &CockpitController,
+    buddies: &mut BuddyStateController,
+    session_id: SessionId,
+    sprite: BuddySpriteCommand,
+) -> Result<JsonValue, ControlError> {
+    if controller.session(session_id).is_none() {
+        return Err(ControlError::Core(CoreError::UnknownSession(session_id)));
+    }
+    let mut out = BTreeMap::new();
+    out.insert("session_id".into(), session_id_to_json(session_id));
+    match sprite {
+        BuddySpriteCommand::Species(species) => {
+            buddies.set_species_override(session_id, species);
+            out.insert("mode".into(), JsonValue::String("species".into()));
+            out.insert("species".into(), JsonValue::String(species.slug().into()));
+        }
+        BuddySpriteCommand::Icon(icon) => {
+            buddies.set_icon_override(session_id, icon);
+            out.insert("mode".into(), JsonValue::String("icon".into()));
+            out.insert("icon".into(), JsonValue::String(icon.wire_id()));
+            out.insert("pack".into(), JsonValue::String(icon.pack().slug().into()));
+        }
+        BuddySpriteCommand::CustomRgba {
+            width,
+            height,
+            rgba,
+            ..
+        } => {
+            buddies.set_custom_sprite(session_id, width, height, rgba)?;
+            out.insert("mode".into(), JsonValue::String("custom_rgba".into()));
+            out.insert("width".into(), JsonValue::Integer(i64::from(width)));
+            out.insert("height".into(), JsonValue::Integer(i64::from(height)));
+        }
+        BuddySpriteCommand::Clear => {
+            buddies.clear_sprite_override(session_id);
+            out.insert("mode".into(), JsonValue::String("default".into()));
+        }
+    }
+    Ok(JsonValue::Object(out))
+}
+
+/// Shared Buddy note execution helper (`RULE-027`).
+pub fn apply_buddy_note_command(
+    controller: &CockpitController,
+    buddies: &mut BuddyStateController,
+    session_id: SessionId,
+    note: Option<String>,
+) -> Result<JsonValue, ControlError> {
+    if controller.session(session_id).is_none() {
+        return Err(ControlError::Core(CoreError::UnknownSession(session_id)));
+    }
+    buddies.set_note(session_id, note.clone())?;
+    let mut out = BTreeMap::new();
+    out.insert("session_id".into(), session_id_to_json(session_id));
+    out.insert(
+        "note".into(),
+        match note {
+            Some(text) => JsonValue::String(text.trim().to_string()),
+            None => JsonValue::Null,
+        },
+    );
+    Ok(JsonValue::Object(out))
+}
+
+/// Port trait implemented by the live OwO Mux desktop shell (`UnixControlClient` over `control.sock`)
+/// and by `SimControlServer` in memory (`PROG-038`, `PROG-039`, `AGENTS.md`).
+pub trait ControlServer: Send {
+    /// Executes a validated `ControlCommand` and returns a structured JSON result payload.
+    fn execute(&mut self, command: ControlCommand) -> Result<JsonValue, ControlError>;
+}
+
+/// Validated JSON-RPC 2.0 request or notification envelope parsed from a wire line.
+struct JsonRpcEnvelope {
+    /// Request identifier (`None` for notifications, which must receive no reply).
+    id: Option<JsonValue>,
+    /// JSON-RPC method name (such as `"initialize"`, `"ping"`, `"tools/list"`, or `"tools/call"`).
+    method: String,
+    /// Raw JSON `params` payload, defaulting to `JsonValue::Null` when omitted.
+    params: JsonValue,
+}
+
+/// Parses a single JSON-RPC 2.0 line, returning `(error_id, ControlError)` on malformed JSON or invalid envelope fields.
+fn parse_jsonrpc_envelope(line: &str) -> Result<JsonRpcEnvelope, (JsonValue, ControlError)> {
+    let parsed = parse_json(line.trim()).map_err(|err| (JsonValue::Null, err))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err((
+            JsonValue::Null,
+            ControlError::InvalidRequest("JSON-RPC request must be a JSON object".into()),
+        ));
+    };
+
+    let id = match obj.get("id") {
+        None => None,
+        Some(value @ (JsonValue::Null | JsonValue::Integer(_) | JsonValue::String(_))) => {
+            Some(value.clone())
+        }
+        Some(_) => {
+            return Err((
+                JsonValue::Null,
+                ControlError::InvalidRequest(
+                    "JSON-RPC `id` must be a string, integer, or null".into(),
+                ),
+            ));
+        }
+    };
+    let error_id = id.clone().unwrap_or(JsonValue::Null);
+
+    if obj.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
+        return Err((
+            error_id,
+            ControlError::InvalidRequest(
+                "missing or invalid `jsonrpc` version (expected \"2.0\")".into(),
+            ),
+        ));
+    }
+    let Some(method) = obj.get("method").and_then(JsonValue::as_str) else {
+        return Err((
+            error_id,
+            ControlError::InvalidRequest("missing string field `method`".into()),
+        ));
+    };
+
+    let params = obj.get("params").cloned().unwrap_or(JsonValue::Null);
+    Ok(JsonRpcEnvelope {
+        id,
+        method: method.to_string(),
+        params,
+    })
+}
+
+/// Authorizes a `tools/call` tool name and parsed `ControlCommand` against `policy` fail-closed (`PROG-064`).
+fn parse_and_authorize_tool_call(
+    params: &JsonValue,
+    policy: McpPolicy,
+) -> Result<ControlCommand, ControlError> {
+    let (tool_name, arguments) = extract_call_params("tools/call", params)?;
+    // Enforce fail-closed capability gate BEFORE validating arguments (`PROG-064`).
+    policy.authorize_tool_name(tool_name)?;
+    let command = ControlCommand::from_tool_call(tool_name, &arguments)?;
+    policy.authorize_command(&command)?;
+    Ok(command)
+}
+
+/// Returns `true` for the cockpit CLI commands exposed on the native `owo-mux ctl` (`ctl/call`) channel.
+fn is_ctl_tool_name(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "get_state"
+            | "get_settings"
+            | "update_settings"
+            | "send_toast"
+            | "dismiss_toasts"
+            | "navigate_ui"
+            | "activate"
+            | "quit"
+            | "list_sessions"
+            | "focus_session"
+            | "cycle_session"
+            | "focus_next_attention"
+            | "create_session"
+            | "close_session"
+            | "send_keys"
+            | "read_terminal"
+            | "list_panels"
+            | "toggle_panel"
+            | "set_layout"
+            | "reset_layout"
+            | "set_theme"
+            | "get_keep_alive_status"
+            | "toggle_keep_alive"
+            | "set_keep_alive_popover"
+            | "open_artifact"
+            | "reload_panel"
+            | "close_artifact"
+            | "register_wasm_panel"
+            | "list_tickets"
+            | "set_ticket_filter"
+            | "focus_ticket"
+            | "dispatch_ticket"
+            | "open_ticket_launcher"
+            | "select_launcher_host"
+            | "select_launcher_agent"
+            | "confirm_ticket_launcher"
+            | "cancel_ticket_launcher"
+    )
+}
+
+/// Validates a native `ctl/call` request arriving over the user-only `0o600` control socket.
+///
+/// Restricts `ctl/call` to the explicit `owo-mux ctl` command allowlist and enforces full
+/// `ControlCommand::from_tool_call` schema validation (`PROG-064`), while keeping MCP `tools/call`
+/// strictly fail-closed under `McpPolicy`.
+fn parse_ctl_call(params: &JsonValue) -> Result<ControlCommand, ControlError> {
+    let (tool_name, arguments) = extract_call_params("ctl/call", params)?;
+    if !is_ctl_tool_name(tool_name) {
+        return Err(ControlError::UnknownTool(tool_name.to_string()));
+    }
+    ControlCommand::from_tool_call(tool_name, &arguments)
+}
+
+/// Extracts `(name, arguments)` from a `tools/call` or `ctl/call` JSON-RPC params object (`RULE-027`).
+fn extract_call_params<'a>(
+    method_label: &str,
+    params: &'a JsonValue,
+) -> Result<(&'a str, JsonValue), ControlError> {
+    let Some(params_obj) = params.as_object() else {
+        return Err(ControlError::InvalidParams {
+            tool: method_label.into(),
+            message: format!("{method_label} params must be a JSON object"),
+        });
+    };
+    let Some(tool_name) = params_obj.get("name").and_then(JsonValue::as_str) else {
+        return Err(ControlError::InvalidParams {
+            tool: method_label.into(),
+            message: format!("{method_label} requires string field `name`"),
+        });
+    };
+    let arguments = params_obj
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
+    Ok((tool_name, arguments))
+}
+
+/// Pure-Rust MCP JSON-RPC 2.0 protocol handler enforcing the two-tier capability boundary.
+pub struct McpServer<S: ControlServer> {
+    /// Fail-closed capability policy governing which MCP tools are advertised and authorized.
+    policy: McpPolicy,
+    /// Underlying `ControlServer` adapter executing validated `ControlCommand`s.
+    backend: S,
+}
+
+impl<S: ControlServer> McpServer<S> {
+    /// Creates an MCP protocol handler gated by `policy` over `backend`.
+    pub const fn new(policy: McpPolicy, backend: S) -> Self {
+        Self { policy, backend }
+    }
+
+    /// Returns a read-only reference to the underlying `ControlServer`.
+    pub const fn backend(&self) -> &S {
+        &self.backend
+    }
+
+    /// Processes one newline-delimited JSON-RPC 2.0 request line, returning `None` for valid notifications.
+    pub fn handle_json_line(&mut self, line: &str) -> Option<String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let envelope = match parse_jsonrpc_envelope(trimmed) {
+            Ok(envelope) => envelope,
+            Err((error_id, err)) => {
+                return Some(jsonrpc_error_line(
+                    error_id,
+                    err.jsonrpc_code(),
+                    &err.to_string(),
+                ));
+            }
+        };
+
+        let Some(response_id) = envelope.id else {
+            // Valid JSON-RPC 2.0 notification (such as `notifications/initialized`) emits no reply.
+            return None;
+        };
+
+        match envelope.method.as_str() {
+            "initialize" => Some(jsonrpc_result_line(response_id, build_initialize_result())),
+            "ping" => Some(jsonrpc_result_line(
+                response_id,
+                JsonValue::Object(BTreeMap::new()),
+            )),
+            "tools/list" => Some(jsonrpc_result_line(
+                response_id,
+                build_tools_list_result(self.policy),
+            )),
+            "tools/call" => {
+                let command = match parse_and_authorize_tool_call(&envelope.params, self.policy) {
+                    Ok(cmd) => cmd,
+                    Err(err) => {
+                        return Some(jsonrpc_error_line(
+                            response_id,
+                            err.jsonrpc_code(),
+                            &err.to_string(),
+                        ));
+                    }
+                };
+                match self.backend.execute(command) {
+                    Ok(payload) => Some(jsonrpc_result_line(
+                        response_id,
+                        wrap_mcp_tool_success(payload),
+                    )),
+                    Err(err @ ControlError::CapabilityDenied { .. }) => Some(jsonrpc_error_line(
+                        response_id,
+                        err.jsonrpc_code(),
+                        &err.to_string(),
+                    )),
+                    Err(err) => Some(jsonrpc_result_line(
+                        response_id,
+                        wrap_mcp_tool_error(&err.to_string()),
+                    )),
+                }
+            }
+            other => Some(jsonrpc_error_line(
+                response_id,
+                JSONRPC_METHOD_NOT_FOUND,
+                &format!("unknown JSON-RPC method `{other}`"),
+            )),
+        }
+    }
+}
+
+/// Closed set of health probe states returned by `control.sock` `"health"` and `owo-mux health` (`PROG-013`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HealthStatus {
+    /// Desktop app is running and the GPUI UI heartbeat is within threshold.
+    Ok,
+    /// Desktop app socket is bound, but the GPUI UI heartbeat exceeded the stall threshold or timed out.
+    UiStalled,
+    /// No live OwO Mux desktop instance is listening on the target control socket.
+    NotRunning,
+    /// Control socket health endpoint is not configured or not exposed by the target listener.
+    Disabled,
+    /// Health probe encountered an unsafe socket, invalid config, or protocol/I/O failure.
+    Error,
+}
+
+impl HealthStatus {
+    /// Lowercase machine-readable wire status emitted in JSON health responses (`PROG-012`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::UiStalled => "ui_stalled",
+            Self::NotRunning => "not_running",
+            Self::Disabled => "disabled",
+            Self::Error => "error",
+        }
+    }
+
+    /// Parses a lowercase wire health status string back into a typed `HealthStatus`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ok" => Some(Self::Ok),
+            "ui_stalled" => Some(Self::UiStalled),
+            "not_running" => Some(Self::NotRunning),
+            "disabled" => Some(Self::Disabled),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` only when the probed instance is healthy (`HealthStatus::Ok`).
+    pub const fn is_healthy(self) -> bool {
+        matches!(self, Self::Ok)
+    }
+}
+
+/// Structured, read-only health snapshot returned over `control.sock` and printed by `owo-mux health` (`PROG-012`, `PROG-013`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthReport {
+    /// Closed health state (`ok`, `ui_stalled`, `not_running`, `disabled`, or `error`).
+    pub status: HealthStatus,
+    /// Running desktop app PID when reported by a live listener.
+    pub pid: Option<u32>,
+    /// Resolved control Unix domain socket path probed.
+    pub socket_path: String,
+    /// Milliseconds elapsed since the last GPUI UI-loop heartbeat when known.
+    pub heartbeat_age_ms: Option<u64>,
+    /// Whether the live control socket has `orchestrate` tools enabled.
+    pub allow_orchestrate: Option<bool>,
+    /// OwO Mux crate version string.
+    pub version: String,
+    /// Optional human-readable diagnostic detail for non-`ok` states.
+    pub detail: Option<String>,
+}
+
+impl HealthReport {
+    /// Builds a diagnostic `HealthReport` for client-side or non-`ok` probe states (`not_running`,
+    /// `disabled`, `ui_stalled`, or `error`) with a human-readable `detail` message.
+    pub fn with_detail(status: HealthStatus, socket_path: String, detail: String) -> Self {
+        Self {
+            status,
+            pid: None,
+            socket_path,
+            heartbeat_age_ms: None,
+            allow_orchestrate: None,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            detail: Some(detail),
+        }
+    }
+
+    /// Serializes this `HealthReport` to a deterministic JSON object.
+    pub fn to_json(&self) -> JsonValue {
+        let mut obj = BTreeMap::new();
+        obj.insert(
+            "status".into(),
+            JsonValue::String(self.status.as_str().into()),
+        );
+        if let Some(pid) = self.pid {
+            obj.insert("pid".into(), JsonValue::Integer(i64::from(pid)));
+        }
+        obj.insert(
+            "socket_path".into(),
+            JsonValue::String(self.socket_path.clone()),
+        );
+        if let Some(age_ms) = self.heartbeat_age_ms {
+            // Clamp age telemetry at i64::MAX (~292 million years) because JsonValue::Integer is signed (`PROG-072`).
+            obj.insert(
+                "heartbeat_age_ms".into(),
+                JsonValue::Integer(i64::try_from(age_ms).unwrap_or(i64::MAX)),
+            );
+        }
+        if let Some(allow_orchestrate) = self.allow_orchestrate {
+            obj.insert(
+                "allow_orchestrate".into(),
+                JsonValue::Bool(allow_orchestrate),
+            );
+        }
+        obj.insert("version".into(), JsonValue::String(self.version.clone()));
+        if let Some(detail) = &self.detail {
+            obj.insert("detail".into(), JsonValue::String(detail.clone()));
+        }
+        JsonValue::Object(obj)
+    }
+
+    /// Parses and validates a `HealthReport` from a JSON object returned by `control.sock`.
+    pub fn from_json(value: &JsonValue) -> Result<Self, ControlError> {
+        let Some(obj) = value.as_object() else {
+            return Err(ControlError::ParseError(
+                "health result must be a JSON object".into(),
+            ));
+        };
+        let raw_status = obj
+            .get("status")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                ControlError::ParseError("health result missing string `status`".into())
+            })?;
+        let status = HealthStatus::parse(raw_status).ok_or_else(|| {
+            ControlError::ParseError(format!("unknown health status `{raw_status}`"))
+        })?;
+        let socket_path = obj
+            .get("socket_path")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                ControlError::ParseError("health result missing string `socket_path`".into())
+            })?
+            .to_string();
+        let version = obj
+            .get("version")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                ControlError::ParseError("health result missing string `version`".into())
+            })?
+            .to_string();
+        let pid = match obj.get("pid") {
+            None | Some(JsonValue::Null) => None,
+            Some(val) => {
+                let raw = val.as_u64().ok_or_else(|| {
+                    ControlError::ParseError(
+                        "health result `pid` must be an unsigned integer".into(),
+                    )
+                })?;
+                let parsed = u32::try_from(raw).map_err(|_| {
+                    ControlError::ParseError("health result `pid` exceeds u32 range".into())
+                })?;
+                Some(parsed)
+            }
+        };
+        let heartbeat_age_ms = match obj.get("heartbeat_age_ms") {
+            None | Some(JsonValue::Null) => None,
+            Some(val) => {
+                let raw = val.as_u64().ok_or_else(|| {
+                    ControlError::ParseError(
+                        "health result `heartbeat_age_ms` must be an unsigned integer".into(),
+                    )
+                })?;
+                Some(raw)
+            }
+        };
+        let allow_orchestrate = match obj.get("allow_orchestrate") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Bool(flag)) => Some(*flag),
+            Some(_) => {
+                return Err(ControlError::ParseError(
+                    "health result `allow_orchestrate` must be a boolean".into(),
+                ));
+            }
+        };
+        let detail = match obj.get("detail") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(text)) => Some(text.clone()),
+            Some(_) => {
+                return Err(ControlError::ParseError(
+                    "health result `detail` must be a string".into(),
+                ));
+            }
+        };
+        Ok(Self {
+            status,
+            pid,
+            socket_path,
+            heartbeat_age_ms,
+            allow_orchestrate,
+            version,
+            detail,
+        })
+    }
+}
+
+/// Returns the current wall-clock Unix epoch timestamp in milliseconds, clamped to `u64::MAX`.
+pub fn current_epoch_ms() -> u64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis());
+    // Clamp epoch milliseconds to u64::MAX (~584 million years) so timestamps never overflow (`PROG-072`).
+    u64::try_from(millis).unwrap_or(u64::MAX)
+}
+
+/// Pure UI-loop heartbeat watchdog evaluator (`RULE-024`, `PROG-039`, `PROG-013`).
+///
+/// Returns `(HealthStatus::Ok, Some(age_ms))` when `last_heartbeat_epoch_ms` is present and
+/// `age_ms <= stall_threshold_ms`, and `HealthStatus::UiStalled` when missing or strictly older.
+pub fn evaluate_ui_heartbeat(
+    last_heartbeat_epoch_ms: Option<u64>,
+    now_epoch_ms: u64,
+    stall_threshold_ms: u64,
+) -> (HealthStatus, Option<u64>) {
+    let Some(last_beat) = last_heartbeat_epoch_ms else {
+        return (HealthStatus::UiStalled, None);
+    };
+    // saturating_sub - guard against NTP or manual wall-clock steps moving backwards.
+    let age_ms = now_epoch_ms.saturating_sub(last_beat);
+    let status = if age_ms <= stall_threshold_ms {
+        HealthStatus::Ok
+    } else {
+        HealthStatus::UiStalled
+    };
+    (status, Some(age_ms))
+}
+
+/// Lock-free GPUI main-thread heartbeat tracker shared between `CockpitShell`'s UI loop and
+/// the `control.sock` client thread (`PROG-013`, `PROG-077`).
+///
+/// Tracks presence explicitly with `has_beat: AtomicBool` so `0` is never overloaded as a magic
+/// sentinel (`PROG-055`). `record_beat` writes `last_beat_epoch_ms` before setting `has_beat`
+/// (`Release`), and `last_beat_epoch_ms` reads `has_beat` (`Acquire`) before reading the timestamp.
+#[derive(Debug)]
+pub struct UiHeartbeat {
+    /// Explicit presence bit distinguishing "never beaten" from any numeric timestamp.
+    has_beat: AtomicBool,
+    /// Last recorded Unix epoch millisecond written with `Release` ordering before `has_beat`.
+    last_beat_epoch_ms: AtomicU64,
+    /// Maximum tolerated milliseconds since the last beat before health reports a UI stall.
+    stall_threshold_ms: u64,
+}
+
+impl UiHeartbeat {
+    /// Constructs a `UiHeartbeat` with an explicit initial beat and stall threshold in milliseconds.
+    pub const fn new(initial_epoch_ms: Option<u64>, stall_threshold_ms: u64) -> Self {
+        match initial_epoch_ms {
+            Some(ms) => Self {
+                has_beat: AtomicBool::new(true),
+                last_beat_epoch_ms: AtomicU64::new(ms),
+                stall_threshold_ms,
+            },
+            None => Self {
+                has_beat: AtomicBool::new(false),
+                last_beat_epoch_ms: AtomicU64::new(0),
+                stall_threshold_ms,
+            },
+        }
+    }
+
+    /// Constructs a `UiHeartbeat` initialized to `current_epoch_ms()` with `DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS`.
+    pub fn new_now() -> Self {
+        Self::new(
+            Some(current_epoch_ms()),
+            DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
+        )
+    }
+
+    /// Records a UI-loop heartbeat timestamp in epoch milliseconds without taking any lock.
+    pub fn record_beat(&self, epoch_ms: u64) {
+        self.last_beat_epoch_ms.store(epoch_ms, Ordering::Release);
+        self.has_beat.store(true, Ordering::Release);
+    }
+
+    /// Records the current wall-clock epoch millisecond timestamp as the latest UI-loop heartbeat.
+    pub fn record_now(&self) {
+        self.record_beat(current_epoch_ms());
+    }
+
+    /// Reads the latest recorded heartbeat epoch millisecond timestamp, or `None` if never recorded.
+    pub fn last_beat_epoch_ms(&self) -> Option<u64> {
+        if !self.has_beat.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.last_beat_epoch_ms.load(Ordering::Acquire))
+    }
+
+    /// Evaluates a read-only `HealthReport` at an explicit `now_epoch_ms` value seam (`PROG-039`).
+    pub fn snapshot_at(
+        &self,
+        now_epoch_ms: u64,
+        pid: u32,
+        socket_path: &Path,
+        allow_orchestrate: bool,
+    ) -> HealthReport {
+        let (status, heartbeat_age_ms) = evaluate_ui_heartbeat(
+            self.last_beat_epoch_ms(),
+            now_epoch_ms,
+            self.stall_threshold_ms,
+        );
+        HealthReport {
+            status,
+            pid: Some(pid),
+            socket_path: socket_path.display().to_string(),
+            heartbeat_age_ms,
+            allow_orchestrate: Some(allow_orchestrate),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            detail: None,
+        }
+    }
+
+    /// Evaluates a read-only `HealthReport` using `current_epoch_ms()`.
+    pub fn snapshot_now(
+        &self,
+        pid: u32,
+        socket_path: &Path,
+        allow_orchestrate: bool,
+    ) -> HealthReport {
+        self.snapshot_at(current_epoch_ms(), pid, socket_path, allow_orchestrate)
+    }
+}
+
+/// Handles one JSON-RPC 2.0 request arriving directly on the `0o600` Unix control socket,
+/// delegating `"health"` to the non-blocking `health` callback without touching `dispatch`.
+///
+/// `"tools/call"` shares `parse_and_authorize_tool_call` with `McpServer` (`RULE-027`) so MCP
+/// callers (`owo-mux mcp`) remain strictly fail-closed under `policy`. `"ctl/call"` validates
+/// and dispatches the local `owo-mux ctl` CLI allowlist over the user-only `0o600` socket.
+pub fn handle_control_socket_line_with_health<F, H>(
+    line: &str,
+    policy: McpPolicy,
+    mut health: H,
+    mut dispatch: F,
+) -> String
+where
+    F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
+    H: FnMut() -> JsonValue,
+{
+    handle_control_socket_line_inner(line, policy, Some(&mut health), &mut dispatch)
+}
+
+/// Handles one JSON-RPC 2.0 `tools/call` or `ctl/call` request arriving directly on the `0o600`
+/// Unix control socket without a health provider (replies `-32601` to `"health"`).
+pub fn handle_control_socket_line<F>(line: &str, policy: McpPolicy, mut dispatch: F) -> String
+where
+    F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
+{
+    handle_control_socket_line_inner(line, policy, None, &mut dispatch)
+}
+
+/// Dispatches one JSON-RPC 2.0 `control.sock` request line (`ping`, `health`, `tools/call`, or `ctl/call`),
+/// enforcing `policy` on `tools/call` and returning a serialized JSON-RPC 2.0 response line.
+fn handle_control_socket_line_inner(
+    line: &str,
+    policy: McpPolicy,
+    health: Option<&mut dyn FnMut() -> JsonValue>,
+    dispatch: &mut dyn FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
+) -> String {
+    let envelope = match parse_jsonrpc_envelope(line) {
+        Ok(envelope) => envelope,
+        Err((error_id, err)) => {
+            return jsonrpc_error_line(error_id, err.jsonrpc_code(), &err.to_string());
+        }
+    };
+    let response_id = envelope.id.unwrap_or(JsonValue::Null);
+
+    match envelope.method.as_str() {
+        "ping" => jsonrpc_result_line(response_id, JsonValue::Object(BTreeMap::new())),
+        "health" => match health {
+            Some(provider) => jsonrpc_result_line(response_id, provider()),
+            None => jsonrpc_error_line(
+                response_id,
+                JSONRPC_METHOD_NOT_FOUND,
+                "unsupported control socket method `health`",
+            ),
+        },
+        "tools/call" | "ctl/call" => {
+            let parsed = if envelope.method == "tools/call" {
+                parse_and_authorize_tool_call(&envelope.params, policy)
+            } else {
+                parse_ctl_call(&envelope.params)
+            };
+            let command = match parsed {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+                }
+            };
+            match dispatch(command) {
+                Ok(payload) => jsonrpc_result_line(response_id, payload),
+                Err(err) => jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string()),
+            }
+        }
+        other => jsonrpc_error_line(
+            response_id,
+            JSONRPC_METHOD_NOT_FOUND,
+            &format!("unsupported control socket method `{other}`"),
+        ),
+    }
+}
+
+/// Builds a compact JSON-RPC 2.0 `"health"` request line for `owo-mux health`.
+pub fn encode_control_health_request(id: i64) -> String {
+    let mut req = BTreeMap::new();
+    req.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+    req.insert("id".into(), JsonValue::Integer(id));
+    req.insert("method".into(), JsonValue::String("health".into()));
+    JsonValue::Object(req).to_json_string()
+}
+
+/// Decoded payload of a JSON-RPC 2.0 `control.sock` reply (`RULE-027`).
+enum JsonRpcResponsePayload {
+    /// Successful `"result"` value paired with the matching request ID.
+    Result(JsonValue),
+    /// Structured JSON-RPC 2.0 `"error"` object returned by the listener.
+    Error {
+        /// Numeric JSON-RPC or OwO Mux error code.
+        code: i64,
+        /// Human-readable error diagnostic from the listener.
+        message: String,
+    },
+}
+
+/// Parses and validates a JSON-RPC 2.0 `control.sock` response line, verifying `"jsonrpc": "2.0"`
+/// and matching `expected_id` on success or returning `ControlError::ParseError` on malformed replies.
+fn decode_jsonrpc_response_envelope(
+    expected_id: i64,
+    line: &str,
+) -> Result<JsonRpcResponsePayload, ControlError> {
+    let parsed = parse_json(line.trim())?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(ControlError::ParseError(
+            "control socket response must be a JSON object".into(),
+        ));
+    };
+    if obj.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
+        return Err(ControlError::ParseError(
+            "control socket response missing `jsonrpc: \"2.0\"`".into(),
+        ));
+    }
+    if let Some(error_obj) = obj.get("error").and_then(JsonValue::as_object) {
+        let code = error_obj
+            .get("code")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(JSONRPC_INTERNAL_ERROR);
+        let message = error_obj
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("control socket error")
+            .to_string();
+        return Ok(JsonRpcResponsePayload::Error { code, message });
+    }
+    if obj.get("id").and_then(JsonValue::as_i64) != Some(expected_id) {
+        return Err(ControlError::ParseError(format!(
+            "control socket response id did not match expected request id {expected_id}"
+        )));
+    }
+    let result = obj.get("result").cloned().ok_or_else(|| {
+        ControlError::ParseError("control socket response missing `result`".into())
+    })?;
+    Ok(JsonRpcResponsePayload::Result(result))
+}
+
+/// Parses and validates a JSON-RPC 2.0 `"health"` response line returned by `UnixControlListener`.
+pub fn decode_control_health_response(
+    expected_id: i64,
+    line: &str,
+) -> Result<HealthReport, ControlError> {
+    match decode_jsonrpc_response_envelope(expected_id, line)? {
+        JsonRpcResponsePayload::Result(result) => HealthReport::from_json(&result),
+        JsonRpcResponsePayload::Error { code, message } => Err(match code {
+            JSONRPC_METHOD_NOT_FOUND => ControlError::MethodNotFound(message),
+            _ => ControlError::ExecutionFailed(message),
+        }),
+    }
+}
+
+/// Builds a compact JSON-RPC 2.0 `tools/call` request line for `UnixControlClient` (MCP proxy path).
+pub fn encode_control_socket_request(id: i64, command: &ControlCommand) -> String {
+    encode_control_method_request("tools/call", id, command)
+}
+
+/// Builds a compact JSON-RPC 2.0 `ctl/call` request line for `owo-mux ctl` over `control.sock`.
+pub fn encode_control_ctl_request(id: i64, command: &ControlCommand) -> String {
+    encode_control_method_request("ctl/call", id, command)
+}
+
+/// Encodes a JSON-RPC 2.0 call request line targeting `method` with `command`'s wire parameters (`RULE-027`).
+fn encode_control_method_request(method: &str, id: i64, command: &ControlCommand) -> String {
+    let mut params = BTreeMap::new();
+    params.insert("name".into(), JsonValue::String(command.tool_name().into()));
+    params.insert("arguments".into(), command.to_wire_params());
+
+    let mut req = BTreeMap::new();
+    req.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+    req.insert("id".into(), JsonValue::Integer(id));
+    req.insert("method".into(), JsonValue::String(method.into()));
+    req.insert("params".into(), JsonValue::Object(params));
+    JsonValue::Object(req).to_json_string()
+}
+
+/// Parses and validates a JSON-RPC 2.0 response line returned by `UnixControlListener`.
+pub fn decode_control_socket_response(
+    expected_id: i64,
+    tool_name: &str,
+    tier: CapabilityTier,
+    line: &str,
+) -> Result<JsonValue, ControlError> {
+    match decode_jsonrpc_response_envelope(expected_id, line)? {
+        JsonRpcResponsePayload::Result(result) => Ok(result),
+        JsonRpcResponsePayload::Error { code, message } => Err(match code {
+            JSONRPC_CAPABILITY_DENIED => ControlError::CapabilityDenied {
+                tool: tool_name.into(),
+                tier,
+                reason: message,
+            },
+            JSONRPC_INVALID_PARAMS => ControlError::InvalidParams {
+                tool: tool_name.into(),
+                message,
+            },
+            JSONRPC_METHOD_NOT_FOUND => ControlError::MethodNotFound(message),
+            JSONRPC_PARSE_ERROR => ControlError::ParseError(message),
+            JSONRPC_INVALID_REQUEST => ControlError::InvalidRequest(message),
+            _ => ControlError::ExecutionFailed(message),
+        }),
+    }
+}
+
+/// Formats a compact, RFC 8259-escaped JSON-RPC 2.0 error response line.
+pub fn jsonrpc_error_line(id: JsonValue, code: i64, message: &str) -> String {
+    let mut err = BTreeMap::new();
+    err.insert("code".into(), JsonValue::Integer(code));
+    err.insert("message".into(), JsonValue::String(message.into()));
+
+    let mut obj = BTreeMap::new();
+    obj.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+    obj.insert("id".into(), id);
+    obj.insert("error".into(), JsonValue::Object(err));
+    JsonValue::Object(obj).to_json_string()
+}
+
+/// Formats a compact JSON-RPC 2.0 success response line containing `id` and `result`.
+fn jsonrpc_result_line(id: JsonValue, result: JsonValue) -> String {
+    let mut obj = BTreeMap::new();
+    obj.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+    obj.insert("id".into(), id);
+    obj.insert("result".into(), result);
+    JsonValue::Object(obj).to_json_string()
+}
+
+/// Wraps a structured tool JSON payload inside the MCP `content` array with `isError: false`.
+fn wrap_mcp_tool_success(payload: JsonValue) -> JsonValue {
+    let text = payload.to_json_string();
+    let mut item = BTreeMap::new();
+    item.insert("type".into(), JsonValue::String("text".into()));
+    item.insert("text".into(), JsonValue::String(text));
+
+    let mut result = BTreeMap::new();
+    result.insert(
+        "content".into(),
+        JsonValue::Array(vec![JsonValue::Object(item)]),
+    );
+    result.insert("isError".into(), JsonValue::Bool(false));
+    JsonValue::Object(result)
+}
+
+/// Wraps an execution error message inside the MCP `content` array with `isError: true`.
+fn wrap_mcp_tool_error(message: &str) -> JsonValue {
+    let mut item = BTreeMap::new();
+    item.insert("type".into(), JsonValue::String("text".into()));
+    item.insert("text".into(), JsonValue::String(message.into()));
+
+    let mut result = BTreeMap::new();
+    result.insert(
+        "content".into(),
+        JsonValue::Array(vec![JsonValue::Object(item)]),
+    );
+    result.insert("isError".into(), JsonValue::Bool(true));
+    JsonValue::Object(result)
+}
+
+/// Builds the MCP `initialize` result advertising `MCP_PROTOCOL_VERSION`, tool capability, and server version.
+fn build_initialize_result() -> JsonValue {
+    let mut tools_cap = BTreeMap::new();
+    tools_cap.insert("listChanged".into(), JsonValue::Bool(false));
+
+    let mut capabilities = BTreeMap::new();
+    capabilities.insert("tools".into(), JsonValue::Object(tools_cap));
+
+    let mut server_info = BTreeMap::new();
+    server_info.insert("name".into(), JsonValue::String(MCP_SERVER_NAME.into()));
+    server_info.insert(
+        "version".into(),
+        JsonValue::String(env!("CARGO_PKG_VERSION").into()),
+    );
+
+    let mut result = BTreeMap::new();
+    result.insert(
+        "protocolVersion".into(),
+        JsonValue::String(MCP_PROTOCOL_VERSION.into()),
+    );
+    result.insert("capabilities".into(), JsonValue::Object(capabilities));
+    result.insert("serverInfo".into(), JsonValue::Object(server_info));
+    JsonValue::Object(result)
+}
+
+/// Builds the MCP `tools/list` catalog, omitting `orchestrate` tools unless `policy.allow_orchestrate()` is enabled.
+fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
+    let mut tools = vec![
+        tool_descriptor(
+            "get_state",
+            "Inspect the complete live cockpit state (Hosts + connection status, tmux_hosts_synced readiness, Sessions, Panels, layout, theme, settings, UI overlays, macOS window_ids, Keep Alive, active Artifact/WASM, Tickets + filter + Dispatch launcher, and last_error).",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "get_settings",
+            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, keep_alive_enabled, notifications, and session_override_count).",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "update_settings",
+            "Update and persist one or more OwO Mux preferences live across the main cockpit and Settings windows.",
+            json_object_schema(
+                &[
+                    (
+                        "theme_preset",
+                        SchemaType::Scalar("string"),
+                        "Theme preset: owo-brass, midnight, nord, gruvbox, catppuccin, tokyo_night, monochrome_dark, slate-light, or monochrome_light",
+                    ),
+                    (
+                        "attention_color",
+                        SchemaType::NullableString,
+                        "Needs-Attention highlight color (#RRGGBB, named swatch amber/cyan/violet/emerald/coral/crisp-white/crisp-ink, or 'default'/null to clear)",
+                    ),
+                    (
+                        "icon_pack",
+                        SchemaType::Scalar("string"),
+                        "Buddy Icon Pack: fitness_frenzy, standard (code_buddy_standard), or agent",
+                    ),
+                    (
+                        "apply_to_all",
+                        SchemaType::Scalar("boolean"),
+                        "When true, clears all per-Session Buddy sprite overrides immediately so every Session uses the active Icon Pack",
+                    ),
+                    (
+                        "show_inline_buddies",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide inline animated Buddy sprites in the Left Sessions Sidebar",
+                    ),
+                    (
+                        "default_sidebar_mode",
+                        SchemaType::Scalar("string"),
+                        "Preferred Left Sessions Sidebar mode: expanded or condensed",
+                    ),
+                    (
+                        "terminal_font_size_px",
+                        SchemaType::Scalar("number"),
+                        "Terminal monospace font size in logical pixels (9..=28)",
+                    ),
+                    (
+                        "ambient_visible",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide the top-middle ambient visualization bar",
+                    ),
+                    (
+                        "ambient_preset",
+                        SchemaType::Scalar("string"),
+                        "Ambient visualization preset: aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, or space",
+                    ),
+                    (
+                        "dangerously_skip_permissions",
+                        SchemaType::Scalar("boolean"),
+                        "Pass skip-permissions flags when launching coding agents (agy, claude, codex); off by default (requires orchestrate tier in MCP)",
+                    ),
+                    (
+                        "confirm_close_session",
+                        SchemaType::Scalar("boolean"),
+                        "Show a confirmation dialog before closing a Session from interactive UI triggers (on by default)",
+                    ),
+                    (
+                        "keep_alive_enabled",
+                        SchemaType::Scalar("boolean"),
+                        "Keep macOS awake via an unprivileged Keep Alive idle-sleep assertion while OwO Mux runs (on by default)",
+                    ),
+                    (
+                        "toast_enabled",
+                        SchemaType::Scalar("boolean"),
+                        "Enable or disable bottom-right toast notifications",
+                    ),
+                    (
+                        "bell_enabled",
+                        SchemaType::Scalar("boolean"),
+                        "Enable or disable the non-blocking macOS Bell chime on NeedsAttention and Ticket completion",
+                    ),
+                    (
+                        "auto_dismiss",
+                        SchemaType::Scalar("boolean"),
+                        "When true, toasts auto-dismiss after auto_dismiss_secs; when false, toasts remain until clicked or dismissed",
+                    ),
+                    (
+                        "auto_dismiss_secs",
+                        SchemaType::Scalar("number"),
+                        "Auto-dismiss timeout in seconds (2..=60, default 6)",
+                    ),
+                    (
+                        "notify_on_attention",
+                        SchemaType::Scalar("boolean"),
+                        "Notify when an unfocused Session enters NeedsAttention",
+                    ),
+                    (
+                        "notify_on_error",
+                        SchemaType::Scalar("boolean"),
+                        "Notify when runtime or Host errors occur",
+                    ),
+                    (
+                        "notify_on_info",
+                        SchemaType::Scalar("boolean"),
+                        "Notify on informational and Ticket-Done completion events",
+                    ),
+                    (
+                        "toast_info_color",
+                        SchemaType::NullableString,
+                        "Custom accent color for Info toasts (#RRGGBB, named swatch, or 'default'/null to inherit theme)",
+                    ),
+                    (
+                        "toast_attention_color",
+                        SchemaType::NullableString,
+                        "Custom accent color for NeedsAttention toasts (#RRGGBB, named swatch, or 'default'/null to inherit theme)",
+                    ),
+                    (
+                        "toast_error_color",
+                        SchemaType::NullableString,
+                        "Custom accent color for Error toasts (#RRGGBB, named swatch, or 'default'/null to inherit theme)",
+                    ),
+                    (
+                        "toast_success_color",
+                        SchemaType::NullableString,
+                        "Custom accent color for Success / Ticket-Done toasts (#RRGGBB, named swatch, or 'default'/null to inherit theme)",
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "send_toast",
+            "Enqueue a bottom-right toast notification (and optional Bell chime) honoring persisted NotificationSettings.",
+            json_object_schema(
+                &[
+                    (
+                        "kind",
+                        SchemaType::Scalar("string"),
+                        "Notification kind: info (default), attention (or needs_attention), error, or success",
+                    ),
+                    (
+                        "title",
+                        SchemaType::Scalar("string"),
+                        "Required non-empty toast heading (max 120 chars)",
+                    ),
+                    (
+                        "body",
+                        SchemaType::Scalar("string"),
+                        "Optional detail body line (max 400 chars)",
+                    ),
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Optional Session ID focused immediately when clicking the toast body",
+                    ),
+                    (
+                        "action",
+                        SchemaType::Scalar("string"),
+                        "Optional action button target: open_settings (or configure)",
+                    ),
+                    (
+                        "action_label",
+                        SchemaType::Scalar("string"),
+                        "Optional custom label for the action button (requires action; defaults to 'Configure')",
+                    ),
+                ],
+                &["title"],
+            ),
+        ),
+        tool_descriptor(
+            "dismiss_toasts",
+            "Dismiss one active bottom-right toast by toast_id or clear all active toasts when omitted.",
+            json_object_schema(
+                &[(
+                    "toast_id",
+                    SchemaType::Scalar("integer"),
+                    "Optional toast ID to dismiss; omit to dismiss all active toasts",
+                )],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "navigate_ui",
+            "Open, close, or switch OwO Mux UI surfaces (settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, sidebar_mode, right_tab) and return live UI + window_id metadata.",
+            json_object_schema(
+                &[
+                    (
+                        "target",
+                        SchemaType::Scalar("string"),
+                        "UI target: settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, sidebar_mode, or right_tab",
+                    ),
+                    (
+                        "action",
+                        SchemaType::Scalar("string"),
+                        "Action: open/close for overlays & Settings, expanded/condensed for sidebar_mode, tickets/artifacts for right_tab",
+                    ),
+                    (
+                        "ticket_id",
+                        SchemaType::Scalar("string"),
+                        "Required when opening ticket_detail (canonical Ticket id, e.g. owner/repo#137)",
+                    ),
+                    (
+                        "query",
+                        SchemaType::Scalar("string"),
+                        "Optional initial search query when opening command_palette",
+                    ),
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Optional target Session numeric id when opening icon_picker (defaults to active Session)",
+                    ),
+                ],
+                &["target", "action"],
+            ),
+        ),
+        tool_descriptor(
+            "list_panels",
+            "List OwO Mux Panels, their visibility, and any registered Rust -> WASM visualization Panels.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "toggle_panel",
+            "Toggle visibility of a single built-in Panel slot (buddies, tickets, or artifact; sidebar and terminal cannot be hidden).",
+            json_object_schema(
+                &[(
+                    "slot",
+                    SchemaType::Scalar("string"),
+                    "Panel slot to toggle: buddies, tickets, or artifact (sidebar and terminal stay visible)",
+                )],
+                &["slot"],
+            ),
+        ),
+        tool_descriptor(
+            "reset_layout",
+            "Reset Panel visibility to the default layout preset (Cmd+Shift+0 equivalent) and close transient popovers.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "open_artifact",
+            "Open a live http(s) URL, local HTML file, local HTML folder, or WASM directory in the docked Artifact Panel.",
+            json_object_schema(
+                &[
+                    (
+                        "target",
+                        SchemaType::Scalar("string"),
+                        "http(s) URL or local HTML/WASM path",
+                    ),
+                    (
+                        "title",
+                        SchemaType::Scalar("string"),
+                        "Optional Artifact display title",
+                    ),
+                ],
+                &["target"],
+            ),
+        ),
+        tool_descriptor(
+            "close_artifact",
+            "Tear down the active Artifact WKWebView and loopback asset server cleanly.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "register_wasm_panel",
+            "Register a validated Rust -> WASM visualization directory (index.html + .wasm) as a reloadable Panel.",
+            json_object_schema(
+                &[
+                    (
+                        "id",
+                        SchemaType::Scalar("string"),
+                        "Unique ASCII slug for the WASM Panel",
+                    ),
+                    (
+                        "path",
+                        SchemaType::Scalar("string"),
+                        "Local directory containing index.html and a .wasm module",
+                    ),
+                    (
+                        "title",
+                        SchemaType::Scalar("string"),
+                        "Optional display title",
+                    ),
+                    (
+                        "open",
+                        SchemaType::Scalar("boolean"),
+                        "Whether to open the Panel immediately (default true)",
+                    ),
+                ],
+                &["id", "path"],
+            ),
+        ),
+        tool_descriptor(
+            "reload_panel",
+            "Reload the docked Artifact Panel, a registered WASM Panel by id, or refresh the Tickets Panel.",
+            json_object_schema(
+                &[(
+                    "panel_id",
+                    SchemaType::Scalar("string"),
+                    "Optional panel id ('artifact', 'tickets', or a registered WASM panel id)",
+                )],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "set_layout",
+            "Update Panel visibility using a named preset (default, focus, review) and/or explicit per-Panel booleans.",
+            json_object_schema(
+                &[
+                    (
+                        "preset",
+                        SchemaType::Scalar("string"),
+                        "Optional preset: default, focus, or review",
+                    ),
+                    (
+                        "sidebar",
+                        SchemaType::Scalar("boolean"),
+                        "Keep the Left Sessions Sidebar visible (false is rejected because the Sidebar cannot be hidden)",
+                    ),
+                    (
+                        "buddies_sliver",
+                        SchemaType::Scalar("boolean"),
+                        "Show/hide inline Buddy sprites on Sidebar Session rows",
+                    ),
+                    (
+                        "tickets",
+                        SchemaType::Scalar("boolean"),
+                        "Show/hide the Tickets tab in the right drawer (mutually exclusive with artifact)",
+                    ),
+                    (
+                        "artifact",
+                        SchemaType::Scalar("boolean"),
+                        "Show/hide the Artifacts tab in the right drawer (mutually exclusive with tickets; takes precedence if both true)",
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "set_theme",
+            "Switch the live OwO Mux theme preset (owo-brass, midnight, nord, gruvbox, catppuccin, tokyo_night, monochrome_dark, slate-light, monochrome_light) and/or #RRGGBB color overrides.",
+            json_object_schema(
+                &[
+                    ("preset", SchemaType::Scalar("string"), "Theme preset name"),
+                    (
+                        "overrides",
+                        SchemaType::Scalar("object"),
+                        "Optional map of theme color token names to #RRGGBB hex values",
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "get_keep_alive_status",
+            "Inspect live Keep Alive status, AC/battery/display clamshell classification, lid-safe remote Sessions, popover state, and probe error.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "toggle_keep_alive",
+            "Toggle the unprivileged macOS Keep Alive idle-sleep assertion on or off and refresh live power telemetry.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "set_keep_alive_popover",
+            "Close the removed Keep Alive clamshell popover (idempotent no-op returning popover_open: false; open and toggle return an error because lid-safe Keep Alive is always on by default).",
+            json_object_schema(
+                &[(
+                    "action",
+                    SchemaType::Scalar("string"),
+                    "Popover action: close (open and toggle are rejected because the popover UI was removed)",
+                )],
+                &["action"],
+            ),
+        ),
+        tool_descriptor(
+            "set_buddy_species",
+            "Switch a Session's Buddy to a built-in Fitness Frenzy pixel-art character.",
+            json_object_schema(
+                &[
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
+                    (
+                        "species",
+                        SchemaType::Scalar("string"),
+                        BUILTIN_SPECIES_SCHEMA_HELP,
+                    ),
+                ],
+                &["session_id", "species"],
+            ),
+        ),
+        tool_descriptor(
+            "set_buddy_sprite",
+            "Customize a Session's Buddy with a built-in species, cross-pack icon (\"<pack>:<slug>\"), custom RGBA base64 pixel grid, or clear: true.",
+            json_object_schema(
+                &[
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
+                    (
+                        "species",
+                        SchemaType::Scalar("string"),
+                        BUILTIN_SPECIES_SCHEMA_HELP,
+                    ),
+                    (
+                        "icon",
+                        SchemaType::Scalar("string"),
+                        BUILTIN_ICON_SCHEMA_HELP,
+                    ),
+                    (
+                        "custom_rgba",
+                        SchemaType::Scalar("object"),
+                        "Custom RGBA sprite {width, height, rgba_base64}",
+                    ),
+                    (
+                        "clear",
+                        SchemaType::Scalar("boolean"),
+                        "Clear sprite override back to active pack default",
+                    ),
+                ],
+                &["session_id"],
+            ),
+        ),
+        tool_descriptor(
+            "set_buddy_note",
+            "Set or clear (pass null) the compact inline note beside a Session's Buddy.",
+            json_object_schema(
+                &[
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
+                    (
+                        "note",
+                        SchemaType::NullableString,
+                        "Short note text (up to 32 chars) or null to clear",
+                    ),
+                ],
+                &["session_id"],
+            ),
+        ),
+        tool_descriptor(
+            "list_sessions",
+            "List active Sessions with their Host, status, unread attention flag, linked Ticket, and Buddy.",
+            json_object_schema(
+                &[
+                    (
+                        "host_id",
+                        SchemaType::Scalar("string"),
+                        "Optional Host id filter (e.g. local, devbox)",
+                    ),
+                    (
+                        "status",
+                        SchemaType::Scalar("string"),
+                        "Optional status filter: running, needs_attention, stopped, error",
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "get_session_status",
+            "Inspect live status, working directory, linked Ticket, and Buddy metadata for a single Session.",
+            json_object_schema(
+                &[(
+                    "session_id",
+                    SchemaType::Scalar("integer"),
+                    "Target Session numeric id",
+                )],
+                &["session_id"],
+            ),
+        ),
+        tool_descriptor(
+            "focus_session",
+            "Switch active cockpit focus to a Session by session_id or 1-based Sidebar index, clear its unread attention badge, and optionally bring the macOS window to the foreground (default true).",
+            json_object_schema(
+                &[
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id (mutually exclusive with index)",
+                    ),
+                    (
+                        "index",
+                        SchemaType::Scalar("integer"),
+                        "Target 1-based Sidebar Session index (mutually exclusive with session_id)",
+                    ),
+                    (
+                        "activate",
+                        SchemaType::Scalar("boolean"),
+                        "Bring the OwO Mux window to the foreground and focus the terminal (default true)",
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "cycle_session",
+            "Cycle active cockpit focus to the next or previous Session in deterministic Sidebar order (wrapping cleanly) and optionally bring the macOS window to the foreground (default true).",
+            json_object_schema(
+                &[
+                    (
+                        "direction",
+                        SchemaType::Scalar("string"),
+                        "Traversal direction: next or prev",
+                    ),
+                    (
+                        "activate",
+                        SchemaType::Scalar("boolean"),
+                        "Bring the OwO Mux window to the foreground and focus the terminal (default true)",
+                    ),
+                ],
+                &["direction"],
+            ),
+        ),
+        tool_descriptor(
+            "focus_next_attention",
+            "Jump to the next Session in NeedsAttention status (Cmd+Shift+U equivalent) and optionally bring the macOS window to the foreground (default true).",
+            json_object_schema(
+                &[(
+                    "activate",
+                    SchemaType::Scalar("boolean"),
+                    "Bring the OwO Mux window to the foreground when a NeedsAttention Session is found (default true)",
+                )],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "activate",
+            "Bring the OwO Mux macOS window to the foreground and focus the active terminal pane.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "list_tickets",
+            "List tracked open Tickets grouped by Frontier, Active, or Blocked state.",
+            json_object_schema(
+                &[
+                    (
+                        "state",
+                        SchemaType::Scalar("string"),
+                        "Optional state filter: frontier, active, blocked, closed",
+                    ),
+                    (
+                        "repository",
+                        SchemaType::Scalar("string"),
+                        "Optional owner/repo filter",
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "set_ticket_filter",
+            "Switch the Tickets Panel filter (all, current-repo, frontier, active, or blocked).",
+            json_object_schema(
+                &[(
+                    "filter",
+                    SchemaType::Scalar("string"),
+                    "Target filter: all, current-repo, frontier, active, or blocked",
+                )],
+                &["filter"],
+            ),
+        ),
+        tool_descriptor(
+            "focus_ticket",
+            "Focus the live Session linked to a Ticket and optionally bring the OwO Mux window to the foreground (default true).",
+            json_object_schema(
+                &[
+                    (
+                        "ticket_id",
+                        SchemaType::Scalar("string"),
+                        "Canonical Ticket id (e.g. owner/repo#37)",
+                    ),
+                    (
+                        "activate",
+                        SchemaType::Scalar("boolean"),
+                        "Bring the OwO Mux window to the foreground and focus the terminal (default true)",
+                    ),
+                ],
+                &["ticket_id"],
+            ),
+        ),
+    ];
+
+    if policy.allows(CapabilityTier::Orchestrate) {
+        tools.push(tool_descriptor(
+            "create_session",
+            "[orchestrate] Spawn a new interactive terminal Session on a local or remote Host.",
+            json_object_schema(
+                &[
+                    (
+                        "host_id",
+                        SchemaType::Scalar("string"),
+                        "Target Host id (defaults to local Host)",
+                    ),
+                    (
+                        "title",
+                        SchemaType::Scalar("string"),
+                        "Optional Session title",
+                    ),
+                    (
+                        "working_directory",
+                        SchemaType::Scalar("string"),
+                        "Optional initial working directory",
+                    ),
+                    (
+                        "program",
+                        SchemaType::Scalar("string"),
+                        "Optional executable to launch",
+                    ),
+                    (
+                        "args",
+                        SchemaType::StringArray,
+                        "Optional argument list for program",
+                    ),
+                    (
+                        "activate",
+                        SchemaType::Scalar("boolean"),
+                        "Bring the OwO Mux window to the foreground and focus the terminal (default true)",
+                    ),
+                ],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "close_session",
+            "[orchestrate] Close a target Session by id, or close the currently active Session when session_id is omitted.",
+            json_object_schema(
+                &[(
+                    "session_id",
+                    SchemaType::Scalar("integer"),
+                    "Optional target Session numeric id (defaults to active Session)",
+                )],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "dispatch_ticket",
+            "[orchestrate] Prepare a fresh git worktree and launch a linked agent Session for an open Ticket.",
+            json_object_schema(
+                &[
+                    ("ticket_id", SchemaType::Scalar("string"), "Canonical Ticket id (e.g. owner/repo#18)"),
+                    ("host_id", SchemaType::Scalar("string"), "Optional target Host id"),
+                    ("agent", SchemaType::Scalar("string"), "Optional agent CLI command (e.g. agy, claude, codex)"),
+                ],
+                &["ticket_id"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "open_ticket_launcher",
+            "[orchestrate] Open the pre-filled worktree Dispatch launcher for an open Ticket.",
+            json_object_schema(
+                &[(
+                    "ticket_id",
+                    SchemaType::Scalar("string"),
+                    "Canonical Ticket id (e.g. owner/repo#37)",
+                )],
+                &["ticket_id"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "select_launcher_host",
+            "[orchestrate] Select the target Host inside the currently open Ticket Dispatch launcher.",
+            json_object_schema(
+                &[(
+                    "host_id",
+                    SchemaType::Scalar("string"),
+                    "Registered Host id (e.g. local, devbox)",
+                )],
+                &["host_id"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "select_launcher_agent",
+            "[orchestrate] Select the coding-agent CLI command inside the currently open Ticket Dispatch launcher.",
+            json_object_schema(
+                &[(
+                    "agent",
+                    SchemaType::Scalar("string"),
+                    "Coding-agent CLI command (e.g. agy, claude, codex)",
+                )],
+                &["agent"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "confirm_ticket_launcher",
+            "[orchestrate] Confirm and launch the currently open Ticket Dispatch launcher to prepare a worktree and spawn its linked Session.",
+            json_object_schema(&[], &[]),
+        ));
+        tools.push(tool_descriptor(
+            "cancel_ticket_launcher",
+            "[orchestrate] Close the currently open Ticket Dispatch launcher and cancel any in-flight worktree launch.",
+            json_object_schema(&[], &[]),
+        ));
+        tools.push(tool_descriptor(
+            "send_keys",
+            "[orchestrate] Send text, bracketed paste, Enter, and/or special/control keys to a Session's terminal PTY (defaults to active Session).",
+            json_object_schema(
+                &[
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Optional target Session numeric id (defaults to active Session)",
+                    ),
+                    (
+                        "text",
+                        SchemaType::Scalar("string"),
+                        "Optional text payload to send before keys/enter",
+                    ),
+                    (
+                        "key",
+                        SchemaType::Scalar("string"),
+                        "Optional single special/control key name (e.g. ctrl-c, escape, tab, up)",
+                    ),
+                    (
+                        "keys",
+                        SchemaType::StringArray,
+                        "Optional ordered list of special/control key names (mutually exclusive with key)",
+                    ),
+                    (
+                        "enter",
+                        SchemaType::Scalar("boolean"),
+                        "Append carriage return (Enter) after text and keys",
+                    ),
+                    (
+                        "bracketed_paste",
+                        SchemaType::Scalar("boolean"),
+                        "Encode text using bracketed paste when supported",
+                    ),
+                ],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "read_terminal",
+            "[orchestrate] Capture the visible terminal text snapshot and grid dimensions for a Session (defaults to active Session).",
+            json_object_schema(
+                &[(
+                    "session_id",
+                    SchemaType::Scalar("integer"),
+                    "Optional target Session numeric id (defaults to active Session)",
+                )],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "capture_screenshot",
+            "[orchestrate] Capture a PNG screenshot of the main cockpit or Settings macOS window client-side via screencapture -l <window_id>.",
+            json_object_schema(
+                &[
+                    (
+                        "window",
+                        SchemaType::Scalar("string"),
+                        "Target macOS window: main (default) or settings",
+                    ),
+                    (
+                        "open",
+                        SchemaType::Scalar("boolean"),
+                        "When true and window is settings while closed, open Settings before capturing (default false)",
+                    ),
+                    (
+                        "output",
+                        SchemaType::Scalar("string"),
+                        "Optional explicit PNG output file path",
+                    ),
+                ],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "quit",
+            "[orchestrate] Cleanly quit the running OwO Mux desktop application and unlink control.sock.",
+            json_object_schema(&[], &[]),
+        ));
+    }
+
+    let mut result = BTreeMap::new();
+    result.insert("tools".into(), JsonValue::Array(tools));
+    JsonValue::Object(result)
+}
+
+/// JSON Schema property type emitted by `json_object_schema` for MCP `tools/list` descriptors.
+#[derive(Clone, Copy)]
+enum SchemaType {
+    /// Single primitive JSON Schema type name (such as `"string"`, `"boolean"`, or `"integer"`).
+    Scalar(&'static str),
+    /// Nullable string schema `["string", "null"]` used for optional clearable fields.
+    NullableString,
+    /// Array-of-strings schema `{ "type": "array", "items": { "type": "string" } }`.
+    StringArray,
+}
+
+/// Shared MCP schema description listing all built-in Fitness Frenzy Buddy species slugs.
+const BUILTIN_SPECIES_SCHEMA_HELP: &str = "Built-in Fitness Frenzy species: mumbo, crypto, lil_coach, jumper, shiney, mr_melts, cake, caky3, mini_coach, bronze, silver, gold, diamond";
+/// Shared MCP schema description for cross-pack `"<pack>:<slug>"` Buddy icon identifiers.
+const BUILTIN_ICON_SCHEMA_HELP: &str = "Cross-pack icon id \"<pack>:<slug>\" (packs: fitness_frenzy, code_buddy_standard, agent; standard slugs: squircle, pill, spark, hex, cloud, cube, orbit, ghost; agent slugs: claude_code, gemini_antigravity, codex, shell)";
+
+/// Extracts and validates the required `species` field against built-in Fitness Frenzy species names and legacy aliases.
+fn require_buddy_species(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+) -> Result<crate::domain::BuddySpecies, ControlError> {
+    let raw_species = require_non_empty_string(tool, args, "species")?;
+    parse_species_name(&raw_species).map_err(|err| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: err.to_string(),
+    })
+}
+
+/// Extracts and validates the required `icon` field (`"<pack>:<slug>"`) against registered Buddy icon packs.
+fn require_buddy_icon(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+) -> Result<BuddyIconId, ControlError> {
+    let raw_icon = require_non_empty_string(tool, args, "icon")?;
+    BuddyIconId::parse_wire_id(&raw_icon).map_err(|err| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: err.to_string(),
+    })
+}
+
+/// Builds a single MCP `tools/list` tool descriptor object with `name`, `description`, and `inputSchema`.
+fn tool_descriptor(name: &str, description: &str, input_schema: JsonValue) -> JsonValue {
+    let mut tool = BTreeMap::new();
+    tool.insert("name".into(), JsonValue::String(name.into()));
+    tool.insert("description".into(), JsonValue::String(description.into()));
+    tool.insert("inputSchema".into(), input_schema);
+    JsonValue::Object(tool)
+}
+
+/// Builds a strict (`additionalProperties: false`) JSON Schema `object` definition from property tuples and required keys.
+fn json_object_schema(properties: &[(&str, SchemaType, &str)], required: &[&str]) -> JsonValue {
+    let mut props_map = BTreeMap::new();
+    for (prop_name, prop_type, description) in properties {
+        let mut prop = BTreeMap::new();
+        match prop_type {
+            SchemaType::Scalar(scalar_type) => {
+                prop.insert("type".into(), JsonValue::String((*scalar_type).into()));
+            }
+            SchemaType::NullableString => {
+                prop.insert(
+                    "type".into(),
+                    JsonValue::Array(vec![
+                        JsonValue::String("string".into()),
+                        JsonValue::String("null".into()),
+                    ]),
+                );
+            }
+            SchemaType::StringArray => {
+                prop.insert("type".into(), JsonValue::String("array".into()));
+                let mut item_schema = BTreeMap::new();
+                item_schema.insert("type".into(), JsonValue::String("string".into()));
+                prop.insert("items".into(), JsonValue::Object(item_schema));
+            }
+        }
+        prop.insert(
+            "description".into(),
+            JsonValue::String((*description).into()),
+        );
+        props_map.insert((*prop_name).to_string(), JsonValue::Object(prop));
+    }
+    let mut schema = BTreeMap::new();
+    schema.insert("type".into(), JsonValue::String("object".into()));
+    schema.insert("properties".into(), JsonValue::Object(props_map));
+    if !required.is_empty() {
+        schema.insert(
+            "required".into(),
+            JsonValue::Array(
+                required
+                    .iter()
+                    .map(|name| JsonValue::String((*name).into()))
+                    .collect(),
+            ),
+        );
+    }
+    schema.insert("additionalProperties".into(), JsonValue::Bool(false));
+    JsonValue::Object(schema)
+}
+
+/// Simulated open Dispatch launcher state stored inside `SimControlServer`.
+#[cfg(any(test, feature = "sim"))]
+#[derive(Debug, Clone)]
+struct SimDispatchLauncher {
+    /// Target Ticket loaded into the simulated launcher.
+    ticket: TicketRecord,
+    /// Selected Host ID for the simulated dispatch.
+    selected_host_id: HostId,
+    /// Selected coding-agent CLI command.
+    selected_agent: String,
+    /// Synthetic checkout root path for the simulated repository.
+    repo_root: String,
+    /// Precomputed simulated `DispatchPlan` preview, or error string.
+    cached_preview: Result<DispatchPlan, String>,
+}
+
+#[cfg(any(test, feature = "sim"))]
+impl SimDispatchLauncher {
+    /// Builds a simulated launcher state with a precomputed `DispatchPlan` preview.
+    fn new(ticket: TicketRecord, selected_host_id: HostId, selected_agent: String) -> Self {
+        let repo_root = format!("/tmp/{}", ticket.id.as_str().replace(['/', '#'], "-"));
+        let cached_preview = plan_worktree_dispatch(&DispatchRequest {
+            ticket: ticket.clone(),
+            host_id: selected_host_id.clone(),
+            repo_root: repo_root.clone(),
+            agent_command: selected_agent.clone(),
+        })
+        .map_err(|err| err.to_string());
+        Self {
+            ticket,
+            selected_host_id,
+            selected_agent,
+            repo_root,
+            cached_preview,
+        }
+    }
+
+    /// Recomputes `cached_preview` after Host or Agent selection changes.
+    fn recompute_preview(&mut self) {
+        self.cached_preview = plan_worktree_dispatch(&DispatchRequest {
+            ticket: self.ticket.clone(),
+            host_id: self.selected_host_id.clone(),
+            repo_root: self.repo_root.clone(),
+            agent_command: self.selected_agent.clone(),
+        })
+        .map_err(|err| err.to_string());
+    }
+
+    /// Projects this simulated launcher into a `DispatchLauncherSnapshot`.
+    fn snapshot(&self) -> DispatchLauncherSnapshot {
+        let (branch, worktree_path, preview_error) = match &self.cached_preview {
+            Ok(plan) => (
+                Some(plan.branch_name.clone()),
+                Some(plan.worktree_path.clone()),
+                None,
+            ),
+            Err(err) => (None, None, Some(err.clone())),
+        };
+        DispatchLauncherSnapshot {
+            open: true,
+            ticket_id: Some(self.ticket.id.clone()),
+            ticket_title: Some(self.ticket.title.clone()),
+            host_id: Some(self.selected_host_id.clone()),
+            agent: Some(self.selected_agent.clone()),
+            repo_root: Some(self.repo_root.clone()),
+            branch,
+            worktree_path,
+            preview_error,
+            launching: false,
+            error: None,
+        }
+    }
+}
+
+/// Metadata for the currently loaded Artifact inside `SimControlServer`, grouped so no fields can drift (`RULE-027`).
+#[cfg(any(test, feature = "sim"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SimActiveArtifact {
+    /// Classification of the active Artifact (`LiveUrl`, local HTML, or WASM).
+    kind: ArtifactKind,
+    /// Display title (custom override or derived label).
+    title: String,
+    /// Active URL served in the simulated Artifact host.
+    url: String,
+    /// Canonical root directory for local/WASM Artifacts, if any.
+    root_dir: Option<String>,
+    /// Relative entry filename (such as `index.html`) for local/WASM Artifacts, if any.
+    entry_relative_path: Option<String>,
+    /// Monotonic hot-reload revision for local/WASM Artifacts (`None` for live URLs, matching `CockpitShell`).
+    revision: Option<u64>,
+}
+
+/// Compile-time gated in-memory `ControlServer` simulator (`PROG-039`, `PROG-045`).
+#[cfg(any(test, feature = "sim"))]
+pub struct SimControlServer {
+    /// In-memory cockpit runtime driving simulated local/remote Sessions and terminals.
+    runtime: CockpitRuntime<SimSessionBackend, SimTerminalBackend>,
+    /// Simulated Buddy sprite/note state controller mirroring `CockpitShell`.
+    buddies: BuddyStateController,
+    /// Simulated Keep Alive controller backed by `SimPowerAssertion`.
+    keep_alive: KeepAliveController<SimPowerAssertion>,
+    /// Handle to the simulated power provider for test environment injection.
+    power_sim: SimPowerAssertion,
+    /// Latest simulated Keep Alive probe error, if any.
+    keep_alive_error: Option<String>,
+    /// Simulated per-Host connection status overrides keyed by `HostId`.
+    host_connection_statuses: BTreeMap<HostId, HostConnectionStatus>,
+    /// Simulated readiness flag indicating all configured persistent `tmux` Hosts finished initial sync.
+    tmux_hosts_synced: bool,
+    /// Currently active simulated color theme preset.
+    theme_preset: ThemePreset,
+    /// Resolved theme color tokens after applying any `set_theme` overrides.
+    theme_colors: ThemeColors,
+    /// Persisted application preferences mirrored by `get_settings` and `update_settings`.
+    app_settings: AppSettings,
+    /// Simulated ambient bar visibility and preset state.
+    ambient: AmbientSliverState,
+    /// Live 2-state Left Sessions Sidebar mode.
+    sidebar_mode: SidebarMode,
+    /// Whether the simulated Settings window is currently open.
+    settings_open: bool,
+    /// Whether the simulated Tickets Kanban modal is currently open.
+    kanban_open: bool,
+    /// Canonical Ticket ID open inside the simulated Ticket Detail modal, if any.
+    ticket_detail_id: Option<TicketId>,
+    /// Whether the simulated Command Palette modal is currently open.
+    command_palette_open: bool,
+    /// Last simulated Command Palette query text, if open.
+    command_palette_query: Option<String>,
+    /// Whether the simulated Buddy Character Picker popover is currently open.
+    icon_picker_open: bool,
+    /// Whether the simulated Ambient Style Picker popover is currently open.
+    ambient_picker_open: bool,
+    /// Whether the simulated System Monitor modal is currently open.
+    system_monitor_open: bool,
+    /// Simulated macOS `CGWindowID` for the main cockpit window.
+    main_window_id: Option<u32>,
+    /// Simulated macOS `CGWindowID` for the Settings window while open.
+    settings_window_id: Option<u32>,
+    /// Map of registered WASM Panels keyed by Panel ID.
+    wasm_panels: BTreeMap<String, RegisteredWasmPanel>,
+    /// Currently loaded registered WASM Panel ID, preserved while the Artifacts tab is hidden.
+    active_wasm_id: Option<String>,
+    /// Currently loaded simulated Artifact metadata, or `None` when closed.
+    active_artifact: Option<SimActiveArtifact>,
+    /// Latest simulated Artifact error banner message, if any.
+    artifact_error: Option<String>,
+    /// Monotonic counter incremented on each local/WASM Artifact open or reload for test assertions.
+    artifact_revision: u64,
+    /// Cached simulated Ticket records returned by `list_tickets` and targeted by `dispatch_ticket`.
+    ticket_records: Vec<TicketRecord>,
+    /// Active simulated Tickets Panel filter mode.
+    ticket_filter: TicketFilter,
+    /// Active simulated repository used when `ticket_filter` is `CurrentRepo`.
+    current_repo: Option<RepoSlug>,
+    /// Simulated Tickets Panel sync error, if any.
+    tickets_status_error: Option<String>,
+    /// Simulated Tickets Panel sync lifecycle phase.
+    tickets_sync_phase: TicketSyncPhase,
+    /// Simulated monotonic millisecond timestamp of the most recent completed Ticket sync.
+    tickets_last_synced_at_ms: Option<u64>,
+    /// Currently open simulated Dispatch launcher, if any.
+    dispatch_launcher: Option<SimDispatchLauncher>,
+    /// Latest simulated top-level cockpit error banner, if any.
+    last_error: Option<String>,
+    /// Simulated bottom-right toast queue backing `send_toast` and `dismiss_toasts`.
+    toasts: ToastCenter,
+    /// In-memory Bell player double so simulated tests never emit audio (`PROG-039`).
+    bell: SimBellPlayer,
+    /// Monotonic simulated clock used when enqueuing toasts in `SimControlServer`.
+    sim_toast_clock_ms: u64,
+    /// Counter recording how many commands requested foreground macOS window activation.
+    window_activations: u64,
+    /// Flag set to `true` when `ControlCommand::Quit` is executed in tests.
+    quit_requested: bool,
+}
+
+#[cfg(any(test, feature = "sim"))]
+impl SimControlServer {
+    /// Creates a `SimControlServer` initialized with local Host `local` and one active shell Session.
+    pub fn new_with_local_session() -> Result<Self, CoreError> {
+        let size = TerminalSize::new(
+            SIM_TERMINAL_COLS,
+            SIM_TERMINAL_ROWS,
+            SIM_CELL_WIDTH_PX,
+            SIM_CELL_HEIGHT_PX,
+        )?;
+        let local_host = Host::local(
+            HostId::new(crate::host_config::DEFAULT_LOCAL_HOST_ID),
+            crate::host_config::DEFAULT_LOCAL_HOST_LABEL,
+        );
+        let mut runtime = CockpitRuntime::new(
+            local_host,
+            SimSessionBackend::new(),
+            size,
+            |terminal_size| Ok(SimTerminalBackend::new(terminal_size)),
+        );
+        runtime.spawn_local_session("zsh".into(), Some("/tmp".into()))?;
+        let power_sim = SimPowerAssertion::new(PowerEnvironment::default());
+        let mut keep_alive = KeepAliveController::new(power_sim.clone());
+        keep_alive.enable()?;
+        Ok(Self {
+            runtime,
+            buddies: BuddyStateController::new(),
+            keep_alive,
+            power_sim,
+            keep_alive_error: None,
+            host_connection_statuses: BTreeMap::new(),
+            tmux_hosts_synced: true,
+            theme_preset: ThemePreset::Midnight,
+            theme_colors: ThemeColors::default(),
+            app_settings: AppSettings::default(),
+            ambient: AmbientSliverState::default(),
+            sidebar_mode: SidebarMode::Expanded,
+            settings_open: false,
+            kanban_open: false,
+            ticket_detail_id: None,
+            command_palette_open: false,
+            command_palette_query: None,
+            icon_picker_open: false,
+            ambient_picker_open: false,
+            system_monitor_open: false,
+            main_window_id: Some(1001),
+            settings_window_id: None,
+            wasm_panels: BTreeMap::new(),
+            active_wasm_id: None,
+            active_artifact: None,
+            artifact_error: None,
+            artifact_revision: 0,
+            ticket_records: Vec::new(),
+            ticket_filter: TicketFilter::AllWatchedRepos,
+            current_repo: None,
+            tickets_status_error: None,
+            tickets_sync_phase: TicketSyncPhase::Idle,
+            tickets_last_synced_at_ms: None,
+            dispatch_launcher: None,
+            last_error: None,
+            toasts: ToastCenter::new(),
+            bell: SimBellPlayer::new(),
+            sim_toast_clock_ms: 1_000,
+            window_activations: 0,
+            quit_requested: false,
+        })
+    }
+
+    /// Records a simulated remote Host connection status reported by `get_state`.
+    pub fn set_host_connection_status(&mut self, host_id: HostId, status: HostConnectionStatus) {
+        self.host_connection_statuses.insert(host_id, status);
+    }
+
+    /// Sets the simulated `tmux_hosts_synced` readiness flag reported by `get_state`.
+    pub fn set_tmux_hosts_synced(&mut self, synced: bool) {
+        self.tmux_hosts_synced = synced;
+    }
+
+    /// Updates the simulated AC/battery and external-display hardware environment.
+    pub fn set_power_environment(
+        &mut self,
+        environment: PowerEnvironment,
+    ) -> Result<(), CoreError> {
+        self.power_sim.set_environment(environment)?;
+        let _ = self.keep_alive.refresh_environment()?;
+        Ok(())
+    }
+
+    /// Returns a reference to the underlying `SimPowerAssertion` adapter for fault-injection tests.
+    pub fn power_sim(&self) -> &SimPowerAssertion {
+        &self.power_sim
+    }
+
+    /// Sets the simulated top-level `last_error` banner reported by `get_state`.
+    pub fn set_last_error(&mut self, error: Option<String>) {
+        self.last_error = error;
+    }
+
+    /// Sets the simulated active Session repository used by `TicketFilter::CurrentRepo`.
+    pub fn set_current_repo(&mut self, repo: Option<RepoSlug>) {
+        self.current_repo = repo;
+    }
+
+    /// Returns how many times a control command requested foreground window activation.
+    pub const fn window_activation_count(&self) -> u64 {
+        self.window_activations
+    }
+
+    /// Returns `true` if `ControlCommand::Quit` has been executed on this simulated server.
+    pub const fn quit_requested(&self) -> bool {
+        self.quit_requested
+    }
+
+    /// Increments the simulated foreground window activation telemetry counter, clamping at `u64::MAX` (`PROG-072`, `RULE-027`).
+    fn record_window_activation(&mut self) {
+        self.window_activations = self.window_activations.saturating_add(1);
+    }
+
+    /// Returns a read-only reference to the simulated `CockpitRuntime`.
+    pub fn runtime(&self) -> &CockpitRuntime<SimSessionBackend, SimTerminalBackend> {
+        &self.runtime
+    }
+
+    /// Returns a mutable reference to the simulated `CockpitRuntime`.
+    pub fn runtime_mut(&mut self) -> &mut CockpitRuntime<SimSessionBackend, SimTerminalBackend> {
+        &mut self.runtime
+    }
+
+    /// Returns a read-only reference to the simulated `BuddyStateController`.
+    pub fn buddies(&self) -> &BuddyStateController {
+        &self.buddies
+    }
+
+    /// Returns the currently active `ThemeColors`.
+    pub const fn theme_colors(&self) -> ThemeColors {
+        self.theme_colors
+    }
+
+    /// Sets the simulated macOS `CGWindowID` for the main cockpit window (`get_state` / screenshot tests).
+    pub fn set_main_window_id(&mut self, window_id: Option<u32>) {
+        self.main_window_id = window_id;
+    }
+
+    /// Sets the simulated macOS `CGWindowID` for the Settings window (`get_state` / screenshot tests).
+    pub fn set_settings_window_id(&mut self, window_id: Option<u32>) {
+        self.settings_window_id = window_id;
+        self.settings_open = window_id.is_some();
+    }
+
+    /// Builds a `SettingsStateSnapshot` reflecting current simulated preferences and Session override counts.
+    fn settings_state_snapshot(&self) -> SettingsStateSnapshot {
+        let controller = self.runtime.controller();
+        let session_override_count = controller
+            .sessions()
+            .iter()
+            .filter(|session| self.buddies.has_sprite_override(session.id))
+            .count();
+        SettingsStateSnapshot {
+            theme_preset: self.theme_preset,
+            attention_color: self.app_settings.attention_color,
+            effective_attention_color: self.theme_colors.status_attention,
+            icon_pack: self.buddies.active_pack(),
+            show_inline_buddies: controller.is_panel_visible(PanelSlot::BuddiesSliver),
+            default_sidebar_mode: self.app_settings.default_sidebar_mode,
+            terminal_font_size_px: clamp_terminal_font_size_px(
+                self.app_settings.terminal_font_size_px,
+            ),
+            ambient_visible: self.ambient.is_visible(),
+            ambient_preset: self.ambient.preset(),
+            dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
+            confirm_close_session: self.app_settings.confirm_close_session,
+            keep_alive_enabled: self.app_settings.keep_alive_enabled,
+            notifications: self.app_settings.notifications,
+            session_override_count,
+        }
+    }
+
+    /// Builds a `UiStateSnapshot` reflecting current simulated overlays, modals, Sidebar mode, and right-drawer tab.
+    fn ui_state_snapshot(&self) -> UiStateSnapshot {
+        UiStateSnapshot {
+            settings_open: self.settings_open,
+            kanban_open: self.kanban_open,
+            ticket_detail_id: self.ticket_detail_id.clone(),
+            command_palette_open: self.command_palette_open,
+            icon_picker_open: self.icon_picker_open,
+            ambient_picker_open: self.ambient_picker_open,
+            system_monitor_open: self.system_monitor_open,
+            sidebar_mode: self.sidebar_mode,
+            right_tab: self.runtime.controller().active_right_drawer_tab(),
+        }
+    }
+
+    /// Builds a `WindowsStateSnapshot` reflecting current simulated `CGWindowID`s.
+    fn windows_state_snapshot(&self) -> WindowsStateSnapshot {
+        WindowsStateSnapshot {
+            main_window_id: self.main_window_id,
+            settings_window_id: self.settings_window_id,
+        }
+    }
+
+    /// Replaces the simulated open Ticket records and syncs them into `CockpitController`.
+    pub fn set_tickets(&mut self, records: Vec<TicketRecord>) {
+        self.ticket_records = records;
+        self.sync_tickets();
+    }
+
+    /// Updates the simulated Ticket sync lifecycle phase and last-synced timestamp for `get_state` tests.
+    pub fn set_tickets_sync_state(
+        &mut self,
+        phase: TicketSyncPhase,
+        last_synced_at_ms: Option<u64>,
+    ) {
+        self.tickets_sync_phase = phase;
+        self.tickets_last_synced_at_ms = last_synced_at_ms;
+    }
+
+    /// Builds the current simulated `TicketsStateSnapshot` for `get_state` and `set_ticket_filter`.
+    fn tickets_state_snapshot(&self) -> TicketsStateSnapshot {
+        let linked = self.runtime.controller().linked_sessions_by_ticket();
+        let grouped = group_tickets(
+            &self.ticket_records,
+            &linked,
+            self.ticket_filter,
+            self.current_repo.as_ref(),
+        );
+        let mut watched_repos: Vec<RepoSlug> = Vec::new();
+        for record in &self.ticket_records {
+            if !watched_repos.contains(&record.repository) {
+                watched_repos.push(record.repository.clone());
+            }
+        }
+        if let Some(current) = &self.current_repo
+            && !watched_repos.contains(current)
+        {
+            watched_repos.push(current.clone());
+        }
+        let visible_tickets = grouped
+            .frontier
+            .iter()
+            .chain(grouped.active.iter())
+            .chain(grouped.blocked.iter())
+            .map(|t| t.record.to_domain_ticket(t.state, t.linked_session_id))
+            .collect();
+        let dispatch_launcher = self.dispatch_launcher.as_ref().map_or_else(
+            DispatchLauncherSnapshot::default,
+            SimDispatchLauncher::snapshot,
+        );
+        let (sync_completed, sync_total, syncing_repo) = self.tickets_sync_phase.progress();
+        let refresh_in_flight = matches!(
+            self.tickets_sync_phase,
+            TicketSyncPhase::DiscoveringRepos { .. } | TicketSyncPhase::SyncingRepos { .. }
+        );
+        TicketsStateSnapshot {
+            filter: self.ticket_filter,
+            current_repo: self.current_repo.clone(),
+            watched_repos,
+            loading: self.tickets_sync_phase.is_syncing(),
+            refresh_in_flight,
+            sync_phase: self.tickets_sync_phase.clone(),
+            sync_completed,
+            sync_total,
+            syncing_repo: syncing_repo.cloned(),
+            last_synced_at_ms: self.tickets_last_synced_at_ms,
+            config_error: None,
+            status_error: self.tickets_status_error.clone(),
+            visible_tickets,
+            frontier_count: grouped.frontier.len(),
+            active_count: grouped.active.len(),
+            blocked_count: grouped.blocked.len(),
+            dispatch_launcher,
+        }
+    }
+
+    /// Builds the current simulated `ArtifactStateSnapshot` for `get_state`.
+    fn artifact_state_snapshot(&self) -> ArtifactStateSnapshot {
+        let panel_visible = self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact);
+        let active_session_discovered_count = self.runtime.active_session_artifact_count();
+        let total_discovered_count = self.runtime.total_discovered_artifact_count();
+        let mut discovered = self.runtime.all_discovered_artifacts();
+        discovered.truncate(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS);
+        match &self.active_artifact {
+            Some(active) => ArtifactStateSnapshot {
+                open: true,
+                panel_visible,
+                kind: Some(active.kind),
+                title: Some(active.title.clone()),
+                url: Some(active.url.clone()),
+                root_dir: active.root_dir.clone(),
+                entry_relative_path: active.entry_relative_path.clone(),
+                revision: active.revision,
+                active_wasm_panel_id: self.active_wasm_id.clone(),
+                error: self.artifact_error.clone(),
+                active_session_discovered_count,
+                total_discovered_count,
+                discovered,
+            },
+            None => ArtifactStateSnapshot {
+                open: false,
+                panel_visible,
+                kind: None,
+                title: None,
+                url: None,
+                root_dir: None,
+                entry_relative_path: None,
+                revision: None,
+                active_wasm_panel_id: self.active_wasm_id.clone(),
+                error: self.artifact_error.clone(),
+                active_session_discovered_count,
+                total_discovered_count,
+                discovered,
+            },
+        }
+    }
+
+    /// Opens or reloads a validated Artifact in `SimControlServer`, updating drawer side effects and
+    /// metadata atomically while saturating the simulated revision counter at `u64::MAX` (`RULE-027`, `PROG-072`).
+    fn record_sim_opened_artifact(
+        &mut self,
+        resolved: &crate::artifacts::ResolvedArtifact,
+        display_title: String,
+        active_wasm_id: Option<String>,
+    ) -> Result<(String, Option<u64>), ControlError> {
+        let kind = resolved.kind();
+        let resolved_url = match resolved {
+            crate::artifacts::ResolvedArtifact::Url { url } => url.clone(),
+            _ => format!("http://127.0.0.1:0/{}", resolved.display_label()),
+        };
+        let revision = if kind == ArtifactKind::LiveUrl {
+            None
+        } else {
+            self.artifact_revision = self.artifact_revision.saturating_add(1);
+            Some(self.artifact_revision)
+        };
+        self.runtime.set_panel_visible(PanelSlot::Artifact, true)?;
+        self.sync_sim_drawer_side_effects();
+        self.active_wasm_id = active_wasm_id;
+        self.active_artifact = Some(SimActiveArtifact {
+            kind,
+            title: display_title,
+            url: resolved_url.clone(),
+            root_dir: resolved
+                .root_dir()
+                .map(|path| path.to_string_lossy().into_owned()),
+            entry_relative_path: resolved.entry_relative_path().map(ToOwned::to_owned),
+            revision,
+        });
+        self.artifact_error = None;
+        Ok((resolved_url, revision))
+    }
+
+    /// Reconciles simulated right-drawer side effects when the Tickets tab is hidden.
+    fn sync_sim_drawer_side_effects(&mut self) {
+        if !self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+        {
+            self.dispatch_launcher = None;
+        }
+    }
+
+    /// Resolves a default Host ID for simulated Ticket dispatch when none is specified.
+    fn default_dispatch_host_id(&self) -> HostId {
+        let preferred = HostId::new(DEFAULT_DISPATCH_HOST);
+        if self
+            .runtime
+            .controller()
+            .hosts()
+            .iter()
+            .any(|host| host.id == preferred)
+        {
+            preferred
+        } else {
+            self.runtime
+                .controller()
+                .hosts()
+                .first()
+                .map_or(preferred, |host| host.id.clone())
+        }
+    }
+
+    /// Spawns and links a simulated Session for a prepared `DispatchPlan`, applying `dangerously_skip_permissions` and rolling back on failure.
+    fn finish_sim_dispatch(&mut self, plan: DispatchPlan) -> Result<JsonValue, ControlError> {
+        let effective_args = crate::tickets::apply_skip_permissions_flag(
+            &plan.agent_command,
+            plan.agent_args.clone(),
+            self.app_settings.dangerously_skip_permissions,
+        );
+        let session_id = self.runtime.spawn_session(
+            &plan.host_id,
+            plan.session_title.clone(),
+            Some(plan.agent_command.clone()),
+            effective_args,
+            Some(plan.worktree_path.clone()),
+        )?;
+        if let Err(err) = self.runtime.link_session_to_ticket(
+            session_id,
+            plan.ticket_id.clone(),
+            Some(plan.buddy_note.clone()),
+        ) {
+            let _ = self.runtime.close_session(session_id);
+            return Err(ControlError::Core(err));
+        }
+        if self
+            .dispatch_launcher
+            .as_ref()
+            .is_some_and(|launcher| launcher.ticket.id == plan.ticket_id)
+        {
+            self.dispatch_launcher = None;
+        }
+        self.sync_tickets();
+        Ok(serialize_dispatch_result(session_id, &plan))
+    }
+
+    /// Regroups `ticket_records` against current Session links and syncs them into the simulated `CockpitRuntime`.
+    fn sync_tickets(&mut self) {
+        let linked = self.runtime.controller().linked_sessions_by_ticket();
+        let grouped = group_tickets(
+            &self.ticket_records,
+            &linked,
+            TicketFilter::AllWatchedRepos,
+            None,
+        );
+        let domain_tickets = grouped
+            .frontier
+            .iter()
+            .chain(grouped.active.iter())
+            .chain(grouped.blocked.iter())
+            .map(|t| t.record.to_domain_ticket(t.state, t.linked_session_id))
+            .collect();
+        self.runtime.sync_tickets(domain_tickets);
+    }
+}
+
+#[cfg(any(test, feature = "sim"))]
+impl ControlServer for SimControlServer {
+    fn execute(&mut self, command: ControlCommand) -> Result<JsonValue, ControlError> {
+        match command {
+            ControlCommand::GetState => {
+                let controller = self.runtime.controller();
+                let keep_alive_summary = self
+                    .keep_alive
+                    .summary(controller.hosts(), controller.sessions());
+                let artifact = self.artifact_state_snapshot();
+                let tickets = self.tickets_state_snapshot();
+                let settings = self.settings_state_snapshot();
+                let ui = self.ui_state_snapshot();
+                let windows = self.windows_state_snapshot();
+                let mut host_statuses = BTreeMap::new();
+                for host in controller.hosts() {
+                    let status = self
+                        .host_connection_statuses
+                        .get(&host.id)
+                        .cloned()
+                        .unwrap_or(match host.kind {
+                            HostKind::Local => HostConnectionStatus::Local,
+                            HostKind::RemoteSsh { .. } => HostConnectionStatus::Connected,
+                        });
+                    host_statuses.insert(host.id.clone(), status);
+                }
+                let snapshot = CockpitStateSnapshot {
+                    controller,
+                    buddies: &self.buddies,
+                    now_ms: 0,
+                    host_statuses: &host_statuses,
+                    tmux_hosts_synced: self.tmux_hosts_synced,
+                    theme_preset: self.theme_preset,
+                    theme_colors: self.theme_colors,
+                    settings: &settings,
+                    ui: &ui,
+                    windows: &windows,
+                    wasm_panels: &self.wasm_panels,
+                    active_wasm_panel_id: self.active_wasm_id.as_deref(),
+                    keep_alive_summary: &keep_alive_summary,
+                    keep_alive_popover_open: false,
+                    keep_alive_error: self.keep_alive_error.as_deref(),
+                    artifact: &artifact,
+                    tickets: &tickets,
+                    last_error: self.last_error.as_deref(),
+                };
+                Ok(serialize_cockpit_state(&snapshot))
+            }
+            ControlCommand::GetSettings => Ok(serialize_settings_state_payload(
+                &self.settings_state_snapshot(),
+            )),
+            ControlCommand::UpdateSettings {
+                theme_preset,
+                attention_color,
+                icon_pack,
+                apply_to_all,
+                show_inline_buddies,
+                default_sidebar_mode,
+                terminal_font_size_px,
+                ambient_visible,
+                ambient_preset,
+                dangerously_skip_permissions,
+                confirm_close_session,
+                keep_alive_enabled,
+                notifications,
+            } => {
+                if let Some(keep_alive) = keep_alive_enabled {
+                    if keep_alive {
+                        self.keep_alive.enable()?;
+                        if let Err(err) = self.keep_alive.refresh_environment() {
+                            self.keep_alive_error = Some(err.to_string());
+                        } else {
+                            self.keep_alive_error = None;
+                        }
+                    } else {
+                        self.keep_alive.disable()?;
+                        self.keep_alive_error = None;
+                    }
+                    self.app_settings.keep_alive_enabled = keep_alive;
+                }
+                if let Some(next_preset) = theme_preset {
+                    self.theme_preset = next_preset;
+                    self.app_settings.theme_preset = next_preset;
+                }
+                if let Some(next_attention) = attention_color {
+                    self.app_settings.attention_color = next_attention.to_option();
+                }
+                if theme_preset.is_some() || attention_color.is_some() {
+                    self.theme_colors =
+                        ThemeColors::resolve(self.theme_preset, self.app_settings.attention_color);
+                }
+                if let Some(pack) = icon_pack {
+                    self.buddies.set_active_pack(pack);
+                    self.app_settings.icon_pack = pack;
+                }
+                if apply_to_all {
+                    self.buddies.clear_all_sprite_overrides();
+                }
+                if let Some(visible) = show_inline_buddies {
+                    self.runtime
+                        .set_panel_visible(PanelSlot::BuddiesSliver, visible)?;
+                    self.app_settings.show_inline_buddies = visible;
+                    if !visible {
+                        self.icon_picker_open = false;
+                    }
+                }
+                if let Some(mode) = default_sidebar_mode {
+                    self.app_settings.default_sidebar_mode = mode;
+                    self.sidebar_mode = mode.to_sidebar_mode();
+                }
+                if let Some(font_px) = terminal_font_size_px {
+                    self.app_settings.terminal_font_size_px = clamp_terminal_font_size_px(font_px);
+                }
+                if let Some(visible) = ambient_visible {
+                    self.ambient.set_visible(visible);
+                    if !visible {
+                        self.ambient_picker_open = false;
+                    }
+                }
+                if let Some(preset) = ambient_preset {
+                    self.ambient.set_preset(preset);
+                }
+                if let Some(skip_permissions) = dangerously_skip_permissions {
+                    self.app_settings.dangerously_skip_permissions = skip_permissions;
+                }
+                if let Some(confirm_close) = confirm_close_session {
+                    self.app_settings.confirm_close_session = confirm_close;
+                }
+                if !notifications.is_empty() {
+                    notifications.apply_to(&mut self.app_settings.notifications);
+                    self.toasts.on_settings_updated(
+                        &self.app_settings.notifications,
+                        self.sim_toast_clock_ms,
+                    );
+                }
+                Ok(serialize_settings_state_payload(
+                    &self.settings_state_snapshot(),
+                ))
+            }
+            ControlCommand::SendToast {
+                kind,
+                title,
+                body,
+                session_id,
+                action,
+                action_label,
+            } => {
+                if let Some(sid) = session_id
+                    && self.runtime.controller().session(sid).is_none()
+                {
+                    return Err(ControlError::ExecutionFailed(format!(
+                        "session {sid} does not exist"
+                    )));
+                }
+                let mut request = ToastRequest::new(kind, title);
+                if let Some(body_text) = body {
+                    request = request.with_body(body_text);
+                }
+                if let Some(sid) = session_id {
+                    request = request.with_session_id(sid);
+                }
+                if let Some(act) = action {
+                    request = request.with_action(act.into_button(action_label.as_deref()));
+                }
+                self.sim_toast_clock_ms = self.sim_toast_clock_ms.saturating_add(100);
+                let outcome = self.toasts.push(
+                    request,
+                    &self.app_settings.notifications,
+                    self.sim_toast_clock_ms,
+                    &mut self.bell,
+                );
+                let created = outcome.toast_id.and_then(|id| self.toasts.get(id));
+                Ok(serialize_send_toast_payload(
+                    outcome,
+                    created,
+                    self.toasts.toasts().len(),
+                ))
+            }
+            ControlCommand::DismissToasts { toast_id } => {
+                let dismissed = match toast_id {
+                    Some(id) => usize::from(self.toasts.dismiss(id)),
+                    None => self.toasts.dismiss_all(),
+                };
+                Ok(serialize_dismiss_toasts_payload(
+                    dismissed,
+                    self.toasts.toasts().len(),
+                ))
+            }
+            ControlCommand::NavigateUi { target } => {
+                let target_name = target.target_wire_name();
+                let action_name = target.action_wire_name();
+                match target {
+                    UiNavigationTarget::Settings { open } => {
+                        self.settings_open = open;
+                        self.settings_window_id = if open {
+                            Some(self.settings_window_id.unwrap_or(1002))
+                        } else {
+                            None
+                        };
+                    }
+                    UiNavigationTarget::Kanban { open } => {
+                        self.kanban_open = open;
+                        if open {
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                            self.ticket_detail_id = None;
+                            self.icon_picker_open = false;
+                            self.ambient_picker_open = false;
+                            self.system_monitor_open = false;
+                        } else {
+                            self.ticket_detail_id = None;
+                        }
+                    }
+                    UiNavigationTarget::TicketDetail { open, ticket_id } => {
+                        if open {
+                            let id = ticket_id.ok_or_else(|| ControlError::InvalidParams {
+                                tool: "navigate_ui".into(),
+                                message: "missing required `ticket_id` for ticket_detail open"
+                                    .into(),
+                            })?;
+                            if !self.ticket_records.iter().any(|record| record.id == id) {
+                                return Err(ControlError::Core(CoreError::UnknownTicket(id)));
+                            }
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                            self.icon_picker_open = false;
+                            self.ambient_picker_open = false;
+                            self.system_monitor_open = false;
+                            self.ticket_detail_id = Some(id);
+                        } else {
+                            self.ticket_detail_id = None;
+                        }
+                    }
+                    UiNavigationTarget::CommandPalette { open, query } => {
+                        if open {
+                            self.kanban_open = false;
+                            self.ticket_detail_id = None;
+                            self.icon_picker_open = false;
+                            self.ambient_picker_open = false;
+                            self.system_monitor_open = false;
+                            self.command_palette_open = true;
+                            self.command_palette_query = query;
+                        } else {
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                        }
+                    }
+                    UiNavigationTarget::IconPicker { open, session_id } => {
+                        if open {
+                            let _target_session = resolve_target_session_id(
+                                self.runtime.controller(),
+                                session_id,
+                                "no active session for icon picker",
+                            )?;
+                            self.kanban_open = false;
+                            self.ticket_detail_id = None;
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                            self.ambient_picker_open = false;
+                            self.system_monitor_open = false;
+                            self.icon_picker_open = true;
+                        } else {
+                            self.icon_picker_open = false;
+                        }
+                    }
+                    UiNavigationTarget::AmbientPicker { open } => {
+                        if open {
+                            self.kanban_open = false;
+                            self.ticket_detail_id = None;
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                            self.icon_picker_open = false;
+                            self.system_monitor_open = false;
+                            self.ambient.set_visible(true);
+                            self.ambient_picker_open = true;
+                        } else {
+                            self.ambient_picker_open = false;
+                        }
+                    }
+                    UiNavigationTarget::SystemMonitor { open } => {
+                        if open {
+                            self.kanban_open = false;
+                            self.ticket_detail_id = None;
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                            self.icon_picker_open = false;
+                            self.ambient_picker_open = false;
+                            self.system_monitor_open = true;
+                        } else {
+                            self.system_monitor_open = false;
+                        }
+                    }
+                    UiNavigationTarget::SidebarMode(mode) => {
+                        self.sidebar_mode = mode;
+                    }
+                    UiNavigationTarget::RightTab(tab) => {
+                        self.runtime.select_right_drawer_tab(tab)?;
+                        self.sync_sim_drawer_side_effects();
+                    }
+                }
+                let ui = self.ui_state_snapshot();
+                let windows = self.windows_state_snapshot();
+                Ok(serialize_navigate_ui_payload(
+                    target_name,
+                    action_name,
+                    &ui,
+                    &windows,
+                ))
+            }
+            ControlCommand::CaptureScreenshot {
+                window,
+                open,
+                output,
+            } => {
+                let window_id = match window {
+                    ScreenshotWindow::Main => self.main_window_id.ok_or_else(|| {
+                        ControlError::ExecutionFailed("main OwO Mux window id unavailable".into())
+                    })?,
+                    ScreenshotWindow::Settings => {
+                        if self.settings_window_id.is_none() {
+                            if open {
+                                self.settings_open = true;
+                                self.settings_window_id = Some(1002);
+                            } else {
+                                return Err(ControlError::ExecutionFailed(
+                                    "Settings window is not open; pass `open: true` or open Settings first".into(),
+                                ));
+                            }
+                        }
+                        self.settings_window_id.ok_or_else(|| {
+                            ControlError::ExecutionFailed("Settings window id unavailable".into())
+                        })?
+                    }
+                };
+                let resolved_path = output.unwrap_or_else(|| {
+                    format!(
+                        "/home/user/Library/Caches/owo-mux/screenshots/owo-mux-{}-sim.png",
+                        window.as_str()
+                    )
+                });
+                let mut out = BTreeMap::new();
+                out.insert("window".into(), JsonValue::String(window.as_str().into()));
+                out.insert("window_id".into(), JsonValue::Integer(i64::from(window_id)));
+                out.insert("path".into(), JsonValue::String(resolved_path));
+                out.insert("bytes".into(), JsonValue::Integer(8));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ListPanels => Ok(serialize_panels_payload(
+                self.runtime.controller().panels(),
+                &self.wasm_panels,
+                self.active_wasm_id.as_deref(),
+            )),
+            ControlCommand::TogglePanel { slot } => {
+                let visible = self.runtime.toggle_panel(slot)?;
+                self.sync_sim_drawer_side_effects();
+                let mut out = BTreeMap::new();
+                out.insert("slot".into(), JsonValue::String(slot.as_str().into()));
+                out.insert("visible".into(), JsonValue::Bool(visible));
+                out.insert(
+                    "layout".into(),
+                    serialize_layout_payload(self.runtime.controller()),
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ResetLayout => {
+                let layout = apply_layout_to_runtime(
+                    &mut self.runtime,
+                    Some(LayoutPreset::Default),
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                self.last_error = None;
+                self.sync_sim_drawer_side_effects();
+                Ok(layout)
+            }
+            ControlCommand::OpenArtifact { target, title } => {
+                let resolved = ArtifactResolver::resolve_user_input(&target)?;
+                let kind = resolved.kind();
+                let display_title = title.unwrap_or_else(|| resolved.display_label());
+                let (resolved_url, revision) =
+                    self.record_sim_opened_artifact(&resolved, display_title.clone(), None)?;
+                let mut out = BTreeMap::new();
+                out.insert("opened".into(), JsonValue::Bool(true));
+                out.insert(
+                    "kind".into(),
+                    JsonValue::String(artifact_kind_wire_name(kind).into()),
+                );
+                out.insert("target".into(), JsonValue::String(target));
+                out.insert("title".into(), JsonValue::String(display_title));
+                out.insert("url".into(), JsonValue::String(resolved_url));
+                out.insert(
+                    "revision".into(),
+                    match revision {
+                        Some(rev) => JsonValue::Integer(i64::try_from(rev).unwrap_or(i64::MAX)),
+                        None => JsonValue::Null,
+                    },
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::CloseArtifact => {
+                let had_active_artifact = self.active_artifact.take().is_some();
+                self.active_wasm_id = None;
+                self.artifact_error = None;
+                let mut out = BTreeMap::new();
+                out.insert("closed".into(), JsonValue::Bool(true));
+                out.insert(
+                    "had_active_artifact".into(),
+                    JsonValue::Bool(had_active_artifact),
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::RegisterWasmPanel {
+                id,
+                path,
+                title,
+                open,
+            } => {
+                let resolved = ArtifactResolver::resolve_target(
+                    &ArtifactTarget::WasmModuleDirectory(path.clone()),
+                )?;
+                let display_title = title.unwrap_or_else(|| id.clone());
+                let kind = resolved.kind();
+                if open {
+                    let _ = self.record_sim_opened_artifact(
+                        &resolved,
+                        display_title.clone(),
+                        Some(id.clone()),
+                    )?;
+                }
+                self.wasm_panels.insert(
+                    id.clone(),
+                    RegisteredWasmPanel {
+                        id: id.clone(),
+                        title: display_title.clone(),
+                        path: path.clone(),
+                    },
+                );
+                let mut out = BTreeMap::new();
+                out.insert("id".into(), JsonValue::String(id));
+                out.insert("title".into(), JsonValue::String(display_title));
+                out.insert("path".into(), JsonValue::String(path));
+                out.insert(
+                    "kind".into(),
+                    JsonValue::String(artifact_kind_wire_name(kind).into()),
+                );
+                out.insert("opened".into(), JsonValue::Bool(open));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ReloadPanel { panel_id } => {
+                let target_id = panel_id.unwrap_or_else(|| "artifact".into());
+                if target_id == "tickets" {
+                    self.sync_tickets();
+                    let mut out = BTreeMap::new();
+                    out.insert("reloaded".into(), JsonValue::Bool(true));
+                    out.insert("panel_id".into(), JsonValue::String(target_id));
+                    return Ok(JsonValue::Object(out));
+                }
+                let revision = if let Some(registered) = self.wasm_panels.get(&target_id).cloned() {
+                    let re_resolved = ArtifactResolver::resolve_target(
+                        &ArtifactTarget::WasmModuleDirectory(registered.path),
+                    )?;
+                    let (_url, rev) = self.record_sim_opened_artifact(
+                        &re_resolved,
+                        registered.title,
+                        Some(target_id.clone()),
+                    )?;
+                    rev
+                } else if target_id == "artifact" {
+                    let Some(active) = self.active_artifact.as_mut() else {
+                        return Err(ControlError::ExecutionFailed(
+                            "no active artifact to reload".into(),
+                        ));
+                    };
+                    if active.kind == ArtifactKind::LiveUrl {
+                        active.revision = None;
+                        None
+                    } else {
+                        // Clamp sim revision counter at u64::MAX (`PROG-072`).
+                        self.artifact_revision = self.artifact_revision.saturating_add(1);
+                        active.revision = Some(self.artifact_revision);
+                        Some(self.artifact_revision)
+                    }
+                } else {
+                    return Err(ControlError::ExecutionFailed(format!(
+                        "unknown panel id `{target_id}`"
+                    )));
+                };
+                let mut out = BTreeMap::new();
+                out.insert("reloaded".into(), JsonValue::Bool(true));
+                out.insert("panel_id".into(), JsonValue::String(target_id));
+                out.insert(
+                    "revision".into(),
+                    match revision {
+                        Some(rev) => JsonValue::Integer(i64::try_from(rev).unwrap_or(i64::MAX)),
+                        None => JsonValue::Null,
+                    },
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::SetLayout {
+                preset,
+                sidebar,
+                buddies_sliver,
+                tickets,
+                artifact,
+            } => {
+                let payload = apply_layout_to_runtime(
+                    &mut self.runtime,
+                    preset,
+                    sidebar,
+                    buddies_sliver,
+                    tickets,
+                    artifact,
+                )?;
+                self.sync_sim_drawer_side_effects();
+                Ok(payload)
+            }
+            ControlCommand::SetTheme { preset, overrides } => Ok(execute_set_theme(
+                &mut self.theme_preset,
+                &mut self.theme_colors,
+                preset,
+                &overrides,
+            )),
+            ControlCommand::GetKeepAliveStatus => {
+                let controller = self.runtime.controller();
+                let summary = self
+                    .keep_alive
+                    .summary(controller.hosts(), controller.sessions());
+                Ok(serialize_keep_alive_payload(
+                    &summary,
+                    false,
+                    self.keep_alive_error.as_deref(),
+                ))
+            }
+            ControlCommand::ToggleKeepAlive => {
+                let state = self.keep_alive.toggle()?;
+                self.app_settings.keep_alive_enabled = state.enabled;
+                if state.enabled {
+                    if let Err(err) = self.keep_alive.refresh_environment() {
+                        self.keep_alive_error = Some(err.to_string());
+                    } else {
+                        self.keep_alive_error = None;
+                    }
+                } else {
+                    self.keep_alive_error = None;
+                }
+                let controller = self.runtime.controller();
+                let summary = self
+                    .keep_alive
+                    .summary(controller.hosts(), controller.sessions());
+                Ok(serialize_keep_alive_payload(
+                    &summary,
+                    false,
+                    self.keep_alive_error.as_deref(),
+                ))
+            }
+            ControlCommand::SetKeepAlivePopover { action } => {
+                let controller = self.runtime.controller();
+                let summary = self
+                    .keep_alive
+                    .summary(controller.hosts(), controller.sessions());
+                handle_removed_keep_alive_popover(
+                    action,
+                    &summary,
+                    self.keep_alive_error.as_deref(),
+                )
+            }
+            ControlCommand::SetBuddySprite { session_id, sprite } => apply_buddy_sprite_command(
+                self.runtime.controller(),
+                &mut self.buddies,
+                session_id,
+                sprite,
+            ),
+            ControlCommand::SetBuddyNote { session_id, note } => apply_buddy_note_command(
+                self.runtime.controller(),
+                &mut self.buddies,
+                session_id,
+                note,
+            ),
+            ControlCommand::ListSessions { host_id, status } => Ok(execute_list_sessions(
+                self.runtime.controller(),
+                &self.buddies,
+                0,
+                host_id.as_ref(),
+                status,
+            )),
+            ControlCommand::GetSessionStatus { session_id } => {
+                execute_get_session_status(self.runtime.controller(), &self.buddies, 0, session_id)
+            }
+            ControlCommand::FocusSession { target, activate } => {
+                let focused_id = match target {
+                    FocusTarget::SessionId(session_id) => {
+                        self.runtime.focus_session(session_id)?;
+                        session_id
+                    }
+                    FocusTarget::Index(one_based_index) => {
+                        self.runtime.focus_session_by_number(one_based_index)?
+                    }
+                };
+                if activate {
+                    // saturating_add - clamp sim activation telemetry counter at u64::MAX (`PROG-072`).
+                    self.window_activations = self.window_activations.saturating_add(1);
+                }
+                let mut out = BTreeMap::new();
+                out.insert("focused".into(), JsonValue::Bool(true));
+                out.insert("active_session_id".into(), session_id_to_json(focused_id));
+                out.insert("activated".into(), JsonValue::Bool(activate));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::CycleSession {
+                direction,
+                activate,
+            } => {
+                let focused_id = match direction {
+                    CycleDirection::Next => self.runtime.focus_next_session(),
+                    CycleDirection::Prev => self.runtime.focus_previous_session(),
+                }
+                .ok_or_else(|| ControlError::ExecutionFailed("no sessions open to cycle".into()))?;
+                if activate {
+                    self.record_window_activation();
+                }
+                Ok(serialize_cycle_result(
+                    self.runtime.controller(),
+                    &self.buddies,
+                    0,
+                    direction,
+                    focused_id,
+                    activate,
+                ))
+            }
+            ControlCommand::FocusNextAttention { activate } => {
+                let focused_id = self.runtime.focus_next_attention_session();
+                if focused_id.is_some() && activate {
+                    self.record_window_activation();
+                }
+                Ok(serialize_attention_result(
+                    self.runtime.controller(),
+                    &self.buddies,
+                    0,
+                    focused_id,
+                    activate,
+                ))
+            }
+            ControlCommand::Activate => {
+                // saturating_add - clamp sim activation telemetry counter at u64::MAX (`PROG-072`).
+                self.window_activations = self.window_activations.saturating_add(1);
+                let mut out = BTreeMap::new();
+                out.insert("activated".into(), JsonValue::Bool(true));
+                out.insert(
+                    "active_session_id".into(),
+                    match self.runtime.controller().active_session_id() {
+                        Some(id) => session_id_to_json(id),
+                        None => JsonValue::Null,
+                    },
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ListTickets { state, repository } => Ok(serialize_tickets_payload(
+                self.runtime.controller().tickets(),
+                state,
+                repository.as_ref(),
+            )),
+            ControlCommand::SetTicketFilter { filter } => {
+                self.ticket_filter = filter;
+                Ok(serialize_tickets_state_payload(
+                    &self.tickets_state_snapshot(),
+                ))
+            }
+            ControlCommand::FocusTicket {
+                ticket_id,
+                activate,
+            } => {
+                let target_id = self.runtime.focus_ticket_session(&ticket_id)?;
+                if activate {
+                    self.record_window_activation();
+                }
+                let mut out = BTreeMap::new();
+                out.insert("focused".into(), JsonValue::Bool(true));
+                out.insert(
+                    "ticket_id".into(),
+                    JsonValue::String(ticket_id.as_str().into()),
+                );
+                out.insert("active_session_id".into(), session_id_to_json(target_id));
+                out.insert("activated".into(), JsonValue::Bool(activate));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::OpenTicketLauncher { ticket_id } => {
+                if let Some(&existing_session) = self
+                    .runtime
+                    .controller()
+                    .linked_sessions_by_ticket()
+                    .get(&ticket_id)
+                {
+                    return Err(ControlError::ExecutionFailed(format!(
+                        "ticket {ticket_id} is already linked to active {existing_session}"
+                    )));
+                }
+                let record = self
+                    .ticket_records
+                    .iter()
+                    .find(|candidate| candidate.id == ticket_id && candidate.is_open)
+                    .cloned()
+                    .ok_or_else(|| CoreError::UnknownTicket(ticket_id.clone()))?;
+                self.runtime.set_panel_visible(PanelSlot::Tickets, true)?;
+                let default_host = self.default_dispatch_host_id();
+                let launcher = SimDispatchLauncher::new(
+                    record,
+                    default_host,
+                    DEFAULT_DISPATCH_AGENT.to_string(),
+                );
+                let snap = launcher.snapshot();
+                self.dispatch_launcher = Some(launcher);
+                Ok(serialize_dispatch_launcher_payload(&snap))
+            }
+            ControlCommand::SelectLauncherHost { host_id } => {
+                if self.dispatch_launcher.is_none() {
+                    return Err(ControlError::ExecutionFailed(
+                        "dispatch launcher is not open".into(),
+                    ));
+                }
+                if !self
+                    .runtime
+                    .controller()
+                    .hosts()
+                    .iter()
+                    .any(|host| host.id == host_id)
+                {
+                    return Err(ControlError::Core(CoreError::UnknownHost(host_id)));
+                }
+                let Some(launcher) = self.dispatch_launcher.as_mut() else {
+                    return Err(ControlError::ExecutionFailed(
+                        "dispatch launcher is not open".into(),
+                    ));
+                };
+                launcher.selected_host_id = host_id;
+                launcher.recompute_preview();
+                Ok(serialize_dispatch_launcher_payload(&launcher.snapshot()))
+            }
+            ControlCommand::SelectLauncherAgent { agent } => {
+                if !is_valid_agent_command(&agent) {
+                    return Err(ControlError::InvalidParams {
+                        tool: "select_launcher_agent".into(),
+                        message: format!("invalid agent command `{agent}`"),
+                    });
+                }
+                let Some(launcher) = self.dispatch_launcher.as_mut() else {
+                    return Err(ControlError::ExecutionFailed(
+                        "dispatch launcher is not open".into(),
+                    ));
+                };
+                launcher.selected_agent = agent;
+                launcher.recompute_preview();
+                Ok(serialize_dispatch_launcher_payload(&launcher.snapshot()))
+            }
+            ControlCommand::ConfirmTicketLauncher => {
+                let Some(launcher) = self.dispatch_launcher.as_ref() else {
+                    return Err(ControlError::ExecutionFailed(
+                        "dispatch launcher is not open".into(),
+                    ));
+                };
+                let plan = match &launcher.cached_preview {
+                    Ok(plan) => plan.clone(),
+                    Err(err) => return Err(ControlError::ExecutionFailed(err.clone())),
+                };
+                if let Some(&existing_session) = self
+                    .runtime
+                    .controller()
+                    .linked_sessions_by_ticket()
+                    .get(&plan.ticket_id)
+                {
+                    return Err(ControlError::ExecutionFailed(format!(
+                        "ticket {} is already linked to active {existing_session}",
+                        plan.ticket_id
+                    )));
+                }
+                self.finish_sim_dispatch(plan)
+            }
+            ControlCommand::CancelTicketLauncher => {
+                let was_open = self.dispatch_launcher.take().is_some();
+                let mut out = BTreeMap::new();
+                out.insert("open".into(), JsonValue::Bool(false));
+                out.insert("was_open".into(), JsonValue::Bool(was_open));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::CreateSession {
+                host_id,
+                title,
+                working_directory,
+                program,
+                args,
+                activate,
+            } => {
+                let target_host = host_id
+                    .unwrap_or_else(|| HostId::new(crate::host_config::DEFAULT_LOCAL_HOST_ID));
+                let session_title = title.unwrap_or_else(|| format!("{target_host} session"));
+                let effective_args = match program.as_deref() {
+                    Some(cmd) => crate::tickets::apply_skip_permissions_flag(
+                        cmd,
+                        args,
+                        self.app_settings.dangerously_skip_permissions,
+                    ),
+                    None => args,
+                };
+                let session_id = self.runtime.spawn_session(
+                    &target_host,
+                    session_title.clone(),
+                    program,
+                    effective_args,
+                    working_directory.clone(),
+                )?;
+                if activate {
+                    // saturating_add - clamp sim activation telemetry counter at u64::MAX (`PROG-072`).
+                    self.window_activations = self.window_activations.saturating_add(1);
+                }
+                let mut out = BTreeMap::new();
+                out.insert("session_id".into(), session_id_to_json(session_id));
+                out.insert("host_id".into(), JsonValue::String(target_host.to_string()));
+                out.insert("title".into(), JsonValue::String(session_title));
+                out.insert(
+                    "working_directory".into(),
+                    match working_directory {
+                        Some(dir) => JsonValue::String(dir),
+                        None => JsonValue::Null,
+                    },
+                );
+                out.insert("activated".into(), JsonValue::Bool(activate));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::CloseSession { session_id } => {
+                let target_id = resolve_target_session_id(
+                    self.runtime.controller(),
+                    session_id,
+                    "no active session to close",
+                )?;
+                let close_result = self.runtime.close_session(target_id);
+                if self.runtime.controller().session(target_id).is_none() {
+                    self.buddies
+                        .prune_closed_sessions(self.runtime.controller().sessions());
+                    self.sync_tickets();
+                }
+                close_result?;
+                Ok(serialize_close_result(self.runtime.controller(), target_id))
+            }
+            ControlCommand::DispatchTicket {
+                ticket_id,
+                host_id,
+                agent,
+            } => {
+                // Reject duplicate dispatch BEFORE spawning any Session (`PROG-064`).
+                if let Some(&existing_session) = self
+                    .runtime
+                    .controller()
+                    .linked_sessions_by_ticket()
+                    .get(&ticket_id)
+                {
+                    return Err(ControlError::ExecutionFailed(format!(
+                        "ticket {ticket_id} is already linked to active {existing_session}"
+                    )));
+                }
+                let record = self
+                    .ticket_records
+                    .iter()
+                    .find(|candidate| candidate.id == ticket_id && candidate.is_open)
+                    .cloned()
+                    .ok_or_else(|| CoreError::UnknownTicket(ticket_id.clone()))?;
+                let target_host = host_id.unwrap_or_else(|| self.default_dispatch_host_id());
+                let target_agent = agent.unwrap_or_else(|| DEFAULT_DISPATCH_AGENT.to_string());
+                let plan = plan_worktree_dispatch(&DispatchRequest {
+                    ticket: record,
+                    host_id: target_host,
+                    repo_root: format!("/tmp/{}", ticket_id.as_str().replace(['/', '#'], "-")),
+                    agent_command: target_agent,
+                })?;
+                self.finish_sim_dispatch(plan)
+            }
+            ControlCommand::SendKeys {
+                session_id,
+                text,
+                keys,
+                enter,
+                bracketed_paste,
+            } => execute_send_keys(
+                &mut self.runtime,
+                session_id,
+                text,
+                &keys,
+                enter,
+                bracketed_paste,
+            ),
+            ControlCommand::ReadTerminal { session_id } => {
+                execute_read_terminal(&mut self.runtime, session_id)
+            }
+            ControlCommand::Quit => {
+                self.quit_requested = true;
+                let mut out = BTreeMap::new();
+                out.insert("quitting".into(), JsonValue::Bool(true));
+                Ok(JsonValue::Object(out))
+            }
+        }
+    }
+}

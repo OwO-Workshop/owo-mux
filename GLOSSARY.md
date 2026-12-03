@@ -1,4 +1,4 @@
-# Code Buddy
+# OwO Mux
 
 Native macOS multi-agent terminal cockpit organizing local and remote coding agent sessions, visual buddies, artifacts, and open tickets in one modular panel host.
 
@@ -13,11 +13,11 @@ A single persistent terminal process running on a Host—typically hosting an in
 _Avoid_: Chat, thread, tab, conversation
 
 **Panel**:
-A modular, dockable UI region inside the Code Buddy window (such as the Sidebar, Terminal, Tickets panel, Artifact viewer, or custom visualization).
+A modular, dockable UI region inside the OwO Mux window (such as the Sidebar, Terminal, Tickets panel, Artifact viewer, or custom visualization).
 _Avoid_: Widget, view, window, plugin
 
 **Buddy**:
-The animated character representing a single Session inline on its Left Sidebar row (Fitness Frenzy 8-pet picker roster: `Mumbo`, `Crypto`, `Jumper`, `Shiney`, `MrMelts`, `Cake`, `Caky3`, `MiniCoach`; Code Buddy Standard companions; or auto-detected Agent icons), visually reflecting that Session's live state and linked Ticket.
+The animated character representing a single Session inline on its Left Sidebar row (Fitness Frenzy 8-pet picker roster: `Mumbo`, `Crypto`, `Jumper`, `Shiney`, `MrMelts`, `Cake`, `Caky3`, `MiniCoach`; OwO Mux Standard companions; or auto-detected Agent icons), visually reflecting that Session's live state and linked Ticket.
 _Avoid_: Avatar, mascot, sprite, pet
 
 **Ticket**:

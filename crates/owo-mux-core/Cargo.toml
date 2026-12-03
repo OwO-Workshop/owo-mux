@@ -1,0 +1,17 @@
+[package]
+name = "owo-mux-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Compile-time sim adapter gate (PROG-045): enabled only for tests, never shipped in binaries.
+sim = []
+
+[dev-dependencies]
+owo-mux-core = { path = ".", features = ["sim"] }
+
+[lints]
+workspace = true

@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/code-buddy-core",
-    "crates/code-buddy-app",
+    "crates/owo-mux-core",
+    "crates/owo-mux-app",
 ]
 
 [workspace.package]

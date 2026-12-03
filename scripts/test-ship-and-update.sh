@@ -2,8 +2,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [[ -n "${CODE_BUDDY_TEST_TMP_ROOT:-}" ]]; then
-    TMP_BASE="${CODE_BUDDY_TEST_TMP_ROOT}"
+if [[ -n "${OWO_MUX_TEST_TMP_ROOT:-}" ]]; then
+    TMP_BASE="${OWO_MUX_TEST_TMP_ROOT}"
 elif [[ -n "${RUNNER_TEMP:-}" ]]; then
     TMP_BASE="${RUNNER_TEMP}"
 elif [[ -n "${TMPDIR:-}" ]]; then
@@ -91,7 +91,7 @@ PY
 }
 
 test_gitignore_ignores_play_kit() {
-    git -C "${REPO_ROOT}" check-ignore -q play-kit/code-buddy
+    git -C "${REPO_ROOT}" check-ignore -q play-kit/owo-mux
     git -C "${REPO_ROOT}" check-ignore -q play-kit/VERSION
 }
 
@@ -124,10 +124,10 @@ test_ship_resolves_target_directory_symlink_and_tmpdir() {
     local dir="$1"
     local fake_target="${dir}/shared-cargo-target"
     local fake_play_kit="${dir}/play-kit"
-    local fake_install="${dir}/cargo-bin/code-buddy"
+    local fake_install="${dir}/cargo-bin/owo-mux"
     local fake_bin_dir="${dir}/bin"
     local cargo_log="${dir}/cargo.log"
-    local symlink_bin="${dir}/local-bin/code-buddy-ship"
+    local symlink_bin="${dir}/local-bin/owo-mux-ship"
     mkdir -p "${fake_target}/release" "${fake_bin_dir}" "${dir}/local-bin"
     ln -s "${REPO_ROOT}/scripts/ship.sh" "${symlink_bin}"
 
@@ -136,11 +136,11 @@ test_ship_resolves_target_directory_symlink_and_tmpdir() {
 set -euo pipefail
 printf '%s|TMPDIR=%s|RUSTFLAGS=%s\n' "\$*" "\${TMPDIR:-}" "\${RUSTFLAGS:-}" >> "${cargo_log}"
 if [[ "\${1:-}" == "build" ]]; then
-    cat > "${fake_target}/release/code-buddy" <<'BIN'
+    cat > "${fake_target}/release/owo-mux" <<'BIN'
 #!/usr/bin/env bash
-echo "code-buddy-v1"
+echo "owo-mux-v1"
 BIN
-    chmod +x "${fake_target}/release/code-buddy"
+    chmod +x "${fake_target}/release/owo-mux"
     exit 0
 fi
 if [[ "\${1:-}" == "metadata" ]]; then
@@ -162,20 +162,20 @@ EOF
     # Simulate macOS launchd internal TMPDIR while invoking through documented symlink.
     env -u RUSTFLAGS \
     TMPDIR="/var/folders/fake/internal" \
-    CODE_BUDDY_TMPDIR="${dir}/custom-tmp" \
-    CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
-    CODE_BUDDY_XCRUN_BIN="${fake_bin_dir}/xcrun-missing" \
-    CODE_BUDDY_PLAY_KIT_DIR="${fake_play_kit}" \
-    CODE_BUDDY_INSTALL_BIN="${fake_install}" \
+    OWO_MUX_TMPDIR="${dir}/custom-tmp" \
+    OWO_MUX_CARGO_BIN="${fake_bin_dir}/cargo" \
+    OWO_MUX_XCRUN_BIN="${fake_bin_dir}/xcrun-missing" \
+    OWO_MUX_PLAY_KIT_DIR="${fake_play_kit}" \
+    OWO_MUX_INSTALL_BIN="${fake_install}" \
         "${symlink_bin}" >/dev/null 2>&1
 
-    assert_file_exists "${fake_play_kit}/code-buddy"
+    assert_file_exists "${fake_play_kit}/owo-mux"
     assert_file_exists "${fake_play_kit}/VERSION"
     assert_file_exists "${fake_install}"
     assert_eq "$(stat -f '%Lp' "${fake_play_kit}/VERSION")" "644" "VERSION file permissions"
-    assert_eq "$("${fake_play_kit}/code-buddy")" "code-buddy-v1" "play-kit binary output"
-    assert_eq "$("${fake_install}")" "code-buddy-v1" "installed binary output"
-    grep -Fq "build --release --bin code-buddy|TMPDIR=${dir}/custom-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
+    assert_eq "$("${fake_play_kit}/owo-mux")" "owo-mux-v1" "play-kit binary output"
+    assert_eq "$("${fake_install}")" "owo-mux-v1" "installed binary output"
+    grep -Fq "build --release --bin owo-mux|TMPDIR=${dir}/custom-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
     grep -Fq "metadata --no-deps --format-version 1|TMPDIR=${dir}/custom-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
     grep -Eq '^sha=[0-9a-f]{40}$' "${fake_play_kit}/VERSION"
     grep -Eq '^short_sha=[0-9a-f]{7,}$' "${fake_play_kit}/VERSION"
@@ -183,20 +183,20 @@ EOF
 
     local old_inode new_inode
     old_inode="$(stat -f '%i' "${fake_install}")"
-    cat > "${fake_target}/release/code-buddy" <<'BIN'
+    cat > "${fake_target}/release/owo-mux" <<'BIN'
 #!/usr/bin/env bash
-echo "code-buddy-v2"
+echo "owo-mux-v2"
 BIN
-    chmod +x "${fake_target}/release/code-buddy"
+    chmod +x "${fake_target}/release/owo-mux"
 
-    CODE_BUDDY_TMPDIR="${dir}/custom-tmp" \
-    CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
-    CODE_BUDDY_PLAY_KIT_DIR="${fake_play_kit}" \
-    CODE_BUDDY_INSTALL_BIN="${fake_install}" \
+    OWO_MUX_TMPDIR="${dir}/custom-tmp" \
+    OWO_MUX_CARGO_BIN="${fake_bin_dir}/cargo" \
+    OWO_MUX_PLAY_KIT_DIR="${fake_play_kit}" \
+    OWO_MUX_INSTALL_BIN="${fake_install}" \
         "${symlink_bin}" --no-build >/dev/null
 
     new_inode="$(stat -f '%i' "${fake_install}")"
-    assert_eq "$("${fake_install}")" "code-buddy-v2" "updated installed binary output"
+    assert_eq "$("${fake_install}")" "owo-mux-v2" "updated installed binary output"
     if [[ "${old_inode}" == "${new_inode}" ]]; then
         echo "  expected atomic inode replacement on install binary, got same inode ${old_inode}" >&2
         return 1
@@ -206,30 +206,30 @@ BIN
 test_ship_no_build_and_error_paths() {
     local dir="$1"
     local fake_play_kit="${dir}/play-kit"
-    local fake_install="${dir}/cargo-bin/code-buddy"
-    local custom_bin="${dir}/custom-code-buddy"
+    local fake_install="${dir}/cargo-bin/owo-mux"
+    local custom_bin="${dir}/custom-owo-mux"
     cat > "${custom_bin}" <<'BIN'
 #!/usr/bin/env bash
 echo "custom-override-bin"
 BIN
     chmod +x "${custom_bin}"
 
-    CODE_BUDDY_TMPDIR="${dir}/tmp" \
-    CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
-    CODE_BUDDY_BIN="${custom_bin}" \
-    CODE_BUDDY_PLAY_KIT_DIR="${fake_play_kit}" \
-    CODE_BUDDY_INSTALL_BIN="${fake_install}" \
+    OWO_MUX_TMPDIR="${dir}/tmp" \
+    OWO_MUX_REPO_ROOT="${REPO_ROOT}" \
+    OWO_MUX_BIN="${custom_bin}" \
+    OWO_MUX_PLAY_KIT_DIR="${fake_play_kit}" \
+    OWO_MUX_INSTALL_BIN="${fake_install}" \
         "${REPO_ROOT}/scripts/ship.sh" --no-build >/dev/null
 
-    assert_eq "$("${fake_play_kit}/code-buddy")" "custom-override-bin" "CODE_BUDDY_BIN override"
+    assert_eq "$("${fake_play_kit}/owo-mux")" "custom-override-bin" "OWO_MUX_BIN override"
 
     local status=0 err_msg=""
     err_msg="$(
-        CODE_BUDDY_TMPDIR="${dir}/untouched-tmp" \
-        CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
-        CODE_BUDDY_BIN="${dir}/missing-binary" \
-        CODE_BUDDY_PLAY_KIT_DIR="${dir}/untouched-play-kit" \
-        CODE_BUDDY_INSTALL_BIN="${dir}/untouched-install/code-buddy" \
+        OWO_MUX_TMPDIR="${dir}/untouched-tmp" \
+        OWO_MUX_REPO_ROOT="${REPO_ROOT}" \
+        OWO_MUX_BIN="${dir}/missing-binary" \
+        OWO_MUX_PLAY_KIT_DIR="${dir}/untouched-play-kit" \
+        OWO_MUX_INSTALL_BIN="${dir}/untouched-install/owo-mux" \
             "${REPO_ROOT}/scripts/ship.sh" --no-build 2>&1
     )" || status=$?
     assert_eq "${status}" "1" "missing binary exit code"
@@ -257,11 +257,11 @@ test_ship_apple_m1_rustflags_and_precompiled_metal_probe() {
 set -euo pipefail
 printf '%s|RUSTFLAGS=%s\n' "\$*" "\${RUSTFLAGS:-}" >> "${cargo_log}"
 if [[ "\${1:-}" == "build" ]]; then
-    cat > "${fake_target}/release/code-buddy" <<'BIN'
+    cat > "${fake_target}/release/owo-mux" <<'BIN'
 #!/usr/bin/env bash
-echo "code-buddy-metal"
+echo "owo-mux-metal"
 BIN
-    chmod +x "${fake_target}/release/code-buddy"
+    chmod +x "${fake_target}/release/owo-mux"
     exit 0
 fi
 if [[ "\${1:-}" == "metadata" ]]; then
@@ -295,68 +295,68 @@ EOF
 
     # 1. With functional Metal Toolchain and unset RUSTFLAGS: uses apple-m1 + scoped --no-default-features.
     env -u RUSTFLAGS \
-    CODE_BUDDY_TMPDIR="${dir}/tmp" \
-    CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
-    CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
-    CODE_BUDDY_XCRUN_BIN="${fake_bin_dir}/xcrun-ok" \
-    CODE_BUDDY_PLAY_KIT_DIR="${dir}/play-kit-1" \
-    CODE_BUDDY_INSTALL_BIN="${dir}/install-1/code-buddy" \
+    OWO_MUX_TMPDIR="${dir}/tmp" \
+    OWO_MUX_REPO_ROOT="${REPO_ROOT}" \
+    OWO_MUX_CARGO_BIN="${fake_bin_dir}/cargo" \
+    OWO_MUX_XCRUN_BIN="${fake_bin_dir}/xcrun-ok" \
+    OWO_MUX_PLAY_KIT_DIR="${dir}/play-kit-1" \
+    OWO_MUX_INSTALL_BIN="${dir}/install-1/owo-mux" \
         "${REPO_ROOT}/scripts/ship.sh" >/dev/null
 
-    grep -Fq "build --release -p code-buddy-app --no-default-features --bin code-buddy|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
+    grep -Fq "build --release -p owo-mux-app --no-default-features --bin owo-mux|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
 
     # 2. Caller RUSTFLAGS override is preserved and missing Metal Toolchain warns & falls back cleanly.
     local warn_out=""
     warn_out="$(
         RUSTFLAGS="-C target-cpu=apple-m2" \
-        CODE_BUDDY_TMPDIR="${dir}/tmp" \
-        CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
-        CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
-        CODE_BUDDY_XCRUN_BIN="${fake_bin_dir}/xcrun-missing" \
-        CODE_BUDDY_PLAY_KIT_DIR="${dir}/play-kit-2" \
-        CODE_BUDDY_INSTALL_BIN="${dir}/install-2/code-buddy" \
+        OWO_MUX_TMPDIR="${dir}/tmp" \
+        OWO_MUX_REPO_ROOT="${REPO_ROOT}" \
+        OWO_MUX_CARGO_BIN="${fake_bin_dir}/cargo" \
+        OWO_MUX_XCRUN_BIN="${fake_bin_dir}/xcrun-missing" \
+        OWO_MUX_PLAY_KIT_DIR="${dir}/play-kit-2" \
+        OWO_MUX_INSTALL_BIN="${dir}/install-2/owo-mux" \
             "${REPO_ROOT}/scripts/ship.sh" 2>&1 >/dev/null
     )"
     grep -Fq "MetalToolchain" <<<"${warn_out}"
-    grep -Fq "build --release --bin code-buddy|RUSTFLAGS=-C target-cpu=apple-m2" "${cargo_log}"
+    grep -Fq "build --release --bin owo-mux|RUSTFLAGS=-C target-cpu=apple-m2" "${cargo_log}"
 
-    # 3. Explicit CODE_BUDDY_PRECOMPILED_SHADERS=0 forces runtime-shaders even when Metal Toolchain works.
+    # 3. Explicit OWO_MUX_PRECOMPILED_SHADERS=0 forces runtime-shaders even when Metal Toolchain works.
     env -u RUSTFLAGS \
-    CODE_BUDDY_TMPDIR="${dir}/tmp" \
-    CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
-    CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
-    CODE_BUDDY_XCRUN_BIN="${fake_bin_dir}/xcrun-ok" \
-    CODE_BUDDY_PRECOMPILED_SHADERS=0 \
-    CODE_BUDDY_PLAY_KIT_DIR="${dir}/play-kit-3" \
-    CODE_BUDDY_INSTALL_BIN="${dir}/install-3/code-buddy" \
+    OWO_MUX_TMPDIR="${dir}/tmp" \
+    OWO_MUX_REPO_ROOT="${REPO_ROOT}" \
+    OWO_MUX_CARGO_BIN="${fake_bin_dir}/cargo" \
+    OWO_MUX_XCRUN_BIN="${fake_bin_dir}/xcrun-ok" \
+    OWO_MUX_PRECOMPILED_SHADERS=0 \
+    OWO_MUX_PLAY_KIT_DIR="${dir}/play-kit-3" \
+    OWO_MUX_INSTALL_BIN="${dir}/install-3/owo-mux" \
         "${REPO_ROOT}/scripts/ship.sh" >/dev/null
 
-    grep -Fq "build --release --bin code-buddy|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
+    grep -Fq "build --release --bin owo-mux|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
 
-    # 4. Invalid CODE_BUDDY_PRECOMPILED_SHADERS exits 2 without side effects.
+    # 4. Invalid OWO_MUX_PRECOMPILED_SHADERS exits 2 without side effects.
     local status=0 err_out=""
     err_out="$(
-        CODE_BUDDY_TMPDIR="${dir}/invalid-tmp" \
-        CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
-        CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
-        CODE_BUDDY_PRECOMPILED_SHADERS=bogus \
-        CODE_BUDDY_PLAY_KIT_DIR="${dir}/invalid-play-kit" \
-        CODE_BUDDY_INSTALL_BIN="${dir}/invalid-install/code-buddy" \
+        OWO_MUX_TMPDIR="${dir}/invalid-tmp" \
+        OWO_MUX_REPO_ROOT="${REPO_ROOT}" \
+        OWO_MUX_CARGO_BIN="${fake_bin_dir}/cargo" \
+        OWO_MUX_PRECOMPILED_SHADERS=bogus \
+        OWO_MUX_PLAY_KIT_DIR="${dir}/invalid-play-kit" \
+        OWO_MUX_INSTALL_BIN="${dir}/invalid-install/owo-mux" \
             "${REPO_ROOT}/scripts/ship.sh" 2>&1
     )" || status=$?
     assert_eq "${status}" "2" "invalid precompiled shader mode exit code"
-    grep -Fq "invalid CODE_BUDDY_PRECOMPILED_SHADERS=bogus" <<<"${err_out}"
+    grep -Fq "invalid OWO_MUX_PRECOMPILED_SHADERS=bogus" <<<"${err_out}"
 
-    # 5. Strict CODE_BUDDY_PRECOMPILED_SHADERS=1 fails preflight when Metal Toolchain is absent.
+    # 5. Strict OWO_MUX_PRECOMPILED_SHADERS=1 fails preflight when Metal Toolchain is absent.
     status=0
     err_out="$(
-        CODE_BUDDY_TMPDIR="${dir}/strict-tmp" \
-        CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
-        CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
-        CODE_BUDDY_XCRUN_BIN="${fake_bin_dir}/xcrun-missing" \
-        CODE_BUDDY_PRECOMPILED_SHADERS=1 \
-        CODE_BUDDY_PLAY_KIT_DIR="${dir}/strict-play-kit" \
-        CODE_BUDDY_INSTALL_BIN="${dir}/strict-install/code-buddy" \
+        OWO_MUX_TMPDIR="${dir}/strict-tmp" \
+        OWO_MUX_REPO_ROOT="${REPO_ROOT}" \
+        OWO_MUX_CARGO_BIN="${fake_bin_dir}/cargo" \
+        OWO_MUX_XCRUN_BIN="${fake_bin_dir}/xcrun-missing" \
+        OWO_MUX_PRECOMPILED_SHADERS=1 \
+        OWO_MUX_PLAY_KIT_DIR="${dir}/strict-play-kit" \
+        OWO_MUX_INSTALL_BIN="${dir}/strict-install/owo-mux" \
             "${REPO_ROOT}/scripts/ship.sh" 2>&1
     )" || status=$?
     assert_eq "${status}" "1" "strict precompiled shader missing toolchain exit code"
@@ -375,10 +375,10 @@ test_bench_runtime_macos_behavioral() {
     local quit_log="${dir}/quit.log"
     mkdir -p "${fake_bin_dir}" "${real_home}" "${bench_tmp}"
 
-    # 1. guide prints pgrep -nx code-buddy and succeeds without requiring temp dirs.
+    # 1. guide prints pgrep -nx owo-mux and succeeds without requiring temp dirs.
     local guide_out
-    guide_out="$("${REPO_ROOT}/scripts/bench-runtime-macos.sh" guide --bin "/tmp/mock/code-buddy")"
-    grep -Fq "pgrep -nx code-buddy" <<<"${guide_out}"
+    guide_out="$("${REPO_ROOT}/scripts/bench-runtime-macos.sh" guide --bin "/tmp/mock/owo-mux")"
+    grep -Fq "pgrep -nx owo-mux" <<<"${guide_out}"
 
     # 2. Missing option values and invalid labels exit 2 cleanly.
     local status=0 err_out=""
@@ -392,7 +392,7 @@ test_bench_runtime_macos_behavioral() {
     grep -Fq -- "--label must be visible or occluded" <<<"${err_out}"
 
     # 3. startup isolates HOME (never writes real HOME), emits valid JSON, sends ctl quit, and cleans up.
-    cat > "${fake_bin_dir}/code-buddy" <<EOF
+    cat > "${fake_bin_dir}/owo-mux" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "\${1:-}" == "--socket" ]]; then
@@ -420,15 +420,15 @@ if [[ "\${1:-}" == "ctl" && "\${2:-}" == "--socket" && "\${4:-}" == "quit" ]]; t
 fi
 exit 2
 EOF
-    chmod +x "${fake_bin_dir}/code-buddy"
+    chmod +x "${fake_bin_dir}/owo-mux"
 
     local startup_json
     startup_json="$(
         HOME="${real_home}" \
-        CODE_BUDDY_TMPDIR="${bench_tmp}" \
-            "${REPO_ROOT}/scripts/bench-runtime-macos.sh" startup --bin "${fake_bin_dir}/code-buddy" --timeout-secs 5
+        OWO_MUX_TMPDIR="${bench_tmp}" \
+            "${REPO_ROOT}/scripts/bench-runtime-macos.sh" startup --bin "${fake_bin_dir}/owo-mux" --timeout-secs 5
     )"
-    python3 -I - "${startup_json}" "${fake_bin_dir}/code-buddy" "${real_home}" "${quit_log}" <<'PY'
+    python3 -I - "${startup_json}" "${fake_bin_dir}/owo-mux" "${real_home}" "${quit_log}" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
 assert data["mode"] == "startup", data
@@ -465,7 +465,7 @@ EOF
 
     local idle_json
     idle_json="$(
-        CODE_BUDDY_TOP_BIN="${fake_bin_dir}/top" \
+        OWO_MUX_TOP_BIN="${fake_bin_dir}/top" \
             "${REPO_ROOT}/scripts/bench-runtime-macos.sh" idle --pid "$$" --label occluded --samples 2
     )"
     python3 -I - "${idle_json}" <<'PY'
@@ -488,7 +488,7 @@ test_restore_sessions_snapshot_ctl_authoritative_ignores_stale_and_default_tmux(
     local tmux_log="${dir}/tmux.log"
     mkdir -p "${fake_bin_dir}"
 
-    cat > "${fake_bin_dir}/code-buddy" <<'EOF'
+    cat > "${fake_bin_dir}/owo-mux" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "ctl" && "${2:-}" == "sessions" && "${3:-}" == "list" ]]; then
@@ -500,7 +500,7 @@ if [[ "${1:-}" == "ctl" && "${2:-}" == "sessions" && "${3:-}" == "list" ]]; then
       "session_id": 1,
       "title": "Agent Alpha",
       "host_id": "local",
-      "working_directory": "/workspace/code-buddy",
+      "working_directory": "/workspace/owo-mux",
       "tmux_pane_id": "%1"
     },
     {
@@ -517,7 +517,7 @@ JSON
 fi
 exit 2
 EOF
-    chmod +x "${fake_bin_dir}/code-buddy"
+    chmod +x "${fake_bin_dir}/owo-mux"
 
     cat > "${sessions_file}" <<'JSON'
 {
@@ -526,7 +526,7 @@ EOF
       "session_id": 1,
       "title": "Old Title Should Lose To Ctl",
       "host_id": "local",
-      "working_directory": "/workspace/code-buddy",
+      "working_directory": "/workspace/owo-mux",
       "tmux_pane_id": "%1"
     },
     {
@@ -543,9 +543,9 @@ JSON
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "\$*" >> "${tmux_log}"
-if [[ "\${1:-}" == "-L" && "\${2:-}" == "code-buddy-local" ]]; then
-    printf '%%1\tzsh-window\t/workspace/code-buddy\tclaude\t0\n'
-    printf '%%2\tExtra Local Pane\t/workspace/code-buddy\tagy\t0\n'
+if [[ "\${1:-}" == "-L" && "\${2:-}" == "owo-mux-local" ]]; then
+    printf '%%1\tzsh-window\t/workspace/owo-mux\tclaude\t0\n'
+    printf '%%2\tExtra Local Pane\t/workspace/owo-mux\tagy\t0\n'
     exit 0
 fi
 printf '%%99\tpersonal-default-server\t/home/user\tzsh\t0\n'
@@ -556,7 +556,7 @@ EOF
     stdout_json="$("${REPO_ROOT}/scripts/restore-sessions.sh" snapshot \
         --out "${out_file}" \
         --sessions-file "${sessions_file}" \
-        --code-buddy "${fake_bin_dir}/code-buddy" \
+        --owo-mux "${fake_bin_dir}/owo-mux" \
         --tmux "${fake_bin_dir}/tmux")"
 
     assert_file_exists "${out_file}"
@@ -589,9 +589,9 @@ test_restore_sessions_snapshot_fallback_reads_config_local_id_and_filters_dead_p
     local fake_bin_dir="${dir}/bin"
     local xdg_dir="${dir}/xdg"
     local tmux_log="${dir}/tmux.log"
-    mkdir -p "${fake_bin_dir}" "${xdg_dir}/code-buddy"
+    mkdir -p "${fake_bin_dir}" "${xdg_dir}/owo"
 
-    cat > "${xdg_dir}/code-buddy/config.toml" <<'TOML'
+    cat > "${xdg_dir}/owo/mux.toml" <<'TOML'
 [local]
 id = "studio-box"
 label = "Mac Studio"
@@ -599,12 +599,12 @@ tmux_socket = "custom-local-sock"
 tmux_session = "custom-local-sess"
 TOML
 
-    cat > "${fake_bin_dir}/code-buddy" <<'EOF'
+    cat > "${fake_bin_dir}/owo-mux" <<'EOF'
 #!/usr/bin/env bash
-echo "error: Code Buddy control socket unavailable" >&2
+echo "error: OwO Mux control socket unavailable" >&2
 exit 1
 EOF
-    chmod +x "${fake_bin_dir}/code-buddy"
+    chmod +x "${fake_bin_dir}/owo-mux"
 
     cat > "${fake_bin_dir}/tmux" <<EOF
 #!/usr/bin/env bash
@@ -612,9 +612,9 @@ set -euo pipefail
 printf '%s\n' "\$*" >> "${tmux_log}"
 if [[ "\${1:-}" == "-L" && "\${2:-}" == "custom-local-sock" ]]; then
     [[ "\${3:-}" == "list-panes" && "\${4:-}" == "-s" && "\${5:-}" == "-t" && "\${6:-}" == "=custom-local-sess" ]]
-    printf '%%1\tlive-agent\t/workspace/code-buddy\tclaude\t0\n'
-    printf '%%2\tlive-agent\t/workspace/code-buddy\tagy\t0\n'
-    printf '%%3\tdead-shell\t/workspace/code-buddy\tzsh\t1\n'
+    printf '%%1\tlive-agent\t/workspace/owo-mux\tclaude\t0\n'
+    printf '%%2\tlive-agent\t/workspace/owo-mux\tagy\t0\n'
+    printf '%%3\tdead-shell\t/workspace/owo-mux\tzsh\t1\n'
     exit 0
 fi
 echo "unexpected default-server tmux query: \$*" >&2
@@ -625,9 +625,9 @@ EOF
     local out
     out="$(
         XDG_CONFIG_HOME="${xdg_dir}" \
-        CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
+        OWO_MUX_SESSIONS_FILE="${dir}/missing-sessions.json" \
             "${REPO_ROOT}/scripts/restore-sessions.sh" snapshot \
-            --code-buddy "${fake_bin_dir}/code-buddy" \
+            --owo-mux "${fake_bin_dir}/owo-mux" \
             --tmux "${fake_bin_dir}/tmux"
     )"
 
@@ -652,12 +652,12 @@ test_restore_sessions_snapshot_fallback_and_corrupt_error() {
     local sessions_file="${dir}/sessions.json"
     mkdir -p "${fake_bin_dir}"
 
-    cat > "${fake_bin_dir}/code-buddy" <<'EOF'
+    cat > "${fake_bin_dir}/owo-mux" <<'EOF'
 #!/usr/bin/env bash
-echo "error: unknown argument for code-buddy: ctl" >&2
+echo "error: unknown argument for owo-mux: ctl" >&2
 exit 2
 EOF
-    chmod +x "${fake_bin_dir}/code-buddy"
+    chmod +x "${fake_bin_dir}/owo-mux"
 
     cat > "${fake_bin_dir}/tmux" <<'EOF'
 #!/usr/bin/env bash
@@ -673,7 +673,7 @@ JSON
     local out
     out="$("${REPO_ROOT}/scripts/restore-sessions.sh" snapshot \
         --sessions-file "${sessions_file}" \
-        --code-buddy "${fake_bin_dir}/code-buddy" \
+        --owo-mux "${fake_bin_dir}/owo-mux" \
         --tmux "${fake_bin_dir}/tmux")"
 
     python3 -I - "${out}" <<'PY'
@@ -688,7 +688,7 @@ PY
     local status=0 err_out=""
     err_out="$("${REPO_ROOT}/scripts/restore-sessions.sh" snapshot \
         --sessions-file "${sessions_file}" \
-        --code-buddy "${fake_bin_dir}/code-buddy" \
+        --owo-mux "${fake_bin_dir}/owo-mux" \
         --tmux "${fake_bin_dir}/tmux" 2>&1)" || status=$?
     assert_eq "${status}" "1" "corrupt sessions.json exit code"
     python3 -I - "${err_out}" <<'PY'
@@ -700,7 +700,7 @@ PY
     status=0
     err_out="$("${REPO_ROOT}/scripts/restore-sessions.sh" snapshot \
         --sessions-file "${dir}/explicit-missing.json" \
-        --code-buddy "${fake_bin_dir}/code-buddy" \
+        --owo-mux "${fake_bin_dir}/owo-mux" \
         --tmux "${fake_bin_dir}/tmux" 2>&1)" || status=$?
     assert_eq "${status}" "1" "explicit missing --sessions-file exit code"
     python3 -I - "${err_out}" <<'PY'
@@ -770,17 +770,17 @@ JSON
 }
 JSON
 
-    cat > "${fake_bin_dir}/code-buddy" <<EOF
+    cat > "${fake_bin_dir}/owo-mux" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 exec python3 -I "${helper_py}" "${state_file}" "${create_log}" "\$@"
 EOF
-    chmod +x "${fake_bin_dir}/code-buddy"
+    chmod +x "${fake_bin_dir}/owo-mux"
 
     local first_out second_out
     first_out="$("${REPO_ROOT}/scripts/restore-sessions.sh" restore \
         --from "${snapshot_file}" \
-        --code-buddy "${fake_bin_dir}/code-buddy")"
+        --owo-mux "${fake_bin_dir}/owo-mux")"
 
     python3 -I - "${first_out}" "${create_log}" <<'PY'
 import json, sys
@@ -799,7 +799,7 @@ PY
 
     second_out="$("${REPO_ROOT}/scripts/restore-sessions.sh" restore \
         --from "${snapshot_file}" \
-        --code-buddy "${fake_bin_dir}/code-buddy")"
+        --owo-mux "${fake_bin_dir}/owo-mux")"
 
     python3 -I - "${second_out}" "${create_log}" <<'PY'
 import json, sys
@@ -813,7 +813,7 @@ PY
     local status=0 err_out=""
     err_out="$("${REPO_ROOT}/scripts/restore-sessions.sh" restore \
         --from "${dir}/does-not-exist.json" \
-        --code-buddy "${fake_bin_dir}/code-buddy" 2>&1)" || status=$?
+        --owo-mux "${fake_bin_dir}/owo-mux" 2>&1)" || status=$?
     assert_eq "${status}" "1" "missing snapshot exit code"
     python3 -I - "${err_out}" <<'PY'
 import json, sys
@@ -841,7 +841,7 @@ test_restore_sessions_cross_restart_shifted_session_id_and_ephemeral_title_drift
       "session_id": 4,
       "host_id": "local",
       "title": "Renamed After Adopt",
-      "working_directory": "/workspace/code-buddy",
+      "working_directory": "/workspace/owo-mux",
       "tmux_pane_id": "%1"
     },
     {
@@ -869,7 +869,7 @@ JSON
       "session_id": 1,
       "host_id": "local",
       "title": "Agent Alpha",
-      "working_directory": "/workspace/code-buddy",
+      "working_directory": "/workspace/owo-mux",
       "tmux_pane_id": "%1"
     },
     {
@@ -889,17 +889,17 @@ JSON
 }
 JSON
 
-    cat > "${fake_bin_dir}/code-buddy" <<EOF
+    cat > "${fake_bin_dir}/owo-mux" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 exec python3 -I "${helper_py}" "${state_file}" "${create_log}" "\$@"
 EOF
-    chmod +x "${fake_bin_dir}/code-buddy"
+    chmod +x "${fake_bin_dir}/owo-mux"
 
     local out
     out="$("${REPO_ROOT}/scripts/restore-sessions.sh" restore \
         --from "${snapshot_file}" \
-        --code-buddy "${fake_bin_dir}/code-buddy")"
+        --owo-mux "${fake_bin_dir}/owo-mux")"
 
     python3 -I - "${out}" "${create_log}" <<'PY'
 import json, os, sys
@@ -931,17 +931,17 @@ JSON
   ]
 }
 JSON
-    cat > "${fake_bin_dir}/code-buddy-mismatch" <<EOF
+    cat > "${fake_bin_dir}/owo-mux-mismatch" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 exec python3 -I "${helper_py}" "${count_mismatch_state}" "${count_mismatch_log}" "\$@"
 EOF
-    chmod +x "${fake_bin_dir}/code-buddy-mismatch"
+    chmod +x "${fake_bin_dir}/owo-mux-mismatch"
 
     local mismatch_out
     mismatch_out="$("${REPO_ROOT}/scripts/restore-sessions.sh" restore \
         --from "${count_mismatch_snap}" \
-        --code-buddy "${fake_bin_dir}/code-buddy-mismatch")"
+        --owo-mux "${fake_bin_dir}/owo-mux-mismatch")"
     python3 -I - "${mismatch_out}" <<'PY'
 import json, sys
 res = json.loads(sys.argv[1])
@@ -953,13 +953,13 @@ test_update_from_remote_full_flow_and_auto_restore_without_flag() {
     local dir="$1"
     local play_kit="${dir}/remote-play-kit"
     local install_dir="${dir}/install-root/owo-mux"
-    local local_bin="${dir}/local-bin/code-buddy"
-    local cargo_bin="${dir}/cargo-bin/code-buddy"
+    local local_bin="${dir}/local-bin/owo-mux"
+    local cargo_bin="${dir}/cargo-bin/owo-mux"
     local snapshot_file="${dir}/app-support/last-update-sessions.json"
     local state_dir="${dir}/mock-state"
     local event_log="${dir}/events.log"
     local helper_py="${dir}/mock_ctl.py"
-    local symlink_update="${dir}/local-bin/code-buddy-update"
+    local symlink_update="${dir}/local-bin/owo-mux-update"
     mkdir -p "${play_kit}" "${install_dir}" "${dir}/cargo-bin" "${dir}/local-bin" "${state_dir}"
     ln -s "${REPO_ROOT}/scripts/update-from-remote.sh" "${symlink_update}"
     write_mock_ctl_create_helper "${helper_py}"
@@ -969,13 +969,13 @@ test_update_from_remote_full_flow_and_auto_restore_without_flag() {
     cat > "${state_dir}/live-sessions.json" <<'JSON'
 {
   "sessions": [
-    {"session_id": 1, "host_id": "local", "title": "Main Agent", "working_directory": "/workspace/code-buddy", "tmux_pane_id": "%1"},
+    {"session_id": 1, "host_id": "local", "title": "Main Agent", "working_directory": "/workspace/owo-mux", "tmux_pane_id": "%1"},
     {"session_id": 2, "host_id": "local", "title": "Docs Agent", "working_directory": "/workspace/docs"}
   ]
 }
 JSON
 
-    cat > "${play_kit}/code-buddy" <<EOF
+    cat > "${play_kit}/owo-mux" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR="${state_dir}"
@@ -988,7 +988,7 @@ if [[ -z "\${cmd}" || "\${cmd}" == "--allow-orchestrate" || "\${cmd}" == "--sock
     cat > "\${STATE_DIR}/live-sessions.json" <<'JSON'
 {
   "sessions": [
-    {"session_id": 1, "host_id": "local", "title": "Main Agent", "working_directory": "/workspace/code-buddy", "tmux_pane_id": "%1"},
+    {"session_id": 1, "host_id": "local", "title": "Main Agent", "working_directory": "/workspace/owo-mux", "tmux_pane_id": "%1"},
     {"session_id": 99, "host_id": "local", "title": "zsh", "working_directory": "/home/user"}
   ]
 }
@@ -1019,19 +1019,19 @@ if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
 fi
 exit 2
 EOF
-    chmod +x "${play_kit}/code-buddy"
-    cp "${play_kit}/code-buddy" "${install_dir}/code-buddy"
-    cp "${play_kit}/code-buddy" "${cargo_bin}"
+    chmod +x "${play_kit}/owo-mux"
+    cp "${play_kit}/owo-mux" "${install_dir}/owo-mux"
+    cp "${play_kit}/owo-mux" "${cargo_bin}"
 
-    # Simulate a live `code-buddy mcp` process staying alive throughout quit/relaunch!
+    # Simulate a live `owo-mux mcp` process staying alive throughout quit/relaunch!
     local fake_bin_dir="${dir}/fake-sys-bin"
     mkdir -p "${fake_bin_dir}"
     cat > "${fake_bin_dir}/ps" <<EOF
 #!/usr/bin/env bash
-printf '777777 /home/user/.local/bin/code-buddy mcp\n'
+printf '777777 /home/user/.local/bin/owo-mux mcp\n'
 st="\$(cat "${state_dir}/daemon-state" 2>/dev/null || echo stopped)"
 if [[ "\${st}" == "running" || "\${st}" == "running-new" ]]; then
-    printf '888888 %s/code-buddy --allow-orchestrate\n' "${install_dir}"
+    printf '888888 %s/owo-mux --allow-orchestrate\n' "${install_dir}"
 fi
 EOF
     chmod +x "${fake_bin_dir}/ps"
@@ -1044,21 +1044,21 @@ EOF
     chmod +x "${fake_bin_dir}/tmux"
 
     # Run WITHOUT --restore, invoked through symlink, verifying auto-restore catches missing Docs Agent
-    # even when live_count == snapshot_count == 2, preserves --allow-orchestrate, and ignores code-buddy mcp!
-    CODE_BUDDY_LOCAL_BIN="${local_bin}" \
-    CODE_BUDDY_CARGO_BIN_LINK="${cargo_bin}" \
-    CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
-    CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
-    CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
-    CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
-    CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
+    # even when live_count == snapshot_count == 2, preserves --allow-orchestrate, and ignores owo-mux mcp!
+    OWO_MUX_LOCAL_BIN="${local_bin}" \
+    OWO_MUX_CARGO_BIN_LINK="${cargo_bin}" \
+    OWO_MUX_SNAPSHOT_FILE="${snapshot_file}" \
+    OWO_MUX_SESSIONS_FILE="${dir}/missing-sessions.json" \
+    OWO_MUX_PS_BIN="${fake_bin_dir}/ps" \
+    OWO_MUX_TMUX_BIN="${fake_bin_dir}/tmux" \
+    OWO_MUX_LAUNCH_LOG="${dir}/launch.log" \
         "${symlink_update}" \
         --source "${play_kit}/" \
         --dest "${install_dir}" >/dev/null
 
     assert_file_exists "${snapshot_file}"
-    assert_eq "$(readlink "${local_bin}")" "${install_dir}/code-buddy" "local bin symlink target"
-    assert_eq "$(readlink "${cargo_bin}")" "${install_dir}/code-buddy" "cargo bin symlink target"
+    assert_eq "$(readlink "${local_bin}")" "${install_dir}/owo-mux" "local bin symlink target"
+    assert_eq "$(readlink "${cargo_bin}")" "${install_dir}/owo-mux" "cargo bin symlink target"
 
     python3 -I - "${snapshot_file}" "${event_log}" "${state_dir}/live-sessions.json" <<'PY'
 import json, sys
@@ -1079,7 +1079,7 @@ test_update_from_remote_no_restart_sigterm_and_snapshot_preservation() {
     local dir="$1"
     local play_kit="${dir}/remote-play-kit"
     local install_dir="${dir}/install-root/owo-mux"
-    local local_bin="${dir}/local-bin/code-buddy"
+    local local_bin="${dir}/local-bin/owo-mux"
     local snapshot_file="${dir}/app-support/last-update-sessions.json"
     local launched_flag="${dir}/launched"
     mkdir -p "${play_kit}" "${install_dir}" "$(dirname "${snapshot_file}")"
@@ -1090,7 +1090,7 @@ test_update_from_remote_no_restart_sigterm_and_snapshot_preservation() {
 {"schema_version": 1, "sessions": [{"host_id": "local", "title": "Saved Before Crash", "working_directory": "/workspace"}]}
 JSON
 
-    cat > "${play_kit}/code-buddy" <<EOF
+    cat > "${play_kit}/owo-mux" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "\${1:-}" == "health" ]]; then
@@ -1105,10 +1105,10 @@ if [[ -z "\${1:-}" ]]; then
     touch "${launched_flag}"
     exit 0
 fi
-echo "error: unknown argument for code-buddy: ctl" >&2
+echo "error: unknown argument for owo-mux: ctl" >&2
 exit 2
 EOF
-    chmod +x "${play_kit}/code-buddy"
+    chmod +x "${play_kit}/owo-mux"
 
     local fake_bin_dir="${dir}/fake-sys-bin"
     mkdir -p "${fake_bin_dir}"
@@ -1120,20 +1120,20 @@ EOF
     chmod +x "${fake_bin_dir}/tmux"
 
     # 1. --no-restart pulls and links without launching or overwriting snapshot.
-    CODE_BUDDY_LOCAL_BIN="${local_bin}" \
-    CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
-    CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
-    CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
-    CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
-    CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
+    OWO_MUX_LOCAL_BIN="${local_bin}" \
+    OWO_MUX_CARGO_BIN_LINK="${dir}/nonexistent-cargo/owo-mux" \
+    OWO_MUX_SNAPSHOT_FILE="${snapshot_file}" \
+    OWO_MUX_SESSIONS_FILE="${dir}/missing-sessions.json" \
+    OWO_MUX_TMUX_BIN="${fake_bin_dir}/tmux" \
+    OWO_MUX_LAUNCH_LOG="${dir}/launch.log" \
         "${REPO_ROOT}/scripts/update-from-remote.sh" \
         --no-restart \
         --source "${play_kit}/" \
         --dest "${install_dir}" >/dev/null
 
-    assert_eq "$(readlink "${local_bin}")" "${install_dir}/code-buddy" "--no-restart symlink"
+    assert_eq "$(readlink "${local_bin}")" "${install_dir}/owo-mux" "--no-restart symlink"
     if [[ -f "${launched_flag}" ]]; then
-        echo "  expected --no-restart not to launch code-buddy" >&2
+        echo "  expected --no-restart not to launch owo-mux" >&2
         return 1
     fi
     grep -Fq "Saved Before Crash" "${snapshot_file}"
@@ -1149,23 +1149,23 @@ EOF
     cat > "${fake_bin_dir}/ps" <<EOF
 #!/usr/bin/env bash
 if kill -0 "${gui_pid}" 2>/dev/null; then
-    printf '%s /home/user/.local/share/owo-mux/code-buddy\n' "${gui_pid}"
+    printf '%s /home/user/.local/share/owo-mux/owo-mux\n' "${gui_pid}"
 fi
 if kill -0 "${mcp_pid}" 2>/dev/null; then
-    printf '%s /home/user/.local/bin/code-buddy mcp\n' "${mcp_pid}"
+    printf '%s /home/user/.local/bin/owo-mux mcp\n' "${mcp_pid}"
 fi
 EOF
     chmod +x "${fake_bin_dir}/ps"
 
-    CODE_BUDDY_LOCAL_BIN="${local_bin}" \
-    CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
-    CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
-    CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
-    CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
-    CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
-    CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
-    CODE_BUDDY_QUIT_TIMEOUT_SECS=5 \
-    CODE_BUDDY_HEALTH_TIMEOUT_SECS=5 \
+    OWO_MUX_LOCAL_BIN="${local_bin}" \
+    OWO_MUX_CARGO_BIN_LINK="${dir}/nonexistent-cargo/owo-mux" \
+    OWO_MUX_SNAPSHOT_FILE="${snapshot_file}" \
+    OWO_MUX_SESSIONS_FILE="${dir}/missing-sessions.json" \
+    OWO_MUX_PS_BIN="${fake_bin_dir}/ps" \
+    OWO_MUX_TMUX_BIN="${fake_bin_dir}/tmux" \
+    OWO_MUX_LAUNCH_LOG="${dir}/launch.log" \
+    OWO_MUX_QUIT_TIMEOUT_SECS=5 \
+    OWO_MUX_HEALTH_TIMEOUT_SECS=5 \
         "${REPO_ROOT}/scripts/update-from-remote.sh" \
         --source "${play_kit}/" \
         --dest "${install_dir}" >/dev/null
@@ -1190,7 +1190,7 @@ test_update_from_remote_waits_for_tmux_hosts_synced_before_restore() {
     local dir="$1"
     local play_kit="${dir}/remote-play-kit"
     local install_dir="${dir}/install-root/owo-mux"
-    local local_bin="${dir}/local-bin/code-buddy"
+    local local_bin="${dir}/local-bin/owo-mux"
     local snapshot_file="${dir}/app-support/last-update-sessions.json"
     local state_dir="${dir}/mock-state"
     local event_log="${dir}/events.log"
@@ -1204,13 +1204,13 @@ test_update_from_remote_waits_for_tmux_hosts_synced_before_restore() {
     cat > "${state_dir}/live-sessions.json" <<'JSON'
 {
   "sessions": [
-    {"session_id": 1, "host_id": "local", "title": "Local Agent", "working_directory": "/workspace/code-buddy", "tmux_pane_id": "%1"},
+    {"session_id": 1, "host_id": "local", "title": "Local Agent", "working_directory": "/workspace/owo-mux", "tmux_pane_id": "%1"},
     {"session_id": 2, "host_id": "devbox", "title": "Remote Agent", "working_directory": "/workspace", "tmux_pane_id": "%7"}
   ]
 }
 JSON
 
-    cat > "${play_kit}/code-buddy" <<EOF
+    cat > "${play_kit}/owo-mux" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR="${state_dir}"
@@ -1254,7 +1254,7 @@ if [[ "\${cmd}" == "ctl" && "\${2:-}" == "state" ]]; then
 {
   "sessions": [
     {"session_id": 10, "host_id": "devbox", "title": "Remote Agent", "working_directory": "/workspace", "tmux_pane_id": "%7"},
-    {"session_id": 11, "host_id": "local", "title": "Local Agent", "working_directory": "/workspace/code-buddy", "tmux_pane_id": "%1"}
+    {"session_id": 11, "host_id": "local", "title": "Local Agent", "working_directory": "/workspace/owo-mux", "tmux_pane_id": "%1"}
   ]
 }
 JSON
@@ -1268,8 +1268,8 @@ if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
 fi
 exit 2
 EOF
-    chmod +x "${play_kit}/code-buddy"
-    cp "${play_kit}/code-buddy" "${install_dir}/code-buddy"
+    chmod +x "${play_kit}/owo-mux"
+    cp "${play_kit}/owo-mux" "${install_dir}/owo-mux"
 
     local fake_bin_dir="${dir}/fake-sys-bin"
     mkdir -p "${fake_bin_dir}"
@@ -1286,14 +1286,14 @@ exit 1
 EOF
     chmod +x "${fake_bin_dir}/tmux"
 
-    CODE_BUDDY_LOCAL_BIN="${local_bin}" \
-    CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
-    CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
-    CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
-    CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
-    CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
-    CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
-    CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=5 \
+    OWO_MUX_LOCAL_BIN="${local_bin}" \
+    OWO_MUX_CARGO_BIN_LINK="${dir}/nonexistent-cargo/owo-mux" \
+    OWO_MUX_SNAPSHOT_FILE="${snapshot_file}" \
+    OWO_MUX_SESSIONS_FILE="${dir}/missing-sessions.json" \
+    OWO_MUX_PS_BIN="${fake_bin_dir}/ps" \
+    OWO_MUX_TMUX_BIN="${fake_bin_dir}/tmux" \
+    OWO_MUX_LAUNCH_LOG="${dir}/launch.log" \
+    OWO_MUX_TMUX_SYNC_TIMEOUT_SECS=5 \
         "${REPO_ROOT}/scripts/update-from-remote.sh" \
         --source "${play_kit}/" \
         --dest "${install_dir}" >/dev/null
@@ -1323,7 +1323,7 @@ JSON
     cat > "${state_dir}/live-sessions.json" <<'JSON'
 {"sessions": []}
 JSON
-    cat > "${play_kit}/code-buddy" <<EOF
+    cat > "${play_kit}/owo-mux" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR="${state_dir}"
@@ -1356,16 +1356,16 @@ if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
 fi
 exit 2
 EOF
-    chmod +x "${play_kit}/code-buddy"
-    cp "${play_kit}/code-buddy" "${install_dir}/code-buddy"
+    chmod +x "${play_kit}/owo-mux"
+    cp "${play_kit}/owo-mux" "${install_dir}/owo-mux"
 
-    CODE_BUDDY_LOCAL_BIN="${local_bin}" \
-    CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
-    CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
-    CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
-    CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
-    CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
-    CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
+    OWO_MUX_LOCAL_BIN="${local_bin}" \
+    OWO_MUX_CARGO_BIN_LINK="${dir}/nonexistent-cargo/owo-mux" \
+    OWO_MUX_SNAPSHOT_FILE="${snapshot_file}" \
+    OWO_MUX_SESSIONS_FILE="${dir}/missing-sessions.json" \
+    OWO_MUX_PS_BIN="${fake_bin_dir}/ps" \
+    OWO_MUX_TMUX_BIN="${fake_bin_dir}/tmux" \
+    OWO_MUX_LAUNCH_LOG="${dir}/launch.log" \
         "${REPO_ROOT}/scripts/update-from-remote.sh" \
         --source "${play_kit}/" \
         --dest "${install_dir}" >/dev/null
@@ -1382,7 +1382,7 @@ PY
     cat > "${state_dir}/live-sessions.json" <<'JSON'
 {"sessions": [{"session_id": 1, "host_id": "local", "title": "Local Only", "working_directory": "/workspace", "tmux_pane_id": "%1"}]}
 JSON
-    cat > "${play_kit}/code-buddy" <<EOF
+    cat > "${play_kit}/owo-mux" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR="${state_dir}"
@@ -1409,29 +1409,29 @@ if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
 fi
 exit 2
 EOF
-    chmod +x "${play_kit}/code-buddy"
-    cp "${play_kit}/code-buddy" "${install_dir}/code-buddy"
+    chmod +x "${play_kit}/owo-mux"
+    cp "${play_kit}/owo-mux" "${install_dir}/owo-mux"
 
     local timeout_out
     timeout_out="$(
-        CODE_BUDDY_LOCAL_BIN="${local_bin}" \
-        CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
-        CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
-        CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
-        CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
-        CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
-        CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
-        CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=1 \
+        OWO_MUX_LOCAL_BIN="${local_bin}" \
+        OWO_MUX_CARGO_BIN_LINK="${dir}/nonexistent-cargo/owo-mux" \
+        OWO_MUX_SNAPSHOT_FILE="${snapshot_file}" \
+        OWO_MUX_SESSIONS_FILE="${dir}/missing-sessions.json" \
+        OWO_MUX_PS_BIN="${fake_bin_dir}/ps" \
+        OWO_MUX_TMUX_BIN="${fake_bin_dir}/tmux" \
+        OWO_MUX_LAUNCH_LOG="${dir}/launch.log" \
+        OWO_MUX_TMUX_SYNC_TIMEOUT_SECS=1 \
             "${REPO_ROOT}/scripts/update-from-remote.sh" \
             --source "${play_kit}/" \
             --dest "${install_dir}"
     )"
     grep -Fq "timed out after 1s waiting for tmux_hosts_synced" <<<"${timeout_out}"
 
-    # Sub-case 4: invalid CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS fails upfront validation (exit 2) before side effects.
+    # Sub-case 4: invalid OWO_MUX_TMUX_SYNC_TIMEOUT_SECS fails upfront validation (exit 2) before side effects.
     local bad_status=0 bad_err=""
     bad_err="$(
-        CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=bogus \
+        OWO_MUX_TMUX_SYNC_TIMEOUT_SECS=bogus \
             "${REPO_ROOT}/scripts/update-from-remote.sh" \
             --source "${play_kit}/" \
             --dest "${dir}/untouched-dest" 2>&1
@@ -1444,7 +1444,7 @@ EOF
     fi
 
     # Sub-case 5: older binary returning ctl state JSON without tmux_hosts_synced short-circuits immediately.
-    cat > "${play_kit}/code-buddy" <<EOF
+    cat > "${play_kit}/owo-mux" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR="${state_dir}"
@@ -1471,19 +1471,19 @@ if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
 fi
 exit 2
 EOF
-    chmod +x "${play_kit}/code-buddy"
-    cp "${play_kit}/code-buddy" "${install_dir}/code-buddy"
+    chmod +x "${play_kit}/owo-mux"
+    cp "${play_kit}/owo-mux" "${install_dir}/owo-mux"
 
     local legacy_out
     legacy_out="$(
-        CODE_BUDDY_LOCAL_BIN="${local_bin}" \
-        CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
-        CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
-        CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
-        CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
-        CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
-        CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
-        CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=5 \
+        OWO_MUX_LOCAL_BIN="${local_bin}" \
+        OWO_MUX_CARGO_BIN_LINK="${dir}/nonexistent-cargo/owo-mux" \
+        OWO_MUX_SNAPSHOT_FILE="${snapshot_file}" \
+        OWO_MUX_SESSIONS_FILE="${dir}/missing-sessions.json" \
+        OWO_MUX_PS_BIN="${fake_bin_dir}/ps" \
+        OWO_MUX_TMUX_BIN="${fake_bin_dir}/tmux" \
+        OWO_MUX_LAUNCH_LOG="${dir}/launch.log" \
+        OWO_MUX_TMUX_SYNC_TIMEOUT_SECS=5 \
             "${REPO_ROOT}/scripts/update-from-remote.sh" \
             --source "${play_kit}/" \
             --dest "${install_dir}"
@@ -1504,7 +1504,7 @@ test_oss_script_defaults_and_fail_closed_guards() {
     # 1. update-from-remote.sh fails closed (exit 2) when --source is omitted or starts with '-'.
     local status=0 err_out=""
     err_out="$(
-        env -u CODE_BUDDY_PULL_SOURCE \
+        env -u OWO_MUX_PULL_SOURCE \
         HOME="${fake_home}" \
             "${REPO_ROOT}/scripts/update-from-remote.sh" --no-restart 2>&1
     )" || status=$?
@@ -1513,7 +1513,7 @@ test_oss_script_defaults_and_fail_closed_guards() {
 
     status=0
     err_out="$(
-        env -u CODE_BUDDY_PULL_SOURCE \
+        env -u OWO_MUX_PULL_SOURCE \
         HOME="${fake_home}" \
             "${REPO_ROOT}/scripts/update-from-remote.sh" --no-restart --source "--rsh=sh -c id" 2>&1
     )" || status=$?
@@ -1522,7 +1522,7 @@ test_oss_script_defaults_and_fail_closed_guards() {
 
     status=0
     err_out="$(
-        env -u CODE_BUDDY_PULL_SOURCE \
+        env -u OWO_MUX_PULL_SOURCE \
         HOME="${fake_home}" \
             "${REPO_ROOT}/scripts/update-from-remote.sh" --no-restart --source "${fake_src}/" --dest "-bad-dest" 2>&1
     )" || status=$?
@@ -1530,22 +1530,22 @@ test_oss_script_defaults_and_fail_closed_guards() {
     grep -Fq -- "cannot start with '-'" <<<"${err_out}"
 
     # 2. update-from-remote.sh defaults --dest to ~/.local/share/owo-mux when omitted.
-    cat > "${fake_src}/code-buddy" <<'BIN'
+    cat > "${fake_src}/owo-mux" <<'BIN'
 #!/usr/bin/env bash
 echo "owo-mux-pulled"
 BIN
-    chmod +x "${fake_src}/code-buddy"
+    chmod +x "${fake_src}/owo-mux"
     printf 'sha=0123456789abcdef0123456789abcdef01234567\n' > "${fake_src}/VERSION"
 
-    env -u CODE_BUDDY_PULL_SOURCE -u CODE_BUDDY_DEST_DIR \
+    env -u OWO_MUX_PULL_SOURCE -u OWO_MUX_DEST_DIR \
     HOME="${fake_home}" \
-    CODE_BUDDY_LOCAL_BIN="${fake_home}/.local/bin/code-buddy" \
-    CODE_BUDDY_CARGO_BIN_LINK="${fake_home}/.cargo/bin/code-buddy" \
+    OWO_MUX_LOCAL_BIN="${fake_home}/.local/bin/owo-mux" \
+    OWO_MUX_CARGO_BIN_LINK="${fake_home}/.cargo/bin/owo-mux" \
         "${REPO_ROOT}/scripts/update-from-remote.sh" \
         --no-restart \
         --source "${fake_src}/" >/dev/null
-    assert_file_exists "${fake_home}/.local/share/owo-mux/code-buddy"
-    assert_eq "$("${fake_home}/.local/share/owo-mux/code-buddy")" "owo-mux-pulled" "default --dest binary"
+    assert_file_exists "${fake_home}/.local/share/owo-mux/owo-mux"
+    assert_eq "$("${fake_home}/.local/share/owo-mux/owo-mux")" "owo-mux-pulled" "default --dest binary"
 
     # 3. macos-aqua-tmux-bootstrap.sh doctor fails closed (exit 2) when <ssh-alias> is omitted,
     #    and single-quotes check_dir when passing it over ssh.
@@ -1562,16 +1562,16 @@ cat >/dev/null
 EOF
     chmod +x "${fake_bin_dir}/mock-ssh"
 
-    CODE_BUDDY_SSH_BIN="${fake_bin_dir}/mock-ssh" \
+    OWO_MUX_SSH_BIN="${fake_bin_dir}/mock-ssh" \
         "${REPO_ROOT}/scripts/macos-aqua-tmux-bootstrap.sh" doctor devbox "/workspace/My's Projects" >/dev/null
     grep -Fqx -- "sh -s -- '/workspace/My'\\''s Projects'" "${ssh_log}"
 
-    CODE_BUDDY_SSH_BIN="${fake_bin_dir}/mock-ssh" \
+    OWO_MUX_SSH_BIN="${fake_bin_dir}/mock-ssh" \
         "${REPO_ROOT}/scripts/macos-aqua-tmux-bootstrap.sh" doctor devbox >/dev/null
     grep -Fqx -- "sh -s --" "${ssh_log}"
 
     # 4. restore-sessions.sh snapshot defaults local host_id to "local" when config omits [local].
-    cat > "${fake_bin_dir}/code-buddy" <<'EOF'
+    cat > "${fake_bin_dir}/owo-mux" <<'EOF'
 #!/usr/bin/env bash
 exit 1
 EOF
@@ -1579,16 +1579,16 @@ EOF
 #!/usr/bin/env bash
 printf '%%1\tshell\t/workspace/app\tzsh\t0\n'
 EOF
-    chmod +x "${fake_bin_dir}/code-buddy" "${fake_bin_dir}/tmux"
+    chmod +x "${fake_bin_dir}/owo-mux" "${fake_bin_dir}/tmux"
 
     local snap_out
     snap_out="$(
-        env -u CODE_BUDDY_LOCAL_HOST \
+        env -u OWO_MUX_LOCAL_HOST \
         HOME="${fake_home}" \
         XDG_CONFIG_HOME="${dir}/empty-xdg" \
-        CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
+        OWO_MUX_SESSIONS_FILE="${dir}/missing-sessions.json" \
             "${REPO_ROOT}/scripts/restore-sessions.sh" snapshot \
-            --code-buddy "${fake_bin_dir}/code-buddy" \
+            --owo-mux "${fake_bin_dir}/owo-mux" \
             --tmux "${fake_bin_dir}/tmux"
     )"
     python3 -I - "${snap_out}" <<'PY'
@@ -1596,6 +1596,78 @@ import json, sys
 data = json.loads(sys.argv[1])
 assert len(data["sessions"]) == 1, data
 assert data["sessions"][0]["host_id"] == "local", data
+PY
+}
+
+test_mux_03_launchagent_and_legacy_config_fallback() {
+    local dir="$1"
+    local fake_home="${dir}/home"
+    local fake_bin_dir="${dir}/bin"
+    local launchctl_log="${dir}/launchctl.log"
+    mkdir -p "${fake_home}" "${fake_bin_dir}"
+
+    cat > "${fake_bin_dir}/launchctl" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${launchctl_log}"
+exit 0
+EOF
+    cat > "${fake_bin_dir}/fake-tmux" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod +x "${fake_bin_dir}/launchctl" "${fake_bin_dir}/fake-tmux"
+
+    PATH="${fake_bin_dir}:${PATH}" \
+    HOME="${fake_home}" \
+    OWO_MUX_TMUX_BIN="${fake_bin_dir}/fake-tmux" \
+    OWO_MUX_TMUX_SESSION="custom-owo-sess" \
+    OWO_MUX_TMUX_SOCKET="custom-owo-sock" \
+        "${REPO_ROOT}/scripts/macos-aqua-tmux-bootstrap.sh" install >/dev/null
+
+    local plist="${fake_home}/Library/LaunchAgents/dev.constdecimalserrno.owo-mux.tmux-aqua.plist"
+    assert_file_exists "${plist}"
+    grep -Fq '<string>dev.constdecimalserrno.owo-mux.tmux-aqua</string>' "${plist}"
+    grep -Fq '<string>custom-owo-sess</string>' "${plist}"
+    grep -Fq '<string>custom-owo-sock</string>' "${plist}"
+    grep -Fq 'owo-mux-tmux-aqua.out.log' "${plist}"
+    grep -Fq 'owo-mux-tmux-aqua.err.log' "${plist}"
+
+    local xdg_dir="${dir}/xdg"
+    local legacy_cfg="${xdg_dir}/code-buddy/config.toml"
+    mkdir -p "$(dirname "${legacy_cfg}")"
+    cat > "${legacy_cfg}" <<'TOML'
+[local]
+id = "legacy-host"
+tmux_socket = "legacy-sock"
+tmux_session = "legacy-sess"
+TOML
+
+    cat > "${fake_bin_dir}/owo-mux" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+    cat > "${fake_bin_dir}/tmux" <<'EOF'
+#!/usr/bin/env bash
+printf '%%1\tshell\t/workspace/app\tzsh\t0\n'
+EOF
+    chmod +x "${fake_bin_dir}/owo-mux" "${fake_bin_dir}/tmux"
+
+    local err_file="${dir}/fallback.stderr"
+    local snap_out
+    snap_out="$(
+        env -u OWO_MUX_LOCAL_HOST -u OWO_MUX_LOCAL_TMUX_SOCKET -u OWO_MUX_LOCAL_TMUX_SESSION \
+        HOME="${fake_home}" \
+        XDG_CONFIG_HOME="${xdg_dir}" \
+        OWO_MUX_SESSIONS_FILE="${dir}/missing-sessions.json" \
+            "${REPO_ROOT}/scripts/restore-sessions.sh" snapshot \
+            --owo-mux "${fake_bin_dir}/owo-mux" \
+            --tmux "${fake_bin_dir}/tmux" 2>"${err_file}"
+    )"
+    grep -Fq 'reading legacy ~/.config/code-buddy/config.toml' "${err_file}"
+    python3 -I - "${snap_out}" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+assert data["sessions"][0]["host_id"] == "legacy-host", data
 PY
 }
 
@@ -1613,7 +1685,7 @@ if [[ "${1:-}" == "--run-single" ]]; then
     exit 0
 fi
 
-TEST_ROOT="$(mktemp -d "${TMP_BASE}/code-buddy-ship-tests.XXXXXX")"
+TEST_ROOT="$(mktemp -d "${TMP_BASE}/owo-mux-ship-tests.XXXXXX")"
 cleanup() {
     rm -rf "${TEST_ROOT}"
 }
@@ -1634,6 +1706,7 @@ run_test test_update_from_remote_full_flow_and_auto_restore_without_flag
 run_test test_update_from_remote_no_restart_sigterm_and_snapshot_preservation
 run_test test_update_from_remote_waits_for_tmux_hosts_synced_before_restore
 run_test test_oss_script_defaults_and_fail_closed_guards
+run_test test_mux_03_launchagent_and_legacy_config_fallback
 run_test test_readme_documents_one_line_commands
 
 printf 'Summary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"

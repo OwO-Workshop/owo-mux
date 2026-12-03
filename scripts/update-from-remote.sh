@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # update-from-remote.sh: pull-only updater from a remote build host.
 # Snapshots live sessions, pulls play-kit/ from --source via rsync, atomically updates PATH links,
-# cleanly restarts Code Buddy, waits for health, and restores any un-reattached sessions.
+# cleanly restarts OwO Mux, waits for health, and restores any un-reattached sessions.
 set -euo pipefail
 
 usage() {
@@ -10,12 +10,12 @@ Usage:
   $0 --source <rsync-src> [--dest <dir>] [--restore] [--no-restart] [--allow-orchestrate] [--socket <path>]
 
 Options:
-  --source <src>        Required rsync source (or set CODE_BUDDY_PULL_SOURCE), e.g. devbox:~/projects/owo-mux/play-kit/
+  --source <src>        Required rsync source (or set OWO_MUX_PULL_SOURCE), e.g. devbox:~/projects/owo-mux/play-kit/
   --dest <dir>          Install destination (default: ~/.local/share/owo-mux)
-  --restore             Fail loudly if session restore cannot run via \`code-buddy ctl\`
-  --no-restart          Pull and update binary links without quitting or relaunching Code Buddy
-  --allow-orchestrate   Relaunch Code Buddy with --allow-orchestrate enabled
-  --socket <path>       Override Code Buddy Unix control socket path
+  --restore             Fail loudly if session restore cannot run via \`owo-mux ctl\`
+  --no-restart          Pull and update binary links without quitting or relaunching OwO Mux
+  --allow-orchestrate   Relaunch OwO Mux with --allow-orchestrate enabled
+  --socket <path>       Override OwO Mux Unix control socket path
   -h, --help            Print this help message
 USAGE
 }
@@ -32,18 +32,18 @@ fi
 SCRIPT_PATH="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(dirname "${SCRIPT_PATH}")"
 RESTORE_SCRIPT="${SCRIPT_DIR}/restore-sessions.sh"
-PULL_SOURCE="${CODE_BUDDY_PULL_SOURCE:-}"
-DEST_DIR="${CODE_BUDDY_DEST_DIR:-${HOME}/.local/share/owo-mux}"
-LOCAL_BIN="${CODE_BUDDY_LOCAL_BIN:-${HOME}/.local/bin/code-buddy}"
-CARGO_BIN_LINK="${CODE_BUDDY_CARGO_BIN_LINK:-${HOME}/.cargo/bin/code-buddy}"
-APP_SUPPORT_DIR="${HOME}/Library/Application Support/code-buddy"
-SNAPSHOT_FILE="${CODE_BUDDY_SNAPSHOT_FILE:-${APP_SUPPORT_DIR}/last-update-sessions.json}"
-LAUNCH_LOG="${CODE_BUDDY_LAUNCH_LOG:-${HOME}/Library/Logs/code-buddy-update.log}"
-SOCKET_PATH="${CODE_BUDDY_SOCKET:-}"
-PS_BIN="${CODE_BUDDY_PS_BIN:-ps}"
-QUIT_TIMEOUT_SECS="${CODE_BUDDY_QUIT_TIMEOUT_SECS:-10}"
-HEALTH_TIMEOUT_SECS="${CODE_BUDDY_HEALTH_TIMEOUT_SECS:-15}"
-TMUX_SYNC_TIMEOUT_SECS="${CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS:-8}"
+PULL_SOURCE="${OWO_MUX_PULL_SOURCE:-}"
+DEST_DIR="${OWO_MUX_DEST_DIR:-${HOME}/.local/share/owo-mux}"
+LOCAL_BIN="${OWO_MUX_LOCAL_BIN:-${HOME}/.local/bin/owo-mux}"
+CARGO_BIN_LINK="${OWO_MUX_CARGO_BIN_LINK:-${HOME}/.cargo/bin/owo-mux}"
+APP_SUPPORT_DIR="${HOME}/Library/Application Support/owo-mux"
+SNAPSHOT_FILE="${OWO_MUX_SNAPSHOT_FILE:-${APP_SUPPORT_DIR}/last-update-sessions.json}"
+LAUNCH_LOG="${OWO_MUX_LAUNCH_LOG:-${HOME}/Library/Logs/owo-mux-update.log}"
+SOCKET_PATH="${OWO_MUX_SOCKET:-}"
+PS_BIN="${OWO_MUX_PS_BIN:-ps}"
+QUIT_TIMEOUT_SECS="${OWO_MUX_QUIT_TIMEOUT_SECS:-10}"
+HEALTH_TIMEOUT_SECS="${OWO_MUX_HEALTH_TIMEOUT_SECS:-15}"
+TMUX_SYNC_TIMEOUT_SECS="${OWO_MUX_TMUX_SYNC_TIMEOUT_SECS:-8}"
 FORCE_RESTORE=0
 NO_RESTART=0
 ALLOW_ORCHESTRATE=0
@@ -99,7 +99,7 @@ if ! command -v "${PS_BIN}" >/dev/null 2>&1; then
     exit 1
 fi
 if [[ -z "${PULL_SOURCE}" ]]; then
-    echo "error: --source <rsync-src> (or CODE_BUDDY_PULL_SOURCE) is required" >&2
+    echo "error: --source <rsync-src> (or OWO_MUX_PULL_SOURCE) is required" >&2
     usage
     exit 2
 fi
@@ -143,7 +143,7 @@ atomic_symlink() {
     local parent
     parent="$(dirname "${abs_link}")"
     mkdir -p "${parent}"
-    local tmp_link="${parent}/.code-buddy-link.$$.$RANDOM"
+    local tmp_link="${parent}/.owo-mux-link.$$.$RANDOM"
     ln -s "${abs_target}" "${tmp_link}"
     if ! mv -fh "${tmp_link}" "${abs_link}"; then
         rm -f "${tmp_link}"
@@ -151,7 +151,7 @@ atomic_symlink() {
     fi
 }
 
-# List only desktop GUI `code-buddy` PIDs, excluding `code-buddy mcp`, `health`, and `ctl` child bridges.
+# List only desktop GUI `owo-mux` PIDs, excluding `owo-mux mcp`, `health`, and `ctl` child bridges.
 running_gui_pids() {
     local ps_out
     if ! ps_out="$("${PS_BIN}" -eo pid=,args=)"; then
@@ -179,7 +179,7 @@ for line in os.environ.get("PS_OUT", "").splitlines():
         argv = shlex.split(parts[1])
     except ValueError:
         argv = parts[1].split()
-    if not argv or os.path.basename(argv[0]) != "code-buddy":
+    if not argv or os.path.basename(argv[0]) != "owo-mux":
         continue
     args = argv[1:]
     if any(tok in skip_subcommands for tok in args[:1]):
@@ -228,12 +228,12 @@ is_app_running() {
 }
 
 pre_bin=""
-if [[ -f "${DEST_DIR}/code-buddy" && -x "${DEST_DIR}/code-buddy" ]]; then
-    pre_bin="${DEST_DIR}/code-buddy"
+if [[ -f "${DEST_DIR}/owo-mux" && -x "${DEST_DIR}/owo-mux" ]]; then
+    pre_bin="${DEST_DIR}/owo-mux"
 elif [[ -f "${LOCAL_BIN}" && -x "${LOCAL_BIN}" ]]; then
     pre_bin="${LOCAL_BIN}"
-elif [[ -n "${CODE_BUDDY_BIN:-}" && -f "${CODE_BUDDY_BIN}" && -x "${CODE_BUDDY_BIN}" ]]; then
-    pre_bin="${CODE_BUDDY_BIN}"
+elif [[ -n "${OWO_MUX_BIN:-}" && -f "${OWO_MUX_BIN}" && -x "${OWO_MUX_BIN}" ]]; then
+    pre_bin="${OWO_MUX_BIN}"
 fi
 
 # Preserve --allow-orchestrate if the currently running GUI instance had it enabled.
@@ -304,7 +304,7 @@ snapshot_json=""
 if [[ "${NO_RESTART}" -eq 0 ]]; then
     snapshot_args=(snapshot)
     if [[ -n "${pre_bin}" ]]; then
-        snapshot_args+=(--code-buddy "${pre_bin}")
+        snapshot_args+=(--owo-mux "${pre_bin}")
     fi
     if [[ -n "${SOCKET_PATH}" ]]; then
         snapshot_args+=(--socket "${SOCKET_PATH}")
@@ -319,7 +319,7 @@ mkdir -p "${DEST_DIR}"
 ABS_DEST_DIR="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${DEST_DIR}")"
 rsync -a --ignore-times -- "${PULL_SOURCE%/}/" "${ABS_DEST_DIR}/"
 
-NEW_BIN="${ABS_DEST_DIR}/code-buddy"
+NEW_BIN="${ABS_DEST_DIR}/owo-mux"
 if [[ ! -f "${NEW_BIN}" || ! -x "${NEW_BIN}" ]]; then
     echo "error: pulled binary not found or not executable: ${NEW_BIN}" >&2
     exit 1
@@ -367,14 +367,14 @@ PY
 echo "Snapshotted ${snapshot_count} session(s) to ${SNAPSHOT_FILE}"
 
 if is_app_running "${NEW_BIN}"; then
-    echo "Stopping running Code Buddy cleanly..."
+    echo "Stopping running OwO Mux cleanly..."
     if ! "${NEW_BIN}" ctl quit ${socket_args[@]+"${socket_args[@]}"} >/dev/null 2>&1; then
         target_pids="${pre_health_pid}"
         if [[ -z "${target_pids}" ]]; then
             target_pids="$(running_gui_pids)"
         fi
         if [[ -n "${target_pids}" ]]; then
-            # Fallback SIGTERM targets only desktop GUI PIDs (never `code-buddy mcp` bridges).
+            # Fallback SIGTERM targets only desktop GUI PIDs (never `owo-mux mcp` bridges).
             # shellcheck disable=SC2086
             kill -TERM ${target_pids} 2>/dev/null || true
         fi
@@ -383,7 +383,7 @@ if is_app_running "${NEW_BIN}"; then
     deadline=$((SECONDS + 10#${QUIT_TIMEOUT_SECS}))
     while is_app_running "${NEW_BIN}"; do
         if (( SECONDS >= deadline )); then
-            echo "error: Code Buddy did not exit within ${QUIT_TIMEOUT_SECS}s; aborting relaunch" >&2
+            echo "error: OwO Mux did not exit within ${QUIT_TIMEOUT_SECS}s; aborting relaunch" >&2
             exit 1
         fi
         sleep 0.25
@@ -413,14 +413,14 @@ while (( SECONDS <= health_deadline )); do
 done
 
 if [[ "${healthy}" -ne 1 ]]; then
-    echo "error: Code Buddy failed health check within ${HEALTH_TIMEOUT_SECS}s (see ${LAUNCH_LOG})" >&2
+    echo "error: OwO Mux failed health check within ${HEALTH_TIMEOUT_SECS}s (see ${LAUNCH_LOG})" >&2
     exit 1
 fi
-echo "Code Buddy is healthy."
+echo "OwO Mux is healthy."
 
 if (( snapshot_count > 0 )) || [[ "${FORCE_RESTORE}" -eq 1 ]]; then
     wait_for_tmux_hosts_synced "${NEW_BIN}"
-    restore_args=(restore --from "${SNAPSHOT_FILE}" --code-buddy "${NEW_BIN}")
+    restore_args=(restore --from "${SNAPSHOT_FILE}" --owo-mux "${NEW_BIN}")
     if [[ -n "${SOCKET_PATH}" ]]; then
         restore_args+=(--socket "${SOCKET_PATH}")
     fi
@@ -429,7 +429,7 @@ if (( snapshot_count > 0 )) || [[ "${FORCE_RESTORE}" -eq 1 ]]; then
     if [[ "${restore_status}" -eq 0 ]]; then
         printf '%s\n' "${restore_out}"
     elif [[ "${restore_status}" -eq 3 && "${FORCE_RESTORE}" -eq 0 ]]; then
-        echo "Note: code-buddy ctl unavailable for automatic restore; snapshot preserved at ${SNAPSHOT_FILE}"
+        echo "Note: owo-mux ctl unavailable for automatic restore; snapshot preserved at ${SNAPSHOT_FILE}"
     else
         [[ -n "${restore_out}" ]] && printf '%s\n' "${restore_out}" >&2
         exit "${restore_status}"
