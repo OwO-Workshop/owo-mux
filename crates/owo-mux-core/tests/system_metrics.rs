@@ -522,3 +522,247 @@ fn mcp_settings_keep_alive_and_navigate_system_monitor_round_trip() -> TestResul
     );
     Ok(())
 }
+
+#[test]
+fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() -> TestResult {
+    use owo_mux_core::{
+        STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SessionTelemetry, StatusBarInput,
+        StatusBarSegmentKind, StatusBarSettings, StatusBarTone, build_remote_usage_cache_script,
+        classify_status_bar_context_tone, classify_status_bar_pace_tone,
+        classify_status_bar_plan_tone, format_status_bar_pace, normalize_plan_percent,
+        parse_collected_usage_output, project_status_bar,
+    };
+
+    assert_eq!(STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, 10_000);
+
+    assert_eq!(classify_status_bar_context_tone(0), StatusBarTone::Green);
+    assert_eq!(classify_status_bar_context_tone(59), StatusBarTone::Green);
+    assert_eq!(classify_status_bar_context_tone(60), StatusBarTone::Yellow);
+    assert_eq!(classify_status_bar_context_tone(79), StatusBarTone::Yellow);
+    assert_eq!(classify_status_bar_context_tone(80), StatusBarTone::Red);
+    assert_eq!(classify_status_bar_context_tone(100), StatusBarTone::Red);
+
+    assert_eq!(normalize_plan_percent(-1.0), 0);
+    assert_eq!(normalize_plan_percent(-0.1), 0);
+    assert_eq!(normalize_plan_percent(f32::NAN), 0);
+    assert_eq!(normalize_plan_percent(f32::INFINITY), 0);
+    assert_eq!(normalize_plan_percent(49.4), 49);
+    assert_eq!(normalize_plan_percent(49.6), 50);
+    assert_eq!(normalize_plan_percent(79.4), 79);
+    assert_eq!(normalize_plan_percent(79.6), 80);
+    assert_eq!(normalize_plan_percent(150.0), 100);
+
+    assert_eq!(classify_status_bar_plan_tone(-1.0), StatusBarTone::Green);
+    assert_eq!(classify_status_bar_plan_tone(-0.1), StatusBarTone::Green);
+    assert_eq!(classify_status_bar_plan_tone(f32::NAN), StatusBarTone::Green);
+    assert_eq!(classify_status_bar_plan_tone(49.4), StatusBarTone::Green);
+    assert_eq!(classify_status_bar_plan_tone(49.6), StatusBarTone::Yellow);
+    assert_eq!(classify_status_bar_plan_tone(50.0), StatusBarTone::Yellow);
+    assert_eq!(classify_status_bar_plan_tone(79.4), StatusBarTone::Yellow);
+    assert_eq!(classify_status_bar_plan_tone(79.6), StatusBarTone::Red);
+    assert_eq!(classify_status_bar_plan_tone(80.0), StatusBarTone::Red);
+    assert_eq!(classify_status_bar_plan_tone(150.0), StatusBarTone::Red);
+
+    let sanitized_usage = UsageCacheState::Available(AgentUsageMetrics {
+        epoch_secs: 1_000,
+        five_hour_percent: 49.6,
+        five_hour_reset: String::new(),
+        seven_day_percent: f32::NAN,
+        seven_day_reset: String::new(),
+        pace_percent: 0,
+    });
+    let sanitized_view = project_status_bar(&StatusBarInput {
+        settings: StatusBarSettings {
+            show_context_window: false,
+            show_subagents: false,
+            show_system_summary: false,
+            ..StatusBarSettings::default()
+        },
+        telemetry: SessionTelemetry::default(),
+        usage: &sanitized_usage,
+        now_epoch_secs: 1_000,
+        keep_alive_enabled: false,
+        active_host_label: None,
+    })
+    .ok_or("expected sanitized usage view")?;
+    assert_eq!(sanitized_view.plain_text(), "5h 50% │ 7d 0% │ pace ±0%");
+    assert_eq!(sanitized_view.segments[0].tone, StatusBarTone::Yellow);
+    assert_eq!(sanitized_view.segments[1].tone, StatusBarTone::Green);
+
+    assert_eq!(classify_status_bar_pace_tone(4), StatusBarTone::Green);
+    assert_eq!(classify_status_bar_pace_tone(0), StatusBarTone::Green);
+    assert_eq!(classify_status_bar_pace_tone(-4), StatusBarTone::Green);
+    assert_eq!(classify_status_bar_pace_tone(-5), StatusBarTone::Yellow);
+    assert_eq!(classify_status_bar_pace_tone(-14), StatusBarTone::Yellow);
+    assert_eq!(classify_status_bar_pace_tone(-15), StatusBarTone::Red);
+    assert_eq!(classify_status_bar_pace_tone(-30), StatusBarTone::Red);
+
+    assert_eq!(format_status_bar_pace(4), "+4%");
+    assert_eq!(format_status_bar_pace(0), "±0%");
+    assert_eq!(format_status_bar_pace(-12), "-12%");
+
+    let fresh_usage = UsageCacheState::Available(AgentUsageMetrics {
+        epoch_secs: 1_000,
+        five_hour_percent: 32.0,
+        five_hour_reset: "3h36m".into(),
+        seven_day_percent: 5.0,
+        seven_day_reset: "6d8h".into(),
+        pace_percent: 4,
+    });
+    let full_view = project_status_bar(&StatusBarInput {
+        settings: StatusBarSettings::default(),
+        telemetry: SessionTelemetry {
+            context_used_percent: Some(27),
+            active_subagents: Some(2),
+        },
+        usage: &fresh_usage,
+        now_epoch_secs: 1_300,
+        keep_alive_enabled: true,
+        active_host_label: Some("Dev Box"),
+    })
+    .ok_or("expected visible status bar view")?;
+    assert_eq!(
+        full_view.plain_text(),
+        "ctx 27% │ ⚡2 │ 5h 32% ⟳3h36m │ 7d 5% ⟳6d8h │ pace +4% │ ☕ Keep Alive"
+    );
+    assert_eq!(full_view.segments.len(), 5);
+    assert_eq!(full_view.segments[0].kind, StatusBarSegmentKind::ContextWindow);
+    assert_eq!(full_view.segments[0].tone, StatusBarTone::Green);
+    assert_eq!(full_view.segments[1].kind, StatusBarSegmentKind::Subagents);
+    assert_eq!(full_view.segments[2].kind, StatusBarSegmentKind::FiveHourQuota);
+    assert_eq!(full_view.segments[2].tone, StatusBarTone::Green);
+    assert_eq!(full_view.segments[3].kind, StatusBarSegmentKind::SevenDayQuota);
+    assert_eq!(full_view.segments[3].tone, StatusBarTone::Green);
+    assert_eq!(full_view.segments[4].kind, StatusBarSegmentKind::Pace);
+    assert_eq!(full_view.segments[4].tone, StatusBarTone::Green);
+    let pill = full_view
+        .system_pill
+        .as_ref()
+        .ok_or("expected Keep Alive pill")?;
+    assert_eq!(pill.label, "☕ Keep Alive");
+    assert_eq!(pill.tone, StatusBarTone::Green);
+    assert!(pill.tooltip.contains("Dev Box"));
+
+    let stale_view = project_status_bar(&StatusBarInput {
+        settings: StatusBarSettings::default(),
+        telemetry: SessionTelemetry {
+            context_used_percent: Some(82),
+            active_subagents: Some(0),
+        },
+        usage: &fresh_usage,
+        now_epoch_secs: 1_301,
+        keep_alive_enabled: false,
+        active_host_label: None,
+    })
+    .ok_or("expected stale status bar view")?;
+    assert_eq!(stale_view.segments[0].tone, StatusBarTone::Red);
+    assert!(
+        stale_view
+            .segments
+            .iter()
+            .all(|seg| seg.kind != StatusBarSegmentKind::Subagents)
+    );
+    let stale_badge = stale_view
+        .segments
+        .last()
+        .ok_or("expected stale badge")?;
+    assert_eq!(stale_badge.kind, StatusBarSegmentKind::StaleIndicator);
+    assert_eq!(stale_badge.value, "(stale)");
+    assert_eq!(stale_badge.tone, StatusBarTone::Dim);
+    assert_eq!(
+        stale_view.system_pill.as_ref().map(|p| p.label.as_str()),
+        Some("System")
+    );
+
+    let missing_view = project_status_bar(&StatusBarInput {
+        settings: StatusBarSettings::default(),
+        telemetry: SessionTelemetry::default(),
+        usage: &UsageCacheState::Missing,
+        now_epoch_secs: 1_500,
+        keep_alive_enabled: true,
+        active_host_label: None,
+    })
+    .ok_or("expected missing-usage status bar view")?;
+    assert_eq!(
+        missing_view.plain_text(),
+        "ctx -- │ plan n/a │ ☕ Keep Alive"
+    );
+    assert_eq!(missing_view.segments[0].tone, StatusBarTone::Dim);
+    assert_eq!(
+        missing_view.segments[1].kind,
+        StatusBarSegmentKind::PlanUnavailable
+    );
+    assert_eq!(missing_view.segments[1].tone, StatusBarTone::Dim);
+
+    let hidden = project_status_bar(&StatusBarInput {
+        settings: StatusBarSettings {
+            visible: false,
+            ..StatusBarSettings::default()
+        },
+        telemetry: SessionTelemetry {
+            context_used_percent: Some(27),
+            active_subagents: Some(2),
+        },
+        usage: &fresh_usage,
+        now_epoch_secs: 1_050,
+        keep_alive_enabled: true,
+        active_host_label: None,
+    });
+    assert!(hidden.is_none());
+
+    let script = build_remote_usage_cache_script();
+    assert!(script.contains("===EPOCH==="));
+    assert!(script.contains("===USAGE==="));
+    assert!(script.contains("context/cache/usage.txt"));
+    assert!(script.contains(".claude/statusline/usage.txt"));
+    assert!(!script.contains("vm_stat"));
+    assert!(!script.contains("ps -axo"));
+
+    let (parsed_state, epoch) = parse_collected_usage_output(
+        "===EPOCH===\n2000\n===USAGE===\n1990\t54\t2h15m\t81\tnow\t-15\n",
+        100,
+    );
+    assert_eq!(epoch, 2000);
+    let UsageCacheState::Available(remote_usage) = parsed_state else {
+        return Err("expected Available usage from remote output".into());
+    };
+    assert_eq!(remote_usage.five_hour_percent, 54.0);
+    assert_eq!(remote_usage.seven_day_percent, 81.0);
+    assert_eq!(remote_usage.pace_percent, -15);
+
+    let now_reset_view = project_status_bar(&StatusBarInput {
+        settings: StatusBarSettings {
+            show_context_window: false,
+            show_subagents: false,
+            show_system_summary: false,
+            ..StatusBarSettings::default()
+        },
+        telemetry: SessionTelemetry::default(),
+        usage: &UsageCacheState::Available(remote_usage),
+        now_epoch_secs: 2000,
+        keep_alive_enabled: false,
+        active_host_label: None,
+    })
+    .ok_or("expected plan-only status bar view")?;
+    assert_eq!(
+        now_reset_view.plain_text(),
+        "5h 54% ⟳2h15m │ 7d 81% │ pace -15%"
+    );
+    assert_eq!(now_reset_view.segments[0].tone, StatusBarTone::Yellow);
+    assert_eq!(now_reset_view.segments[1].tone, StatusBarTone::Red);
+    assert_eq!(now_reset_view.segments[2].tone, StatusBarTone::Red);
+    assert!(now_reset_view.system_pill.is_none());
+
+    let (missing_state, fallback_epoch) = parse_collected_usage_output(
+        "===EPOCH===\nnot-a-number\n===USAGE===\n__OWO_MUX_USAGE_MISSING__\n",
+        777,
+    );
+    assert_eq!(missing_state, UsageCacheState::Missing);
+    assert_eq!(fallback_epoch, 777);
+
+    let (unreadable_state, _) =
+        parse_collected_usage_output("===EPOCH===\n2000\n===USAGE===\nbad-row\n", 777);
+    assert_eq!(unreadable_state, UsageCacheState::Unreadable);
+
+    Ok(())
+}

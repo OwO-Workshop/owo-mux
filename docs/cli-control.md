@@ -214,6 +214,15 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     },
     "session_override_count": 0,
     "show_inline_buddies": true,
+    "status_bar": {
+      "show_5h_quota": true,
+      "show_7d_quota": true,
+      "show_context_window": true,
+      "show_pace": true,
+      "show_subagents": true,
+      "show_system_summary": true,
+      "visible": true
+    },
     "terminal_font_size_px": 13,
     "theme_preset": "owo-brass"
   },
@@ -401,7 +410,14 @@ owo-mux ctl settings set \
   [--toast-info-color <#RRGGBB|swatch|default>] \
   [--toast-attention-color <#RRGGBB|swatch|default>] \
   [--toast-error-color <#RRGGBB|swatch|default>] \
-  [--toast-success-color <#RRGGBB|swatch|default>]
+  [--toast-success-color <#RRGGBB|swatch|default>] \
+  [--status-bar-visible <true|false>] \
+  [--status-bar-show-context-window <true|false>] \
+  [--status-bar-show-5h-quota <true|false>] \
+  [--status-bar-show-7d-quota <true|false>] \
+  [--status-bar-show-pace <true|false>] \
+  [--status-bar-show-subagents <true|false>] \
+  [--status-bar-show-system-summary <true|false>]
 ```
 
 - `settings get` (`get_settings`, `CapabilityTier::Read`) and `settings set` (`update_settings`, `CapabilityTier::Customize`) return the full persisted preferences object:
@@ -438,6 +454,15 @@ owo-mux ctl settings set \
   },
   "session_override_count": 0,
   "show_inline_buddies": true,
+  "status_bar": {
+    "show_5h_quota": true,
+    "show_7d_quota": true,
+    "show_context_window": true,
+    "show_pace": true,
+    "show_subagents": true,
+    "show_system_summary": true,
+    "visible": true
+  },
   "terminal_font_size_px": 16,
   "theme_preset": "monochrome_dark"
 }
@@ -446,6 +471,7 @@ owo-mux ctl settings set \
 - Every mutation updates live UI state across the main cockpit and any open Settings window, clears terminal `shaped_row_cache` where needed, and persists atomically to `settings.json` / `ambient.json`.
 - `--apply-to-all` clears all per-Session Buddy sprite overrides immediately so every open Session uses the active Icon Pack (preserving custom Buddy notes).
 - Pass `--attention-color default` (or JSON `"default"` / `null` in MCP) to clear the custom Needs-Attention override back to the active theme preset's default. The same `#RRGGBB`, named swatch, or `"default"` / `null` syntax works for `--toast-info-color`, `--toast-attention-color`, `--toast-error-color`, and `--toast-success-color`.
+- MCP `update_settings` (`customize` tier) accepts both flat `status_bar_*` booleans (`status_bar_visible`, `status_bar_show_context_window`, `status_bar_show_5h_quota`, `status_bar_show_7d_quota`, `status_bar_show_pace`, `status_bar_show_subagents`, `status_bar_show_system_summary`) and an optional nested `status_bar` object with the corresponding unprefixed keys (`visible`, `show_context_window`, etc.).
 - Updating `dangerously_skip_permissions` via MCP `update_settings` requires the opt-in `orchestrate` tier (`--allow-orchestrate` or `[mcp] allow_orchestrate = true`), while local `owo-mux ctl settings set --dangerously-skip-permissions <true|false>` is always permitted.
 
 ### 8b. Toast Notifications & Bell (`customize` tier)

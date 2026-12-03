@@ -197,6 +197,46 @@ impl Default for NotificationSettings {
     }
 }
 
+/// Persisted Bottom Status Bar visibility and segment toggles nested inside `AppSettings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusBarSettings {
+    /// Master toggle controlling whether the bottom status bar renders and refreshes usage (`true` by default).
+    pub visible: bool,
+    /// When `true`, shows the active Session context window utilization percentage (`ctx 27%`).
+    pub show_context_window: bool,
+    /// When `true`, shows the 5-hour rolling plan quota percentage and reset countdown (`5h 32% ⟳3h36m`).
+    pub show_5h_quota: bool,
+    /// When `true`, shows the 7-day rolling plan quota percentage and reset countdown (`7d 5% ⟳6d8h`).
+    pub show_7d_quota: bool,
+    /// When `true`, shows the signed 7-day burn-rate pace delta (`pace +4%`).
+    pub show_pace: bool,
+    /// When `true`, shows the active subagent count (`⚡2`) whenever at least one subagent is running.
+    pub show_subagents: bool,
+    /// When `true`, shows the right-hand clickable System Monitor / Keep Alive pill (`☕ Keep Alive`).
+    pub show_system_summary: bool,
+}
+
+impl Default for StatusBarSettings {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            show_context_window: true,
+            show_5h_quota: true,
+            show_7d_quota: true,
+            show_pace: true,
+            show_subagents: true,
+            show_system_summary: true,
+        }
+    }
+}
+
+impl StatusBarSettings {
+    /// Returns `true` when at least one plan-usage cache segment (`5h`, `7d`, or `pace`) is enabled.
+    pub const fn needs_usage_cache(self) -> bool {
+        self.show_5h_quota || self.show_7d_quota || self.show_pace
+    }
+}
+
 /// User-configured application preferences persisted atomically to `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
@@ -220,6 +260,8 @@ pub struct AppSettings {
     pub keep_alive_enabled: bool,
     /// Toast overlay and macOS Bell notification preferences.
     pub notifications: NotificationSettings,
+    /// Bottom Status Bar visibility and per-segment display toggles.
+    pub status_bar: StatusBarSettings,
 }
 
 impl Default for AppSettings {
@@ -235,6 +277,7 @@ impl Default for AppSettings {
             confirm_close_session: true,
             keep_alive_enabled: true,
             notifications: NotificationSettings::default(),
+            status_bar: StatusBarSettings::default(),
         }
     }
 }
@@ -338,9 +381,43 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
         "notifications".into(),
         JsonValue::Object(notification_settings_to_json_map(&settings.notifications)),
     );
+    root.insert(
+        "status_bar".into(),
+        JsonValue::Object(status_bar_settings_to_json_map(&settings.status_bar)),
+    );
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
     serialized
+}
+
+/// Serializes `StatusBarSettings` into a JSON field map shared by `settings.json` and MCP/CLI snapshots (`RULE-027`).
+pub(crate) fn status_bar_settings_to_json_map(
+    status_bar: &StatusBarSettings,
+) -> BTreeMap<String, JsonValue> {
+    let mut obj = BTreeMap::new();
+    obj.insert("visible".into(), JsonValue::Bool(status_bar.visible));
+    obj.insert(
+        "show_context_window".into(),
+        JsonValue::Bool(status_bar.show_context_window),
+    );
+    obj.insert(
+        "show_5h_quota".into(),
+        JsonValue::Bool(status_bar.show_5h_quota),
+    );
+    obj.insert(
+        "show_7d_quota".into(),
+        JsonValue::Bool(status_bar.show_7d_quota),
+    );
+    obj.insert("show_pace".into(), JsonValue::Bool(status_bar.show_pace));
+    obj.insert(
+        "show_subagents".into(),
+        JsonValue::Bool(status_bar.show_subagents),
+    );
+    obj.insert(
+        "show_system_summary".into(),
+        JsonValue::Bool(status_bar.show_system_summary),
+    );
+    obj
 }
 
 /// Serializes `NotificationSettings` into a JSON field map shared by `settings.json` and MCP/CLI snapshots (`RULE-027`).
@@ -512,6 +589,40 @@ fn parse_notification_settings(
     })
 }
 
+/// Parses and validates the optional nested `status_bar` object from `settings.json`.
+fn parse_status_bar_settings(
+    value: Option<&JsonValue>,
+) -> Result<StatusBarSettings, SettingsPersistenceError> {
+    let defaults = StatusBarSettings::default();
+    let obj = match value {
+        None | Some(JsonValue::Null) => return Ok(defaults),
+        Some(JsonValue::Object(map)) => map,
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`status_bar` must be a JSON object or null".into(),
+            ));
+        }
+    };
+
+    Ok(StatusBarSettings {
+        visible: parse_optional_bool_field(obj, "visible", defaults.visible)?,
+        show_context_window: parse_optional_bool_field(
+            obj,
+            "show_context_window",
+            defaults.show_context_window,
+        )?,
+        show_5h_quota: parse_optional_bool_field(obj, "show_5h_quota", defaults.show_5h_quota)?,
+        show_7d_quota: parse_optional_bool_field(obj, "show_7d_quota", defaults.show_7d_quota)?,
+        show_pace: parse_optional_bool_field(obj, "show_pace", defaults.show_pace)?,
+        show_subagents: parse_optional_bool_field(obj, "show_subagents", defaults.show_subagents)?,
+        show_system_summary: parse_optional_bool_field(
+            obj,
+            "show_system_summary",
+            defaults.show_system_summary,
+        )?,
+    })
+}
+
 /// Parses and validates a `settings.json` document into `AppSettings`.
 ///
 /// Unknown root keys are ignored for forward compatibility and omitted or `null` fields fall back
@@ -642,6 +753,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         }
     };
     let notifications = parse_notification_settings(root.get("notifications"))?;
+    let status_bar = parse_status_bar_settings(root.get("status_bar"))?;
 
     Ok(AppSettings {
         icon_pack,
@@ -654,6 +766,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         confirm_close_session,
         keep_alive_enabled,
         notifications,
+        status_bar,
     })
 }
 

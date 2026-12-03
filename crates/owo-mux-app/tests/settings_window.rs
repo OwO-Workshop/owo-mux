@@ -189,6 +189,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         confirm_close_session: false,
         keep_alive_enabled: true,
         notifications: NotificationSettings::default(),
+        status_bar: owo_mux_core::StatusBarSettings::default(),
     };
     let (preset, colors) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &custom_settings)?;
@@ -222,6 +223,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         confirm_close_session: true,
         keep_alive_enabled: false,
         notifications: NotificationSettings::default(),
+        status_bar: owo_mux_core::StatusBarSettings::default(),
     };
     let (preset2, colors2) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &expanded_settings)?;
@@ -367,6 +369,7 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
         keep_alive_enabled: true,
         keep_alive_headline: "Active — Clamshell Mode supported (AC + external display)",
         notifications: NotificationSettings::default(),
+        status_bar: owo_mux_core::StatusBarSettings::default(),
         session_override_count: 0,
         hosts: Vec::new(),
     };

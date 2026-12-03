@@ -46,7 +46,8 @@ use crate::session_persistence::SidebarMode;
 use crate::settings::{
     AppSettings, DefaultSidebarMode, MAX_TERMINAL_FONT_SIZE_PX, MAX_TOAST_AUTO_DISMISS_SECS,
     MIN_TERMINAL_FONT_SIZE_PX, MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings,
-    clamp_terminal_font_size_px, clamp_toast_auto_dismiss_secs, notification_settings_to_json_map,
+    StatusBarSettings, clamp_terminal_font_size_px, clamp_toast_auto_dismiss_secs,
+    notification_settings_to_json_map, status_bar_settings_to_json_map,
 };
 use crate::terminal::TerminalBackend;
 #[cfg(any(test, feature = "sim"))]
@@ -1148,6 +1149,63 @@ impl NotificationSettingsUpdate {
     }
 }
 
+/// Partial Bottom Status Bar settings patch accepted by `update_settings` and `owo-mux ctl settings set`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatusBarSettingsUpdate {
+    /// Optional master toggle showing or hiding the Bottom Status Bar.
+    pub visible: Option<bool>,
+    /// Optional toggle for active Session context window percentage (`ctx 27%`).
+    pub show_context_window: Option<bool>,
+    /// Optional toggle for 5-hour rolling plan quota (`5h 32% ⟳3h36m`).
+    pub show_5h_quota: Option<bool>,
+    /// Optional toggle for 7-day rolling plan quota (`7d 5% ⟳6d8h`).
+    pub show_7d_quota: Option<bool>,
+    /// Optional toggle for signed 7-day burn-rate pace (`pace +4%`).
+    pub show_pace: Option<bool>,
+    /// Optional toggle for active subagent count (`⚡2`).
+    pub show_subagents: Option<bool>,
+    /// Optional toggle for the right-hand clickable System Monitor / Keep Alive pill.
+    pub show_system_summary: Option<bool>,
+}
+
+impl StatusBarSettingsUpdate {
+    /// Returns `true` when no status bar fields were specified in the patch.
+    pub const fn is_empty(&self) -> bool {
+        self.visible.is_none()
+            && self.show_context_window.is_none()
+            && self.show_5h_quota.is_none()
+            && self.show_7d_quota.is_none()
+            && self.show_pace.is_none()
+            && self.show_subagents.is_none()
+            && self.show_system_summary.is_none()
+    }
+
+    /// Applies every specified field in `self` onto `target` in place (`RULE-027`).
+    pub fn apply_to(&self, target: &mut StatusBarSettings) {
+        if let Some(enabled) = self.visible {
+            target.visible = enabled;
+        }
+        if let Some(enabled) = self.show_context_window {
+            target.show_context_window = enabled;
+        }
+        if let Some(enabled) = self.show_5h_quota {
+            target.show_5h_quota = enabled;
+        }
+        if let Some(enabled) = self.show_7d_quota {
+            target.show_7d_quota = enabled;
+        }
+        if let Some(enabled) = self.show_pace {
+            target.show_pace = enabled;
+        }
+        if let Some(enabled) = self.show_subagents {
+            target.show_subagents = enabled;
+        }
+        if let Some(enabled) = self.show_system_summary {
+            target.show_system_summary = enabled;
+        }
+    }
+}
+
 /// Action button target supported by MCP/CLI `send_toast`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastActionRequest {
@@ -1443,6 +1501,8 @@ pub enum ControlCommand {
         keep_alive_enabled: Option<bool>,
         /// Optional toast notification and macOS Bell preference updates.
         notifications: NotificationSettingsUpdate,
+        /// Optional Bottom Status Bar visibility and per-segment toggle updates.
+        status_bar: StatusBarSettingsUpdate,
     },
     /// Enqueues a bottom-right toast notification and optional Bell alert honoring `NotificationSettings`.
     SendToast {
@@ -1830,6 +1890,14 @@ impl ControlCommand {
                         "toast_attention_color",
                         "toast_error_color",
                         "toast_success_color",
+                        "status_bar",
+                        "status_bar_visible",
+                        "status_bar_show_context_window",
+                        "status_bar_show_5h_quota",
+                        "status_bar_show_7d_quota",
+                        "status_bar_show_pace",
+                        "status_bar_show_subagents",
+                        "status_bar_show_system_summary",
                     ],
                 )?;
                 let theme_preset = optional_non_empty_string(name, args, "theme_preset")?
@@ -1927,6 +1995,7 @@ impl ControlCommand {
                     toast_error_color,
                     toast_success_color,
                 };
+                let status_bar = parse_status_bar_settings_update(name, args)?;
 
                 if theme_preset.is_none()
                     && attention_color.is_none()
@@ -1941,6 +2010,7 @@ impl ControlCommand {
                     && confirm_close_session.is_none()
                     && keep_alive_enabled.is_none()
                     && notifications.is_empty()
+                    && status_bar.is_empty()
                 {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
@@ -1962,6 +2032,7 @@ impl ControlCommand {
                     confirm_close_session,
                     keep_alive_enabled,
                     notifications,
+                    status_bar,
                 })
             }
             "send_toast" => {
@@ -2752,6 +2823,7 @@ impl ControlCommand {
                 confirm_close_session,
                 keep_alive_enabled,
                 notifications,
+                status_bar,
             } => {
                 if let Some(preset) = theme_preset {
                     map.insert(
@@ -2856,6 +2928,33 @@ impl ControlCommand {
                     map.insert(
                         "toast_success_color".into(),
                         JsonValue::String(color.to_wire_string()),
+                    );
+                }
+                if let Some(enabled) = status_bar.visible {
+                    map.insert("status_bar_visible".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = status_bar.show_context_window {
+                    map.insert(
+                        "status_bar_show_context_window".into(),
+                        JsonValue::Bool(enabled),
+                    );
+                }
+                if let Some(enabled) = status_bar.show_5h_quota {
+                    map.insert("status_bar_show_5h_quota".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = status_bar.show_7d_quota {
+                    map.insert("status_bar_show_7d_quota".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = status_bar.show_pace {
+                    map.insert("status_bar_show_pace".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = status_bar.show_subagents {
+                    map.insert("status_bar_show_subagents".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = status_bar.show_system_summary {
+                    map.insert(
+                        "status_bar_show_system_summary".into(),
+                        JsonValue::Bool(enabled),
                     );
                 }
             }
@@ -3316,6 +3415,112 @@ fn optional_color_update(
     }
 }
 
+/// Merges one optional status-bar boolean from flat (`status_bar_*`) and nested (`status_bar.*`) keys, rejecting duplicates (`PROG-064`).
+fn merge_status_bar_bool(
+    tool: &str,
+    flat_key: &str,
+    nested_key: &str,
+    flat_val: Option<bool>,
+    nested_map: Option<&BTreeMap<String, JsonValue>>,
+) -> Result<Option<bool>, ControlError> {
+    let nested_val = match nested_map {
+        Some(obj) => optional_bool(tool, obj, nested_key)?,
+        None => None,
+    };
+    match (flat_val, nested_val) {
+        (Some(_), Some(_)) => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("cannot specify both `{flat_key}` and `status_bar.{nested_key}`"),
+        }),
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Parses and validates `StatusBarSettingsUpdate` from flat `status_bar_*` keys and/or an optional nested `status_bar` object.
+fn parse_status_bar_settings_update(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+) -> Result<StatusBarSettingsUpdate, ControlError> {
+    let nested_map = match args.get("status_bar") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Object(map)) => {
+            reject_unknown_keys(
+                tool,
+                map,
+                &[
+                    "visible",
+                    "show_context_window",
+                    "show_5h_quota",
+                    "show_7d_quota",
+                    "show_pace",
+                    "show_subagents",
+                    "show_system_summary",
+                ],
+            )?;
+            Some(map)
+        }
+        Some(_) => {
+            return Err(ControlError::InvalidParams {
+                tool: tool.into(),
+                message: "`status_bar` must be a JSON object or null".into(),
+            });
+        }
+    };
+
+    Ok(StatusBarSettingsUpdate {
+        visible: merge_status_bar_bool(
+            tool,
+            "status_bar_visible",
+            "visible",
+            optional_bool(tool, args, "status_bar_visible")?,
+            nested_map,
+        )?,
+        show_context_window: merge_status_bar_bool(
+            tool,
+            "status_bar_show_context_window",
+            "show_context_window",
+            optional_bool(tool, args, "status_bar_show_context_window")?,
+            nested_map,
+        )?,
+        show_5h_quota: merge_status_bar_bool(
+            tool,
+            "status_bar_show_5h_quota",
+            "show_5h_quota",
+            optional_bool(tool, args, "status_bar_show_5h_quota")?,
+            nested_map,
+        )?,
+        show_7d_quota: merge_status_bar_bool(
+            tool,
+            "status_bar_show_7d_quota",
+            "show_7d_quota",
+            optional_bool(tool, args, "status_bar_show_7d_quota")?,
+            nested_map,
+        )?,
+        show_pace: merge_status_bar_bool(
+            tool,
+            "status_bar_show_pace",
+            "show_pace",
+            optional_bool(tool, args, "status_bar_show_pace")?,
+            nested_map,
+        )?,
+        show_subagents: merge_status_bar_bool(
+            tool,
+            "status_bar_show_subagents",
+            "show_subagents",
+            optional_bool(tool, args, "status_bar_show_subagents")?,
+            nested_map,
+        )?,
+        show_system_summary: merge_status_bar_bool(
+            tool,
+            "status_bar_show_system_summary",
+            "show_system_summary",
+            optional_bool(tool, args, "status_bar_show_system_summary")?,
+            nested_map,
+        )?,
+    })
+}
+
 /// Extracts an optional array-of-strings field `key` (`None`/`null` -> empty `Vec`), failing if any element is not a string.
 fn optional_string_array(
     tool: &str,
@@ -3771,6 +3976,8 @@ pub struct SettingsStateSnapshot {
     pub keep_alive_enabled: bool,
     /// Toast overlay and macOS Bell notification preferences.
     pub notifications: NotificationSettings,
+    /// Bottom Status Bar visibility and per-segment toggle preferences.
+    pub status_bar: StatusBarSettings,
     /// Count of live Sessions carrying a per-Session Buddy sprite override.
     pub session_override_count: usize,
 }
@@ -3793,6 +4000,7 @@ impl Default for SettingsStateSnapshot {
             confirm_close_session: defaults.confirm_close_session,
             keep_alive_enabled: defaults.keep_alive_enabled,
             notifications: defaults.notifications,
+            status_bar: defaults.status_bar,
             session_override_count: 0,
         }
     }
@@ -3886,6 +4094,10 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
     out.insert(
         "notifications".into(),
         serialize_notification_settings_snapshot(&settings.notifications, base_colors),
+    );
+    out.insert(
+        "status_bar".into(),
+        JsonValue::Object(status_bar_settings_to_json_map(&settings.status_bar)),
     );
     out.insert(
         "keep_alive_enabled".into(),
@@ -5886,7 +6098,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "get_settings",
-            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, keep_alive_enabled, notifications, and session_override_count).",
+            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, keep_alive_enabled, notifications, status_bar, and session_override_count).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
@@ -6008,6 +6220,46 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "toast_success_color",
                         SchemaType::NullableString,
                         "Custom accent color for Success / Ticket-Done toasts (#RRGGBB, named swatch, or 'default'/null to inherit theme)",
+                    ),
+                    (
+                        "status_bar",
+                        SchemaType::Scalar("object"),
+                        "Optional nested Bottom Status Bar patch object (keys: visible, show_context_window, show_5h_quota, show_7d_quota, show_pace, show_subagents, show_system_summary)",
+                    ),
+                    (
+                        "status_bar_visible",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide the Bottom Status Bar along the window bottom",
+                    ),
+                    (
+                        "status_bar_show_context_window",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide active Session context window % in the Bottom Status Bar",
+                    ),
+                    (
+                        "status_bar_show_5h_quota",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide 5-hour rolling plan quota in the Bottom Status Bar",
+                    ),
+                    (
+                        "status_bar_show_7d_quota",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide 7-day rolling plan quota in the Bottom Status Bar",
+                    ),
+                    (
+                        "status_bar_show_pace",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide 7-day burn pace delta in the Bottom Status Bar",
+                    ),
+                    (
+                        "status_bar_show_subagents",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide active subagent count in the Bottom Status Bar",
+                    ),
+                    (
+                        "status_bar_show_system_summary",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide the clickable System Monitor / Keep Alive pill in the Bottom Status Bar",
                     ),
                 ],
                 &[],
@@ -7116,6 +7368,7 @@ impl SimControlServer {
             confirm_close_session: self.app_settings.confirm_close_session,
             keep_alive_enabled: self.app_settings.keep_alive_enabled,
             notifications: self.app_settings.notifications,
+            status_bar: self.app_settings.status_bar,
             session_override_count,
         }
     }
@@ -7445,6 +7698,7 @@ impl ControlServer for SimControlServer {
                 confirm_close_session,
                 keep_alive_enabled,
                 notifications,
+                status_bar,
             } => {
                 if let Some(keep_alive) = keep_alive_enabled {
                     if keep_alive {
@@ -7514,6 +7768,9 @@ impl ControlServer for SimControlServer {
                         &self.app_settings.notifications,
                         self.sim_toast_clock_ms,
                     );
+                }
+                if !status_bar.is_empty() {
+                    status_bar.apply_to(&mut self.app_settings.status_bar);
                 }
                 Ok(serialize_settings_state_payload(
                     &self.settings_state_snapshot(),

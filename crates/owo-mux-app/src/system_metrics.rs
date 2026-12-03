@@ -6,10 +6,10 @@ use std::time::Duration;
 use owo_mux_core::{
     CoreError, CpuMetrics, CpuTicksSample, DEFAULT_TOP_MEMORY_PROCESS_LIMIT, HostId,
     RemoteHostConfig, SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS, SystemMetricsSnapshot, UsageCacheState,
-    build_remote_metrics_collection_script, build_ssh_multiplexed_command_args,
-    compute_cpu_metrics, current_epoch_ms, load_usage_cache_from_home,
-    parse_collected_metrics_output, parse_df_storage, parse_ps_memory_by_process,
-    parse_top_cpu_usage,
+    build_remote_metrics_collection_script, build_remote_usage_cache_script,
+    build_ssh_multiplexed_command_args, compute_cpu_metrics, current_epoch_ms,
+    load_usage_cache_from_home, parse_collected_metrics_output, parse_collected_usage_output,
+    parse_df_storage, parse_ps_memory_by_process, parse_top_cpu_usage,
 };
 
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
@@ -69,8 +69,79 @@ pub fn collect_metrics_for_host(
 }
 
 /// Returns current wall-clock Unix epoch seconds via `owo_mux_core::current_epoch_ms` (`RULE-027`).
-fn current_epoch_secs() -> i64 {
+pub(crate) fn current_epoch_secs() -> i64 {
     (current_epoch_ms() / 1_000) as i64
+}
+
+/// Reads and parses the local `$HOME` agent usage cache via `load_usage_cache_from_home` (`RULE-027`).
+fn read_local_usage_cache() -> UsageCacheState {
+    std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.trim().is_empty())
+        .map_or(UsageCacheState::Missing, |home| {
+            load_usage_cache_from_home(Path::new(&home))
+        })
+}
+
+/// Executes a remote POSIX shell probe over a Host's warm multiplexed SSH connection and returns stdout (`RULE-027`).
+fn run_remote_ssh_script(
+    op_name: &'static str,
+    ssh_alias: &str,
+    remote_config: Option<&RemoteHostConfig>,
+    script: &str,
+) -> Result<String, CoreError> {
+    let ssh_args = build_ssh_multiplexed_command_args(ssh_alias, remote_config, script);
+    let output = Command::new("ssh")
+        .args(&ssh_args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| {
+            CoreError::backend(
+                op_name,
+                format!("failed to launch ssh for `{ssh_alias}`: {err}"),
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(CoreError::backend(
+            op_name,
+            format!("ssh probe failed on `{ssh_alias}`: {detail}"),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Collects only the agent usage cache TSV and Host wall-clock epoch for `target` on Apple Silicon E-cores (`ThreadQosClass::Utility`).
+///
+/// Local reads check `$HOME/context/cache/usage.txt` then `$HOME/.claude/statusline/usage.txt`.
+/// Remote SSH reads run the minimal `build_remote_usage_cache_script` over the Host's warm multiplexed SSH socket.
+pub fn collect_usage_cache_for_host(
+    target: &MetricsHostTarget,
+) -> Result<(UsageCacheState, i64), CoreError> {
+    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+    let now_epoch_secs = current_epoch_secs();
+    match target {
+        MetricsHostTarget::Local { .. } => Ok((read_local_usage_cache(), now_epoch_secs)),
+        MetricsHostTarget::RemoteSsh {
+            ssh_alias,
+            remote_config,
+            ..
+        } => {
+            let script = build_remote_usage_cache_script();
+            let stdout = run_remote_ssh_script(
+                "collect_usage_cache_for_host",
+                ssh_alias,
+                remote_config.as_deref(),
+                &script,
+            )?;
+            Ok(parse_collected_usage_output(&stdout, now_epoch_secs))
+        }
+    }
 }
 
 /// Executes a local non-interactive utility command and returns UTF-8 stdout on zero exit status.
@@ -120,12 +191,7 @@ fn collect_local_metrics(
     let df_raw = run_local_command("df", &["-Pk"]).unwrap_or_default();
     let storage = parse_df_storage(&df_raw);
 
-    let agent_usage = std::env::var("HOME")
-        .ok()
-        .filter(|home| !home.trim().is_empty())
-        .map_or(UsageCacheState::Missing, |home| {
-            load_usage_cache_from_home(Path::new(&home))
-        });
+    let agent_usage = read_local_usage_cache();
 
     Ok(SystemMetricsSnapshot {
         host_id,
@@ -176,30 +242,7 @@ fn collect_remote_metrics(
     previous_cpu_ticks: Option<&CpuTicksSample>,
 ) -> Result<SystemMetricsSnapshot, CoreError> {
     let script = build_remote_metrics_collection_script(previous_cpu_ticks.is_none());
-    let ssh_args = build_ssh_multiplexed_command_args(ssh_alias, remote_config, &script);
-    let output = Command::new("ssh")
-        .args(&ssh_args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| {
-            CoreError::backend(
-                "collect_remote_metrics",
-                format!("failed to launch ssh for `{ssh_alias}`: {err}"),
-            )
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let detail = if stderr.is_empty() {
-            format!("exit status {}", output.status)
-        } else {
-            stderr
-        };
-        return Err(CoreError::backend(
-            "collect_remote_metrics",
-            format!("ssh metrics probe failed on `{ssh_alias}`: {detail}"),
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = run_remote_ssh_script("collect_remote_metrics", ssh_alias, remote_config, &script)?;
     parse_collected_metrics_output(host_id, &stdout, previous_cpu_ticks, current_epoch_secs())
 }
 
@@ -299,7 +342,17 @@ fn read_local_cpu_ticks() -> Option<CpuTicksSample> {
 mod tests {
     use owo_mux_core::HostId;
 
-    use super::{MetricsHostTarget, collect_metrics_for_host};
+    use super::{MetricsHostTarget, collect_metrics_for_host, collect_usage_cache_for_host};
+
+    #[test]
+    fn collects_local_usage_cache_with_valid_epoch() -> Result<(), Box<dyn std::error::Error>> {
+        let target = MetricsHostTarget::Local {
+            host_id: HostId::new("local"),
+        };
+        let (_state, epoch_secs) = collect_usage_cache_for_host(&target)?;
+        assert!(epoch_secs > 0);
+        Ok(())
+    }
 
     #[test]
     fn collects_local_metrics_snapshot_with_cpu_memory_processes_and_storage()
