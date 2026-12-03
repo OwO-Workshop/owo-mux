@@ -125,13 +125,6 @@ impl AmbientSliverHost {
         self.cached_frame.clone()
     }
 
-    /// Toggles bar visibility, retiring GPU frame textures and closing the picker when hidden.
-    pub fn toggle_visible(&mut self) -> Result<bool, CoreError> {
-        let next_visible = !self.state.is_visible();
-        self.set_visible(next_visible)?;
-        Ok(next_visible)
-    }
-
     /// Explicitly shows or hides the ambient bar.
     ///
     /// Hiding immediately closes the style popover and retires the cached `RenderImage` so zero
@@ -153,21 +146,6 @@ impl AmbientSliverHost {
         if self.state.is_visible() && (changed || self.cached_frame.is_none()) {
             self.render_and_store_frame();
         }
-    }
-
-    /// Cycles forward to the next ambient preset and returns it.
-    pub fn next_preset(&mut self) -> AmbientPreset {
-        let next = self.state.preset().next();
-        self.set_preset(next);
-        next
-    }
-
-    /// Cycles backward to the previous ambient preset and returns it.
-    #[allow(dead_code)]
-    pub fn prev_preset(&mut self) -> AmbientPreset {
-        let prev = self.state.preset().prev();
-        self.set_preset(prev);
-        prev
     }
 
     /// Pauses or resumes the ambient animation clock when the GPUI window loses or regains focus.
@@ -364,6 +342,8 @@ const fn ambient_preset_row_id(preset: AmbientPreset) -> &'static str {
         AmbientPreset::LiquidPlasma => "ambient-popover-preset-liquid-plasma",
         AmbientPreset::BreathingMoire => "ambient-popover-preset-breathing-moire",
         AmbientPreset::LavaFlow => "ambient-popover-preset-lava-flow",
+        AmbientPreset::Aquarium => "ambient-popover-preset-aquarium",
+        AmbientPreset::Space => "ambient-popover-preset-space",
     }
 }
 
@@ -458,7 +438,7 @@ pub(crate) fn render_ambient_sliver(
 }
 
 /// Renders the compact floating GPUI popover anchored beneath `#ambient-wasm-sliver` listing all
-/// 4 ambient styles with an active check indicator plus the `Hide Ambient Bar` action.
+/// built-in ambient styles with an active check indicator plus the `Hide Ambient Bar` action.
 fn render_ambient_style_popover(
     active_preset: AmbientPreset,
     colors: ThemeColors,
@@ -631,7 +611,7 @@ mod tests {
         assert_eq!(host.next_frame_deadline_ms(1_000), None);
         assert!(host.current_frame().is_none());
 
-        assert!(host.toggle_visible()?);
+        host.set_visible(true)?;
         assert!(host.is_visible());
         assert!(host.should_animate_now());
         assert_eq!(host.next_frame_deadline_ms(1_000), Some(1_000));
@@ -684,7 +664,7 @@ mod tests {
         assert!(host.should_animate_now());
         assert_eq!(host.next_frame_deadline_ms(10_900), Some(10_900 + interval));
 
-        assert!(!host.toggle_visible()?);
+        host.set_visible(false)?;
         assert!(!host.is_visible());
         assert!(host.current_frame().is_none());
         assert_eq!(host.next_frame_deadline_ms(11_000), None);
@@ -743,7 +723,7 @@ mod tests {
         assert!(!host.is_picker_open());
         assert!(!host.set_picker_open(true));
 
-        assert!(host.toggle_visible()?);
+        host.set_visible(true)?;
         assert!(host.set_picker_open(true));
         assert!(host.is_picker_open());
         assert!(host.set_picker_open(false));
@@ -752,9 +732,14 @@ mod tests {
         assert!(host.set_picker_open(true));
         assert!(host.is_picker_open());
 
-        assert_eq!(host.next_preset(), AmbientPreset::LiquidPlasma);
-        assert_eq!(host.prev_preset(), AmbientPreset::AuroraDrift);
-        assert_eq!(host.prev_preset(), AmbientPreset::LavaFlow);
+        host.set_preset(host.preset().next());
+        assert_eq!(host.preset(), AmbientPreset::LiquidPlasma);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::AuroraDrift);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::Space);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::Aquarium);
         assert!(host.is_picker_open());
 
         host.set_occluded(true);
@@ -769,7 +754,7 @@ mod tests {
         host.set_window_active(true);
 
         assert!(host.set_picker_open(true));
-        assert!(!host.toggle_visible()?);
+        host.set_visible(false)?;
         assert!(!host.is_picker_open());
         Ok(())
     }

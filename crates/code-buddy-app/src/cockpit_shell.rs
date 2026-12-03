@@ -1537,19 +1537,12 @@ impl CockpitShell {
                     self.set_terminal_font_size_px(font_px, None, cx);
                 }
                 if let Some(visible) = ambient_visible
-                    && self.ambient_sliver.is_visible() != visible
+                    && let Err(err) = self.set_ambient_visible(visible, cx)
                 {
-                    if let Err(err) = self.ambient_sliver.set_visible(visible) {
-                        return (Err(ControlError::Core(err)), false);
-                    }
-                    self.persist_ambient_state_now();
-                    self.reschedule_deadline_timer(cx);
+                    return (Err(ControlError::Core(err)), false);
                 }
-                if let Some(preset) = ambient_preset
-                    && self.ambient_sliver.preset() != preset
-                {
-                    self.ambient_sliver.set_preset(preset);
-                    self.persist_ambient_state_now();
+                if let Some(preset) = ambient_preset {
+                    self.set_ambient_preset(preset, cx);
                 }
                 if let Some(enabled) = dangerously_skip_permissions {
                     self.set_dangerously_skip_permissions(enabled, cx);
@@ -3368,8 +3361,8 @@ impl CockpitShell {
             show_inline_buddies: snapshot.show_inline_buddies,
             default_sidebar_mode: snapshot.default_sidebar_mode,
             terminal_font_size_px: snapshot.terminal_font_size_px,
-            ambient_visible: self.ambient_sliver.is_visible(),
-            ambient_preset: self.ambient_sliver.preset(),
+            ambient_visible: snapshot.ambient_visible,
+            ambient_preset: snapshot.ambient_preset,
             dangerously_skip_permissions: snapshot.dangerously_skip_permissions,
             confirm_close_session: snapshot.confirm_close_session,
             session_override_count: snapshot.session_override_count,
@@ -3702,6 +3695,8 @@ impl CockpitShell {
             terminal_font_size_px: clamp_terminal_font_size_px(
                 self.app_settings.terminal_font_size_px,
             ),
+            ambient_visible: self.ambient_sliver.is_visible(),
+            ambient_preset: self.ambient_sliver.preset(),
             dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
             confirm_close_session: self.app_settings.confirm_close_session,
             session_override_count,
@@ -5684,22 +5679,56 @@ impl CockpitShell {
         self.open_local_artifact_path_in_browser(&resolved_path, cx);
     }
 
+    /// Sets ambient bar visibility from Settings, control commands, or shortcuts, persisting `ambient.json` and updating the 24 FPS timer (`RULE-027`).
+    pub(crate) fn set_ambient_visible(
+        &mut self,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
+        if self.ambient_sliver.is_visible() == visible {
+            return Ok(());
+        }
+        self.ambient_sliver.set_visible(visible)?;
+        self.persist_ambient_state_now();
+        self.last_error = None;
+        self.reschedule_deadline_timer(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Toggles ambient bar visibility from `SettingsWindow` without shifting focus away from Settings (`RULE-027`).
+    pub(crate) fn toggle_ambient_visible(&mut self, cx: &mut Context<Self>) {
+        let next_visible = !self.ambient_sliver.is_visible();
+        if let Err(err) = self.set_ambient_visible(next_visible, cx) {
+            self.last_error = Some(err.to_string());
+            cx.notify();
+        }
+    }
+
+    /// Switches the active ambient visualization preset, persists `ambient.json`, and notifies observers (`RULE-027`).
+    pub(crate) fn set_ambient_preset(&mut self, preset: AmbientPreset, cx: &mut Context<Self>) {
+        let changed = self.ambient_sliver.preset() != preset;
+        self.ambient_sliver.set_preset(preset);
+        if changed {
+            self.persist_ambient_state_now();
+            cx.notify();
+        }
+    }
+
     /// Toggles the optional top-middle native ambient visualization bar (`Cmd+Shift+V`),
     /// retiring GPU frame textures when hidden, updating the 24 FPS deadline timer, and persisting visibility + preset.
     pub(crate) fn toggle_ambient_sliver(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.ambient_sliver.toggle_visible() {
-            Ok(_visible) => {
-                self.persist_ambient_state_now();
+        let next_visible = !self.ambient_sliver.is_visible();
+        match self.set_ambient_visible(next_visible, cx) {
+            Ok(()) => {
                 self.dismiss_transient_overlays();
-                self.last_error = None;
-                self.reschedule_deadline_timer(cx);
                 self.focus_handle.focus(window);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
+                cx.notify();
             }
         }
-        cx.notify();
     }
 
     /// Toggles the floating ambient style picker and hide popover anchored beneath `#ambient-wasm-sliver`.
@@ -5713,31 +5742,25 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Immediately switches the ambient visualization to `preset` and persists `ambient.json`.
+    /// Immediately switches the ambient visualization to `preset` from the main cockpit popover and persists `ambient.json`.
     pub(crate) fn select_ambient_preset(
         &mut self,
         preset: AmbientPreset,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let changed = self.ambient_sliver.preset() != preset;
-        self.ambient_sliver.set_preset(preset);
-        if changed {
-            self.persist_ambient_state_now();
-        }
+        self.set_ambient_preset(preset, cx);
         self.focus_handle.focus(window);
-        cx.notify();
     }
 
-    /// Cycles forward through the 4 slow ambient visualization presets and persists the selection.
+    /// Cycles forward through the built-in ambient visualization presets and persists the selection.
     pub(crate) fn next_ambient_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let _preset = self.ambient_sliver.next_preset();
-        self.persist_ambient_state_now();
+        let next = self.ambient_sliver.preset().next();
+        self.set_ambient_preset(next, cx);
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
         self.focus_handle.focus(window);
-        cx.notify();
     }
 
     /// Atomically persists the ambient sliver's visibility and chosen preset to `ambient.json`.
@@ -13330,7 +13353,7 @@ mod tests {
         let mut ambient = AmbientSliverHost::new(AmbientSliverState::default(), true);
         let mut artifact = ArtifactPanelHost::new();
         artifact.set_visible(true);
-        assert!(ambient.toggle_visible()?);
+        ambient.set_visible(true)?;
         assert!(ambient.should_animate_now());
 
         ambient.set_occluded(true);

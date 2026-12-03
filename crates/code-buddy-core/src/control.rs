@@ -1065,13 +1065,13 @@ pub fn parse_attention_color_spec(
     }
 }
 
-/// Parses an `AmbientPreset` wire name (`aurora_drift`, `liquid_plasma`, `breathing_moire`, `lava_flow`), normalizing hyphens and spaces (`RULE-027`).
+/// Parses an `AmbientPreset` wire name (`aurora_drift`, `liquid_plasma`, `breathing_moire`, `lava_flow`, `aquarium`, `space`), normalizing hyphens and spaces (`RULE-027`).
 pub fn parse_ambient_preset_arg(tool: &str, raw: &str) -> Result<AmbientPreset, ControlError> {
     let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     AmbientPreset::from_slug(&normalized).ok_or_else(|| ControlError::InvalidParams {
         tool: tool.into(),
         message: format!(
-            "unknown ambient preset `{raw}` (expected aurora_drift, liquid_plasma, breathing_moire, or lava_flow)"
+            "unknown ambient preset `{raw}` (expected aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, or space)"
         ),
     })
 }
@@ -5414,7 +5414,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "ambient_preset",
                         SchemaType::Scalar("string"),
-                        "Ambient visualization preset: aurora_drift, liquid_plasma, breathing_moire, or lava_flow",
+                        "Ambient visualization preset: aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, or space",
                     ),
                     (
                         "dangerously_skip_permissions",

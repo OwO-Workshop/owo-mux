@@ -3541,6 +3541,110 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         updated.get("ambient_preset").and_then(JsonValue::as_str),
         Some("lava_flow")
     );
+
+    let mut aquarium_args = BTreeMap::new();
+    aquarium_args.insert("ambient_visible".into(), JsonValue::Bool(false));
+    aquarium_args.insert(
+        "ambient_preset".into(),
+        JsonValue::String("aquarium".into()),
+    );
+    let aquarium_updated = extract_tool_payload(&call_tool(
+        &mut server,
+        112,
+        "update_settings",
+        JsonValue::Object(aquarium_args),
+    )?)?;
+    assert_eq!(
+        aquarium_updated
+            .get("ambient_visible")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        aquarium_updated
+            .get("ambient_preset")
+            .and_then(JsonValue::as_str),
+        Some("aquarium")
+    );
+
+    let mut space_args = BTreeMap::new();
+    space_args.insert("ambient_visible".into(), JsonValue::Bool(true));
+    space_args.insert("ambient_preset".into(), JsonValue::String("Space".into()));
+    let space_updated = extract_tool_payload(&call_tool(
+        &mut server,
+        113,
+        "update_settings",
+        JsonValue::Object(space_args),
+    )?)?;
+    assert_eq!(
+        space_updated
+            .get("ambient_visible")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        space_updated
+            .get("ambient_preset")
+            .and_then(JsonValue::as_str),
+        Some("space")
+    );
+
+    let mut bad_ambient_args = BTreeMap::new();
+    bad_ambient_args.insert(
+        "ambient_preset".into(),
+        JsonValue::String("invalid_style".into()),
+    );
+    let bad_ambient_resp = call_tool(
+        &mut server,
+        114,
+        "update_settings",
+        JsonValue::Object(bad_ambient_args),
+    )?;
+    assert_eq!(
+        bad_ambient_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+    let bad_ambient_msg = bad_ambient_resp
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    assert!(bad_ambient_msg.contains("aquarium"));
+    assert!(bad_ambient_msg.contains("space"));
+
+    let unchanged_ambient = extract_tool_payload(&call_tool(
+        &mut server,
+        1140,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        unchanged_ambient
+            .get("ambient_visible")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        unchanged_ambient
+            .get("ambient_preset")
+            .and_then(JsonValue::as_str),
+        Some("space")
+    );
+
+    let mut restore_lava_args = BTreeMap::new();
+    restore_lava_args.insert(
+        "ambient_preset".into(),
+        JsonValue::String("lava_flow".into()),
+    );
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        115,
+        "update_settings",
+        JsonValue::Object(restore_lava_args),
+    )?)?;
     assert_eq!(
         updated
             .get("dangerously_skip_permissions")

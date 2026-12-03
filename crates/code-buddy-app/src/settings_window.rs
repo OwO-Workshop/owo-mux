@@ -3,11 +3,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use code_buddy_core::{
-    AppSettings, BuddyIconId, BuddyPose, BuddyStateController, CockpitRuntime, CoreError,
-    DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TMUX_SESSION_NAME, DefaultSidebarMode, HostConfigError,
-    HostConnectionStatus, HostId, IconPackId, KeyModifiers, MAX_TERMINAL_FONT_SIZE_PX,
-    MIN_TERMINAL_FONT_SIZE_PX, PanelSlot, RemoteHostConfig, SessionBackend,
-    TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors, ThemePreset, frame_index_for_icon_at,
+    AmbientPreset, AppSettings, BuddyIconId, BuddyPose, BuddyStateController, CockpitRuntime,
+    CoreError, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TMUX_SESSION_NAME, DefaultSidebarMode,
+    HostConfigError, HostConnectionStatus, HostId, IconPackId, KeyModifiers,
+    MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX, PanelSlot, RemoteHostConfig,
+    SessionBackend, TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors, ThemePreset,
+    frame_index_for_icon_at,
 };
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Render,
@@ -388,6 +389,18 @@ pub fn pack_preview_strip(pack: IconPackId) -> PackPreviewStrip {
     }
 }
 
+/// Returns the stable GPUI element identifier for an Ambient preset button inside `SettingsWindow`.
+pub const fn settings_ambient_preset_button_id(preset: AmbientPreset) -> &'static str {
+    match preset {
+        AmbientPreset::AuroraDrift => "settings-ambient-preset-aurora-drift",
+        AmbientPreset::LiquidPlasma => "settings-ambient-preset-liquid-plasma",
+        AmbientPreset::BreathingMoire => "settings-ambient-preset-breathing-moire",
+        AmbientPreset::LavaFlow => "settings-ambient-preset-lava-flow",
+        AmbientPreset::Aquarium => "settings-ambient-preset-aquarium",
+        AmbientPreset::Space => "settings-ambient-preset-space",
+    }
+}
+
 /// Live snapshot of cockpit settings read by `SettingsWindow` on every render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSnapshot {
@@ -405,6 +418,10 @@ pub struct SettingsSnapshot {
     pub default_sidebar_mode: DefaultSidebarMode,
     /// Active terminal monospace font size in logical pixels (`9..=28`).
     pub terminal_font_size_px: u8,
+    /// Whether the top-middle native ambient visualization bar is currently visible.
+    pub ambient_visible: bool,
+    /// Currently selected built-in ambient visualization preset.
+    pub ambient_preset: AmbientPreset,
     /// Whether supported coding agents launch with skip-permissions flags enabled (off by default).
     pub dangerously_skip_permissions: bool,
     /// Whether interactive UI close triggers open a confirmation dialog before closing a Session (on by default).
@@ -1434,6 +1451,154 @@ impl SettingsWindow {
             )
     }
 
+    /// Renders the Ambient Bar section with the `Show Ambient Bar` toggle and preset selector covering `AmbientPreset::ALL`.
+    fn render_ambient_bar_section(
+        &self,
+        snapshot: &SettingsSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = snapshot.theme_colors;
+        let ambient_visible = snapshot.ambient_visible;
+        let active_preset = snapshot.ambient_preset;
+
+        let mut preset_pills = div().w_full().flex().flex_wrap().gap_1p5();
+        for preset in AmbientPreset::ALL {
+            let is_selected = preset == active_preset;
+            preset_pills = preset_pills.child(
+                div()
+                    .id(settings_ambient_preset_button_id(preset))
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if is_selected {
+                        rgb(colors.border_accent)
+                    } else {
+                        rgb(colors.border_subtle)
+                    })
+                    .bg(if is_selected {
+                        rgb(colors.bg_surface_active)
+                    } else {
+                        rgb(colors.bg_window)
+                    })
+                    .when(!is_selected, |el| {
+                        el.hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .text_color(rgb(colors.text_primary))
+                        })
+                    })
+                    .text_xs()
+                    .font_weight(if is_selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_selected {
+                        rgb(colors.text_primary)
+                    } else {
+                        rgb(colors.text_secondary)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.set_ambient_preset(preset, cx);
+                                });
+                            }
+                        }),
+                    )
+                    .child(preset.label()),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading("AMBIENT BAR", colors))
+            .child(
+                div()
+                    .rounded_lg()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2p5()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text_primary))
+                                            .child("Show Ambient Bar"),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(rgb(colors.text_muted)).child(
+                                            "Display the animated bar above the Terminal (⌘⇧V)",
+                                        ),
+                                    ),
+                            )
+                            .child(render_toggle_switch(
+                                "settings-toggle-ambient-bar",
+                                ambient_visible,
+                                colors.border_accent,
+                                colors.accent_primary,
+                                colors,
+                                cx.listener(|view, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cockpit) = view.cockpit.upgrade() {
+                                        cockpit.update(cx, |shell, cx| {
+                                            shell.toggle_ambient_visible(cx);
+                                        });
+                                    }
+                                }),
+                            )),
+                    )
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2p5()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text_primary))
+                                            .child("Ambient Style"),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(rgb(colors.text_muted)).child(
+                                            "Choose the procedural scene rendered in the top bar",
+                                        ),
+                                    ),
+                            )
+                            .child(preset_pills),
+                    ),
+            )
+    }
+
     /// Renders the Coding Agents launch section with the global opt-in `Dangerously Skip Permissions` toggle and warning subtitle.
     fn render_agents_section(
         &self,
@@ -2098,6 +2263,7 @@ impl Render for SettingsWindow {
                     .child(self.render_icon_pack_section(&snapshot, now_ms, cx))
                     .child(self.render_theme_section(&snapshot, cx))
                     .child(self.render_interface_section(&snapshot, cx))
+                    .child(self.render_ambient_bar_section(&snapshot, cx))
                     .child(self.render_agents_section(&snapshot, cx))
                     .child(self.render_hosts_section(&snapshot, cx)),
             )
@@ -2114,7 +2280,7 @@ impl Render for SettingsWindow {
                     .justify_between()
                     .text_xs()
                     .text_color(rgb(colors.text_muted))
-                    .child("Saved to settings.json automatically")
+                    .child("Saved automatically")
                     .child("Esc or ⌘W to close"),
             )
             .into_any_element()
