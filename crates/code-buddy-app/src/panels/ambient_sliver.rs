@@ -239,12 +239,7 @@ impl AmbientSliverHost {
         {
             self.surface_ring = None;
         }
-        if let Some(previous) = self.cached_frame.take()
-            && self.cached_frame_presented
-        {
-            self.retired_frames.push(previous);
-        }
-        self.cached_frame_presented = false;
+        self.retire_cached_frame(None);
         self.last_frame_at_ms = None;
         self.picker_open = false;
     }
@@ -280,7 +275,7 @@ impl AmbientSliverHost {
         }
     }
 
-    /// Advances `phase_ms` and renders a fresh BGRA8 frame when the 24 FPS interval has elapsed, returning `true` if the frame changed.
+    /// Advances `phase_ms` and renders a fresh ambient frame (NV12 `CVPixelBuffer` on macOS or BGRA8 `RenderImage` fallback) when the 24 FPS interval has elapsed, returning `true` if the frame changed.
     pub fn advance_frame_if_due(&mut self, now_ms: u64) -> bool {
         if !self.state.is_visible() {
             return false;
@@ -333,40 +328,51 @@ impl AmbientSliverHost {
         self.has_ready_frame()
     }
 
+    /// Replaces `cached_frame` with `next`, queueing any previously presented `RenderImage` for deferred GPUI atlas cleanup (`RULE-027`).
+    fn retire_cached_frame(&mut self, next: Option<Arc<RenderImage>>) {
+        let previous = match next {
+            Some(frame) => self.cached_frame.replace(frame),
+            None => self.cached_frame.take(),
+        };
+        if let Some(previous) = previous
+            && self.cached_frame_presented
+        {
+            self.retired_frames.push(previous);
+        }
+        self.cached_frame_presented = false;
+    }
+
+    /// Handles the outcome of a macOS zero-copy surface render, returning `true` on success or latching sticky fallback on error (`RULE-025`).
+    #[cfg(target_os = "macos")]
+    fn handle_surface_render_result(&mut self, result: Result<(), CoreError>) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!(
+                    "code-buddy ambient CVPixelBuffer surface unavailable ({err}); falling back to RenderImage"
+                );
+                self.surface_ring = None;
+                self.surface_fallback_active = true;
+                false
+            }
+        }
+    }
+
     /// Renders `(preset, phase_ms)` into the macOS zero-copy NV12 `CVPixelBuffer` ring, falling back to BGRA8 `RenderImage` on error or non-macOS.
     fn render_and_store_frame(&mut self) {
         let preset = self.state.preset();
         #[cfg(target_os = "macos")]
         if !self.surface_fallback_active {
-            match self.render_into_surface_ring(preset, self.phase_ms) {
-                Ok(()) => {
-                    if let Some(previous) = self.cached_frame.take()
-                        && self.cached_frame_presented
-                    {
-                        self.retired_frames.push(previous);
-                    }
-                    self.cached_frame_presented = false;
-                    return;
-                }
-                Err(err) => {
-                    eprintln!(
-                        "code-buddy ambient CVPixelBuffer surface unavailable ({err}); falling back to RenderImage"
-                    );
-                    self.surface_ring = None;
-                    self.surface_fallback_active = true;
-                }
+            let result = self.render_into_surface_ring(preset, self.phase_ms);
+            if self.handle_surface_render_result(result) {
+                return;
             }
         }
 
         let Some(next_frame) = build_ambient_frame_image(preset, self.phase_ms) else {
             return;
         };
-        if let Some(previous) = self.cached_frame.replace(next_frame)
-            && self.cached_frame_presented
-        {
-            self.retired_frames.push(previous);
-        }
-        self.cached_frame_presented = false;
+        self.retire_cached_frame(Some(next_frame));
     }
 
     /// Lazily allocates the macOS triple-buffered `CVPixelBuffer` ring and renders `(preset, phase_ms)` into its next slot.
@@ -406,6 +412,7 @@ fn render_ambient_bgra_bytes(preset: AmbientPreset, phase_ms: u64) -> Option<Vec
     Some(buffer)
 }
 
+/// macOS zero-copy `IOSurface`-backed `420f` NV12 `CVPixelBuffer` ring rendered via `gpui::surface`.
 #[cfg(target_os = "macos")]
 mod macos_surface {
     use std::ffi::c_void;
@@ -431,12 +438,22 @@ mod macos_surface {
     /// Expected number of planes in a bi-planar `420f` `CVPixelBuffer`.
     const NV12_EXPECTED_PLANES: usize = 2;
 
+    /// Number of key/value attribute entries passed to `CVPixelBufferCreate` (`IOSurfaceProperties` + `MetalCompatibility`).
+    const PIXEL_BUFFER_ATTR_COUNT: usize = 2;
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
+        /// CoreFoundation singleton boolean `true` constant (`CoreFoundation.framework`).
         static kCFBooleanTrue: *const c_void;
+        /// Standard CoreFoundation dictionary key callbacks table (`CoreFoundation.framework`).
         static kCFTypeDictionaryKeyCallBacks: c_void;
+        /// Standard CoreFoundation dictionary value callbacks table (`CoreFoundation.framework`).
         static kCFTypeDictionaryValueCallBacks: c_void;
 
+        /// Allocates an immutable CoreFoundation dictionary following the Create rule (`CoreFoundation.framework`).
+        ///
+        /// # Safety
+        /// `keys` and `values` must point to at least `num_values` valid `CFTypeRef` pointers (or be null when `num_values == 0`).
         fn CFDictionaryCreate(
             allocator: *const c_void,
             keys: *const *const c_void,
@@ -446,11 +463,19 @@ mod macos_surface {
             value_callbacks: *const c_void,
         ) -> *const c_void;
 
+        /// Decrements the retain count of a non-null owned `CFTypeRef` (`CoreFoundation.framework`).
+        ///
+        /// # Safety
+        /// `cf` must be a non-null owned CoreFoundation reference not used after this release.
         fn CFRelease(cf: *const c_void);
     }
 
     #[link(name = "CoreVideo", kind = "framework")]
     unsafe extern "C" {
+        /// Allocates a CoreVideo pixel buffer following the Create rule (`CoreVideo.framework`).
+        ///
+        /// # Safety
+        /// `pixel_buffer_attributes` must be null or a valid `CFDictionaryRef`, and `pixel_buffer_out` must be a valid writable pointer.
         fn CVPixelBufferCreate(
             allocator: *const c_void,
             width: usize,
@@ -460,6 +485,10 @@ mod macos_surface {
             pixel_buffer_out: *mut CVPixelBufferRef,
         ) -> CVReturn;
 
+        /// Returns the borrowed `IOSurfaceRef` backing `pixel_buffer`, or null if unbacked (`CoreVideo.framework`).
+        ///
+        /// # Safety
+        /// `pixel_buffer` must be a valid `CVPixelBufferRef`; the returned pointer follows the Get rule and must never be released.
         fn CVPixelBufferGetIOSurface(pixel_buffer: CVPixelBufferRef) -> *const c_void;
     }
 
@@ -485,6 +514,10 @@ mod macos_surface {
     }
 
     impl Drop for OwnedCfDictionary {
+        /// Releases the owned non-null `CFDictionaryRef` allocated by `CFDictionaryCreate`.
+        ///
+        /// # Safety
+        /// `OwnedCfDictionary::from_raw` rejects null pointers and transfers exclusive Create-rule ownership.
         fn drop(&mut self) {
             unsafe {
                 CFRelease(self.0);
@@ -531,9 +564,15 @@ mod macos_surface {
     }
 
     impl Drop for PixelBufferWriteLock<'_> {
+        /// Unlocks the pixel buffer on early-return or unwind, logging any non-success `CVReturn` (`RULE-025`).
         fn drop(&mut self) {
             if !self.unlocked {
-                let _ = self.buffer.unlock_base_address(CV_LOCK_READ_WRITE);
+                let status = self.buffer.unlock_base_address(CV_LOCK_READ_WRITE);
+                if status != kCVReturnSuccess {
+                    eprintln!(
+                        "code-buddy ambient CVPixelBufferUnlockBaseAddress failed during drop (status {status})"
+                    );
+                }
             }
         }
     }
@@ -542,6 +581,11 @@ mod macos_surface {
     ///
     /// Checks `CVPixelBufferGetIOSurface` directly (avoiding `core-video 0.4.3`'s `get_io_surface()`
     /// create-rule over-release bug) while unconditionally wrapping the owned buffer so no leaks occur.
+    ///
+    /// # Safety
+    /// All FFI calls pass valid CoreFoundation/CoreVideo static constants, stack-owned key/value pointer
+    /// arrays matching `attr_count`, and transfer `CVPixelBufferCreate`'s Create-rule reference immediately
+    /// to `CVImageBuffer::wrap_under_create_rule`.
     pub(super) fn create_iosurface_nv12_pixel_buffer(
         width: usize,
         height: usize,
@@ -560,20 +604,27 @@ mod macos_surface {
             "CFDictionaryCreate(iosurface_props)",
         )?;
 
-        let keys: [*const c_void; 2] = unsafe {
+        let keys: [*const c_void; PIXEL_BUFFER_ATTR_COUNT] = unsafe {
             [
                 kCVPixelBufferIOSurfacePropertiesKey.cast(),
                 kCVPixelBufferMetalCompatibilityKey.cast(),
             ]
         };
-        let values: [*const c_void; 2] = [iosurface_props.as_raw(), unsafe { kCFBooleanTrue }];
+        let values: [*const c_void; PIXEL_BUFFER_ATTR_COUNT] =
+            [iosurface_props.as_raw(), unsafe { kCFBooleanTrue }];
+        let attr_count = isize::try_from(keys.len()).map_err(|_| {
+            CoreError::backend(
+                "CFDictionaryCreate(pixel_buffer_attrs)",
+                "attribute count overflowed CFIndex",
+            )
+        })?;
         let attrs = OwnedCfDictionary::from_raw(
             unsafe {
                 CFDictionaryCreate(
                     ptr::null(),
                     keys.as_ptr(),
                     values.as_ptr(),
-                    2,
+                    attr_count,
                     &raw const kCFTypeDictionaryKeyCallBacks,
                     &raw const kCFTypeDictionaryValueCallBacks,
                 )
@@ -720,6 +771,12 @@ mod macos_surface {
         let c_len = c_stride.checked_mul(c_h).ok_or_else(|| {
             CoreError::backend("CVPixelBuffer", "CbCr plane byte length overflow")
         })?;
+        if y_len > isize::MAX as usize || c_len > isize::MAX as usize {
+            return Err(CoreError::backend(
+                "CVPixelBuffer",
+                format!("NV12 plane byte lengths exceed isize::MAX (Y={y_len}, CbCr={c_len})"),
+            ));
+        }
 
         let y_ptr = unsafe { buffer.get_base_address_of_plane(NV12_LUMA_PLANE) }.cast::<u8>();
         let c_ptr = unsafe { buffer.get_base_address_of_plane(NV12_CHROMA_PLANE) }.cast::<u8>();
@@ -1174,6 +1231,43 @@ mod tests {
         host.set_visible(false)?;
         assert!(host.current_surface().is_none());
         assert!(!host.has_ready_frame());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_surface_error_releases_ring_and_latches_render_image_fallback() -> TestResult {
+        let interval = u64::from(AMBIENT_FRAME_INTERVAL_MS);
+        let invalid_err = match macos_surface::AmbientSurfaceRing::new(0, 0) {
+            Ok(_) => {
+                return Err(
+                    "expected CoreVideo to reject 0x0 NV12 CVPixelBuffer allocation".into(),
+                );
+            }
+            Err(err) => err,
+        };
+
+        let mut host = AmbientSliverHost::new(
+            AmbientSliverState::new(true, AmbientPreset::AuroraDrift),
+            true,
+        );
+        host.prepare_frame_for_render(100);
+        assert!(host.current_surface().is_some());
+        assert!(host.current_frame().is_none());
+
+        assert!(!host.handle_surface_render_result(Err(invalid_err)));
+        assert!(host.surface_fallback_active);
+        assert!(host.current_surface().is_none());
+
+        assert!(host.advance_frame_if_due(100 + interval));
+        assert!(host.current_surface().is_none());
+        assert!(host.current_frame().is_some());
+
+        host.prepare_frame_for_render(100 + interval);
+        assert!(host.advance_frame_if_due(100 + interval * 2));
+        assert!(host.current_surface().is_none());
+        assert!(host.current_frame().is_some());
+        assert_eq!(host.drain_droppable_frames().len(), 1);
         Ok(())
     }
 

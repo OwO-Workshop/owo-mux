@@ -566,6 +566,8 @@ const AQUARIUM_MINNOW_HALF_X: f32 = 0.18;
 const AQUARIUM_MINNOW_HALF_Y: f32 = 0.075;
 /// Space moon visual radius in aspect-scaled coordinates.
 const SPACE_MOON_RADIUS: f32 = 0.145;
+/// Space ringed planet visual radius in aspect-scaled coordinates.
+const SPACE_PLANET_RADIUS: f32 = 0.255;
 /// Space ringed planet horizontal bounding half-width in aspect-scaled coordinates.
 const SPACE_PLANET_BOUND_X: f32 = 0.65;
 /// Space ringed planet vertical bounding half-height in normalized vertical coordinates.
@@ -574,6 +576,59 @@ const SPACE_PLANET_BOUND_Y: f32 = 0.40;
 const SPACE_COMET_HEAD_CUTOFF: f32 = 0.14;
 /// Space comet maximum tail half-width margin (`(0.018 + 0.055) * 2.2`).
 const SPACE_COMET_TAIL_MARGIN: f32 = 0.165;
+
+/// Stack-allocated floating-point RGB buffers for one horizontal ambient row (`0` heap allocations).
+struct RgbRow {
+    /// Red channel samples across `0..width`.
+    r: [f32; MAX_AMBIENT_WIDTH],
+    /// Green channel samples across `0..width`.
+    g: [f32; MAX_AMBIENT_WIDTH],
+    /// Blue channel samples across `0..width`.
+    b: [f32; MAX_AMBIENT_WIDTH],
+}
+
+impl RgbRow {
+    /// Initializes a zeroed stack-allocated RGB row buffer.
+    const fn zeroed() -> Self {
+        Self {
+            r: [0.0; MAX_AMBIENT_WIDTH],
+            g: [0.0; MAX_AMBIENT_WIDTH],
+            b: [0.0; MAX_AMBIENT_WIDTH],
+        }
+    }
+}
+
+/// Renders a complete RGBA8 frame using the unhoisted once-per-frame `PreparedPresetFrame` scalar loop.
+///
+/// Exposed for apples-to-apples scalar-vs-NEON microbenchmarking in `ambient_bench` so Aquarium and Space
+/// frame snapshots are constructed once per frame rather than per pixel.
+#[doc(hidden)]
+pub fn render_ambient_frame_scalar_reference(
+    preset: AmbientPreset,
+    width: usize,
+    height: usize,
+    phase_ms: u64,
+    out_rgba: &mut [u8],
+) -> Option<usize> {
+    if width == 0 || height == 0 || width > MAX_AMBIENT_WIDTH || height > MAX_AMBIENT_HEIGHT {
+        return None;
+    }
+    let pixel_count = width.checked_mul(height)?;
+    let byte_count = pixel_count.checked_mul(BYTES_PER_PIXEL)?;
+    if out_rgba.len() < byte_count {
+        return None;
+    }
+
+    let prepared = PreparedPresetFrame::new(preset, width, height, phase_ms);
+    for y in 0..height {
+        for x in 0..width {
+            let rgba = prepared.pixel_rgba(x, y, width, height);
+            let offset = (y * width + x) * BYTES_PER_PIXEL;
+            out_rgba[offset..offset + BYTES_PER_PIXEL].copy_from_slice(&rgba);
+        }
+    }
+    Some(byte_count)
+}
 
 /// Renders a complete RGBA8 frame into `out_rgba`, returning the byte count written or `None` if invalid.
 ///
@@ -702,17 +757,15 @@ fn render_ambient_frame_packed_impl(
     }
 
     let tables = PreparedFrameTables::new(preset, width, height, phase_ms, use_neon);
-    let mut row_r = [0.0f32; MAX_AMBIENT_WIDTH];
-    let mut row_g = [0.0f32; MAX_AMBIENT_WIDTH];
-    let mut row_b = [0.0f32; MAX_AMBIENT_WIDTH];
+    let mut row = RgbRow::zeroed();
     let row_bytes = width * BYTES_PER_PIXEL;
     let height_f32 = height as f32;
 
     for y in 0..height {
         let v = (y as f32 + 0.5) / height_f32;
-        tables.synthesize_row(v, width, &mut row_r, &mut row_g, &mut row_b, use_neon);
+        tables.synthesize_row(v, width, &mut row, use_neon);
         let row_out = &mut out_pixels[y * row_bytes..(y + 1) * row_bytes];
-        pack_rgb_row_u8(&row_r, &row_g, &row_b, width, row_out, bgra, use_neon);
+        pack_rgb_row_u8(&row, width, row_out, bgra, use_neon);
     }
 
     Some(byte_count)
@@ -751,12 +804,8 @@ fn render_ambient_nv12_planes_impl(
     }
 
     let tables = PreparedFrameTables::new(preset, width, height, phase_ms, use_neon);
-    let mut row0_r = [0.0f32; MAX_AMBIENT_WIDTH];
-    let mut row0_g = [0.0f32; MAX_AMBIENT_WIDTH];
-    let mut row0_b = [0.0f32; MAX_AMBIENT_WIDTH];
-    let mut row1_r = [0.0f32; MAX_AMBIENT_WIDTH];
-    let mut row1_g = [0.0f32; MAX_AMBIENT_WIDTH];
-    let mut row1_b = [0.0f32; MAX_AMBIENT_WIDTH];
+    let mut row0 = RgbRow::zeroed();
+    let mut row1 = RgbRow::zeroed();
     let height_f32 = height as f32;
 
     for cy in 0..chroma_height {
@@ -764,8 +813,8 @@ fn render_ambient_nv12_planes_impl(
         let y1 = y0 + 1;
         let v0 = (y0 as f32 + 0.5) / height_f32;
         let v1 = (y1 as f32 + 0.5) / height_f32;
-        tables.synthesize_row(v0, width, &mut row0_r, &mut row0_g, &mut row0_b, use_neon);
-        tables.synthesize_row(v1, width, &mut row1_r, &mut row1_g, &mut row1_b, use_neon);
+        tables.synthesize_row(v0, width, &mut row0, use_neon);
+        tables.synthesize_row(v1, width, &mut row1, use_neon);
 
         let y0_start = y0 * y_stride;
         let y1_start = y1 * y_stride;
@@ -774,10 +823,7 @@ fn render_ambient_nv12_planes_impl(
         let y1_row = &mut tail_y[..width];
         let cbcr_row = &mut cbcr_plane[cy * cbcr_stride..cy * cbcr_stride + width];
 
-        pack_nv12_row_pair(
-            &row0_r, &row0_g, &row0_b, &row1_r, &row1_g, &row1_b, width, y0_row, y1_row, cbcr_row,
-            use_neon,
-        );
+        pack_nv12_row_pair(&row0, &row1, width, y0_row, y1_row, cbcr_row, use_neon);
     }
 
     Some(())
@@ -1942,12 +1988,11 @@ fn render_space_pixel(sx: f32, v: f32, frame: &SpaceFrame) -> (f32, f32, f32) {
     let mdx = sx - frame.moon_x;
     let mdy = v - frame.moon_y;
     let md2 = mdx * mdx + mdy * mdy;
-    let moon_r = 0.145;
-    if md2 < (moon_r * 1.35) * (moon_r * 1.35) {
+    if md2 < (SPACE_MOON_RADIUS * 1.35) * (SPACE_MOON_RADIUS * 1.35) {
         let dist = md2.sqrt();
-        let mask = 1.0 - smoothstep(moon_r * 0.80, moon_r * 1.15, dist);
-        let nx = mdx / moon_r;
-        let ny = mdy / moon_r;
+        let mask = 1.0 - smoothstep(SPACE_MOON_RADIUS * 0.80, SPACE_MOON_RADIUS * 1.15, dist);
+        let nx = mdx / SPACE_MOON_RADIUS;
+        let ny = mdy / SPACE_MOON_RADIUS;
         let lit = smoothstep(-0.25, 0.75, -nx * 0.78 - ny * 0.48);
         let crater = 0.92 + 0.08 * fast_sin(nx * 5.0 + ny * 4.0);
         let moon_rgb = (
@@ -1960,8 +2005,7 @@ fn render_space_pixel(sx: f32, v: f32, frame: &SpaceFrame) -> (f32, f32, f32) {
 
     let pdx = sx - frame.planet_x;
     let pdy = v - frame.planet_y;
-    if pdx.abs() < 0.65 && pdy.abs() < 0.40 {
-        let planet_r = 0.255;
+    if pdx.abs() < SPACE_PLANET_BOUND_X && pdy.abs() < SPACE_PLANET_BOUND_Y {
         let tilt_x = pdx * 0.94 + pdy * 0.34;
         let tilt_y = -pdx * 0.34 + pdy * 0.94;
         let ring_norm =
@@ -1986,11 +2030,12 @@ fn render_space_pixel(sx: f32, v: f32, frame: &SpaceFrame) -> (f32, f32, f32) {
         }
 
         let pd2 = pdx * pdx + pdy * pdy;
-        if pd2 < (planet_r * 1.2) * (planet_r * 1.2) {
+        if pd2 < (SPACE_PLANET_RADIUS * 1.2) * (SPACE_PLANET_RADIUS * 1.2) {
             let dist = pd2.sqrt();
-            let mask = 1.0 - smoothstep(planet_r * 0.84, planet_r * 1.12, dist);
-            let nx = pdx / planet_r;
-            let ny = pdy / planet_r;
+            let mask =
+                1.0 - smoothstep(SPACE_PLANET_RADIUS * 0.84, SPACE_PLANET_RADIUS * 1.12, dist);
+            let nx = pdx / SPACE_PLANET_RADIUS;
+            let ny = pdy / SPACE_PLANET_RADIUS;
             let bands = 0.5 + 0.5 * fast_sin(tilt_y * 22.0 + 0.6 * fast_sin(tilt_x * 6.0));
             let lit = smoothstep(-0.55, 0.85, -nx * 0.76 - ny * 0.42);
             let base_planet = lerp_rgb((0.68, 0.38, 0.24), (0.94, 0.76, 0.52), bands);
@@ -2017,7 +2062,7 @@ fn render_space_pixel(sx: f32, v: f32, frame: &SpaceFrame) -> (f32, f32, f32) {
         let perp = (-rel_x * frame.comet.dir_y + rel_y * frame.comet.dir_x).abs();
 
         let head_d2 = rel_x * rel_x + rel_y * rel_y;
-        if head_d2 < 0.14 * 0.14 {
+        if head_d2 < SPACE_COMET_HEAD_CUTOFF * SPACE_COMET_HEAD_CUTOFF {
             let head_glow = 1.0 / (1.0 + 260.0 * head_d2);
             rgb = add_rgb(
                 rgb,
@@ -2307,35 +2352,15 @@ impl PreparedFrameTables {
         }
     }
 
-    /// Synthesizes one horizontal row of unclamped RGB floats at vertical coordinate `v` into `row_r`, `row_g`, `row_b`.
-    fn synthesize_row(
-        &self,
-        v: f32,
-        width: usize,
-        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
-        use_neon: bool,
-    ) {
+    /// Synthesizes one horizontal row of unclamped RGB floats at vertical coordinate `v` into `row`.
+    fn synthesize_row(&self, v: f32, width: usize, row: &mut RgbRow, use_neon: bool) {
         match self {
-            Self::Aurora(tables) => {
-                synthesize_aurora_row(tables, v, width, row_r, row_g, row_b, use_neon);
-            }
-            Self::Plasma(tables) => {
-                synthesize_plasma_row(tables, v, width, row_r, row_g, row_b, use_neon);
-            }
-            Self::Moire(tables) => {
-                synthesize_moire_row(tables, v, width, row_r, row_g, row_b, use_neon);
-            }
-            Self::Lava(tables) => {
-                synthesize_lava_row(tables, v, width, row_r, row_g, row_b, use_neon);
-            }
-            Self::Aquarium(tables) => {
-                synthesize_aquarium_row(tables, v, width, row_r, row_g, row_b, use_neon);
-            }
-            Self::Space(tables) => {
-                synthesize_space_row(tables, v, width, row_r, row_g, row_b, use_neon);
-            }
+            Self::Aurora(tables) => synthesize_aurora_row(tables, v, width, row, use_neon),
+            Self::Plasma(tables) => synthesize_plasma_row(tables, v, width, row, use_neon),
+            Self::Moire(tables) => synthesize_moire_row(tables, v, width, row, use_neon),
+            Self::Lava(tables) => synthesize_lava_row(tables, v, width, row, use_neon),
+            Self::Aquarium(tables) => synthesize_aquarium_row(tables, v, width, row, use_neon),
+            Self::Space(tables) => synthesize_space_row(tables, v, width, row, use_neon),
         }
     }
 }
@@ -2362,18 +2387,27 @@ fn sx_span_to_cols(min_sx: f32, max_sx: f32, width: usize, aspect: f32) -> std::
     if start >= end { 0..0 } else { start..end }
 }
 
-/// Populates Aurora Drift's hoisted column tables using NEON when enabled or portable scalar math.
+/// Populates Aurora Drift's hoisted column tables using NEON when enabled, finishing any tail in portable scalar math.
 fn populate_aurora_tables(tables: &mut AuroraTables, width: usize, t: f32, use_neon: bool) {
     #[cfg(all(
         target_arch = "aarch64",
         target_endian = "little",
         target_feature = "neon"
     ))]
-    if use_neon {
-        neon::populate_aurora_tables_neon(tables, width, t);
-        return;
-    }
-    let _ = use_neon;
+    let start_x = if use_neon {
+        neon::populate_aurora_tables_neon(tables, width, t)
+    } else {
+        0
+    };
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let start_x = {
+        let _ = use_neon;
+        0
+    };
     let width_f32 = width as f32;
     let t_070 = t * 0.70;
     let t_045 = t * 0.45;
@@ -2381,7 +2415,7 @@ fn populate_aurora_tables(tables: &mut AuroraTables, width: usize, t: f32, use_n
     let t_035 = t * 0.35;
     let t_040 = t * 0.40;
     let t_030 = t * 0.30;
-    for x in 0..width {
+    for x in start_x..width {
         let u = (x as f32 + 0.5) / width_f32;
         tables.w1[x] = 0.50 + 0.24 * fast_sin(u * 4.8 + t_070) + 0.12 * fast_sin(u * 9.2 - t_045);
         tables.w2[x] =
@@ -2391,22 +2425,31 @@ fn populate_aurora_tables(tables: &mut AuroraTables, width: usize, t: f32, use_n
     }
 }
 
-/// Populates Liquid Plasma's hoisted column tables using NEON when enabled or portable scalar math.
+/// Populates Liquid Plasma's hoisted column tables using NEON when enabled, finishing any tail in portable scalar math.
 fn populate_plasma_tables(tables: &mut PlasmaTables, width: usize, t: f32, use_neon: bool) {
     #[cfg(all(
         target_arch = "aarch64",
         target_endian = "little",
         target_feature = "neon"
     ))]
-    if use_neon {
-        neon::populate_plasma_tables_neon(tables, width, t);
-        return;
-    }
-    let _ = use_neon;
+    let start_x = if use_neon {
+        neon::populate_plasma_tables_neon(tables, width, t)
+    } else {
+        0
+    };
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let start_x = {
+        let _ = use_neon;
+        0
+    };
     let width_f32 = width as f32;
     let t_065 = t * 0.65;
     let t_030 = t * 0.30;
-    for x in 0..width {
+    for x in start_x..width {
         let ax = ((x as f32 + 0.5) / width_f32) * WIDE_BAR_ASPECT;
         tables.p1[x] = fast_sin(ax * 1.15 + t_065);
         tables.p2_x[x] = 0.7 * fast_sin(ax * 0.60 + t_030);
@@ -2416,14 +2459,12 @@ fn populate_plasma_tables(tables: &mut PlasmaTables, width: usize, t: f32, use_n
     }
 }
 
-/// Synthesizes one row of Aurora Drift pixels via NEON or portable scalar math.
+/// Synthesizes one row of Aurora Drift pixels via NEON and finishes any remaining columns in portable scalar math.
 fn synthesize_aurora_row(
     tables: &AuroraTables,
     v: f32,
     width: usize,
-    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    row: &mut RgbRow,
     use_neon: bool,
 ) {
     #[cfg(all(
@@ -2431,12 +2472,21 @@ fn synthesize_aurora_row(
         target_endian = "little",
         target_feature = "neon"
     ))]
-    if use_neon {
-        neon::synthesize_aurora_row_neon(tables, v, width, row_r, row_g, row_b);
-        return;
-    }
-    let _ = use_neon;
-    for x in 0..width {
+    let start_x = if use_neon {
+        neon::synthesize_aurora_row_neon(tables, v, width, row)
+    } else {
+        0
+    };
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let start_x = {
+        let _ = use_neon;
+        0
+    };
+    for x in start_x..width {
         let d1 = v - tables.w1[x];
         let d2 = v - tables.w2[x];
         let d3 = v - tables.w3[x];
@@ -2444,20 +2494,18 @@ fn synthesize_aurora_row(
         let g2 = 1.0 / (1.0 + 24.0 * d2 * d2);
         let g3 = 1.0 / (1.0 + 32.0 * d3 * d3);
         let shimmer = tables.shimmer[x];
-        row_r[x] = 0.04 + 0.10 * g1 + 0.36 * g2 * shimmer + 0.42 * g3 * (1.0 - 0.4 * shimmer);
-        row_g[x] = 0.06 + 0.58 * g1 + 0.34 * g2 + 0.14 * g3;
-        row_b[x] = 0.11 + 0.42 * g1 + 0.56 * g2 + 0.48 * g3;
+        row.r[x] = 0.04 + 0.10 * g1 + 0.36 * g2 * shimmer + 0.42 * g3 * (1.0 - 0.4 * shimmer);
+        row.g[x] = 0.06 + 0.58 * g1 + 0.34 * g2 + 0.14 * g3;
+        row.b[x] = 0.11 + 0.42 * g1 + 0.56 * g2 + 0.48 * g3;
     }
 }
 
-/// Synthesizes one row of Liquid Plasma pixels via NEON or portable scalar math.
+/// Synthesizes one row of Liquid Plasma pixels via NEON and finishes any remaining columns in portable scalar math.
 fn synthesize_plasma_row(
     tables: &PlasmaTables,
     v: f32,
     width: usize,
-    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    row: &mut RgbRow,
     use_neon: bool,
 ) {
     #[cfg(all(
@@ -2465,36 +2513,43 @@ fn synthesize_plasma_row(
         target_endian = "little",
         target_feature = "neon"
     ))]
-    if use_neon {
-        neon::synthesize_plasma_row_neon(tables, v, width, row_r, row_g, row_b);
-        return;
-    }
-    let _ = use_neon;
+    let start_x = if use_neon {
+        neon::synthesize_plasma_row_neon(tables, v, width, row)
+    } else {
+        0
+    };
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let start_x = {
+        let _ = use_neon;
+        0
+    };
     let p2_v = v * 3.2 - tables.t_052;
     let v_180 = v * 1.80;
     let dy = v * 2.20 - 1.10;
     let dy_sq = dy * dy;
-    for x in 0..width {
+    for x in start_x..width {
         let p1 = tables.p1[x];
         let p2 = fast_sin(p2_v + tables.p2_x[x]);
         let p3 = fast_sin((tables.ax_080[x] + v_180) + tables.t_042);
         let p4 = fast_sin((tables.dx_sq[x] + dy_sq).sqrt() * 2.40 - tables.t_060);
         let field = (p1 + p2 + p3 + p4) * 0.25;
         let angle = field * PI;
-        row_r[x] = 0.26 + 0.26 * fast_sin(angle + 0.40);
-        row_g[x] = 0.28 + 0.26 * fast_sin(angle + 2.35);
-        row_b[x] = 0.42 + 0.30 * fast_sin(angle + 4.10);
+        row.r[x] = 0.26 + 0.26 * fast_sin(angle + 0.40);
+        row.g[x] = 0.28 + 0.26 * fast_sin(angle + 2.35);
+        row.b[x] = 0.42 + 0.30 * fast_sin(angle + 4.10);
     }
 }
 
-/// Synthesizes one row of Breathing Moiré pixels via NEON or portable scalar math.
+/// Synthesizes one row of Breathing Moiré pixels via NEON and finishes any remaining columns in portable scalar math.
 fn synthesize_moire_row(
     tables: &MoireTables,
     v: f32,
     width: usize,
-    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    row: &mut RgbRow,
     use_neon: bool,
 ) {
     #[cfg(all(
@@ -2502,18 +2557,27 @@ fn synthesize_moire_row(
         target_endian = "little",
         target_feature = "neon"
     ))]
-    if use_neon {
-        neon::synthesize_moire_row_neon(tables, v, width, row_r, row_g, row_b);
-        return;
-    }
-    let _ = use_neon;
+    let start_x = if use_neon {
+        neon::synthesize_moire_row_neon(tables, v, width, row)
+    } else {
+        0
+    };
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let start_x = {
+        let _ = use_neon;
+        0
+    };
     let dy1 = (v - tables.cy1) * 1.6;
     let dy1_sq = dy1 * dy1;
     let dy2 = (v - tables.cy2) * 1.6;
     let dy2_sq = dy2 * dy2;
     let v_35 = v * 3.5;
     let breath = tables.breath;
-    for x in 0..width {
+    for x in start_x..width {
         let d1 = (tables.dx1_sq[x] + dy1_sq).sqrt();
         let d2 = (tables.dx2_sq[x] + dy2_sq).sqrt();
         let r1 = fast_sin(d1 * 11.0 * breath - tables.t_085);
@@ -2523,20 +2587,18 @@ fn synthesize_moire_row(
             * fast_sin((ax_35 - v_35) * breath - tables.t_035);
         let moire = 0.5 + 0.5 * (0.45 * r1 * r2 + 0.35 * ((r1 + r2) * 0.5) + 0.20 * lat);
         let glow = moire * moire;
-        row_r[x] = 0.06 + 0.22 * moire + 0.24 * glow;
-        row_g[x] = 0.10 + 0.40 * moire + 0.28 * glow;
-        row_b[x] = 0.18 + 0.46 * moire + 0.26 * glow;
+        row.r[x] = 0.06 + 0.22 * moire + 0.24 * glow;
+        row.g[x] = 0.10 + 0.40 * moire + 0.28 * glow;
+        row.b[x] = 0.18 + 0.46 * moire + 0.26 * glow;
     }
 }
 
-/// Synthesizes one row of Lava Flow pixels via NEON or portable scalar math.
+/// Synthesizes one row of Lava Flow pixels via NEON and finishes any remaining columns in portable scalar math.
 fn synthesize_lava_row(
     tables: &LavaTables,
     v: f32,
     width: usize,
-    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    row: &mut RgbRow,
     use_neon: bool,
 ) {
     #[cfg(all(
@@ -2544,11 +2606,20 @@ fn synthesize_lava_row(
         target_endian = "little",
         target_feature = "neon"
     ))]
-    if use_neon {
-        neon::synthesize_lava_row_neon(tables, v, width, row_r, row_g, row_b);
-        return;
-    }
-    let _ = use_neon;
+    let start_x = if use_neon {
+        neon::synthesize_lava_row_neon(tables, v, width, row)
+    } else {
+        0
+    };
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let start_x = {
+        let _ = use_neon;
+        0
+    };
     let dy0 = v - tables.b0y;
     let dy1 = v - tables.b1y;
     let dy2 = v - tables.b2y;
@@ -2557,7 +2628,7 @@ fn synthesize_lava_row(
     let dy1_sq = dy1 * dy1;
     let dy2_sq = dy2 * dy2;
     let dy3_sq = dy3 * dy3;
-    for x in 0..width {
+    for x in start_x..width {
         let f0 = 0.13 / ((tables.dx0_sq[x] + dy0_sq) + 0.045);
         let f1 = 0.15 / ((tables.dx1_sq[x] + dy1_sq) + 0.045);
         let f2 = 0.14 / ((tables.dx2_sq[x] + dy2_sq) + 0.045);
@@ -2565,9 +2636,9 @@ fn synthesize_lava_row(
         let field = f0 + f1 + f2 + f3;
         let heat = ((field - 0.55) * 0.58).clamp(0.0, 1.0);
         let core = ((field - 1.55) * 0.75).clamp(0.0, 1.0);
-        row_r[x] = 0.08 + 0.68 * heat + 0.22 * core;
-        row_g[x] = 0.04 + 0.22 * heat * heat + 0.52 * core;
-        row_b[x] = 0.12 + 0.28 * heat * (1.0 - 0.65 * core) + 0.14 * core;
+        row.r[x] = 0.08 + 0.68 * heat + 0.22 * core;
+        row.g[x] = 0.04 + 0.22 * heat * heat + 0.52 * core;
+        row.b[x] = 0.12 + 0.28 * heat * (1.0 - 0.65 * core) + 0.14 * core;
     }
 }
 
@@ -2576,9 +2647,7 @@ fn synthesize_aquarium_row(
     tables: &AquariumTables,
     v: f32,
     width: usize,
-    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    row: &mut RgbRow,
     use_neon: bool,
 ) {
     let depth = v.clamp(0.0, 1.0);
@@ -2590,35 +2659,32 @@ fn synthesize_aquarium_row(
         target_endian = "little",
         target_feature = "neon"
     ))]
-    let ran_neon = if use_neon {
+    let start_x = if use_neon {
         neon::synthesize_aquarium_water_row_neon(
             tables,
             depth,
             base_water,
             surface_fade,
             width,
-            row_r,
-            row_g,
-            row_b,
-        );
-        true
+            row,
+        )
     } else {
-        false
+        0
     };
     #[cfg(not(all(
         target_arch = "aarch64",
         target_endian = "little",
         target_feature = "neon"
     )))]
-    let ran_neon = {
+    let start_x = {
         let _ = use_neon;
-        false
+        0
     };
 
-    if !ran_neon {
+    if start_x < width {
         let depth_24 = depth * 2.4;
         let depth_18 = depth * 1.8;
-        for x in 0..width {
+        for x in start_x..width {
             let caustic_a = fast_sin(tables.caustic_a_base[x] + depth_24);
             let caustic_b = fast_sin(tables.caustic_b_base[x] - depth_18);
             let c = 0.5 + 0.5 * caustic_a * caustic_b;
@@ -2628,9 +2694,9 @@ fn synthesize_aquarium_row(
                 (0.14, 0.42, 0.48),
                 caustic_ridge * surface_fade * 0.85,
             );
-            row_r[x] = rgb.0;
-            row_g[x] = rgb.1;
-            row_b[x] = rgb.2;
+            row.r[x] = rgb.0;
+            row.g[x] = rgb.1;
+            row.b[x] = rgb.2;
         }
     }
 
@@ -2643,10 +2709,10 @@ fn synthesize_aquarium_row(
                 let sand_blend = smoothstep(sand_line, sand_line + 0.06, v);
                 let ripple = 0.5 + 0.5 * fast_sin(tables.sx[x] * 3.8 + v_10);
                 let sand_rgb = (0.16 + 0.05 * ripple, 0.18 + 0.04 * ripple, 0.14);
-                let rgb = lerp_rgb((row_r[x], row_g[x], row_b[x]), sand_rgb, sand_blend);
-                row_r[x] = rgb.0;
-                row_g[x] = rgb.1;
-                row_b[x] = rgb.2;
+                let rgb = lerp_rgb((row.r[x], row.g[x], row.b[x]), sand_rgb, sand_blend);
+                row.r[x] = rgb.0;
+                row.g[x] = rgb.1;
+                row.b[x] = rgb.2;
             }
         }
     }
@@ -2677,10 +2743,10 @@ fn synthesize_aquarium_row(
                     let dist = (tables.sx[x] - center_x).abs();
                     if dist < max_dist {
                         let coverage = 1.0 - smoothstep(blade_w * 0.45, max_dist, dist);
-                        let rgb = lerp_rgb((row_r[x], row_g[x], row_b[x]), frond, coverage * 0.85);
-                        row_r[x] = rgb.0;
-                        row_g[x] = rgb.1;
-                        row_b[x] = rgb.2;
+                        let rgb = lerp_rgb((row.r[x], row.g[x], row.b[x]), frond, coverage * 0.85);
+                        row.r[x] = rgb.0;
+                        row.g[x] = rgb.1;
+                        row.b[x] = rgb.2;
                     }
                 }
             }
@@ -2710,23 +2776,23 @@ fn synthesize_aquarium_row(
                 let body_d = (lx / 0.105) * (lx / 0.105) + ly_norm_sq;
                 if body_d < 1.35 {
                     let mask = (1.0 - smoothstep(0.55, 1.35, body_d)) * minnow.alpha;
-                    let rgb = lerp_rgb((row_r[x], row_g[x], row_b[x]), shimmer, mask * 0.92);
-                    row_r[x] = rgb.0;
-                    row_g[x] = rgb.1;
-                    row_b[x] = rgb.2;
+                    let rgb = lerp_rgb((row.r[x], row.g[x], row.b[x]), shimmer, mask * 0.92);
+                    row.r[x] = rgb.0;
+                    row.g[x] = rgb.1;
+                    row.b[x] = rgb.2;
                 } else if (-0.175..-0.075).contains(&lx) {
                     let tail_half = 0.015 + (-0.075 - lx) * 0.55;
                     let td = ly.abs();
                     if td < tail_half {
                         let tail_mask = (1.0 - td / tail_half) * minnow.alpha * 0.75;
                         let rgb = lerp_rgb(
-                            (row_r[x], row_g[x], row_b[x]),
+                            (row.r[x], row.g[x], row.b[x]),
                             (0.50, 0.86, 0.96),
                             tail_mask,
                         );
-                        row_r[x] = rgb.0;
-                        row_g[x] = rgb.1;
-                        row_b[x] = rgb.2;
+                        row.r[x] = rgb.0;
+                        row.g[x] = rgb.1;
+                        row.b[x] = rgb.2;
                     }
                 }
             }
@@ -2755,7 +2821,7 @@ fn synthesize_aquarium_row(
             if lx.abs() > max_dx {
                 continue;
             }
-            let mut rgb = (row_r[x], row_g[x], row_b[x]);
+            let mut rgb = (row.r[x], row.g[x], row.b[x]);
 
             if lx >= tail_end && lx <= tail_start {
                 let tail_t = (tail_start - lx) / (tail_start - tail_end);
@@ -2783,18 +2849,18 @@ fn synthesize_aquarium_row(
                 rgb = lerp_rgb(rgb, color, mask);
             }
 
-            row_r[x] = rgb.0;
-            row_g[x] = rgb.1;
-            row_b[x] = rgb.2;
+            row.r[x] = rgb.0;
+            row.g[x] = rgb.1;
+            row.b[x] = rgb.2;
         }
     }
 
     for bubble in &frame.bubbles {
-        blend_aquarium_bubble_row(tables, v, width, bubble, row_r, row_g, row_b);
+        blend_aquarium_bubble_row(tables, v, width, bubble, row);
     }
     if frame.burst_active {
         for bubble in &frame.burst_bubbles {
-            blend_aquarium_bubble_row(tables, v, width, bubble, row_r, row_g, row_b);
+            blend_aquarium_bubble_row(tables, v, width, bubble, row);
         }
     }
 }
@@ -2806,9 +2872,7 @@ fn blend_aquarium_bubble_row(
     v: f32,
     width: usize,
     bubble: &AquariumBubble,
-    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    row: &mut RgbRow,
 ) {
     if bubble.alpha <= 0.01 {
         return;
@@ -2825,10 +2889,10 @@ fn blend_aquarium_bubble_row(
         tables.frame.aspect,
     );
     for x in cols {
-        let rgb = blend_aquarium_bubble((row_r[x], row_g[x], row_b[x]), tables.sx[x], v, bubble);
-        row_r[x] = rgb.0;
-        row_g[x] = rgb.1;
-        row_b[x] = rgb.2;
+        let rgb = blend_aquarium_bubble((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, bubble);
+        row.r[x] = rgb.0;
+        row.g[x] = rgb.1;
+        row.b[x] = rgb.2;
     }
 }
 
@@ -2837,9 +2901,7 @@ fn synthesize_space_row(
     tables: &SpaceTables,
     v: f32,
     width: usize,
-    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    row: &mut RgbRow,
     use_neon: bool,
 ) {
     let frame = &tables.frame;
@@ -2850,26 +2912,25 @@ fn synthesize_space_row(
         target_endian = "little",
         target_feature = "neon"
     ))]
-    let ran_neon = if use_neon {
-        neon::synthesize_space_nebula_row_neon(tables, v, neb_a_cos_v, width, row_r, row_g, row_b);
-        true
+    let start_x = if use_neon {
+        neon::synthesize_space_nebula_row_neon(tables, v, neb_a_cos_v, width, row)
     } else {
-        false
+        0
     };
     #[cfg(not(all(
         target_arch = "aarch64",
         target_endian = "little",
         target_feature = "neon"
     )))]
-    let ran_neon = {
+    let start_x = {
         let _ = use_neon;
-        false
+        0
     };
 
-    if !ran_neon {
+    if start_x < width {
         let v_19 = v * 1.9;
         let v_22 = v * 2.2;
-        for x in 0..width {
+        for x in start_x..width {
             let mut rgb = (0.018, 0.022, 0.058);
             let warp = 0.55 * fast_sin(tables.warp_base[x] + v_19);
             let neb_a = 0.5 + 0.5 * fast_sin(tables.neb_a_base[x] + warp) * neb_a_cos_v;
@@ -2879,9 +2940,9 @@ fn synthesize_space_row(
             rgb = add_rgb(rgb, (0.26, 0.08, 0.36), cloud_a * 0.62);
             rgb = add_rgb(rgb, (0.05, 0.22, 0.42), cloud_b * 0.64);
             rgb = add_rgb(rgb, (0.22, 0.10, 0.20), cloud_a * cloud_b * 0.45);
-            row_r[x] = rgb.0;
-            row_g[x] = rgb.1;
-            row_b[x] = rgb.2;
+            row.r[x] = rgb.0;
+            row.g[x] = rgb.1;
+            row.b[x] = rgb.2;
         }
     }
 
@@ -2903,10 +2964,10 @@ fn synthesize_space_row(
                 let glow = 1.0 / (1.0 + 3.8 * norm_d2);
                 let core = 1.0 - smoothstep(0.0, 0.75, norm_d2);
                 let weight = (0.48 * glow + 0.65 * core) * star.brightness;
-                let rgb = add_rgb((row_r[x], row_g[x], row_b[x]), star.rgb, weight);
-                row_r[x] = rgb.0;
-                row_g[x] = rgb.1;
-                row_b[x] = rgb.2;
+                let rgb = add_rgb((row.r[x], row.g[x], row.b[x]), star.rgb, weight);
+                row.r[x] = rgb.0;
+                row.g[x] = rgb.1;
+                row.b[x] = rgb.2;
             }
         }
     }
@@ -2938,17 +2999,16 @@ fn synthesize_space_row(
                     (0.16 + 0.72 * lit) * crater,
                     (0.24 + 0.70 * lit) * crater,
                 );
-                let rgb = lerp_rgb((row_r[x], row_g[x], row_b[x]), moon_rgb, mask);
-                row_r[x] = rgb.0;
-                row_g[x] = rgb.1;
-                row_b[x] = rgb.2;
+                let rgb = lerp_rgb((row.r[x], row.g[x], row.b[x]), moon_rgb, mask);
+                row.r[x] = rgb.0;
+                row.g[x] = rgb.1;
+                row.b[x] = rgb.2;
             }
         }
     }
 
     let pdy = v - frame.planet_y;
     if pdy.abs() < SPACE_PLANET_BOUND_Y {
-        let planet_r = 0.255;
         let pdy_sq = pdy * pdy;
         let cols = sx_span_to_cols(
             frame.planet_x - SPACE_PLANET_BOUND_X,
@@ -2961,7 +3021,7 @@ fn synthesize_space_row(
             if pdx.abs() >= SPACE_PLANET_BOUND_X {
                 continue;
             }
-            let mut rgb = (row_r[x], row_g[x], row_b[x]);
+            let mut rgb = (row.r[x], row.g[x], row.b[x]);
             let tilt_x = pdx * 0.94 + pdy * 0.34;
             let tilt_y = -pdx * 0.34 + pdy * 0.94;
             let ring_norm =
@@ -2986,11 +3046,12 @@ fn synthesize_space_row(
             }
 
             let pd2 = pdx * pdx + pdy_sq;
-            if pd2 < (planet_r * 1.2) * (planet_r * 1.2) {
+            if pd2 < (SPACE_PLANET_RADIUS * 1.2) * (SPACE_PLANET_RADIUS * 1.2) {
                 let dist = pd2.sqrt();
-                let mask = 1.0 - smoothstep(planet_r * 0.84, planet_r * 1.12, dist);
-                let nx = pdx / planet_r;
-                let ny = pdy / planet_r;
+                let mask =
+                    1.0 - smoothstep(SPACE_PLANET_RADIUS * 0.84, SPACE_PLANET_RADIUS * 1.12, dist);
+                let nx = pdx / SPACE_PLANET_RADIUS;
+                let ny = pdy / SPACE_PLANET_RADIUS;
                 let bands = 0.5 + 0.5 * fast_sin(tilt_y * 22.0 + 0.6 * fast_sin(tilt_x * 6.0));
                 let lit = smoothstep(-0.55, 0.85, -nx * 0.76 - ny * 0.42);
                 let base_planet = lerp_rgb((0.68, 0.38, 0.24), (0.94, 0.76, 0.52), bands);
@@ -3009,9 +3070,9 @@ fn synthesize_space_row(
                 rgb = lerp_rgb(rgb, ring_rgb, ring_alpha * 0.88);
             }
 
-            row_r[x] = rgb.0;
-            row_g[x] = rgb.1;
-            row_b[x] = rgb.2;
+            row.r[x] = rgb.0;
+            row.g[x] = rgb.1;
+            row.b[x] = rgb.2;
         }
     }
 
@@ -3027,7 +3088,7 @@ fn synthesize_space_row(
             let rel_x = tables.sx[x] - frame.comet.head_x;
             let along = -(rel_x * frame.comet.dir_x + rel_y * frame.comet.dir_y);
             let perp = (-rel_x * frame.comet.dir_y + rel_y * frame.comet.dir_x).abs();
-            let mut rgb = (row_r[x], row_g[x], row_b[x]);
+            let mut rgb = (row.r[x], row.g[x], row.b[x]);
 
             let head_d2 = rel_x * rel_x + rel_y * rel_y;
             if head_d2 < SPACE_COMET_HEAD_CUTOFF * SPACE_COMET_HEAD_CUTOFF {
@@ -3047,38 +3108,39 @@ fn synthesize_space_row(
                     rgb = add_rgb(rgb, frame.comet.tint, tail_weight);
                 }
             }
-            row_r[x] = rgb.0;
-            row_g[x] = rgb.1;
-            row_b[x] = rgb.2;
+            row.r[x] = rgb.0;
+            row.g[x] = rgb.1;
+            row.b[x] = rgb.2;
         }
     }
 }
 
 /// Packs one float RGB row into RGBA8 (`bgra == false`) or BGRA8 (`bgra == true`) bytes.
-fn pack_rgb_row_u8(
-    row_r: &[f32; MAX_AMBIENT_WIDTH],
-    row_g: &[f32; MAX_AMBIENT_WIDTH],
-    row_b: &[f32; MAX_AMBIENT_WIDTH],
-    width: usize,
-    out_row: &mut [u8],
-    bgra: bool,
-    use_neon: bool,
-) {
+fn pack_rgb_row_u8(row: &RgbRow, width: usize, out_row: &mut [u8], bgra: bool, use_neon: bool) {
     #[cfg(all(
         target_arch = "aarch64",
         target_endian = "little",
         target_feature = "neon"
     ))]
-    if use_neon {
-        neon::pack_rgb_row_u8_neon(row_r, row_g, row_b, width, out_row, bgra);
-        return;
-    }
-    let _ = use_neon;
-    for x in 0..width {
+    let start_x = if use_neon {
+        neon::pack_rgb_row_u8_neon(row, width, out_row, bgra)
+    } else {
+        0
+    };
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let start_x = {
+        let _ = use_neon;
+        0
+    };
+    for x in start_x..width {
         let off = x * BYTES_PER_PIXEL;
-        let r = channel_to_u8(row_r[x]);
-        let g = channel_to_u8(row_g[x]);
-        let b = channel_to_u8(row_b[x]);
+        let r = channel_to_u8(row.r[x]);
+        let g = channel_to_u8(row.g[x]);
+        let b = channel_to_u8(row.b[x]);
         if bgra {
             out_row[off] = b;
             out_row[off + 1] = g;
@@ -3101,32 +3163,27 @@ fn nv12_channel_to_u8(value: f32) -> u8 {
 }
 
 /// Converts one `2x2` RGB pixel pair into four Y bytes and one interleaved `[Cb, Cr]` pair using exact GPUI matrix inversion.
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn pack_nv12_pair_scalar(
-    row0_r: &[f32; MAX_AMBIENT_WIDTH],
-    row0_g: &[f32; MAX_AMBIENT_WIDTH],
-    row0_b: &[f32; MAX_AMBIENT_WIDTH],
-    row1_r: &[f32; MAX_AMBIENT_WIDTH],
-    row1_g: &[f32; MAX_AMBIENT_WIDTH],
-    row1_b: &[f32; MAX_AMBIENT_WIDTH],
+    row0: &RgbRow,
+    row1: &RgbRow,
     x: usize,
     y0_row: &mut [u8],
     y1_row: &mut [u8],
     cbcr_row: &mut [u8],
 ) {
-    let r00 = row0_r[x].clamp(0.0, 1.0);
-    let g00 = row0_g[x].clamp(0.0, 1.0);
-    let b00 = row0_b[x].clamp(0.0, 1.0);
-    let r01 = row0_r[x + 1].clamp(0.0, 1.0);
-    let g01 = row0_g[x + 1].clamp(0.0, 1.0);
-    let b01 = row0_b[x + 1].clamp(0.0, 1.0);
-    let r10 = row1_r[x].clamp(0.0, 1.0);
-    let g10 = row1_g[x].clamp(0.0, 1.0);
-    let b10 = row1_b[x].clamp(0.0, 1.0);
-    let r11 = row1_r[x + 1].clamp(0.0, 1.0);
-    let g11 = row1_g[x + 1].clamp(0.0, 1.0);
-    let b11 = row1_b[x + 1].clamp(0.0, 1.0);
+    let r00 = row0.r[x].clamp(0.0, 1.0);
+    let g00 = row0.g[x].clamp(0.0, 1.0);
+    let b00 = row0.b[x].clamp(0.0, 1.0);
+    let r01 = row0.r[x + 1].clamp(0.0, 1.0);
+    let g01 = row0.g[x + 1].clamp(0.0, 1.0);
+    let b01 = row0.b[x + 1].clamp(0.0, 1.0);
+    let r10 = row1.r[x].clamp(0.0, 1.0);
+    let g10 = row1.g[x].clamp(0.0, 1.0);
+    let b10 = row1.b[x].clamp(0.0, 1.0);
+    let r11 = row1.r[x + 1].clamp(0.0, 1.0);
+    let g11 = row1.g[x + 1].clamp(0.0, 1.0);
+    let b11 = row1.b[x + 1].clamp(0.0, 1.0);
 
     y0_row[x] = nv12_channel_to_u8((NV12_Y_R * r00 + NV12_Y_G * g00) + NV12_Y_B * b00);
     y0_row[x + 1] = nv12_channel_to_u8((NV12_Y_R * r01 + NV12_Y_G * g01) + NV12_Y_B * b01);
@@ -3144,14 +3201,9 @@ fn pack_nv12_pair_scalar(
 }
 
 /// Converts a pair of synthesized RGB float rows into full-range `420f` Y and interleaved CbCr rows.
-#[allow(clippy::too_many_arguments)]
 fn pack_nv12_row_pair(
-    row0_r: &[f32; MAX_AMBIENT_WIDTH],
-    row0_g: &[f32; MAX_AMBIENT_WIDTH],
-    row0_b: &[f32; MAX_AMBIENT_WIDTH],
-    row1_r: &[f32; MAX_AMBIENT_WIDTH],
-    row1_g: &[f32; MAX_AMBIENT_WIDTH],
-    row1_b: &[f32; MAX_AMBIENT_WIDTH],
+    row0: &RgbRow,
+    row1: &RgbRow,
     width: usize,
     y0_row: &mut [u8],
     y1_row: &mut [u8],
@@ -3163,18 +3215,22 @@ fn pack_nv12_row_pair(
         target_endian = "little",
         target_feature = "neon"
     ))]
-    if use_neon {
-        neon::pack_nv12_row_pair_neon(
-            row0_r, row0_g, row0_b, row1_r, row1_g, row1_b, width, y0_row, y1_row, cbcr_row,
-        );
-        return;
-    }
-    let _ = use_neon;
-    let mut x = 0usize;
+    let mut x = if use_neon {
+        neon::pack_nv12_row_pair_neon(row0, row1, width, y0_row, y1_row, cbcr_row)
+    } else {
+        0
+    };
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let mut x = {
+        let _ = use_neon;
+        0
+    };
     while x + 2 <= width {
-        pack_nv12_pair_scalar(
-            row0_r, row0_g, row0_b, row1_r, row1_g, row1_b, x, y0_row, y1_row, cbcr_row,
-        );
+        pack_nv12_pair_scalar(row0, row1, x, y0_row, y1_row, cbcr_row);
         x += 2;
     }
 }
@@ -3196,9 +3252,8 @@ mod neon {
         AquariumTables, AuroraTables, BYTES_PER_PIXEL, HALF_PI, INV_TAU, LavaTables,
         MAX_AMBIENT_WIDTH, MAX_CHANNEL_F32, MoireTables, NV12_CB_B, NV12_CB_G, NV12_CB_R,
         NV12_CHROMA_BIAS, NV12_CR_B, NV12_CR_G, NV12_CR_R, NV12_QUAD_AVERAGE, NV12_ROUND_HALF,
-        NV12_Y_B, NV12_Y_G, NV12_Y_R, OPAQUE_ALPHA, PI, PlasmaTables, SIN_B, SIN_C, SIN_P,
-        SpaceTables, TAU, WIDE_BAR_ASPECT, channel_to_u8, fast_cos, fast_sin,
-        pack_nv12_pair_scalar,
+        NV12_Y_B, NV12_Y_G, NV12_Y_R, OPAQUE_ALPHA, PI, PlasmaTables, RgbRow, SIN_B, SIN_C, SIN_P,
+        SpaceTables, TAU, WIDE_BAR_ASPECT,
     };
 
     /// Number of `f32` pixels evaluated simultaneously per ARM64 NEON `float32x4_t` vector.
@@ -3286,11 +3341,16 @@ mod neon {
         }
     }
 
-    /// Populates Aurora Drift's column tables 4 columns at a time using NEON `fast_sin_v4`/`fast_cos_v4`.
+    /// Populates Aurora Drift's column tables 4 columns at a time using NEON and returns the processed column count.
     ///
     /// # Safety
-    /// Internal `unsafe` pointer ops stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
-    pub(super) fn populate_aurora_tables_neon(tables: &mut AuroraTables, width: usize, t: f32) {
+    /// Entry `assert!` enforces `width <= MAX_AMBIENT_WIDTH`, keeping all raw `vst1q_f32` writes within `[f32; MAX_AMBIENT_WIDTH]`.
+    pub(super) fn populate_aurora_tables_neon(
+        tables: &mut AuroraTables,
+        width: usize,
+        t: f32,
+    ) -> usize {
+        assert!(width <= MAX_AMBIENT_WIDTH);
         let width_f32 = width as f32;
         let t_070 = t * 0.70;
         let t_045 = t * 0.45;
@@ -3357,23 +3417,19 @@ mod neon {
                 x += VEC_LANES;
             }
         }
-        while x < width {
-            let u = (x as f32 + 0.5) / width_f32;
-            tables.w1[x] =
-                0.50 + 0.24 * fast_sin(u * 4.8 + t_070) + 0.12 * fast_sin(u * 9.2 - t_045);
-            tables.w2[x] =
-                0.52 + 0.22 * fast_sin(u * 3.6 - t_055 + 1.9) + 0.10 * fast_cos(u * 7.5 + t_035);
-            tables.w3[x] = 0.48 + 0.20 * fast_cos(u * 5.4 + t_040 + 3.7);
-            tables.shimmer[x] = 0.5 + 0.5 * fast_sin(u * 3.0 + t_030);
-            x += 1;
-        }
+        x
     }
 
-    /// Populates Liquid Plasma's column tables 4 columns at a time using NEON `fast_sin_v4`.
+    /// Populates Liquid Plasma's column tables 4 columns at a time using NEON and returns the processed column count.
     ///
     /// # Safety
-    /// Internal `unsafe` pointer ops stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
-    pub(super) fn populate_plasma_tables_neon(tables: &mut PlasmaTables, width: usize, t: f32) {
+    /// Entry `assert!` enforces `width <= MAX_AMBIENT_WIDTH`, keeping all raw `vst1q_f32` writes within `[f32; MAX_AMBIENT_WIDTH]`.
+    pub(super) fn populate_plasma_tables_neon(
+        tables: &mut PlasmaTables,
+        width: usize,
+        t: f32,
+    ) -> usize {
+        assert!(width <= MAX_AMBIENT_WIDTH);
         let width_f32 = width as f32;
         let t_065 = t * 0.65;
         let t_030 = t * 0.30;
@@ -3407,29 +3463,20 @@ mod neon {
                 x += VEC_LANES;
             }
         }
-        while x < width {
-            let ax = ((x as f32 + 0.5) / width_f32) * WIDE_BAR_ASPECT;
-            tables.p1[x] = fast_sin(ax * 1.15 + t_065);
-            tables.p2_x[x] = 0.7 * fast_sin(ax * 0.60 + t_030);
-            tables.ax_080[x] = ax * 0.80;
-            let dx = ax - 2.25;
-            tables.dx_sq[x] = dx * dx;
-            x += 1;
-        }
+        x
     }
 
-    /// Synthesizes one row of Aurora Drift pixels 4 wide in ARM64 NEON with 0-ULP scalar parity.
+    /// Synthesizes one row of Aurora Drift pixels 4 wide in ARM64 NEON and returns the processed column count.
     ///
     /// # Safety
-    /// Internal `unsafe` loads/stores stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    /// Entry `assert!` enforces `width <= MAX_AMBIENT_WIDTH`, keeping all raw NEON loads/stores in bounds.
     pub(super) fn synthesize_aurora_row_neon(
         tables: &AuroraTables,
         v: f32,
         width: usize,
-        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
-    ) {
+        row: &mut RgbRow,
+    ) -> usize {
+        assert!(width <= MAX_AMBIENT_WIDTH);
         let mut x = 0usize;
         unsafe {
             let vv = vdupq_n_f32(v);
@@ -3479,39 +3526,26 @@ mod neon {
                     vmulq_f32(c_048, g3),
                 );
 
-                vst1q_f32(row_r.as_mut_ptr().add(x), r);
-                vst1q_f32(row_g.as_mut_ptr().add(x), g);
-                vst1q_f32(row_b.as_mut_ptr().add(x), b);
+                vst1q_f32(row.r.as_mut_ptr().add(x), r);
+                vst1q_f32(row.g.as_mut_ptr().add(x), g);
+                vst1q_f32(row.b.as_mut_ptr().add(x), b);
                 x += VEC_LANES;
             }
         }
-        while x < width {
-            let d1 = v - tables.w1[x];
-            let d2 = v - tables.w2[x];
-            let d3 = v - tables.w3[x];
-            let g1 = 1.0 / (1.0 + 28.0 * d1 * d1);
-            let g2 = 1.0 / (1.0 + 24.0 * d2 * d2);
-            let g3 = 1.0 / (1.0 + 32.0 * d3 * d3);
-            let shimmer = tables.shimmer[x];
-            row_r[x] = 0.04 + 0.10 * g1 + 0.36 * g2 * shimmer + 0.42 * g3 * (1.0 - 0.4 * shimmer);
-            row_g[x] = 0.06 + 0.58 * g1 + 0.34 * g2 + 0.14 * g3;
-            row_b[x] = 0.11 + 0.42 * g1 + 0.56 * g2 + 0.48 * g3;
-            x += 1;
-        }
+        x
     }
 
-    /// Synthesizes one row of Liquid Plasma pixels 4 wide in ARM64 NEON with 0-ULP scalar parity.
+    /// Synthesizes one row of Liquid Plasma pixels 4 wide in ARM64 NEON and returns the processed column count.
     ///
     /// # Safety
-    /// Internal `unsafe` loads/stores stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    /// Entry `assert!` enforces `width <= MAX_AMBIENT_WIDTH`, keeping all raw NEON loads/stores in bounds.
     pub(super) fn synthesize_plasma_row_neon(
         tables: &PlasmaTables,
         v: f32,
         width: usize,
-        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
-    ) {
+        row: &mut RgbRow,
+    ) -> usize {
+        assert!(width <= MAX_AMBIENT_WIDTH);
         let p2_v = v * 3.2 - tables.t_052;
         let v_180 = v * 1.80;
         let dy = v * 2.20 - 1.10;
@@ -3560,38 +3594,26 @@ mod neon {
                     vmulq_f32(c_030, fast_sin_v4(vaddq_f32(angle, off_b))),
                 );
 
-                vst1q_f32(row_r.as_mut_ptr().add(x), r);
-                vst1q_f32(row_g.as_mut_ptr().add(x), g);
-                vst1q_f32(row_b.as_mut_ptr().add(x), b);
+                vst1q_f32(row.r.as_mut_ptr().add(x), r);
+                vst1q_f32(row.g.as_mut_ptr().add(x), g);
+                vst1q_f32(row.b.as_mut_ptr().add(x), b);
                 x += VEC_LANES;
             }
         }
-        while x < width {
-            let p1 = tables.p1[x];
-            let p2 = fast_sin(p2_v + tables.p2_x[x]);
-            let p3 = fast_sin((tables.ax_080[x] + v_180) + tables.t_042);
-            let p4 = fast_sin((tables.dx_sq[x] + dy_sq).sqrt() * 2.40 - tables.t_060);
-            let field = (p1 + p2 + p3 + p4) * 0.25;
-            let angle = field * PI;
-            row_r[x] = 0.26 + 0.26 * fast_sin(angle + 0.40);
-            row_g[x] = 0.28 + 0.26 * fast_sin(angle + 2.35);
-            row_b[x] = 0.42 + 0.30 * fast_sin(angle + 4.10);
-            x += 1;
-        }
+        x
     }
 
-    /// Synthesizes one row of Breathing Moiré pixels 4 wide in ARM64 NEON with 0-ULP scalar parity.
+    /// Synthesizes one row of Breathing Moiré pixels 4 wide in ARM64 NEON and returns the processed column count.
     ///
     /// # Safety
-    /// Internal `unsafe` loads/stores stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    /// Entry `assert!` enforces `width <= MAX_AMBIENT_WIDTH`, keeping all raw NEON loads/stores in bounds.
     pub(super) fn synthesize_moire_row_neon(
         tables: &MoireTables,
         v: f32,
         width: usize,
-        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
-    ) {
+        row: &mut RgbRow,
+    ) -> usize {
+        assert!(width <= MAX_AMBIENT_WIDTH);
         let dy1 = (v - tables.cy1) * 1.6;
         let dy1_sq = dy1 * dy1;
         let dy2 = (v - tables.cy2) * 1.6;
@@ -3663,41 +3685,26 @@ mod neon {
                     vmulq_f32(c_026, glow),
                 );
 
-                vst1q_f32(row_r.as_mut_ptr().add(x), r);
-                vst1q_f32(row_g.as_mut_ptr().add(x), g);
-                vst1q_f32(row_b.as_mut_ptr().add(x), b);
+                vst1q_f32(row.r.as_mut_ptr().add(x), r);
+                vst1q_f32(row.g.as_mut_ptr().add(x), g);
+                vst1q_f32(row.b.as_mut_ptr().add(x), b);
                 x += VEC_LANES;
             }
         }
-        while x < width {
-            let d1 = (tables.dx1_sq[x] + dy1_sq).sqrt();
-            let d2 = (tables.dx2_sq[x] + dy2_sq).sqrt();
-            let r1 = fast_sin(d1 * 11.0 * breath - tables.t_085);
-            let r2 = fast_sin(d2 * 11.0 * breath + tables.t_075);
-            let ax_35 = tables.ax_35[x];
-            let lat = fast_sin((ax_35 + v_35) * breath + tables.t_040)
-                * fast_sin((ax_35 - v_35) * breath - tables.t_035);
-            let moire = 0.5 + 0.5 * (0.45 * r1 * r2 + 0.35 * ((r1 + r2) * 0.5) + 0.20 * lat);
-            let glow = moire * moire;
-            row_r[x] = 0.06 + 0.22 * moire + 0.24 * glow;
-            row_g[x] = 0.10 + 0.40 * moire + 0.28 * glow;
-            row_b[x] = 0.18 + 0.46 * moire + 0.26 * glow;
-            x += 1;
-        }
+        x
     }
 
-    /// Synthesizes one row of Lava Flow pixels 4 wide in ARM64 NEON with 0-ULP scalar parity.
+    /// Synthesizes one row of Lava Flow pixels 4 wide in ARM64 NEON and returns the processed column count.
     ///
     /// # Safety
-    /// Internal `unsafe` loads/stores stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    /// Entry `assert!` enforces `width <= MAX_AMBIENT_WIDTH`, keeping all raw NEON loads/stores in bounds.
     pub(super) fn synthesize_lava_row_neon(
         tables: &LavaTables,
         v: f32,
         width: usize,
-        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
-    ) {
+        row: &mut RgbRow,
+    ) -> usize {
+        assert!(width <= MAX_AMBIENT_WIDTH);
         let dy0 = v - tables.b0y;
         let dy1 = v - tables.b1y;
         let dy2 = v - tables.b2y;
@@ -3784,42 +3791,28 @@ mod neon {
                     vmulq_f32(c_014, core),
                 );
 
-                vst1q_f32(row_r.as_mut_ptr().add(x), r);
-                vst1q_f32(row_g.as_mut_ptr().add(x), g);
-                vst1q_f32(row_b.as_mut_ptr().add(x), b);
+                vst1q_f32(row.r.as_mut_ptr().add(x), r);
+                vst1q_f32(row.g.as_mut_ptr().add(x), g);
+                vst1q_f32(row.b.as_mut_ptr().add(x), b);
                 x += VEC_LANES;
             }
         }
-        while x < width {
-            let f0 = 0.13 / ((tables.dx0_sq[x] + dy0_sq) + 0.045);
-            let f1 = 0.15 / ((tables.dx1_sq[x] + dy1_sq) + 0.045);
-            let f2 = 0.14 / ((tables.dx2_sq[x] + dy2_sq) + 0.045);
-            let f3 = 0.12 / ((tables.dx3_sq[x] + dy3_sq) + 0.045);
-            let field = f0 + f1 + f2 + f3;
-            let heat = ((field - 0.55) * 0.58).clamp(0.0, 1.0);
-            let core = ((field - 1.55) * 0.75).clamp(0.0, 1.0);
-            row_r[x] = 0.08 + 0.68 * heat + 0.22 * core;
-            row_g[x] = 0.04 + 0.22 * heat * heat + 0.52 * core;
-            row_b[x] = 0.12 + 0.28 * heat * (1.0 - 0.65 * core) + 0.14 * core;
-            x += 1;
-        }
+        x
     }
 
-    /// Synthesizes one row of Aquarium water + caustic ridges 4 wide in ARM64 NEON with 0-ULP scalar parity.
+    /// Synthesizes one row of Aquarium water + caustic ridges 4 wide in ARM64 NEON and returns the processed column count.
     ///
     /// # Safety
-    /// Internal `unsafe` loads/stores stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
-    #[allow(clippy::too_many_arguments)]
+    /// Entry `assert!` enforces `width <= MAX_AMBIENT_WIDTH`, keeping all raw NEON loads/stores in bounds.
     pub(super) fn synthesize_aquarium_water_row_neon(
         tables: &AquariumTables,
         depth: f32,
         base_water: (f32, f32, f32),
         surface_fade: f32,
         width: usize,
-        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
-    ) {
+        row: &mut RgbRow,
+    ) -> usize {
+        assert!(width <= MAX_AMBIENT_WIDTH);
         let depth_24 = depth * 2.4;
         let depth_18 = depth * 1.8;
 
@@ -3852,46 +3845,35 @@ mod neon {
                 let weight = vmaxq_f32(vmulq_f32(vmulq_f32(ridge, vfade), c_085), zero);
 
                 vst1q_f32(
-                    row_r.as_mut_ptr().add(x),
+                    row.r.as_mut_ptr().add(x),
                     vaddq_f32(base_r, vmulq_f32(glow_r, weight)),
                 );
                 vst1q_f32(
-                    row_g.as_mut_ptr().add(x),
+                    row.g.as_mut_ptr().add(x),
                     vaddq_f32(base_g, vmulq_f32(glow_g, weight)),
                 );
                 vst1q_f32(
-                    row_b.as_mut_ptr().add(x),
+                    row.b.as_mut_ptr().add(x),
                     vaddq_f32(base_b, vmulq_f32(glow_b, weight)),
                 );
                 x += VEC_LANES;
             }
         }
-        while x < width {
-            let ca = fast_sin(tables.caustic_a_base[x] + depth_24);
-            let cb = fast_sin(tables.caustic_b_base[x] - depth_18);
-            let c = 0.5 + 0.5 * ca * cb;
-            let ridge = c * c * c;
-            let weight = (ridge * surface_fade * 0.85).max(0.0);
-            row_r[x] = base_water.0 + 0.14 * weight;
-            row_g[x] = base_water.1 + 0.42 * weight;
-            row_b[x] = base_water.2 + 0.48 * weight;
-            x += 1;
-        }
+        x
     }
 
-    /// Synthesizes one row of Space cosmic nebula background 4 wide in ARM64 NEON with 0-ULP scalar parity.
+    /// Synthesizes one row of Space cosmic nebula background 4 wide in ARM64 NEON and returns the processed column count.
     ///
     /// # Safety
-    /// Internal `unsafe` loads/stores stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    /// Entry `assert!` enforces `width <= MAX_AMBIENT_WIDTH`, keeping all raw NEON loads/stores in bounds.
     pub(super) fn synthesize_space_nebula_row_neon(
         tables: &SpaceTables,
         v: f32,
         neb_a_cos_v: f32,
         width: usize,
-        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
-        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
-    ) {
+        row: &mut RgbRow,
+    ) -> usize {
+        assert!(width <= MAX_AMBIENT_WIDTH);
         let v_19 = v * 1.9;
         let v_22 = v * 2.2;
 
@@ -3964,41 +3946,28 @@ mod neon {
                     vmulq_f32(ab_b, w_ab),
                 );
 
-                vst1q_f32(row_r.as_mut_ptr().add(x), r);
-                vst1q_f32(row_g.as_mut_ptr().add(x), g);
-                vst1q_f32(row_b.as_mut_ptr().add(x), b);
+                vst1q_f32(row.r.as_mut_ptr().add(x), r);
+                vst1q_f32(row.g.as_mut_ptr().add(x), g);
+                vst1q_f32(row.b.as_mut_ptr().add(x), b);
                 x += VEC_LANES;
             }
         }
-        while x < width {
-            let warp = 0.55 * fast_sin(tables.warp_base[x] + v_19);
-            let neb_a = 0.5 + 0.5 * fast_sin(tables.neb_a_base[x] + warp) * neb_a_cos_v;
-            let neb_b = 0.5 + 0.5 * fast_cos(tables.neb_b_base[x] - v_22) * tables.neb_b_sin[x];
-            let cloud_a = neb_a * neb_a;
-            let cloud_b = neb_b * neb_b;
-            let w_a = (cloud_a * 0.62).max(0.0);
-            let w_b = (cloud_b * 0.64).max(0.0);
-            let w_ab = (cloud_a * cloud_b * 0.45).max(0.0);
-            row_r[x] = 0.018 + 0.26 * w_a + 0.05 * w_b + 0.22 * w_ab;
-            row_g[x] = 0.022 + 0.08 * w_a + 0.22 * w_b + 0.10 * w_ab;
-            row_b[x] = 0.058 + 0.36 * w_a + 0.42 * w_b + 0.20 * w_ab;
-            x += 1;
-        }
+        x
     }
 
-    /// Packs one float RGB row directly into RGBA8 or BGRA8 bytes using single-pass `vst4_u8` stores.
+    /// Packs one float RGB row directly into RGBA8 or BGRA8 bytes via `vst4_u8` and returns the processed pixel count.
     ///
     /// # Safety
-    /// Internal `unsafe` loads stay within `0..width <= MAX_AMBIENT_WIDTH`, and `vst4_u8` writes
-    /// `32` bytes per `8` pixels strictly within `out_row.len() >= width * 4`.
+    /// Entry `assert!`s enforce `width <= MAX_AMBIENT_WIDTH` and `out_row.len() >= width * BYTES_PER_PIXEL`,
+    /// keeping every `vld1q_f32` load and `32`-byte `vst4_u8` store strictly in bounds.
     pub(super) fn pack_rgb_row_u8_neon(
-        row_r: &[f32; MAX_AMBIENT_WIDTH],
-        row_g: &[f32; MAX_AMBIENT_WIDTH],
-        row_b: &[f32; MAX_AMBIENT_WIDTH],
+        row: &RgbRow,
         width: usize,
         out_row: &mut [u8],
         bgra: bool,
-    ) {
+    ) -> usize {
+        assert!(width <= MAX_AMBIENT_WIDTH);
+        assert!(out_row.len() >= width * BYTES_PER_PIXEL);
         let mut x = 0usize;
         unsafe {
             let zero = vdupq_n_f32(0.0);
@@ -4018,9 +3987,9 @@ mod neon {
             };
 
             while x + PACK_LANES <= width {
-                let r8 = pack8(row_r, x);
-                let g8 = pack8(row_g, x);
-                let b8 = pack8(row_b, x);
+                let r8 = pack8(&row.r, x);
+                let g8 = pack8(&row.g, x);
+                let b8 = pack8(&row.b, x);
                 let interleaved = if bgra {
                     uint8x8x4_t(b8, g8, r8, alpha)
                 } else {
@@ -4030,43 +3999,24 @@ mod neon {
                 x += PACK_LANES;
             }
         }
-        while x < width {
-            let off = x * BYTES_PER_PIXEL;
-            let r = channel_to_u8(row_r[x]);
-            let g = channel_to_u8(row_g[x]);
-            let b = channel_to_u8(row_b[x]);
-            if bgra {
-                out_row[off] = b;
-                out_row[off + 1] = g;
-                out_row[off + 2] = r;
-                out_row[off + 3] = OPAQUE_ALPHA;
-            } else {
-                out_row[off] = r;
-                out_row[off + 1] = g;
-                out_row[off + 2] = b;
-                out_row[off + 3] = OPAQUE_ALPHA;
-            }
-            x += 1;
-        }
+        x
     }
 
-    /// Converts two synthesized RGB rows into full-range `420f` Y and interleaved CbCr bytes 4 columns at a time.
+    /// Converts two synthesized RGB rows into full-range `420f` Y and interleaved CbCr bytes 4 columns at a time and returns the processed column count.
     ///
     /// # Safety
-    /// Internal `unsafe` loads stay strictly within `0..width <= MAX_AMBIENT_WIDTH`; output slices have length `width`.
-    #[allow(clippy::too_many_arguments)]
+    /// Entry `assert!`s enforce `width <= MAX_AMBIENT_WIDTH` and output slice lengths `>= width`,
+    /// keeping all `vld1q_f32` loads and slice writes strictly in bounds.
     pub(super) fn pack_nv12_row_pair_neon(
-        row0_r: &[f32; MAX_AMBIENT_WIDTH],
-        row0_g: &[f32; MAX_AMBIENT_WIDTH],
-        row0_b: &[f32; MAX_AMBIENT_WIDTH],
-        row1_r: &[f32; MAX_AMBIENT_WIDTH],
-        row1_g: &[f32; MAX_AMBIENT_WIDTH],
-        row1_b: &[f32; MAX_AMBIENT_WIDTH],
+        row0: &RgbRow,
+        row1: &RgbRow,
         width: usize,
         y0_row: &mut [u8],
         y1_row: &mut [u8],
         cbcr_row: &mut [u8],
-    ) {
+    ) -> usize {
+        assert!(width <= MAX_AMBIENT_WIDTH);
+        assert!(y0_row.len() >= width && y1_row.len() >= width && cbcr_row.len() >= width);
         let mut x = 0usize;
         unsafe {
             let zero = vdupq_n_f32(0.0);
@@ -4086,12 +4036,12 @@ mod neon {
             let crb = vdupq_n_f32(NV12_CR_B);
 
             while x + VEC_LANES <= width {
-                let r0 = clamp_unit_v4(vld1q_f32(row0_r.as_ptr().add(x)), zero, one);
-                let g0 = clamp_unit_v4(vld1q_f32(row0_g.as_ptr().add(x)), zero, one);
-                let b0 = clamp_unit_v4(vld1q_f32(row0_b.as_ptr().add(x)), zero, one);
-                let r1 = clamp_unit_v4(vld1q_f32(row1_r.as_ptr().add(x)), zero, one);
-                let g1 = clamp_unit_v4(vld1q_f32(row1_g.as_ptr().add(x)), zero, one);
-                let b1 = clamp_unit_v4(vld1q_f32(row1_b.as_ptr().add(x)), zero, one);
+                let r0 = clamp_unit_v4(vld1q_f32(row0.r.as_ptr().add(x)), zero, one);
+                let g0 = clamp_unit_v4(vld1q_f32(row0.g.as_ptr().add(x)), zero, one);
+                let b0 = clamp_unit_v4(vld1q_f32(row0.b.as_ptr().add(x)), zero, one);
+                let r1 = clamp_unit_v4(vld1q_f32(row1.r.as_ptr().add(x)), zero, one);
+                let g1 = clamp_unit_v4(vld1q_f32(row1.g.as_ptr().add(x)), zero, one);
+                let b1 = clamp_unit_v4(vld1q_f32(row1.b.as_ptr().add(x)), zero, one);
 
                 let y0 = vaddq_f32(
                     vaddq_f32(vmulq_f32(yr, r0), vmulq_f32(yg, g0)),
@@ -4143,12 +4093,7 @@ mod neon {
                 x += VEC_LANES;
             }
         }
-        while x + 2 <= width {
-            pack_nv12_pair_scalar(
-                row0_r, row0_g, row0_b, row1_r, row1_g, row1_b, x, y0_row, y1_row, cbcr_row,
-            );
-            x += 2;
-        }
+        x
     }
 }
 
