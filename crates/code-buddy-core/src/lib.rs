@@ -84,14 +84,15 @@ pub use control::{
     encode_control_health_request, encode_control_socket_request, evaluate_ui_heartbeat,
     execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
     execute_set_theme, handle_control_socket_line, handle_control_socket_line_with_health,
-    jsonrpc_error_line, parse_mcp_config, parse_one_based_index_str, parse_panel_slot,
-    parse_session_id_str, parse_session_status, parse_terminal_key_name, parse_ticket_filter,
-    parse_ticket_state, resolve_target_session_id, serialize_artifact_state_payload,
-    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
-    serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
-    serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
-    serialize_session_payload, serialize_tickets_payload, serialize_tickets_state_payload,
-    session_id_to_json, tool_tier_by_name, validate_unix_socket_path, validate_wasm_panel_id,
+    handle_removed_keep_alive_popover, jsonrpc_error_line, parse_mcp_config,
+    parse_one_based_index_str, parse_panel_slot, parse_session_id_str, parse_session_status,
+    parse_terminal_key_name, parse_ticket_filter, parse_ticket_state, resolve_target_session_id,
+    serialize_artifact_state_payload, serialize_attention_result, serialize_close_result,
+    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
+    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
+    serialize_panels_payload, serialize_session_payload, serialize_tickets_payload,
+    serialize_tickets_state_payload, session_id_to_json, tool_tier_by_name,
+    validate_unix_socket_path, validate_wasm_panel_id,
 };
 pub use controller::CockpitController;
 pub use domain::{

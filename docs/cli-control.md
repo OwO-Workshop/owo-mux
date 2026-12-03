@@ -56,7 +56,7 @@ Typed error `code` values emitted by `code-buddy ctl`:
 - `unsupported_method` — Listener does not support `ctl/call` (exit `1`).
 - `parse_error` — Malformed JSON-RPC envelope or oversized message (> 1 MiB) (exit `1`).
 - `io_error` — Socket read/write/timeout I/O error (exit `1`).
-- `execution_failed` — Live cockpit execution error (unknown Session/Ticket/Host, terminal cannot be hidden, etc.) (exit `1`).
+- `execution_failed` — Live cockpit execution error (unknown Session/Ticket/Host, Sidebar or Terminal cannot be hidden, etc.) (exit `1`).
 
 ---
 
@@ -273,9 +273,9 @@ code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|tokyo_night|monochrom
 ```
 
 - `panels list` -> `{"panels": [...], "wasm_panels": [...]}`
-- `panels toggle <slot>` -> `{"layout": {...}, "slot": "sidebar", "visible": false}` (`terminal` returns `execution_failed` because the center Terminal cannot be hidden).
-- `panels set-layout ...` -> `{"artifact": true, "buddies_sliver": true, "last_right_drawer_tab": "artifact", "preset": "review", "right_drawer_tab": "artifact", "sidebar": true, "terminal": true, "tickets": false}` (at least one flag required; `tickets` and `artifact` are mutually exclusive right-drawer tabs).
-- `panels reset-layout` -> restores `default` preset (`Cmd+Shift+0`), closes the Keep Alive popover, clears `last_error`, and returns the layout object.
+- `panels toggle <slot>` -> `{"layout": {...}, "slot": "tickets", "visible": false}` (`sidebar` and `terminal` return `execution_failed` because neither the Left Sessions Sidebar nor the center Terminal can be hidden).
+- `panels set-layout ...` -> `{"artifact": true, "buddies_sliver": true, "last_right_drawer_tab": "artifact", "preset": "review", "right_drawer_tab": "artifact", "sidebar": true, "terminal": true, "tickets": false}` (at least one flag required; `tickets` and `artifact` are mutually exclusive right-drawer tabs; `--sidebar false` returns `execution_failed`, and `--preset focus` condenses the Left Sessions Sidebar to `60 px` while hiding the Right Drawer).
+- `panels reset-layout` -> restores `default` preset (`Cmd+Shift+0`), expands the Left Sessions Sidebar to `264 px`, clears `last_error`, and returns the layout object.
 - `theme set <name>` -> `{"colors": {...}, "preset": "nord"}`
 
 ### 5. Keep Alive
@@ -286,7 +286,7 @@ code-buddy ctl keep-alive toggle
 code-buddy ctl keep-alive popover (open | close | toggle)
 ```
 
-All three return the Keep Alive status object (`enabled`, `popover_open`, `power_source`, `power_source_label`, `external_display_connected`, `clamshell_behavior`, `button_label`, `headline`, `lid_warning`, `remote_lid_safe_sessions`, `remote_lid_safe_hosts`, `remote_persistence_note`, `error`). Opening the popover while the Sidebar is hidden returns `execution_failed` without mutating popover state.
+All three return the Keep Alive status object (`enabled`, `popover_open`, `power_source`, `power_source_label`, `external_display_connected`, `clamshell_behavior`, `button_label`, `headline`, `lid_warning`, `remote_lid_safe_sessions`, `remote_lid_safe_hosts`, `remote_persistence_note`, `error`). Lid-safe Keep Alive is enabled by default on startup; the Keep Alive popover UI has been removed, so `popover close` is an idempotent no-op (`popover_open: false`) while `popover open` and `popover toggle` return `execution_failed`.
 
 ### 6. Artifacts & Rust -> WASM Panels
 

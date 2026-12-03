@@ -512,14 +512,45 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
     )?)?;
     assert_eq!(
         layout.get("sidebar").and_then(JsonValue::as_bool),
-        Some(false)
+        Some(true)
     );
     assert_eq!(
         layout.get("tickets").and_then(JsonValue::as_bool),
         Some(true)
     );
     assert!(
-        !server
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Sidebar)
+    );
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+    );
+
+    let mut hide_sidebar_args = BTreeMap::new();
+    hide_sidebar_args.insert("preset".into(), JsonValue::String("focus".into()));
+    hide_sidebar_args.insert("sidebar".into(), JsonValue::Bool(false));
+    let hide_sidebar_resp = call_tool(
+        &mut server,
+        60,
+        "set_layout",
+        JsonValue::Object(hide_sidebar_args),
+    )?;
+    assert_eq!(
+        hide_sidebar_resp
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        server
             .backend()
             .runtime()
             .controller()
@@ -1624,8 +1655,12 @@ fn mcp_open_artifact_and_set_layout_switch_right_drawer_tabs_and_preserve_artifa
         JsonValue::Object(focus_args),
     )?)?;
     assert_eq!(
+        focus.get("preset").and_then(JsonValue::as_str),
+        Some("focus")
+    );
+    assert_eq!(
         focus.get("sidebar").and_then(JsonValue::as_bool),
-        Some(false)
+        Some(true)
     );
     assert_eq!(
         focus.get("tickets").and_then(JsonValue::as_bool),
@@ -2595,7 +2630,7 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
             .get("keep_alive")
             .and_then(|k| k.get("enabled"))
             .and_then(JsonValue::as_bool),
-        Some(false)
+        Some(true)
     );
     assert_eq!(
         state
@@ -2624,9 +2659,20 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
         Some("sample transient error")
     );
 
-    let toggled_ka = extract_tool_payload(&call_tool(
+    let toggled_ka_off = extract_tool_payload(&call_tool(
         &mut default_mcp,
         3,
+        "toggle_keep_alive",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        toggled_ka_off.get("enabled").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let toggled_ka = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        30,
         "toggle_keep_alive",
         JsonValue::Object(BTreeMap::new()),
     )?)?;
@@ -2643,14 +2689,17 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
 
     let mut pop_open = BTreeMap::new();
     pop_open.insert("action".into(), JsonValue::String("open".into()));
-    let pop_res = extract_tool_payload(&call_tool(
+    let pop_res = call_tool(
         &mut default_mcp,
         4,
         "set_keep_alive_popover",
         JsonValue::Object(pop_open),
-    )?)?;
+    )?;
     assert_eq!(
-        pop_res.get("popover_open").and_then(JsonValue::as_bool),
+        pop_res
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
         Some(true)
     );
 
@@ -2666,16 +2715,32 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
     );
     assert_eq!(
         ka_status.get("popover_open").and_then(JsonValue::as_bool),
-        Some(true)
+        Some(false)
     );
 
     let mut toggle_sidebar = BTreeMap::new();
     toggle_sidebar.insert("slot".into(), JsonValue::String("sidebar".into()));
-    let toggled_panel = extract_tool_payload(&call_tool(
+    let hide_sidebar_panel = call_tool(
         &mut default_mcp,
         6,
         "toggle_panel",
         JsonValue::Object(toggle_sidebar),
+    )?;
+    assert_eq!(
+        hide_sidebar_panel
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut toggle_buddies = BTreeMap::new();
+    toggle_buddies.insert("slot".into(), JsonValue::String("buddies".into()));
+    let toggled_panel = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        60,
+        "toggle_panel",
+        JsonValue::Object(toggle_buddies),
     )?)?;
     assert_eq!(
         toggled_panel.get("visible").and_then(JsonValue::as_bool),
@@ -3004,9 +3069,15 @@ fn tier4_edge_cases_enforce_sidebar_popover_terminal_toggle_wasm_reload_closed_t
         Some(SessionId::new(1))
     );
 
-    let _ = sim.execute(ControlCommand::TogglePanel {
-        slot: PanelSlot::Sidebar,
-    })?;
+    assert_eq!(
+        sim.execute(ControlCommand::TogglePanel {
+            slot: PanelSlot::Sidebar,
+        }),
+        Err(ControlError::Core(CoreError::backend(
+            "set panel visibility",
+            "Left Sessions Sidebar cannot be hidden",
+        )))
+    );
     assert!(matches!(
         sim.execute(ControlCommand::SetKeepAlivePopover {
             action: code_buddy_core::PopoverAction::Open,
@@ -3019,11 +3090,11 @@ fn tier4_edge_cases_enforce_sidebar_popover_terminal_toggle_wasm_reload_closed_t
         }),
         Err(ControlError::ExecutionFailed(_))
     ));
-    let close_while_hidden = sim.execute(ControlCommand::SetKeepAlivePopover {
+    let close_popover = sim.execute(ControlCommand::SetKeepAlivePopover {
         action: code_buddy_core::PopoverAction::Close,
     })?;
     assert_eq!(
-        close_while_hidden
+        close_popover
             .get("popover_open")
             .and_then(JsonValue::as_bool),
         Some(false)

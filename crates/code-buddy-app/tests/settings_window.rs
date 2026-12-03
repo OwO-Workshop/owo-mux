@@ -174,7 +174,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         theme_preset: ThemePreset::MonochromeDark,
         attention_color: Some(0x22D3EE),
         show_inline_buddies: false,
-        default_sidebar_mode: DefaultSidebarMode::Hidden,
+        default_sidebar_mode: DefaultSidebarMode::Condensed,
     };
     let (preset, colors) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &custom_settings)?;
@@ -195,17 +195,17 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
             .controller()
             .is_panel_visible(PanelSlot::BuddiesSliver)
     );
-    assert!(!runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+    assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
 
-    let condensed_settings = AppSettings {
+    let expanded_settings = AppSettings {
         icon_pack: IconPackId::FitnessFrenzy,
         theme_preset: ThemePreset::MonochromeLight,
         attention_color: None,
         show_inline_buddies: true,
-        default_sidebar_mode: DefaultSidebarMode::Condensed,
+        default_sidebar_mode: DefaultSidebarMode::Expanded,
     };
     let (preset2, colors2) =
-        apply_startup_app_settings(&mut runtime, &mut buddies, &condensed_settings)?;
+        apply_startup_app_settings(&mut runtime, &mut buddies, &expanded_settings)?;
     assert_eq!(buddies.active_pack(), IconPackId::FitnessFrenzy);
     assert_eq!(preset2, ThemePreset::MonochromeLight);
     assert_eq!(
