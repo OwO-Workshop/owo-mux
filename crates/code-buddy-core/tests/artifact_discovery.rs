@@ -1127,3 +1127,59 @@ fn layer2_local_artifact_block_does_not_suppress_remote_pull_while_same_host_rem
     );
     Ok(())
 }
+
+#[test]
+fn stream_scanner_neon_fast_paths_preserve_exact_parity_across_chunk_splits_and_csi_boundaries() {
+    let long_sgr = format!("\x1b[{}m", "38;2;122;184;255;".repeat(4));
+    let stream = format!(
+        concat!(
+            "\x1b[1;38;2;122;184;255m   Compiling\x1b[0m code-buddy-core v0.1.0 (/workspace/repo/crates/code-buddy-core)\r\n",
+            "spinner 10%\rspinner 50%\rSaved /workspace/repo/reports/progress.html\r\n",
+            "{long_sgr}\u{1F4C4} Artifact - Cross Boundary Plan\x1b[0m\r\n",
+            "   open /workspace/repo/artifacts/cross-boundary.HTM\r\n",
+            "0123456789abcdef\x1b[0m/workspace/repo/out/at-16b.html\n",
+            "{pad60}/workspace/repo/out/at-64b.html\r\n",
+            "\x1b[38;2;255;128;64martifact pull devbox-edge\x1b[0m\r\n",
+            "\x1b]8;;https://example.com\x07ignored link\x1b]8;;\x07\r\n",
+            "trailing line without newline /workspace/repo/out/final.html"
+        ),
+        long_sgr = long_sgr,
+        pad60 = "x".repeat(60),
+    );
+
+    let mut full_scanner = ArtifactStreamScanner::new();
+    let mut expected = Vec::new();
+    full_scanner.feed(stream.as_bytes(), &mut expected);
+    full_scanner.flush_pending(&mut expected);
+
+    assert_eq!(expected.len(), 6, "expected 6 candidates: {expected:?}");
+
+    for chunk_size in [1, 2, 3, 7, 15, 16, 17, 31, 63, 64, 65, 128] {
+        let mut scanner = ArtifactStreamScanner::new();
+        let mut actual = Vec::new();
+        for chunk in stream.as_bytes().chunks(chunk_size) {
+            scanner.feed(chunk, &mut actual);
+        }
+        scanner.flush_pending(&mut actual);
+        assert_eq!(
+            actual, expected,
+            "chunk_size={chunk_size} diverged from full-buffer scan"
+        );
+    }
+
+    let non_artifact_lines = [
+        b"   Compiling code-buddy-core v0.1.0 (/workspace/repo/crates/code-buddy-core)".as_slice(),
+        b"test palette::fuzzy_match_prefers_basename_matches ... ok".as_slice(),
+        b"warning[clippy::perf]: crates/code-buddy-app/src/terminal_canvas.rs:214:17".as_slice(),
+        b"    Finished `release` profile [optimized] target(s) in 4.18s".as_slice(),
+        b"git status --short --branch main...origin/main".as_slice(),
+        b"Checking memory alignment across 16B and 64B NEON lanes".as_slice(),
+    ];
+    for line in non_artifact_lines {
+        assert!(
+            !line_may_contain_artifact(line),
+            "unexpected pre-filter hit on {:?}",
+            String::from_utf8_lossy(line)
+        );
+    }
+}

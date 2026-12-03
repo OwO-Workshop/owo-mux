@@ -29,6 +29,10 @@ harness = false
 name = "terminal_canvas_bench"
 harness = false
 
+[[bench]]
+name = "palette_bench"
+harness = false
+
 [features]
 default = ["runtime-shaders"]
 # Fallback to runtime MSL shader compilation when Xcode's downloadable Metal Toolchain is absent.

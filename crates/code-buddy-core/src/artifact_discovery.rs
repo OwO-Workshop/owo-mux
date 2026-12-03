@@ -571,8 +571,8 @@ struct PendingArtifactHeader {
 
 /// Chunk-safe, NEON-accelerated per-Session streaming scanner for chat Artifacts (`#68`, `#69`).
 ///
-/// Uses `simd::find_any_of_2` to bulk-copy non-escape text into a reusable bounded 2 KiB line buffer
-/// and runs a zero-allocation fast-reject pre-filter before parsing any URL, path, or `artifact.sh` block.
+/// Uses `simd::find_any_of_3` for single-pass `ESC`/`LF`/`CR` scanning, `simd::find_outside_csi_params`
+/// for vectorized CSI parameter skipping, and `simd::contains_artifact_hint` before exact matchers.
 #[derive(Debug, Clone, Default)]
 pub struct ArtifactStreamScanner {
     /// Current ANSI escape stripping state preserved across PTY chunk boundaries.
@@ -598,21 +598,44 @@ impl ArtifactStreamScanner {
             match self.strip_state {
                 StripState::Ground => {
                     let remaining = &bytes[cursor..];
-                    match simd::find_any_of_2(remaining, ASCII_ESC, b'\n') {
+                    match simd::find_any_of_3(remaining, ASCII_ESC, b'\n', b'\r') {
                         Some(match_offset) => {
-                            self.append_plain_bytes(&remaining[..match_offset], out);
-                            cursor += match_offset;
-                            if bytes[cursor] == ASCII_ESC {
+                            let delim = remaining[match_offset];
+                            if delim == ASCII_ESC {
+                                self.append_segment_bounded(&remaining[..match_offset]);
                                 self.strip_state = StripState::Escape;
+                                cursor += match_offset + 1;
                             } else {
-                                self.flush_line(out);
+                                if self.line_buffer.is_empty() && !self.line_truncated {
+                                    if match_offset > 0 {
+                                        let bounded_end = match_offset.min(MAX_STREAM_LINE_BYTES);
+                                        self.process_completed_line(&remaining[..bounded_end], out);
+                                    }
+                                } else {
+                                    self.append_segment_bounded(&remaining[..match_offset]);
+                                    self.flush_line(out);
+                                }
+                                cursor += match_offset + 1;
+                                if delim == b'\r' && bytes.get(cursor) == Some(&b'\n') {
+                                    cursor += 1;
+                                }
                             }
-                            cursor += 1;
                         }
                         None => {
-                            self.append_plain_bytes(remaining, out);
+                            self.append_segment_bounded(remaining);
                             break;
                         }
+                    }
+                }
+                StripState::Csi => {
+                    let remaining = &bytes[cursor..];
+                    match simd::find_outside_csi_params(remaining) {
+                        Some(match_offset) => {
+                            cursor += match_offset;
+                            self.step_control_byte(bytes[cursor], out);
+                            cursor += 1;
+                        }
+                        None => break,
                     }
                 }
                 StripState::Osc | StripState::StringControl => {
@@ -627,7 +650,6 @@ impl ArtifactStreamScanner {
                     }
                 }
                 StripState::Escape
-                | StripState::Csi
                 | StripState::OscEscape
                 | StripState::StringEscape
                 | StripState::Charset => {
@@ -643,15 +665,16 @@ impl ArtifactStreamScanner {
         self.flush_line(out);
     }
 
-    /// Appends plain visible bytes to the reusable 2 KiB line buffer, flushing segments on `\r` so
-    /// spinner/progress overwrites never exhaust `MAX_STREAM_LINE_BYTES` and drop trailing URLs.
-    fn append_plain_bytes(&mut self, mut slice: &[u8], out: &mut Vec<RawArtifactCandidate>) {
-        while let Some(cr_pos) = simd::find_byte(slice, b'\r') {
-            self.append_segment_bounded(&slice[..cr_pos]);
-            self.flush_line(out);
-            slice = &slice[cr_pos + 1..];
+    /// Fast-filters and parses one completed plain-text line slice in place without copying into `self.line_buffer`.
+    fn process_completed_line(&mut self, line: &[u8], out: &mut Vec<RawArtifactCandidate>) {
+        if line.is_empty() {
+            return;
         }
-        self.append_segment_bounded(slice);
+        let needs_parse = self.pending_header.is_some() || line_may_contain_artifact(line);
+        if needs_parse {
+            let text = String::from_utf8_lossy(line);
+            extract_artifacts_from_line(&text, &mut self.pending_header, out);
+        }
     }
 
     /// Appends a `\r`-free visible byte slice into `self.line_buffer`, bounding growth at `MAX_STREAM_LINE_BYTES`.
@@ -770,14 +793,13 @@ impl ArtifactStreamScanner {
 
 /// Zero-allocation NEON-gated pre-filter rejecting terminal lines that cannot contain HTML artifacts or `artifact.sh` blocks.
 pub fn line_may_contain_artifact(line: &[u8]) -> bool {
-    if simd::find_any_of_2(line, b'A', b'a').is_some()
-        && (contains_bytes(line, b"Artifact -")
-            || contains_ascii_ignore_case(line, b"artifact pull")
-            || contains_ascii_ignore_case(line, b"artifact.sh pull"))
-    {
-        return true;
+    if !simd::contains_artifact_hint(line) {
+        return false;
     }
-    contains_html_extension_hint(line)
+    contains_bytes(line, b"Artifact -")
+        || contains_ascii_ignore_case(line, b"artifact pull")
+        || contains_ascii_ignore_case(line, b"artifact.sh pull")
+        || contains_html_extension_hint(line)
 }
 
 /// Parses an OSC 8 hyperlink URI into a `RawArtifactCandidate`, accepting only HTML `file://` targets.

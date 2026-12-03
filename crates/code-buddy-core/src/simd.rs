@@ -1,5 +1,12 @@
 //! Zero-dependency ARM64 NEON SIMD byte scanners with portable scalar fallbacks (`RULE-027`, `PROG-095`).
 
+/// Lower bound of ECMA-48 CSI parameter and intermediate bytes (`0x20..=0x3F`).
+const CSI_PARAM_MIN: u8 = 0x20;
+/// Upper bound of ECMA-48 CSI parameter and intermediate bytes (`0x20..=0x3F`).
+const CSI_PARAM_MAX: u8 = 0x3F;
+/// Bit 5 ASCII lowercase fold mask (`'A' | 0x20 == 'a'`).
+const ASCII_LOWER_BIT: u8 = 0x20;
+
 /// Finds the first index in `haystack` equal to `needle`.
 #[inline]
 pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
@@ -9,7 +16,8 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
         target_feature = "neon"
     ))]
     {
-        neon::find_byte_neon(haystack, needle)
+        // SAFETY: `cfg` guarantees `aarch64` little-endian with `target_feature = "neon"`.
+        unsafe { neon::find_byte_neon(haystack, needle) }
     }
     #[cfg(not(all(
         target_arch = "aarch64",
@@ -30,7 +38,8 @@ pub fn find_any_of_2(haystack: &[u8], first: u8, second: u8) -> Option<usize> {
         target_feature = "neon"
     ))]
     {
-        neon::find_any_of_2_neon(haystack, first, second)
+        // SAFETY: `cfg` guarantees `aarch64` little-endian with `target_feature = "neon"`.
+        unsafe { neon::find_any_of_2_neon(haystack, first, second) }
     }
     #[cfg(not(all(
         target_arch = "aarch64",
@@ -39,6 +48,28 @@ pub fn find_any_of_2(haystack: &[u8], first: u8, second: u8) -> Option<usize> {
     )))]
     {
         find_any_of_2_scalar(haystack, first, second)
+    }
+}
+
+/// Finds the first index in `haystack` equal to `first`, `second`, or `third`.
+#[inline]
+pub fn find_any_of_3(haystack: &[u8], first: u8, second: u8, third: u8) -> Option<usize> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    {
+        // SAFETY: `cfg` guarantees `aarch64` little-endian with `target_feature = "neon"`.
+        unsafe { neon::find_any_of_3_neon(haystack, first, second, third) }
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    {
+        find_any_of_3_scalar(haystack, first, second, third)
     }
 }
 
@@ -51,7 +82,8 @@ pub fn find_lt_u8(haystack: &[u8], threshold: u8) -> Option<usize> {
         target_feature = "neon"
     ))]
     {
-        neon::find_lt_u8_neon(haystack, threshold)
+        // SAFETY: `cfg` guarantees `aarch64` little-endian with `target_feature = "neon"`.
+        unsafe { neon::find_lt_u8_neon(haystack, threshold) }
     }
     #[cfg(not(all(
         target_arch = "aarch64",
@@ -61,6 +93,93 @@ pub fn find_lt_u8(haystack: &[u8], threshold: u8) -> Option<usize> {
     {
         find_lt_u8_scalar(haystack, threshold)
     }
+}
+
+/// Finds the first index in `haystack` outside ECMA-48 CSI parameter/intermediate bytes (`0x20..=0x3F`).
+#[inline]
+pub fn find_outside_csi_params(haystack: &[u8]) -> Option<usize> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    {
+        // SAFETY: `cfg` guarantees `aarch64` little-endian with `target_feature = "neon"`.
+        unsafe { neon::find_outside_csi_params_neon(haystack) }
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    {
+        find_outside_csi_params_scalar(haystack)
+    }
+}
+
+/// Single-pass dual-trigram filter returning `true` when `haystack` contains ASCII case-insensitive `"art"` or `".ht"`.
+#[inline]
+pub fn contains_artifact_hint(haystack: &[u8]) -> bool {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    {
+        // SAFETY: `cfg` guarantees `aarch64` little-endian with `target_feature = "neon"`.
+        unsafe { neon::contains_artifact_hint_neon(haystack) }
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    {
+        contains_artifact_hint_scalar(haystack)
+    }
+}
+
+/// Returns `true` when ASCII `needle_lower` is an ASCII case-insensitive ordered subsequence of `haystack`.
+#[inline]
+pub fn is_ascii_subsequence_ci(needle_lower: &[u8], haystack: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let mut cursor = 0usize;
+    for (idx, &raw_needle) in needle_lower.iter().enumerate() {
+        let remaining_needle = needle_lower.len() - idx;
+        let Some(remaining_haystack) = haystack.get(cursor..) else {
+            return false;
+        };
+        if remaining_haystack.len() < remaining_needle {
+            return false;
+        }
+        let lower = raw_needle.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() {
+            let upper = lower & !ASCII_LOWER_BIT;
+            if remaining_haystack[0] == lower || remaining_haystack[0] == upper {
+                cursor += 1;
+                continue;
+            }
+            let Some(rel) = find_any_of_2(&remaining_haystack[1..], lower, upper) else {
+                return false;
+            };
+            cursor += rel + 2;
+        } else {
+            if remaining_haystack[0] == raw_needle {
+                cursor += 1;
+                continue;
+            }
+            let Some(rel) = find_byte(&remaining_haystack[1..], raw_needle) else {
+                return false;
+            };
+            cursor += rel + 2;
+        }
+    }
+    true
 }
 
 /// Portable scalar reference implementation for `find_byte`.
@@ -77,10 +196,57 @@ fn find_any_of_2_scalar(haystack: &[u8], first: u8, second: u8) -> Option<usize>
         .position(|&byte| byte == first || byte == second)
 }
 
+/// Portable scalar reference implementation for `find_any_of_3`.
+#[inline]
+fn find_any_of_3_scalar(haystack: &[u8], first: u8, second: u8, third: u8) -> Option<usize> {
+    haystack
+        .iter()
+        .position(|&byte| byte == first || byte == second || byte == third)
+}
+
 /// Portable scalar reference implementation for `find_lt_u8`.
 #[inline]
 fn find_lt_u8_scalar(haystack: &[u8], threshold: u8) -> Option<usize> {
     haystack.iter().position(|&byte| byte < threshold)
+}
+
+/// Portable scalar reference implementation for `find_outside_csi_params`.
+#[inline]
+fn find_outside_csi_params_scalar(haystack: &[u8]) -> Option<usize> {
+    haystack
+        .iter()
+        .position(|&byte| !(CSI_PARAM_MIN..=CSI_PARAM_MAX).contains(&byte))
+}
+
+/// Portable scalar reference implementation for `contains_artifact_hint`.
+#[inline]
+fn contains_artifact_hint_scalar(haystack: &[u8]) -> bool {
+    haystack.windows(3).any(|window| {
+        if (window[2] | ASCII_LOWER_BIT) != b't' {
+            return false;
+        }
+        let mid = window[1] | ASCII_LOWER_BIT;
+        ((window[0] | ASCII_LOWER_BIT) == b'a' && mid == b'r') || (window[0] == b'.' && mid == b'h')
+    })
+}
+
+/// Portable scalar reference implementation for `is_ascii_subsequence_ci`.
+#[cfg(test)]
+#[inline]
+fn is_ascii_subsequence_ci_scalar(needle_lower: &[u8], haystack: &[u8]) -> bool {
+    let mut needle_iter = needle_lower.iter().copied();
+    let Some(mut expected) = needle_iter.next().map(|byte| byte.to_ascii_lowercase()) else {
+        return true;
+    };
+    for &byte in haystack {
+        if byte.to_ascii_lowercase() == expected {
+            let Some(next) = needle_iter.next() else {
+                return true;
+            };
+            expected = next.to_ascii_lowercase();
+        }
+    }
+    false
 }
 
 #[cfg(all(
@@ -90,11 +256,16 @@ fn find_lt_u8_scalar(haystack: &[u8], threshold: u8) -> Option<usize> {
 ))]
 mod neon {
     use std::arch::aarch64::{
-        uint8x16_t, vceqq_u8, vcltq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
-        vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+        uint8x16_t, vandq_u8, vceqq_u8, vcgeq_u8, vcltq_u8, vdupq_n_u8, vextq_u8, vget_lane_u64,
+        vld1q_u8, vmaxvq_u8, vorrq_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+        vsubq_u8,
     };
 
-    use super::{find_any_of_2_scalar, find_byte_scalar, find_lt_u8_scalar};
+    use super::{
+        ASCII_LOWER_BIT, CSI_PARAM_MAX, CSI_PARAM_MIN, contains_artifact_hint_scalar,
+        find_any_of_2_scalar, find_any_of_3_scalar, find_byte_scalar, find_lt_u8_scalar,
+        find_outside_csi_params_scalar,
+    };
 
     /// Width in bytes of a single 128-bit ARM64 NEON vector (`uint8x16_t`).
     const NEON_LANE_BYTES: usize = 16;
@@ -110,15 +281,34 @@ mod neon {
     const NEON_NARROW_SHIFT: i32 = 4;
     /// Bit shift converting a 4-bit-per-lane narrowed NEON mask bit index into a byte lane index.
     const NIBBLE_MASK_SHIFT: u32 = 2;
+    /// Span width of `CSI_PARAM_MIN..=CSI_PARAM_MAX` (`0x20` bytes) for unsigned range folding.
+    const CSI_PARAM_SPAN: u8 = CSI_PARAM_MAX - CSI_PARAM_MIN + 1;
+    /// Minimum slice length for one 16-lane trigram NEON window (`16 + 2` bytes).
+    const TRIGRAM_MIN_NEON_BYTES: usize = NEON_LANE_BYTES + 2;
+    /// Minimum remaining bytes for one 64 B/iter trigram step plus its 16-byte lookahead vector.
+    const TRIGRAM_CHUNK_LOOKAHEAD_BYTES: usize = NEON_CHUNK_BYTES + NEON_LANE_BYTES;
+    /// Minimum remaining bytes for one 16 B/iter trigram step plus its 16-byte lookahead vector.
+    const TRIGRAM_LANE_LOOKAHEAD_BYTES: usize = NEON_LANE_BYTES * 2;
+
+    /// Loads 16 unaligned bytes from `haystack[offset..offset + 16]` with bounds verification that LLVM elides inside guarded loops.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn load_u8x16(haystack: &[u8], offset: usize) -> uint8x16_t {
+        match haystack.get(offset..offset.saturating_add(NEON_LANE_BYTES)) {
+            Some(window) => {
+                // SAFETY: `window.len() == 16`, `vld1q_u8` supports arbitrary byte alignment, and `target_feature(enable = "neon")` holds.
+                unsafe { vld1q_u8(window.as_ptr()) }
+            }
+            None => vdupq_n_u8(0),
+        }
+    }
 
     /// Extracts the lowest matching byte lane (`0..16`) from a NEON comparison mask (`0x00`/`0xFF` lanes).
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     fn first_match_lane(mask: uint8x16_t) -> Option<usize> {
-        // SAFETY: `cfg` guarantees `aarch64` little-endian with `target_feature = "neon"`; these intrinsics operate purely on register values.
-        let bits = unsafe {
-            let narrowed = vshrn_n_u16::<NEON_NARROW_SHIFT>(vreinterpretq_u16_u8(mask));
-            vget_lane_u64::<0>(vreinterpret_u64_u8(narrowed))
-        };
+        let narrowed = vshrn_n_u16::<NEON_NARROW_SHIFT>(vreinterpretq_u16_u8(mask));
+        let bits = vget_lane_u64::<0>(vreinterpret_u64_u8(narrowed));
         if bits != 0 {
             Some((bits.trailing_zeros() >> NIBBLE_MASK_SHIFT) as usize)
         } else {
@@ -127,7 +317,8 @@ mod neon {
     }
 
     /// Returns the first matching byte offset (`0..64`) across four consecutive NEON comparison masks.
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     fn first_match_in_4x16(
         mask0: uint8x16_t,
         mask1: uint8x16_t,
@@ -147,7 +338,8 @@ mod neon {
     }
 
     /// Shared 64 B/iter (`4x uint8x16_t`) NEON scan driver with 16 B tail and overlapping final 16 B vector.
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     fn scan_neon(
         haystack: &[u8],
         scalar_fallback: impl FnOnce(&[u8]) -> Option<usize>,
@@ -158,39 +350,30 @@ mod neon {
             return scalar_fallback(haystack);
         }
 
-        let ptr = haystack.as_ptr();
         let mut offset = 0usize;
 
         while len - offset >= NEON_CHUNK_BYTES {
-            // SAFETY: `cfg` guarantees `aarch64` with `target_feature = "neon"`, loop guard `len - offset >= 64` guarantees `[offset..offset + 64]` is in-bounds of `haystack`, and `vld1q_u8` supports arbitrary byte alignment.
-            let (vec0, vec1, vec2, vec3) = unsafe {
-                (
-                    vld1q_u8(ptr.add(offset)),
-                    vld1q_u8(ptr.add(offset + NEON_LANE2_OFFSET)),
-                    vld1q_u8(ptr.add(offset + NEON_LANE3_OFFSET)),
-                    vld1q_u8(ptr.add(offset + NEON_LANE4_OFFSET)),
-                )
-            };
+            let vec0 = load_u8x16(haystack, offset);
+            let vec1 = load_u8x16(haystack, offset + NEON_LANE2_OFFSET);
+            let vec2 = load_u8x16(haystack, offset + NEON_LANE3_OFFSET);
+            let vec3 = load_u8x16(haystack, offset + NEON_LANE4_OFFSET);
 
             let mask0 = match_vec(vec0);
             let mask1 = match_vec(vec1);
             let mask2 = match_vec(vec2);
             let mask3 = match_vec(vec3);
 
-            // SAFETY: `cfg` guarantees `aarch64` with `target_feature = "neon"`; `vorrq_u8` and `vmaxvq_u8` operate purely on registers.
-            let any_hit = unsafe {
-                let any = vorrq_u8(vorrq_u8(mask0, mask1), vorrq_u8(mask2, mask3));
-                vmaxvq_u8(any) != 0
-            };
-            if any_hit && let Some(match_offset) = first_match_in_4x16(mask0, mask1, mask2, mask3) {
+            let any = vorrq_u8(vorrq_u8(mask0, mask1), vorrq_u8(mask2, mask3));
+            if vmaxvq_u8(any) != 0
+                && let Some(match_offset) = first_match_in_4x16(mask0, mask1, mask2, mask3)
+            {
                 return Some(offset + match_offset);
             }
             offset += NEON_CHUNK_BYTES;
         }
 
         while len - offset >= NEON_LANE_BYTES {
-            // SAFETY: `cfg` guarantees `aarch64` with `target_feature = "neon"`, loop guard `len - offset >= 16` guarantees `[offset..offset + 16]` is in-bounds of `haystack`, and `vld1q_u8` supports arbitrary byte alignment.
-            let vec = unsafe { vld1q_u8(ptr.add(offset)) };
+            let vec = load_u8x16(haystack, offset);
             if let Some(lane) = first_match_lane(match_vec(vec)) {
                 return Some(offset + lane);
             }
@@ -199,8 +382,7 @@ mod neon {
 
         if offset < len {
             let tail_offset = len - NEON_LANE_BYTES;
-            // SAFETY: `cfg` guarantees `aarch64` with `target_feature = "neon"`, early return ensures `len >= 16` so `[tail_offset..len]` is 16 in-bounds bytes, `vld1q_u8` supports arbitrary byte alignment, and prior loops proved `[0..offset]` has no match.
-            let vec = unsafe { vld1q_u8(ptr.add(tail_offset)) };
+            let vec = load_u8x16(haystack, tail_offset);
             if let Some(lane) = first_match_lane(match_vec(vec)) {
                 return Some(tail_offset + lane);
             }
@@ -211,46 +393,207 @@ mod neon {
 
     /// 64 B/iter ARM64 NEON implementation of `find_byte`.
     #[inline]
+    #[target_feature(enable = "neon")]
     pub(super) fn find_byte_neon(haystack: &[u8], needle: u8) -> Option<usize> {
-        // SAFETY: `cfg` guarantees `aarch64` with `target_feature = "neon"`; `vdupq_n_u8` operates purely on registers.
-        let needle_vec = unsafe { vdupq_n_u8(needle) };
+        let needle_vec = vdupq_n_u8(needle);
         scan_neon(
             haystack,
             |slice| find_byte_scalar(slice, needle),
-            |vec| {
-                // SAFETY: `cfg` guarantees `aarch64` with `target_feature = "neon"`; `vceqq_u8` operates purely on registers.
-                unsafe { vceqq_u8(vec, needle_vec) }
-            },
+            |vec| vceqq_u8(vec, needle_vec),
         )
     }
 
     /// 64 B/iter ARM64 NEON implementation of `find_any_of_2`.
     #[inline]
+    #[target_feature(enable = "neon")]
     pub(super) fn find_any_of_2_neon(haystack: &[u8], first: u8, second: u8) -> Option<usize> {
-        // SAFETY: `cfg` guarantees `aarch64` with `target_feature = "neon"`; `vdupq_n_u8` operates purely on registers.
-        let (first_vec, second_vec) = unsafe { (vdupq_n_u8(first), vdupq_n_u8(second)) };
+        let first_vec = vdupq_n_u8(first);
+        let second_vec = vdupq_n_u8(second);
         scan_neon(
             haystack,
             |slice| find_any_of_2_scalar(slice, first, second),
+            |vec| vorrq_u8(vceqq_u8(vec, first_vec), vceqq_u8(vec, second_vec)),
+        )
+    }
+
+    /// 64 B/iter ARM64 NEON implementation of `find_any_of_3`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) fn find_any_of_3_neon(
+        haystack: &[u8],
+        first: u8,
+        second: u8,
+        third: u8,
+    ) -> Option<usize> {
+        let first_vec = vdupq_n_u8(first);
+        let second_vec = vdupq_n_u8(second);
+        let third_vec = vdupq_n_u8(third);
+        scan_neon(
+            haystack,
+            |slice| find_any_of_3_scalar(slice, first, second, third),
             |vec| {
-                // SAFETY: `cfg` guarantees `aarch64` with `target_feature = "neon"`; `vceqq_u8` and `vorrq_u8` operate purely on registers.
-                unsafe { vorrq_u8(vceqq_u8(vec, first_vec), vceqq_u8(vec, second_vec)) }
+                vorrq_u8(
+                    vorrq_u8(vceqq_u8(vec, first_vec), vceqq_u8(vec, second_vec)),
+                    vceqq_u8(vec, third_vec),
+                )
             },
         )
     }
 
     /// 64 B/iter ARM64 NEON implementation of `find_lt_u8`.
     #[inline]
+    #[target_feature(enable = "neon")]
     pub(super) fn find_lt_u8_neon(haystack: &[u8], threshold: u8) -> Option<usize> {
-        // SAFETY: `cfg` guarantees `aarch64` with `target_feature = "neon"`; `vdupq_n_u8` operates purely on registers.
-        let threshold_vec = unsafe { vdupq_n_u8(threshold) };
+        let threshold_vec = vdupq_n_u8(threshold);
         scan_neon(
             haystack,
             |slice| find_lt_u8_scalar(slice, threshold),
-            |vec| {
-                // SAFETY: `cfg` guarantees `aarch64` with `target_feature = "neon"`; `vcltq_u8` operates purely on registers.
-                unsafe { vcltq_u8(vec, threshold_vec) }
-            },
+            |vec| vcltq_u8(vec, threshold_vec),
+        )
+    }
+
+    /// ARM64 NEON implementation of `find_outside_csi_params` checking the first 16 B vector directly for short SGR sequences before 64 B/iter scanning.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) fn find_outside_csi_params_neon(haystack: &[u8]) -> Option<usize> {
+        let len = haystack.len();
+        if len < NEON_LANE_BYTES {
+            return find_outside_csi_params_scalar(haystack);
+        }
+        let csi_base = vdupq_n_u8(CSI_PARAM_MIN);
+        let csi_span = vdupq_n_u8(CSI_PARAM_SPAN);
+        let first_vec = load_u8x16(haystack, 0);
+        if let Some(lane) = first_match_lane(vcgeq_u8(vsubq_u8(first_vec, csi_base), csi_span)) {
+            return Some(lane);
+        }
+        scan_neon(
+            &haystack[NEON_LANE_BYTES..],
+            find_outside_csi_params_scalar,
+            |vec| vcgeq_u8(vsubq_u8(vec, csi_base), csi_span),
+        )
+        .map(|offset| NEON_LANE_BYTES + offset)
+    }
+
+    /// Evaluates 16 consecutive dual-trigram starts (`"art"` || `".ht"`) using adjacent vectors via `vextq_u8`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    fn trigram_hit_ext(
+        raw0: uint8x16_t,
+        lower0: uint8x16_t,
+        lower1: uint8x16_t,
+        v_a: uint8x16_t,
+        v_r: uint8x16_t,
+        v_t: uint8x16_t,
+        v_dot: uint8x16_t,
+        v_h: uint8x16_t,
+    ) -> uint8x16_t {
+        let l1 = vextq_u8::<1>(lower0, lower1);
+        let l2 = vextq_u8::<2>(lower0, lower1);
+        let art_prefix = vandq_u8(vceqq_u8(lower0, v_a), vceqq_u8(l1, v_r));
+        let dot_h_prefix = vandq_u8(vceqq_u8(raw0, v_dot), vceqq_u8(l1, v_h));
+        vandq_u8(vorrq_u8(art_prefix, dot_h_prefix), vceqq_u8(l2, v_t))
+    }
+
+    /// Evaluates 16 consecutive dual-trigram starts (`"art"` || `".ht"`) at `offset` using three overlapping 16 B loads.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    fn trigram_hit_window(
+        haystack: &[u8],
+        offset: usize,
+        v_low: uint8x16_t,
+        v_a: uint8x16_t,
+        v_r: uint8x16_t,
+        v_t: uint8x16_t,
+        v_dot: uint8x16_t,
+        v_h: uint8x16_t,
+    ) -> bool {
+        if haystack.len().saturating_sub(offset) < TRIGRAM_MIN_NEON_BYTES {
+            return false;
+        }
+        let raw0 = load_u8x16(haystack, offset);
+        let raw1 = load_u8x16(haystack, offset + 1);
+        let raw2 = load_u8x16(haystack, offset + 2);
+        let l0 = vorrq_u8(raw0, v_low);
+        let l1 = vorrq_u8(raw1, v_low);
+        let l2 = vorrq_u8(raw2, v_low);
+        let art_prefix = vandq_u8(vceqq_u8(l0, v_a), vceqq_u8(l1, v_r));
+        let dot_h_prefix = vandq_u8(vceqq_u8(raw0, v_dot), vceqq_u8(l1, v_h));
+        let hit = vandq_u8(vorrq_u8(art_prefix, dot_h_prefix), vceqq_u8(l2, v_t));
+        vmaxvq_u8(hit) != 0
+    }
+
+    /// Single-pass 64 B/iter ARM64 NEON dual-trigram matcher for ASCII case-insensitive `"art"` or `".ht"`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) fn contains_artifact_hint_neon(haystack: &[u8]) -> bool {
+        let len = haystack.len();
+        if len < TRIGRAM_MIN_NEON_BYTES {
+            return contains_artifact_hint_scalar(haystack);
+        }
+
+        let v_low = vdupq_n_u8(ASCII_LOWER_BIT);
+        let v_a = vdupq_n_u8(b'a');
+        let v_r = vdupq_n_u8(b'r');
+        let v_t = vdupq_n_u8(b't');
+        let v_dot = vdupq_n_u8(b'.');
+        let v_h = vdupq_n_u8(b'h');
+
+        let mut offset = 0usize;
+        let mut v0 = load_u8x16(haystack, 0);
+        let mut l0 = vorrq_u8(v0, v_low);
+
+        while len - offset >= TRIGRAM_CHUNK_LOOKAHEAD_BYTES {
+            let v1 = load_u8x16(haystack, offset + NEON_LANE2_OFFSET);
+            let v2 = load_u8x16(haystack, offset + NEON_LANE3_OFFSET);
+            let v3 = load_u8x16(haystack, offset + NEON_LANE4_OFFSET);
+            let v4 = load_u8x16(haystack, offset + NEON_CHUNK_BYTES);
+            let l1 = vorrq_u8(v1, v_low);
+            let l2 = vorrq_u8(v2, v_low);
+            let l3 = vorrq_u8(v3, v_low);
+            let l4 = vorrq_u8(v4, v_low);
+
+            let hit0 = trigram_hit_ext(v0, l0, l1, v_a, v_r, v_t, v_dot, v_h);
+            let hit1 = trigram_hit_ext(v1, l1, l2, v_a, v_r, v_t, v_dot, v_h);
+            let hit2 = trigram_hit_ext(v2, l2, l3, v_a, v_r, v_t, v_dot, v_h);
+            let hit3 = trigram_hit_ext(v3, l3, l4, v_a, v_r, v_t, v_dot, v_h);
+            let any = vorrq_u8(vorrq_u8(hit0, hit1), vorrq_u8(hit2, hit3));
+            if vmaxvq_u8(any) != 0 {
+                return true;
+            }
+            offset += NEON_CHUNK_BYTES;
+            v0 = v4;
+            l0 = l4;
+        }
+
+        while len - offset >= TRIGRAM_LANE_LOOKAHEAD_BYTES {
+            let v1 = load_u8x16(haystack, offset + NEON_LANE_BYTES);
+            let l1 = vorrq_u8(v1, v_low);
+            let hit = trigram_hit_ext(v0, l0, l1, v_a, v_r, v_t, v_dot, v_h);
+            if vmaxvq_u8(hit) != 0 {
+                return true;
+            }
+            offset += NEON_LANE_BYTES;
+            v0 = v1;
+            l0 = l1;
+        }
+
+        if len - offset > TRIGRAM_MIN_NEON_BYTES
+            && trigram_hit_window(haystack, offset, v_low, v_a, v_r, v_t, v_dot, v_h)
+        {
+            return true;
+        }
+
+        trigram_hit_window(
+            haystack,
+            len - TRIGRAM_MIN_NEON_BYTES,
+            v_low,
+            v_a,
+            v_r,
+            v_t,
+            v_dot,
+            v_h,
         )
     }
 }
@@ -258,8 +601,10 @@ mod neon {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_any_of_2, find_any_of_2_scalar, find_byte, find_byte_scalar, find_lt_u8,
-        find_lt_u8_scalar,
+        contains_artifact_hint, contains_artifact_hint_scalar, find_any_of_2, find_any_of_2_scalar,
+        find_any_of_3, find_any_of_3_scalar, find_byte, find_byte_scalar, find_lt_u8,
+        find_lt_u8_scalar, find_outside_csi_params, find_outside_csi_params_scalar,
+        is_ascii_subsequence_ci, is_ascii_subsequence_ci_scalar,
     };
 
     /// Deterministic xorshift64 PRNG so randomized SIMD parity tests are reproducible.
@@ -479,6 +824,236 @@ mod tests {
                 find_lt_u8(slice, threshold),
                 find_lt_u8_scalar(slice, threshold)
             );
+
+            let c = rng.next_u8();
+            assert_eq!(
+                find_any_of_3(slice, a, b, c),
+                find_any_of_3_scalar(slice, a, b, c)
+            );
+
+            assert_eq!(
+                find_outside_csi_params(slice),
+                find_outside_csi_params_scalar(slice)
+            );
+
+            assert_eq!(
+                contains_artifact_hint(slice),
+                contains_artifact_hint_scalar(slice)
+            );
+
+            let needle_len = rng.next_usize(10);
+            let mut needle = Vec::with_capacity(needle_len);
+            for _ in 0..needle_len {
+                let raw = 0x20u8.wrapping_add(rng.next_u8() % 95);
+                needle.push(raw.to_ascii_lowercase());
+            }
+            assert_eq!(
+                is_ascii_subsequence_ci(&needle, slice),
+                is_ascii_subsequence_ci_scalar(&needle, slice)
+            );
         }
+    }
+
+    #[test]
+    fn find_any_of_3_matches_scalar_across_alignments_lengths_and_lanes() {
+        let mut backing = vec![0x55u8; 640];
+
+        for align in 0..=128 {
+            for len in [0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 128, 256, 512] {
+                let slice = &backing[align..align + len];
+                assert_eq!(
+                    find_any_of_3(slice, 0x1B, b'\n', b'\r'),
+                    find_any_of_3_scalar(slice, 0x1B, b'\n', b'\r'),
+                    "unexpected match for align={align} len={len}"
+                );
+            }
+        }
+
+        for align in 0..=128 {
+            for len in [1, 15, 16, 17, 63, 64, 65, 130] {
+                for pos in 0..len {
+                    for &needle in &[0x1B, b'\n', b'\r'] {
+                        backing[align + pos] = needle;
+                        let slice = &backing[align..align + len];
+                        assert_eq!(
+                            find_any_of_3(slice, 0x1B, b'\n', b'\r'),
+                            find_any_of_3_scalar(slice, 0x1B, b'\n', b'\r'),
+                            "mismatch for align={align} len={len} pos={pos} needle={needle:#x}"
+                        );
+                        if pos + 3 < len {
+                            let later = match needle {
+                                0x1B => b'\r',
+                                b'\n' => 0x1B,
+                                _ => b'\n',
+                            };
+                            backing[align + pos + 3] = later;
+                            assert_eq!(
+                                find_any_of_3(&backing[align..align + len], 0x1B, b'\n', b'\r'),
+                                Some(pos)
+                            );
+                            backing[align + pos + 3] = 0x55;
+                        }
+                        backing[align + pos] = 0x55;
+                    }
+                }
+            }
+        }
+
+        assert_eq!(find_any_of_3(b"abc\rdef", b'\r', b'\r', b'\r'), Some(3));
+    }
+
+    #[test]
+    fn find_outside_csi_params_honors_range_boundaries_across_alignments_and_lengths() {
+        let mut backing = vec![b';'; 640];
+        for (idx, slot) in backing.iter_mut().enumerate() {
+            *slot = 0x20 + (idx as u8 % 0x20);
+        }
+
+        for align in 0..=128 {
+            for len in [0, 1, 2, 15, 16, 17, 19, 31, 32, 63, 64, 65, 128, 256, 512] {
+                let slice = &backing[align..align + len];
+                assert_eq!(
+                    find_outside_csi_params(slice),
+                    find_outside_csi_params_scalar(slice),
+                    "expected None for pure CSI params align={align} len={len}"
+                );
+            }
+        }
+
+        for &outside in &[
+            0x00u8, 0x0A, 0x1B, 0x1F, 0x40, b'H', b'm', 0x7E, 0x7F, 0x80, 0xFF,
+        ] {
+            for align in 0..=128 {
+                for len in [1usize, 15, 16, 17, 32, 63, 64, 65, 129] {
+                    for pos in [0, 1, len / 2, len.saturating_sub(2), len - 1] {
+                        let saved = backing[align + pos];
+                        backing[align + pos] = outside;
+                        let slice = &backing[align..align + len];
+                        assert_eq!(
+                            find_outside_csi_params(slice),
+                            find_outside_csi_params_scalar(slice),
+                            "outside={outside:#x} align={align} len={len} pos={pos}"
+                        );
+                        backing[align + pos] = saved;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contains_artifact_hint_matches_scalar_across_alignments_lengths_and_trigram_boundaries() {
+        let mut backing = vec![b'x'; 640];
+
+        for align in 0..=128 {
+            for len in 0..=160 {
+                let slice = &backing[align..align + len];
+                assert_eq!(
+                    contains_artifact_hint(slice),
+                    contains_artifact_hint_scalar(slice),
+                    "unexpected hint for align={align} len={len}"
+                );
+            }
+        }
+
+        let trigrams: [&[u8; 3]; 12] = [
+            b"art", b"Art", b"ART", b"aRt", b"arT", b"ArT", b"aRT", b"ARt", b".ht", b".HT", b".Ht",
+            b".hT",
+        ];
+
+        for align in [0, 1, 7, 15, 16, 17, 31, 63, 64, 127, 128] {
+            for len in [
+                3, 4, 15, 16, 17, 18, 19, 20, 31, 32, 33, 47, 48, 63, 64, 65, 66, 79, 80, 81, 128,
+                145, 256, 512,
+            ] {
+                for pos in 0..=(len - 3) {
+                    let trigram = trigrams[(align + len + pos) % trigrams.len()];
+                    backing[align + pos..align + pos + 3].copy_from_slice(trigram);
+                    let slice = &backing[align..align + len];
+                    assert!(
+                        contains_artifact_hint(slice),
+                        "missed trigram {trigram:?} at align={align} len={len} pos={pos}"
+                    );
+                    assert_eq!(
+                        contains_artifact_hint(slice),
+                        contains_artifact_hint_scalar(slice)
+                    );
+                    backing[align + pos..align + pos + 3].copy_from_slice(b"xxx");
+                }
+            }
+        }
+
+        let false_triggers: [&[u8]; 8] = [
+            b"\x0eht",
+            b"xxxxxxxxxxxxxxxx\x0ehtxxxxxxxxxxxxxxxx",
+            b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\x0eht",
+            b"ar",
+            b".h",
+            b"a.t",
+            b"compiling crates/code-buddy-core/src/lib.rs in 1.2s",
+            b"xxxxxxxxxxxxxxxx!rtxxxxxxxxxxxxxxxx",
+        ];
+        for sample in false_triggers {
+            assert_eq!(
+                contains_artifact_hint(sample),
+                contains_artifact_hint_scalar(sample),
+                "false trigger mismatch for {sample:?}"
+            );
+            assert!(!contains_artifact_hint(sample));
+        }
+    }
+
+    #[test]
+    fn is_ascii_subsequence_ci_matches_scalar_across_alignments_lengths_and_punctuation() {
+        let mut backing = vec![b'z'; 640];
+
+        for align in 0..=128 {
+            for len in [0, 1, 7, 15, 16, 17, 31, 32, 63, 64, 65, 128, 256, 512] {
+                let slice = &backing[align..align + len];
+                assert!(is_ascii_subsequence_ci(b"", slice));
+                assert_eq!(
+                    is_ascii_subsequence_ci(b"pal", slice),
+                    is_ascii_subsequence_ci_scalar(b"pal", slice)
+                );
+            }
+        }
+
+        for align in [0, 1, 15, 16, 31, 63, 64, 128] {
+            for len in [5, 16, 17, 32, 64, 65, 128, 256, 512] {
+                let positions = [0, len / 4, len / 2, (3 * len) / 4, len - 1];
+                let letters = *b"PaL_0";
+                for (&pos, &ch) in positions.iter().zip(letters.iter()) {
+                    backing[align + pos] = ch;
+                }
+                let slice = &backing[align..align + len];
+                assert!(is_ascii_subsequence_ci(b"pal_0", slice));
+                assert!(is_ascii_subsequence_ci(b"PAL_0", slice));
+                assert!(!is_ascii_subsequence_ci(b"pal_1", slice));
+                for &pos in &positions {
+                    backing[align + pos] = b'z';
+                }
+            }
+        }
+
+        let control_non_matches: [(&[u8], &[u8]); 5] = [
+            (b".", b"xxxxxxxxxxxxxxxx\x0exxxxxxxxxxxxxxxx"),
+            (b"0", b"xxxxxxxxxxxxxxxx\x10xxxxxxxxxxxxxxxx"),
+            (b"-", b"xxxxxxxxxxxxxxxx\x0dxxxxxxxxxxxxxxxx"),
+            (b" ", b"xxxxxxxxxxxxxxxx\x00xxxxxxxxxxxxxxxx"),
+            (b"_", b"xxxxxxxxxxxxxxxx\x7fxxxxxxxxxxxxxxxx"),
+        ];
+        for (needle, hay) in control_non_matches {
+            assert_eq!(
+                is_ascii_subsequence_ci(needle, hay),
+                is_ascii_subsequence_ci_scalar(needle, hay)
+            );
+            assert!(!is_ascii_subsequence_ci(needle, hay));
+        }
+
+        assert!(is_ascii_subsequence_ci(
+            b"palette.rs",
+            b"crates/code-buddy-core/src/Palette.RS"
+        ));
+        assert!(!is_ascii_subsequence_ci(b"abcd", b"abc"));
     }
 }

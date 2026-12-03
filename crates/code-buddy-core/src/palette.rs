@@ -6,6 +6,7 @@ use crate::session_history::{
     SessionHistoryEntry, UnattachedPaneItem, format_history_entry_subtitle,
     format_relative_closed_age, format_unattached_pane_subtitle, history_entry_keywords,
 };
+use crate::simd;
 use crate::theme::ThemePreset;
 
 /// Base `default_priority` offset placing unattached live `tmux` panes after already-open Sessions in `Cmd+K` (10,000 leaves room for any realistic live session count) (`PROG-051`).
@@ -23,35 +24,48 @@ pub const MAX_PALETTE_QUERY_CHARS: usize = 256;
 const MAX_SCORED_TOKEN_CHARS: usize = 64;
 /// Maximum candidate length scored with the full dynamic-programming alignment matrix before falling back to greedy subsequence matching.
 const MAX_SCORED_CANDIDATE_CHARS: usize = 512;
-/// Sentinel score representing an unreachable dynamic-programming state without risking signed overflow.
-const NEG_INF_SCORE: i64 = i64::MIN / 4;
+/// Sentinel score representing an unreachable `i32` dynamic-programming state without risking signed overflow.
+const NEG_INF_DP_SCORE: i32 = i32::MIN / 4;
+/// Reachability threshold separating valid `i32` DP scores from `NEG_INF_DP_SCORE`.
+const NEG_INF_DP_THRESHOLD: i32 = NEG_INF_DP_SCORE / 2;
 
-/// Base reward granted for each matched query character.
-const SCORE_CHAR_MATCH: i64 = 16;
+/// Base reward granted for each matched query character (`i32` DP scale).
+const SCORE_CHAR_MATCH_DP: i32 = 16;
+/// Bonus awarded when a query character immediately follows the previous matched character (`i32` DP scale).
+const SCORE_CONSECUTIVE_BONUS_DP: i32 = 32;
+/// Bonus awarded when a match begins at index 0 or immediately after a word separator (`i32` DP scale).
+const SCORE_WORD_BOUNDARY_BONUS_DP: i32 = 28;
+/// Bonus awarded when a match begins immediately after a path separator (`i32` DP scale).
+const SCORE_PATH_SEPARATOR_BONUS_DP: i32 = 32;
+/// Bonus awarded when a match hits a camelCase transition (`i32` DP scale).
+const SCORE_CAMEL_CASE_BONUS_DP: i32 = 20;
+/// Bonus awarded for matching the first character of a file path's basename (`i32` DP scale).
+const SCORE_BASENAME_START_BONUS_DP: i32 = 36;
+/// Bonus awarded for each subsequent character matched inside a file path's basename (`i32` DP scale).
+const SCORE_BASENAME_CHAR_BONUS_DP: i32 = 12;
+/// Penalty applied when starting a non-consecutive gap between two matched characters (`i32` DP scale).
+const PENALTY_GAP_START_DP: i32 = 8;
+/// Per-character extension penalty for longer unmatched gaps between matched characters (`i32` DP scale).
+const PENALTY_GAP_EXTENSION_DP: i32 = 1;
+/// Per-character leading offset penalty before the first matched character (`i32` DP scale).
+const PENALTY_LEADING_CHAR_DP: i32 = 1;
+/// Upper bound on the leading-offset penalty so deep matches remain comparable to shorter ones (`i32` DP scale).
+const MAX_LEADING_PENALTY_DP: i32 = 18;
+
 /// Bonus awarded when a query character immediately follows the previous matched character.
-const SCORE_CONSECUTIVE_BONUS: i64 = 32;
-/// Bonus awarded when a match begins at index 0 or immediately after a word separator (`_`, `-`, `.`, `:`, whitespace).
-const SCORE_WORD_BOUNDARY_BONUS: i64 = 28;
-/// Bonus awarded when a match begins immediately after a path separator (`/` or `\`).
-const SCORE_PATH_SEPARATOR_BONUS: i64 = 32;
-/// Bonus awarded when a match hits a camelCase transition (`aB`).
-const SCORE_CAMEL_CASE_BONUS: i64 = 20;
+const SCORE_CONSECUTIVE_BONUS: i64 = SCORE_CONSECUTIVE_BONUS_DP as i64;
 /// Bonus awarded when a token matches a contiguous prefix of the candidate or its filename basename.
 const SCORE_EXACT_PREFIX_BONUS: i64 = 48;
 /// Bonus awarded when a token equals the entire candidate or its entire filename basename.
 const SCORE_EXACT_MATCH_BONUS: i64 = 96;
-/// Bonus awarded for matching the first character of a file path's basename after the final `/`.
-const SCORE_BASENAME_START_BONUS: i64 = 36;
-/// Bonus awarded for each subsequent character matched inside a file path's basename.
-const SCORE_BASENAME_CHAR_BONUS: i64 = 12;
 /// Penalty applied when starting a non-consecutive gap between two matched characters.
-const PENALTY_GAP_START: i64 = 8;
+const PENALTY_GAP_START: i64 = PENALTY_GAP_START_DP as i64;
 /// Per-character extension penalty for longer unmatched gaps between matched characters.
-const PENALTY_GAP_EXTENSION: i64 = 1;
+const PENALTY_GAP_EXTENSION: i64 = PENALTY_GAP_EXTENSION_DP as i64;
 /// Per-character leading offset penalty before the first matched character (capped by `MAX_LEADING_PENALTY`).
-const PENALTY_LEADING_CHAR: i64 = 1;
+const PENALTY_LEADING_CHAR: i64 = PENALTY_LEADING_CHAR_DP as i64;
 /// Upper bound on the leading-offset penalty so deep matches remain comparable to shorter ones.
-const MAX_LEADING_PENALTY: i64 = 18;
+const MAX_LEADING_PENALTY: i64 = MAX_LEADING_PENALTY_DP as i64;
 /// Tie-breaking divisor translating candidate length into a mild preference for shorter labels.
 const PENALTY_CANDIDATE_LENGTH_DIVISOR: i64 = 4;
 /// Upper bound on the candidate-length tie-breaker so long labels never turn valid matches negative.
@@ -74,9 +88,109 @@ pub struct FuzzyMatch {
     pub matched_indices: Vec<usize>,
 }
 
+/// Pre-lowercased query token carrying both Unicode scalars and an optional ASCII byte fast path.
+pub(crate) struct QueryToken {
+    /// Lowercased Unicode scalar values aligned 1:1 with the input token.
+    chars: Vec<char>,
+    /// Lowercased ASCII bytes when every scalar in the token is ASCII (`< 0x80`).
+    ascii_lower: Option<Vec<u8>>,
+    /// `true` when an ASCII token contains `'i'` or `'k'` (the only ASCII letters reachable via non-ASCII `char::to_lowercase()`: `U+0130` and `U+212A`).
+    has_unicode_ascii_fold_target: bool,
+}
+
+impl QueryToken {
+    /// Builds a `QueryToken` from one whitespace-delimited query term.
+    fn from_str(token: &str) -> Self {
+        let chars: Vec<char> = token.chars().map(fold_char_lower).collect();
+        let ascii_lower = if chars.iter().all(char::is_ascii) {
+            Some(chars.iter().map(|&ch| ch as u8).collect::<Vec<u8>>())
+        } else {
+            None
+        };
+        let has_unicode_ascii_fold_target = ascii_lower
+            .as_deref()
+            .is_some_and(|bytes| bytes.iter().any(|&b| b == b'i' || b == b'k'));
+        Self {
+            chars,
+            ascii_lower,
+            has_unicode_ascii_fold_target,
+        }
+    }
+}
+
+/// Reusable scratch buffers hoisted across candidates in `rank_palette_items` to avoid per-candidate `Vec` allocations.
+#[derive(Default)]
+struct FuzzyScratch {
+    /// Reused lowercased ASCII bytes for the ASCII candidate fast path.
+    cand_lower_bytes: Vec<u8>,
+    /// Reused original Unicode scalars for non-ASCII candidates.
+    cand_chars: Vec<char>,
+    /// Reused lowercased Unicode scalars aligned 1:1 with `cand_chars`.
+    cand_lower_chars: Vec<char>,
+    /// Per-position structural bonuses (`i32`) for the current candidate.
+    bonuses: Vec<i32>,
+    /// Previous DP row best match scores per candidate column.
+    prev_match_score: Vec<i32>,
+    /// Current DP row best match scores per candidate column.
+    curr_match_score: Vec<i32>,
+    /// Previous DP row best open-gap scores per candidate column.
+    prev_open_gap_score: Vec<i32>,
+    /// Current DP row best open-gap scores per candidate column.
+    curr_open_gap_score: Vec<i32>,
+    /// Previous DP row column index where each best open gap originated.
+    prev_open_gap_pos: Vec<u16>,
+    /// Current DP row column index where each best open gap originated.
+    curr_open_gap_pos: Vec<u16>,
+    /// Flattened `token_len * candidate_len` backtrack table storing prior matched column indices.
+    prev_match: Vec<u16>,
+    /// Reusable buffer storing one token's backtracked character indices.
+    token_indices: Vec<usize>,
+    /// Reusable buffer accumulating matched character indices inside `item.title`.
+    title_indices: Vec<usize>,
+    /// Reusable buffer accumulating matched character indices inside `item.subtitle`.
+    subtitle_indices: Vec<usize>,
+}
+
+impl FuzzyScratch {
+    /// Ensures rolling 2-row DP slices and `prev_match` cover `(token_len, candidate_len)` without reallocating once warm.
+    fn ensure_dp_capacity(&mut self, token_len: usize, candidate_len: usize) {
+        if self.prev_match_score.len() < candidate_len {
+            self.prev_match_score
+                .resize(candidate_len, NEG_INF_DP_SCORE);
+        }
+        if self.curr_match_score.len() < candidate_len {
+            self.curr_match_score
+                .resize(candidate_len, NEG_INF_DP_SCORE);
+        }
+        if self.prev_open_gap_score.len() < candidate_len {
+            self.prev_open_gap_score
+                .resize(candidate_len, NEG_INF_DP_SCORE);
+        }
+        if self.curr_open_gap_score.len() < candidate_len {
+            self.curr_open_gap_score
+                .resize(candidate_len, NEG_INF_DP_SCORE);
+        }
+        if self.prev_open_gap_pos.len() < candidate_len {
+            self.prev_open_gap_pos.resize(candidate_len, 0);
+        }
+        if self.curr_open_gap_pos.len() < candidate_len {
+            self.curr_open_gap_pos.resize(candidate_len, 0);
+        }
+        let total_cells = token_len.saturating_mul(candidate_len);
+        if self.prev_match.len() < total_cells {
+            self.prev_match.resize(total_cells, 0);
+        }
+    }
+}
+
 /// Maps a single Unicode scalar to its primary lowercase character so candidate char-index alignment stays 1:1.
+#[inline]
 fn fold_char_lower(ch: char) -> char {
-    ch.to_lowercase().next().unwrap_or(ch)
+    if ch.is_ascii() {
+        ch.to_ascii_lowercase()
+    } else {
+        ch.to_lowercase().next().unwrap_or(ch)
+    }
 }
 
 /// Returns the starting character index of the filename basename after the last path separator, or `0` when none exists.
@@ -84,6 +198,15 @@ fn basename_start_char_index(chars: &[char]) -> usize {
     chars
         .iter()
         .rposition(|&ch| ch == '/' || ch == '\\')
+        .map_or(0, |sep| sep.saturating_add(1))
+}
+
+/// Returns the starting byte/char index of the filename basename for an ASCII path, or `0` when none exists.
+#[inline]
+fn basename_start_ascii_index(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rposition(|&byte| byte == b'/' || byte == b'\\')
         .map_or(0, |sep| sep.saturating_add(1))
 }
 
@@ -104,43 +227,69 @@ fn is_subsequence_of_str(token_lower: &[char], text: &str) -> bool {
     false
 }
 
-/// Returns `true` when `token_lower` is an ordered subsequence of `cand_lower`.
-fn is_subsequence(token_lower: &[char], cand_lower: &[char]) -> bool {
-    let mut token_iter = token_lower.iter().copied();
-    let Some(mut expected) = token_iter.next() else {
-        return true;
-    };
-    for &ch in cand_lower {
-        if ch == expected {
-            let Some(next) = token_iter.next() else {
-                return true;
-            };
-            expected = next;
+/// NEON-accelerated subsequence pre-filter using ASCII byte scanning when sound, with exact Unicode fallback.
+#[inline]
+fn is_subsequence_token(token: &QueryToken, text: &str) -> bool {
+    if let Some(needle_ascii) = token.ascii_lower.as_deref() {
+        if text.is_ascii() {
+            return simd::is_ascii_subsequence_ci(needle_ascii, text.as_bytes());
+        }
+        if simd::is_ascii_subsequence_ci(needle_ascii, text.as_bytes()) {
+            return true;
+        }
+        if !token.has_unicode_ascii_fold_target {
+            return false;
         }
     }
-    false
+    is_subsequence_of_str(&token.chars, text)
 }
 
 /// Computes the per-position structural bonus for matching `cand_chars[j]`.
-fn position_bonus(cand_chars: &[char], j: usize, basename_start: usize) -> i64 {
-    let mut bonus = SCORE_CHAR_MATCH;
+fn position_bonus(cand_chars: &[char], j: usize, basename_start: usize) -> i32 {
+    let mut bonus = SCORE_CHAR_MATCH_DP;
     if j == 0 {
-        bonus = bonus.saturating_add(SCORE_WORD_BOUNDARY_BONUS);
+        bonus = bonus.saturating_add(SCORE_WORD_BOUNDARY_BONUS_DP);
     } else if let (Some(&prev), Some(&curr)) = (cand_chars.get(j - 1), cand_chars.get(j)) {
         if prev == '/' || prev == '\\' {
-            bonus = bonus.saturating_add(SCORE_PATH_SEPARATOR_BONUS);
+            bonus = bonus.saturating_add(SCORE_PATH_SEPARATOR_BONUS_DP);
         } else if matches!(prev, '_' | '-' | '.' | ':' | ' ' | '\t') {
-            bonus = bonus.saturating_add(SCORE_WORD_BOUNDARY_BONUS);
+            bonus = bonus.saturating_add(SCORE_WORD_BOUNDARY_BONUS_DP);
         } else if prev.is_lowercase() && curr.is_uppercase() {
-            bonus = bonus.saturating_add(SCORE_CAMEL_CASE_BONUS);
+            bonus = bonus.saturating_add(SCORE_CAMEL_CASE_BONUS_DP);
         }
     }
 
     if basename_start > 0 {
         if j == basename_start {
-            bonus = bonus.saturating_add(SCORE_BASENAME_START_BONUS);
+            bonus = bonus.saturating_add(SCORE_BASENAME_START_BONUS_DP);
         } else if j > basename_start {
-            bonus = bonus.saturating_add(SCORE_BASENAME_CHAR_BONUS);
+            bonus = bonus.saturating_add(SCORE_BASENAME_CHAR_BONUS_DP);
+        }
+    }
+    bonus
+}
+
+/// Computes the per-position structural bonus for matching ASCII byte `cand_bytes[j]`.
+#[inline]
+fn position_bonus_ascii(cand_bytes: &[u8], j: usize, basename_start: usize) -> i32 {
+    let mut bonus = SCORE_CHAR_MATCH_DP;
+    if j == 0 {
+        bonus = bonus.saturating_add(SCORE_WORD_BOUNDARY_BONUS_DP);
+    } else if let (Some(&prev), Some(&curr)) = (cand_bytes.get(j - 1), cand_bytes.get(j)) {
+        if prev == b'/' || prev == b'\\' {
+            bonus = bonus.saturating_add(SCORE_PATH_SEPARATOR_BONUS_DP);
+        } else if matches!(prev, b'_' | b'-' | b'.' | b':' | b' ' | b'\t') {
+            bonus = bonus.saturating_add(SCORE_WORD_BOUNDARY_BONUS_DP);
+        } else if prev.is_ascii_lowercase() && curr.is_ascii_uppercase() {
+            bonus = bonus.saturating_add(SCORE_CAMEL_CASE_BONUS_DP);
+        }
+    }
+
+    if basename_start > 0 {
+        if j == basename_start {
+            bonus = bonus.saturating_add(SCORE_BASENAME_START_BONUS_DP);
+        } else if j > basename_start {
+            bonus = bonus.saturating_add(SCORE_BASENAME_CHAR_BONUS_DP);
         }
     }
     bonus
@@ -180,14 +329,15 @@ fn finalize_token_score(
         .max(MIN_POSITIVE_TOKEN_SCORE)
 }
 
-/// Scores a single lowercase token against a candidate using greedy subsequence fallback for oversized inputs.
-fn fuzzy_match_greedy_fallback(
-    token_lower: &[char],
-    cand_chars: &[char],
-    cand_lower: &[char],
+/// Scores one oversized token or candidate greedily into `out_indices`, shared by ASCII and Unicode paths (`RULE-027`).
+fn greedy_fallback_into<T: Copy + Eq>(
+    token_lower: &[T],
+    cand_lower: &[T],
     basename_start: usize,
-) -> Option<(i64, Vec<usize>)> {
-    let mut indices = Vec::with_capacity(token_lower.len());
+    bonus_at: impl Fn(usize) -> i64,
+    out_indices: &mut Vec<usize>,
+) -> Option<i64> {
+    out_indices.clear();
     let mut score: i64 = 0;
     let mut prev_pos: Option<usize> = None;
     let mut search_from = 0usize;
@@ -196,9 +346,9 @@ fn fuzzy_match_greedy_fallback(
         let found_rel = cand_lower
             .get(search_from..)?
             .iter()
-            .position(|&c| c == needle)?;
+            .position(|&elem| elem == needle)?;
         let pos = search_from.saturating_add(found_rel);
-        score = score.saturating_add(position_bonus(cand_chars, pos, basename_start));
+        score = score.saturating_add(bonus_at(pos));
         if let Some(prev) = prev_pos {
             if pos == prev.saturating_add(1) {
                 score = score.saturating_add(SCORE_CONSECUTIVE_BONUS);
@@ -219,170 +369,276 @@ fn fuzzy_match_greedy_fallback(
                 .min(MAX_LEADING_PENALTY);
             score = score.saturating_sub(lead_penalty);
         }
-        indices.push(pos);
+        out_indices.push(pos);
         prev_pos = Some(pos);
         search_from = pos.saturating_add(1);
     }
 
-    let final_score = finalize_token_score(
+    Some(finalize_token_score(
         score,
-        &indices,
+        out_indices,
         token_lower.len(),
         cand_lower.len(),
         basename_start,
-    );
-    Some((final_score, indices))
+    ))
 }
 
-/// Scores one pre-lowercased query token against a candidate via exact affine-gap dynamic programming.
-fn fuzzy_match_lower_token(
-    token_lower: &[char],
-    cand_chars: &[char],
-    cand_lower: &[char],
+/// Runs exact 2-row `i32` affine-gap DP using pre-populated `scratch.bonuses` and writes backtracked indices into `scratch.token_indices` (`RULE-027`).
+fn run_affine_dp_into<T: Copy + Eq>(
+    token_lower: &[T],
+    cand_lower: &[T],
     basename_start: usize,
-) -> Option<(i64, Vec<usize>)> {
-    if token_lower.is_empty() {
-        return Some((0, Vec::new()));
-    }
+    scratch: &mut FuzzyScratch,
+) -> Option<i64> {
     let token_len = token_lower.len();
     let candidate_len = cand_lower.len();
-    if token_len > candidate_len || !is_subsequence(token_lower, cand_lower) {
-        return None;
-    }
+    scratch.ensure_dp_capacity(token_len, candidate_len);
 
-    if token_len > MAX_SCORED_TOKEN_CHARS || candidate_len > MAX_SCORED_CANDIDATE_CHARS {
-        return fuzzy_match_greedy_fallback(token_lower, cand_chars, cand_lower, basename_start);
-    }
-
-    let bonuses: Vec<i64> = (0..candidate_len)
-        .map(|j| position_bonus(cand_chars, j, basename_start))
-        .collect();
-
-    let total_cells = token_len.saturating_mul(candidate_len);
-    let mut match_score = vec![NEG_INF_SCORE; total_cells];
-    let mut open_gap_score = vec![NEG_INF_SCORE; total_cells];
-    let mut open_gap_pos = vec![0usize; total_cells];
-    let mut prev_match = vec![0usize; total_cells];
-
+    let bonuses = &scratch.bonuses[..candidate_len];
     let first_needle = token_lower[0];
-    for j in 0..candidate_len {
-        if cand_lower[j] == first_needle {
+    for (j, &cand_elem) in cand_lower.iter().enumerate() {
+        if cand_elem == first_needle {
             let relative_lead = if basename_start > 0 && j >= basename_start {
                 j.saturating_sub(basename_start)
             } else {
                 j
             };
-            let lead_penalty = (relative_lead as i64)
-                .saturating_mul(PENALTY_LEADING_CHAR)
-                .min(MAX_LEADING_PENALTY);
-            match_score[j] = bonuses[j].saturating_sub(lead_penalty);
+            let lead_penalty = (relative_lead as i32)
+                .saturating_mul(PENALTY_LEADING_CHAR_DP)
+                .min(MAX_LEADING_PENALTY_DP);
+            scratch.prev_match_score[j] = bonuses[j].saturating_sub(lead_penalty);
+        } else {
+            scratch.prev_match_score[j] = NEG_INF_DP_SCORE;
         }
 
-        if j > 0 {
-            let mut gap_best = NEG_INF_SCORE;
-            let mut gap_best_pos = 0usize;
-            if open_gap_score[j - 1] > NEG_INF_SCORE / 2 {
-                gap_best = open_gap_score[j - 1].saturating_sub(PENALTY_GAP_EXTENSION);
-                gap_best_pos = open_gap_pos[j - 1];
-            }
-            if match_score[j - 1] > NEG_INF_SCORE / 2 {
-                let start_gap = match_score[j - 1].saturating_sub(PENALTY_GAP_START);
-                if start_gap >= gap_best {
-                    gap_best = start_gap;
-                    gap_best_pos = j - 1;
+        if token_len > 1 {
+            if j == 0 {
+                scratch.prev_open_gap_score[0] = NEG_INF_DP_SCORE;
+                scratch.prev_open_gap_pos[0] = 0;
+            } else {
+                let mut gap_best = NEG_INF_DP_SCORE;
+                let mut gap_best_pos = 0u16;
+                let prev_gap = scratch.prev_open_gap_score[j - 1];
+                if prev_gap > NEG_INF_DP_THRESHOLD {
+                    gap_best = prev_gap.saturating_sub(PENALTY_GAP_EXTENSION_DP);
+                    gap_best_pos = scratch.prev_open_gap_pos[j - 1];
                 }
+                let prev_match_val = scratch.prev_match_score[j - 1];
+                if prev_match_val > NEG_INF_DP_THRESHOLD {
+                    let start_gap = prev_match_val.saturating_sub(PENALTY_GAP_START_DP);
+                    if start_gap >= gap_best {
+                        gap_best = start_gap;
+                        gap_best_pos = (j - 1) as u16;
+                    }
+                }
+                scratch.prev_open_gap_score[j] = gap_best;
+                scratch.prev_open_gap_pos[j] = gap_best_pos;
             }
-            open_gap_score[j] = gap_best;
-            open_gap_pos[j] = gap_best_pos;
         }
     }
 
     for (i, &needle) in token_lower.iter().enumerate().skip(1) {
         let row_offset = i.saturating_mul(candidate_len);
-        let prev_row_offset = (i - 1).saturating_mul(candidate_len);
+        scratch.curr_open_gap_score[i] = NEG_INF_DP_SCORE;
+        scratch.curr_open_gap_pos[i] = 0;
 
         for j in i..candidate_len {
             let idx = row_offset.saturating_add(j);
-
             if cand_lower[j] == needle {
-                let mut chosen_score = NEG_INF_SCORE;
-                let mut chosen_prev = 0usize;
+                let mut chosen_score = NEG_INF_DP_SCORE;
+                let mut chosen_prev = 0u16;
 
-                let consec_prev = match_score[prev_row_offset.saturating_add(j - 1)];
-                if consec_prev > NEG_INF_SCORE / 2 {
+                let consec_prev = scratch.prev_match_score[j - 1];
+                if consec_prev > NEG_INF_DP_THRESHOLD {
                     chosen_score = consec_prev
                         .saturating_add(bonuses[j])
-                        .saturating_add(SCORE_CONSECUTIVE_BONUS);
-                    chosen_prev = j - 1;
+                        .saturating_add(SCORE_CONSECUTIVE_BONUS_DP);
+                    chosen_prev = (j - 1) as u16;
                 }
 
-                let gap_prev = open_gap_score[prev_row_offset.saturating_add(j - 1)];
-                if gap_prev > NEG_INF_SCORE / 2 {
+                let gap_prev = scratch.prev_open_gap_score[j - 1];
+                if gap_prev > NEG_INF_DP_THRESHOLD {
                     let gap_candidate = gap_prev.saturating_add(bonuses[j]);
                     if gap_candidate > chosen_score {
                         chosen_score = gap_candidate;
-                        chosen_prev = open_gap_pos[prev_row_offset.saturating_add(j - 1)];
+                        chosen_prev = scratch.prev_open_gap_pos[j - 1];
                     }
                 }
 
-                if chosen_score > NEG_INF_SCORE / 2 {
-                    match_score[idx] = chosen_score;
-                    prev_match[idx] = chosen_prev;
+                if chosen_score > NEG_INF_DP_THRESHOLD {
+                    scratch.curr_match_score[j] = chosen_score;
+                    scratch.prev_match[idx] = chosen_prev;
+                } else {
+                    scratch.curr_match_score[j] = NEG_INF_DP_SCORE;
                 }
+            } else {
+                scratch.curr_match_score[j] = NEG_INF_DP_SCORE;
             }
 
             if j > i {
-                let mut gap_best = NEG_INF_SCORE;
-                let mut gap_best_pos = 0usize;
-                if open_gap_score[idx - 1] > NEG_INF_SCORE / 2 {
-                    gap_best = open_gap_score[idx - 1].saturating_sub(PENALTY_GAP_EXTENSION);
-                    gap_best_pos = open_gap_pos[idx - 1];
+                let mut gap_best = NEG_INF_DP_SCORE;
+                let mut gap_best_pos = 0u16;
+                let left_gap = scratch.curr_open_gap_score[j - 1];
+                if left_gap > NEG_INF_DP_THRESHOLD {
+                    gap_best = left_gap.saturating_sub(PENALTY_GAP_EXTENSION_DP);
+                    gap_best_pos = scratch.curr_open_gap_pos[j - 1];
                 }
-                if match_score[idx - 1] > NEG_INF_SCORE / 2 {
-                    let start_gap = match_score[idx - 1].saturating_sub(PENALTY_GAP_START);
+                let left_match = scratch.curr_match_score[j - 1];
+                if left_match > NEG_INF_DP_THRESHOLD {
+                    let start_gap = left_match.saturating_sub(PENALTY_GAP_START_DP);
                     if start_gap >= gap_best {
                         gap_best = start_gap;
-                        gap_best_pos = j - 1;
+                        gap_best_pos = (j - 1) as u16;
                     }
                 }
-                open_gap_score[idx] = gap_best;
-                open_gap_pos[idx] = gap_best_pos;
+                scratch.curr_open_gap_score[j] = gap_best;
+                scratch.curr_open_gap_pos[j] = gap_best_pos;
             }
         }
+
+        std::mem::swap(&mut scratch.prev_match_score, &mut scratch.curr_match_score);
+        std::mem::swap(
+            &mut scratch.prev_open_gap_score,
+            &mut scratch.curr_open_gap_score,
+        );
+        std::mem::swap(
+            &mut scratch.prev_open_gap_pos,
+            &mut scratch.curr_open_gap_pos,
+        );
     }
 
-    let last_row = (token_len - 1).saturating_mul(candidate_len);
-    let mut best_end_score = NEG_INF_SCORE;
+    let mut best_end_score = NEG_INF_DP_SCORE;
     let mut best_end_pos = 0usize;
     for j in (token_len - 1)..candidate_len {
-        let cell_score = match_score[last_row.saturating_add(j)];
+        let cell_score = scratch.prev_match_score[j];
         if cell_score > best_end_score {
             best_end_score = cell_score;
             best_end_pos = j;
         }
     }
-    if best_end_score <= NEG_INF_SCORE / 2 {
+    if best_end_score <= NEG_INF_DP_THRESHOLD {
         return None;
     }
 
-    let mut matched_indices = Vec::with_capacity(token_len);
+    scratch.token_indices.clear();
     let mut cursor = best_end_pos;
     for i in (0..token_len).rev() {
-        matched_indices.push(cursor);
+        scratch.token_indices.push(cursor);
         if i > 0 {
-            cursor = prev_match[i.saturating_mul(candidate_len).saturating_add(cursor)];
+            cursor = usize::from(
+                scratch.prev_match[i.saturating_mul(candidate_len).saturating_add(cursor)],
+            );
         }
     }
-    matched_indices.reverse();
+    scratch.token_indices.reverse();
 
-    let final_score = finalize_token_score(
-        best_end_score,
-        &matched_indices,
+    Some(finalize_token_score(
+        i64::from(best_end_score),
+        &scratch.token_indices,
         token_len,
         candidate_len,
         basename_start,
-    );
-    Some((final_score, matched_indices))
+    ))
+}
+
+/// Scores one pre-lowercased `QueryToken` against `text` using reusable `scratch` buffers (`RULE-027`).
+///
+/// Assumes `is_subsequence_token(token, text)` already succeeded; populates `scratch.token_indices` on success.
+fn score_token_against_text(
+    token: &QueryToken,
+    text: &str,
+    use_basename: bool,
+    scratch: &mut FuzzyScratch,
+) -> Option<i64> {
+    if token.chars.is_empty() {
+        scratch.token_indices.clear();
+        return Some(0);
+    }
+
+    if let Some(needle_ascii) = token.ascii_lower.as_deref()
+        && text.is_ascii()
+    {
+        let cand_bytes = text.as_bytes();
+        let token_len = needle_ascii.len();
+        let candidate_len = cand_bytes.len();
+        if token_len > candidate_len {
+            return None;
+        }
+        let basename_start = if use_basename {
+            basename_start_ascii_index(cand_bytes)
+        } else {
+            0
+        };
+
+        scratch.cand_lower_bytes.clear();
+        scratch
+            .cand_lower_bytes
+            .extend(cand_bytes.iter().map(u8::to_ascii_lowercase));
+
+        if token_len > MAX_SCORED_TOKEN_CHARS || candidate_len > MAX_SCORED_CANDIDATE_CHARS {
+            let cand_lower_bytes = std::mem::take(&mut scratch.cand_lower_bytes);
+            let result = greedy_fallback_into(
+                needle_ascii,
+                &cand_lower_bytes,
+                basename_start,
+                |j| i64::from(position_bonus_ascii(cand_bytes, j, basename_start)),
+                &mut scratch.token_indices,
+            );
+            scratch.cand_lower_bytes = cand_lower_bytes;
+            return result;
+        }
+
+        scratch.bonuses.clear();
+        scratch.bonuses.extend(
+            (0..candidate_len).map(|j| position_bonus_ascii(cand_bytes, j, basename_start)),
+        );
+        let cand_lower_bytes = std::mem::take(&mut scratch.cand_lower_bytes);
+        let result = run_affine_dp_into(needle_ascii, &cand_lower_bytes, basename_start, scratch);
+        scratch.cand_lower_bytes = cand_lower_bytes;
+        return result;
+    }
+
+    scratch.cand_chars.clear();
+    scratch.cand_chars.extend(text.chars());
+    let token_len = token.chars.len();
+    let candidate_len = scratch.cand_chars.len();
+    if token_len > candidate_len {
+        return None;
+    }
+    let basename_start = if use_basename {
+        basename_start_char_index(&scratch.cand_chars)
+    } else {
+        0
+    };
+
+    scratch.cand_lower_chars.clear();
+    scratch
+        .cand_lower_chars
+        .extend(scratch.cand_chars.iter().copied().map(fold_char_lower));
+
+    if token_len > MAX_SCORED_TOKEN_CHARS || candidate_len > MAX_SCORED_CANDIDATE_CHARS {
+        let cand_chars = std::mem::take(&mut scratch.cand_chars);
+        let cand_lower_chars = std::mem::take(&mut scratch.cand_lower_chars);
+        let result = greedy_fallback_into(
+            &token.chars,
+            &cand_lower_chars,
+            basename_start,
+            |j| i64::from(position_bonus(&cand_chars, j, basename_start)),
+            &mut scratch.token_indices,
+        );
+        scratch.cand_chars = cand_chars;
+        scratch.cand_lower_chars = cand_lower_chars;
+        return result;
+    }
+
+    scratch.bonuses.clear();
+    scratch
+        .bonuses
+        .extend((0..candidate_len).map(|j| position_bonus(&scratch.cand_chars, j, basename_start)));
+    let cand_lower_chars = std::mem::take(&mut scratch.cand_lower_chars);
+    let result = run_affine_dp_into(&token.chars, &cand_lower_chars, basename_start, scratch);
+    scratch.cand_lower_chars = cand_lower_chars;
+    result
 }
 
 /// Case-insensitive multi-token subsequence fuzzy matcher returning `(score, matched_indices)`.
@@ -390,10 +646,7 @@ fn fuzzy_match_lower_token(
 /// Splits `query` on whitespace; every token must match `candidate`. Rewards consecutive runs,
 /// word/path/camelCase boundaries, exact prefixes, and file path basename hits.
 pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
-    let tokens: Vec<Vec<char>> = query
-        .split_whitespace()
-        .map(|token| token.chars().map(fold_char_lower).collect())
-        .collect();
+    let tokens = tokenize_query_lower(query);
     if tokens.is_empty() {
         return Some(FuzzyMatch {
             score: 0,
@@ -403,22 +656,18 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     if candidate.is_empty()
         || !tokens
             .iter()
-            .all(|token| is_subsequence_of_str(token, candidate))
+            .all(|token| is_subsequence_token(token, candidate))
     {
         return None;
     }
 
-    let cand_chars: Vec<char> = candidate.chars().collect();
-    let cand_lower: Vec<char> = cand_chars.iter().copied().map(fold_char_lower).collect();
-    let basename_start = basename_start_char_index(&cand_chars);
-
+    let mut scratch = FuzzyScratch::default();
     let mut total_score: i64 = 0;
     let mut merged_indices: Vec<usize> = Vec::new();
     for token in &tokens {
-        let (token_score, indices) =
-            fuzzy_match_lower_token(token, &cand_chars, &cand_lower, basename_start)?;
+        let token_score = score_token_against_text(token, candidate, true, &mut scratch)?;
         total_score = total_score.saturating_add(token_score);
-        merged_indices.extend(indices);
+        merged_indices.extend_from_slice(&scratch.token_indices);
     }
 
     merged_indices.sort_unstable();
@@ -781,136 +1030,133 @@ pub struct RankedPaletteItem {
     pub subtitle_matched_indices: Vec<usize>,
 }
 
-/// Lazily prepared character vectors for one searchable field so non-matching items allocate nothing.
-struct PreparedField {
-    /// Original Unicode scalar values preserving case for camelCase boundary checks.
-    chars: Vec<char>,
-    /// Lowercased Unicode scalar values aligned 1:1 with `chars`.
-    lower: Vec<char>,
-    /// Starting index of the filename basename after the final path separator.
-    basename_start: usize,
-}
-
-impl PreparedField {
-    /// Builds character vectors for `text` on first use.
-    fn from_str(text: &str) -> Self {
-        let chars: Vec<char> = text.chars().collect();
-        let lower: Vec<char> = chars.iter().copied().map(fold_char_lower).collect();
-        let basename_start = basename_start_char_index(&chars);
-        Self {
-            chars,
-            lower,
-            basename_start,
-        }
-    }
-}
-
-/// Lightweight scored reference avoiding `PaletteItem` clones until the top `max_results` winners are selected.
-struct ScoredCandidate {
-    /// Index into the caller's `items` slice.
-    item_index: usize,
-    /// Combined multi-token fuzzy score.
-    score: i64,
-    /// Sorted Unicode scalar indices matched inside `item.title`.
-    title_matched_indices: Vec<usize>,
-    /// Sorted Unicode scalar indices matched inside `item.subtitle`.
-    subtitle_matched_indices: Vec<usize>,
-}
-
 /// Splits `query` on whitespace and lowercases each token for shared multi-field fuzzy scoring (`RULE-027`).
-pub(crate) fn tokenize_query_lower(query: &str) -> Vec<Vec<char>> {
-    query
-        .split_whitespace()
-        .map(|token| token.chars().map(fold_char_lower).collect())
-        .collect()
+pub(crate) fn tokenize_query_lower(query: &str) -> Vec<QueryToken> {
+    query.split_whitespace().map(QueryToken::from_str).collect()
 }
 
-/// Scores pre-lowercased query `tokens` against `(title, subtitle, keywords)`, lazily preparing fields only after zero-alloc subsequence checks succeed (`RULE-027`).
-pub(crate) fn score_text_fields(
-    tokens: &[Vec<char>],
+/// Scores pre-lowercased query `tokens` against `(title, subtitle, keywords)` into reusable `scratch` buffers (`RULE-027`).
+///
+/// When `collect_indices` is `true`, sorted deduplicated highlight indices are left in
+/// `scratch.title_indices` and `scratch.subtitle_indices`; when `false`, no highlight vectors are touched.
+fn score_text_fields_with_scratch(
+    tokens: &[QueryToken],
     title: &str,
     subtitle: &str,
     keywords: &str,
-) -> Option<(i64, Vec<usize>, Vec<usize>)> {
+    scratch: &mut FuzzyScratch,
+    collect_indices: bool,
+) -> Option<i64> {
     if tokens.is_empty() {
-        return Some((0, Vec::new(), Vec::new()));
+        if collect_indices {
+            scratch.title_indices.clear();
+            scratch.subtitle_indices.clear();
+        }
+        return Some(0);
     }
 
-    let mut title_field: Option<PreparedField> = None;
-    let mut subtitle_field: Option<PreparedField> = None;
-    let mut keyword_field: Option<PreparedField> = None;
+    if tokens.len() > 1
+        && !tokens.iter().all(|token| {
+            (!title.is_empty() && is_subsequence_token(token, title))
+                || (!subtitle.is_empty() && is_subsequence_token(token, subtitle))
+                || (!keywords.is_empty() && is_subsequence_token(token, keywords))
+        })
+    {
+        return None;
+    }
+
+    if collect_indices {
+        scratch.title_indices.clear();
+        scratch.subtitle_indices.clear();
+    }
 
     let mut total_score: i64 = 0;
-    let mut title_indices: Vec<usize> = Vec::new();
-    let mut subtitle_indices: Vec<usize> = Vec::new();
 
     for token in tokens {
-        if !title.is_empty() && is_subsequence_of_str(token, title) {
-            let field = title_field.get_or_insert_with(|| PreparedField::from_str(title));
-            if let Some((score, indices)) =
-                fuzzy_match_lower_token(token, &field.chars, &field.lower, field.basename_start)
-            {
-                total_score = total_score
-                    .saturating_add(score)
-                    .saturating_add(TITLE_MATCH_BONUS);
-                title_indices.extend(indices);
-                continue;
+        if !title.is_empty()
+            && is_subsequence_token(token, title)
+            && let Some(score) = score_token_against_text(token, title, true, scratch)
+        {
+            total_score = total_score
+                .saturating_add(score)
+                .saturating_add(TITLE_MATCH_BONUS);
+            if collect_indices {
+                scratch
+                    .title_indices
+                    .extend_from_slice(&scratch.token_indices);
             }
+            continue;
         }
 
-        if !subtitle.is_empty() && is_subsequence_of_str(token, subtitle) {
-            let field = subtitle_field.get_or_insert_with(|| PreparedField::from_str(subtitle));
-            if let Some((score, indices)) =
-                fuzzy_match_lower_token(token, &field.chars, &field.lower, field.basename_start)
-            {
-                total_score = total_score
-                    .saturating_add((score / SUBTITLE_MATCH_DIVISOR).max(MIN_POSITIVE_TOKEN_SCORE));
-                subtitle_indices.extend(indices);
-                continue;
+        if !subtitle.is_empty()
+            && is_subsequence_token(token, subtitle)
+            && let Some(score) = score_token_against_text(token, subtitle, true, scratch)
+        {
+            total_score = total_score
+                .saturating_add((score / SUBTITLE_MATCH_DIVISOR).max(MIN_POSITIVE_TOKEN_SCORE));
+            if collect_indices {
+                scratch
+                    .subtitle_indices
+                    .extend_from_slice(&scratch.token_indices);
             }
+            continue;
         }
 
-        if !keywords.is_empty() && is_subsequence_of_str(token, keywords) {
-            let field = keyword_field.get_or_insert_with(|| PreparedField::from_str(keywords));
-            if let Some((score, _)) = fuzzy_match_lower_token(token, &field.chars, &field.lower, 0)
-            {
-                total_score = total_score
-                    .saturating_add((score / KEYWORD_MATCH_DIVISOR).max(MIN_POSITIVE_TOKEN_SCORE));
-                continue;
-            }
+        if !keywords.is_empty()
+            && is_subsequence_token(token, keywords)
+            && let Some(score) = score_token_against_text(token, keywords, false, scratch)
+        {
+            total_score = total_score
+                .saturating_add((score / KEYWORD_MATCH_DIVISOR).max(MIN_POSITIVE_TOKEN_SCORE));
+            continue;
         }
 
         return None;
     }
 
-    title_indices.sort_unstable();
-    title_indices.dedup();
-    subtitle_indices.sort_unstable();
-    subtitle_indices.dedup();
+    if collect_indices {
+        scratch.title_indices.sort_unstable();
+        scratch.title_indices.dedup();
+        scratch.subtitle_indices.sort_unstable();
+        scratch.subtitle_indices.dedup();
+    }
 
-    Some((total_score, title_indices, subtitle_indices))
+    Some(total_score)
 }
 
-/// Scores a single `PaletteItem` against pre-lowercased query `tokens`, applying a mild penalty to `History` rows so generic prefixes keep live items on top.
-fn score_palette_item(
-    tokens: &[Vec<char>],
+/// Scores pre-lowercased query `tokens` against `(title, subtitle, keywords)`, returning score and highlight indices (`RULE-027`).
+pub(crate) fn score_text_fields(
+    tokens: &[QueryToken],
+    title: &str,
+    subtitle: &str,
+    keywords: &str,
+) -> Option<(i64, Vec<usize>, Vec<usize>)> {
+    let mut scratch = FuzzyScratch::default();
+    let score =
+        score_text_fields_with_scratch(tokens, title, subtitle, keywords, &mut scratch, true)?;
+    Some((score, scratch.title_indices, scratch.subtitle_indices))
+}
+
+/// Scores a single `PaletteItem` using reusable `scratch` buffers without allocating highlight vectors.
+fn score_palette_item_score_only(
+    tokens: &[QueryToken],
     item: &PaletteItem,
-    item_index: usize,
-) -> Option<ScoredCandidate> {
-    let (mut score, title_matched_indices, subtitle_matched_indices) =
-        score_text_fields(tokens, &item.title, &item.subtitle, &item.keywords)?;
+    scratch: &mut FuzzyScratch,
+) -> Option<i64> {
+    let mut score = score_text_fields_with_scratch(
+        tokens,
+        &item.title,
+        &item.subtitle,
+        &item.keywords,
+        scratch,
+        false,
+    )?;
     if item.category == PaletteCategory::History {
         score = score
             .saturating_sub(HISTORY_CATEGORY_SCORE_PENALTY)
             .max(MIN_POSITIVE_TOKEN_SCORE);
     }
-
-    Some(ScoredCandidate {
-        item_index,
-        score,
-        title_matched_indices,
-        subtitle_matched_indices,
-    })
+    Some(score)
 }
 
 /// Filters, scores, sorts, and caps `items` for `raw_query`.
@@ -968,31 +1214,50 @@ pub fn rank_palette_items(
             .collect();
     }
 
-    let mut scored: Vec<ScoredCandidate> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| parsed.filter.matches_category(item.category))
-        .filter_map(|(idx, item)| score_palette_item(&tokens, item, idx))
-        .collect();
+    let mut scratch = FuzzyScratch::default();
+    let mut scored: Vec<(usize, i64)> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if !parsed.filter.matches_category(item.category) {
+            continue;
+        }
+        if let Some(score) = score_palette_item_score_only(&tokens, item, &mut scratch) {
+            scored.push((idx, score));
+        }
+    }
 
-    scored.sort_by(|a, b| {
-        let item_a = &items[a.item_index];
-        let item_b = &items[b.item_index];
-        b.score
-            .cmp(&a.score)
+    let cmp_scored = |a: &(usize, i64), b: &(usize, i64)| {
+        let item_a = &items[a.0];
+        let item_b = &items[b.0];
+        b.1.cmp(&a.1)
             .then_with(|| item_a.default_priority.cmp(&item_b.default_priority))
             .then_with(|| item_a.title.cmp(&item_b.title))
-    });
-    scored.truncate(max_results);
-    scored
-        .into_iter()
-        .map(|winner| RankedPaletteItem {
-            item: items[winner.item_index].clone(),
-            score: winner.score,
-            title_matched_indices: winner.title_matched_indices,
-            subtitle_matched_indices: winner.subtitle_matched_indices,
-        })
-        .collect()
+            .then_with(|| a.0.cmp(&b.0))
+    };
+    if scored.len() > max_results {
+        scored.select_nth_unstable_by(max_results, cmp_scored);
+        scored.truncate(max_results);
+    }
+    scored.sort_by(cmp_scored);
+
+    let mut results = Vec::with_capacity(scored.len());
+    for (item_index, score) in scored {
+        let item = &items[item_index];
+        let _ = score_text_fields_with_scratch(
+            &tokens,
+            &item.title,
+            &item.subtitle,
+            &item.keywords,
+            &mut scratch,
+            true,
+        );
+        results.push(RankedPaletteItem {
+            item: item.clone(),
+            score,
+            title_matched_indices: scratch.title_indices.clone(),
+            subtitle_matched_indices: scratch.subtitle_indices.clone(),
+        });
+    }
+    results
 }
 
 /// High-level outcome produced by routing one keyboard event through `PaletteInputState`.
