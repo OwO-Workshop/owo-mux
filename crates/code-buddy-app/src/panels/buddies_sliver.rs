@@ -1,8 +1,7 @@
 use code_buddy_core::{
     BuddyIconId, BuddyPose, BuddySpriteCommand, BuddyStateController, BuddyViewState,
-    CockpitController, ControlError, DetectedAgentKind, IconPackId, PanelSlot, RightDrawerTab,
-    SessionId, TYPING_FRAME_DURATION_MS, ThemeColors, apply_buddy_sprite_command,
-    frame_index_for_icon_at,
+    CockpitController, ControlError, DetectedAgentKind, IconPackId, PanelSlot, SessionId,
+    TYPING_FRAME_DURATION_MS, ThemeColors, apply_buddy_sprite_command, frame_index_for_icon_at,
 };
 use gpui::{
     Context, FontWeight, ImageSource, MouseButton, SharedString, div, img, prelude::*, px, rgb,
@@ -10,7 +9,7 @@ use gpui::{
 
 use crate::buddy_sprites::{BUDDY_SPRITE_LOGICAL_PX, BuddySpriteAtlas};
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::{AmbientFooterProps, simple_tooltip_builder};
+use crate::panels::simple_tooltip_builder;
 use crate::theme;
 
 /// Number of character columns in the floating Buddy character picker grid (4 columns lay out all 8 Fitness Frenzy and Code Buddy Standard characters across 2 compact rows).
@@ -29,12 +28,6 @@ const SIDEBAR_POPOVER_EDGE_MARGIN_PX: f32 = 8.0;
 const BUDDY_META_FONT_PX: f32 = 9.0;
 /// Line height in logical pixels for compact Buddy character picker labels (11 px gives 2 px vertical breathing room for 9 px labels).
 const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
-/// Logical width in pixels of the miniature split-pane icon inside the Condensed Right Drawer footer toggle (14 px mirrors a 14:10 desktop window proportion while fitting cleanly inside the 44 px pill).
-const CONDENSED_DRAWER_ICON_WIDTH_PX: f32 = 14.0;
-/// Logical height in pixels of the miniature split-pane icon inside the Condensed Right Drawer footer toggle (10 px aligns with adjacent `text_xs` glyphs so stacked footer controls share a uniform row height).
-const CONDENSED_DRAWER_ICON_HEIGHT_PX: f32 = 10.0;
-/// Logical width in pixels of the right pane segment inside the miniature split-pane drawer icon (5 px shows an approximate one-third right drawer with a crisp 1 px divider and 3 px fill at 1×/2×).
-const CONDENSED_DRAWER_ICON_PANE_WIDTH_PX: f32 = 5.0;
 /// Hover opacity applied to the Condensed unread attention pill so GPUI 0.2.2 refreshes tooltip dismissal on mouse-leave.
 const CONDENSED_BADGE_HOVER_OPACITY: f32 = 0.85;
 
@@ -919,55 +912,47 @@ pub(crate) fn render_buddy_character_picker(
         .child(grid)
 }
 
-/// Formats the contextual Left Sidebar footer label reflecting the right drawer's open or last-active tab.
-pub(crate) const fn right_drawer_footer_label(
-    active: Option<RightDrawerTab>,
-    last: RightDrawerTab,
-) -> &'static str {
-    match active {
-        Some(RightDrawerTab::Tickets) => "Hide Panel (Tickets)",
-        Some(RightDrawerTab::Artifact) => "Hide Panel (Artifacts)",
-        None => match last {
-            RightDrawerTab::Tickets => "Show Panel (Tickets)",
-            RightDrawerTab::Artifact => "Show Panel (Artifacts)",
-        },
-    }
+/// Static UI copy and element identifiers for the Sidebar bottom Reload (`⌘R`) control (`PROG-051`, `RULE-027`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SidebarReloadControlSpec {
+    /// Stable GPUI element identifier for the Expanded Reload button.
+    pub(crate) expanded_id: &'static str,
+    /// Stable GPUI element identifier for the Condensed icon Reload button.
+    pub(crate) condensed_id: &'static str,
+    /// Primary text label displayed in the Expanded Reload button.
+    pub(crate) label: &'static str,
+    /// Compact macOS shortcut hint aligned to the right of the Expanded Reload button.
+    pub(crate) shortcut_label: &'static str,
+    /// Compact refresh glyph displayed inside the Condensed Reload button.
+    pub(crate) condensed_glyph: &'static str,
+    /// Hover tooltip copy shown on the Reload button (`"Reload (⌘R)"`).
+    pub(crate) tooltip: &'static str,
 }
 
-/// Renders the compact Left Sidebar footer toolbar holding the ambient sliver toggle and right-drawer toggle.
+/// Single source of truth for the Expanded and Condensed Sidebar bottom Reload (`⌘R`) control.
+pub(crate) const SIDEBAR_RELOAD_CONTROL: SidebarReloadControlSpec = SidebarReloadControlSpec {
+    expanded_id: "sidebar-reload-all",
+    condensed_id: "condensed-reload-all",
+    label: "Reload",
+    shortcut_label: "⌘R",
+    condensed_glyph: "↻",
+    tooltip: "Reload (⌘R)",
+};
+
+/// Renders the Expanded Left Sidebar bottom footer containing the `Reload (⌘R)` full-refresh button.
 pub(super) fn render_sidebar_footer_controls(
-    controller: &CockpitController,
-    ambient_props: AmbientFooterProps,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
-    let active_right_tab = controller.active_right_drawer_tab();
-    let last_right_tab = controller.last_right_drawer_tab();
-    let drawer_open = active_right_tab.is_some();
-    let drawer_button_label = right_drawer_footer_label(active_right_tab, last_right_tab);
-    let ambient_label = if ambient_props.visible {
-        format!("Ambient · {}", ambient_props.preset.label())
-    } else {
-        "Ambient Sliver".to_string()
-    };
-    let ambient_dot_color = if ambient_props.visible {
-        colors.status_running
-    } else {
-        colors.status_stopped
-    };
-
     div()
         .flex_shrink_0()
         .px_2p5()
         .py_2()
         .border_t_1()
         .border_color(rgb(colors.border_subtle))
-        .flex()
-        .flex_col()
-        .gap_1p5()
         .child(
             div()
-                .id("toggle-ambient-sliver")
+                .id(SIDEBAR_RELOAD_CONTROL.expanded_id)
                 .w_full()
                 .px_2()
                 .py_1()
@@ -977,85 +962,23 @@ pub(super) fn render_sidebar_footer_controls(
                 .items_center()
                 .justify_between()
                 .gap_1p5()
-                .bg(if ambient_props.visible {
-                    rgb(colors.bg_surface_active)
-                } else {
-                    rgb(colors.bg_surface)
-                })
-                .border_1()
-                .border_color(if ambient_props.visible {
-                    rgb(colors.border_accent)
-                } else {
-                    rgb(colors.border_subtle)
-                })
-                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.toggle_ambient_sliver(window, cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(theme::KEEP_ALIVE_STATUS_DOT_PX))
-                                .rounded_full()
-                                .bg(rgb(ambient_dot_color)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if ambient_props.visible {
-                                    rgb(colors.text_primary)
-                                } else {
-                                    rgb(colors.text_secondary)
-                                })
-                                .child(ambient_label),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .child("⌘⇧V"),
-                ),
-        )
-        .child(
-            div()
-                .id("toggle-right-drawer")
-                .w_full()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(if drawer_open {
-                    rgb(colors.bg_surface_active)
-                } else {
-                    rgb(colors.bg_surface)
-                })
+                .bg(rgb(colors.bg_surface))
                 .border_1()
                 .border_color(rgb(colors.border_subtle))
-                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(colors.border_accent))
+                })
+                .tooltip(simple_tooltip_builder(
+                    SIDEBAR_RELOAD_CONTROL.tooltip,
+                    colors,
+                ))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
+                    cx.listener(|shell, _, _window, cx| {
                         cx.stop_propagation();
-                        shell.toggle_right_drawer(window, cx);
+                        shell.refresh_all_and_redraw_terminal(cx);
                     }),
                 )
                 .child(
@@ -1063,7 +986,14 @@ pub(super) fn render_sidebar_footer_controls(
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(colors.text_primary))
-                        .child(drawer_button_label),
+                        .child(SIDEBAR_RELOAD_CONTROL.label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .child(SIDEBAR_RELOAD_CONTROL.shortcut_label),
                 ),
         )
 }
@@ -1073,40 +1003,19 @@ fn condensed_unread_attention_tooltip(unread_count: usize) -> String {
     format!("{unread_count} waiting — click to jump")
 }
 
-/// Formats the hover tooltip for the Condensed rail Ambient Sliver icon toggle including active preset and `(⌘⇧V)`.
-fn condensed_ambient_tooltip(ambient_props: AmbientFooterProps) -> String {
-    if ambient_props.visible {
-        format!("Ambient · {} (⌘⇧V)", ambient_props.preset.label())
-    } else {
-        format!("Ambient Sliver · {} (⌘⇧V)", ambient_props.preset.label())
-    }
-}
-
 /// Computes the WCAG-contrasting foreground text color for the Condensed unread attention pill.
 fn condensed_unread_attention_text_color(colors: ThemeColors) -> u32 {
     theme::contrasting_foreground_for_bg(colors.status_attention)
 }
 
 /// Renders compact icon-only footer controls for the 60 px Condensed Sessions rail:
-/// optional unread attention jump badge, Ambient Sliver toggle, and Right Drawer split-pane toggle.
+/// optional unread attention jump badge and the bottom `↻` `Reload (⌘R)` button.
 pub(super) fn render_condensed_sidebar_footer_controls(
     controller: &CockpitController,
-    ambient_props: AmbientFooterProps,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
     let unread_count = controller.unread_attention_count();
-    let active_right_tab = controller.active_right_drawer_tab();
-    let last_right_tab = controller.last_right_drawer_tab();
-    let drawer_open = active_right_tab.is_some();
-    let drawer_button_label = right_drawer_footer_label(active_right_tab, last_right_tab);
-    let drawer_tooltip = format!("{drawer_button_label} (⌘B)");
-    let ambient_dot_color = if ambient_props.visible {
-        colors.status_running
-    } else {
-        colors.status_stopped
-    };
-    let ambient_tooltip = condensed_ambient_tooltip(ambient_props);
 
     div()
         .flex_shrink_0()
@@ -1150,7 +1059,7 @@ pub(super) fn render_condensed_sidebar_footer_controls(
         })
         .child(
             div()
-                .id("condensed-toggle-ambient-sliver")
+                .id(SIDEBAR_RELOAD_CONTROL.condensed_id)
                 .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
                 .py_1()
                 .rounded_md()
@@ -1158,102 +1067,31 @@ pub(super) fn render_condensed_sidebar_footer_controls(
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_1()
-                .bg(if ambient_props.visible {
-                    rgb(colors.bg_surface_active)
-                } else {
-                    rgb(colors.bg_surface)
-                })
+                .bg(rgb(colors.bg_surface))
                 .border_1()
-                .border_color(if ambient_props.visible {
-                    rgb(colors.border_accent)
-                } else {
-                    rgb(colors.border_subtle)
+                .border_color(rgb(colors.border_subtle))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(colors.border_accent))
                 })
-                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                .tooltip(simple_tooltip_builder(ambient_tooltip, colors))
+                .tooltip(simple_tooltip_builder(
+                    SIDEBAR_RELOAD_CONTROL.tooltip,
+                    colors,
+                ))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
+                    cx.listener(|shell, _, _window, cx| {
                         cx.stop_propagation();
-                        shell.toggle_ambient_sliver(window, cx);
+                        shell.refresh_all_and_redraw_terminal(cx);
                     }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .size(px(theme::KEEP_ALIVE_STATUS_DOT_PX))
-                        .rounded_full()
-                        .bg(rgb(ambient_dot_color)),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(if ambient_props.visible {
-                            rgb(colors.text_primary)
-                        } else {
-                            rgb(colors.text_secondary)
-                        })
-                        .child("✦"),
-                ),
-        )
-        .child(
-            div()
-                .id("condensed-toggle-right-drawer")
-                .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-                .py_1p5()
-                .rounded_md()
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(if drawer_open {
-                    rgb(colors.bg_surface_active)
-                } else {
-                    rgb(colors.bg_surface)
-                })
-                .border_1()
-                .border_color(if drawer_open {
-                    rgb(colors.border_accent)
-                } else {
-                    rgb(colors.border_subtle)
-                })
-                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                .tooltip(simple_tooltip_builder(drawer_tooltip, colors))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.toggle_right_drawer(window, cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .w(px(CONDENSED_DRAWER_ICON_WIDTH_PX))
-                        .h(px(CONDENSED_DRAWER_ICON_HEIGHT_PX))
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(if drawer_open {
-                            rgb(colors.border_accent)
-                        } else {
-                            rgb(colors.text_secondary)
-                        })
-                        .flex()
-                        .flex_row()
-                        .overflow_hidden()
-                        .child(div().flex_1().h_full())
-                        .child(
-                            div()
-                                .w(px(CONDENSED_DRAWER_ICON_PANE_WIDTH_PX))
-                                .h_full()
-                                .border_l_1()
-                                .border_color(if drawer_open {
-                                    rgb(colors.border_accent)
-                                } else {
-                                    rgb(colors.text_secondary)
-                                })
-                                .when(drawer_open, |el| el.bg(rgb(colors.border_accent))),
-                        ),
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_primary))
+                        .child(SIDEBAR_RELOAD_CONTROL.condensed_glyph),
                 ),
         )
 }
@@ -1262,22 +1100,20 @@ pub(super) fn render_condensed_sidebar_footer_controls(
 mod tests {
     use code_buddy_core::{
         BuddyIconId, BuddyPose, BuddySpecies, BuddySpriteCommand, CockpitController,
-        DetectedAgentKind, Host, HostId, IconPackId, PanelSlot, RightDrawerTab, SessionStatus,
-        StandardBuddy, TYPING_FRAME_DURATION_MS, ThemeColors, ThemePreset,
+        DetectedAgentKind, Host, HostId, IconPackId, PanelSlot, SessionStatus, StandardBuddy,
+        TYPING_FRAME_DURATION_MS, ThemeColors, ThemePreset,
     };
 
     use super::{
         BUDDY_PICKER_ESTIMATED_HEIGHT_PX, BUDDY_PICKER_VERTICAL_ALIGN_OFFSET_PX,
         BUDDY_PICKER_WIDTH_PX, BuddiesSliverState, BuddyCharacterPickerState,
         BuddyCharacterPickerViewport, SIDEBAR_POPOVER_EDGE_MARGIN_PX,
-        SIDEBAR_POPOVER_HORIZONTAL_GAP_PX, active_builtin_icon_for_session,
+        SIDEBAR_POPOVER_HORIZONTAL_GAP_PX, SIDEBAR_RELOAD_CONTROL, active_builtin_icon_for_session,
         apply_buddy_picker_sprite, buddy_character_picker_anchor, buddy_picker_reset_label,
-        buddy_picker_show_use_for_all, condensed_ambient_tooltip,
-        condensed_unread_attention_text_color, condensed_unread_attention_tooltip,
-        has_any_live_sprite_overrides, right_drawer_footer_label, select_buddy_picker_pack,
-        should_poll_inline_buddies, toggle_buddy_character_picker,
+        buddy_picker_show_use_for_all, condensed_unread_attention_text_color,
+        condensed_unread_attention_tooltip, has_any_live_sprite_overrides,
+        select_buddy_picker_pack, should_poll_inline_buddies, toggle_buddy_character_picker,
     };
-    use crate::panels::AmbientFooterProps;
     use crate::theme;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1500,23 +1336,16 @@ mod tests {
     }
 
     #[test]
-    fn right_drawer_footer_label_reflects_open_and_collapsed_last_tab() {
-        assert_eq!(
-            right_drawer_footer_label(Some(RightDrawerTab::Tickets), RightDrawerTab::Tickets),
-            "Hide Panel (Tickets)"
-        );
-        assert_eq!(
-            right_drawer_footer_label(Some(RightDrawerTab::Artifact), RightDrawerTab::Artifact),
-            "Hide Panel (Artifacts)"
-        );
-        assert_eq!(
-            right_drawer_footer_label(None, RightDrawerTab::Tickets),
-            "Show Panel (Tickets)"
-        );
-        assert_eq!(
-            right_drawer_footer_label(None, RightDrawerTab::Artifact),
-            "Show Panel (Artifacts)"
-        );
+    fn sidebar_footer_exposes_reload_cmd_r_control_without_ambient_or_hide_panel_chrome() {
+        assert_eq!(SIDEBAR_RELOAD_CONTROL.expanded_id, "sidebar-reload-all");
+        assert_eq!(SIDEBAR_RELOAD_CONTROL.condensed_id, "condensed-reload-all");
+        assert_eq!(SIDEBAR_RELOAD_CONTROL.label, "Reload");
+        assert_eq!(SIDEBAR_RELOAD_CONTROL.shortcut_label, "⌘R");
+        assert_eq!(SIDEBAR_RELOAD_CONTROL.condensed_glyph, "↻");
+        assert_eq!(SIDEBAR_RELOAD_CONTROL.tooltip, "Reload (⌘R)");
+        assert!(!SIDEBAR_RELOAD_CONTROL.label.contains("Ambient"));
+        assert!(!SIDEBAR_RELOAD_CONTROL.label.contains("Hide Panel"));
+        assert!(!SIDEBAR_RELOAD_CONTROL.label.contains("Show Panel"));
     }
 
     #[test]
@@ -1758,23 +1587,13 @@ mod tests {
     }
 
     #[test]
-    fn condensed_footer_tooltips_include_waiting_count_preset_and_shortcuts() {
+    fn condensed_footer_tooltips_include_waiting_count_and_reload_shortcut() {
         assert_eq!(
             condensed_unread_attention_tooltip(3),
             "3 waiting — click to jump"
         );
-        let visible_tip = condensed_ambient_tooltip(AmbientFooterProps {
-            visible: true,
-            preset: code_buddy_core::AmbientPreset::LiquidPlasma,
-        });
-        assert!(visible_tip.contains("Liquid Plasma"));
-        assert!(visible_tip.contains("(⌘⇧V)"));
-        let hidden_tip = condensed_ambient_tooltip(AmbientFooterProps {
-            visible: false,
-            preset: code_buddy_core::AmbientPreset::AuroraDrift,
-        });
-        assert!(hidden_tip.contains("Aurora Drift"));
-        assert!(hidden_tip.contains("(⌘⇧V)"));
+        assert_eq!(SIDEBAR_RELOAD_CONTROL.tooltip, "Reload (⌘R)");
+        assert_eq!(SIDEBAR_RELOAD_CONTROL.condensed_glyph, "↻");
     }
 
     #[test]

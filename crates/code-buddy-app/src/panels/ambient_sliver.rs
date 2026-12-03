@@ -39,15 +39,6 @@ const AMBIENT_SHADOW_DIFFUSE_OFFSET_Y_PX: f32 = 8.0;
 /// Blur radius in logical pixels of the diffuse downward ambient shadow beneath `#ambient-wasm-sliver`.
 const AMBIENT_SHADOW_DIFFUSE_BLUR_PX: f32 = 20.0;
 
-/// Compact state passed into the Left Sidebar footer to render the ambient sliver toggle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AmbientFooterProps {
-    /// Whether the top-middle ambient visualization bar is currently visible.
-    pub(crate) visible: bool,
-    /// Currently selected slow ambient preset.
-    pub(crate) preset: AmbientPreset,
-}
-
 /// Native GPUI frame cache, 24 FPS deadline scheduler, and popover state for the top-middle ambient bar.
 ///
 /// Renders directly in pure Rust via `code_buddy_core::render_ambient_frame` into BGRA8 `gpui::RenderImage`

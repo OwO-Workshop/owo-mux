@@ -68,14 +68,13 @@ use crate::macos_power::{MacOsPowerAssertion, probe_macos_power_environment};
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
 use crate::macos_window;
 use crate::panels::{
-    AmbientFooterProps, AmbientSliverHost, ArtifactListProps, ArtifactPanelHost,
-    BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
-    CommandPaletteState, RightDrawerProps, SessionDragReorderState, SidebarItemSpan,
-    TicketDetailModalState, TicketsPanelState, ZoomModalState, ZoomModalViewport,
-    active_builtin_icon_for_session, apply_buddy_picker_sprite, render_ambient_sliver,
-    render_buddy_character_picker, render_command_palette, render_right_drawer,
-    render_sidebar_panel, render_ticket_detail_modal, render_tickets_kanban_modal,
-    select_buddy_picker_pack, toggle_buddy_character_picker,
+    AmbientSliverHost, ArtifactListProps, ArtifactPanelHost, BuddiesSliverState,
+    BuddyCharacterPickerState, BuddyCharacterPickerViewport, CommandPaletteState, RightDrawerProps,
+    SessionDragReorderState, SidebarItemSpan, TicketDetailModalState, TicketsPanelState,
+    ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
+    render_ambient_sliver, render_buddy_character_picker, render_command_palette,
+    render_right_drawer, render_sidebar_panel, render_ticket_detail_modal,
+    render_tickets_kanban_modal, select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 use crate::remote_artifact::{
     RemoteArtifactCache, RemoteArtifactFetchTracker, RemoteArtifactRequest,
@@ -2808,6 +2807,22 @@ impl CockpitShell {
         let title = format!("{} #{label_number}", default_shell_label());
         let result = self.runtime.spawn_local_session(title, None);
         self.finish_session_spawn(result, window, cx);
+    }
+
+    /// Spawns a new interactive Session on the active Session's Host when registered, or falls back to the local Host.
+    pub(crate) fn spawn_new_session_on_active_or_default_host(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_host = crate::panels::resolve_default_spawn_host(self.runtime.controller());
+        let local_host_id = self.runtime.local_host_id().clone();
+        match target_host {
+            Some(host_id) if host_id != local_host_id => {
+                self.spawn_new_session_on_host(host_id, window, cx);
+            }
+            _ => self.spawn_new_session(window, cx),
+        }
     }
 
     /// Spawns a new interactive Session on the specified `host_id` (local or remote SSH) and focuses it.
@@ -8644,10 +8659,6 @@ impl Render for CockpitShell {
             .buddy_picker
             .filter(|picker| controller.session(picker.session_id).is_some());
         let ambient_visible = self.ambient_sliver.is_visible();
-        let ambient_props = AmbientFooterProps {
-            visible: ambient_visible,
-            preset: self.ambient_sliver.preset(),
-        };
         let is_resizing_right_drawer = self.right_drawer_resize.is_dragging();
         let resize_drag_capture = is_resizing_right_drawer.then(|| {
             let move_entity = cx.entity().clone();
@@ -8738,7 +8749,6 @@ impl Render for CockpitShell {
             active_sidebar_drag,
             &self.sidebar_item_spans,
             now_ms,
-            ambient_props,
             colors,
             window,
             cx,

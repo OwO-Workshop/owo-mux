@@ -71,10 +71,15 @@ actions!(
     ]
 );
 
-/// Builds the canonical macOS application menu bar for Code Buddy.
+/// UI-visible display name shown in window titles, macOS app menus, and the Left Sidebar header (`PROG-051`).
+pub const APP_DISPLAY_NAME: &str = "OwO Mux";
+/// UI-visible window title shown in the native macOS Settings titlebar (`PROG-051`).
+pub const SETTINGS_WINDOW_TITLE: &str = "OwO Mux Settings";
+
+/// Builds the canonical macOS application menu bar for OwO Mux.
 pub fn build_app_menus() -> Vec<Menu> {
     vec![Menu {
-        name: "Code Buddy".into(),
+        name: APP_DISPLAY_NAME.into(),
         items: vec![
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),
@@ -84,7 +89,7 @@ pub fn build_app_menus() -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("Quit Code Buddy", QuitApp),
+            MenuItem::action(format!("Quit {APP_DISPLAY_NAME}"), QuitApp),
         ],
     }]
 }
@@ -138,7 +143,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Code Buddy".into()),
+                    title: Some(APP_DISPLAY_NAME.into()),
                     ..Default::default()
                 }),
                 ..Default::default()

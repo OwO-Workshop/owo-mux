@@ -48,8 +48,6 @@ pub const ATTENTION_PULSE_MIN_OPACITY: f32 = 0.35;
 pub const ATTENTION_PULSE_MAX_OPACITY: f32 = 1.0;
 /// Dimmed opacity applied to `Stopped` Sidebar status indicators (0.55 recedes finished Sessions without losing legibility).
 pub const STOPPED_RING_OPACITY: f32 = 0.55;
-/// Diameter of live status dots inside Sidebar footer controls (7 px balances `text_xs` 12 px button labels).
-pub const KEEP_ALIVE_STATUS_DOT_PX: f32 = 7.0;
 /// Width of the right-click terminal Copy/Paste context menu in logical pixels (160 px fits "Copy ⌘C" / "Paste ⌘V" with comfortable padding).
 pub const TERMINAL_CONTEXT_MENU_WIDTH_PX: f32 = 160.0;
 /// Approximate height of the two-item terminal Copy/Paste context menu used for viewport edge clamping (two 28 px rows plus 16 px padding/border).

@@ -16,7 +16,7 @@ use gpui::{
 use crate::cockpit_shell::CockpitShell;
 use crate::theme;
 
-pub(crate) use ambient_sliver::{AmbientFooterProps, AmbientSliverHost, render_ambient_sliver};
+pub(crate) use ambient_sliver::{AmbientSliverHost, render_ambient_sliver};
 pub(crate) use artifact_webview::{
     ArtifactListProps, ArtifactPanelHost, render_artifact_tab_content,
 };
@@ -26,7 +26,9 @@ pub(crate) use buddies_sliver::{
     resolve_icon_sprite_source, select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
-pub(crate) use sidebar::{SessionDragReorderState, SidebarItemSpan, render_sidebar_panel};
+pub(crate) use sidebar::{
+    SessionDragReorderState, SidebarItemSpan, render_sidebar_panel, resolve_default_spawn_host,
+};
 pub(crate) use tickets::{
     TicketDetailModalState, TicketsPanelState, ZoomModalState, ZoomModalViewport,
     render_ticket_detail_modal, render_tickets_kanban_modal, render_tickets_tab_content,

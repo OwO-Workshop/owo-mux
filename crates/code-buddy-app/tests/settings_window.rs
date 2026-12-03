@@ -1,9 +1,9 @@
-use code_buddy_app::build_app_menus;
 use code_buddy_app::settings_window::{
     ATTENTION_COLOR_SWATCHES, SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX,
     SETTINGS_WINDOW_WIDTH_PX, SettingsWindowKeyAction, apply_startup_app_settings,
     pack_preview_strip, resolve_settings_window_key,
 };
+use code_buddy_app::{APP_DISPLAY_NAME, SETTINGS_WINDOW_TITLE, build_app_menus};
 use code_buddy_core::{
     AppSettings, BuddyIconId, BuddyStateController, CockpitRuntime, DefaultSidebarMode, Host,
     HostId, IconPackId, KeyModifiers, PanelSlot, SimSessionBackend, SimTerminalBackend,
@@ -121,10 +121,13 @@ fn pack_preview_strip_dynamically_covers_every_registered_icon_pack() {
 
 #[test]
 fn macos_application_menu_includes_settings_services_and_separators() {
+    assert_eq!(APP_DISPLAY_NAME, "OwO Mux");
+    assert_eq!(SETTINGS_WINDOW_TITLE, "OwO Mux Settings");
+
     let menus = build_app_menus();
     assert_eq!(menus.len(), 1);
     let app_menu = &menus[0];
-    assert_eq!(app_menu.name.as_ref(), "Code Buddy");
+    assert_eq!(app_menu.name.as_ref(), "OwO Mux");
     assert_eq!(app_menu.items.len(), 9);
 
     assert!(matches!(
@@ -154,7 +157,7 @@ fn macos_application_menu_includes_settings_services_and_separators() {
     assert!(matches!(&app_menu.items[7], MenuItem::Separator));
     assert!(matches!(
         &app_menu.items[8],
-        MenuItem::Action { name, .. } if name.as_ref() == "Quit Code Buddy"
+        MenuItem::Action { name, .. } if name.as_ref() == "Quit OwO Mux"
     ));
 }
 
