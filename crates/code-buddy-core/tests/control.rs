@@ -285,9 +285,12 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 25);
+    assert_eq!(tool_names.len(), 28);
     for expected in [
         "get_state",
+        "get_settings",
+        "update_settings",
+        "navigate_ui",
         "list_panels",
         "toggle_panel",
         "reset_layout",
@@ -329,6 +332,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "send_keys",
         "close_session",
         "read_terminal",
+        "capture_screenshot",
         "quit",
     ] {
         assert!(
@@ -351,7 +355,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 36);
+    assert_eq!(opt_in_names.len(), 40);
     for orchestrate_tool in [
         "create_session",
         "dispatch_ticket",
@@ -363,6 +367,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "send_keys",
         "close_session",
         "read_terminal",
+        "capture_screenshot",
         "quit",
     ] {
         assert!(opt_in_names.contains(&orchestrate_tool));
@@ -3365,5 +3370,522 @@ fn get_state_exposes_tmux_hosts_synced_readiness_flag() -> Result<(), Box<dyn st
             .and_then(JsonValue::as_bool),
         Some(true)
     );
+    Ok(())
+}
+
+#[test]
+fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let session_id = sim
+        .runtime()
+        .controller()
+        .active_session_id()
+        .ok_or("missing active session")?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    assert_eq!(
+        tool_tier_by_name("get_settings"),
+        Some(CapabilityTier::Read)
+    );
+    assert_eq!(
+        tool_tier_by_name("update_settings"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("navigate_ui"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("capture_screenshot"),
+        Some(CapabilityTier::Orchestrate)
+    );
+
+    let initial_resp = call_tool(
+        &mut server,
+        10,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    let initial = extract_tool_payload(&initial_resp)?;
+    assert_eq!(
+        initial.get("theme_preset").and_then(JsonValue::as_str),
+        Some("midnight")
+    );
+    assert_eq!(initial.get("attention_color"), Some(&JsonValue::Null));
+    assert_eq!(
+        initial.get("icon_pack").and_then(JsonValue::as_str),
+        Some("fitness_frenzy")
+    );
+    assert_eq!(
+        initial
+            .get("show_inline_buddies")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        initial
+            .get("default_sidebar_mode")
+            .and_then(JsonValue::as_str),
+        Some("expanded")
+    );
+    assert_eq!(
+        initial
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_u64),
+        Some(13)
+    );
+    assert_eq!(
+        initial.get("ambient_visible").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        initial.get("ambient_preset").and_then(JsonValue::as_str),
+        Some("aurora_drift")
+    );
+
+    let mut sprite_args = BTreeMap::new();
+    sprite_args.insert(
+        "session_id".into(),
+        JsonValue::Integer(i64::try_from(session_id.raw())?),
+    );
+    sprite_args.insert("species".into(), JsonValue::String("crypto".into()));
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        11,
+        "set_buddy_species",
+        JsonValue::Object(sprite_args),
+    )?)?;
+
+    let mut update_args = BTreeMap::new();
+    update_args.insert(
+        "theme_preset".into(),
+        JsonValue::String("monochrome_dark".into()),
+    );
+    update_args.insert("attention_color".into(), JsonValue::String("cyan".into()));
+    update_args.insert("icon_pack".into(), JsonValue::String("standard".into()));
+    update_args.insert("apply_to_all".into(), JsonValue::Bool(true));
+    update_args.insert("show_inline_buddies".into(), JsonValue::Bool(false));
+    update_args.insert(
+        "default_sidebar_mode".into(),
+        JsonValue::String("condensed".into()),
+    );
+    update_args.insert("terminal_font_size_px".into(), JsonValue::Integer(18));
+    update_args.insert("ambient_visible".into(), JsonValue::Bool(true));
+    update_args.insert(
+        "ambient_preset".into(),
+        JsonValue::String("lava_flow".into()),
+    );
+
+    let updated = extract_tool_payload(&call_tool(
+        &mut server,
+        12,
+        "update_settings",
+        JsonValue::Object(update_args),
+    )?)?;
+    assert_eq!(
+        updated.get("theme_preset").and_then(JsonValue::as_str),
+        Some("monochrome_dark")
+    );
+    assert_eq!(
+        updated.get("attention_color").and_then(JsonValue::as_str),
+        Some("#22D3EE")
+    );
+    assert_eq!(
+        updated
+            .get("effective_attention_color")
+            .and_then(JsonValue::as_str),
+        Some("#22D3EE")
+    );
+    assert_eq!(
+        updated.get("icon_pack").and_then(JsonValue::as_str),
+        Some("code_buddy_standard")
+    );
+    assert_eq!(
+        updated
+            .get("session_override_count")
+            .and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        updated
+            .get("show_inline_buddies")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        updated
+            .get("default_sidebar_mode")
+            .and_then(JsonValue::as_str),
+        Some("condensed")
+    );
+    assert_eq!(
+        updated
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_u64),
+        Some(18)
+    );
+    assert_eq!(
+        updated.get("ambient_visible").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        updated.get("ambient_preset").and_then(JsonValue::as_str),
+        Some("lava_flow")
+    );
+
+    let mut reset_attention = BTreeMap::new();
+    reset_attention.insert(
+        "theme_preset".into(),
+        JsonValue::String("monochrome_light".into()),
+    );
+    reset_attention.insert(
+        "attention_color".into(),
+        JsonValue::String("default".into()),
+    );
+    reset_attention.insert("terminal_font_size_px".into(), JsonValue::Float(14.0));
+    let cleared = extract_tool_payload(&call_tool(
+        &mut server,
+        13,
+        "update_settings",
+        JsonValue::Object(reset_attention),
+    )?)?;
+    assert_eq!(
+        cleared.get("theme_preset").and_then(JsonValue::as_str),
+        Some("monochrome_light")
+    );
+    assert_eq!(cleared.get("attention_color"), Some(&JsonValue::Null));
+    assert_eq!(
+        cleared
+            .get("effective_attention_color")
+            .and_then(JsonValue::as_str),
+        Some("#D97706")
+    );
+    assert_eq!(
+        cleared
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_u64),
+        Some(14)
+    );
+
+    let empty_err = call_tool(
+        &mut server,
+        14,
+        "update_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    assert_eq!(
+        empty_err
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut bad_font = BTreeMap::new();
+    bad_font.insert("terminal_font_size_px".into(), JsonValue::Integer(40));
+    let bad_font_err = call_tool(
+        &mut server,
+        15,
+        "update_settings",
+        JsonValue::Object(bad_font),
+    )?;
+    assert_eq!(
+        bad_font_err
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn navigate_ui_controls_every_overlay_and_get_state_exposes_ui_and_windows() -> TestResult {
+    let mut sim = SimControlServer::new_with_local_session()?;
+    sim.set_tickets(vec![sample_ticket(137, "Agent UI control")?]);
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
+
+    fn call_nav<S: ControlServer>(
+        server: &mut McpServer<S>,
+        id: i64,
+        target: &str,
+        action: &str,
+        extra: &[(&str, JsonValue)],
+    ) -> Result<JsonValue, Box<dyn std::error::Error>> {
+        let mut args = BTreeMap::new();
+        args.insert("target".into(), JsonValue::String(target.into()));
+        args.insert("action".into(), JsonValue::String(action.into()));
+        for (k, v) in extra {
+            args.insert((*k).into(), v.clone());
+        }
+        extract_tool_payload(&call_tool(
+            server,
+            id,
+            "navigate_ui",
+            JsonValue::Object(args),
+        )?)
+    }
+
+    let settings_open = call_nav(&mut server, 20, "settings", "open", &[])?;
+    assert_eq!(
+        settings_open
+            .get("ui")
+            .and_then(|u| u.get("settings_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        settings_open
+            .get("windows")
+            .and_then(|w| w.get("settings_window_id"))
+            .and_then(JsonValue::as_u64)
+            .is_some()
+    );
+
+    let kanban_open = call_nav(&mut server, 21, "kanban", "open", &[])?;
+    assert_eq!(
+        kanban_open
+            .get("ui")
+            .and_then(|u| u.get("kanban_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let detail_open = call_nav(
+        &mut server,
+        22,
+        "ticket_detail",
+        "open",
+        &[(
+            "ticket_id",
+            JsonValue::String("constdecimalserrno/code-buddy#137".into()),
+        )],
+    )?;
+    assert_eq!(
+        detail_open
+            .get("ui")
+            .and_then(|u| u.get("ticket_detail_id"))
+            .and_then(JsonValue::as_str),
+        Some("constdecimalserrno/code-buddy#137")
+    );
+
+    let palette_open = call_nav(
+        &mut server,
+        23,
+        "command_palette",
+        "open",
+        &[("query", JsonValue::String(">theme".into()))],
+    )?;
+    assert_eq!(
+        palette_open
+            .get("ui")
+            .and_then(|u| u.get("command_palette_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let icon_open = call_nav(&mut server, 24, "icon_picker", "open", &[])?;
+    assert_eq!(
+        icon_open
+            .get("ui")
+            .and_then(|u| u.get("icon_picker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let ambient_open = call_nav(&mut server, 25, "ambient_picker", "open", &[])?;
+    assert_eq!(
+        ambient_open
+            .get("ui")
+            .and_then(|u| u.get("ambient_picker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let sidebar_condensed = call_nav(&mut server, 26, "sidebar_mode", "condensed", &[])?;
+    assert_eq!(
+        sidebar_condensed
+            .get("ui")
+            .and_then(|u| u.get("sidebar_mode"))
+            .and_then(JsonValue::as_str),
+        Some("condensed")
+    );
+
+    let right_artifacts = call_nav(&mut server, 27, "right_tab", "artifacts", &[])?;
+    assert_eq!(
+        right_artifacts
+            .get("ui")
+            .and_then(|u| u.get("right_tab"))
+            .and_then(JsonValue::as_str),
+        Some("artifacts")
+    );
+
+    let state = extract_tool_payload(&call_tool(
+        &mut server,
+        28,
+        "get_state",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert!(
+        state
+            .get("settings")
+            .and_then(JsonValue::as_object)
+            .is_some()
+    );
+    assert_eq!(
+        state
+            .get("ui")
+            .and_then(|u| u.get("sidebar_mode"))
+            .and_then(JsonValue::as_str),
+        Some("condensed")
+    );
+    assert_eq!(
+        state
+            .get("ui")
+            .and_then(|u| u.get("right_tab"))
+            .and_then(JsonValue::as_str),
+        Some("artifacts")
+    );
+    assert!(
+        state
+            .get("windows")
+            .and_then(|w| w.get("main_window_id"))
+            .and_then(JsonValue::as_u64)
+            .is_some()
+    );
+    assert!(
+        state
+            .get("windows")
+            .and_then(|w| w.get("settings_window_id"))
+            .and_then(JsonValue::as_u64)
+            .is_some()
+    );
+
+    let settings_closed = call_nav(&mut server, 29, "settings", "close", &[])?;
+    assert_eq!(
+        settings_closed
+            .get("ui")
+            .and_then(|u| u.get("settings_open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        settings_closed
+            .get("windows")
+            .and_then(|w| w.get("settings_window_id")),
+        Some(&JsonValue::Null)
+    );
+
+    let mut missing_ticket = BTreeMap::new();
+    missing_ticket.insert("target".into(), JsonValue::String("ticket_detail".into()));
+    missing_ticket.insert("action".into(), JsonValue::String("open".into()));
+    let missing_err = call_tool(
+        &mut server,
+        30,
+        "navigate_ui",
+        JsonValue::Object(missing_ticket),
+    )?;
+    assert_eq!(
+        missing_err
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn capture_screenshot_enforces_orchestrate_policy_and_window_validation() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut default_server = McpServer::new(McpPolicy::default(), sim);
+
+    let denied = call_tool(
+        &mut default_server,
+        40,
+        "capture_screenshot",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    assert_eq!(
+        denied
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    let sim_opt_in = SimControlServer::new_with_local_session()?;
+    let mut opt_in_server = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt_in);
+    let main_shot = extract_tool_payload(&call_tool(
+        &mut opt_in_server,
+        41,
+        "capture_screenshot",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        main_shot.get("window").and_then(JsonValue::as_str),
+        Some("main")
+    );
+    assert!(
+        main_shot
+            .get("window_id")
+            .and_then(JsonValue::as_u64)
+            .is_some()
+    );
+
+    let mut closed_settings = BTreeMap::new();
+    closed_settings.insert("window".into(), JsonValue::String("settings".into()));
+    let closed_resp = call_tool(
+        &mut opt_in_server,
+        42,
+        "capture_screenshot",
+        JsonValue::Object(closed_settings),
+    )?;
+    assert_eq!(
+        closed_resp
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut auto_open = BTreeMap::new();
+    auto_open.insert("window".into(), JsonValue::String("settings".into()));
+    auto_open.insert("open".into(), JsonValue::Bool(true));
+    let opened_shot = extract_tool_payload(&call_tool(
+        &mut opt_in_server,
+        43,
+        "capture_screenshot",
+        JsonValue::Object(auto_open),
+    )?)?;
+    assert_eq!(
+        opened_shot.get("window").and_then(JsonValue::as_str),
+        Some("settings")
+    );
+    assert!(
+        opened_shot
+            .get("window_id")
+            .and_then(JsonValue::as_u64)
+            .is_some()
+    );
+
+    let mut bad_window = BTreeMap::new();
+    bad_window.insert("window".into(), JsonValue::String("bogus".into()));
+    let bad_resp = call_tool(
+        &mut opt_in_server,
+        44,
+        "capture_screenshot",
+        JsonValue::Object(bad_window),
+    )?;
+    assert_eq!(
+        bad_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
     Ok(())
 }

@@ -5,23 +5,27 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use code_buddy_core::{
-    ControlCommand, ControlError, ControlServer, CycleDirection,
-    DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, FocusTarget, HealthReport, HealthStatus, HostId,
-    JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset,
-    MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, McpConfig, McpPolicy,
-    McpServer, PopoverAction, RepoSlug, SessionId, SessionStatus, ThemeOverrides, ThemePreset,
-    TicketId, TicketState, UiHeartbeat, decode_control_health_response,
+    AmbientPreset, AttentionColorUpdate, ControlCommand, ControlError, ControlServer,
+    CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DefaultSidebarMode, FocusTarget,
+    HealthReport, HealthStatus, HostId, IconPackId, JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR,
+    JsonValue, LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES,
+    McpConfig, McpPolicy, McpServer, PopoverAction, RepoSlug, RightDrawerTab, ScreenshotWindow,
+    SessionId, SessionStatus, SidebarMode, ThemeOverrides, ThemePreset, TicketId, TicketState,
+    UiHeartbeat, UiNavigationTarget, current_epoch_ms, decode_control_health_response,
     decode_control_socket_response, encode_control_ctl_request, encode_control_health_request,
-    encode_control_socket_request, handle_control_socket_line_with_health, is_valid_agent_command,
-    jsonrpc_error_line, parse_one_based_index_str, parse_panel_slot, parse_session_id_str,
-    parse_session_status, parse_terminal_key_name, parse_ticket_filter, parse_ticket_state,
-    validate_unix_socket_path, validate_wasm_panel_id,
+    encode_control_socket_request, expand_tilde_path, handle_control_socket_line_with_health,
+    is_valid_agent_command, jsonrpc_error_line, parse_ambient_preset_arg,
+    parse_attention_color_spec, parse_default_sidebar_mode_arg, parse_one_based_index_str,
+    parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str, parse_session_status,
+    parse_sidebar_mode_arg, parse_terminal_font_size_f64, parse_terminal_key_name,
+    parse_ticket_filter, parse_ticket_state, validate_unix_socket_path, validate_wasm_panel_id,
 };
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
@@ -47,6 +51,24 @@ pub const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const SOCKET_CLIENT_REQUEST_ID: i64 = 1;
 /// Extra trailing framing bytes (`\r\n`) tolerated beyond `MAX_CONTROL_MESSAGE_BYTES` before stripping EOL.
 const MAX_EOL_BYTES: usize = 2;
+/// Environment variable overriding the macOS `screencapture` executable path for deterministic offline tests.
+const SCREENCAPTURE_BIN_ENV: &str = "CODE_BUDDY_SCREENCAPTURE_BIN";
+/// Canonical macOS system screenshot utility executed client-side so Screen Recording TCC attributes to the calling terminal/agent.
+const DEFAULT_SCREENCAPTURE_BIN: &str = "/usr/sbin/screencapture";
+/// External Tabletop volume mount path preferred for default temporary screenshots when mounted.
+const TABLETOP_MOUNT_ROOT: &str = "/Volumes/Tabletop";
+/// Default screenshot output directory under mounted `/Volumes/Tabletop/.tmp/`.
+const TABLETOP_SCREENSHOT_DIR: &str = "/Volumes/Tabletop/.tmp/code-buddy-screenshots";
+/// Relative cache directory under `$HOME` used for default screenshots when `/Volumes/Tabletop` is not mounted.
+const FALLBACK_SCREENSHOT_RELATIVE_DIR: &str = "Library/Caches/code-buddy/screenshots";
+/// Standard 8-byte PNG file signature validated on every captured screenshot.
+const PNG_MAGIC_HEADER: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+/// Maximum number of `get_state` polls waiting for a newly opened Settings window's macOS `CGWindowID`.
+const SETTINGS_WINDOW_ID_POLL_ATTEMPTS: usize = 10;
+/// Delay between `get_state` polls when `--open` opens Settings before capturing a screenshot.
+const SETTINGS_WINDOW_ID_POLL_DELAY: Duration = Duration::from_millis(50);
+/// Actionable macOS Screen Recording TCC remediation guidance appended to screenshot failures.
+const SCREEN_RECORDING_TCC_HINT: &str = "Grant Screen Recording access to your terminal/agent in System Settings -> Privacy & Security -> Screen & System Audio Recording and retry.";
 
 /// Typed CLI parsing errors (`PROG-069`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +168,17 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   code-buddy ctl tickets focus <ticket_id> [--no-activate]
   code-buddy ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
   code-buddy ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <agent> | confirm | cancel)
+  code-buddy ctl settings get
+  code-buddy ctl settings set [--theme <preset>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow>]
+  code-buddy ctl ui settings (open | close)
+  code-buddy ctl ui kanban (open | close)
+  code-buddy ctl ui ticket-detail (open --ticket <ticket_id> | close)
+  code-buddy ctl ui command-palette (open [--query <text>] | close)
+  code-buddy ctl ui icon-picker (open [--session <id>] | close)
+  code-buddy ctl ui ambient-picker (open | close)
+  code-buddy ctl ui sidebar-mode (expanded | condensed)
+  code-buddy ctl ui right-tab (tickets | artifacts)
+  code-buddy ctl screenshot [--window main|settings] [--open] [--output <path>]
 
 Send Keys:
   Supported --key names: ctrl-<key> (e.g. ctrl-c, ctrl-d, ctrl-z), escape, tab, shift-tab,
@@ -312,6 +345,9 @@ fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
         "artifact" => parse_ctl_artifact_args(cursor, socket_path),
         "wasm" => parse_ctl_wasm_args(cursor, socket_path),
         "tickets" => parse_ctl_tickets_args(cursor, socket_path),
+        "settings" => parse_ctl_settings_args(cursor, socket_path),
+        "ui" => parse_ctl_ui_args(cursor, socket_path),
+        "screenshot" => parse_ctl_screenshot_args(cursor, socket_path),
         _ => Err(CliError::UnknownArgument {
             command: "code-buddy ctl",
             argument: subcommand,
@@ -1604,6 +1640,513 @@ fn parse_ctl_tickets_launcher(
     }
 }
 
+/// Parses `code-buddy ctl settings <get|set> ...`.
+fn parse_ctl_settings_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action =
+        match consume_subcommand_token("code-buddy ctl settings", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+    match action.as_str() {
+        "get" => parse_ctl_no_arg_command(
+            "code-buddy ctl settings get",
+            ControlCommand::GetSettings,
+            cursor,
+            socket_path,
+        ),
+        "set" => parse_ctl_settings_set(cursor, socket_path),
+        _ => Err(CliError::UnknownArgument {
+            command: "code-buddy ctl settings",
+            argument: action,
+        }),
+    }
+}
+
+/// Parses `code-buddy ctl settings set [options...]`.
+fn parse_ctl_settings_set(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut theme_preset: Option<ThemePreset> = None;
+    let mut attention_color: Option<AttentionColorUpdate> = None;
+    let mut icon_pack: Option<IconPackId> = None;
+    let mut apply_to_all = false;
+    let mut show_inline_buddies: Option<bool> = None;
+    let mut default_sidebar_mode: Option<DefaultSidebarMode> = None;
+    let mut terminal_font_size_px: Option<u8> = None;
+    let mut ambient_visible: Option<bool> = None;
+    let mut ambient_preset: Option<AmbientPreset> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg == "--apply-to-all" {
+            apply_to_all = true;
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--theme", &mut cursor)?
+            .or(take_validated_option(&arg, "--theme-preset", &mut cursor)?)
+        {
+            reject_duplicate_option(&theme_preset, "--theme")?;
+            theme_preset =
+                Some(
+                    ThemePreset::parse(&value).map_err(|err| CliError::InvalidValue {
+                        flag: "--theme",
+                        message: err.to_string(),
+                    })?,
+                );
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--attention-color", &mut cursor)? {
+            reject_duplicate_option(&attention_color, "--attention-color")?;
+            attention_color = Some(
+                parse_attention_color_spec("update_settings", &value).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--attention-color",
+                        message: err.to_string(),
+                    }
+                })?,
+            );
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--icon-pack", &mut cursor)? {
+            reject_duplicate_option(&icon_pack, "--icon-pack")?;
+            icon_pack = Some(
+                IconPackId::parse(&value).map_err(|err| CliError::InvalidValue {
+                    flag: "--icon-pack",
+                    message: err.to_string(),
+                })?,
+            );
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--show-inline-buddies", &mut cursor)?.or(
+            take_validated_option(&arg, "--inline-buddies", &mut cursor)?,
+        ) {
+            reject_duplicate_option(&show_inline_buddies, "--show-inline-buddies")?;
+            show_inline_buddies = Some(parse_cli_bool("--show-inline-buddies", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--default-sidebar-mode", &mut cursor)?
+            .or(take_validated_option(&arg, "--sidebar-mode", &mut cursor)?)
+        {
+            reject_duplicate_option(&default_sidebar_mode, "--default-sidebar-mode")?;
+            default_sidebar_mode = Some(
+                parse_default_sidebar_mode_arg("update_settings", &value).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--default-sidebar-mode",
+                        message: err.to_string(),
+                    }
+                })?,
+            );
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--terminal-font-size", &mut cursor)?
+            .or(take_validated_option(&arg, "--font-size", &mut cursor)?)
+        {
+            reject_duplicate_option(&terminal_font_size_px, "--terminal-font-size")?;
+            let parsed_f64 = value.parse::<f64>().map_err(|_| CliError::InvalidValue {
+                flag: "--terminal-font-size",
+                message: format!("expected number in 9..=28, got `{value}`"),
+            })?;
+            terminal_font_size_px = Some(
+                parse_terminal_font_size_f64("update_settings", parsed_f64).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--terminal-font-size",
+                        message: err.to_string(),
+                    }
+                })?,
+            );
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--ambient-visible", &mut cursor)? {
+            reject_duplicate_option(&ambient_visible, "--ambient-visible")?;
+            ambient_visible = Some(parse_cli_bool("--ambient-visible", &value)?);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--ambient-preset", &mut cursor)? {
+            reject_duplicate_option(&ambient_preset, "--ambient-preset")?;
+            ambient_preset = Some(parse_ambient_preset_arg("update_settings", &value).map_err(
+                |err| CliError::InvalidValue {
+                    flag: "--ambient-preset",
+                    message: err.to_string(),
+                },
+            )?);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl settings set",
+            argument: arg,
+        });
+    }
+
+    if theme_preset.is_none()
+        && attention_color.is_none()
+        && icon_pack.is_none()
+        && !apply_to_all
+        && show_inline_buddies.is_none()
+        && default_sidebar_mode.is_none()
+        && terminal_font_size_px.is_none()
+        && ambient_visible.is_none()
+        && ambient_preset.is_none()
+    {
+        return Err(CliError::InvalidValue {
+            flag: "settings set",
+            message: "specify at least one setting option to update".into(),
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::UpdateSettings {
+            theme_preset,
+            attention_color,
+            icon_pack,
+            apply_to_all,
+            show_inline_buddies,
+            default_sidebar_mode,
+            terminal_font_size_px,
+            ambient_visible,
+            ambient_preset,
+        },
+        socket_path,
+    })
+}
+
+/// Parses `open` or `close` for `code-buddy ctl ui <target> (open | close)` subcommands (`RULE-027`).
+fn parse_cli_open_close(flag: &'static str, raw: &str) -> Result<bool, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "open" => Ok(true),
+        "close" => Ok(false),
+        _ => Err(CliError::InvalidValue {
+            flag,
+            message: format!("expected `open` or `close`, got `{raw}`"),
+        }),
+    }
+}
+
+/// Parses `code-buddy ctl ui <settings|kanban|ticket-detail|command-palette|icon-picker|ambient-picker|sidebar-mode|right-tab> ...`.
+fn parse_ctl_ui_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let target = match consume_subcommand_token("code-buddy ctl ui", &mut cursor, &mut socket_path)?
+    {
+        SubcommandScan::Help => return Ok(CliCommand::Help),
+        SubcommandScan::Token(token) => token,
+    };
+
+    match target.as_str() {
+        "settings" => parse_ctl_ui_open_close(
+            "code-buddy ctl ui settings",
+            |open| UiNavigationTarget::Settings { open },
+            cursor,
+            socket_path,
+        ),
+        "kanban" => parse_ctl_ui_open_close(
+            "code-buddy ctl ui kanban",
+            |open| UiNavigationTarget::Kanban { open },
+            cursor,
+            socket_path,
+        ),
+        "ambient-picker" | "ambient_picker" => parse_ctl_ui_open_close(
+            "code-buddy ctl ui ambient-picker",
+            |open| UiNavigationTarget::AmbientPicker { open },
+            cursor,
+            socket_path,
+        ),
+        "ticket-detail" | "ticket_detail" => parse_ctl_ui_ticket_detail(cursor, socket_path),
+        "command-palette" | "command_palette" => parse_ctl_ui_command_palette(cursor, socket_path),
+        "icon-picker" | "icon_picker" => parse_ctl_ui_icon_picker(cursor, socket_path),
+        "sidebar-mode" | "sidebar_mode" => {
+            let raw_mode = match parse_single_positional_arg(
+                "code-buddy ctl ui sidebar-mode",
+                "<expanded|condensed>",
+                &mut cursor,
+                &mut socket_path,
+            )? {
+                SinglePositionalScan::Help => return Ok(CliCommand::Help),
+                SinglePositionalScan::Value(val) => val,
+            };
+            let mode: SidebarMode =
+                parse_sidebar_mode_arg("navigate_ui", &raw_mode).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "<expanded|condensed>",
+                        message: err.to_string(),
+                    }
+                })?;
+            Ok(CliCommand::Ctl {
+                command: ControlCommand::NavigateUi {
+                    target: UiNavigationTarget::SidebarMode(mode),
+                },
+                socket_path,
+            })
+        }
+        "right-tab" | "right_tab" => {
+            let raw_tab = match parse_single_positional_arg(
+                "code-buddy ctl ui right-tab",
+                "<tickets|artifacts>",
+                &mut cursor,
+                &mut socket_path,
+            )? {
+                SinglePositionalScan::Help => return Ok(CliCommand::Help),
+                SinglePositionalScan::Value(val) => val,
+            };
+            let tab: RightDrawerTab =
+                parse_right_drawer_tab_arg("navigate_ui", &raw_tab).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "<tickets|artifacts>",
+                        message: err.to_string(),
+                    }
+                })?;
+            Ok(CliCommand::Ctl {
+                command: ControlCommand::NavigateUi {
+                    target: UiNavigationTarget::RightTab(tab),
+                },
+                socket_path,
+            })
+        }
+        _ => Err(CliError::UnknownArgument {
+            command: "code-buddy ctl ui",
+            argument: target,
+        }),
+    }
+}
+
+/// Parses a simple `code-buddy ctl ui <target> (open | close)` subcommand (`RULE-027`).
+fn parse_ctl_ui_open_close<F>(
+    command_name: &'static str,
+    build: F,
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError>
+where
+    F: FnOnce(bool) -> UiNavigationTarget,
+{
+    let raw_action = match parse_single_positional_arg(
+        command_name,
+        "<open|close>",
+        &mut cursor,
+        &mut socket_path,
+    )? {
+        SinglePositionalScan::Help => return Ok(CliCommand::Help),
+        SinglePositionalScan::Value(val) => val,
+    };
+    let open = parse_cli_open_close("<open|close>", &raw_action)?;
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::NavigateUi {
+            target: build(open),
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl ui ticket-detail (open --ticket <id> | close)`.
+fn parse_ctl_ui_ticket_detail(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let raw_action = match consume_subcommand_token(
+        "code-buddy ctl ui ticket-detail",
+        &mut cursor,
+        &mut socket_path,
+    )? {
+        SubcommandScan::Help => return Ok(CliCommand::Help),
+        SubcommandScan::Token(token) => token,
+    };
+    let open = parse_cli_open_close("<open|close>", &raw_action)?;
+    let mut ticket_id: Option<TicketId> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--ticket", &mut cursor)? {
+            if !open {
+                return Err(CliError::InvalidValue {
+                    flag: "--ticket",
+                    message: "`--ticket` is only valid with `ticket-detail open`".into(),
+                });
+            }
+            reject_duplicate_option(&ticket_id, "--ticket")?;
+            ticket_id = Some(TicketId::new(value));
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl ui ticket-detail",
+            argument: arg,
+        });
+    }
+
+    if open && ticket_id.is_none() {
+        return Err(CliError::MissingValue("--ticket"));
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::NavigateUi {
+            target: UiNavigationTarget::TicketDetail { open, ticket_id },
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl ui command-palette (open [--query <text>] | close)`.
+fn parse_ctl_ui_command_palette(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let raw_action = match consume_subcommand_token(
+        "code-buddy ctl ui command-palette",
+        &mut cursor,
+        &mut socket_path,
+    )? {
+        SubcommandScan::Help => return Ok(CliCommand::Help),
+        SubcommandScan::Token(token) => token,
+    };
+    let open = parse_cli_open_close("<open|close>", &raw_action)?;
+    let mut query: Option<String> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_raw_option(&arg, "--query", &mut cursor)? {
+            if !open {
+                return Err(CliError::InvalidValue {
+                    flag: "--query",
+                    message: "`--query` is only valid with `command-palette open`".into(),
+                });
+            }
+            reject_duplicate_option(&query, "--query")?;
+            query = Some(value);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl ui command-palette",
+            argument: arg,
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::NavigateUi {
+            target: UiNavigationTarget::CommandPalette { open, query },
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl ui icon-picker (open [--session <id>] | close)`.
+fn parse_ctl_ui_icon_picker(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let raw_action = match consume_subcommand_token(
+        "code-buddy ctl ui icon-picker",
+        &mut cursor,
+        &mut socket_path,
+    )? {
+        SubcommandScan::Help => return Ok(CliCommand::Help),
+        SubcommandScan::Token(token) => token,
+    };
+    let open = parse_cli_open_close("<open|close>", &raw_action)?;
+    let mut session_id: Option<SessionId> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--session", &mut cursor)? {
+            if !open {
+                return Err(CliError::InvalidValue {
+                    flag: "--session",
+                    message: "`--session` is only valid with `icon-picker open`".into(),
+                });
+            }
+            reject_duplicate_option(&session_id, "--session")?;
+            session_id = Some(parse_cli_session_id("--session", &value)?);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl ui icon-picker",
+            argument: arg,
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::NavigateUi {
+            target: UiNavigationTarget::IconPicker { open, session_id },
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl screenshot [--window main|settings] [--open] [--output <path>]`.
+fn parse_ctl_screenshot_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut window: Option<ScreenshotWindow> = None;
+    let mut open = false;
+    let mut output: Option<String> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg == "--open" {
+            open = true;
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--window", &mut cursor)? {
+            reject_duplicate_option(&window, "--window")?;
+            window = Some(
+                ScreenshotWindow::parse("capture_screenshot", &value).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--window",
+                        message: err.to_string(),
+                    }
+                })?,
+            );
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--output", &mut cursor)? {
+            reject_duplicate_option(&output, "--output")?;
+            output = Some(value);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl screenshot",
+            argument: arg,
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::CaptureScreenshot {
+            window: window.unwrap_or(ScreenshotWindow::Main),
+            open,
+            output,
+        },
+        socket_path,
+    })
+}
+
 /// Rejects repeated single-value options loudly instead of silently overwriting earlier values (`PROG-075`).
 fn reject_duplicate_option<T>(existing: &Option<T>, flag: &'static str) -> Result<(), CliError> {
     if existing.is_some() {
@@ -2266,7 +2809,127 @@ impl UnixControlClient {
 
     /// Executes a validated `ControlCommand` over the native `ctl/call` CLI channel on `control.sock`.
     pub fn execute_ctl(&mut self, command: ControlCommand) -> Result<JsonValue, ControlError> {
+        if let ControlCommand::CaptureScreenshot {
+            window,
+            open,
+            output,
+        } = command
+        {
+            return self.execute_client_screenshot(window, open, output, true);
+        }
         self.send_command_with(command, encode_control_ctl_request)
+    }
+
+    /// Queries the running desktop app for the target window's macOS `CGWindowID` and captures it
+    /// client-side via `/usr/sbin/screencapture -l <window_id> -x -o <path>` (`RULE-027`).
+    fn execute_client_screenshot(
+        &mut self,
+        window: ScreenshotWindow,
+        open: bool,
+        output: Option<String>,
+        use_ctl_channel: bool,
+    ) -> Result<JsonValue, ControlError> {
+        let encode: fn(i64, &ControlCommand) -> String = if use_ctl_channel {
+            encode_control_ctl_request
+        } else {
+            encode_control_socket_request
+        };
+
+        if !use_ctl_channel {
+            let health = probe_control_socket_health(&self.socket_path);
+            match health.status {
+                HealthStatus::Ok | HealthStatus::UiStalled
+                    if health.allow_orchestrate == Some(true) => {}
+                HealthStatus::Ok | HealthStatus::UiStalled | HealthStatus::Disabled => {
+                    McpPolicy::default().authorize_tool_name("capture_screenshot")?;
+                }
+                HealthStatus::NotRunning | HealthStatus::Error => {
+                    let _ = self.send_command_with(ControlCommand::GetState, encode)?;
+                    McpPolicy::default().authorize_tool_name("capture_screenshot")?;
+                }
+            }
+        }
+
+        let initial_state = self.send_command_with(ControlCommand::GetState, encode)?;
+        let mut window_id = extract_window_id_from_payload(&initial_state, window);
+
+        if window_id.is_none() && window == ScreenshotWindow::Settings {
+            if !open {
+                return Err(ControlError::ExecutionFailed(
+                    "Settings window is not open; pass `--open` (or `open: true`) or run `code-buddy ctl ui settings open` first".into(),
+                ));
+            }
+            let nav_payload = self.send_command_with(
+                ControlCommand::NavigateUi {
+                    target: UiNavigationTarget::Settings { open: true },
+                },
+                encode,
+            )?;
+            window_id = extract_window_id_from_payload(&nav_payload, window);
+            for _ in 0..SETTINGS_WINDOW_ID_POLL_ATTEMPTS {
+                if window_id.is_some() {
+                    break;
+                }
+                thread::sleep(SETTINGS_WINDOW_ID_POLL_DELAY);
+                let polled = self.send_command_with(ControlCommand::GetState, encode)?;
+                window_id = extract_window_id_from_payload(&polled, window);
+            }
+        }
+
+        let target_window_id = window_id.ok_or_else(|| {
+            ControlError::ExecutionFailed(format!(
+                "macOS CGWindowID for `{}` window is unavailable",
+                window.as_str()
+            ))
+        })?;
+
+        let output_path = resolve_screenshot_output_path(window, output.as_deref())?;
+        let screencapture_bin = std::env::var_os(SCREENCAPTURE_BIN_ENV)
+            .filter(|val| !val.is_empty())
+            .map_or_else(|| PathBuf::from(DEFAULT_SCREENCAPTURE_BIN), PathBuf::from);
+
+        let command_output = Command::new(&screencapture_bin)
+            .arg("-l")
+            .arg(target_window_id.to_string())
+            .arg("-x")
+            .arg("-o")
+            .arg(&output_path)
+            .output()
+            .map_err(|err| ControlError::Io {
+                context: format!("run {}", screencapture_bin.display()),
+                message: err.to_string(),
+            })?;
+
+        if !command_output.status.success() {
+            let stderr_text = String::from_utf8_lossy(&command_output.stderr)
+                .trim()
+                .to_string();
+            let detail = if stderr_text.is_empty() {
+                format!("screencapture exited with status {}", command_output.status)
+            } else {
+                format!("screencapture failed: {stderr_text}")
+            };
+            return Err(ControlError::ExecutionFailed(format!(
+                "{detail}. {SCREEN_RECORDING_TCC_HINT}"
+            )));
+        }
+
+        let bytes = validate_captured_png(&output_path)?;
+        let mut out = BTreeMap::new();
+        out.insert("window".into(), JsonValue::String(window.as_str().into()));
+        out.insert(
+            "window_id".into(),
+            JsonValue::Integer(i64::from(target_window_id)),
+        );
+        out.insert(
+            "path".into(),
+            JsonValue::String(output_path.display().to_string()),
+        );
+        out.insert(
+            "bytes".into(),
+            JsonValue::Integer(i64::try_from(bytes).unwrap_or(i64::MAX)),
+        );
+        Ok(JsonValue::Object(out))
     }
 
     /// Sends one encoded JSON-RPC 2.0 request over `control.sock` and decodes its typed result (`RULE-027`).
@@ -2550,8 +3213,131 @@ pub fn run_health_cli(socket_path_override: Option<PathBuf>) -> HealthReport {
 
 impl ControlServer for UnixControlClient {
     fn execute(&mut self, command: ControlCommand) -> Result<JsonValue, ControlError> {
+        if let ControlCommand::CaptureScreenshot {
+            window,
+            open,
+            output,
+        } = command
+        {
+            return self.execute_client_screenshot(window, open, output, false);
+        }
         self.send_command_with(command, encode_control_socket_request)
     }
+}
+
+/// Extracts `windows.main_window_id` or `windows.settings_window_id` as a positive `u32` from a `get_state` or `navigate_ui` JSON object.
+fn extract_window_id_from_payload(payload: &JsonValue, window: ScreenshotWindow) -> Option<u32> {
+    let field = match window {
+        ScreenshotWindow::Main => "main_window_id",
+        ScreenshotWindow::Settings => "settings_window_id",
+    };
+    let raw = payload
+        .get("windows")
+        .and_then(|windows| windows.get(field))
+        .and_then(JsonValue::as_u64)?;
+    u32::try_from(raw).ok().filter(|&id| id > 0)
+}
+
+/// Resolves and prepares the output PNG path for `code-buddy ctl screenshot`, preferring `/Volumes/Tabletop/.tmp/code-buddy-screenshots/` when mounted.
+fn resolve_screenshot_output_path(
+    window: ScreenshotWindow,
+    explicit_output: Option<&str>,
+) -> Result<PathBuf, ControlError> {
+    let target_path = if let Some(raw_output) = explicit_output {
+        let expanded =
+            expand_tilde_path(raw_output).map_err(|err| ControlError::InvalidParams {
+                tool: "capture_screenshot".into(),
+                message: err.to_string(),
+            })?;
+        if expanded.as_os_str().is_empty() {
+            return Err(ControlError::InvalidParams {
+                tool: "capture_screenshot".into(),
+                message: "screenshot output path cannot be empty".into(),
+            });
+        }
+        expanded
+    } else {
+        let filename = format!("code-buddy-{}-{}.png", window.as_str(), current_epoch_ms());
+        let dir = if Path::new(TABLETOP_MOUNT_ROOT).is_dir() {
+            PathBuf::from(TABLETOP_SCREENSHOT_DIR)
+        } else {
+            let home = std::env::var("HOME").map_err(|_| {
+                ControlError::ExecutionFailed(
+                    "HOME is unset and /Volumes/Tabletop is unavailable; pass `--output <path>`"
+                        .into(),
+                )
+            })?;
+            if home.trim().is_empty() {
+                return Err(ControlError::ExecutionFailed(
+                    "HOME is empty and /Volumes/Tabletop is unavailable; pass `--output <path>`"
+                        .into(),
+                ));
+            }
+            PathBuf::from(home).join(FALLBACK_SCREENSHOT_RELATIVE_DIR)
+        };
+        dir.join(filename)
+    };
+
+    if target_path.is_dir() {
+        return Err(ControlError::InvalidParams {
+            tool: "capture_screenshot".into(),
+            message: format!(
+                "screenshot output path {} is a directory, expected a PNG file path",
+                target_path.display()
+            ),
+        });
+    }
+
+    if let Some(parent) = target_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| ControlError::Io {
+            context: format!("create screenshot directory {}", parent.display()),
+            message: err.to_string(),
+        })?;
+    }
+
+    Ok(target_path)
+}
+
+/// Verifies that `output_path` exists, is non-empty, and starts with the 8-byte PNG magic header, returning its byte length.
+fn validate_captured_png(output_path: &Path) -> Result<u64, ControlError> {
+    let meta = match fs::metadata(output_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(ControlError::ExecutionFailed(format!(
+                "screencapture did not create {}. {SCREEN_RECORDING_TCC_HINT}",
+                output_path.display()
+            )));
+        }
+        Err(err) => {
+            return Err(ControlError::Io {
+                context: format!("stat captured screenshot {}", output_path.display()),
+                message: err.to_string(),
+            });
+        }
+    };
+
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Err(ControlError::ExecutionFailed(format!(
+            "captured screenshot {} is empty (0 bytes). {SCREEN_RECORDING_TCC_HINT}",
+            output_path.display()
+        )));
+    }
+
+    let mut file = fs::File::open(output_path).map_err(|err| ControlError::Io {
+        context: format!("open captured screenshot {}", output_path.display()),
+        message: err.to_string(),
+    })?;
+    let mut header = [0u8; 8];
+    if file_len < 8 || file.read_exact(&mut header).is_err() || header != PNG_MAGIC_HEADER {
+        return Err(ControlError::ExecutionFailed(format!(
+            "captured file {} is not a valid PNG image (missing PNG header)",
+            output_path.display()
+        )));
+    }
+    Ok(file_len)
 }
 
 /// Resolves the target `control.sock` path and executes a validated `code-buddy ctl` command (`PROG-010`, `PROG-012`).

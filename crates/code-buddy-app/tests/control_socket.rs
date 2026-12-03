@@ -38,12 +38,14 @@ use code_buddy_app::control_socket::{
     probe_control_socket_health, probe_control_socket_health_with_timeout,
 };
 use code_buddy_core::{
-    ControlCommand, ControlError, ControlServer, CycleDirection,
-    DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, FocusTarget, HealthStatus, Host, HostConnectionStatus,
-    HostId, JSONRPC_CAPABILITY_DENIED, JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset, McpPolicy,
-    PanelSlot, PopoverAction, PowerEnvironment, PowerSource, RepoSlug, SessionId, SessionStatus,
-    SimControlServer, ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord,
-    TicketState, UiHeartbeat, current_epoch_ms, handle_control_socket_line, parse_json,
+    AmbientPreset, AttentionColorUpdate, ControlCommand, ControlError, ControlServer,
+    CycleDirection, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, DefaultSidebarMode, FocusTarget,
+    HealthStatus, Host, HostConnectionStatus, HostId, IconPackId, JSONRPC_CAPABILITY_DENIED,
+    JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset, McpPolicy, PanelSlot, PopoverAction,
+    PowerEnvironment, PowerSource, RepoSlug, RightDrawerTab, ScreenshotWindow, SessionId,
+    SessionStatus, SidebarMode, SimControlServer, ThemeOverrides, ThemePreset, TicketFilter,
+    TicketId, TicketRecord, TicketState, UiHeartbeat, UiNavigationTarget, current_epoch_ms,
+    handle_control_socket_line, parse_json,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -117,12 +119,23 @@ fn run_mcp_cli_session(
     args: &[&str],
     requests: &[&str],
 ) -> Result<Vec<JsonValue>, Box<dyn std::error::Error>> {
+    run_mcp_cli_session_with_env(args, requests, &[])
+}
+
+fn run_mcp_cli_session_with_env(
+    args: &[&str],
+    requests: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<Vec<JsonValue>, Box<dyn std::error::Error>> {
     let bin = env!("CARGO_BIN_EXE_code-buddy");
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
     let mut child = spawn_command_guarded(&mut cmd)?;
 
     {
@@ -477,7 +490,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(25)
+            Some(28)
         );
         assert_eq!(
             responses[3]
@@ -581,7 +594,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(36)
+            Some(40)
         );
         assert_eq!(
             responses[1]
@@ -621,7 +634,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(36)
+            Some(40)
         );
         assert_eq!(
             responses[1]
@@ -2661,6 +2674,576 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
             Some(JSONRPC_CAPABILITY_DENIED)
         );
     }
+
+    Ok(())
+}
+
+fn run_ctl_cli_command_with_env(
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<(Option<i32>, JsonValue), Box<dyn std::error::Error>> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_code-buddy"));
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let output = spawn_command_guarded(&mut cmd)?.wait_with_output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let trimmed = stdout.trim();
+    assert!(
+        !trimmed.is_empty(),
+        "code-buddy ctl must emit JSON on stdout (stderr: {})",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok((output.status.code(), parse_json(trimmed)?))
+}
+
+fn write_executable_mock_script(
+    dir: &Path,
+    name: &str,
+    body: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let script_path = dir.join(name);
+    fs::write(&script_path, body)?;
+    fs::set_permissions(&script_path, Permissions::from_mode(0o755))?;
+    Ok(script_path)
+}
+
+#[test]
+fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult {
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "get".into()
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::GetSettings,
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--theme".into(),
+            "monochrome_dark".into(),
+            "--attention-color".into(),
+            "cyan".into(),
+            "--icon-pack".into(),
+            "standard".into(),
+            "--apply-to-all".into(),
+            "--show-inline-buddies".into(),
+            "false".into(),
+            "--default-sidebar-mode".into(),
+            "condensed".into(),
+            "--terminal-font-size".into(),
+            "16".into(),
+            "--ambient-visible".into(),
+            "true".into(),
+            "--ambient-preset".into(),
+            "lava_flow".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: Some(ThemePreset::MonochromeDark),
+                attention_color: Some(AttentionColorUpdate::Color(0x22D3EE)),
+                icon_pack: Some(IconPackId::CodeBuddyStandard),
+                apply_to_all: true,
+                show_inline_buddies: Some(false),
+                default_sidebar_mode: Some(DefaultSidebarMode::Condensed),
+                terminal_font_size_px: Some(16),
+                ambient_visible: Some(true),
+                ambient_preset: Some(AmbientPreset::LavaFlow),
+            },
+            socket_path: None,
+        }
+    );
+
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into()
+        ]),
+        Err(CliError::InvalidValue { .. })
+    ));
+
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--terminal-font-size".into(),
+            "99".into(),
+        ]),
+        Err(CliError::InvalidValue { .. })
+    ));
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "ui".into(),
+            "settings".into(),
+            "open".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::Settings { open: true },
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "ui".into(),
+            "ticket-detail".into(),
+            "open".into(),
+            "--ticket".into(),
+            "OwO-Workshop/owo-mux#137".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::TicketDetail {
+                    open: true,
+                    ticket_id: Some(TicketId::new("OwO-Workshop/owo-mux#137")),
+                },
+            },
+            socket_path: None,
+        }
+    );
+
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "ui".into(),
+            "ticket-detail".into(),
+            "open".into(),
+        ]),
+        Err(CliError::MissingValue("--ticket"))
+    ));
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "ui".into(),
+            "command-palette".into(),
+            "open".into(),
+            "--query".into(),
+            ">theme".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::CommandPalette {
+                    open: true,
+                    query: Some(">theme".into()),
+                },
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "ui".into(),
+            "icon-picker".into(),
+            "open".into(),
+            "--session".into(),
+            "2".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::IconPicker {
+                    open: true,
+                    session_id: Some(SessionId::new(2)),
+                },
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "ui".into(),
+            "sidebar-mode".into(),
+            "condensed".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::SidebarMode(SidebarMode::Condensed),
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "ui".into(),
+            "right-tab".into(),
+            "artifacts".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::RightTab(RightDrawerTab::Artifact),
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args(["code-buddy".into(), "ctl".into(), "screenshot".into()])?,
+        CliCommand::Ctl {
+            command: ControlCommand::CaptureScreenshot {
+                window: ScreenshotWindow::Main,
+                open: false,
+                output: None,
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "screenshot".into(),
+            "--window".into(),
+            "settings".into(),
+            "--open".into(),
+            "--output".into(),
+            "/tmp/settings.png".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::CaptureScreenshot {
+                window: ScreenshotWindow::Settings,
+                open: true,
+                output: Some("/tmp/settings.png".into()),
+            },
+            socket_path: None,
+        }
+    );
+
+    Ok(())
+}
+
+#[test]
+fn ctl_settings_ui_and_screenshot_end_to_end_with_mock_screencapture() -> TestResult {
+    let temp = ShortTempDir::new("s137")?;
+    let sock_path = temp.path().join("control.sock");
+    let sock_str = sock_path.to_string_lossy().to_string();
+
+    let mut sim_inner = SimControlServer::new_with_local_session()?;
+    sim_inner.set_tickets(vec![sample_ticket(137, "Agent Settings & Screenshots")?]);
+    let sim = Arc::new(Mutex::new(sim_inner));
+    let _listener = spawn_sim_listener(sock_path.clone(), McpPolicy::default(), Arc::clone(&sim))?;
+
+    let (set_code, set_json) = run_ctl_cli_command(&[
+        "ctl",
+        "settings",
+        "set",
+        "--theme",
+        "monochrome_dark",
+        "--attention-color",
+        "#22D3EE",
+        "--icon-pack",
+        "agent",
+        "--apply-to-all",
+        "--terminal-font-size",
+        "17",
+        "--ambient-visible",
+        "true",
+        "--ambient-preset",
+        "breathing_moire",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(set_code, Some(0));
+    assert_eq!(
+        set_json.get("theme_preset").and_then(JsonValue::as_str),
+        Some("monochrome_dark")
+    );
+    assert_eq!(
+        set_json.get("attention_color").and_then(JsonValue::as_str),
+        Some("#22D3EE")
+    );
+    assert_eq!(
+        set_json.get("icon_pack").and_then(JsonValue::as_str),
+        Some("agent")
+    );
+    assert_eq!(
+        set_json
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_u64),
+        Some(17)
+    );
+    assert_eq!(
+        set_json.get("ambient_visible").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        set_json.get("ambient_preset").and_then(JsonValue::as_str),
+        Some("breathing_moire")
+    );
+
+    let (get_code, get_json) =
+        run_ctl_cli_command(&["ctl", "settings", "get", "--socket", &sock_str])?;
+    assert_eq!(get_code, Some(0));
+    assert_eq!(get_json, set_json);
+
+    let (ui_code, ui_json) =
+        run_ctl_cli_command(&["ctl", "ui", "kanban", "open", "--socket", &sock_str])?;
+    assert_eq!(ui_code, Some(0));
+    assert_eq!(
+        ui_json
+            .get("ui")
+            .and_then(|u| u.get("kanban_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let args_log = temp.path().join("args.log");
+    let ok_script = write_executable_mock_script(
+        temp.path(),
+        "mock-screencapture-ok.sh",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf '\\211PNG\\r\\n\\032\\nFAKEPNGDATA' > \"$out\"\n",
+            args_log.display()
+        ),
+    )?;
+    let ok_script_str = ok_script.to_string_lossy().to_string();
+    let main_png = temp.path().join("main-shot.png");
+    let main_png_str = main_png.to_string_lossy().to_string();
+
+    let (shot_code, shot_json) = run_ctl_cli_command_with_env(
+        &[
+            "ctl",
+            "screenshot",
+            "--window",
+            "main",
+            "--output",
+            &main_png_str,
+            "--socket",
+            &sock_str,
+        ],
+        &[("CODE_BUDDY_SCREENCAPTURE_BIN", &ok_script_str)],
+    )?;
+    assert_eq!(shot_code, Some(0));
+    assert_eq!(
+        shot_json.get("window").and_then(JsonValue::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        shot_json.get("window_id").and_then(JsonValue::as_u64),
+        Some(1001)
+    );
+    assert_eq!(
+        shot_json.get("path").and_then(JsonValue::as_str),
+        Some(main_png_str.as_str())
+    );
+    assert!(
+        shot_json
+            .get("bytes")
+            .and_then(JsonValue::as_u64)
+            .is_some_and(|b| b >= 8)
+    );
+    let recorded_args = fs::read_to_string(&args_log)?;
+    let arg_lines: Vec<&str> = recorded_args.lines().collect();
+    assert_eq!(
+        arg_lines,
+        vec!["-l", "1001", "-x", "-o", main_png_str.as_str()]
+    );
+
+    let closed_png = temp.path().join("closed-settings.png");
+    let closed_png_str = closed_png.to_string_lossy().to_string();
+    let (closed_code, closed_json) = run_ctl_cli_command_with_env(
+        &[
+            "ctl",
+            "screenshot",
+            "--window",
+            "settings",
+            "--output",
+            &closed_png_str,
+            "--socket",
+            &sock_str,
+        ],
+        &[("CODE_BUDDY_SCREENCAPTURE_BIN", &ok_script_str)],
+    )?;
+    assert_eq!(closed_code, Some(1));
+    assert_eq!(
+        closed_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("execution_failed")
+    );
+    assert!(
+        closed_json
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|msg| msg.contains("--open"))
+    );
+
+    let settings_png = temp.path().join("settings-shot.png");
+    let settings_png_str = settings_png.to_string_lossy().to_string();
+    let (open_shot_code, open_shot_json) = run_ctl_cli_command_with_env(
+        &[
+            "ctl",
+            "screenshot",
+            "--window",
+            "settings",
+            "--open",
+            "--output",
+            &settings_png_str,
+            "--socket",
+            &sock_str,
+        ],
+        &[("CODE_BUDDY_SCREENCAPTURE_BIN", &ok_script_str)],
+    )?;
+    assert_eq!(open_shot_code, Some(0));
+    assert_eq!(
+        open_shot_json.get("window").and_then(JsonValue::as_str),
+        Some("settings")
+    );
+    assert_eq!(
+        open_shot_json.get("window_id").and_then(JsonValue::as_u64),
+        Some(1002)
+    );
+
+    let tcc_script = write_executable_mock_script(
+        temp.path(),
+        "mock-screencapture-tcc.sh",
+        "#!/bin/sh\necho 'could not create image from window' >&2\nexit 1\n",
+    )?;
+    let tcc_script_str = tcc_script.to_string_lossy().to_string();
+    let tcc_png = temp.path().join("tcc-denied.png");
+    let tcc_png_str = tcc_png.to_string_lossy().to_string();
+    let (tcc_code, tcc_json) = run_ctl_cli_command_with_env(
+        &[
+            "ctl",
+            "screenshot",
+            "--output",
+            &tcc_png_str,
+            "--socket",
+            &sock_str,
+        ],
+        &[("CODE_BUDDY_SCREENCAPTURE_BIN", &tcc_script_str)],
+    )?;
+    assert_eq!(tcc_code, Some(1));
+    assert!(
+        tcc_json
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|msg| msg.contains("Screen & System Audio Recording"))
+    );
+
+    let bad_png_script = write_executable_mock_script(
+        temp.path(),
+        "mock-screencapture-badpng.sh",
+        "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf 'NOT_A_PNG_HEADER' > \"$out\"\n",
+    )?;
+    let bad_png_script_str = bad_png_script.to_string_lossy().to_string();
+    let corrupt_png = temp.path().join("corrupt.png");
+    let corrupt_png_str = corrupt_png.to_string_lossy().to_string();
+    let (bad_code, bad_json) = run_ctl_cli_command_with_env(
+        &[
+            "ctl",
+            "screenshot",
+            "--output",
+            &corrupt_png_str,
+            "--socket",
+            &sock_str,
+        ],
+        &[("CODE_BUDDY_SCREENCAPTURE_BIN", &bad_png_script_str)],
+    )?;
+    assert_eq!(bad_code, Some(1));
+    assert!(
+        bad_json
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|msg| msg.contains("PNG"))
+    );
+
+    let default_cfg = temp.path().join("mcp-default.toml");
+    fs::write(&default_cfg, "[mcp]\nallow_orchestrate = false\n")?;
+    let default_cfg_str = default_cfg.to_string_lossy().to_string();
+    let mcp_denied_png = temp.path().join("mcp-denied.png");
+    let mcp_denied_req = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"capture_screenshot","arguments":{{"window":"main","output":"{}"}}}}}}"#,
+        mcp_denied_png.display()
+    );
+    let denied_responses = run_mcp_cli_session_with_env(
+        &[
+            "mcp",
+            "--allow-orchestrate",
+            "--socket",
+            &sock_str,
+            "--config",
+            &default_cfg_str,
+        ],
+        &[&mcp_denied_req],
+        &[("CODE_BUDDY_SCREENCAPTURE_BIN", &ok_script_str)],
+    )?;
+    assert_eq!(
+        denied_responses[0]
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+    assert!(!mcp_denied_png.exists());
+
+    drop(_listener);
+    let _orchestrate_listener =
+        spawn_sim_listener(sock_path, McpPolicy::with_orchestrate(true), sim)?;
+    let mcp_ok_png = temp.path().join("mcp-main.png");
+    let mcp_ok_req = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"capture_screenshot","arguments":{{"window":"main","output":"{}"}}}}}}"#,
+        mcp_ok_png.display()
+    );
+    let ok_responses = run_mcp_cli_session_with_env(
+        &[
+            "mcp",
+            "--allow-orchestrate",
+            "--socket",
+            &sock_str,
+            "--config",
+            &default_cfg_str,
+        ],
+        &[&mcp_ok_req],
+        &[("CODE_BUDDY_SCREENCAPTURE_BIN", &ok_script_str)],
+    )?;
+    assert_eq!(
+        ok_responses[0]
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert!(mcp_ok_png.exists());
 
     Ok(())
 }

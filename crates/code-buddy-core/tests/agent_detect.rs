@@ -8,11 +8,12 @@ use code_buddy_core::{
     CommandClassification, CoreError, DetectedAgentKind, DispatchLauncherSnapshot, Host,
     HostConnectionStatus, HostId, IconPackId, KeepAliveController, PowerEnvironment, PowerSource,
     SessionAgentDetector, SessionBackend, SessionIconContext, SessionProcessLiveness,
-    SimPowerAssertion, SimSessionBackend, SimTerminalBackend, StandardBuddy,
+    SettingsStateSnapshot, SimPowerAssertion, SimSessionBackend, SimTerminalBackend, StandardBuddy,
     TELEMETRY_POLL_INTERVAL_MS, TerminalSize, ThemeColors, ThemePreset, TicketFilter,
-    TicketSyncPhase, TicketsStateSnapshot, classify_foreground_command, classify_title,
-    encode_list_panes, execute_get_session_status, execute_list_sessions,
-    parse_footer_telemetry_and_agent, parse_pane_row, serialize_cockpit_state,
+    TicketSyncPhase, TicketsStateSnapshot, UiStateSnapshot, WindowsStateSnapshot,
+    classify_foreground_command, classify_title, encode_list_panes, execute_get_session_status,
+    execute_list_sessions, parse_footer_telemetry_and_agent, parse_pane_row,
+    serialize_cockpit_state,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -655,6 +656,9 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         blocked_count: 0,
         dispatch_launcher: DispatchLauncherSnapshot::default(),
     };
+    let settings_state = SettingsStateSnapshot::default();
+    let ui_state = UiStateSnapshot::default();
+    let windows_state = WindowsStateSnapshot::default();
     let state_payload = serialize_cockpit_state(&CockpitStateSnapshot {
         controller: runtime.controller(),
         buddies: &buddies,
@@ -663,6 +667,9 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         tmux_hosts_synced: true,
         theme_preset: ThemePreset::default(),
         theme_colors: ThemeColors::from_preset(ThemePreset::default()),
+        settings: &settings_state,
+        ui: &ui_state,
+        windows: &windows_state,
         wasm_panels: &wasm_panels,
         active_wasm_panel_id: None,
         keep_alive_summary: &keep_alive,
