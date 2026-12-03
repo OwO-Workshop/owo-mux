@@ -476,6 +476,7 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_sp
             tmux_pane_id: None,
         }],
         sidebar_mode: code_buddy_core::SidebarMode::Expanded,
+        dismissed_remote_panes: std::collections::BTreeMap::new(),
     };
     let mixed_roundtrip = parse_sessions_state(&serialize_sessions_state(&mixed))?;
     assert_eq!(mixed_roundtrip, mixed);

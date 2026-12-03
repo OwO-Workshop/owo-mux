@@ -183,9 +183,11 @@ pub use session_persistence::{
     DEFAULT_SESSIONS_STATE_RELATIVE_PATH, PersistedSession, PersistedSessionsState,
     SESSIONS_SCHEMA_VERSION, SessionPersistenceError, SidebarMode, apply_restored_session_metadata,
     capture_persisted_sessions, capture_persisted_sessions_preserving_order,
-    default_sessions_state_path, load_sessions_state, parse_sessions_state,
-    persisted_adoption_target_index, resolve_restored_working_directory,
-    save_sessions_state_atomic, serialize_sessions_state, take_matching_persisted_remote,
+    clear_dismissed_remote_pane, default_sessions_state_path, is_remote_pane_dismissed,
+    load_sessions_state, parse_sessions_state, persisted_adoption_target_index,
+    record_dismissed_remote_pane, resolve_restored_working_directory, save_sessions_state_atomic,
+    serialize_sessions_state, should_auto_adopt_discovered_remote_pane,
+    take_matching_persisted_remote,
 };
 pub use settings::{
     AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DEFAULT_TERMINAL_FONT_SIZE_PX,
