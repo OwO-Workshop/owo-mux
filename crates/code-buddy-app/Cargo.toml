@@ -33,6 +33,10 @@ harness = false
 name = "palette_bench"
 harness = false
 
+[[bench]]
+name = "ambient_bench"
+harness = false
+
 [features]
 default = ["runtime-shaders"]
 # Fallback to runtime MSL shader compilation when Xcode's downloadable Metal Toolchain is absent.
@@ -47,6 +51,9 @@ png = { version = "=0.18.1", default-features = false }
 portable-pty = "=0.9.0"
 raw-window-handle = "=0.6.2"
 wry = { version = "=0.58.2", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-video = "=0.4.3"
 
 [dev-dependencies]
 code-buddy-core = { path = "../code-buddy-core", features = ["sim"] }
