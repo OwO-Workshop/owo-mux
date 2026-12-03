@@ -252,6 +252,7 @@ fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissio
                             confirm_close_session: true,
                             keep_alive_enabled: true,
                             notifications: owo_mux_core::NotificationSettings::default(),
+                            status_bar: owo_mux_core::StatusBarSettings::default(),
                         };
                         let serialized = serialize_app_settings(&expected);
                         assert!(serialized.ends_with('\n'));
@@ -300,6 +301,7 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
             confirm_close_session: true,
             keep_alive_enabled: true,
             notifications: owo_mux_core::NotificationSettings::default(),
+            status_bar: owo_mux_core::StatusBarSettings::default(),
         }
     );
 
@@ -676,6 +678,73 @@ fn settings_notifications_default_round_trip_clamp_and_validate() -> TestResult 
     ));
     assert!(matches!(
         parse_app_settings(r##"{"version": 1, "notifications": {"toast_error_color": "#ZZZ"}}"##),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn settings_status_bar_defaults_round_trip_and_validation() -> TestResult {
+    let defaults = AppSettings::default().status_bar;
+    assert!(defaults.visible);
+    assert!(defaults.show_context_window);
+    assert!(defaults.show_5h_quota);
+    assert!(defaults.show_7d_quota);
+    assert!(defaults.show_pace);
+    assert!(defaults.show_subagents);
+    assert!(defaults.show_system_summary);
+    assert!(defaults.needs_usage_cache());
+
+    let legacy_without_status_bar = r#"{"version": 1, "theme_preset": "midnight"}"#;
+    assert_eq!(
+        parse_app_settings(legacy_without_status_bar)?.status_bar,
+        defaults
+    );
+
+    let null_status_bar = r#"{"version": 1, "status_bar": null}"#;
+    assert_eq!(parse_app_settings(null_status_bar)?.status_bar, defaults);
+
+    let partial_status_bar =
+        r#"{"version": 1, "status_bar": {"show_pace": false, "show_subagents": null}}"#;
+    let parsed_partial = parse_app_settings(partial_status_bar)?.status_bar;
+    assert!(parsed_partial.visible);
+    assert!(parsed_partial.show_context_window);
+    assert!(parsed_partial.show_5h_quota);
+    assert!(parsed_partial.show_7d_quota);
+    assert!(!parsed_partial.show_pace);
+    assert!(parsed_partial.show_subagents);
+    assert!(parsed_partial.show_system_summary);
+
+    let custom = AppSettings {
+        status_bar: owo_mux_core::StatusBarSettings {
+            visible: false,
+            show_context_window: true,
+            show_5h_quota: false,
+            show_7d_quota: false,
+            show_pace: false,
+            show_subagents: true,
+            show_system_summary: false,
+        },
+        ..AppSettings::default()
+    };
+    assert!(!custom.status_bar.needs_usage_cache());
+    let serialized = serialize_app_settings(&custom);
+    assert!(serialized.contains("\"status_bar\":{"));
+    assert!(serialized.contains("\"visible\":false"));
+    assert!(serialized.contains("\"show_system_summary\":false"));
+    assert_eq!(parse_app_settings(&serialized)?, custom);
+
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "status_bar": true}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "status_bar": {"visible": "yes"}}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "status_bar": {"show_5h_quota": 1}}"#),
         Err(SettingsPersistenceError::Parse(_))
     ));
 

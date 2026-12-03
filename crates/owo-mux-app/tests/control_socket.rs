@@ -2770,6 +2770,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 confirm_close_session: Some(false),
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
+                status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -2799,6 +2800,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 confirm_close_session: None,
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
+                status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -2828,6 +2830,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 confirm_close_session: Some(true),
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
+                status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -2859,6 +2862,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 confirm_close_session: None,
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
+                status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -2890,6 +2894,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 confirm_close_session: None,
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
+                status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -2919,6 +2924,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 confirm_close_session: None,
                 keep_alive_enabled: Some(false),
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
+                status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -3594,6 +3600,7 @@ fn ctl_notification_settings_and_toast_commands_parse_and_execute_end_to_end() -
                     toast_error_color: Some(AttentionColorUpdate::Color(0xEF4444)),
                     toast_success_color: Some(AttentionColorUpdate::Default),
                 },
+                status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -3745,6 +3752,138 @@ fn ctl_notification_settings_and_toast_commands_parse_and_execute_end_to_end() -
         dismiss_json.get("remaining").and_then(JsonValue::as_u64),
         Some(0)
     );
+
+    Ok(())
+}
+
+#[test]
+fn cli_status_bar_settings_flags_parse_validate_and_round_trip_over_socket() -> TestResult {
+    let parsed = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "settings".into(),
+        "set".into(),
+        "--status-bar-visible".into(),
+        "false".into(),
+        "--status-bar-show-context-window".into(),
+        "true".into(),
+        "--status-bar-show-5h-quota".into(),
+        "false".into(),
+        "--status-bar-show-7d-quota".into(),
+        "false".into(),
+        "--status-bar-show-pace".into(),
+        "false".into(),
+        "--status-bar-show-subagents".into(),
+        "true".into(),
+        "--status-bar-show-system-summary".into(),
+        "false".into(),
+    ])?;
+    assert_eq!(
+        parsed,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                attention_color: None,
+                icon_pack: None,
+                apply_to_all: false,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: None,
+                ambient_visible: None,
+                ambient_preset: None,
+                dangerously_skip_permissions: None,
+                confirm_close_session: None,
+                keep_alive_enabled: None,
+                notifications: owo_mux_core::NotificationSettingsUpdate::default(),
+                status_bar: owo_mux_core::StatusBarSettingsUpdate {
+                    visible: Some(false),
+                    show_context_window: Some(true),
+                    show_5h_quota: Some(false),
+                    show_7d_quota: Some(false),
+                    show_pace: Some(false),
+                    show_subagents: Some(true),
+                    show_system_summary: Some(false),
+                },
+            },
+            socket_path: None,
+        }
+    );
+
+    assert!(matches!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--status-bar-visible".into(),
+            "true".into(),
+            "--status-bar-visible".into(),
+            "false".into(),
+        ]),
+        Err(CliError::InvalidValue {
+            flag: "--status-bar-visible",
+            ..
+        })
+    ));
+
+    assert!(matches!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--status-bar-show-pace".into(),
+            "maybe".into(),
+        ]),
+        Err(CliError::InvalidValue {
+            flag: "--status-bar-show-pace",
+            ..
+        })
+    ));
+
+    let temp = ShortTempDir::new("ctl-status-bar")?;
+    let sock_path = temp.path().join("control.sock");
+    let sock_str = sock_path.to_string_lossy().into_owned();
+    let sim = Arc::new(Mutex::new(SimControlServer::new_with_local_session()?));
+    let _listener = spawn_sim_listener(sock_path, McpPolicy::default(), Arc::clone(&sim))?;
+
+    let (set_code, set_json) = run_ctl_cli_command(&[
+        "ctl",
+        "settings",
+        "set",
+        "--status-bar-visible",
+        "false",
+        "--status-bar-show-pace",
+        "false",
+        "--status-bar-show-system-summary",
+        "false",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(set_code, Some(0));
+    let sb = set_json
+        .get("status_bar")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing status_bar in settings set response")?;
+    assert_eq!(sb.get("visible").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(sb.get("show_pace").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(
+        sb.get("show_system_summary").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        sb.get("show_context_window").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let (get_code, get_json) =
+        run_ctl_cli_command(&["ctl", "settings", "get", "--socket", &sock_str])?;
+    assert_eq!(get_code, Some(0));
+    let sb_get = get_json
+        .get("status_bar")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing status_bar in settings get response")?;
+    assert_eq!(sb_get, sb);
 
     Ok(())
 }

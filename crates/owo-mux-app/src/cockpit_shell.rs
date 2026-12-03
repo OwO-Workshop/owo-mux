@@ -29,15 +29,16 @@ use owo_mux_core::{
     PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter,
     PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion, PumpOutcome,
     RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab,
-    SYSTEM_MONITOR_POLL_INTERVAL_MS, SessionBackend, SessionHistory, SessionHistoryEntry,
-    SessionHistoryError, SessionId, SessionStatus, SessionTrackerItem, SettingsStateSnapshot,
-    SidebarMode, SmartCopyTarget, TERMINAL_FONT_SIZE_STEP_PX, TICKET_SYNC_STALE_THRESHOLD_MS,
+    STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS, SessionBackend,
+    SessionHistory, SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
+    SessionTrackerItem, SettingsStateSnapshot, SidebarMode, SmartCopyTarget, StatusBarInput,
+    StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX, TICKET_SYNC_STALE_THRESHOLD_MS,
     TerminalBackend, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
     TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot, ThemeColors,
     ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase,
     TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, ToastActionButton, ToastCenter,
     ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest, UiHeartbeat,
-    UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, WindowsStateSnapshot,
+    UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UsageCacheState, WindowsStateSnapshot,
     add_remote_host_to_config_path_with_legacy, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
     apply_skip_permissions_flag, artifact_kind_wire_name, build_attach_pane_palette_item,
@@ -52,7 +53,8 @@ use owo_mux_core::{
     is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
     load_app_settings_or_default, load_session_history, load_sessions_state,
     match_configured_repo_for_dir, merge_repo_ticket_records, normalize_html_artifact_path,
-    persisted_adoption_target_index, plan_worktree_dispatch, record_dismissed_remote_pane,
+    persisted_adoption_target_index, plan_worktree_dispatch, project_status_bar,
+    record_dismissed_remote_pane,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
     resolve_active_session_repo, resolve_relative_artifact_path,
     resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
@@ -82,13 +84,14 @@ use crate::macos_window;
 use crate::panels::{
     AmbientSliverHost, ArtifactListProps, ArtifactPanelHost, BuddiesSliverState,
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CommandPaletteState, MacOsBellPlayer,
-    MonitorHostPill, RightDrawerProps, RunbookPopoverViewport, SessionDragReorderState,
-    SessionTrackerState, SidebarItemSpan, SystemMonitorRenderProps, SystemMonitorState,
-    TicketDetailModalState, TicketsPanelState, ZoomModalState, ZoomModalViewport,
-    active_builtin_icon_for_session, apply_buddy_picker_sprite, detect_completed_tickets,
-    error_should_offer_configure_hosts, render_ambient_sliver, render_buddy_character_picker,
-    render_command_palette, render_right_drawer, render_runbook_step_popover,
-    render_session_tracker, render_sidebar_panel, render_system_monitor_modal,
+    MonitorHostPill, RightDrawerProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX,
+    SessionDragReorderState, SessionTrackerState, SidebarItemSpan, SystemMonitorRenderProps,
+    SystemMonitorState, TicketDetailModalState, TicketsPanelState, ZoomModalState,
+    ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
+    detect_completed_tickets, error_should_offer_configure_hosts, render_ambient_sliver,
+    render_buddy_character_picker, render_command_palette, render_right_drawer,
+    render_runbook_step_popover, render_session_tracker, render_sidebar_panel, render_status_bar,
+    render_system_monitor_modal,
     render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
     select_buddy_picker_pack, toggle_buddy_character_picker,
 };
@@ -104,7 +107,9 @@ use crate::settings_window::{
     self, SettingsHostRow, SettingsSnapshot, SettingsWindow, apply_startup_app_settings,
 };
 use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
-use crate::system_metrics::{MetricsHostTarget, collect_metrics_for_host};
+use crate::system_metrics::{
+    MetricsHostTarget, collect_metrics_for_host, collect_usage_cache_for_host, current_epoch_secs,
+};
 use crate::terminal_canvas::{
     ShapedRowCache, TERMINAL_PADDING_PX, TerminalCanvasMetrics, TerminalContextMenuState,
     TerminalSelectionState, clamp_menu_origin, compute_terminal_size_from_pixels,
@@ -188,6 +193,135 @@ struct PendingControlRequest {
     reply: mpsc::SyncSender<Result<JsonValue, ControlError>>,
     /// Shared cancellation flag set by the socket thread if `CONTROL_COMMAND_REPLY_TIMEOUT` expires before execution.
     timed_out: Arc<AtomicBool>,
+}
+
+/// Cached per-Host agent usage TSV reading, poll throttle timestamp, and staleness tracking powering the Bottom Status Bar.
+struct CachedHostUsage {
+    /// Latest parsed usage cache state for this Host (retained across transient SSH errors).
+    state: UsageCacheState,
+    /// Host wall-clock Unix epoch seconds observed when `state` was last collected.
+    collected_at_epoch_secs: i64,
+    /// Monotonic local instant when `state` was last fetched so elapsed age advances without local/remote clock skew.
+    fetched_at: Instant,
+    /// Monotonic local instant of the most recent poll attempt (success or failure) enforcing the 10 s minimum cadence.
+    last_attempt_at: Instant,
+    /// Whether the most recently rendered/notified state for this Host was stale (`> 5m`).
+    last_notified_stale: bool,
+    /// Last logged probe error string for this Host so persistent SSH outages log once instead of every 10 s.
+    last_error: Option<String>,
+}
+
+impl CachedHostUsage {
+    /// Returns whether `state` is stale (`> 5m`) at `epoch_secs`.
+    const fn is_state_stale(state: &UsageCacheState, epoch_secs: i64) -> bool {
+        match state {
+            UsageCacheState::Available(usage) => usage.is_stale(epoch_secs),
+            UsageCacheState::Missing | UsageCacheState::Unreadable => false,
+        }
+    }
+
+    /// Creates a fresh cache entry from a successful usage collection at `now`.
+    fn from_collected(state: UsageCacheState, collected_at_epoch_secs: i64, now: Instant) -> Self {
+        let last_notified_stale = Self::is_state_stale(&state, collected_at_epoch_secs);
+        Self {
+            state,
+            collected_at_epoch_secs,
+            fetched_at: now,
+            last_attempt_at: now,
+            last_notified_stale,
+            last_error: None,
+        }
+    }
+
+    /// Estimates the Host's current wall-clock Unix epoch seconds at `now` by advancing `collected_at_epoch_secs` monotonically.
+    fn estimated_now_epoch_secs_at(&self, now: Instant) -> i64 {
+        let elapsed_secs =
+            i64::try_from(now.saturating_duration_since(self.fetched_at).as_secs())
+                .unwrap_or(i64::MAX);
+        self.collected_at_epoch_secs.saturating_add(elapsed_secs)
+    }
+
+    /// Estimates the Host's current wall-clock Unix epoch seconds at `Instant::now()`.
+    fn estimated_now_epoch_secs(&self) -> i64 {
+        self.estimated_now_epoch_secs_at(Instant::now())
+    }
+
+    /// Returns the remaining delay before `interval` has elapsed since `last_attempt_at`.
+    fn remaining_throttle_delay(&self, interval: Duration, now: Instant) -> Option<Duration> {
+        interval.checked_sub(now.saturating_duration_since(self.last_attempt_at))
+    }
+
+    /// Records a successful usage poll into `cache` for `host_id`, returning `true` when the rendered bar changed (`RULE-027`).
+    fn record_success(
+        cache: &mut BTreeMap<HostId, Self>,
+        host_id: HostId,
+        next_state: UsageCacheState,
+        next_epoch_secs: i64,
+        now: Instant,
+    ) -> bool {
+        let next_stale = Self::is_state_stale(&next_state, next_epoch_secs);
+        let changed = match cache.get(&host_id) {
+            None => true,
+            Some(existing) => {
+                existing.state != next_state || existing.last_notified_stale != next_stale
+            }
+        };
+        cache.insert(
+            host_id,
+            Self {
+                state: next_state,
+                collected_at_epoch_secs: next_epoch_secs,
+                fetched_at: now,
+                last_attempt_at: now,
+                last_notified_stale: next_stale,
+                last_error: None,
+            },
+        );
+        changed
+    }
+
+    /// Records a failed usage poll into `cache` for `host_id` (`RULE-025`), preserving any prior snapshot,
+    /// enforcing the 10 s throttle floor, and returning `(should_notify, Option<new_error_to_log>)`.
+    fn record_failure(
+        cache: &mut BTreeMap<HostId, Self>,
+        host_id: HostId,
+        error: String,
+        fallback_epoch_secs: i64,
+        now: Instant,
+    ) -> (bool, Option<String>) {
+        match cache.get_mut(&host_id) {
+            Some(existing) => {
+                existing.last_attempt_at = now;
+                let log_error = if existing.last_error.as_deref() != Some(error.as_str()) {
+                    existing.last_error = Some(error.clone());
+                    Some(error)
+                } else {
+                    None
+                };
+                let estimated_now = existing.estimated_now_epoch_secs_at(now);
+                let now_stale = Self::is_state_stale(&existing.state, estimated_now);
+                let changed = existing.last_notified_stale != now_stale;
+                if changed {
+                    existing.last_notified_stale = now_stale;
+                }
+                (changed, log_error)
+            }
+            None => {
+                cache.insert(
+                    host_id,
+                    Self {
+                        state: UsageCacheState::Missing,
+                        collected_at_epoch_secs: fallback_epoch_secs,
+                        fetched_at: now,
+                        last_attempt_at: now,
+                        last_notified_stale: false,
+                        last_error: Some(error.clone()),
+                    },
+                );
+                (false, Some(error))
+            }
+        }
+    }
 }
 
 /// Top-level GPUI desktop shell for OwO Mux.
@@ -381,6 +515,14 @@ pub struct CockpitShell {
     system_monitor_poll_task: Option<Task<()>>,
     /// Monotonic generation counter invalidating in-flight System Monitor samples on Host switch or modal close.
     system_monitor_generation: u64,
+    /// Per-Host cached agent usage TSV state powering the Bottom Status Bar without blocking the UI thread.
+    status_bar_usage_by_host: BTreeMap<HostId, CachedHostUsage>,
+    /// Background 10 s Utility-QoS usage refresh task active strictly while visible, window active, and plan segments enabled (0 Hz otherwise).
+    status_bar_usage_poll_task: Option<Task<()>>,
+    /// Host identifier currently targeted by `status_bar_usage_poll_task`, if running.
+    status_bar_usage_poll_host_id: Option<HostId>,
+    /// Monotonic generation counter invalidating stale Bottom Status Bar usage refreshes on Host switch, hide, or blur.
+    status_bar_usage_poll_generation: u64,
     /// 30-second per-`(HostId, root_dir)` cache and generation tracker for off-thread workspace file indexing.
     file_index_cache: FileIndexCache,
     /// `(HostId, root_dir)` currently being scanned by `file_index_task` to deduplicate overlapping scans.
@@ -619,6 +761,7 @@ impl CockpitShell {
             if !was_active && is_active && shell.is_tickets_visible() {
                 shell.maybe_auto_refresh_stale_tickets(cx);
             }
+            shell.sync_status_bar_usage_poll_task(cx);
             shell.reschedule_deadline_timer(cx);
             cx.notify();
         });
@@ -798,6 +941,10 @@ impl CockpitShell {
             system_monitor: None,
             system_monitor_poll_task: None,
             system_monitor_generation: 0,
+            status_bar_usage_by_host: BTreeMap::new(),
+            status_bar_usage_poll_task: None,
+            status_bar_usage_poll_host_id: None,
+            status_bar_usage_poll_generation: 0,
             file_index_cache: FileIndexCache::new(),
             in_flight_file_index_key: None,
             file_index_task: None,
@@ -807,6 +954,7 @@ impl CockpitShell {
         }
         let startup_ms = shell.elapsed_ms();
         shell.sync_last_error_toast(startup_ms);
+        shell.sync_status_bar_usage_poll_task(cx);
         shell.reschedule_deadline_timer(cx);
         shell.pty_wakeup_signal.signal();
         shell.refresh_tickets(cx);
@@ -1572,6 +1720,7 @@ impl CockpitShell {
                 confirm_close_session,
                 keep_alive_enabled,
                 notifications,
+                status_bar,
             } => {
                 if let Some(enabled) = keep_alive_enabled
                     && let Err(err) = self.set_keep_alive_enabled(enabled, cx)
@@ -1618,6 +1767,9 @@ impl CockpitShell {
                 }
                 if !notifications.is_empty() {
                     self.apply_notification_settings_update(notifications, cx);
+                }
+                if !status_bar.is_empty() {
+                    self.apply_status_bar_settings_update(status_bar, cx);
                 }
                 cx.notify();
                 (
@@ -3495,6 +3647,7 @@ impl CockpitShell {
             confirm_close_session: snapshot.confirm_close_session,
             keep_alive_enabled: snapshot.keep_alive_enabled,
             notifications: snapshot.notifications,
+            status_bar: snapshot.status_bar,
             session_override_count: snapshot.session_override_count,
         }
     }
@@ -3857,6 +4010,7 @@ impl CockpitShell {
             keep_alive_enabled: self.keep_alive.is_enabled(),
             keep_alive_headline: keep_alive_summary.headline,
             notifications: self.app_settings.notifications,
+            status_bar: self.app_settings.status_bar,
             session_override_count,
             hosts,
         }
@@ -4155,6 +4309,134 @@ impl CockpitShell {
                 Err(err)
             }
         }
+    }
+
+    /// Applies a partial `StatusBarSettingsUpdate` (shared by `SettingsWindow` toggles and MCP/CLI `update_settings`), persists `settings.json`, and syncs the 0 Hz / 10 s background usage poller (`RULE-027`).
+    pub(crate) fn apply_status_bar_settings_update(
+        &mut self,
+        update: StatusBarSettingsUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.app_settings.status_bar;
+        update.apply_to(&mut self.app_settings.status_bar);
+        if self.app_settings.status_bar == before {
+            return;
+        }
+        self.persist_settings_now();
+        self.sync_status_bar_usage_poll_task(cx);
+        cx.notify();
+    }
+
+    /// Returns `true` strictly when the Bottom Status Bar should run its 10 s background usage cache refresher (0 Hz otherwise).
+    const fn status_bar_needs_usage_polling(&self) -> bool {
+        self.window_is_active
+            && self.app_settings.status_bar.visible
+            && self.app_settings.status_bar.needs_usage_cache()
+    }
+
+    /// Returns the Host ID of the currently active Session, falling back to the local Host when no Session is active.
+    fn active_status_bar_host_id(&self) -> HostId {
+        let controller = self.runtime.controller();
+        controller
+            .active_session_id()
+            .and_then(|id| controller.session(id))
+            .map(|session| session.host_id.clone())
+            .unwrap_or_else(|| self.runtime.local_host_id().clone())
+    }
+
+    /// Starts, retargets, or stops the 10 s Utility-QoS background usage cache poller, guaranteeing 0 Hz when hidden or inactive.
+    fn sync_status_bar_usage_poll_task(&mut self, cx: &mut Context<Self>) {
+        if !self.status_bar_needs_usage_polling() {
+            self.status_bar_usage_poll_task = None;
+            self.status_bar_usage_poll_host_id = None;
+            self.status_bar_usage_poll_generation =
+                self.status_bar_usage_poll_generation.wrapping_add(1);
+            return;
+        }
+        let target_host_id = self.active_status_bar_host_id();
+        if self.status_bar_usage_poll_task.is_some()
+            && self.status_bar_usage_poll_host_id.as_ref() == Some(&target_host_id)
+        {
+            return;
+        }
+        let Some(target) = self.build_metrics_host_target(&target_host_id) else {
+            self.status_bar_usage_poll_task = None;
+            self.status_bar_usage_poll_host_id = None;
+            self.status_bar_usage_poll_generation =
+                self.status_bar_usage_poll_generation.wrapping_add(1);
+            return;
+        };
+
+        self.status_bar_usage_poll_generation =
+            self.status_bar_usage_poll_generation.wrapping_add(1);
+        let generation = self.status_bar_usage_poll_generation;
+        self.status_bar_usage_poll_host_id = Some(target_host_id.clone());
+
+        let interval = Duration::from_millis(STATUS_BAR_USAGE_REFRESH_INTERVAL_MS);
+        let now = Instant::now();
+        let initial_delay = self
+            .status_bar_usage_by_host
+            .get(&target_host_id)
+            .and_then(|cached| cached.remaining_throttle_delay(interval, now));
+
+        self.status_bar_usage_poll_task = Some(cx.spawn(async move |this, cx| {
+            if let Some(delay) = initial_delay
+                && !delay.is_zero()
+            {
+                cx.background_executor().timer(delay).await;
+            }
+            loop {
+                let target_for_poll = target.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { collect_usage_cache_for_host(&target_for_poll) })
+                    .await;
+
+                let keep_polling = this.update(cx, |shell, cx| {
+                    if shell.status_bar_usage_poll_generation != generation
+                        || !shell.status_bar_needs_usage_polling()
+                    {
+                        return false;
+                    }
+                    let poll_now = Instant::now();
+                    match result {
+                        Ok((next_state, next_epoch_secs)) => {
+                            if CachedHostUsage::record_success(
+                                &mut shell.status_bar_usage_by_host,
+                                target_host_id.clone(),
+                                next_state,
+                                next_epoch_secs,
+                                poll_now,
+                            ) {
+                                cx.notify();
+                            }
+                        }
+                        Err(err) => {
+                            let (changed, log_error) = CachedHostUsage::record_failure(
+                                &mut shell.status_bar_usage_by_host,
+                                target_host_id.clone(),
+                                err.to_string(),
+                                current_epoch_secs(),
+                                poll_now,
+                            );
+                            if let Some(message) = log_error {
+                                eprintln!(
+                                    "owo-mux status bar usage probe failed for `{target_host_id}`: {message}"
+                                );
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                        }
+                    }
+                    true
+                });
+                if !matches!(keep_polling, Ok(true)) {
+                    break;
+                }
+                cx.background_executor().timer(interval).await;
+            }
+        }));
     }
 
     /// Applies a partial `NotificationSettingsUpdate`, reconciles active toast timers, persists `settings.json`, and reschedules deadlines (`RULE-027`).
@@ -4554,6 +4836,7 @@ impl CockpitShell {
             .map_err(|err| err.to_string())?;
 
         self.remote_host_configs.remove(host_id);
+        self.status_bar_usage_by_host.remove(host_id);
         self.pruned_remote_hosts.remove(host_id);
         self.saved_remote_roster_hosts.remove(host_id);
         self.dismissed_remote_panes.remove(host_id);
@@ -5612,6 +5895,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.last_active_session_cwd = self.active_session_cwd_snapshot();
+        self.sync_status_bar_usage_poll_task(cx);
         let local_host_id = self.runtime.local_host_id().clone();
         let fallback_process_cwd = std::env::current_dir()
             .ok()
@@ -8613,6 +8897,14 @@ impl CockpitShell {
                     match result {
                         Ok(snapshot) => {
                             prev_ticks = snapshot.raw_cpu_ticks.clone();
+                            shell.status_bar_usage_by_host.insert(
+                                snapshot.host_id.clone(),
+                                CachedHostUsage::from_collected(
+                                    snapshot.agent_usage.clone(),
+                                    snapshot.collected_at_epoch_secs,
+                                    Instant::now(),
+                                ),
+                            );
                             monitor.apply_snapshot(snapshot);
                         }
                         Err(err) => {
@@ -10676,9 +10968,44 @@ impl Render for CockpitShell {
             cx,
         );
 
+        let status_bar_element = if self.app_settings.status_bar.visible {
+            let active_session = active_session_id.and_then(|id| controller.session(id));
+            let active_host_id = self.active_status_bar_host_id();
+            let active_host_label = controller
+                .hosts()
+                .iter()
+                .find(|host| host.id == active_host_id)
+                .map(|host| host.label.as_str());
+            let telemetry = active_session
+                .map(|session| session.telemetry)
+                .unwrap_or_default();
+            let (usage_state, usage_now_epoch_secs) =
+                match self.status_bar_usage_by_host.get(&active_host_id) {
+                    Some(cached) => (&cached.state, cached.estimated_now_epoch_secs()),
+                    None => (&UsageCacheState::Missing, current_epoch_secs()),
+                };
+            project_status_bar(&StatusBarInput {
+                settings: self.app_settings.status_bar,
+                telemetry,
+                usage: usage_state,
+                now_epoch_secs: usage_now_epoch_secs,
+                keep_alive_enabled: self.keep_alive.is_enabled(),
+                active_host_label,
+            })
+            .map(|view| render_status_bar(&view, colors, cx))
+        } else {
+            None
+        };
+
+        let toast_bottom_inset_px = if status_bar_element.is_some() {
+            STATUS_BAR_HEIGHT_PX
+        } else {
+            0.0
+        };
         let toast_overlay = render_toast_overlay(
             self.toasts.toasts(),
             &self.app_settings.notifications,
+            toast_bottom_inset_px,
             colors,
             cx,
         );
@@ -10763,59 +11090,72 @@ impl Render for CockpitShell {
             .on_mouse_up_out(MouseButton::Right, cx.listener(Self::handle_root_mouse_up))
             .size_full()
             .flex()
-            .flex_row()
+            .flex_col()
             .bg(rgb(colors.bg_window))
             .text_color(rgb(colors.text_primary))
-            .child(sidebar_panel)
             .child(
                 div()
-                    .id("center-column")
+                    .id("owo-mux-workspace")
                     .relative()
-                    .overflow_hidden()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
                     .min_h_0()
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .when(ambient_visible, |el| {
-                        el.child(
-                            div()
-                                .id("ambient-sliver-spacer")
-                                .flex_shrink_0()
-                                .w_full()
-                                .h(px(crate::theme::AMBIENT_SLIVER_HEIGHT_PX)),
-                        )
-                    })
-                    .child(self.render_terminal_panel(is_focused, cx))
-                    .when(ambient_visible, |el| {
-                        el.child(render_ambient_sliver(&self.ambient_sliver, colors, cx))
-                    }),
-            )
-            .when_some(
-                active_right_tab.zip(right_drawer_width_px),
-                |el, (active_tab, drawer_width_px)| {
-                    el.child(render_right_drawer(
-                        controller,
-                        RightDrawerProps {
-                            active_tab,
-                            width_px: drawer_width_px,
-                            is_resizing: is_resizing_right_drawer,
-                            tickets: &self.tickets,
-                            now_ms,
-                            artifact_list: ArtifactListProps {
-                                items: self.runtime.active_session_artifacts(),
-                                local_host_id: self.runtime.local_host_id(),
-                                loading_status: self.remote_artifact_fetch.in_flight_label(),
-                                error_message: self.artifact_panel.error_message(),
-                                show_configure_hosts: self.artifact_panel.show_configure_hosts(),
-                            },
+                    .flex_row()
+                    .child(sidebar_panel)
+                    .child(
+                        div()
+                            .id("center-column")
+                            .relative()
+                            .overflow_hidden()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .when(ambient_visible, |el| {
+                                el.child(
+                                    div()
+                                        .id("ambient-sliver-spacer")
+                                        .flex_shrink_0()
+                                        .w_full()
+                                        .h(px(crate::theme::AMBIENT_SLIVER_HEIGHT_PX)),
+                                )
+                            })
+                            .child(self.render_terminal_panel(is_focused, cx))
+                            .when(ambient_visible, |el| {
+                                el.child(render_ambient_sliver(&self.ambient_sliver, colors, cx))
+                            }),
+                    )
+                    .when_some(
+                        active_right_tab.zip(right_drawer_width_px),
+                        |el, (active_tab, drawer_width_px)| {
+                            el.child(render_right_drawer(
+                                controller,
+                                RightDrawerProps {
+                                    active_tab,
+                                    width_px: drawer_width_px,
+                                    is_resizing: is_resizing_right_drawer,
+                                    tickets: &self.tickets,
+                                    now_ms,
+                                    artifact_list: ArtifactListProps {
+                                        items: self.runtime.active_session_artifacts(),
+                                        local_host_id: self.runtime.local_host_id(),
+                                        loading_status: self.remote_artifact_fetch.in_flight_label(),
+                                        error_message: self.artifact_panel.error_message(),
+                                        show_configure_hosts: self
+                                            .artifact_panel
+                                            .show_configure_hosts(),
+                                    },
+                                },
+                                colors,
+                                cx,
+                            ))
                         },
-                        colors,
-                        cx,
-                    ))
-                },
+                    ),
             )
+            .when_some(status_bar_element, |el, bar| el.child(bar))
             .when_some(buddy_picker_overlay, |el, picker| el.child(picker))
             .when_some(
                 self.terminal_selection.context_menu_for(active_session_id),
@@ -15049,5 +15389,86 @@ mod tests {
         let renamed_hash = compute_sessions_cwd_hash(&controller);
         assert_ne!(renamed_hash, initial_hash);
         Ok(())
+    }
+
+    #[test]
+    fn cached_host_usage_detects_idle_stale_transition_and_throttles_offline_errors() {
+        use owo_mux_core::AgentUsageMetrics;
+
+        let mut cache: BTreeMap<HostId, CachedHostUsage> = BTreeMap::new();
+        let host = HostId::new("devbox");
+        let t0 = Instant::now();
+        let sample = UsageCacheState::Available(AgentUsageMetrics {
+            epoch_secs: 1_000,
+            five_hour_percent: 32.0,
+            five_hour_reset: "3h36m".into(),
+            seven_day_percent: 5.0,
+            seven_day_reset: "6d8h".into(),
+            pace_percent: 4,
+        });
+
+        assert!(CachedHostUsage::record_success(
+            &mut cache,
+            host.clone(),
+            sample.clone(),
+            1_295,
+            t0,
+        ));
+        assert!(!cache[&host].last_notified_stale);
+
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(CachedHostUsage::record_success(
+            &mut cache,
+            host.clone(),
+            sample.clone(),
+            1_305,
+            t1,
+        ));
+        assert!(cache[&host].last_notified_stale);
+
+        let t2 = t1 + Duration::from_secs(10);
+        assert!(!CachedHostUsage::record_success(
+            &mut cache,
+            host.clone(),
+            sample.clone(),
+            1_315,
+            t2,
+        ));
+
+        let mut offline_cache: BTreeMap<HostId, CachedHostUsage> = BTreeMap::new();
+        assert!(CachedHostUsage::record_success(
+            &mut offline_cache,
+            host.clone(),
+            sample.clone(),
+            1_295,
+            t0,
+        ));
+        let (changed_offline, first_log) = CachedHostUsage::record_failure(
+            &mut offline_cache,
+            host.clone(),
+            "ssh timed out".into(),
+            1_305,
+            t1,
+        );
+        assert!(changed_offline);
+        assert_eq!(first_log.as_deref(), Some("ssh timed out"));
+        assert_eq!(offline_cache[&host].state, sample);
+        assert!(offline_cache[&host].last_notified_stale);
+
+        let (changed_again, dup_log) = CachedHostUsage::record_failure(
+            &mut offline_cache,
+            host.clone(),
+            "ssh timed out".into(),
+            1_315,
+            t1 + Duration::from_secs(2),
+        );
+        assert!(!changed_again);
+        assert!(dup_log.is_none());
+
+        let delay = offline_cache[&host].remaining_throttle_delay(
+            Duration::from_millis(STATUS_BAR_USAGE_REFRESH_INTERVAL_MS),
+            t1 + Duration::from_secs(3),
+        );
+        assert_eq!(delay, Some(Duration::from_secs(9)));
     }
 }

@@ -21,7 +21,8 @@ use owo_mux_core::{
     HealthReport, HealthStatus, HostId, IconPackId, JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR,
     JsonValue, LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES,
     McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, PopoverAction, RepoSlug,
-    RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus, SidebarMode, ThemeOverrides,
+    RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus, SidebarMode,
+    StatusBarSettingsUpdate, ThemeOverrides,
     ThemePreset, TicketId, TicketState, ToastActionRequest, ToastId, ToastKind, UiHeartbeat,
     UiNavigationTarget, current_epoch_ms, decode_control_health_response,
     decode_control_socket_response, encode_control_ctl_request, encode_control_health_request,
@@ -174,7 +175,7 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
   owo-mux ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <agent> | confirm | cancel)
   owo-mux ctl settings get
-  owo-mux ctl settings set [--theme <preset>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>]
+  owo-mux ctl settings set [--theme <preset>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>] [--status-bar-visible <bool>] [--status-bar-show-context-window <bool>] [--status-bar-show-5h-quota <bool>] [--status-bar-show-7d-quota <bool>] [--status-bar-show-pace <bool>] [--status-bar-show-subagents <bool>] [--status-bar-show-system-summary <bool>]
   owo-mux ctl toast send [--kind <info|attention|error|success>] --title <text> [--body <text>] [--session <id>] [--action <open_settings|configure>] [--action-label <text>]
   owo-mux ctl toast dismiss [<toast_id>]
   owo-mux ctl ui settings (open | close)
@@ -1690,6 +1691,7 @@ fn parse_ctl_settings_set(
     let mut confirm_close_session: Option<bool> = None;
     let mut keep_alive_enabled: Option<bool> = None;
     let mut notifications = NotificationSettingsUpdate::default();
+    let mut status_bar = StatusBarSettingsUpdate::default();
 
     while let Some(arg) = cursor.next() {
         if arg == "-h" || arg == "--help" {
@@ -1910,6 +1912,62 @@ fn parse_ctl_settings_set(
             );
             continue;
         }
+        if let Some(value) = take_validated_option(&arg, "--status-bar-visible", &mut cursor)? {
+            reject_duplicate_option(&status_bar.visible, "--status-bar-visible")?;
+            status_bar.visible = Some(parse_cli_bool("--status-bar-visible", &value)?);
+            continue;
+        }
+        if let Some(value) =
+            take_validated_option(&arg, "--status-bar-show-context-window", &mut cursor)?
+        {
+            reject_duplicate_option(
+                &status_bar.show_context_window,
+                "--status-bar-show-context-window",
+            )?;
+            status_bar.show_context_window = Some(parse_cli_bool(
+                "--status-bar-show-context-window",
+                &value,
+            )?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--status-bar-show-5h-quota", &mut cursor)?
+        {
+            reject_duplicate_option(&status_bar.show_5h_quota, "--status-bar-show-5h-quota")?;
+            status_bar.show_5h_quota = Some(parse_cli_bool("--status-bar-show-5h-quota", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--status-bar-show-7d-quota", &mut cursor)?
+        {
+            reject_duplicate_option(&status_bar.show_7d_quota, "--status-bar-show-7d-quota")?;
+            status_bar.show_7d_quota = Some(parse_cli_bool("--status-bar-show-7d-quota", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--status-bar-show-pace", &mut cursor)? {
+            reject_duplicate_option(&status_bar.show_pace, "--status-bar-show-pace")?;
+            status_bar.show_pace = Some(parse_cli_bool("--status-bar-show-pace", &value)?);
+            continue;
+        }
+        if let Some(value) =
+            take_validated_option(&arg, "--status-bar-show-subagents", &mut cursor)?
+        {
+            reject_duplicate_option(&status_bar.show_subagents, "--status-bar-show-subagents")?;
+            status_bar.show_subagents =
+                Some(parse_cli_bool("--status-bar-show-subagents", &value)?);
+            continue;
+        }
+        if let Some(value) =
+            take_validated_option(&arg, "--status-bar-show-system-summary", &mut cursor)?
+        {
+            reject_duplicate_option(
+                &status_bar.show_system_summary,
+                "--status-bar-show-system-summary",
+            )?;
+            status_bar.show_system_summary = Some(parse_cli_bool(
+                "--status-bar-show-system-summary",
+                &value,
+            )?);
+            continue;
+        }
         return Err(CliError::UnknownArgument {
             command: "owo-mux ctl settings set",
             argument: arg,
@@ -1929,6 +1987,7 @@ fn parse_ctl_settings_set(
         && confirm_close_session.is_none()
         && keep_alive_enabled.is_none()
         && notifications.is_empty()
+        && status_bar.is_empty()
     {
         return Err(CliError::InvalidValue {
             flag: "settings set",
@@ -1951,6 +2010,7 @@ fn parse_ctl_settings_set(
             confirm_close_session,
             keep_alive_enabled,
             notifications,
+            status_bar,
         },
         socket_path,
     })

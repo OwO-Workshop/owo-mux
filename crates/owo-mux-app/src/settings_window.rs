@@ -13,7 +13,8 @@ use owo_mux_core::{
     DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode, HostConfigError, HostConnectionStatus,
     HostId, IconPackId, KeyModifiers, MAX_TERMINAL_FONT_SIZE_PX, MAX_TOAST_AUTO_DISMISS_SECS,
     MIN_TERMINAL_FONT_SIZE_PX, MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings, PanelSlot,
-    RemoteHostConfig, SessionBackend, TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors,
+    RemoteHostConfig, SessionBackend, StatusBarSettings, StatusBarSettingsUpdate,
+    TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors,
     ThemePreset, ToastKind, format_hex_rgb_color, frame_index_for_icon_at, parse_hex_rgb_color,
     resolve_toast_accent_color,
 };
@@ -508,6 +509,8 @@ pub struct SettingsSnapshot {
     pub keep_alive_headline: &'static str,
     /// Persisted bottom-right toast and macOS Bell notification preferences.
     pub notifications: NotificationSettings,
+    /// Persisted Bottom Status Bar visibility and per-segment display toggles.
+    pub status_bar: StatusBarSettings,
     /// Count of live Sessions currently carrying an explicit Buddy sprite override.
     pub session_override_count: usize,
     /// Ordered list of the local Host and configured remote SSH Hosts for the `HOSTS` section.
@@ -1767,6 +1770,190 @@ impl SettingsWindow {
                             )
                             .child(preset_pills),
                     ),
+            )
+    }
+
+    /// Renders the Bottom Status Bar section exposing master visibility and all six per-segment toggles.
+    fn render_status_bar_section(
+        &self,
+        snapshot: &SettingsSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = snapshot.theme_colors;
+        let sb = snapshot.status_bar;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.text_muted))
+                    .child("STATUS BAR"),
+            )
+            .child(
+                div()
+                    .rounded_lg()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .child(render_notification_toggle_row(
+                        "settings-status-bar-visible",
+                        "Show Bottom Status Bar",
+                        "Compact 26 px bar for context fill, plan quota, pace, and Keep Alive",
+                        sb.visible,
+                        colors,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.apply_status_bar_settings_update(
+                                        StatusBarSettingsUpdate {
+                                            visible: Some(!sb.visible),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(render_notification_toggle_row(
+                        "settings-status-bar-context-window",
+                        "Context Window %",
+                        "Show active Session context fill (ctx 27%)",
+                        sb.show_context_window,
+                        colors,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.apply_status_bar_settings_update(
+                                        StatusBarSettingsUpdate {
+                                            show_context_window: Some(!sb.show_context_window),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(render_notification_toggle_row(
+                        "settings-status-bar-subagents",
+                        "Active Subagents",
+                        "Show running subagent badge (⚡2) when active",
+                        sb.show_subagents,
+                        colors,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.apply_status_bar_settings_update(
+                                        StatusBarSettingsUpdate {
+                                            show_subagents: Some(!sb.show_subagents),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(render_notification_toggle_row(
+                        "settings-status-bar-5h-quota",
+                        "5-Hour Plan Quota",
+                        "Show 5-hour rolling plan usage and reset countdown",
+                        sb.show_5h_quota,
+                        colors,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.apply_status_bar_settings_update(
+                                        StatusBarSettingsUpdate {
+                                            show_5h_quota: Some(!sb.show_5h_quota),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(render_notification_toggle_row(
+                        "settings-status-bar-7d-quota",
+                        "7-Day Plan Quota",
+                        "Show 7-day rolling plan usage and reset countdown",
+                        sb.show_7d_quota,
+                        colors,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.apply_status_bar_settings_update(
+                                        StatusBarSettingsUpdate {
+                                            show_7d_quota: Some(!sb.show_7d_quota),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(render_notification_toggle_row(
+                        "settings-status-bar-pace",
+                        "Burn Pace",
+                        "Show signed 7-day burn-rate pace delta (pace +4%)",
+                        sb.show_pace,
+                        colors,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.apply_status_bar_settings_update(
+                                        StatusBarSettingsUpdate {
+                                            show_pace: Some(!sb.show_pace),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(render_notification_toggle_row(
+                        "settings-status-bar-system-summary",
+                        "System / Keep Alive Pill",
+                        "Show clickable right-hand Keep Alive pill toggling System Monitor (⌘⇧M)",
+                        sb.show_system_summary,
+                        colors,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.apply_status_bar_settings_update(
+                                        StatusBarSettingsUpdate {
+                                            show_system_summary: Some(!sb.show_system_summary),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                    )),
             )
     }
 
@@ -3136,6 +3323,7 @@ impl Render for SettingsWindow {
                     .child(self.render_icon_pack_section(&snapshot, now_ms, cx))
                     .child(self.render_theme_section(&snapshot, cx))
                     .child(self.render_interface_section(&snapshot, cx))
+                    .child(self.render_status_bar_section(&snapshot, cx))
                     .child(self.render_notifications_section(&snapshot, cx))
                     .child(self.render_ambient_bar_section(&snapshot, cx))
                     .child(self.render_agents_section(&snapshot, cx))

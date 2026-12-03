@@ -4,6 +4,7 @@ mod buddies_sliver;
 mod command_palette;
 mod session_tracker;
 mod sidebar;
+mod status_bar;
 mod system_monitor;
 mod tickets;
 mod toast_overlay;
@@ -33,6 +34,7 @@ pub(crate) use session_tracker::{SessionTrackerState, render_session_tracker};
 pub(crate) use sidebar::{
     SessionDragReorderState, SidebarItemSpan, render_sidebar_panel, resolve_default_spawn_host,
 };
+pub(crate) use status_bar::{STATUS_BAR_HEIGHT_PX, render_status_bar};
 pub(crate) use system_monitor::{
     MonitorHostPill, SystemMonitorRenderProps, SystemMonitorState, render_system_monitor_modal,
 };

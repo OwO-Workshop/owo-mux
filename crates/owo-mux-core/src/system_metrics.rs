@@ -3,8 +3,9 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::domain::HostId;
+use crate::domain::{HostId, SessionTelemetry};
 use crate::error::CoreError;
+use crate::settings::StatusBarSettings;
 
 /// Load percentage below which CPU, memory, and storage bars render in green (`< 60%`).
 const LOAD_WARN_THRESHOLD_PERCENT: f32 = 60.0;
@@ -24,6 +25,18 @@ pub const DEFAULT_TOP_MEMORY_PROCESS_LIMIT: usize = 10;
 const MAX_PROCESS_NAME_DISPLAY_CHARS: usize = 24;
 /// Background polling cadence in milliseconds while the System Monitor modal is open (`1 Hz`).
 pub const SYSTEM_MONITOR_POLL_INTERVAL_MS: u64 = 1_000;
+/// Background usage cache refresh cadence in milliseconds while the Bottom Status Bar is visible and window-active (`10 s`).
+pub const STATUS_BAR_USAGE_REFRESH_INTERVAL_MS: u64 = 10_000;
+/// Context window percentage threshold at or above which the Bottom Status Bar renders yellow (`60..=79%`, per `statusline/README.md`).
+const STATUS_BAR_CONTEXT_YELLOW_MIN_PERCENT: u8 = 60;
+/// Context window percentage threshold at or above which the Bottom Status Bar renders red (`>= 80%`, per `statusline/README.md`).
+const STATUS_BAR_CONTEXT_RED_MIN_PERCENT: u8 = 80;
+/// Plan quota percentage threshold at or above which the Bottom Status Bar renders yellow (`50..=79%`, per `statusline/README.md`).
+const STATUS_BAR_PLAN_YELLOW_MIN_PERCENT: u8 = 50;
+/// Plan quota percentage threshold at or above which the Bottom Status Bar renders red (`>= 80%`, per `statusline/README.md`).
+const STATUS_BAR_PLAN_RED_MIN_PERCENT: u8 = 80;
+/// Visual separator joining Bottom Status Bar segments in plain-text projection and UI chrome.
+const STATUS_BAR_SEGMENT_SEPARATOR: &str = " \u{2502} ";
 /// Short initial CPU tick sampling window in milliseconds when no prior tick sample exists for a Host.
 pub const SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS: u64 = 120;
 /// Primary relative path under `$HOME` checked for cached agent usage TSV data.
@@ -846,6 +859,374 @@ fn is_ignored_storage_entry(filesystem: &str, mount_point: &str) -> bool {
         .any(|prefix| mount_point.starts_with(prefix))
 }
 
+/// Semantic color tone applied to Bottom Status Bar segment values per `statusline/README.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatusBarTone {
+    /// Healthy / green tier (`ThemeColors::status_running`).
+    Green,
+    /// Elevated / yellow tier (`ThemeColors::context_warn`).
+    Yellow,
+    /// Critical / red tier (`ThemeColors::status_error`).
+    Red,
+    /// Muted / dimmed tier (`ThemeColors::text_muted`) for missing, stale, or unavailable indicators.
+    Dim,
+    /// Neutral foreground (`ThemeColors::text_secondary`) for active non-threshold indicators.
+    Neutral,
+}
+
+/// Classifies context window usage (`0..=100`) per `statusline/README.md`: `<60` green, `60–79` yellow, `>=80` red.
+pub const fn classify_status_bar_context_tone(percent: u8) -> StatusBarTone {
+    if percent < STATUS_BAR_CONTEXT_YELLOW_MIN_PERCENT {
+        StatusBarTone::Green
+    } else if percent < STATUS_BAR_CONTEXT_RED_MIN_PERCENT {
+        StatusBarTone::Yellow
+    } else {
+        StatusBarTone::Red
+    }
+}
+
+/// Normalizes a raw `f32` plan quota percentage into a whole `0..=100` integer matching `statusline/README.md` (`RULE-027`).
+///
+/// Non-finite and non-positive values clamp safely to `0`; values above `100` clamp to `100`.
+pub fn normalize_plan_percent(percent: f32) -> u8 {
+    if !percent.is_finite() || percent <= 0.0 {
+        0
+    } else {
+        percent.round().clamp(0.0, 100.0) as u8
+    }
+}
+
+/// Classifies 5-hour or 7-day plan window usage per `statusline/README.md`: `<50` green, `50–79` yellow, `>=80` red.
+///
+/// Applies `normalize_plan_percent` first so displayed whole percentages and color tones always agree at `.5` boundaries.
+pub fn classify_status_bar_plan_tone(percent: f32) -> StatusBarTone {
+    let whole = normalize_plan_percent(percent);
+    if whole < STATUS_BAR_PLAN_YELLOW_MIN_PERCENT {
+        StatusBarTone::Green
+    } else if whole < STATUS_BAR_PLAN_RED_MIN_PERCENT {
+        StatusBarTone::Yellow
+    } else {
+        StatusBarTone::Red
+    }
+}
+
+/// Classifies signed 7-day burn pace per `statusline/README.md`: `>-5` green, `-5..-14` yellow, `<=-15` red (`RULE-027`).
+pub const fn classify_status_bar_pace_tone(pace_percent: i32) -> StatusBarTone {
+    match classify_pace_mood(pace_percent).load_level() {
+        LoadLevel::Normal => StatusBarTone::Green,
+        LoadLevel::Elevated => StatusBarTone::Yellow,
+        LoadLevel::Critical => StatusBarTone::Red,
+    }
+}
+
+/// Formats signed burn-rate pace per `statusline/README.md` (`+4%`, `±0%`, `-12%`).
+pub fn format_status_bar_pace(pace_percent: i32) -> String {
+    if pace_percent > 0 {
+        format!("+{pace_percent}%")
+    } else if pace_percent < 0 {
+        format!("{pace_percent}%")
+    } else {
+        "\u{00b1}0%".to_string()
+    }
+}
+
+/// Logical category of one segment projected onto the left side of the Bottom Status Bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatusBarSegmentKind {
+    /// Active Session context window utilization (`ctx 27%` or dim `ctx --`).
+    ContextWindow,
+    /// Running subagent count (`⚡2`, omitted when `None` or `0`).
+    Subagents,
+    /// Five-hour plan quota and optional reset countdown (`5h 32% ⟳3h36m`).
+    FiveHourQuota,
+    /// Seven-day plan quota and optional reset countdown (`7d 5% ⟳6d8h`).
+    SevenDayQuota,
+    /// Signed 7-day burn-rate pace delta (`pace +4%`).
+    Pace,
+    /// Dim `(stale)` indicator shown when the cached usage row is older than 5 minutes.
+    StaleIndicator,
+    /// Dim `plan n/a` fallback shown when plan segments are enabled but no usage cache is readable.
+    PlanUnavailable,
+}
+
+/// Single rendered telemetry or plan-quota segment inside `StatusBarView`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBarSegment {
+    /// Segment category for tests and tooltips.
+    pub kind: StatusBarSegmentKind,
+    /// Leading muted label (for example `"ctx"`, `"5h"`, `"7d"`, `"pace"`), empty for icon/badge segments.
+    pub prefix: String,
+    /// Primary colored value text (for example `"27%"`, `"⚡2"`, `"32%"`, `"+4%"`, `"(stale)"`).
+    pub value: String,
+    /// Optional dim suffix appended after `value` (for example `"⟳3h36m"`).
+    pub suffix: Option<String>,
+    /// Semantic color tone applied to `value`.
+    pub tone: StatusBarTone,
+}
+
+impl StatusBarSegment {
+    /// Formats this segment into its compact single-line text representation.
+    pub fn display_text(&self) -> String {
+        let mut out = String::new();
+        if !self.prefix.is_empty() {
+            out.push_str(&self.prefix);
+            out.push(' ');
+        }
+        out.push_str(&self.value);
+        if let Some(suffix) = self.suffix.as_deref()
+            && !suffix.is_empty()
+        {
+            out.push(' ');
+            out.push_str(suffix);
+        }
+        out
+    }
+}
+
+/// Right-hand clickable System Monitor / Keep Alive summary pill projected onto the Bottom Status Bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBarSystemPill {
+    /// Compact pill text (`"☕ Keep Alive"` when enabled, `"System"` when Keep Alive is off).
+    pub label: String,
+    /// Hover tooltip describing the click action and active Host context.
+    pub tooltip: String,
+    /// Semantic accent tone (`Green` when Keep Alive is active, `Neutral` when off).
+    pub tone: StatusBarTone,
+}
+
+/// Pure inputs required to project the Bottom Status Bar view model (`PROG-038`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusBarInput<'a> {
+    /// Active persisted status bar visibility and segment toggles.
+    pub settings: StatusBarSettings,
+    /// Live context window % and subagent count scraped for the currently active Session.
+    pub telemetry: SessionTelemetry,
+    /// Latest parsed agent usage cache state for the active Session's Host.
+    pub usage: &'a UsageCacheState,
+    /// Wall-clock Unix epoch seconds on the usage Host used to evaluate `> 5m` staleness.
+    pub now_epoch_secs: i64,
+    /// Whether macOS Keep Alive ("Caffeine") is currently enabled.
+    pub keep_alive_enabled: bool,
+    /// Optional display label of the active Session's Host for System Monitor tooltip clarity.
+    pub active_host_label: Option<&'a str>,
+}
+
+/// Complete pure-Rust view model for one frame of the Bottom Status Bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBarView {
+    /// Left-hand ordered telemetry and plan-quota segments joined by ` │ `.
+    pub segments: Vec<StatusBarSegment>,
+    /// Optional right-hand clickable System Monitor / Keep Alive pill.
+    pub system_pill: Option<StatusBarSystemPill>,
+}
+
+impl StatusBarView {
+    /// Joins all visible segments and optional right-hand pill with ` │ ` for deterministic testing.
+    pub fn plain_text(&self) -> String {
+        let mut parts: Vec<String> = self
+            .segments
+            .iter()
+            .map(StatusBarSegment::display_text)
+            .collect();
+        if let Some(pill) = &self.system_pill {
+            parts.push(pill.label.clone());
+        }
+        parts.join(STATUS_BAR_SEGMENT_SEPARATOR)
+    }
+}
+
+/// Formats an optional plan reset countdown string into `Some("⟳<reset>")`, omitting empty or already-past `"now"` values.
+fn format_plan_reset_suffix(raw_reset: &str) -> Option<String> {
+    let trimmed = raw_reset.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("now") {
+        None
+    } else {
+        Some(format!("\u{27f3}{trimmed}"))
+    }
+}
+
+/// Projects `StatusBarInput` into a `StatusBarView`, returning `None` when `settings.visible == false`.
+pub fn project_status_bar(input: &StatusBarInput<'_>) -> Option<StatusBarView> {
+    if !input.settings.visible {
+        return None;
+    }
+
+    let mut segments = Vec::new();
+
+    if input.settings.show_context_window {
+        match input.telemetry.context_used_percent {
+            Some(raw_pct) => {
+                let pct = raw_pct.min(100);
+                segments.push(StatusBarSegment {
+                    kind: StatusBarSegmentKind::ContextWindow,
+                    prefix: "ctx".to_string(),
+                    value: format!("{pct}%"),
+                    suffix: None,
+                    tone: classify_status_bar_context_tone(pct),
+                });
+            }
+            None => {
+                segments.push(StatusBarSegment {
+                    kind: StatusBarSegmentKind::ContextWindow,
+                    prefix: "ctx".to_string(),
+                    value: "--".to_string(),
+                    suffix: None,
+                    tone: StatusBarTone::Dim,
+                });
+            }
+        }
+    }
+
+    if input.settings.show_subagents
+        && let Some(count) = input.telemetry.active_subagents
+        && count > 0
+    {
+        segments.push(StatusBarSegment {
+            kind: StatusBarSegmentKind::Subagents,
+            prefix: String::new(),
+            value: format!("\u{26a1}{count}"),
+            suffix: None,
+            tone: StatusBarTone::Neutral,
+        });
+    }
+
+    if input.settings.needs_usage_cache() {
+        match input.usage {
+            UsageCacheState::Available(usage) => {
+                if input.settings.show_5h_quota {
+                    let pct = normalize_plan_percent(usage.five_hour_percent);
+                    segments.push(StatusBarSegment {
+                        kind: StatusBarSegmentKind::FiveHourQuota,
+                        prefix: "5h".to_string(),
+                        value: format!("{pct}%"),
+                        suffix: format_plan_reset_suffix(&usage.five_hour_reset),
+                        tone: classify_status_bar_plan_tone(usage.five_hour_percent),
+                    });
+                }
+                if input.settings.show_7d_quota {
+                    let pct = normalize_plan_percent(usage.seven_day_percent);
+                    segments.push(StatusBarSegment {
+                        kind: StatusBarSegmentKind::SevenDayQuota,
+                        prefix: "7d".to_string(),
+                        value: format!("{pct}%"),
+                        suffix: format_plan_reset_suffix(&usage.seven_day_reset),
+                        tone: classify_status_bar_plan_tone(usage.seven_day_percent),
+                    });
+                }
+                if input.settings.show_pace {
+                    segments.push(StatusBarSegment {
+                        kind: StatusBarSegmentKind::Pace,
+                        prefix: "pace".to_string(),
+                        value: format_status_bar_pace(usage.pace_percent),
+                        suffix: None,
+                        tone: classify_status_bar_pace_tone(usage.pace_percent),
+                    });
+                }
+                if usage.is_stale(input.now_epoch_secs) {
+                    segments.push(StatusBarSegment {
+                        kind: StatusBarSegmentKind::StaleIndicator,
+                        prefix: String::new(),
+                        value: "(stale)".to_string(),
+                        suffix: None,
+                        tone: StatusBarTone::Dim,
+                    });
+                }
+            }
+            UsageCacheState::Missing | UsageCacheState::Unreadable => {
+                segments.push(StatusBarSegment {
+                    kind: StatusBarSegmentKind::PlanUnavailable,
+                    prefix: String::new(),
+                    value: "plan n/a".to_string(),
+                    suffix: None,
+                    tone: StatusBarTone::Dim,
+                });
+            }
+        }
+    }
+
+    let system_pill = input.settings.show_system_summary.then(|| {
+        let host_suffix = input
+            .active_host_label
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(|label| format!(" · {label}"))
+            .unwrap_or_default();
+        if input.keep_alive_enabled {
+            StatusBarSystemPill {
+                label: "\u{2615} Keep Alive".to_string(),
+                tooltip: format!("Toggle System Monitor (\u{2318}\u{21e7}M) · Keep Alive On{host_suffix}"),
+                tone: StatusBarTone::Green,
+            }
+        } else {
+            StatusBarSystemPill {
+                label: "System".to_string(),
+                tooltip: format!("Toggle System Monitor (\u{2318}\u{21e7}M) · Keep Alive Off{host_suffix}"),
+                tone: StatusBarTone::Neutral,
+            }
+        }
+    });
+
+    Some(StatusBarView {
+        segments,
+        system_pill,
+    })
+}
+
+/// Shared POSIX shell fragment emitting `===USAGE===` from primary or fallback usage cache paths (`RULE-027`).
+fn remote_usage_cache_shell_snippet() -> String {
+    format!(
+        "echo '{REMOTE_METRICS_SECTION_USAGE}'; \
+        if [ -s \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+            cat \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
+        elif [ -s \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+            cat \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
+        elif [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+            true; \
+        else \
+            echo '{REMOTE_USAGE_MISSING_SENTINEL}'; \
+        fi"
+    )
+}
+
+/// Builds a minimal POSIX shell script executed over SSH to read only remote wall-clock epoch and `usage.txt`.
+pub fn build_remote_usage_cache_script() -> String {
+    format!(
+        "echo '{REMOTE_METRICS_SECTION_EPOCH}'; date +%s 2>/dev/null; {}",
+        remote_usage_cache_shell_snippet()
+    )
+}
+
+/// Parses the `===USAGE===` section from a delimited remote probe payload (`RULE-027`).
+fn parse_usage_cache_section(sections: &BTreeMap<&str, String>) -> UsageCacheState {
+    let usage_raw = sections
+        .get(REMOTE_METRICS_SECTION_USAGE)
+        .map(|body| body.trim())
+        .unwrap_or("");
+    if !sections.contains_key(REMOTE_METRICS_SECTION_USAGE)
+        || usage_raw == REMOTE_USAGE_MISSING_SENTINEL
+    {
+        UsageCacheState::Missing
+    } else if let Some(parsed) = parse_usage_tsv(usage_raw) {
+        UsageCacheState::Available(parsed)
+    } else {
+        UsageCacheState::Unreadable
+    }
+}
+
+/// Parses the lightweight `build_remote_usage_cache_script` output into `(UsageCacheState, epoch_secs)`.
+pub fn parse_collected_usage_output(
+    raw: &str,
+    fallback_epoch_secs: i64,
+) -> (UsageCacheState, i64) {
+    let sections = split_delimited_sections(raw);
+    let epoch_secs = sections
+        .get(REMOTE_METRICS_SECTION_EPOCH)
+        .and_then(|body| body.trim().parse::<i64>().ok())
+        .unwrap_or(fallback_epoch_secs);
+    let state = parse_usage_cache_section(&sections);
+    (state, epoch_secs)
+}
+
 /// Builds the batched POSIX shell script executed over SSH to collect all System Monitor metrics in one round trip.
 ///
 /// When `include_cpu_delta` is `true`, emits two per-core tick samples separated by
@@ -899,16 +1280,8 @@ n=min(ncpu.value,cnt.value//4) if kr==0 and info else 0; \
         fi; \
         echo '{REMOTE_METRICS_SECTION_PS}'; ps -axo rss=,comm= 2>/dev/null; \
         echo '{REMOTE_METRICS_SECTION_DF}'; df -Pk 2>/dev/null; \
-        echo '{REMOTE_METRICS_SECTION_USAGE}'; \
-        if [ -s \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
-            cat \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
-        elif [ -s \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
-            cat \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
-        elif [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
-            true; \
-        else \
-            echo '{REMOTE_USAGE_MISSING_SENTINEL}'; \
-        fi"
+        {usage_snippet}",
+        usage_snippet = remote_usage_cache_shell_snippet()
     )
 }
 
@@ -1032,16 +1405,7 @@ pub fn parse_collected_metrics_output(
     );
     let storage = parse_df_storage(section_str(REMOTE_METRICS_SECTION_DF));
 
-    let usage_raw = section_str(REMOTE_METRICS_SECTION_USAGE).trim();
-    let agent_usage = if !sections.contains_key(REMOTE_METRICS_SECTION_USAGE)
-        || usage_raw == REMOTE_USAGE_MISSING_SENTINEL
-    {
-        UsageCacheState::Missing
-    } else if let Some(parsed) = parse_usage_tsv(usage_raw) {
-        UsageCacheState::Available(parsed)
-    } else {
-        UsageCacheState::Unreadable
-    };
+    let agent_usage = parse_usage_cache_section(&sections);
 
     Ok(SystemMetricsSnapshot {
         host_id,

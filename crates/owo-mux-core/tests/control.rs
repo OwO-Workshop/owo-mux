@@ -4489,3 +4489,192 @@ fn notification_settings_and_toast_tools_enforce_customize_tier_and_round_trip()
 
     Ok(())
 }
+
+#[test]
+fn mcp_status_bar_settings_get_update_flat_nested_and_validation_parity() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let initial = extract_tool_payload(&call_tool(
+        &mut server,
+        201,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    let sb = initial
+        .get("status_bar")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing status_bar in get_settings")?;
+    for key in [
+        "visible",
+        "show_context_window",
+        "show_5h_quota",
+        "show_7d_quota",
+        "show_pace",
+        "show_subagents",
+        "show_system_summary",
+    ] {
+        assert_eq!(sb.get(key).and_then(JsonValue::as_bool), Some(true));
+    }
+
+    let mut flat_args = BTreeMap::new();
+    flat_args.insert("status_bar_visible".into(), JsonValue::Bool(false));
+    flat_args.insert("status_bar_show_pace".into(), JsonValue::Bool(false));
+    flat_args.insert(
+        "status_bar_show_system_summary".into(),
+        JsonValue::Bool(false),
+    );
+    let updated_flat = extract_tool_payload(&call_tool(
+        &mut server,
+        202,
+        "update_settings",
+        JsonValue::Object(flat_args),
+    )?)?;
+    let sb_flat = updated_flat
+        .get("status_bar")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing status_bar after flat update")?;
+    assert_eq!(sb_flat.get("visible").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(
+        sb_flat.get("show_pace").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        sb_flat
+            .get("show_system_summary")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        sb_flat
+            .get("show_context_window")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut nested = BTreeMap::new();
+    nested.insert("visible".into(), JsonValue::Bool(true));
+    nested.insert("show_context_window".into(), JsonValue::Bool(false));
+    nested.insert("show_5h_quota".into(), JsonValue::Bool(false));
+    nested.insert("show_7d_quota".into(), JsonValue::Bool(false));
+    nested.insert("show_subagents".into(), JsonValue::Bool(false));
+    let mut nested_args = BTreeMap::new();
+    nested_args.insert("status_bar".into(), JsonValue::Object(nested));
+    let updated_nested = extract_tool_payload(&call_tool(
+        &mut server,
+        203,
+        "update_settings",
+        JsonValue::Object(nested_args),
+    )?)?;
+    let sb_nested = updated_nested
+        .get("status_bar")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing status_bar after nested update")?;
+    assert_eq!(
+        sb_nested.get("visible").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        sb_nested
+            .get("show_context_window")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        sb_nested.get("show_5h_quota").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        sb_nested.get("show_7d_quota").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        sb_nested.get("show_subagents").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut conflict_nested = BTreeMap::new();
+    conflict_nested.insert("visible".into(), JsonValue::Bool(true));
+    let mut conflict_args = BTreeMap::new();
+    conflict_args.insert("status_bar_visible".into(), JsonValue::Bool(false));
+    conflict_args.insert("status_bar".into(), JsonValue::Object(conflict_nested));
+    let conflict_resp = call_tool(
+        &mut server,
+        204,
+        "update_settings",
+        JsonValue::Object(conflict_args),
+    )?;
+    assert_eq!(
+        conflict_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut bad_type = BTreeMap::new();
+    bad_type.insert("status_bar".into(), JsonValue::String("on".into()));
+    let bad_resp = call_tool(
+        &mut server,
+        205,
+        "update_settings",
+        JsonValue::Object(bad_type),
+    )?;
+    assert_eq!(
+        bad_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut unknown_nested = BTreeMap::new();
+    unknown_nested.insert("unknown_flag".into(), JsonValue::Bool(true));
+    let mut unknown_nested_args = BTreeMap::new();
+    unknown_nested_args.insert("status_bar".into(), JsonValue::Object(unknown_nested));
+    let unknown_nested_resp = call_tool(
+        &mut server,
+        206,
+        "update_settings",
+        JsonValue::Object(unknown_nested_args),
+    )?;
+    assert_eq!(
+        unknown_nested_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut empty_nested_args = BTreeMap::new();
+    empty_nested_args.insert("status_bar".into(), JsonValue::Object(BTreeMap::new()));
+    let empty_nested_resp = call_tool(
+        &mut server,
+        207,
+        "update_settings",
+        JsonValue::Object(empty_nested_args),
+    )?;
+    assert_eq!(
+        empty_nested_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut tier_args = BTreeMap::new();
+    tier_args.insert("status_bar_visible".into(), JsonValue::Bool(false));
+    let tier_cmd = ControlCommand::from_tool_call("update_settings", &JsonValue::Object(tier_args))?;
+    assert_eq!(tier_cmd.tier(), CapabilityTier::Customize);
+    assert_eq!(ControlCommand::GetSettings.tier(), CapabilityTier::Read);
+
+    let mut nested_tier_map = BTreeMap::new();
+    nested_tier_map.insert("show_pace".into(), JsonValue::Bool(false));
+    let mut nested_tier_args = BTreeMap::new();
+    nested_tier_args.insert("status_bar".into(), JsonValue::Object(nested_tier_map));
+    let nested_tier_cmd =
+        ControlCommand::from_tool_call("update_settings", &JsonValue::Object(nested_tier_args))?;
+    assert_eq!(nested_tier_cmd.tier(), CapabilityTier::Customize);
+
+    Ok(())
+}

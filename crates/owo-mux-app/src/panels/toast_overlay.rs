@@ -17,6 +17,8 @@ const TOAST_ACCENT_STRIPE_PX: f32 = 3.0;
 const TOAST_DOT_SIZE_PX: f32 = 7.0;
 /// Width and height in logical pixels of the top-right `×` dismiss button on each toast card.
 const TOAST_DISMISS_BUTTON_SIZE_PX: f32 = 20.0;
+/// Base inset in logical pixels from the bottom-right window corner (16 px matches Tailwind `bottom_4` / `right_4`).
+const TOAST_EDGE_MARGIN_PX: f32 = 16.0;
 
 /// Lightweight non-blocking macOS Bell player backed by AppKit `NSBeep()` (`PROG-038`).
 ///
@@ -80,10 +82,11 @@ pub(crate) fn error_should_offer_configure_hosts(message: &str) -> bool {
         || lower.contains("tmux")
 }
 
-/// Renders the bottom-right toast stack over the cockpit, returning `None` when empty so zero pointer events are intercepted.
+/// Renders the bottom-right toast stack over the cockpit (elevated by `bottom_inset_px` above any visible bottom bar), returning `None` when empty so zero pointer events are intercepted.
 pub(crate) fn render_toast_overlay(
     toasts: &[Toast],
     notifications: &NotificationSettings,
+    bottom_inset_px: f32,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> Option<impl IntoElement + use<>> {
@@ -91,10 +94,16 @@ pub(crate) fn render_toast_overlay(
         return None;
     }
 
+    let safe_bottom_inset = if bottom_inset_px.is_finite() && bottom_inset_px > 0.0 {
+        bottom_inset_px
+    } else {
+        0.0
+    };
+
     let mut stack = div()
         .id("toast-overlay-stack")
         .absolute()
-        .bottom_4()
+        .bottom(px(TOAST_EDGE_MARGIN_PX + safe_bottom_inset))
         .right_4()
         .w(px(TOAST_CARD_WIDTH_PX))
         .flex()
