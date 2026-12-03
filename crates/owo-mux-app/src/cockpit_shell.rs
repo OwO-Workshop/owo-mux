@@ -391,7 +391,7 @@ struct FrameDirtyInputs {
     tickets_modal_visible: bool,
     /// Bottom Status Bar usage cache or Keep Alive environment changed.
     status_bar_changed: bool,
-    /// Cmd+Shift+M System Monitor modal overlay is currently visible.
+    /// Cmd+S System Monitor modal overlay is currently visible.
     system_monitor_visible: bool,
     /// Local Artifact hot-reload revision or error updated.
     artifact_reload_changed: bool,
@@ -745,7 +745,7 @@ pub struct CockpitShell {
     hot_reload_task: Option<Task<()>>,
     /// Active Cmd+K fuzzy search & command palette modal state, present only while open.
     command_palette: Option<CommandPaletteState>,
-    /// Active Cmd+S Session Tracker & History modal state, present only while open.
+    /// Active Cmd+Shift+S Session Tracker & History modal state, present only while open.
     session_tracker: Option<SessionTrackerState>,
     /// Lifecycle and zoom animation state for the 4-column Tickets Kanban board pop-up modal.
     kanban_modal: ZoomModalState,
@@ -753,7 +753,7 @@ pub struct CockpitShell {
     ticket_detail_modal: TicketDetailModalState,
     /// Pending interactive Session close confirmation dialog, present only while awaiting user Cancel/Confirm.
     close_confirm_modal: Option<CloseSessionConfirmModal>,
-    /// Active Cmd+Shift+M multi-Host System Monitor modal state, present only while open.
+    /// Active Cmd+S multi-Host System Monitor modal state, present only while open.
     system_monitor: Option<SystemMonitorState>,
     /// Background 1 Hz Utility-QoS polling task active strictly while `system_monitor` is open (0 Hz when closed).
     system_monitor_poll_task: Option<Task<()>>,
@@ -8998,6 +8998,19 @@ impl CockpitShell {
             return true;
         }
 
+        if is_toggle_session_tracker_shortcut(
+            key,
+            KeyModifiers {
+                control,
+                alt,
+                shift,
+                platform: true,
+            },
+        ) {
+            self.toggle_session_tracker(window, cx);
+            return true;
+        }
+
         if shift && !alt {
             if key.eq_ignore_ascii_case("t") {
                 self.toggle_tickets_panel(window, cx);
@@ -9020,8 +9033,8 @@ impl CockpitShell {
         ) {
             match shortcut {
                 PlainCommandShortcut::NewSession => self.spawn_new_session(window, cx),
-                PlainCommandShortcut::ToggleSessionTracker => {
-                    self.toggle_session_tracker(window, cx);
+                PlainCommandShortcut::ToggleSystemMonitor => {
+                    self.toggle_system_monitor(window, cx);
                 }
                 PlainCommandShortcut::CloseSession => {
                     if let Some(active_id) = self.runtime.controller().active_session_id() {
@@ -9758,7 +9771,7 @@ impl CockpitShell {
         self.toggle_tickets_kanban(window, cx);
     }
 
-    /// GPUI action handler toggling the multi-Host System Monitor modal (`Cmd+Shift+M` / menu).
+    /// GPUI action handler toggling the multi-Host System Monitor modal (`Cmd+S` / menu).
     fn handle_toggle_system_monitor(
         &mut self,
         _: &ToggleSystemMonitor,
@@ -9768,7 +9781,7 @@ impl CockpitShell {
         self.toggle_system_monitor(window, cx);
     }
 
-    /// Toggles the multi-Host System Monitor modal open or closed (`Cmd+Shift+M`).
+    /// Toggles the multi-Host System Monitor modal open or closed (`Cmd+S`).
     pub(crate) fn toggle_system_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_confirm_modal.is_some() {
             return;
@@ -9923,7 +9936,7 @@ impl CockpitShell {
         }));
     }
 
-    /// Handles keyboard capture while the System Monitor modal is open (`Esc`/`⌘⇧M` close, `Tab`/`←→` switch Host).
+    /// Handles keyboard capture while the System Monitor modal is open (`Esc`/`⌘S` close, `Tab`/`←→` switch Host).
     fn handle_system_monitor_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -9931,48 +9944,34 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
-        if should_pass_through_kanban_platform_key(key, to_key_modifiers(modifiers)) {
-            return;
-        }
-        cx.stop_propagation();
-        let is_plain_escape = !modifiers.platform
-            && !modifiers.control
-            && !modifiers.alt
-            && !modifiers.shift
-            && key == "escape";
-        let is_cmd_shift_m = modifiers.platform
-            && modifiers.shift
-            && !modifiers.control
-            && !modifiers.alt
-            && key.eq_ignore_ascii_case("m");
-        if is_plain_escape || is_cmd_shift_m {
-            self.close_system_monitor(window, cx);
-            return;
-        }
-        let host_ids: Vec<HostId> = self
-            .runtime
-            .controller()
-            .hosts()
-            .iter()
-            .map(|host| host.id.clone())
-            .collect();
-        let switch_direction = if !modifiers.platform && !modifiers.control && !modifiers.alt {
-            match key {
-                "right" => Some(true),
-                "left" => Some(false),
-                "tab" => Some(!modifiers.shift),
-                _ => None,
+        let modifiers = to_key_modifiers(event.keystroke.modifiers);
+        let action = resolve_system_monitor_key_action(key, modifiers);
+        match action {
+            SystemMonitorKeyAction::PassThroughQuit => {}
+            SystemMonitorKeyAction::Close => {
+                cx.stop_propagation();
+                self.close_system_monitor(window, cx);
             }
-        } else {
-            None
-        };
-        if let Some(forward) = switch_direction
-            && let Some(monitor) = self.system_monitor.as_mut()
-            && monitor.cycle_host(&host_ids, forward)
-        {
-            self.restart_system_monitor_poll_task(cx);
-            cx.notify();
+            SystemMonitorKeyAction::NextHost | SystemMonitorKeyAction::PrevHost => {
+                cx.stop_propagation();
+                let forward = matches!(action, SystemMonitorKeyAction::NextHost);
+                let host_ids: Vec<HostId> = self
+                    .runtime
+                    .controller()
+                    .hosts()
+                    .iter()
+                    .map(|host| host.id.clone())
+                    .collect();
+                if let Some(monitor) = self.system_monitor.as_mut()
+                    && monitor.cycle_host(&host_ids, forward)
+                {
+                    self.restart_system_monitor_poll_task(cx);
+                    cx.notify();
+                }
+            }
+            SystemMonitorKeyAction::Consume => {
+                cx.stop_propagation();
+            }
         }
     }
 
@@ -10256,7 +10255,7 @@ impl CockpitShell {
     }
 
     /// Dismisses competing full-window modals, transient popovers, terminal selection drags, and right-drawer drags
-    /// before opening `Cmd+K` or `Cmd+S`, returning `true` when Kanban or Ticket Detail was closed (`RULE-027`).
+    /// before opening `Cmd+K` or `Cmd+Shift+S`, returning `true` when Kanban or Ticket Detail was closed (`RULE-027`).
     fn prepare_for_full_window_modal(&mut self) -> bool {
         self.runtime.cancel_pending_prompt_edits();
         self.clear_system_monitor_state();
@@ -10719,7 +10718,7 @@ impl CockpitShell {
                 title: "Session Tracker / History",
                 subtitle: "Browse and reopen closed Sessions or unattached live panes".into(),
                 keywords: "history reopen attach tracker recent closed tmux",
-                shortcut: Some("⌘S"),
+                shortcut: Some("⌘⇧S"),
                 kind: PaletteActionKind::OpenSessionTracker,
             },
             QuickActionSpec {
@@ -11117,7 +11116,7 @@ impl CockpitShell {
             .collect()
     }
 
-    /// Toggles the `Cmd+S` Session Tracker & History modal open or closed.
+    /// Toggles the `Cmd+Shift+S` Session Tracker & History modal open or closed.
     pub(crate) fn toggle_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_confirm_modal.is_some() {
             return;
@@ -11129,7 +11128,7 @@ impl CockpitShell {
         }
     }
 
-    /// Opens the searchable `Cmd+S` Session Tracker & History modal, occluding native `WKWebView`s.
+    /// Opens the searchable `Cmd+Shift+S` Session Tracker & History modal, occluding native `WKWebView`s.
     pub(crate) fn open_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.command_palette = None;
         let _ = self.prepare_for_full_window_modal();
@@ -11185,12 +11184,13 @@ impl CockpitShell {
             return;
         };
         let result_count = tracker.ranked_items().len();
-        let action = tracker.input.handle_key_with_dismiss_key(
+        let action = tracker.input.handle_key_with_dismiss_chord(
             keystroke.key.as_str(),
             keystroke.key_char.as_deref(),
             mods,
             result_count,
             "s",
+            true,
         );
 
         match action {
@@ -12134,11 +12134,8 @@ impl Render for CockpitShell {
             AnyView::from(self.status_bar_view.clone()).cached(status_bar_cached_style)
         });
 
-        let toast_bottom_inset_px = if status_bar_visible {
-            STATUS_BAR_HEIGHT_PX
-        } else {
-            0.0
-        };
+        let toast_bottom_inset_px =
+            resolve_toast_bottom_inset_px(status_bar_visible, right_drawer_panel.is_some());
         let toast_overlay = render_toast_overlay(
             self.toasts.toasts(),
             &self.app_settings.notifications,
@@ -12261,11 +12258,11 @@ impl Render for CockpitShell {
                                 )
                             })
                             .child(terminal_panel)
+                            .when_some(status_bar_element, |el, bar| el.child(bar))
                             .when_some(ambient_panel, |el, sliver| el.child(sliver)),
                     )
                     .when_some(right_drawer_panel, |el, drawer| el.child(drawer)),
             )
-            .when_some(status_bar_element, |el, bar| el.child(bar))
             .when_some(buddy_picker_overlay, |el, picker| el.child(picker))
             .when_some(
                 self.terminal_selection.context_menu_for(active_session_id),
@@ -13151,8 +13148,8 @@ fn probe_repo_for_target(
 enum PlainCommandShortcut {
     /// Spawns a new local Session (`Cmd+N`).
     NewSession,
-    /// Toggles the searchable Session Tracker & History modal (`Cmd+S`).
-    ToggleSessionTracker,
+    /// Toggles the multi-Host System Monitor modal (`Cmd+S`).
+    ToggleSystemMonitor,
     /// Closes the currently focused Session (`Cmd+W`).
     CloseSession,
     /// Toggles the collapsible right drawer (`Cmd+B`).
@@ -13177,7 +13174,7 @@ fn resolve_plain_command_shortcut(
     }
     match key {
         "n" => Some(PlainCommandShortcut::NewSession),
-        "s" => Some(PlainCommandShortcut::ToggleSessionTracker),
+        "s" | "S" => Some(PlainCommandShortcut::ToggleSystemMonitor),
         "w" => Some(PlainCommandShortcut::CloseSession),
         "b" => Some(PlainCommandShortcut::ToggleRightDrawer),
         "a" => Some(PlainCommandShortcut::SelectAll),
@@ -13185,6 +13182,72 @@ fn resolve_plain_command_shortcut(
         "x" => Some(PlainCommandShortcut::Cut),
         "v" => Some(PlainCommandShortcut::Paste),
         _ => None,
+    }
+}
+
+/// Returns `true` when `key` + `modifiers` matches `Cmd+Shift+S` (without Ctrl or Option) to toggle the Session Tracker & History modal.
+fn is_toggle_session_tracker_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.platform
+        && modifiers.shift
+        && !modifiers.control
+        && !modifiers.alt
+        && key.eq_ignore_ascii_case("s")
+}
+
+/// Keyboard routing outcome while the multi-Host System Monitor modal is open (`RULE-024`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemMonitorKeyAction {
+    /// Allow plain `Cmd+Q` to propagate to GPUI app quit.
+    PassThroughQuit,
+    /// Close the System Monitor modal (`Esc` or `Cmd+S`).
+    Close,
+    /// Advance to the next Host tab (`Right` or `Tab`).
+    NextHost,
+    /// Move to the previous Host tab (`Left` or `Shift+Tab`).
+    PrevHost,
+    /// Swallow all other keys so nothing leaks to the terminal behind the modal.
+    Consume,
+}
+
+/// Resolves keyboard capture while the System Monitor modal is open (`Esc`/`Cmd+S` close, `Tab`/`←→` switch Host, `Cmd+Q` pass-through).
+fn resolve_system_monitor_key_action(key: &str, modifiers: KeyModifiers) -> SystemMonitorKeyAction {
+    if should_pass_through_kanban_platform_key(key, modifiers) {
+        return SystemMonitorKeyAction::PassThroughQuit;
+    }
+    let is_plain_escape = !modifiers.platform
+        && !modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && key == "escape";
+    if is_plain_escape
+        || resolve_plain_command_shortcut(key, modifiers)
+            == Some(PlainCommandShortcut::ToggleSystemMonitor)
+    {
+        return SystemMonitorKeyAction::Close;
+    }
+    if !modifiers.platform && !modifiers.control && !modifiers.alt {
+        match key {
+            "right" => return SystemMonitorKeyAction::NextHost,
+            "left" => return SystemMonitorKeyAction::PrevHost,
+            "tab" => {
+                return if modifiers.shift {
+                    SystemMonitorKeyAction::PrevHost
+                } else {
+                    SystemMonitorKeyAction::NextHost
+                };
+            }
+            _ => {}
+        }
+    }
+    SystemMonitorKeyAction::Consume
+}
+
+/// Computes bottom-right toast clearance above the terminal-scoped status bar when no Right Drawer covers the bottom-right corner.
+const fn resolve_toast_bottom_inset_px(status_bar_visible: bool, right_drawer_open: bool) -> f32 {
+    if status_bar_visible && !right_drawer_open {
+        STATUS_BAR_HEIGHT_PX
+    } else {
+        0.0
     }
 }
 
@@ -15460,13 +15523,82 @@ mod tests {
         );
         assert_eq!(
             resolve_plain_command_shortcut("s", cmd_only),
-            Some(PlainCommandShortcut::ToggleSessionTracker)
+            Some(PlainCommandShortcut::ToggleSystemMonitor)
+        );
+        assert_eq!(
+            resolve_plain_command_shortcut("S", cmd_only),
+            Some(PlainCommandShortcut::ToggleSystemMonitor)
         );
         assert_eq!(resolve_plain_command_shortcut("s", cmd_shift), None);
         assert_eq!(
             resolve_plain_command_shortcut("s", key_modifiers(false, false, false, false)),
             None
         );
+
+        assert!(is_toggle_session_tracker_shortcut("s", cmd_shift));
+        assert!(is_toggle_session_tracker_shortcut("S", cmd_shift));
+        assert!(!is_toggle_session_tracker_shortcut("s", cmd_only));
+        assert!(!is_toggle_session_tracker_shortcut(
+            "s",
+            key_modifiers(true, true, false, true)
+        ));
+        assert!(!is_toggle_session_tracker_shortcut(
+            "s",
+            key_modifiers(true, false, true, true)
+        ));
+        assert!(!is_toggle_session_tracker_shortcut(
+            "s",
+            key_modifiers(false, false, false, true)
+        ));
+        assert!(!is_toggle_session_tracker_shortcut("m", cmd_shift));
+
+        let plain = key_modifiers(false, false, false, false);
+        let shift_only = key_modifiers(false, false, false, true);
+        assert_eq!(
+            resolve_system_monitor_key_action("s", cmd_only),
+            SystemMonitorKeyAction::Close
+        );
+        assert_eq!(
+            resolve_system_monitor_key_action("S", cmd_only),
+            SystemMonitorKeyAction::Close
+        );
+        assert_eq!(
+            resolve_system_monitor_key_action("escape", plain),
+            SystemMonitorKeyAction::Close
+        );
+        assert_eq!(
+            resolve_system_monitor_key_action("m", cmd_shift),
+            SystemMonitorKeyAction::Consume
+        );
+        assert_eq!(
+            resolve_system_monitor_key_action("s", cmd_shift),
+            SystemMonitorKeyAction::Consume
+        );
+        assert_eq!(
+            resolve_system_monitor_key_action("q", cmd_only),
+            SystemMonitorKeyAction::PassThroughQuit
+        );
+        assert_eq!(
+            resolve_system_monitor_key_action("right", plain),
+            SystemMonitorKeyAction::NextHost
+        );
+        assert_eq!(
+            resolve_system_monitor_key_action("tab", plain),
+            SystemMonitorKeyAction::NextHost
+        );
+        assert_eq!(
+            resolve_system_monitor_key_action("left", plain),
+            SystemMonitorKeyAction::PrevHost
+        );
+        assert_eq!(
+            resolve_system_monitor_key_action("tab", shift_only),
+            SystemMonitorKeyAction::PrevHost
+        );
+
+        assert_eq!(resolve_toast_bottom_inset_px(true, false), STATUS_BAR_HEIGHT_PX);
+        assert_eq!(resolve_toast_bottom_inset_px(true, true), 0.0);
+        assert_eq!(resolve_toast_bottom_inset_px(false, false), 0.0);
+        assert_eq!(resolve_toast_bottom_inset_px(false, true), 0.0);
         assert_eq!(
             copy_text_for_history_target(Some("  /workspace/Office  "), "Fallback"),
             "/workspace/Office"

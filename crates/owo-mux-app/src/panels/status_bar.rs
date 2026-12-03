@@ -4,12 +4,14 @@ use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
 
-/// Fixed height in logical pixels of the compact Bottom Status Bar (26 px fits single-line telemetry cleanly within 24–28 px).
-pub const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
-/// Font size in logical pixels for compact Bottom Status Bar segment labels and values.
-const STATUS_BAR_FONT_SIZE_PX: f32 = 11.0;
-/// Line height in logical pixels paired with `STATUS_BAR_FONT_SIZE_PX` inside the 26 px bar.
-const STATUS_BAR_LINE_HEIGHT_PX: f32 = 14.0;
+/// Fixed height in logical pixels of the condensed Bottom Status Bar (22 px fits single-line telemetry cleanly beneath the terminal column).
+pub const STATUS_BAR_HEIGHT_PX: f32 = 22.0;
+/// Font size in logical pixels for condensed Bottom Status Bar segment labels and values.
+const STATUS_BAR_FONT_SIZE_PX: f32 = 10.5;
+/// Line height in logical pixels paired with `STATUS_BAR_FONT_SIZE_PX` inside the 22 px bar.
+const STATUS_BAR_LINE_HEIGHT_PX: f32 = 13.0;
+/// Compact height in logical pixels of the right-hand Keep Alive / System Monitor pill inside the 22 px bar.
+const STATUS_BAR_PILL_HEIGHT_PX: f32 = 16.0;
 
 /// Maps a semantic `StatusBarTone` to its active `ThemeColors` 24-bit RGB hex value.
 pub(crate) const fn status_bar_tone_color(tone: StatusBarTone, colors: ThemeColors) -> u32 {
@@ -29,7 +31,7 @@ fn render_status_bar_segment(segment: &StatusBarSegment, colors: ThemeColors) ->
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap_1()
+        .gap_0p5()
         .when(!segment.prefix.is_empty(), |el| {
             el.child(
                 div()
@@ -52,9 +54,9 @@ fn render_status_bar_segment(segment: &StatusBarSegment, colors: ThemeColors) ->
         })
 }
 
-/// Renders the compact 26 px Bottom Status Bar spanning the bottom of the OwO Mux window.
+/// Renders the condensed 22 px Bottom Status Bar strictly beneath the center Terminal column.
 ///
-/// Clicking the right-hand System / Keep Alive pill toggles the `⌘⇧M` System Monitor overlay.
+/// Clicking the right-hand Keep Alive pill toggles the `⌘S` System Monitor overlay.
 pub(crate) fn render_status_bar(
     view: &StatusBarView,
     colors: ThemeColors,
@@ -68,15 +70,15 @@ pub(crate) fn render_status_bar(
         .flex()
         .flex_row()
         .items_center()
-        .gap_1p5();
+        .gap_1();
 
     for (idx, segment) in view.segments.iter().enumerate() {
         if idx > 0 {
             left_strip = left_strip.child(
                 div()
                     .flex_shrink_0()
-                    .text_color(rgb(colors.border_subtle))
-                    .child("\u{2502}"),
+                    .text_color(rgb(colors.text_muted))
+                    .child("\u{00b7}"),
             );
         }
         left_strip = left_strip.child(render_status_bar_segment(segment, colors));
@@ -89,10 +91,12 @@ pub(crate) fn render_status_bar(
         div()
             .id("status-bar-system-pill")
             .flex_shrink_0()
-            .px_2()
-            .py_0p5()
+            .h(px(STATUS_BAR_PILL_HEIGHT_PX))
+            .px_1p5()
             .rounded_sm()
             .cursor_pointer()
+            .flex()
+            .items_center()
             .border_1()
             .border_color(rgb(colors.border_subtle))
             .bg(rgb(colors.bg_surface))
@@ -119,7 +123,7 @@ pub(crate) fn render_status_bar(
         .flex_shrink_0()
         .w_full()
         .h(px(STATUS_BAR_HEIGHT_PX))
-        .px_3()
+        .px_2()
         .border_t_1()
         .border_color(rgb(colors.border_subtle))
         .bg(rgb(colors.bg_panel))
@@ -129,7 +133,7 @@ pub(crate) fn render_status_bar(
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap_1p5()
         .child(left_strip)
         .when_some(system_pill, |el, pill| el.child(pill))
 }
@@ -142,7 +146,7 @@ mod tests {
 
     #[test]
     fn status_bar_height_and_tone_colors_match_contract() {
-        assert!((24.0..=28.0).contains(&STATUS_BAR_HEIGHT_PX));
+        assert!((22.0..=24.0).contains(&STATUS_BAR_HEIGHT_PX));
         let colors = ThemeColors::from_preset(ThemePreset::Midnight);
         assert_eq!(
             status_bar_tone_color(StatusBarTone::Green, colors),

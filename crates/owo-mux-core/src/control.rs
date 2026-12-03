@@ -1476,7 +1476,7 @@ pub enum UiNavigationTarget {
         /// `true` to open the ambient style picker (showing the bar if hidden), `false` to close it.
         open: bool,
     },
-    /// Open or close the multi-Host System Monitor modal overlay (`⌘⇧M`).
+    /// Open or close the multi-Host System Monitor modal overlay (`⌘S`).
     SystemMonitor {
         /// `true` to open the System Monitor modal, `false` to close it.
         open: bool,
@@ -4447,7 +4447,7 @@ pub struct UiStateSnapshot {
     pub icon_picker_open: bool,
     /// Whether the floating Ambient Style Picker popover is currently open.
     pub ambient_picker_open: bool,
-    /// Whether the Cmd+Shift+M System Monitor modal is currently open.
+    /// Whether the Cmd+S System Monitor modal is currently open.
     pub system_monitor_open: bool,
     /// Current live 2-state Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
     pub sidebar_mode: SidebarMode,

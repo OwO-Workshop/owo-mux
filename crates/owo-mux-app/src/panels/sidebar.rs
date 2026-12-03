@@ -1620,7 +1620,7 @@ pub(crate) fn render_sidebar_panel(
                                         .text_color(rgb(colors.text_primary))
                                 })
                                 .tooltip(simple_tooltip_builder(
-                                    "Session Tracker & History (⌘S)",
+                                    "Session Tracker & History (⌘⇧S)",
                                     colors,
                                 ))
                                 .text_xs()

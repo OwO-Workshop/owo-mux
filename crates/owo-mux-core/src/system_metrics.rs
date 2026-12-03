@@ -36,7 +36,7 @@ const STATUS_BAR_PLAN_YELLOW_MIN_PERCENT: u8 = 50;
 /// Plan quota percentage threshold at or above which the Bottom Status Bar renders red (`>= 80%`, per `statusline/README.md`).
 const STATUS_BAR_PLAN_RED_MIN_PERCENT: u8 = 80;
 /// Visual separator joining Bottom Status Bar segments in plain-text projection and UI chrome.
-const STATUS_BAR_SEGMENT_SEPARATOR: &str = " \u{2502} ";
+const STATUS_BAR_SEGMENT_SEPARATOR: &str = " \u{00b7} ";
 /// Short initial CPU tick sampling window in milliseconds when no prior tick sample exists for a Host.
 pub const SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS: u64 = 120;
 /// Primary relative path under `$HOME` checked for cached agent usage TSV data.
@@ -937,9 +937,9 @@ pub enum StatusBarSegmentKind {
     ContextWindow,
     /// Running subagent count (`⚡2`, omitted when `None` or `0`).
     Subagents,
-    /// Five-hour plan quota and optional reset countdown (`5h 32% ⟳3h36m`).
+    /// Five-hour plan quota and optional condensed reset countdown (`5h 32% (3h)`).
     FiveHourQuota,
-    /// Seven-day plan quota and optional reset countdown (`7d 5% ⟳6d8h`).
+    /// Seven-day plan quota and optional condensed reset countdown (`7d 5% (6d)`).
     SevenDayQuota,
     /// Signed 7-day burn-rate pace delta (`pace +4%`).
     Pace,
@@ -958,7 +958,7 @@ pub struct StatusBarSegment {
     pub prefix: String,
     /// Primary colored value text (for example `"27%"`, `"⚡2"`, `"32%"`, `"+4%"`, `"(stale)"`).
     pub value: String,
-    /// Optional dim suffix appended after `value` (for example `"⟳3h36m"`).
+    /// Optional dim suffix appended after `value` (for example `"(3h)"`).
     pub suffix: Option<String>,
     /// Semantic color tone applied to `value`.
     pub tone: StatusBarTone,
@@ -986,11 +986,11 @@ impl StatusBarSegment {
 /// Right-hand clickable System Monitor / Keep Alive summary pill projected onto the Bottom Status Bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusBarSystemPill {
-    /// Compact pill text (`"☕ Keep Alive"` when enabled, `"System"` when Keep Alive is off).
+    /// Compact pill text (`"☕ On"` when enabled, `"☕ Off"` when Keep Alive is off).
     pub label: String,
-    /// Hover tooltip describing the click action and active Host context.
+    /// Hover tooltip describing the click action (`⌘S`) and active Host context.
     pub tooltip: String,
-    /// Semantic accent tone (`Green` when Keep Alive is active, `Neutral` when off).
+    /// Semantic accent tone (`Green` when Keep Alive is active, `Dim` when off).
     pub tone: StatusBarTone,
 }
 
@@ -1014,14 +1014,14 @@ pub struct StatusBarInput<'a> {
 /// Complete pure-Rust view model for one frame of the Bottom Status Bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusBarView {
-    /// Left-hand ordered telemetry and plan-quota segments joined by ` │ `.
+    /// Left-hand ordered telemetry and plan-quota segments joined by ` · `.
     pub segments: Vec<StatusBarSegment>,
     /// Optional right-hand clickable System Monitor / Keep Alive pill.
     pub system_pill: Option<StatusBarSystemPill>,
 }
 
 impl StatusBarView {
-    /// Joins all visible segments and optional right-hand pill with ` │ ` for deterministic testing.
+    /// Joins all visible segments and optional right-hand pill with ` · ` for deterministic testing.
     pub fn plain_text(&self) -> String {
         let mut parts: Vec<String> = self
             .segments
@@ -1035,14 +1035,24 @@ impl StatusBarView {
     }
 }
 
-/// Formats an optional plan reset countdown string into `Some("⟳<reset>")`, omitting empty or already-past `"now"` values.
+/// Condenses an optional plan reset countdown string into `Some("(<short>)")` (for example `"3h36m"` -> `"(3h)"`, `"45m"` -> `"(45m)"`), omitting empty or `"now"` values.
 fn format_plan_reset_suffix(raw_reset: &str) -> Option<String> {
     let trimmed = raw_reset.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("now") {
-        None
-    } else {
-        Some(format!("\u{27f3}{trimmed}"))
+        return None;
     }
+    let bytes = trimmed.as_bytes();
+    let digit_end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    let condensed = if digit_end > 0
+        && let Some(&unit) = bytes.get(digit_end)
+        && matches!(unit.to_ascii_lowercase(), b'd' | b'h' | b'm' | b's')
+        && digit_end + 1 < bytes.len()
+    {
+        &trimmed[..=digit_end]
+    } else {
+        trimmed
+    };
+    Some(format!("({condensed})"))
 }
 
 /// Projects `StatusBarInput` into a `StatusBarView`, returning `None` when `settings.visible == false`.
@@ -1153,15 +1163,15 @@ pub fn project_status_bar(input: &StatusBarInput<'_>) -> Option<StatusBarView> {
             .unwrap_or_default();
         if input.keep_alive_enabled {
             StatusBarSystemPill {
-                label: "\u{2615} Keep Alive".to_string(),
-                tooltip: format!("Toggle System Monitor (\u{2318}\u{21e7}M) · Keep Alive On{host_suffix}"),
+                label: "\u{2615} On".to_string(),
+                tooltip: format!("System Monitor (\u{2318}S) · Keep Alive On{host_suffix}"),
                 tone: StatusBarTone::Green,
             }
         } else {
             StatusBarSystemPill {
-                label: "System".to_string(),
-                tooltip: format!("Toggle System Monitor (\u{2318}\u{21e7}M) · Keep Alive Off{host_suffix}"),
-                tone: StatusBarTone::Neutral,
+                label: "\u{2615} Off".to_string(),
+                tooltip: format!("System Monitor (\u{2318}S) · Keep Alive Off{host_suffix}"),
+                tone: StatusBarTone::Dim,
             }
         }
     });
