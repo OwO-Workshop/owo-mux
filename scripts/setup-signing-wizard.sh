@@ -211,7 +211,7 @@ wizard_usage() {
 Usage:
   ./scripts/setup-signing-wizard.sh [--check] [--dry-run] [--repo <owner/repo>] [-h|--help]
 
-Interactive macOS setup wizard for Code Buddy's GitHub Actions signed + notarized .dmg workflow.
+Interactive macOS setup wizard for OwO Mux's GitHub Actions signed + notarized .dmg workflow.
 Validates local Developer ID (.p12) and App Store Connect (.p8) credentials and uploads the 6
 required secrets to GitHub Actions via `gh secret set` (stdin only; never prints secrets or
 writes them to .env).
@@ -222,7 +222,7 @@ Options:
                        1 when any are missing)
   --dry-run            Walk through all stages and validate local files without mutating GitHub
                        Actions secrets or opening browser tabs
-  --repo <owner/repo>  Target GitHub repository (default: constdecimalserrno/code-buddy)
+  --repo <owner/repo>  Target GitHub repository (default: OwO-Workshop/owo-mux)
   -h, --help           Show this help message
 
 GitHub Actions secrets managed:
@@ -319,14 +319,14 @@ run_pkcs12_with_fallback() {
   local p12_pass="$2"
   shift 2
   local out=""
-  if out="$(CODE_BUDDY_P12_PASS="${p12_pass}" openssl pkcs12 "$@" \
-      -in "${p12_path}" -passin env:CODE_BUDDY_P12_PASS </dev/null 2>/dev/null)"; then
+  if out="$(OWO_MUX_P12_PASS="${p12_pass}" openssl pkcs12 "$@" \
+      -in "${p12_path}" -passin env:OWO_MUX_P12_PASS </dev/null 2>/dev/null)"; then
     printf '%s\n' "${out}"
     return 0
   fi
   # macOS Keychain exports PKCS#12 using legacy RC2/3DES ciphers that OpenSSL 3+ requires -legacy to read.
-  if out="$(CODE_BUDDY_P12_PASS="${p12_pass}" openssl pkcs12 -legacy "$@" \
-      -in "${p12_path}" -passin env:CODE_BUDDY_P12_PASS </dev/null 2>/dev/null)"; then
+  if out="$(OWO_MUX_P12_PASS="${p12_pass}" openssl pkcs12 -legacy "$@" \
+      -in "${p12_path}" -passin env:OWO_MUX_P12_PASS </dev/null 2>/dev/null)"; then
     printf '%s\n' "${out}"
     return 0
   fi
@@ -434,7 +434,7 @@ report_secret_status() {
 run_wizard() {
   local CHECK_ONLY=0
   local DRY_RUN=0
-  local REPO="constdecimalserrno/code-buddy"
+  local REPO="OwO-Workshop/owo-mux"
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -480,8 +480,8 @@ run_wizard() {
   local ASC_KEYS_URL="https://appstoreconnect.apple.com/access/integrations/api"
 
   local tmp_base=""
-  if [[ -n "${CODE_BUDDY_TMPDIR:-}" ]]; then
-    tmp_base="${CODE_BUDDY_TMPDIR}"
+  if [[ -n "${OWO_MUX_TMPDIR:-}" ]]; then
+    tmp_base="${OWO_MUX_TMPDIR}"
   elif [[ -n "${TMPDIR:-}" ]]; then
     tmp_base="${TMPDIR}"
   else
@@ -489,7 +489,7 @@ run_wizard() {
   fi
   tmp_base="${tmp_base%/}"
   mkdir -p "${tmp_base}"
-  WIZARD_TMP_DIR="$(mktemp -d "${tmp_base}/code-buddy-signing-wizard.XXXXXX")"
+  WIZARD_TMP_DIR="$(mktemp -d "${tmp_base}/owo-mux-signing-wizard.XXXXXX")"
   chmod 0700 "${WIZARD_TMP_DIR}"
   trap cleanup_wizard_tmp EXIT
   trap 'exit 130' INT
@@ -504,7 +504,7 @@ run_wizard() {
   existing_secrets="$(list_existing_secret_names "${REPO}")"
 
   if [[ "${CHECK_ONLY}" -eq 1 ]]; then
-    printf '\n%s%s  Code Buddy Release Signing Check (%s)%s\n\n' "$BOLD" "$BLUE" "$REPO" "$RESET"
+    printf '\n%s%s  OwO Mux Release Signing Check (%s)%s\n\n' "$BOLD" "$BLUE" "$REPO" "$RESET"
     local local_ids
     local_ids="$(list_local_dev_id_identities)"
     if [[ -n "${local_ids}" ]]; then
@@ -531,9 +531,9 @@ run_wizard() {
 
   TOTAL_STAGES=4
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    banner "Code Buddy Apple Signing Setup (dry-run — no GitHub secrets will be modified)"
+    banner "OwO Mux Apple Signing Setup (dry-run — no GitHub secrets will be modified)"
   else
-    banner "Code Buddy Apple Signing & Notarization Setup (${REPO})"
+    banner "OwO Mux Apple Signing & Notarization Setup (${REPO})"
   fi
 
   # ── Stage 1: Local Keychain Developer ID identity ───────────────────────

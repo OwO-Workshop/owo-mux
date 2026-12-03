@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bench-runtime-macos.sh: capture live macOS release idle wakeups/sec (visible & occluded),
-# startup-to-first-frame readiness ms, and 10-session flood CPU/energy telemetry for Code Buddy.
+# startup-to-first-frame readiness ms, and 10-session flood CPU/energy telemetry for OwO Mux.
 set -euo pipefail
 
 usage() {
@@ -12,8 +12,8 @@ Usage:
   $0 guide [--bin <path>]
 
 Subcommands:
-  startup   Launch release binary with isolated HOME & socket, measure ms until \`code-buddy health\` reports ok, then quit cleanly
-  idle      Sample CPU%, per-second idle wakeups/sec (delta IDLEW), power score, and RSS for a live Code Buddy PID via \`top -l\`
+  startup   Launch release binary with isolated HOME & socket, measure ms until \`owo-mux health\` reports ok, then quit cleanly
+  idle      Sample CPU%, per-second idle wakeups/sec (delta IDLEW), power score, and RSS for a live OwO Mux PID via \`top -l\`
   flood     Sample CPU%, per-second idle wakeups/sec, and power score during a 10-session flood workload
   guide     Print repeatable commands for visible/occluded idle wakeups, startup latency, and 10-session flood energy capture
 USAGE
@@ -56,29 +56,29 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 SCRIPT_PATH="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
-REPO_ROOT="${CODE_BUDDY_REPO_ROOT:-$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)}"
+REPO_ROOT="${OWO_MUX_REPO_ROOT:-$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)}"
 
 resolve_default_bin() {
-    if [[ -n "${CODE_BUDDY_BIN:-}" ]]; then
-        printf '%s' "${CODE_BUDDY_BIN}"
-    elif [[ -x "${REPO_ROOT}/play-kit/code-buddy" ]]; then
-        printf '%s' "${REPO_ROOT}/play-kit/code-buddy"
-    elif [[ -x "${HOME}/.cargo/bin/code-buddy" ]]; then
-        printf '%s' "${HOME}/.cargo/bin/code-buddy"
+    if [[ -n "${OWO_MUX_BIN:-}" ]]; then
+        printf '%s' "${OWO_MUX_BIN}"
+    elif [[ -x "${REPO_ROOT}/play-kit/owo-mux" ]]; then
+        printf '%s' "${REPO_ROOT}/play-kit/owo-mux"
+    elif [[ -x "${HOME}/.cargo/bin/owo-mux" ]]; then
+        printf '%s' "${HOME}/.cargo/bin/owo-mux"
     else
-        printf '%s' "${REPO_ROOT}/target/release/code-buddy"
+        printf '%s' "${REPO_ROOT}/target/release/owo-mux"
     fi
 }
 
 resolve_tmp_base() {
-    printf '%s' "${CODE_BUDDY_TMPDIR:-${TMPDIR:-/tmp}}"
+    printf '%s' "${OWO_MUX_TMPDIR:-${TMPDIR:-/tmp}}"
 }
 
 sample_top_metrics() {
     local pid="$1"
     local samples="$2"
     local label="$3"
-    local top_bin="${CODE_BUDDY_TOP_BIN:-top}"
+    local top_bin="${OWO_MUX_TOP_BIN:-top}"
 
     if ! [[ "${pid}" =~ ^[0-9]+$ ]] || [[ "${pid}" -le 0 ]]; then
         echo "error: --pid must be a positive integer, got: ${pid}" >&2
@@ -201,7 +201,7 @@ run_startup() {
     done
 
     if [[ ! -x "${bin_path}" ]]; then
-        echo "error: executable code-buddy binary not found: ${bin_path}" >&2
+        echo "error: executable owo-mux binary not found: ${bin_path}" >&2
         exit 1
     fi
     if ! [[ "${timeout_secs}" =~ ^[0-9]+$ ]] || [[ "${timeout_secs}" -le 0 ]]; then
@@ -233,7 +233,7 @@ def handle_signal(signum, _frame):
 signal.signal(signal.SIGINT, handle_signal)
 signal.signal(signal.SIGTERM, handle_signal)
 
-run_dir = tempfile.mkdtemp(prefix="cb-startup.", dir=tmp_base)
+run_dir = tempfile.mkdtemp(prefix="owo-mux-startup.", dir=tmp_base)
 isolated_home = os.path.join(run_dir, "home")
 isolated_config = os.path.join(run_dir, "config")
 os.makedirs(isolated_home, exist_ok=True)
@@ -271,13 +271,13 @@ try:
             ready_ns = time.monotonic_ns()
             break
         if proc.poll() is not None:
-            sys.stderr.write(f"error: code-buddy exited before health became ready (code={proc.returncode})\n")
+            sys.stderr.write(f"error: owo-mux exited before health became ready (code={proc.returncode})\n")
             if os.path.isfile(log_path):
                 with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
                     sys.stderr.write(fh.read())
             raise SystemExit(1)
         if time.monotonic_ns() >= deadline_ns:
-            sys.stderr.write(f"error: timed out after {timeout_secs}s waiting for code-buddy health on {sock_path}\n")
+            sys.stderr.write(f"error: timed out after {timeout_secs}s waiting for owo-mux health on {sock_path}\n")
             raise SystemExit(1)
         time.sleep(0.01)
 
@@ -328,26 +328,26 @@ run_guide() {
     done
 
     cat <<GUIDE
-Code Buddy — macOS Live Runtime Telemetry Capture Guide
+OwO Mux — macOS Live Runtime Telemetry Capture Guide
 =======================================================
 
 1. Startup-to-first-frame / UI-heartbeat readiness (isolated HOME, requires desktop GUI session):
    ./scripts/bench-runtime-macos.sh startup --bin "${bin_path}"
 
 2. Idle wakeups/sec — Visible window (10s unprivileged top delta sample):
-   PID=\$(pgrep -nx code-buddy)
+   PID=\$(pgrep -nx owo-mux)
    ./scripts/bench-runtime-macos.sh idle --pid "\$PID" --label visible --samples 10
 
 3. Idle wakeups/sec — Occluded / Hidden window (press Cmd+H or switch Spaces, wait 2s, then run):
    ./scripts/bench-runtime-macos.sh idle --pid "\$PID" --label occluded --samples 10
 
 4. 10-session flood CPU & Energy baseline:
-   a) Open 10 sessions in Code Buddy (or via \`code-buddy ctl sessions create\`) and run a burst generator in each:
+   a) Open 10 sessions in OwO Mux (or via \`owo-mux ctl sessions create\`) and run a burst generator in each:
       python3 -c 'import sys,time; line="\\x1b[38;2;120;200;255m[build] compiling crate target/release\\x1b[0m\\n"*64; t=time.monotonic()+15; [sys.stdout.write(line) for _ in iter(lambda: time.monotonic()<t, False)]'
    b) Capture unprivileged CPU/wakeups/power score:
       ./scripts/bench-runtime-macos.sh flood --pid "\$PID" --samples 10
    c) Optional privileged Apple Silicon Energy Impact (requires sudo):
-      sudo powermetrics --samplers tasks --show-process-energy -i 1000 -n 10 | grep -E 'Name|code-buddy'
+      sudo powermetrics --samplers tasks --show-process-energy -i 1000 -n 10 | grep -E 'Name|owo-mux'
 GUIDE
 }
 

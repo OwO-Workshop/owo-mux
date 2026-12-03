@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-LABEL="dev.constdecimalserrno.code-buddy.tmux-aqua"
+LABEL="dev.constdecimalserrno.owo-mux.tmux-aqua"
 PLIST_PATH="${HOME}/Library/LaunchAgents/${LABEL}.plist"
 LOG_DIR="${HOME}/Library/Logs"
-TMUX_SESSION="${CODE_BUDDY_TMUX_SESSION:-code-buddy}"
-TMUX_SOCKET="${CODE_BUDDY_TMUX_SOCKET:-}"
-TMUX_BIN="${CODE_BUDDY_TMUX_BIN:-$(command -v tmux || echo /opt/homebrew/bin/tmux)}"
+TMUX_SESSION="${OWO_MUX_TMUX_SESSION:-owo-mux}"
+TMUX_SOCKET="${OWO_MUX_TMUX_SOCKET:-}"
+TMUX_BIN="${OWO_MUX_TMUX_BIN:-$(command -v tmux || echo /opt/homebrew/bin/tmux)}"
 
 usage() {
     cat >&2 <<USAGE
@@ -71,9 +71,9 @@ ${socket_xml}        <string>new-session</string>
     <key>RunAtLoad</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>${escaped_log_dir}/code-buddy-tmux-aqua.out.log</string>
+    <string>${escaped_log_dir}/owo-mux-tmux-aqua.out.log</string>
     <key>StandardErrorPath</key>
-    <string>${escaped_log_dir}/code-buddy-tmux-aqua.err.log</string>
+    <string>${escaped_log_dir}/owo-mux-tmux-aqua.err.log</string>
 </dict>
 </plist>
 PLIST
@@ -97,7 +97,7 @@ uninstall_agent() {
 run_doctor() {
     local ssh_alias="${1:-}"
     local check_dir="${2:-}"
-    local ssh_bin="${CODE_BUDDY_SSH_BIN:-ssh}"
+    local ssh_bin="${OWO_MUX_SSH_BIN:-ssh}"
     if [[ -z "${ssh_alias}" ]]; then
         echo "error: doctor requires an explicit <ssh-alias>" >&2
         usage

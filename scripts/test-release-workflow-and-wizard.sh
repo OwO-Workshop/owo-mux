@@ -2,8 +2,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [[ -n "${CODE_BUDDY_TEST_TMP_ROOT:-}" ]]; then
-    TMP_BASE="${CODE_BUDDY_TEST_TMP_ROOT}"
+if [[ -n "${OWO_MUX_TEST_TMP_ROOT:-}" ]]; then
+    TMP_BASE="${OWO_MUX_TEST_TMP_ROOT}"
 elif [[ -n "${RUNNER_TEMP:-}" ]]; then
     TMP_BASE="${RUNNER_TEMP}"
 elif [[ -n "${TMPDIR:-}" ]]; then
@@ -145,8 +145,8 @@ assert "./scripts/ci.sh check" in all_runs, "missing ./scripts/ci.sh check step"
 assert "./scripts/test-ship-and-update.sh" in all_runs, "missing ./scripts/test-ship-and-update.sh"
 assert "./scripts/test-package-dmg.sh" in all_runs, "missing ./scripts/test-package-dmg.sh"
 assert "./scripts/test-release-workflow-and-wizard.sh" in all_runs, "missing ./scripts/test-release-workflow-and-wizard.sh"
-assert "CODE_BUDDY_TEST_TMP_ROOT" in all_runs or "CODE_BUDDY_TEST_TMP_ROOT" in wf_raw, (
-    "workflow must set CODE_BUDDY_TEST_TMP_ROOT for test-ship-and-update.sh on macos-15"
+assert "OWO_MUX_TEST_TMP_ROOT" in all_runs or "OWO_MUX_TEST_TMP_ROOT" in wf_raw, (
+    "workflow must set OWO_MUX_TEST_TMP_ROOT for test-ship-and-update.sh on macos-15"
 )
 
 # Verify all 6 required signing/notarization secrets are referenced.
@@ -175,11 +175,11 @@ for required_cmd in (
     "chmod 0600",
     "./scripts/package-dmg.sh",
     "--require-signing",
-    "CODE_BUDDY_SIGN_IDENTITY",
+    "OWO_MUX_SIGN_IDENTITY",
     "APPLE_NOTARY_KEY_PATH",
     "APPLE_NOTARY_KEY_ID",
     "APPLE_NOTARY_ISSUER_ID",
-    "CODE_BUDDY_SKIP_FINDER_LAYOUT",
+    "OWO_MUX_SKIP_FINDER_LAYOUT",
 ):
     assert required_cmd in wf_raw, f"workflow missing required token: {required_cmd}"
 
@@ -202,9 +202,9 @@ assert "release_version == github.ref_name" in rel_if, f"release step must verif
 rel_run = rel_step.get("run") or ""
 assert "gh release create" in rel_run, "release step must use gh release create"
 assert "gh release upload" in rel_run and "--clobber" in rel_run, "release step must support idempotent gh release upload --clobber"
-assert "CodeBuddy-" in rel_run and "-arm64.dmg" in rel_run, "release step must attach CodeBuddy-<ver>-arm64.dmg"
+assert "OwOMux-" in rel_run and "-arm64.dmg" in rel_run, "release step must attach OwOMux-<ver>-arm64.dmg"
 assert "SHA256SUMS.txt" in rel_run, "release step must attach SHA256SUMS.txt"
-assert "Code Buddy.app" in rel_run and "Applications" in rel_run, "release notes must include drag-to-Applications install note"
+assert "OwO Mux.app" in rel_run and "Applications" in rel_run, "release notes must include drag-to-Applications install note"
 assert "shasum" in rel_run, "release notes must include checksum verification instructions"
 PY
 
@@ -378,7 +378,7 @@ set -euo pipefail
 printf 'gh %s\n' "\$*" >> "${gh_log}"
 cmd="\${1:-}"
 sub="\${2:-}"
-expected_repo="\${MOCK_EXPECTED_REPO:-constdecimalserrno/code-buddy}"
+expected_repo="\${MOCK_EXPECTED_REPO:-OwO-Workshop/owo-mux}"
 case "\${cmd} \${sub}" in
     "auth status")
         if [[ "\${MOCK_GH_AUTH_FAIL:-0}" == "1" ]]; then
@@ -474,7 +474,7 @@ test_wizard_check_all_present_vs_missing_and_errors_with_mock_gh() {
     local out_all
     out_all="$(
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${dir}/tmp-a" \
+        OWO_MUX_TMPDIR="${dir}/tmp-a" \
         MOCK_GH_SECRETS="${all_six}" \
         MOCK_SIGN_IDENTITY="Developer ID Application: Test (TEAM999)" \
             "${wizard}" --check 2>&1
@@ -490,7 +490,7 @@ test_wizard_check_all_present_vs_missing_and_errors_with_mock_gh() {
     local out_partial status=0
     out_partial="$(
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${dir}/tmp-b" \
+        OWO_MUX_TMPDIR="${dir}/tmp-b" \
         MOCK_GH_SECRETS="MACOS_SIGN_IDENTITY,APPLE_NOTARY_KEY_ID" \
             "${wizard}" --check 2>&1
     )" || status=$?
@@ -506,7 +506,7 @@ test_wizard_check_all_present_vs_missing_and_errors_with_mock_gh() {
     status=0
     out_list_err="$(
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${dir}/tmp-list-err" \
+        OWO_MUX_TMPDIR="${dir}/tmp-list-err" \
         MOCK_GH_SECRET_LIST_FAIL=1 \
             "${wizard}" --check 2>&1
     )" || status=$?
@@ -520,7 +520,7 @@ test_wizard_check_all_present_vs_missing_and_errors_with_mock_gh() {
     status=0
     out_auth="$(
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${dir}/tmp-c" \
+        OWO_MUX_TMPDIR="${dir}/tmp-c" \
         MOCK_GH_AUTH_FAIL=1 \
             "${wizard}" --check 2>&1
     )" || status=$?
@@ -534,7 +534,7 @@ test_wizard_check_all_present_vs_missing_and_errors_with_mock_gh() {
     status=0
     out_repo="$(
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${dir}/tmp-d" \
+        OWO_MUX_TMPDIR="${dir}/tmp-d" \
         MOCK_EXPECTED_REPO="acme/custom-repo" \
         MOCK_GH_REPO_FAIL=1 \
             "${wizard}" --check --repo acme/custom-repo 2>&1
@@ -561,15 +561,15 @@ generate_synthetic_signing_fixtures() {
         -out "${cert_pem}" \
         -days 1 \
         -subj "/CN=${cert_cn}" >/dev/null 2>&1
-    CODE_BUDDY_FIXTURE_PASS="${p12_pass}" openssl pkcs12 -export \
+    OWO_MUX_FIXTURE_PASS="${p12_pass}" openssl pkcs12 -export \
         -out "${p12_out}" \
         -inkey "${key_pem}" \
         -in "${cert_pem}" \
-        -passout env:CODE_BUDDY_FIXTURE_PASS >/dev/null 2>&1
-    CODE_BUDDY_FIXTURE_PASS="${p12_pass}" openssl pkcs12 -export -nokeys \
+        -passout env:OWO_MUX_FIXTURE_PASS >/dev/null 2>&1
+    OWO_MUX_FIXTURE_PASS="${p12_pass}" openssl pkcs12 -export -nokeys \
         -out "${cert_only_p12}" \
         -in "${cert_pem}" \
-        -passout env:CODE_BUDDY_FIXTURE_PASS >/dev/null 2>&1
+        -passout env:OWO_MUX_FIXTURE_PASS >/dev/null 2>&1
 
     # Emit CRLF-terminated .p8 to verify CRLF tolerance.
     openssl ecparam -name prime256v1 -genkey -noout 2>/dev/null \
@@ -623,7 +623,7 @@ test_wizard_dry_run_and_interactive_upload_with_synthetic_keys() {
     dry_out="$(
         cd "${run_cwd}" && \
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${tmp_dry}" \
+        OWO_MUX_TMPDIR="${tmp_dry}" \
         MOCK_SIGN_IDENTITY="" \
             "${wizard}" --dry-run < "${answers}" 2>&1
     )"
@@ -654,7 +654,7 @@ test_wizard_dry_run_and_interactive_upload_with_synthetic_keys() {
     real_out="$(
         cd "${run_cwd2}" && \
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${tmp_real}" \
+        OWO_MUX_TMPDIR="${tmp_real}" \
         MOCK_SIGN_IDENTITY="${cert_cn}" \
             "${wizard}" < "${answers}" 2>&1
     )"
@@ -702,7 +702,7 @@ PY
     local decline_out
     decline_out="$(
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${dir}/tmp-decline" \
+        OWO_MUX_TMPDIR="${dir}/tmp-decline" \
         MOCK_GH_SECRETS="${all_six}" \
         MOCK_SIGN_IDENTITY="${cert_cn}" \
             "${wizard}" < "${decline_answers}" 2>&1
@@ -720,7 +720,7 @@ PY
     local bad_status=0 bad_out
     bad_out="$(
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${tmp_bad}" \
+        OWO_MUX_TMPDIR="${tmp_bad}" \
         MOCK_SIGN_IDENTITY="${cert_cn}" \
             "${wizard}" < "${bad_answers}" 2>&1
     )" || bad_status=$?
@@ -740,7 +740,7 @@ PY
     bad_status=0
     bad_out="$(
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${dir}/tmp-cert-only" \
+        OWO_MUX_TMPDIR="${dir}/tmp-cert-only" \
         MOCK_SIGN_IDENTITY="${cert_cn}" \
             "${wizard}" < "${cert_only_answers}" 2>&1
     )" || bad_status=$?
@@ -757,7 +757,7 @@ PY
     bad_status=0
     bad_out="$(
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${dir}/tmp-bad-p8" \
+        OWO_MUX_TMPDIR="${dir}/tmp-bad-p8" \
         MOCK_GH_SECRETS="MACOS_SIGNING_CERT_P12_BASE64,MACOS_SIGNING_CERT_PASSWORD,MACOS_SIGN_IDENTITY" \
         MOCK_SIGN_IDENTITY="${cert_cn}" \
             "${wizard}" < "${bad_p8_answers}" 2>&1
@@ -773,7 +773,7 @@ PY
     bad_status=0
     bad_out="$(
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${dir}/tmp-bad-issuer" \
+        OWO_MUX_TMPDIR="${dir}/tmp-bad-issuer" \
         MOCK_GH_SECRETS="MACOS_SIGNING_CERT_P12_BASE64,MACOS_SIGNING_CERT_PASSWORD,MACOS_SIGN_IDENTITY" \
         MOCK_SIGN_IDENTITY="${cert_cn}" \
             "${wizard}" < "${bad_issuer_answers}" 2>&1
@@ -787,7 +787,7 @@ PY
     bad_status=0
     bad_out="$(
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${dir}/tmp-set-fail" \
+        OWO_MUX_TMPDIR="${dir}/tmp-set-fail" \
         MOCK_GH_SECRET_SET_FAIL=1 \
         MOCK_SIGN_IDENTITY="${cert_cn}" \
             "${wizard}" < "${answers}" 2>&1
@@ -827,7 +827,7 @@ if [[ "${1:-}" == "--run-single" ]]; then
     exit 0
 fi
 
-TEST_ROOT="$(mktemp -d "${TMP_BASE}/code-buddy-release-tests.XXXXXX")"
+TEST_ROOT="$(mktemp -d "${TMP_BASE}/owo-mux-release-tests.XXXXXX")"
 cleanup() {
     rm -rf "${TEST_ROOT}"
 }

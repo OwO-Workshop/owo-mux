@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
-	<string>dev.constdecimalserrno.code-buddy</string>
+	<string>dev.constdecimalserrno.owo-mux</string>
 	<key>CFBundleName</key>
-	<string>Code Buddy</string>
+	<string>OwO Mux</string>
 	<key>CFBundleDisplayName</key>
-	<string>Code Buddy</string>
+	<string>OwO Mux</string>
 	<key>CFBundleExecutable</key>
-	<string>code-buddy</string>
+	<string>owo-mux</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>

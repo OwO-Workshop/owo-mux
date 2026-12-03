@@ -1,0 +1,1584 @@
+use std::collections::HashSet;
+use std::fmt;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::domain::{Host, HostId};
+use crate::error::CoreError;
+use crate::session_persistence::write_text_file_atomic;
+use crate::tmux_control::{DEFAULT_PAUSE_AFTER_SECS, quote_tmux_arg};
+
+/// Default local Host identifier when `[local]` is omitted from `mux.toml`.
+pub const DEFAULT_LOCAL_HOST_ID: &str = "local";
+/// Default local Host display label when `[local]` is omitted from `mux.toml`.
+pub const DEFAULT_LOCAL_HOST_LABEL: &str = "Local";
+/// Default isolated `tmux -L` socket name for persistent local Sessions (`PROG-051`).
+pub const DEFAULT_LOCAL_TMUX_SOCKET: &str = "owo-mux-local";
+/// Default `tmux` session name for persistent local Sessions (`PROG-051`).
+pub const DEFAULT_LOCAL_TMUX_SESSION: &str = "owo-mux-local";
+/// Default anchor tmux session name created when no pre-existing session is present on a remote Host.
+pub const DEFAULT_TMUX_SESSION_NAME: &str = "owo-mux";
+/// Default OpenSSH `ControlPersist` lifetime in seconds (10 minutes) keeping multiplexed sockets warm.
+pub const DEFAULT_CONTROL_PERSIST_SECS: u64 = 600;
+/// Default OpenSSH `ServerAliveInterval` in seconds to detect silent Wi-Fi/NAT drops cleanly.
+pub const DEFAULT_SERVER_ALIVE_INTERVAL_SECS: u64 = 15;
+/// Default OpenSSH `ServerAliveCountMax` missed keepalives before dropping a half-open socket (~45s).
+pub const DEFAULT_SERVER_ALIVE_COUNT_MAX: u32 = 3;
+/// Default OpenSSH `ConnectTimeout` in seconds so unreachable hosts fail fast instead of stalling ~75s.
+pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// Maximum byte length of an OpenSSH `ControlPath` so `<path>.<16-char-random>\0` fits macOS's 104-byte `sun_path`.
+pub const MAX_CONTROL_PATH_BYTES: usize = 86;
+/// Relative config path under `$XDG_CONFIG_HOME` or `$HOME/.config`.
+const CONFIG_RELATIVE_PATH: &str = "owo/mux.toml";
+/// Legacy 1-release fallback config path under `$XDG_CONFIG_HOME` or `$HOME/.config`.
+const LEGACY_CONFIG_RELATIVE_PATH: &str = "code-buddy/config.toml";
+/// Single deprecation warning emitted to stderr when falling back to legacy `~/.config/code-buddy/config.toml`.
+pub const LEGACY_CONFIG_DEPRECATION_WARNING: &str = "owo-mux: reading legacy ~/.config/code-buddy/config.toml; migrate to ~/.config/owo/mux.toml (removed next release)";
+/// Process-wide guard ensuring the legacy config deprecation warning is logged at most once per run.
+static WARNED_LEGACY_CONFIG: AtomicBool = AtomicBool::new(false);
+/// Default PATH prefix added on remote SSH non-interactive commands so Homebrew binaries resolve cleanly.
+pub const REMOTE_HOMEBREW_PATH_PREFIX: &str = "/opt/homebrew/bin:/usr/local/bin";
+/// FNV-1a 64-bit offset basis for deterministic collision-resistant `ControlPath` filenames.
+const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64-bit prime multiplier.
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Typed configuration and SSH command-building errors (`PROG-069`, `PROG-075`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostConfigError {
+    /// Failed reading the configuration file from disk (excluding `NotFound`).
+    Io { path: String, message: String },
+    /// Syntax error while parsing `mux.toml`.
+    Parse { line: usize, message: String },
+    /// A required field was omitted for a configured Host.
+    MissingRequiredField {
+        host_id: String,
+        field: &'static str,
+    },
+    /// A configured field value failed validation.
+    InvalidField {
+        host_id: String,
+        field: &'static str,
+        reason: String,
+    },
+    /// Two host entries declared the same Host identifier.
+    DuplicateHostId(String),
+    /// A host entry contained an unrecognized key (catches typos loudly per `PROG-075`).
+    UnknownField { host_id: String, field: String },
+}
+
+impl fmt::Display for HostConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, message } => write!(f, "failed to read config {path}: {message}"),
+            Self::Parse { line, message } => {
+                write!(f, "mux.toml parse error on line {line}: {message}")
+            }
+            Self::MissingRequiredField { host_id, field } => {
+                write!(f, "host {host_id:?} is missing required field {field:?}")
+            }
+            Self::InvalidField {
+                host_id,
+                field,
+                reason,
+            } => write!(f, "host {host_id:?} has invalid {field:?}: {reason}"),
+            Self::DuplicateHostId(host_id) => write!(f, "duplicate host id in config: {host_id:?}"),
+            Self::UnknownField { host_id, field } => {
+                write!(f, "host {host_id:?} has unknown config key {field:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HostConfigError {}
+
+impl From<HostConfigError> for CoreError {
+    fn from(value: HostConfigError) -> Self {
+        CoreError::backend("host config", value.to_string())
+    }
+}
+
+/// Configuration for the local Host running OwO Mux (`[local]` in `mux.toml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalHostConfig {
+    /// Stable identifier for the local Host (e.g., `"local"` or `"workstation"`).
+    pub id: HostId,
+    /// Human-readable label shown for the local Host in the Sidebar.
+    pub label: String,
+    /// When `true`, local Sessions run inside an isolated local `tmux -C` server so they survive app restarts.
+    pub persistent_tmux: bool,
+    /// Isolated local `tmux -L <socket>` server name preventing collisions with personal `tmux` servers.
+    pub tmux_socket: String,
+    /// Session name attached or created on the isolated local `tmux` server.
+    pub tmux_session: String,
+}
+
+impl Default for LocalHostConfig {
+    fn default() -> Self {
+        Self {
+            id: HostId::new(DEFAULT_LOCAL_HOST_ID),
+            label: DEFAULT_LOCAL_HOST_LABEL.to_string(),
+            persistent_tmux: true,
+            tmux_socket: DEFAULT_LOCAL_TMUX_SOCKET.to_string(),
+            tmux_session: DEFAULT_LOCAL_TMUX_SESSION.to_string(),
+        }
+    }
+}
+
+impl LocalHostConfig {
+    /// Builds a validated local Host configuration with persistent local `tmux` defaults (`PROG-075`).
+    pub fn new(id: HostId, label: impl Into<String>) -> Result<Self, HostConfigError> {
+        let config = Self {
+            id,
+            label: label.into(),
+            persistent_tmux: true,
+            tmux_socket: DEFAULT_LOCAL_TMUX_SOCKET.to_string(),
+            tmux_session: DEFAULT_LOCAL_TMUX_SESSION.to_string(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Converts this config entry into a local domain `Host`.
+    pub fn to_host(&self) -> Host {
+        Host::local(self.id.clone(), self.label.clone())
+    }
+
+    /// Validates the local Host identifier, label, and persistent `tmux` socket/session names (`PROG-075`).
+    pub fn validate(&self) -> Result<(), HostConfigError> {
+        let host_id = self.id.as_str();
+        validate_host_id(host_id)?;
+        validate_host_label(host_id, &self.label)?;
+        validate_ssh_token(host_id, "tmux_socket", &self.tmux_socket, true)?;
+        if self.tmux_socket == "."
+            || self.tmux_socket == ".."
+            || self.tmux_socket.contains('/')
+            || self.tmux_socket.contains('\\')
+        {
+            return Err(HostConfigError::InvalidField {
+                host_id: host_id.to_string(),
+                field: "tmux_socket",
+                reason: "must be a plain socket name without '/', '\\', '.', or '..'".into(),
+            });
+        }
+        validate_ssh_token(host_id, "tmux_session", &self.tmux_session, true)?;
+        if self.tmux_session.contains(':') || self.tmux_session.contains('.') {
+            return Err(HostConfigError::InvalidField {
+                host_id: host_id.to_string(),
+                field: "tmux_session",
+                reason: "cannot contain ':' or '.' (tmux rewrites them to '_')".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Configuration for a single remote SSH Host reached via `tmux` Control Mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteHostConfig {
+    /// Stable identifier for this remote Host (e.g., `"devbox"`).
+    pub id: HostId,
+    /// Human-readable label shown in the Sidebar and status UI.
+    pub label: String,
+    /// OpenSSH host alias from `~/.ssh/config` (or hostname) passed to `ssh`.
+    pub ssh_alias: String,
+    /// Optional `-L <socket>` server name; `None` attaches to the default `tmux` server so pre-existing sessions are adopted.
+    pub tmux_socket: Option<String>,
+    /// Anchor `tmux` session name created when no pre-existing session exists (or explicitly targeted).
+    pub tmux_session: String,
+    /// When `true`, pre-existing remote `tmux` panes in the attached session are adopted into the Sidebar.
+    pub adopt_existing_sessions: bool,
+    /// OpenSSH `Compression` setting (`false` -> `Compression=no`, optimal on fast LAN/Tailscale).
+    pub compression: bool,
+    /// OpenSSH `ControlPersist` idle lifetime in seconds for the shared multiplexed master connection.
+    pub control_persist_secs: u64,
+    /// OpenSSH `ServerAliveInterval` probe cadence in seconds to detect dead links.
+    pub server_alive_interval_secs: u64,
+    /// OpenSSH `ServerAliveCountMax` missed-probe limit before dropping a dead SSH link.
+    pub server_alive_count_max: u32,
+    /// `tmux` `pause-after` backpressure threshold in seconds for Control Mode flow control.
+    pub pause_after_secs: u32,
+    /// Optional OpenSSH `-L` loopback forwards (for example `1455:localhost:1455` for `codex` OAuth).
+    pub local_forwards: Vec<String>,
+    /// Optional default working directory used when spawning new Sessions on this remote Host.
+    pub default_working_directory: Option<String>,
+    /// Optional absolute remote directory where dropped files/folders are staged before pasting paths.
+    pub drop_staging_dir: Option<String>,
+}
+
+impl RemoteHostConfig {
+    /// Builds a validated remote SSH Host configuration with recommended LAN defaults.
+    pub fn new(
+        id: HostId,
+        label: impl Into<String>,
+        ssh_alias: impl Into<String>,
+    ) -> Result<Self, HostConfigError> {
+        let config = Self {
+            id,
+            label: label.into(),
+            ssh_alias: ssh_alias.into(),
+            tmux_socket: None,
+            tmux_session: DEFAULT_TMUX_SESSION_NAME.to_string(),
+            adopt_existing_sessions: true,
+            compression: false,
+            control_persist_secs: DEFAULT_CONTROL_PERSIST_SECS,
+            server_alive_interval_secs: DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
+            server_alive_count_max: DEFAULT_SERVER_ALIVE_COUNT_MAX,
+            pause_after_secs: DEFAULT_PAUSE_AFTER_SECS,
+            local_forwards: Vec::new(),
+            default_working_directory: None,
+            drop_staging_dir: None,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Converts this config entry into a domain `Host`.
+    pub fn to_host(&self) -> Host {
+        Host::remote_ssh(self.id.clone(), self.label.clone(), self.ssh_alias.clone())
+    }
+
+    /// Validates all required fields and safety constraints before opening any connection (`PROG-075`).
+    pub fn validate(&self) -> Result<(), HostConfigError> {
+        let host_id = self.id.as_str();
+        validate_host_id(host_id)?;
+        validate_host_label(host_id, &self.label)?;
+
+        validate_ssh_token(host_id, "ssh_alias", &self.ssh_alias, true)?;
+        validate_ssh_token(host_id, "tmux_session", &self.tmux_session, false)?;
+
+        if let Some(socket) = &self.tmux_socket {
+            validate_ssh_token(host_id, "tmux_socket", socket, false)?;
+        }
+
+        if self.server_alive_interval_secs == 0 {
+            return Err(HostConfigError::InvalidField {
+                host_id: host_id.to_string(),
+                field: "server_alive_interval_secs",
+                reason: "must be greater than 0".into(),
+            });
+        }
+        if self.server_alive_count_max == 0 {
+            return Err(HostConfigError::InvalidField {
+                host_id: host_id.to_string(),
+                field: "server_alive_count_max",
+                reason: "must be greater than 0".into(),
+            });
+        }
+
+        for forward in &self.local_forwards {
+            validate_ssh_token(host_id, "local_forwards", forward, true)?;
+        }
+
+        if let Some(dir) = &self.default_working_directory
+            && (dir.trim().is_empty() || dir.bytes().any(|byte| byte.is_ascii_control()))
+        {
+            return Err(HostConfigError::InvalidField {
+                host_id: host_id.to_string(),
+                field: "default_working_directory",
+                reason: "must be a non-empty path without control characters".into(),
+            });
+        }
+
+        if let Some(dir) = &self.drop_staging_dir
+            && !is_valid_absolute_remote_dir(dir)
+        {
+            return Err(HostConfigError::InvalidField {
+                host_id: host_id.to_string(),
+                field: "drop_staging_dir",
+                reason: "must be an absolute path starting with '/' without control characters"
+                    .into(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// Top-level OwO Mux user configuration loaded from `~/.config/owo/mux.toml`
+/// (with 1-release fallback to legacy `~/.config/code-buddy/config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OwoMuxConfig {
+    /// Optional explicit `[local]` Host configuration; falls back to `LocalHostConfig::default()` when `None`.
+    pub local: Option<LocalHostConfig>,
+    /// Ordered list of validated remote SSH Hosts configured via `[hosts.<id>]` or `[[hosts]]`.
+    pub hosts: Vec<RemoteHostConfig>,
+}
+
+/// Resolves a relative config file under `$XDG_CONFIG_HOME` or `$HOME/.config` (`RULE-027`).
+fn resolve_config_dir_file(relative_path: &str) -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(PathBuf::from(xdg).join(relative_path));
+    }
+    let home = std::env::var("HOME").ok()?;
+    if home.trim().is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".config").join(relative_path))
+}
+
+/// Logs `LEGACY_CONFIG_DEPRECATION_WARNING` to stderr at most once per process (`RULE-027`).
+pub fn warn_legacy_config_once() {
+    if !WARNED_LEGACY_CONFIG.swap(true, Ordering::Relaxed) {
+        eprintln!("{LEGACY_CONFIG_DEPRECATION_WARNING}");
+    }
+}
+
+/// Result of reading a config file with optional 1-release fallback to the legacy path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedConfigFile {
+    /// Raw UTF-8 TOML source read from the resolved config file.
+    pub content: String,
+    /// `true` when the legacy fallback file was loaded because the canonical path was absent.
+    pub used_legacy: bool,
+}
+
+/// Reads `primary` config first, falling back to `legacy` only when `primary` is `NotFound` (`RULE-027`).
+///
+/// Returns `Ok(Some(LoadedConfigFile))`, `Ok(None)` when neither file exists,
+/// or `Err((path, io_err))` on any non-`NotFound` I/O failure. Never merges both files.
+pub fn read_default_config_with_fallback(
+    primary: &Path,
+    legacy: Option<&Path>,
+) -> Result<Option<LoadedConfigFile>, (PathBuf, std::io::Error)> {
+    match std::fs::read_to_string(primary) {
+        Ok(content) => Ok(Some(LoadedConfigFile {
+            content,
+            used_legacy: false,
+        })),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let Some(legacy_path) = legacy else {
+                return Ok(None);
+            };
+            match std::fs::read_to_string(legacy_path) {
+                Ok(content) => Ok(Some(LoadedConfigFile {
+                    content,
+                    used_legacy: true,
+                })),
+                Err(legacy_err) if legacy_err.kind() == ErrorKind::NotFound => Ok(None),
+                Err(legacy_err) => Err((legacy_path.to_path_buf(), legacy_err)),
+            }
+        }
+        Err(err) => Err((primary.to_path_buf(), err)),
+    }
+}
+
+impl OwoMuxConfig {
+    /// Returns the configured `[local]` Host or the deterministic default fallback when omitted.
+    pub fn resolved_local_host(&self) -> LocalHostConfig {
+        self.local.clone().unwrap_or_default()
+    }
+
+    /// Returns remote Host entries excluding any entry matching the resolved local Host ID
+    /// so a shared `mux.toml` works on both local and remote Hosts without self-SSH errors (`RULE-027`).
+    pub fn effective_remote_hosts(&self) -> Vec<&RemoteHostConfig> {
+        let local_id = self.resolved_local_host().id;
+        self.hosts
+            .iter()
+            .filter(|remote| remote.id != local_id)
+            .collect()
+    }
+
+    /// Resolves the canonical config file path (`$XDG_CONFIG_HOME/owo/mux.toml` or `~/.config/owo/mux.toml`).
+    pub fn default_path() -> Option<PathBuf> {
+        resolve_config_dir_file(CONFIG_RELATIVE_PATH)
+    }
+
+    /// Resolves the legacy 1-release fallback config path (`$XDG_CONFIG_HOME/code-buddy/config.toml` or `~/.config/code-buddy/config.toml`).
+    pub fn legacy_default_path() -> Option<PathBuf> {
+        resolve_config_dir_file(LEGACY_CONFIG_RELATIVE_PATH)
+    }
+
+    /// Loads configuration from `default_path()`, falling back with a single stderr deprecation warning
+    /// to `legacy_default_path()` when the canonical file is absent (`PROG-074`).
+    pub fn load_default() -> Result<Self, HostConfigError> {
+        let Some(primary) = Self::default_path() else {
+            return Ok(Self::default());
+        };
+        let legacy = Self::legacy_default_path();
+        let (config, warning) = Self::load_from_paths(&primary, legacy.as_deref())?;
+        if warning.is_some() {
+            warn_legacy_config_once();
+        }
+        Ok(config)
+    }
+
+    /// Loads configuration from `primary`, falling back to `legacy` when `primary` does not exist
+    /// and returning any deprecation warning message alongside the parsed config (`RULE-027`).
+    pub fn load_from_paths(
+        primary: &Path,
+        legacy: Option<&Path>,
+    ) -> Result<(Self, Option<&'static str>), HostConfigError> {
+        match read_default_config_with_fallback(primary, legacy) {
+            Ok(Some(loaded)) => {
+                let parsed = Self::parse_toml(&loaded.content)?;
+                let warning = loaded
+                    .used_legacy
+                    .then_some(LEGACY_CONFIG_DEPRECATION_WARNING);
+                Ok((parsed, warning))
+            }
+            Ok(None) => Ok((Self::default(), None)),
+            Err((path, err)) => Err(HostConfigError::Io {
+                path: path.display().to_string(),
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    /// Loads and strictly validates configuration from `path`, treating missing files as empty config (`PROG-074`).
+    pub fn load_from_path(path: &Path) -> Result<Self, HostConfigError> {
+        let (config, _) = Self::load_from_paths(path, None)?;
+        Ok(config)
+    }
+
+    /// Parses and validates `[local]`, `[hosts.<id>]`, and `[[hosts]]` tables from `mux.toml`.
+    ///
+    /// Unknown top-level sibling sections (such as `[tickets]` or `[keep_alive]`) are ignored
+    /// so other OwO Mux panels can share `~/.config/owo/mux.toml` cleanly.
+    pub fn parse_toml(source: &str) -> Result<Self, HostConfigError> {
+        let mut local_draft: Option<LocalDraft> = None;
+        let mut drafts: Vec<HostDraft> = Vec::new();
+        let mut section = ParserSection::Root;
+
+        for (index, raw_line) in source.lines().enumerate() {
+            let line_num = index + 1;
+            let stripped = strip_toml_comment(raw_line).trim();
+            if stripped.is_empty() {
+                continue;
+            }
+
+            if let Some(inner) = stripped
+                .strip_prefix("[[")
+                .and_then(|value| value.strip_suffix("]]"))
+            {
+                let header = inner.trim();
+                finish_section(
+                    std::mem::replace(&mut section, ParserSection::Ignored),
+                    &mut local_draft,
+                    &mut drafts,
+                );
+                if header == "hosts" {
+                    section = ParserSection::Host(Box::new(HostDraft::new(None, false)));
+                } else if is_local_table_header(header) {
+                    return Err(HostConfigError::Parse {
+                        line: line_num,
+                        message: "[local] must be a single table, not an array table [[local]]"
+                            .into(),
+                    });
+                }
+                continue;
+            }
+
+            if let Some(inner) = stripped
+                .strip_prefix('[')
+                .and_then(|value| value.strip_suffix(']'))
+            {
+                let header = inner.trim();
+                finish_section(
+                    std::mem::replace(&mut section, ParserSection::Ignored),
+                    &mut local_draft,
+                    &mut drafts,
+                );
+                if is_local_table_header(header) {
+                    if local_draft.is_some() {
+                        return Err(HostConfigError::Parse {
+                            line: line_num,
+                            message: "duplicate [local] section in mux.toml".into(),
+                        });
+                    }
+                    section = ParserSection::Local(LocalDraft::new());
+                } else if let Some(host_id) = header.strip_prefix("hosts.") {
+                    let parsed_id = unquote_or_bare_key(host_id.trim(), line_num)?;
+                    section = ParserSection::Host(Box::new(HostDraft::new(Some(parsed_id), true)));
+                }
+                continue;
+            }
+
+            match &mut section {
+                ParserSection::Local(draft) => {
+                    let (key, value) = parse_key_value(stripped, line_num)?;
+                    draft.apply_field(key, value, line_num)?;
+                }
+                ParserSection::Host(draft) => {
+                    let (key, value) = parse_key_value(stripped, line_num)?;
+                    draft.apply_field(key, value, line_num)?;
+                }
+                ParserSection::Ignored => {}
+                ParserSection::Root => {
+                    return Err(HostConfigError::Parse {
+                        line: line_num,
+                        message: "key-value pair outside any table section".into(),
+                    });
+                }
+            }
+        }
+
+        finish_section(section, &mut local_draft, &mut drafts);
+
+        let local = local_draft.map(LocalDraft::finish).transpose()?;
+
+        let mut seen_ids = HashSet::new();
+        let mut hosts = Vec::with_capacity(drafts.len());
+        for draft in drafts {
+            let host = draft.finish()?;
+            if !seen_ids.insert(host.id.as_str().to_string()) {
+                return Err(HostConfigError::DuplicateHostId(host.id.to_string()));
+            }
+            hosts.push(host);
+        }
+
+        Ok(Self { local, hosts })
+    }
+}
+
+/// Computes a short, collision-resistant per-user OpenSSH `ControlPath` under `/tmp/owo-mux-ssh-<user>/`.
+///
+/// Hashes both `host.id` and `host.ssh_alias` so distinct hosts (`dev.1` vs `dev1`) or edited
+/// aliases never multiplex onto the wrong `ControlPersist` socket, while staying well under macOS's
+/// 104-byte `sun_path` ceiling (`<= 57 <= MAX_CONTROL_PATH_BYTES` even for long usernames).
+pub fn default_control_socket_path(host: &RemoteHostConfig) -> PathBuf {
+    let raw_user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+    control_socket_path_for_user(host, &raw_user)
+}
+
+/// Computes the deterministic OpenSSH `ControlPath` for `host` and `raw_user` under `/tmp/owo-mux-ssh-<tag>/` (`RULE-027`).
+pub fn control_socket_path_for_user(host: &RemoteHostConfig, raw_user: &str) -> PathBuf {
+    let user_tag = sanitize_user_socket_tag(raw_user);
+    let hash = fnv1a_64_pair(host.id.as_str(), &host.ssh_alias);
+    PathBuf::from(format!("/tmp/owo-mux-ssh-{user_tag}/s-{hash:016x}.sock"))
+}
+
+/// Builds the remote shell command launching `tmux -C` over non-PTY `ssh -T` with Homebrew on `PATH`.
+///
+/// Uses single `-C` (not `-CC`) because `tmux -CC` calls `tcgetattr(STDIN_FILENO)` and fails over
+/// non-PTY pipes; `ssh -T` already disables remote TTY echo and login banners.
+///
+/// When `adopt_existing_sessions` is enabled on the default `tmux` server and default session name,
+/// attaches directly to any pre-existing `tmux` session so its panes stream live `%output`; otherwise
+/// attaches or creates `host.tmux_session`.
+pub fn build_remote_tmux_command(host: &RemoteHostConfig) -> Result<String, HostConfigError> {
+    host.validate()?;
+    let socket_flag = match &host.tmux_socket {
+        Some(socket) => format!(" -L {}", quote_tmux_arg(socket)),
+        None => String::new(),
+    };
+    let quoted_session = quote_tmux_arg(&host.tmux_session);
+
+    if host.adopt_existing_sessions
+        && host.tmux_socket.is_none()
+        && host.tmux_session == DEFAULT_TMUX_SESSION_NAME
+    {
+        return Ok(format!(
+            "export PATH=\"{REMOTE_HOMEBREW_PATH_PREFIX}:$PATH\"; if tmux has-session 2>/dev/null; then exec tmux -C attach-session; else exec tmux -C new-session -s {quoted_session}; fi"
+        ));
+    }
+
+    Ok(format!(
+        "export PATH=\"{REMOTE_HOMEBREW_PATH_PREFIX}:$PATH\"; exec tmux{socket_flag} -C new-session -A -s {quoted_session}"
+    ))
+}
+
+/// Builds the exact OpenSSH argument list for `ControlMaster`/`ControlPersist` non-PTY transport.
+pub fn build_ssh_control_args(
+    host: &RemoteHostConfig,
+    control_path: &str,
+    remote_command: &str,
+) -> Result<Vec<String>, HostConfigError> {
+    host.validate()?;
+    if control_path.trim().is_empty()
+        || control_path.len() > MAX_CONTROL_PATH_BYTES
+        || control_path
+            .bytes()
+            .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r')
+    {
+        return Err(HostConfigError::InvalidField {
+            host_id: host.id.to_string(),
+            field: "control_path",
+            reason: format!(
+                "must be non-empty, <= {MAX_CONTROL_PATH_BYTES} bytes, and free of control characters"
+            ),
+        });
+    }
+
+    let compression_value = if host.compression { "yes" } else { "no" };
+    let persist_value = if host.control_persist_secs == 0 {
+        "no".to_string()
+    } else {
+        host.control_persist_secs.to_string()
+    };
+
+    let mut args = vec![
+        "-T".to_string(),
+        "-o".to_string(),
+        "ControlMaster=auto".to_string(),
+        "-o".to_string(),
+        format!("ControlPath={control_path}"),
+        "-o".to_string(),
+        format!("ControlPersist={persist_value}"),
+        "-o".to_string(),
+        format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
+        "-o".to_string(),
+        format!("ServerAliveInterval={}", host.server_alive_interval_secs),
+        "-o".to_string(),
+        format!("ServerAliveCountMax={}", host.server_alive_count_max),
+        "-o".to_string(),
+        format!("Compression={compression_value}"),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+    ];
+
+    // Omit `ExitOnForwardFailure=yes` because an already-live `ControlPersist` master holds the
+    // forwarded port; reconnects reusing the master must not fail on `Address already in use`.
+    for forward in &host.local_forwards {
+        args.push("-L".to_string());
+        args.push(forward.clone());
+    }
+
+    args.push("--".to_string());
+    args.push(host.ssh_alias.clone());
+    args.push(remote_command.to_string());
+    Ok(args)
+}
+
+/// Returns `true` when `dir` is an absolute POSIX path starting with `'/'` and free of ASCII control characters (`RULE-027`).
+pub fn is_valid_absolute_remote_dir(dir: &str) -> bool {
+    dir.starts_with('/') && !dir.bytes().any(|byte| byte.is_ascii_control())
+}
+
+/// Builds non-interactive OpenSSH arguments for running a single remote command over a warm `ControlPersist` socket (`RULE-027`).
+///
+/// Uses `ControlMaster=no` with the Host's `ControlPath` when `remote_host_config` is present so
+/// auxiliary commands reuse an existing master without usurping mastership or colliding on `-L` forwards.
+pub fn build_ssh_multiplexed_command_args(
+    ssh_alias: &str,
+    remote_host_config: Option<&RemoteHostConfig>,
+    remote_command: &str,
+) -> Vec<String> {
+    let (alive_interval, alive_count) = match remote_host_config {
+        Some(config) => (
+            config.server_alive_interval_secs,
+            config.server_alive_count_max,
+        ),
+        None => (
+            DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
+            DEFAULT_SERVER_ALIVE_COUNT_MAX,
+        ),
+    };
+    let mut args = vec![
+        "-T".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
+        "-o".to_string(),
+        format!("ServerAliveInterval={alive_interval}"),
+        "-o".to_string(),
+        format!("ServerAliveCountMax={alive_count}"),
+    ];
+
+    if let Some(config) = remote_host_config {
+        let control_path = default_control_socket_path(config)
+            .to_string_lossy()
+            .into_owned();
+        let compression_value = if config.compression { "yes" } else { "no" };
+        args.extend([
+            "-o".to_string(),
+            "ControlMaster=no".to_string(),
+            "-o".to_string(),
+            format!("ControlPath={control_path}"),
+            "-o".to_string(),
+            format!("Compression={compression_value}"),
+        ]);
+    }
+
+    args.push("--".to_string());
+    args.push(ssh_alias.to_string());
+    args.push(remote_command.to_string());
+    args
+}
+
+/// Active TOML table state tracked while parsing `mux.toml` for remote `[[hosts]]` / `[hosts.<id>]` entries.
+enum ParserSection {
+    /// Top-level keys outside any table header.
+    Root,
+    /// Currently accumulating fields for the optional `[local]` Host table.
+    Local(LocalDraft),
+    /// Currently accumulating fields for one remote Host table.
+    Host(Box<HostDraft>),
+    /// Foreign table belonging to another feature (`[tickets]`, `[mcp]`, etc.), skipped cleanly.
+    Ignored,
+}
+
+/// Returns `true` when `header` names the `[local]` TOML table (unquoted or single/double-quoted).
+fn is_local_table_header(header: &str) -> bool {
+    matches!(header, "local" | "\"local\"" | "'local'")
+}
+
+/// Splits a trimmed TOML `key = value` line on its first `=`, returning `HostConfigError::Parse` if `=` is absent.
+fn parse_key_value(line: &str, line_num: usize) -> Result<(&str, &str), HostConfigError> {
+    let (raw_key, raw_value) = line.split_once('=').ok_or_else(|| HostConfigError::Parse {
+        line: line_num,
+        message: format!("expected 'key = value', got {line:?}"),
+    })?;
+    Ok((raw_key.trim(), raw_value.trim()))
+}
+
+/// Commits the completed `ParserSection` draft into `local_draft` or `drafts` when entering the next table or EOF.
+fn finish_section(
+    section: ParserSection,
+    local_draft: &mut Option<LocalDraft>,
+    drafts: &mut Vec<HostDraft>,
+) {
+    match section {
+        ParserSection::Local(finished) => *local_draft = Some(finished),
+        ParserSection::Host(finished) => drafts.push(*finished),
+        ParserSection::Root | ParserSection::Ignored => {}
+    }
+}
+
+/// Mutable builder accumulating fields for `[local]` before constructing a validated `LocalHostConfig`.
+#[derive(Debug)]
+struct LocalDraft {
+    /// Keys already seen in this `[local]` table, used to reject duplicates.
+    seen_keys: HashSet<String>,
+    /// Optional parsed `id` string before defaulting.
+    id: Option<String>,
+    /// Optional parsed `label` string before defaulting.
+    label: Option<String>,
+    persistent_tmux: Option<bool>,
+    tmux_socket: Option<String>,
+    tmux_session: Option<String>,
+}
+
+impl LocalDraft {
+    /// Initializes an empty `LocalDraft` with no seen keys or parsed fields.
+    fn new() -> Self {
+        Self {
+            seen_keys: HashSet::new(),
+            id: None,
+            label: None,
+            persistent_tmux: None,
+            tmux_socket: None,
+            tmux_session: None,
+        }
+    }
+
+    /// Parses and records one `[local]` key-value entry, failing on duplicate keys or unknown fields.
+    fn apply_field(&mut self, key: &str, value: &str, line: usize) -> Result<(), HostConfigError> {
+        if !self.seen_keys.insert(key.to_string()) {
+            return Err(HostConfigError::Parse {
+                line,
+                message: format!("duplicate key {key:?} in [local] section"),
+            });
+        }
+        match key {
+            "id" => self.id = Some(parse_toml_string(value, line)?),
+            "label" => self.label = Some(parse_toml_string(value, line)?),
+            "persistent_tmux" => self.persistent_tmux = Some(parse_toml_bool(value, line)?),
+            "tmux_socket" => self.tmux_socket = Some(parse_toml_string(value, line)?),
+            "tmux_session" => self.tmux_session = Some(parse_toml_string(value, line)?),
+            other => {
+                return Err(HostConfigError::UnknownField {
+                    host_id: "local".into(),
+                    field: other.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalizes `LocalDraft` into a validated `LocalHostConfig`, applying deterministic defaults for omitted fields.
+    fn finish(self) -> Result<LocalHostConfig, HostConfigError> {
+        let (id, label) = match (self.id, self.label) {
+            (Some(id), Some(label)) => (id, label),
+            (Some(id), None) => {
+                let label = id.clone();
+                (id, label)
+            }
+            (None, Some(label)) => (DEFAULT_LOCAL_HOST_ID.to_string(), label),
+            (None, None) => (
+                DEFAULT_LOCAL_HOST_ID.to_string(),
+                DEFAULT_LOCAL_HOST_LABEL.to_string(),
+            ),
+        };
+        let config = LocalHostConfig {
+            id: HostId::new(id),
+            label,
+            persistent_tmux: self.persistent_tmux.unwrap_or(true),
+            tmux_socket: self
+                .tmux_socket
+                .unwrap_or_else(|| DEFAULT_LOCAL_TMUX_SOCKET.to_string()),
+            tmux_session: self
+                .tmux_session
+                .unwrap_or_else(|| DEFAULT_LOCAL_TMUX_SESSION.to_string()),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+/// Mutable builder accumulating fields for one remote SSH Host entry before `RemoteHostConfig::validate`.
+#[derive(Debug)]
+struct HostDraft {
+    /// Parsed Host identifier from `[hosts.<id>]` or an explicit `id = ...` field.
+    id: Option<String>,
+    /// Whether `id` came from the `[hosts.<id>]` table header (disallowing a conflicting `id =` key).
+    id_from_table_header: bool,
+    /// Keys already seen in this table, used to reject duplicate entries.
+    seen_keys: HashSet<String>,
+    /// Optional parsed display label; defaults to `id` if omitted.
+    label: Option<String>,
+    /// Optional parsed OpenSSH alias; defaults to `id` if omitted.
+    ssh_alias: Option<String>,
+    /// Optional parsed `tmux` socket name (`-L`).
+    tmux_socket: Option<String>,
+    /// Optional parsed anchor `tmux` session name.
+    tmux_session: Option<String>,
+    /// Optional parsed `adopt_existing_sessions` override.
+    adopt_existing_sessions: Option<bool>,
+    /// Optional parsed OpenSSH `Compression` override.
+    compression: Option<bool>,
+    /// Optional parsed `ControlPersist` seconds override.
+    control_persist_secs: Option<u64>,
+    /// Optional parsed `ServerAliveInterval` seconds override.
+    server_alive_interval_secs: Option<u64>,
+    /// Optional parsed `ServerAliveCountMax` override.
+    server_alive_count_max: Option<u32>,
+    /// Optional parsed `tmux` `pause-after` seconds override.
+    pause_after_secs: Option<u32>,
+    /// Parsed OpenSSH `-L` local port-forwarding specs.
+    local_forwards: Vec<String>,
+    /// Optional parsed default remote working directory.
+    default_working_directory: Option<String>,
+    /// Optional parsed absolute remote directory override for Finder file drops.
+    drop_staging_dir: Option<String>,
+}
+
+impl HostDraft {
+    /// Initializes an empty `HostDraft`, optionally pre-populated with an id parsed from `[hosts.<id>]`.
+    fn new(id: Option<String>, id_from_table_header: bool) -> Self {
+        Self {
+            id,
+            id_from_table_header,
+            seen_keys: HashSet::new(),
+            label: None,
+            ssh_alias: None,
+            tmux_socket: None,
+            tmux_session: None,
+            adopt_existing_sessions: None,
+            compression: None,
+            control_persist_secs: None,
+            server_alive_interval_secs: None,
+            server_alive_count_max: None,
+            pause_after_secs: None,
+            local_forwards: Vec::new(),
+            default_working_directory: None,
+            drop_staging_dir: None,
+        }
+    }
+
+    /// Returns the draft's configured host id or `"<unnamed>"` for error diagnostics.
+    fn host_id_hint(&self) -> String {
+        self.id.clone().unwrap_or_else(|| "<unnamed>".to_string())
+    }
+
+    /// Parses and records one `key = value` entry on this draft, rejecting duplicate or unknown keys.
+    fn apply_field(&mut self, key: &str, value: &str, line: usize) -> Result<(), HostConfigError> {
+        if !self.seen_keys.insert(key.to_string()) {
+            return Err(HostConfigError::Parse {
+                line,
+                message: format!("duplicate key {key:?} in host section"),
+            });
+        }
+
+        match key {
+            "id" => {
+                if self.id_from_table_header {
+                    return Err(HostConfigError::Parse {
+                        line,
+                        message: "cannot override table header id inside [hosts.<id>]".into(),
+                    });
+                }
+                self.id = Some(parse_toml_string(value, line)?);
+            }
+            "label" => self.label = Some(parse_toml_string(value, line)?),
+            "ssh_alias" => self.ssh_alias = Some(parse_toml_string(value, line)?),
+            "tmux_socket" => self.tmux_socket = Some(parse_toml_string(value, line)?),
+            "tmux_session" => self.tmux_session = Some(parse_toml_string(value, line)?),
+            "adopt_existing_sessions" => {
+                self.adopt_existing_sessions = Some(parse_toml_bool(value, line)?)
+            }
+            "compression" => self.compression = Some(parse_toml_bool(value, line)?),
+            "control_persist_secs" => {
+                self.control_persist_secs = Some(parse_toml_uint(value, line)?)
+            }
+            "server_alive_interval_secs" => {
+                self.server_alive_interval_secs = Some(parse_toml_uint(value, line)?)
+            }
+            "server_alive_count_max" => {
+                self.server_alive_count_max = Some(parse_toml_uint(value, line)?)
+            }
+            "pause_after_secs" => self.pause_after_secs = Some(parse_toml_uint(value, line)?),
+            "local_forwards" => self.local_forwards = parse_toml_string_array(value, line)?,
+            "default_working_directory" => {
+                self.default_working_directory = Some(parse_toml_string(value, line)?)
+            }
+            "drop_staging_dir" => self.drop_staging_dir = Some(parse_toml_string(value, line)?),
+            other => {
+                return Err(HostConfigError::UnknownField {
+                    host_id: self.host_id_hint(),
+                    field: other.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalizes defaults and validates the completed `RemoteHostConfig`, failing if `id` or `ssh_alias` is missing.
+    fn finish(self) -> Result<RemoteHostConfig, HostConfigError> {
+        let host_id = self
+            .id
+            .ok_or_else(|| HostConfigError::MissingRequiredField {
+                host_id: "<unnamed>".to_string(),
+                field: "id",
+            })?;
+        let ssh_alias = self
+            .ssh_alias
+            .ok_or_else(|| HostConfigError::MissingRequiredField {
+                host_id: host_id.clone(),
+                field: "ssh_alias",
+            })?;
+        let label = self.label.unwrap_or_else(|| host_id.clone());
+
+        let config = RemoteHostConfig {
+            id: HostId::new(host_id),
+            label,
+            ssh_alias,
+            tmux_socket: self.tmux_socket,
+            tmux_session: self
+                .tmux_session
+                .unwrap_or_else(|| DEFAULT_TMUX_SESSION_NAME.to_string()),
+            adopt_existing_sessions: self.adopt_existing_sessions.unwrap_or(true),
+            compression: self.compression.unwrap_or(false),
+            control_persist_secs: self
+                .control_persist_secs
+                .unwrap_or(DEFAULT_CONTROL_PERSIST_SECS),
+            server_alive_interval_secs: self
+                .server_alive_interval_secs
+                .unwrap_or(DEFAULT_SERVER_ALIVE_INTERVAL_SECS),
+            server_alive_count_max: self
+                .server_alive_count_max
+                .unwrap_or(DEFAULT_SERVER_ALIVE_COUNT_MAX),
+            pause_after_secs: self.pause_after_secs.unwrap_or(DEFAULT_PAUSE_AFTER_SECS),
+            local_forwards: self.local_forwards,
+            default_working_directory: self.default_working_directory,
+            drop_staging_dir: self.drop_staging_dir,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+/// Returns a sanitized <=16-char ASCII tag from `raw` (defaulting to `"user"`) to namespace OpenSSH control sockets.
+fn sanitize_user_socket_tag(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .take(16)
+        .collect();
+    if sanitized.is_empty() {
+        "user".to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over `(first, NUL, second)` for short collision-resistant socket filenames.
+fn fnv1a_64_pair(first: &str, second: &str) -> u64 {
+    let mut hash = FNV1A_64_OFFSET_BASIS;
+    for byte in first
+        .as_bytes()
+        .iter()
+        .chain(std::iter::once(&0_u8))
+        .chain(second.as_bytes().iter())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    hash
+}
+
+/// Validates that `host_id` is non-empty, not `.` or `..`, does not start with `'-'`, and contains only ASCII `[A-Za-z0-9._-]`.
+fn validate_host_id(host_id: &str) -> Result<(), HostConfigError> {
+    if host_id.trim().is_empty()
+        || host_id == "."
+        || host_id == ".."
+        || host_id.starts_with('-')
+        || !host_id.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
+        })
+    {
+        return Err(HostConfigError::InvalidField {
+            host_id: host_id.to_string(),
+            field: "id",
+            reason:
+                "must start with an ASCII letter, digit, '_', or '.' (not '.'/'..') and contain only ASCII letters, digits, '-', '_', or '.'"
+                    .into(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates that `label` is non-blank and contains no ASCII control characters.
+fn validate_host_label(host_id: &str, label: &str) -> Result<(), HostConfigError> {
+    if label.trim().is_empty() || label.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(HostConfigError::InvalidField {
+            host_id: host_id.to_string(),
+            field: "label",
+            reason: "must be non-empty and free of control characters".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates that an SSH argument token is non-empty, free of whitespace/control chars, and optionally not starting with `'-'`.
+fn validate_ssh_token(
+    host_id: &str,
+    field: &'static str,
+    value: &str,
+    reject_leading_dash: bool,
+) -> Result<(), HostConfigError> {
+    if value.is_empty() {
+        return Err(HostConfigError::InvalidField {
+            host_id: host_id.to_string(),
+            field,
+            reason: "cannot be empty".into(),
+        });
+    }
+    if reject_leading_dash && value.starts_with('-') {
+        return Err(HostConfigError::InvalidField {
+            host_id: host_id.to_string(),
+            field,
+            reason: "cannot start with '-'".into(),
+        });
+    }
+    if value
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err(HostConfigError::InvalidField {
+            host_id: host_id.to_string(),
+            field,
+            reason: "cannot contain whitespace or control characters".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Returns the prefix of `line` before the first unquoted `#` comment delimiter.
+pub(crate) fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Parses a bare (`[A-Za-z0-9_-]+`) or quoted TOML table key, failing with `HostConfigError::Parse` on invalid syntax.
+fn unquote_or_bare_key(raw: &str, line: usize) -> Result<String, HostConfigError> {
+    if raw.starts_with('"') || raw.starts_with('\'') {
+        parse_toml_string(raw, line)
+    } else if is_bare_toml_key(raw) {
+        Ok(raw.to_string())
+    } else {
+        Err(HostConfigError::Parse {
+            line,
+            message: format!("invalid table key {raw:?}"),
+        })
+    }
+}
+
+/// Parses a single-quoted literal or double-quoted escaped TOML string value.
+pub(crate) fn parse_toml_string(raw: &str, line: usize) -> Result<String, HostConfigError> {
+    if let Some(inner) = raw
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+    {
+        if inner.contains('\'') {
+            return Err(HostConfigError::Parse {
+                line,
+                message: format!("unexpected single quote inside literal string {raw:?}"),
+            });
+        }
+        return Ok(inner.to_string());
+    }
+    let Some(inner) = raw
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
+        return Err(HostConfigError::Parse {
+            line,
+            message: format!("expected quoted string, got {raw:?}"),
+        });
+    };
+
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            return Err(HostConfigError::Parse {
+                line,
+                message: format!("unescaped quote inside double-quoted string {raw:?}"),
+            });
+        }
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            other => {
+                return Err(HostConfigError::Parse {
+                    line,
+                    message: format!("unsupported escape sequence \\{other:?}"),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parses a strict TOML boolean literal (`"true"` or `"false"`).
+fn parse_toml_bool(raw: &str, line: usize) -> Result<bool, HostConfigError> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(HostConfigError::Parse {
+            line,
+            message: format!("expected boolean true/false, got {raw:?}"),
+        }),
+    }
+}
+
+/// Parses an underscore-tolerant TOML unsigned integer into `T`.
+fn parse_toml_uint<T: FromStr>(raw: &str, line: usize) -> Result<T, HostConfigError> {
+    let cleaned = raw.replace('_', "");
+    cleaned.parse::<T>().map_err(|_| HostConfigError::Parse {
+        line,
+        message: format!("expected unsigned integer, got {raw:?}"),
+    })
+}
+
+/// Parses a single-line TOML string array `["a", "b"]` into a `Vec<String>`.
+fn parse_toml_string_array(raw: &str, line: usize) -> Result<Vec<String>, HostConfigError> {
+    let Some(inner) = raw
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    else {
+        return Err(HostConfigError::Parse {
+            line,
+            message: format!("expected string array '[...]', got {raw:?}"),
+        });
+    };
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    for (idx, ch) in trimmed.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            ',' if !in_double && !in_single => {
+                let piece = trimmed[start..idx].trim();
+                if piece.is_empty() {
+                    return Err(HostConfigError::Parse {
+                        line,
+                        message: "empty array element before ','".into(),
+                    });
+                }
+                items.push(parse_toml_string(piece, line)?);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = trimmed[start..].trim();
+    if !tail.is_empty() {
+        items.push(parse_toml_string(tail, line)?);
+    }
+    Ok(items)
+}
+
+/// Returns `true` when `key` can be serialized as an unquoted bare TOML table key (`[A-Za-z0-9_-]+`).
+fn is_bare_toml_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Formats `value` as a double-quoted TOML string literal with standard escape sequences.
+fn format_toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Formats the `[hosts.<id>]` TOML table header, quoting `host_id` when it is not a bare key.
+fn format_host_table_header(host_id: &str) -> String {
+    if is_bare_toml_key(host_id) {
+        format!("[hosts.{host_id}]")
+    } else {
+        format!("[hosts.{}]", format_toml_string(host_id))
+    }
+}
+
+/// Formats a validated `RemoteHostConfig` as a minimal `[hosts.<id>]` TOML table block.
+fn format_remote_host_toml_section(host: &RemoteHostConfig) -> String {
+    let mut lines = Vec::new();
+    lines.push(format_host_table_header(host.id.as_str()));
+    lines.push(format!("label = {}", format_toml_string(&host.label)));
+    lines.push(format!(
+        "ssh_alias = {}",
+        format_toml_string(&host.ssh_alias)
+    ));
+    if let Some(socket) = &host.tmux_socket {
+        lines.push(format!("tmux_socket = {}", format_toml_string(socket)));
+    }
+    if host.tmux_session != DEFAULT_TMUX_SESSION_NAME {
+        lines.push(format!(
+            "tmux_session = {}",
+            format_toml_string(&host.tmux_session)
+        ));
+    }
+    if !host.adopt_existing_sessions {
+        lines.push("adopt_existing_sessions = false".to_string());
+    }
+    if host.compression {
+        lines.push("compression = true".to_string());
+    }
+    if host.control_persist_secs != DEFAULT_CONTROL_PERSIST_SECS {
+        lines.push(format!(
+            "control_persist_secs = {}",
+            host.control_persist_secs
+        ));
+    }
+    if host.server_alive_interval_secs != DEFAULT_SERVER_ALIVE_INTERVAL_SECS {
+        lines.push(format!(
+            "server_alive_interval_secs = {}",
+            host.server_alive_interval_secs
+        ));
+    }
+    if host.server_alive_count_max != DEFAULT_SERVER_ALIVE_COUNT_MAX {
+        lines.push(format!(
+            "server_alive_count_max = {}",
+            host.server_alive_count_max
+        ));
+    }
+    if host.pause_after_secs != DEFAULT_PAUSE_AFTER_SECS {
+        lines.push(format!("pause_after_secs = {}", host.pause_after_secs));
+    }
+    if !host.local_forwards.is_empty() {
+        let formatted_items: Vec<String> = host
+            .local_forwards
+            .iter()
+            .map(|item| format_toml_string(item))
+            .collect();
+        lines.push(format!("local_forwards = [{}]", formatted_items.join(", ")));
+    }
+    if let Some(dir) = &host.default_working_directory {
+        lines.push(format!(
+            "default_working_directory = {}",
+            format_toml_string(dir)
+        ));
+    }
+    if let Some(dir) = &host.drop_staging_dir {
+        lines.push(format!("drop_staging_dir = {}", format_toml_string(dir)));
+    }
+    lines.join("\n")
+}
+
+/// Appends a validated `[hosts.<id>]` section to `source` while preserving all existing TOML sections verbatim (`PROG-064`, `PROG-075`).
+///
+/// Fails without mutating when `host` is invalid, `source` is malformed TOML, `host.id` matches
+/// the resolved `[local]` Host ID, or `host.id` already exists in `source`.
+pub fn add_remote_host_to_toml(
+    source: &str,
+    host: &RemoteHostConfig,
+) -> Result<String, HostConfigError> {
+    host.validate()?;
+    let existing = OwoMuxConfig::parse_toml(source)?;
+    if existing.resolved_local_host().id == host.id {
+        return Err(HostConfigError::InvalidField {
+            host_id: host.id.to_string(),
+            field: "id",
+            reason: "cannot match the local host id".into(),
+        });
+    }
+    if existing.hosts.iter().any(|entry| entry.id == host.id) {
+        return Err(HostConfigError::DuplicateHostId(host.id.to_string()));
+    }
+
+    let section = format_remote_host_toml_section(host);
+    let updated = if source.trim().is_empty() {
+        format!("{section}\n")
+    } else {
+        let trimmed_end = source.trim_end_matches(['\n', '\r']);
+        format!("{trimmed_end}\n\n{section}\n")
+    };
+    OwoMuxConfig::parse_toml(&updated)?;
+    Ok(updated)
+}
+
+/// Logical TOML section slice tracked while surgically removing one remote Host entry.
+enum TomlSectionKind {
+    /// Preamble or non-host section preserved verbatim.
+    Other,
+    /// Named `[hosts.<id>]` table with its parsed Host identifier.
+    NamedHost(String),
+    /// Array-of-tables `[[hosts]]` block whose `id = ...` key is resolved from its body.
+    ArrayHost(Option<String>),
+}
+
+/// Removes the `[hosts.<id>]` or `[[hosts]]` table matching `host_id` from `source`, preserving all other sections verbatim.
+///
+/// Returns `(updated_toml, true)` when an entry was removed, or `(source, false)` when `host_id` was absent.
+/// Fails without mutating if `source` is malformed TOML (`PROG-064`).
+pub fn remove_remote_host_from_toml(
+    source: &str,
+    host_id: &HostId,
+) -> Result<(String, bool), HostConfigError> {
+    let existing = OwoMuxConfig::parse_toml(source)?;
+    if !existing.hosts.iter().any(|entry| &entry.id == host_id) {
+        return Ok((source.to_string(), false));
+    }
+
+    let mut sections: Vec<(TomlSectionKind, Vec<&str>)> = Vec::new();
+    let mut current_kind = TomlSectionKind::Other;
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    for (index, raw_line) in source.lines().enumerate() {
+        let line_num = index + 1;
+        let stripped = strip_toml_comment(raw_line).trim();
+        if let Some(inner) = stripped
+            .strip_prefix("[[")
+            .and_then(|value| value.strip_suffix("]]"))
+        {
+            if !current_lines.is_empty() {
+                sections.push((current_kind, current_lines));
+                current_lines = Vec::new();
+            }
+            let header = inner.trim();
+            current_kind = if header == "hosts" {
+                TomlSectionKind::ArrayHost(None)
+            } else {
+                TomlSectionKind::Other
+            };
+            current_lines.push(raw_line);
+            continue;
+        }
+        if let Some(inner) = stripped
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+        {
+            if !current_lines.is_empty() {
+                sections.push((current_kind, current_lines));
+                current_lines = Vec::new();
+            }
+            let header = inner.trim();
+            current_kind = if let Some(raw_id) = header.strip_prefix("hosts.") {
+                TomlSectionKind::NamedHost(unquote_or_bare_key(raw_id.trim(), line_num)?)
+            } else {
+                TomlSectionKind::Other
+            };
+            current_lines.push(raw_line);
+            continue;
+        }
+
+        if let TomlSectionKind::ArrayHost(ref mut resolved_id) = current_kind
+            && !stripped.is_empty()
+            && let Ok((key, value)) = parse_key_value(stripped, line_num)
+            && key == "id"
+        {
+            *resolved_id = Some(parse_toml_string(value, line_num)?);
+        }
+        current_lines.push(raw_line);
+    }
+    if !current_lines.is_empty() {
+        sections.push((current_kind, current_lines));
+    }
+
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut removed = false;
+    for (kind, lines) in sections {
+        let is_target = match kind {
+            TomlSectionKind::NamedHost(id) => id == host_id.as_str(),
+            TomlSectionKind::ArrayHost(Some(id)) => id == host_id.as_str(),
+            TomlSectionKind::ArrayHost(None) | TomlSectionKind::Other => false,
+        };
+        if is_target {
+            removed = true;
+            let preserved_header = trailing_section_header_comments(&lines);
+            if !preserved_header.is_empty() {
+                if !kept_lines.is_empty()
+                    && kept_lines
+                        .last()
+                        .is_some_and(|line| !line.trim().is_empty())
+                {
+                    kept_lines.push("");
+                }
+                kept_lines.extend_from_slice(preserved_header);
+            }
+            continue;
+        }
+        kept_lines.extend(lines);
+    }
+
+    while kept_lines
+        .first()
+        .is_some_and(|line| line.trim().is_empty())
+    {
+        kept_lines.remove(0);
+    }
+    while kept_lines.last().is_some_and(|line| line.trim().is_empty()) {
+        kept_lines.pop();
+    }
+
+    let updated = if kept_lines.is_empty() {
+        String::new()
+    } else {
+        let mut joined = kept_lines.join("\n");
+        joined.push('\n');
+        joined
+    };
+    OwoMuxConfig::parse_toml(&updated)?;
+    Ok((updated, removed))
+}
+
+/// Extracts a trailing contiguous `#` comment block separated by a blank line from a dropped table's keys
+/// so comments placed immediately above the following TOML section survive removal.
+fn trailing_section_header_comments<'a, 'b>(lines: &'b [&'a str]) -> &'b [&'a str] {
+    let mut start = lines.len();
+    while start > 0 && lines[start - 1].trim().starts_with('#') {
+        start -= 1;
+    }
+    if start < lines.len() && start > 0 && lines[start - 1].trim().is_empty() {
+        &lines[start..]
+    } else {
+        &[]
+    }
+}
+
+/// Reads `path` (creating it if absent), appends a validated `[hosts.<id>]` entry, and writes atomically (`0o600`, `sync_all`, `rename`).
+pub fn add_remote_host_to_config_path(
+    path: &Path,
+    host: &RemoteHostConfig,
+) -> Result<(), HostConfigError> {
+    add_remote_host_to_config_path_with_legacy(path, None, host)
+}
+
+/// Reads `primary` (seeding from `legacy` if `primary` is absent so existing sections are never shadowed),
+/// appends a validated `[hosts.<id>]` entry, and writes atomically (`0o600`) to `primary` (`RULE-027`).
+pub fn add_remote_host_to_config_path_with_legacy(
+    primary: &Path,
+    legacy: Option<&Path>,
+    host: &RemoteHostConfig,
+) -> Result<(), HostConfigError> {
+    host.validate()?;
+    let existing = match read_default_config_with_fallback(primary, legacy) {
+        Ok(Some(loaded)) => loaded.content,
+        Ok(None) => String::new(),
+        Err((err_path, err)) => {
+            return Err(HostConfigError::Io {
+                path: err_path.display().to_string(),
+                message: err.to_string(),
+            });
+        }
+    };
+    let updated = add_remote_host_to_toml(&existing, host)?;
+    write_text_file_atomic(primary, &updated).map_err(|(context, err)| HostConfigError::Io {
+        path: primary.display().to_string(),
+        message: format!("{context}: {err}"),
+    })
+}
+
+/// Reads `path`, removes the remote Host matching `host_id` while preserving all other sections, and writes atomically if changed (`PROG-074`).
+pub fn remove_remote_host_from_config_path(
+    path: &Path,
+    host_id: &HostId,
+) -> Result<bool, HostConfigError> {
+    remove_remote_host_from_config_path_with_legacy(path, None, host_id)
+}
+
+/// Reads `primary` (seeding from `legacy` if `primary` is absent so removals persist across restarts),
+/// removes the remote Host matching `host_id`, and writes atomically (`0o600`) to `primary` if changed (`RULE-027`).
+pub fn remove_remote_host_from_config_path_with_legacy(
+    primary: &Path,
+    legacy: Option<&Path>,
+    host_id: &HostId,
+) -> Result<bool, HostConfigError> {
+    let existing = match read_default_config_with_fallback(primary, legacy) {
+        Ok(Some(loaded)) => loaded.content,
+        Ok(None) => return Ok(false),
+        Err((err_path, err)) => {
+            return Err(HostConfigError::Io {
+                path: err_path.display().to_string(),
+                message: err.to_string(),
+            });
+        }
+    };
+    let (updated, removed) = remove_remote_host_from_toml(&existing, host_id)?;
+    if removed {
+        write_text_file_atomic(primary, &updated).map_err(|(context, err)| {
+            HostConfigError::Io {
+                path: primary.display().to_string(),
+                message: format!("{context}: {err}"),
+            }
+        })?;
+    }
+    Ok(removed)
+}

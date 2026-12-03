@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# package-dmg.sh: build Code Buddy.app and compressed Apple Silicon CodeBuddy-<ver>-arm64.dmg + SHA256SUMS.txt.
-# Supports Developer ID signing + notarytool + stapler (when CODE_BUDDY_SIGN_IDENTITY is set) and ad-hoc local dev fallback.
+# package-dmg.sh: build OwO Mux.app and compressed Apple Silicon OwOMux-<ver>-arm64.dmg + SHA256SUMS.txt.
+# Supports Developer ID signing + notarytool + stapler (when OWO_MUX_SIGN_IDENTITY is set) and ad-hoc local dev fallback.
 set -euo pipefail
 
-APP_NAME="Code Buddy"
-DMG_PREFIX="CodeBuddy"
-EXECUTABLE_NAME="code-buddy"
+APP_NAME="OwO Mux"
+DMG_PREFIX="OwOMux"
+EXECUTABLE_NAME="owo-mux"
 FINDER_CUSTOM_ICON_HEX="0000000000000000040000000000000000000000000000000000000000000000"
 
 # DMG Finder window geometry (640x400 Retina background + 28px Finder title bar; icons match scripts/icon.swift).
@@ -28,7 +28,7 @@ Usage:
 Options:
   --version <ver>    Release version string (default: workspace.package.version from Cargo.toml)
   --out-dir <dir>    Output directory for .app, .dmg, and SHA256SUMS.txt (default: <repo>/dist)
-  --bin <path>       Use an already-built code-buddy binary (implies skipping cargo build)
+  --bin <path>       Use an already-built owo-mux binary (implies skipping cargo build)
   --no-build         Skip cargo build and package an existing binary (--bin or release target)
   --require-signing  Fail closed unless Developer ID identity and notarization credentials are configured
   -h, --help         Print this help message
@@ -115,7 +115,7 @@ if [[ -e "${OUT_DIR}" && ! -d "${OUT_DIR}" ]]; then
     exit 1
 fi
 
-SIGN_IDENTITY="${CODE_BUDDY_SIGN_IDENTITY:-}"
+SIGN_IDENTITY="${OWO_MUX_SIGN_IDENTITY:-}"
 NOTARY_PROFILE="${APPLE_NOTARY_KEYCHAIN_PROFILE:-}"
 NOTARY_KEY_PATH="${APPLE_NOTARY_KEY_PATH:-}"
 NOTARY_KEY_ID="${APPLE_NOTARY_KEY_ID:-}"
@@ -136,11 +136,11 @@ if [[ -n "${SIGN_IDENTITY}" ]]; then
         fi
         NOTARY_AUTH_MODE="api-key"
     else
-        echo "error: CODE_BUDDY_SIGN_IDENTITY is set, but notarization credentials are incomplete; set APPLE_NOTARY_KEYCHAIN_PROFILE or all of APPLE_NOTARY_KEY_PATH, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID" >&2
+        echo "error: OWO_MUX_SIGN_IDENTITY is set, but notarization credentials are incomplete; set APPLE_NOTARY_KEYCHAIN_PROFILE or all of APPLE_NOTARY_KEY_PATH, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID" >&2
         exit 1
     fi
 elif [[ "${REQUIRE_SIGNING}" -eq 1 ]]; then
-    echo "error: --require-signing specified, but CODE_BUDDY_SIGN_IDENTITY is unset" >&2
+    echo "error: --require-signing specified, but OWO_MUX_SIGN_IDENTITY is unset" >&2
     exit 1
 fi
 
@@ -151,8 +151,8 @@ is_ci_env() {
     esac
 }
 
-if [[ -n "${CODE_BUDDY_TMPDIR:-}" ]]; then
-    TMP_ROOT="${CODE_BUDDY_TMPDIR}"
+if [[ -n "${OWO_MUX_TMPDIR:-}" ]]; then
+    TMP_ROOT="${OWO_MUX_TMPDIR}"
 elif [[ -n "${RUNNER_TEMP:-}" ]]; then
     TMP_ROOT="${RUNNER_TEMP}"
 elif [[ -n "${TMPDIR:-}" ]]; then
@@ -161,10 +161,10 @@ else
     TMP_ROOT="/tmp"
 fi
 
-CODESIGN_BIN="${CODE_BUDDY_CODESIGN_BIN:-codesign}"
-XCRUN_BIN="${CODE_BUDDY_XCRUN_BIN:-xcrun}"
-SPCTL_BIN="${CODE_BUDDY_SPCTL_BIN:-spctl}"
-CREATE_DMG_BIN="${CODE_BUDDY_CREATE_DMG_BIN:-create-dmg}"
+CODESIGN_BIN="${OWO_MUX_CODESIGN_BIN:-codesign}"
+XCRUN_BIN="${OWO_MUX_XCRUN_BIN:-xcrun}"
+SPCTL_BIN="${OWO_MUX_SPCTL_BIN:-spctl}"
+CREATE_DMG_BIN="${OWO_MUX_CREATE_DMG_BIN:-create-dmg}"
 
 need_cmd() {
     local cmd="$1"
@@ -189,8 +189,8 @@ ICON_GENERATOR="${REPO_ROOT}/scripts/icon.swift"
 [[ -f "${ICON_GENERATOR}" ]] || { echo "error: missing icon generator: ${ICON_GENERATOR}" >&2; exit 1; }
 
 resolve_cargo_bin() {
-    if [[ -n "${CODE_BUDDY_CARGO_BIN:-}" ]]; then
-        printf '%s' "${CODE_BUDDY_CARGO_BIN}"
+    if [[ -n "${OWO_MUX_CARGO_BIN:-}" ]]; then
+        printf '%s' "${OWO_MUX_CARGO_BIN}"
         return 0
     fi
     if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
@@ -221,7 +221,7 @@ fi
 # Portable Apple Silicon baseline (M1-M4), matching scripts/ship.sh.
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=apple-m1}"
 
-PRECOMPILED_SHADERS_MODE="${CODE_BUDDY_PRECOMPILED_SHADERS:-auto}"
+PRECOMPILED_SHADERS_MODE="${OWO_MUX_PRECOMPILED_SHADERS:-auto}"
 USE_PRECOMPILED_SHADERS=0
 if [[ "${NO_BUILD}" -eq 0 ]]; then
     case "${PRECOMPILED_SHADERS_MODE}" in
@@ -236,7 +236,7 @@ if [[ "${NO_BUILD}" -eq 0 ]]; then
             if has_metal_toolchain; then
                 USE_PRECOMPILED_SHADERS=1
             else
-                echo "error: CODE_BUDDY_PRECOMPILED_SHADERS=1 requested, but Xcode Metal Toolchain is unavailable" >&2
+                echo "error: OWO_MUX_PRECOMPILED_SHADERS=1 requested, but Xcode Metal Toolchain is unavailable" >&2
                 exit 1
             fi
             ;;
@@ -244,7 +244,7 @@ if [[ "${NO_BUILD}" -eq 0 ]]; then
             USE_PRECOMPILED_SHADERS=0
             ;;
         *)
-            echo "error: invalid CODE_BUDDY_PRECOMPILED_SHADERS=${PRECOMPILED_SHADERS_MODE} (expected auto, 1, or 0)" >&2
+            echo "error: invalid OWO_MUX_PRECOMPILED_SHADERS=${PRECOMPILED_SHADERS_MODE} (expected auto, 1, or 0)" >&2
             exit 2
             ;;
     esac
@@ -257,7 +257,7 @@ fi
 
 mkdir -p "${TMP_ROOT}"
 export TMPDIR="${TMP_ROOT}"
-WORK_DIR="$(mktemp -d "${TMP_ROOT}/code-buddy-dmg.XXXXXX")"
+WORK_DIR="$(mktemp -d "${TMP_ROOT}/owo-mux-dmg.XXXXXX")"
 MOUNTED_VOLUME=""
 MOUNTED_DEV=""
 
@@ -297,7 +297,7 @@ if [[ "${NO_BUILD}" -eq 0 ]]; then
         build_args+=(--target "${CARGO_TARGET_TRIPLE}")
     fi
     if [[ "${USE_PRECOMPILED_SHADERS}" -eq 1 ]]; then
-        build_args+=(-p code-buddy-app --no-default-features)
+        build_args+=(-p owo-mux-app --no-default-features)
     fi
     build_args+=(--bin "${EXECUTABLE_NAME}")
     (cd "${REPO_ROOT}" && "${CARGO_BIN}" "${build_args[@]}")
@@ -367,10 +367,10 @@ if ! tiff_err="$(tiffutil -cathidpicheck "${ASSETS_DIR}/background.png" "${ASSET
 fi
 
 is_headless() {
-    if [[ "${CODE_BUDDY_SKIP_FINDER_LAYOUT:-}" == "1" ]]; then
+    if [[ "${OWO_MUX_SKIP_FINDER_LAYOUT:-}" == "1" ]]; then
         return 0
     fi
-    if [[ "${CODE_BUDDY_SKIP_FINDER_LAYOUT:-}" == "0" ]]; then
+    if [[ "${OWO_MUX_SKIP_FINDER_LAYOUT:-}" == "0" ]]; then
         return 1
     fi
     if is_ci_env; then

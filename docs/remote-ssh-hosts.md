@@ -1,19 +1,19 @@
 # Remote SSH Hosts (`tmux -C` + OpenSSH `ControlPersist`)
 
-Code Buddy connects to remote SSH Hosts (such as a remote build workstation `devbox`) using `tmux` Control Mode over a persistent multiplexed OpenSSH `ControlMaster`/`ControlPersist` connection. Local (`local`) and remote (`devbox`) Sessions live side-by-side in one Sidebar, pre-existing `tmux` sessions on `devbox` are adopted automatically, and remote Sessions survive laptop lid-closes and Wi-Fi drops.
+OwO Mux connects to remote SSH Hosts (such as a remote build workstation `devbox`) using `tmux` Control Mode over a persistent multiplexed OpenSSH `ControlMaster`/`ControlPersist` connection. Local (`local`) and remote (`devbox`) Sessions live side-by-side in one Sidebar, pre-existing `tmux` sessions on `devbox` are adopted automatically, and remote Sessions survive laptop lid-closes and Wi-Fi drops.
 
-## 1. Configure `~/.config/code-buddy/config.toml`
+## 1. Configure `~/.config/owo/mux.toml`
 
-Create `~/.config/code-buddy/config.toml` on your local machine:
+Create `~/.config/owo/mux.toml` on your local machine:
 
 ```toml
 [hosts.devbox]
 label = "Dev Box"
 ssh_alias = "devbox"
 # Attach to the default tmux server so existing tmux sessions are adopted automatically.
-# Uncomment tmux_socket to isolate Code Buddy on its own tmux server (-L code-buddy).
-# tmux_socket = "code-buddy"
-tmux_session = "code-buddy"
+# Uncomment tmux_socket to isolate OwO Mux on its own tmux server (-L owo-mux).
+# tmux_socket = "owo-mux"
+tmux_session = "owo-mux"
 adopt_existing_sessions = true
 # Compression=no avoids zlib CPU latency on Gigabit LAN / VPN.
 compression = false
@@ -26,9 +26,9 @@ local_forwards = ["1455:localhost:1455"]
 default_working_directory = "~/projects"
 ```
 
-If `~/.config/code-buddy/config.toml` is absent, Code Buddy starts with the local `local` Host only. If the file exists with invalid syntax or unknown keys, Code Buddy surfaces the config error immediately without opening SSH connections.
+If `~/.config/owo/mux.toml` is absent, OwO Mux starts with the local `local` Host only. If the file exists with invalid syntax or unknown keys, OwO Mux surfaces the config error immediately without opening SSH connections.
 
-When running Code Buddy natively on `devbox`, add a `[local]` table so `host_id = "devbox"` targets the local PTY and `[hosts.devbox]` is skipped without self-SSH:
+When running OwO Mux natively on `devbox`, add a `[local]` table so `host_id = "devbox"` targets the local PTY and `[hosts.devbox]` is skipped without self-SSH:
 
 ```toml
 [local]
@@ -55,7 +55,7 @@ Run the bundled bootstrap helper directly on the remote macOS Host (from a GUI t
 ./scripts/macos-aqua-tmux-bootstrap.sh install
 ```
 
-This installs and loads `~/Library/LaunchAgents/dev.constdecimalserrno.code-buddy.tmux-aqua.plist` with `LimitLoadToSessionType = Aqua` and `AbandonProcessGroup = true`, starting `tmux new-session -d -A -s code-buddy` inside the GUI session on login (writing logs to `~/Library/Logs/`).
+This installs and loads `~/Library/LaunchAgents/dev.constdecimalserrno.owo-mux.tmux-aqua.plist` with `LimitLoadToSessionType = Aqua` and `AbandonProcessGroup = true`, starting `tmux new-session -d -A -s owo-mux` inside the GUI session on login (writing logs to `~/Library/Logs/`).
 
 To verify `tmux >= 3.2`, TCC workspace access (defaulting to the remote `$HOME`), and Keychain lock state from your local machine:
 
@@ -67,7 +67,7 @@ Pass an explicit remote absolute path as a second argument (e.g. `doctor devbox 
 
 ## 4. Wire-Protocol Notes
 
-- Code Buddy invokes `ssh -T` (non-PTY) with `exec tmux -C new-session -A -s <session>` because `tmux -CC` calls `tcgetattr(STDIN_FILENO)` and fails on non-PTY pipes; `ssh -T` disables remote TTY echo and MOTD banners cleanly.
+- OwO Mux invokes `ssh -T` (non-PTY) with `exec tmux -C new-session -A -s <session>` because `tmux -CC` calls `tcgetattr(STDIN_FILENO)` and fails on non-PTY pipes; `ssh -T` disables remote TTY echo and MOTD banners cleanly.
 - Input bytes are sent via binary-safe `send-keys -t %<pane> -H <hex...>` (chunked to 256 bytes per command).
-- Backpressure uses `refresh-client -f pause-after=<secs>`; when `tmux` emits `%pause %<pane>`, Code Buddy snapshots state via `capture-pane -t %<pane> -p -e -J -S -` and resumes with `refresh-client -A '%<pane>:continue'`.
-- Closing an adopted pre-existing remote pane detaches it from Code Buddy without killing the remote pane; closing a Code Buddy-spawned remote Session terminates its remote pane (`kill-pane`). Closing Code Buddy sends `detach-client` and drops only the local SSH client - remote `tmux` sessions keep running independently on the remote Host.
+- Backpressure uses `refresh-client -f pause-after=<secs>`; when `tmux` emits `%pause %<pane>`, OwO Mux snapshots state via `capture-pane -t %<pane> -p -e -J -S -` and resumes with `refresh-client -A '%<pane>:continue'`.
+- Closing an adopted pre-existing remote pane detaches it from OwO Mux without killing the remote pane; closing a OwO Mux-spawned remote Session terminates its remote pane (`kill-pane`). Closing OwO Mux sends `detach-client` and drops only the local SSH client - remote `tmux` sessions keep running independently on the remote Host.

@@ -26,24 +26,24 @@ SCHEMA_VERSION = 1
 EXIT_USAGE = 2
 EXIT_CTL_UNSUPPORTED = 3
 FALLBACK_LOCAL_HOST_ID = "local"
-FALLBACK_LOCAL_TMUX_SOCKET = "code-buddy-local"
-FALLBACK_LOCAL_TMUX_SESSION = "code-buddy-local"
-ENV_LOCAL_HOST = os.environ.get("CODE_BUDDY_LOCAL_HOST", "").strip()
-ENV_LOCAL_TMUX_SOCKET = os.environ.get("CODE_BUDDY_LOCAL_TMUX_SOCKET", "").strip()
-ENV_LOCAL_TMUX_SESSION = os.environ.get("CODE_BUDDY_LOCAL_TMUX_SESSION", "").strip()
-APP_SUPPORT_DIR = pathlib.Path.home() / "Library" / "Application Support" / "code-buddy"
+FALLBACK_LOCAL_TMUX_SOCKET = "owo-mux-local"
+FALLBACK_LOCAL_TMUX_SESSION = "owo-mux-local"
+ENV_LOCAL_HOST = os.environ.get("OWO_MUX_LOCAL_HOST", "").strip()
+ENV_LOCAL_TMUX_SOCKET = os.environ.get("OWO_MUX_LOCAL_TMUX_SOCKET", "").strip()
+ENV_LOCAL_TMUX_SESSION = os.environ.get("OWO_MUX_LOCAL_TMUX_SESSION", "").strip()
+APP_SUPPORT_DIR = pathlib.Path.home() / "Library" / "Application Support" / "owo-mux"
 DEFAULT_SESSIONS_FILE = os.environ.get(
-    "CODE_BUDDY_SESSIONS_FILE",
+    "OWO_MUX_SESSIONS_FILE",
     str(APP_SUPPORT_DIR / "sessions.json"),
 )
 DEFAULT_SNAPSHOT_FILE = os.environ.get(
-    "CODE_BUDDY_SNAPSHOT_FILE",
+    "OWO_MUX_SNAPSHOT_FILE",
     str(APP_SUPPORT_DIR / "last-update-sessions.json"),
 )
 TMUX_PANE_FORMAT = "#{pane_id}\t#{window_name}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_dead}"
-CODE_BUDDY_FALLBACKS = (
-    str(pathlib.Path.home() / ".local" / "bin" / "code-buddy"),
-    str(pathlib.Path.home() / ".cargo" / "bin" / "code-buddy"),
+OWO_MUX_FALLBACKS = (
+    str(pathlib.Path.home() / ".local" / "bin" / "owo-mux"),
+    str(pathlib.Path.home() / ".cargo" / "bin" / "owo-mux"),
 )
 TMUX_FALLBACKS = ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux")
 
@@ -129,26 +129,26 @@ def extract_session_list(payload: Any, origin: str) -> list[dict[str, Any]]:
 
 
 def query_ctl_sessions(
-    code_buddy_bin: str | None,
+    owo_mux_bin: str | None,
     socket_path: str | None,
 ) -> tuple[list[dict[str, Any]] | None, str | None, bool]:
     """Returns (sessions, warning_or_error, ctl_unsupported)."""
-    if not code_buddy_bin:
-        return None, "code-buddy binary not found; skipped ctl sessions list", False
-    cmd = [code_buddy_bin, "ctl", "sessions", "list"]
+    if not owo_mux_bin:
+        return None, "owo-mux binary not found; skipped ctl sessions list", False
+    cmd = [owo_mux_bin, "ctl", "sessions", "list"]
     if socket_path:
         cmd.extend(["--socket", socket_path])
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.SubprocessError) as err:
-        return None, f"failed to run `code-buddy ctl sessions list`: {err}", False
+        return None, f"failed to run `owo-mux ctl sessions list`: {err}", False
 
     if proc.returncode == 0:
         try:
             payload = json.loads(proc.stdout)
             items = extract_session_list(payload, "ctl sessions list")
         except (json.JSONDecodeError, ValueError) as err:
-            return None, f"invalid JSON from `code-buddy ctl sessions list`: {err}", False
+            return None, f"invalid JSON from `owo-mux ctl sessions list`: {err}", False
         return [normalize_session_record(item, "ctl") for item in items], None, False
 
     stderr = (proc.stderr or proc.stdout).strip()
@@ -158,18 +158,45 @@ def query_ctl_sessions(
         and "ctl" in lower
     )
     if unsupported:
-        return None, f"code-buddy ctl unsupported ({stderr})", True
-    return None, f"code-buddy ctl sessions list exited {proc.returncode}: {stderr}", False
+        return None, f"owo-mux ctl unsupported ({stderr})", True
+    return None, f"owo-mux ctl sessions list exited {proc.returncode}: {stderr}", False
 
 
-def resolve_config_path() -> pathlib.Path | None:
+def resolve_config_paths() -> tuple[pathlib.Path, pathlib.Path] | None:
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     if xdg:
-        return pathlib.Path(xdg) / "code-buddy" / "config.toml"
-    home = os.environ.get("HOME", "").strip()
-    if not home:
-        return None
-    return pathlib.Path(home) / ".config" / "code-buddy" / "config.toml"
+        base = pathlib.Path(xdg)
+    else:
+        home = os.environ.get("HOME", "").strip()
+        if not home:
+            return None
+        base = pathlib.Path(home) / ".config"
+    return base / "owo" / "mux.toml", base / "code-buddy" / "config.toml"
+
+
+def read_config_text_with_fallback() -> tuple[pathlib.Path | None, str | None, str | None]:
+    """Reads canonical `owo/mux.toml`, falling back to legacy `code-buddy/config.toml` only on FileNotFoundError."""
+    paths = resolve_config_paths()
+    if paths is None:
+        return None, None, None
+    primary, legacy = paths
+    try:
+        return primary, primary.read_text(encoding="utf-8"), None
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        return primary, None, f"failed to read `{primary}` for [local] config: {err}"
+    try:
+        text = legacy.read_text(encoding="utf-8")
+        print(
+            "owo-mux: reading legacy ~/.config/code-buddy/config.toml; migrate to ~/.config/owo/mux.toml (removed next release)",
+            file=sys.stderr,
+        )
+        return legacy, text, None
+    except FileNotFoundError:
+        return None, None, None
+    except OSError as err:
+        return legacy, None, f"failed to read `{legacy}` for [local] config: {err}"
 
 
 def parse_local_section_fallback(toml_text: str) -> dict[str, Any]:
@@ -198,11 +225,9 @@ def load_local_tmux_config(
 ) -> tuple[str, bool, str, str, str | None]:
     """Resolves (local_host_id, persistent_tmux, tmux_socket, tmux_session, warning)."""
     cfg_local: dict[str, Any] = {}
-    warning: str | None = None
-    cfg_path = resolve_config_path()
-    if cfg_path is not None and cfg_path.is_file():
+    cfg_path, raw_text, warning = read_config_text_with_fallback()
+    if raw_text is not None:
         try:
-            raw_text = cfg_path.read_text(encoding="utf-8")
             try:
                 import tomllib  # type: ignore[import-not-found]
 
@@ -211,7 +236,7 @@ def load_local_tmux_config(
                     cfg_local = parsed["local"]
             except ImportError:
                 cfg_local = parse_local_section_fallback(raw_text)
-        except (OSError, ValueError) as err:
+        except ValueError as err:
             warning = f"failed to read `{cfg_path}` for [local] config: {err}"
 
     cfg_host_id = clean_str(cfg_local.get("id"))
@@ -370,7 +395,7 @@ def run_snapshot(ns: argparse.Namespace) -> int:
     warnings: list[str] = []
     collected: list[dict[str, Any]] = []
 
-    cb_bin = resolve_binary(ns.code_buddy, CODE_BUDDY_FALLBACKS)
+    cb_bin = resolve_binary(ns.owo_mux, OWO_MUX_FALLBACKS)
     ctl_sessions, ctl_warn, _ = query_ctl_sessions(cb_bin, ns.socket)
     if ctl_sessions is not None:
         sources.append("ctl")
@@ -546,14 +571,14 @@ def run_restore(ns: argparse.Namespace) -> int:
     except (OSError, json.JSONDecodeError, ValueError) as err:
         return emit_error("invalid_snapshot_file", f"failed to parse snapshot `{from_path}`: {err}", 1)
 
-    cb_bin = resolve_binary(ns.code_buddy, CODE_BUDDY_FALLBACKS)
+    cb_bin = resolve_binary(ns.owo_mux, OWO_MUX_FALLBACKS)
     if not cb_bin:
-        return emit_error("missing_code_buddy", f"code-buddy binary not found: `{ns.code_buddy}`", 1)
+        return emit_error("missing_owo_mux", f"owo-mux binary not found: `{ns.owo_mux}`", 1)
 
     live_sessions, ctl_err, ctl_unsupported = query_ctl_sessions(cb_bin, ns.socket)
     if live_sessions is None:
         if ctl_unsupported:
-            return emit_error("ctl_unsupported", ctl_err or "code-buddy ctl is unsupported", EXIT_CTL_UNSUPPORTED)
+            return emit_error("ctl_unsupported", ctl_err or "owo-mux ctl is unsupported", EXIT_CTL_UNSUPPORTED)
         return emit_error("ctl_list_failed", ctl_err or "failed to list live sessions", 1)
 
     already_running: list[dict[str, Any]] = []
@@ -642,18 +667,18 @@ def build_parser() -> JsonArgumentParser:
     parser = JsonArgumentParser(prog="restore-sessions.sh")
     sub = parser.add_subparsers(dest="subcommand")
 
-    snap = sub.add_parser("snapshot", help="Snapshot live Code Buddy sessions to JSON")
+    snap = sub.add_parser("snapshot", help="Snapshot live OwO Mux sessions to JSON")
     snap.add_argument("--out", default=None)
     snap.add_argument("--sessions-file", default=None)
-    snap.add_argument("--code-buddy", default=os.environ.get("CODE_BUDDY_BIN", "code-buddy"))
-    snap.add_argument("--socket", default=os.environ.get("CODE_BUDDY_SOCKET") or None)
-    snap.add_argument("--tmux", default=os.environ.get("CODE_BUDDY_TMUX_BIN", "tmux"))
+    snap.add_argument("--owo-mux", default=os.environ.get("OWO_MUX_BIN", "owo-mux"))
+    snap.add_argument("--socket", default=os.environ.get("OWO_MUX_SOCKET") or None)
+    snap.add_argument("--tmux", default=os.environ.get("OWO_MUX_TMUX_BIN", "tmux"))
     snap.add_argument("--local-host", default=None)
 
     rest = sub.add_parser("restore", help="Restore missing sessions from a snapshot JSON")
     rest.add_argument("--from", dest="from_path", default=DEFAULT_SNAPSHOT_FILE)
-    rest.add_argument("--code-buddy", default=os.environ.get("CODE_BUDDY_BIN", "code-buddy"))
-    rest.add_argument("--socket", default=os.environ.get("CODE_BUDDY_SOCKET") or None)
+    rest.add_argument("--owo-mux", default=os.environ.get("OWO_MUX_BIN", "owo-mux"))
+    rest.add_argument("--socket", default=os.environ.get("OWO_MUX_SOCKET") or None)
     return parser
 
 

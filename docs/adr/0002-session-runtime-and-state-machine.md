@@ -4,7 +4,7 @@ status: accepted
 
 # Native local PTYs, tmux -CC over SSH for remote Hosts, OSC 7501 state machine, and unprivileged v1 Keep Alive
 
-Code Buddy exposes a transport-agnostic `SessionBackend` trait: local Sessions run in direct native PTYs (`openpty`/`portable-pty`) with iTerm2-identical CLI OAuth and zero prompt injection, while remote SSH Sessions run over **`tmux -CC` (Control Mode)** across OpenSSH `ControlMaster`/`ControlPersist` (bootstrapped inside a remote macOS Host's `Aqua` GUI session so CLI OAuth Keychain access works and existing `tmux` sessions can be adopted without deploying a remote binary). Session status (`Running`, `NeedsAttention`, `Stopped`, `Error`) is detected without prompt injection via a 4-layer stack anchored by **OSC 7501** query-response (`ESC ] 7501 ; ? ST`), DECSET 1004 focus reporting, OSC 9/9;4/777/133 + BEL, and process/`tmux` liveness checks; v1 **Keep Alive** uses unprivileged `IOPMAssertionCreateWithDescription(PreventUserIdleSystemSleep)` with explicit lid-safe badges for remote SSH Sessions, deferring a privileged `SMAppService.daemon` headless-clamshell helper to v1.1.
+OwO Mux exposes a transport-agnostic `SessionBackend` trait: local Sessions run in direct native PTYs (`openpty`/`portable-pty`) with iTerm2-identical CLI OAuth and zero prompt injection, while remote SSH Sessions run over **`tmux -CC` (Control Mode)** across OpenSSH `ControlMaster`/`ControlPersist` (bootstrapped inside a remote macOS Host's `Aqua` GUI session so CLI OAuth Keychain access works and existing `tmux` sessions can be adopted without deploying a remote binary). Session status (`Running`, `NeedsAttention`, `Stopped`, `Error`) is detected without prompt injection via a 4-layer stack anchored by **OSC 7501** query-response (`ESC ] 7501 ; ? ST`), DECSET 1004 focus reporting, OSC 9/9;4/777/133 + BEL, and process/`tmux` liveness checks; v1 **Keep Alive** uses unprivileged `IOPMAssertionCreateWithDescription(PreventUserIdleSystemSleep)` with explicit lid-safe badges for remote SSH Sessions, deferring a privileged `SMAppService.daemon` headless-clamshell helper to v1.1.
 
 ## Considered Options
 
@@ -15,5 +15,5 @@ Code Buddy exposes a transport-agnostic `SessionBackend` trait: local Sessions r
 ## Consequences
 
 - `SessionBackend` remains decoupled so a custom remote Rust daemon can be added in v2 if `tmux -CC` raw DCS/OSC 52 passthrough limits ever block a workflow.
-- Code Buddy must answer `ESC ] 7501 ; ? ST` during terminal handshake so Claude Code enables OSC 7501 status emissions automatically.
+- OwO Mux must answer `ESC ] 7501 ; ? ST` during terminal handshake so Claude Code enables OSC 7501 status emissions automatically.
 - Local laptop Sessions still obey macOS hardware clamshell sleep on battery without an external display; UI must surface this honestly and encourage dispatching long-running work to a remote SSH Host.

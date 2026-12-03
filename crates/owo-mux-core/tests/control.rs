@@ -1,0 +1,4491 @@
+#![cfg(feature = "sim")]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use owo_mux_core::{
+    BuddySpecies, CapabilityTier, ControlCommand, ControlError, ControlServer, CoreError,
+    CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
+    FocusTarget, HealthReport, HealthStatus, Host, HostConnectionStatus, HostId,
+    JSONRPC_CAPABILITY_DENIED, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
+    JSONRPC_PARSE_ERROR, JsonValue, MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES,
+    MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer, PanelSlot,
+    PopoverAction, PowerEnvironment, PowerSource, RepoSlug, SessionId, SessionStatus,
+    SimControlServer, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketState,
+    TicketSyncPhase, UiHeartbeat, decode_base64, decode_control_health_response,
+    decode_control_socket_response, default_app_control_socket_path, encode_control_ctl_request,
+    encode_control_health_request, encode_control_socket_request, encode_key_input,
+    evaluate_ui_heartbeat, handle_control_socket_line_with_health, parse_json, parse_mcp_config,
+    parse_terminal_key_name, tool_tier_by_name, validate_unix_socket_path,
+};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const SAMPLE_MINIMAL_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+struct TempFixtureDir {
+    path: PathBuf,
+}
+
+impl TempFixtureDir {
+    fn new(name: &str) -> Result<Self, std::io::Error> {
+        let unique = format!(
+            "owo-mux-core-control-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let path = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFixtureDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn call_mcp<S: ControlServer>(
+    server: &mut McpServer<S>,
+    request_json: &str,
+) -> Result<JsonValue, Box<dyn std::error::Error>> {
+    let response = server
+        .handle_json_line(request_json)
+        .ok_or("expected JSON-RPC response line")?;
+    Ok(parse_json(&response)?)
+}
+
+fn call_tool<S: ControlServer>(
+    server: &mut McpServer<S>,
+    id: i64,
+    tool_name: &str,
+    arguments: JsonValue,
+) -> Result<JsonValue, Box<dyn std::error::Error>> {
+    let mut params = BTreeMap::new();
+    params.insert("name".into(), JsonValue::String(tool_name.into()));
+    params.insert("arguments".into(), arguments);
+
+    let mut req = BTreeMap::new();
+    req.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+    req.insert("id".into(), JsonValue::Integer(id));
+    req.insert("method".into(), JsonValue::String("tools/call".into()));
+    req.insert("params".into(), JsonValue::Object(params));
+
+    call_mcp(server, &JsonValue::Object(req).to_json_string())
+}
+
+fn extract_tool_payload(response: &JsonValue) -> Result<JsonValue, Box<dyn std::error::Error>> {
+    let result = response
+        .get("result")
+        .ok_or_else(|| format!("expected result object, got: {}", response.to_json_string()))?;
+    assert_ne!(
+        result.get("isError").and_then(JsonValue::as_bool),
+        Some(true),
+        "tool returned isError=true: {}",
+        response.to_json_string()
+    );
+    let content = result
+        .get("content")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing result.content array")?;
+    let first_text = content
+        .first()
+        .and_then(|item| item.get("text"))
+        .and_then(JsonValue::as_str)
+        .ok_or("missing result.content[0].text")?;
+    Ok(parse_json(first_text)?)
+}
+
+fn sample_ticket(number: u64, title: &str) -> Result<TicketRecord, CoreError> {
+    let repo = RepoSlug::parse("owo-workshop/owo-mux")?;
+    Ok(TicketRecord {
+        id: repo.ticket_id(number),
+        repository: repo,
+        number,
+        title: title.into(),
+        url: format!("https://github.com/owo-workshop/owo-mux/issues/{number}"),
+        body: "Part of #10".into(),
+        labels: vec!["ready-for-agent".into()],
+        assignees: Vec::new(),
+        is_open: true,
+        parent_number: Some(10),
+        sub_issue_total: 0,
+        sub_issue_completed: 0,
+        open_blocker_count: 0,
+        blocked_by_numbers: Vec::new(),
+        updated_at: None,
+        author: None,
+        comment_count: 0,
+    })
+}
+
+#[test]
+fn json_round_trip_escapes_surrogates_and_rejects_malformed_input() -> TestResult {
+    let raw = r#"{"text":"line1\nline2\t\"quoted\"\\\uD83D\uDE80","neg":-42,"ok":true,"nil":null,"arr":[1,2,3]}"#;
+    let parsed = parse_json(raw)?;
+    assert_eq!(
+        parsed.get("text").and_then(JsonValue::as_str),
+        Some("line1\nline2\t\"quoted\"\\\u{1F680}")
+    );
+    assert_eq!(parsed.get("neg").and_then(JsonValue::as_i64), Some(-42));
+    assert_eq!(parsed.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert!(matches!(parsed.get("nil"), Some(JsonValue::Null)));
+
+    let serialized = parsed.to_json_string();
+    assert!(!serialized.contains('\n'));
+    assert_eq!(parse_json(&serialized)?, parsed);
+
+    assert!(matches!(
+        parse_json("{invalid"),
+        Err(ControlError::ParseError(_))
+    ));
+    assert!(matches!(parse_json("01"), Err(ControlError::ParseError(_))));
+    assert!(matches!(
+        parse_json("{} trailing"),
+        Err(ControlError::ParseError(_))
+    ));
+
+    let too_deep = format!("{}{}", "[".repeat(65), "]".repeat(65));
+    assert!(matches!(
+        parse_json(&too_deep),
+        Err(ControlError::ParseError(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn base64_decoder_validates_padding_and_rejects_invalid_bytes() -> TestResult {
+    // 1x1 opaque red RGBA pixel [255, 0, 0, 255] -> "/wAA/w=="
+    assert_eq!(decode_base64("/wAA/w==")?, vec![255, 0, 0, 255]);
+    assert_eq!(decode_base64(" /wAA\n/w== ")?, vec![255, 0, 0, 255]);
+    assert_eq!(decode_base64("")?, Vec::<u8>::new());
+    assert!(matches!(
+        decode_base64("abc"),
+        Err(ControlError::InvalidParams { .. })
+    ));
+    assert!(matches!(
+        decode_base64("@@@@"),
+        Err(ControlError::InvalidParams { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn mcp_config_parses_opt_in_and_fails_loudly_on_typos() -> TestResult {
+    let default_cfg = parse_mcp_config("")?;
+    assert!(!default_cfg.allow_orchestrate);
+    assert_eq!(default_cfg.socket_path, None);
+
+    let full_toml = r#"
+[hosts.devbox]
+ssh_alias = "devbox"
+
+[tickets]
+watched_repos = ["owo-workshop/owo-mux"]
+
+[mcp]
+allow_orchestrate = true
+socket_path = "/tmp/cb-test.sock"
+"#;
+    let parsed = parse_mcp_config(full_toml)?;
+    assert!(parsed.allow_orchestrate);
+    assert_eq!(parsed.socket_path, Some(PathBuf::from("/tmp/cb-test.sock")));
+
+    let typo_toml = "[mcp]\nallow_orchestrote = true\n";
+    assert!(matches!(
+        parse_mcp_config(typo_toml),
+        Err(CoreError::InvalidConfig { .. })
+    ));
+
+    let bad_type = "[mcp]\nallow_orchestrate = \"yes\"\n";
+    assert!(matches!(
+        parse_mcp_config(bad_type),
+        Err(CoreError::InvalidConfig { .. })
+    ));
+
+    let missing = McpConfig::load_from_path(Path::new("/nonexistent/owo/mux.toml"))?;
+    assert!(!missing.allow_orchestrate);
+    Ok(())
+}
+
+#[test]
+fn unix_socket_path_defaults_and_enforces_macos_sun_path_boundary() -> TestResult {
+    let default_path = default_app_control_socket_path(Path::new("/home/user"));
+    assert_eq!(
+        default_path,
+        PathBuf::from("/home/user").join(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH)
+    );
+
+    let exact_limit = PathBuf::from(format!("/{}", "a".repeat(MAX_UNIX_SOCKET_PATH_BYTES - 1)));
+    assert_eq!(exact_limit.as_os_str().len(), MAX_UNIX_SOCKET_PATH_BYTES);
+    validate_unix_socket_path(&exact_limit)?;
+
+    let one_over = PathBuf::from(format!("/{}", "a".repeat(MAX_UNIX_SOCKET_PATH_BYTES)));
+    assert_eq!(one_over.as_os_str().len(), MAX_UNIX_SOCKET_PATH_BYTES + 1);
+    assert!(matches!(
+        validate_unix_socket_path(&one_over),
+        Err(ControlError::SocketPathTooLong { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut default_server = McpServer::new(McpPolicy::default(), sim);
+
+    let init = call_mcp(
+        &mut default_server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+    )?;
+    assert_eq!(
+        init.get("result")
+            .and_then(|r| r.get("protocolVersion"))
+            .and_then(JsonValue::as_str),
+        Some(MCP_PROTOCOL_VERSION)
+    );
+    assert_eq!(MCP_SERVER_NAME, "owo-mux");
+    assert_eq!(
+        init.get("result")
+            .and_then(|r| r.get("serverInfo"))
+            .and_then(|s| s.get("name"))
+            .and_then(JsonValue::as_str),
+        Some("owo-mux")
+    );
+
+    assert_eq!(
+        default_server
+            .handle_json_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+        None
+    );
+
+    let ping = call_mcp(
+        &mut default_server,
+        r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+    )?;
+    assert!(ping.get("result").and_then(JsonValue::as_object).is_some());
+
+    let listed = call_mcp(
+        &mut default_server,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+    )?;
+    let tool_names: Vec<&str> = listed
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing tools array")?
+        .iter()
+        .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
+        .collect();
+
+    assert_eq!(tool_names.len(), 30);
+    for expected in [
+        "get_state",
+        "get_settings",
+        "update_settings",
+        "send_toast",
+        "dismiss_toasts",
+        "navigate_ui",
+        "list_panels",
+        "toggle_panel",
+        "reset_layout",
+        "open_artifact",
+        "close_artifact",
+        "register_wasm_panel",
+        "reload_panel",
+        "set_layout",
+        "set_theme",
+        "get_keep_alive_status",
+        "toggle_keep_alive",
+        "set_keep_alive_popover",
+        "set_buddy_species",
+        "set_buddy_sprite",
+        "set_buddy_note",
+        "list_sessions",
+        "get_session_status",
+        "focus_session",
+        "cycle_session",
+        "focus_next_attention",
+        "activate",
+        "list_tickets",
+        "set_ticket_filter",
+        "focus_ticket",
+    ] {
+        assert!(
+            tool_names.contains(&expected),
+            "missing default tool {expected}"
+        );
+    }
+    for forbidden in [
+        "create_session",
+        "dispatch_ticket",
+        "open_ticket_launcher",
+        "select_launcher_host",
+        "select_launcher_agent",
+        "confirm_ticket_launcher",
+        "cancel_ticket_launcher",
+        "send_keys",
+        "close_session",
+        "read_terminal",
+        "capture_screenshot",
+        "quit",
+    ] {
+        assert!(
+            !tool_names.contains(&forbidden),
+            "default tier must not advertise orchestrate tool {forbidden}"
+        );
+    }
+
+    let sim_opt_in = SimControlServer::new_with_local_session()?;
+    let mut opt_in_server = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt_in);
+    let listed_opt_in = call_mcp(
+        &mut opt_in_server,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+    )?;
+    let opt_in_names: Vec<&str> = listed_opt_in
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing opt-in tools array")?
+        .iter()
+        .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
+        .collect();
+    assert_eq!(opt_in_names.len(), 42);
+    for orchestrate_tool in [
+        "create_session",
+        "dispatch_ticket",
+        "open_ticket_launcher",
+        "select_launcher_host",
+        "select_launcher_agent",
+        "confirm_ticket_launcher",
+        "cancel_ticket_launcher",
+        "send_keys",
+        "close_session",
+        "read_terminal",
+        "capture_screenshot",
+        "quit",
+    ] {
+        assert!(opt_in_names.contains(&orchestrate_tool));
+    }
+
+    let parse_err = call_mcp(&mut default_server, "{not json")?;
+    assert_eq!(
+        parse_err
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_PARSE_ERROR)
+    );
+    let method_err = call_mcp(
+        &mut default_server,
+        r#"{"jsonrpc":"2.0","id":5,"method":"unknown/method"}"#,
+    )?;
+    assert_eq!(
+        method_err
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_METHOD_NOT_FOUND)
+    );
+    Ok(())
+}
+
+#[test]
+fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
+    let temp = TempFixtureDir::new("default-tools")?;
+    let html_file = temp.path().join("report.html");
+    fs::write(&html_file, "<!doctype html><h1>Report</h1>")?;
+
+    let wasm_dir = temp.path().join("viz-wasm");
+    fs::create_dir_all(&wasm_dir)?;
+    fs::write(
+        wasm_dir.join("index.html"),
+        "<!doctype html><canvas></canvas>",
+    )?;
+    fs::write(wasm_dir.join("module.wasm"), SAMPLE_MINIMAL_WASM)?;
+
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let second_session = sim
+        .runtime_mut()
+        .spawn_local_session("claude".into(), Some("/tmp/repo".into()))?;
+    sim.set_tickets(vec![sample_ticket(18, "Build MCP server")?]);
+
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let panels_resp = extract_tool_payload(&call_tool(
+        &mut server,
+        1,
+        "list_panels",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        panels_resp
+            .get("panels")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(5)
+    );
+
+    let mut url_args = BTreeMap::new();
+    url_args.insert(
+        "target".into(),
+        JsonValue::String("https://example.com/preview".into()),
+    );
+    let open_url = extract_tool_payload(&call_tool(
+        &mut server,
+        2,
+        "open_artifact",
+        JsonValue::Object(url_args),
+    )?)?;
+    assert_eq!(
+        open_url.get("kind").and_then(JsonValue::as_str),
+        Some("live_url")
+    );
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact)
+    );
+
+    let mut html_args = BTreeMap::new();
+    html_args.insert(
+        "target".into(),
+        JsonValue::String(html_file.to_string_lossy().into_owned()),
+    );
+    let open_html = extract_tool_payload(&call_tool(
+        &mut server,
+        3,
+        "open_artifact",
+        JsonValue::Object(html_args),
+    )?)?;
+    assert_eq!(
+        open_html.get("kind").and_then(JsonValue::as_str),
+        Some("local_html_file")
+    );
+
+    let mut wasm_args = BTreeMap::new();
+    wasm_args.insert("id".into(), JsonValue::String("metrics-viz".into()));
+    wasm_args.insert(
+        "path".into(),
+        JsonValue::String(wasm_dir.to_string_lossy().into_owned()),
+    );
+    wasm_args.insert("title".into(), JsonValue::String("Metrics Viz".into()));
+    let reg_wasm = extract_tool_payload(&call_tool(
+        &mut server,
+        4,
+        "register_wasm_panel",
+        JsonValue::Object(wasm_args),
+    )?)?;
+    assert_eq!(
+        reg_wasm.get("id").and_then(JsonValue::as_str),
+        Some("metrics-viz")
+    );
+    assert_eq!(
+        reg_wasm.get("kind").and_then(JsonValue::as_str),
+        Some("wasm_module_directory")
+    );
+
+    let mut reload_args = BTreeMap::new();
+    reload_args.insert("panel_id".into(), JsonValue::String("metrics-viz".into()));
+    let reloaded = extract_tool_payload(&call_tool(
+        &mut server,
+        5,
+        "reload_panel",
+        JsonValue::Object(reload_args),
+    )?)?;
+    assert_eq!(
+        reloaded.get("reloaded").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        reloaded.get("panel_id").and_then(JsonValue::as_str),
+        Some("metrics-viz")
+    );
+
+    let mut layout_args = BTreeMap::new();
+    layout_args.insert("preset".into(), JsonValue::String("focus".into()));
+    layout_args.insert("tickets".into(), JsonValue::Bool(true));
+    let layout = extract_tool_payload(&call_tool(
+        &mut server,
+        6,
+        "set_layout",
+        JsonValue::Object(layout_args),
+    )?)?;
+    assert_eq!(
+        layout.get("sidebar").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        layout.get("tickets").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Sidebar)
+    );
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+    );
+
+    let mut hide_sidebar_args = BTreeMap::new();
+    hide_sidebar_args.insert("preset".into(), JsonValue::String("focus".into()));
+    hide_sidebar_args.insert("sidebar".into(), JsonValue::Bool(false));
+    let hide_sidebar_resp = call_tool(
+        &mut server,
+        60,
+        "set_layout",
+        JsonValue::Object(hide_sidebar_args),
+    )?;
+    assert_eq!(
+        hide_sidebar_resp
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Sidebar)
+    );
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+    );
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert("border_accent".into(), JsonValue::String("#FF5500".into()));
+    let mut theme_args = BTreeMap::new();
+    theme_args.insert("preset".into(), JsonValue::String("nord".into()));
+    theme_args.insert("overrides".into(), JsonValue::Object(overrides));
+    let theme_resp = extract_tool_payload(&call_tool(
+        &mut server,
+        7,
+        "set_theme",
+        JsonValue::Object(theme_args),
+    )?)?;
+    assert_eq!(
+        theme_resp.get("preset").and_then(JsonValue::as_str),
+        Some("nord")
+    );
+    assert_eq!(server.backend().theme_colors().border_accent, 0xFF5500);
+    assert_eq!(
+        server.backend().theme_colors().bg_window,
+        ThemeColors::from_preset(ThemePreset::Nord).bg_window
+    );
+
+    let mut species_args = BTreeMap::new();
+    species_args.insert("session_id".into(), JsonValue::Integer(1));
+    species_args.insert("species".into(), JsonValue::String("lil_coach".into()));
+    let species_resp = extract_tool_payload(&call_tool(
+        &mut server,
+        80,
+        "set_buddy_species",
+        JsonValue::Object(species_args),
+    )?)?;
+    assert_eq!(
+        species_resp.get("species").and_then(JsonValue::as_str),
+        Some("lil_coach")
+    );
+    let buddies_species = server
+        .backend()
+        .buddies()
+        .project_buddies(server.backend().runtime().controller(), 0);
+    assert_eq!(buddies_species[0].species, BuddySpecies::LilCoach);
+
+    let mut trophy_args = BTreeMap::new();
+    trophy_args.insert("session_id".into(), JsonValue::Integer(1));
+    trophy_args.insert("species".into(), JsonValue::String("diamond".into()));
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        81,
+        "set_buddy_species",
+        JsonValue::Object(trophy_args),
+    )?)?;
+    let buddies_trophy = server
+        .backend()
+        .buddies()
+        .project_buddies(server.backend().runtime().controller(), 0);
+    assert_eq!(buddies_trophy[0].species, BuddySpecies::Diamond);
+
+    let mut bad_species_args = BTreeMap::new();
+    bad_species_args.insert("session_id".into(), JsonValue::Integer(1));
+    bad_species_args.insert("species".into(), JsonValue::String("dragon".into()));
+    let bad_species_resp = call_tool(
+        &mut server,
+        82,
+        "set_buddy_species",
+        JsonValue::Object(bad_species_args),
+    )?;
+    assert_eq!(
+        bad_species_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut extra_key_args = BTreeMap::new();
+    extra_key_args.insert("session_id".into(), JsonValue::Integer(1));
+    extra_key_args.insert("species".into(), JsonValue::String("mumbo".into()));
+    extra_key_args.insert("clear".into(), JsonValue::Bool(true));
+    let extra_key_resp = call_tool(
+        &mut server,
+        83,
+        "set_buddy_species",
+        JsonValue::Object(extra_key_args),
+    )?;
+    assert_eq!(
+        extra_key_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut unknown_session_args = BTreeMap::new();
+    unknown_session_args.insert("session_id".into(), JsonValue::Integer(999));
+    unknown_session_args.insert("species".into(), JsonValue::String("mumbo".into()));
+    let unknown_session_resp = call_tool(
+        &mut server,
+        84,
+        "set_buddy_species",
+        JsonValue::Object(unknown_session_args),
+    )?;
+    assert_eq!(
+        unknown_session_resp
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let buddies_unchanged = server
+        .backend()
+        .buddies()
+        .project_buddies(server.backend().runtime().controller(), 0);
+    assert_eq!(buddies_unchanged[0].species, BuddySpecies::Diamond);
+
+    let mut sprite_args = BTreeMap::new();
+    sprite_args.insert("session_id".into(), JsonValue::Integer(1));
+    sprite_args.insert("species".into(), JsonValue::String("capybara".into()));
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        8,
+        "set_buddy_sprite",
+        JsonValue::Object(sprite_args),
+    )?)?;
+    let buddies = server
+        .backend()
+        .buddies()
+        .project_buddies(server.backend().runtime().controller(), 0);
+    assert_eq!(buddies[0].species, BuddySpecies::Shiney);
+
+    let mut custom = BTreeMap::new();
+    custom.insert("width".into(), JsonValue::Integer(1));
+    custom.insert("height".into(), JsonValue::Integer(1));
+    custom.insert("rgba_base64".into(), JsonValue::String("/wAA/w==".into()));
+    let mut custom_args = BTreeMap::new();
+    custom_args.insert("session_id".into(), JsonValue::Integer(1));
+    custom_args.insert("custom_rgba".into(), JsonValue::Object(custom));
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        9,
+        "set_buddy_sprite",
+        JsonValue::Object(custom_args),
+    )?)?;
+    let buddies_custom = server
+        .backend()
+        .buddies()
+        .project_buddies(server.backend().runtime().controller(), 0);
+    assert!(buddies_custom[0].custom_sprite.is_some());
+
+    let mut note_args = BTreeMap::new();
+    note_args.insert("session_id".into(), JsonValue::Integer(1));
+    note_args.insert("note".into(), JsonValue::String("running tests".into()));
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        10,
+        "set_buddy_note",
+        JsonValue::Object(note_args),
+    )?)?;
+    let buddies_note = server
+        .backend()
+        .buddies()
+        .project_buddies(server.backend().runtime().controller(), 0);
+    assert_eq!(buddies_note[0].note.as_deref(), Some("running tests"));
+
+    let mut clear_note_args = BTreeMap::new();
+    clear_note_args.insert("session_id".into(), JsonValue::Integer(1));
+    clear_note_args.insert("note".into(), JsonValue::Null);
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        11,
+        "set_buddy_note",
+        JsonValue::Object(clear_note_args),
+    )?)?;
+    let buddies_cleared = server
+        .backend()
+        .buddies()
+        .project_buddies(server.backend().runtime().controller(), 0);
+    assert_eq!(buddies_cleared[0].note, None);
+
+    let sessions_resp = extract_tool_payload(&call_tool(
+        &mut server,
+        12,
+        "list_sessions",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    let sessions_arr = sessions_resp
+        .get("sessions")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing sessions array")?;
+    assert_eq!(sessions_arr.len(), 2);
+    assert_eq!(
+        sessions_arr[0]
+            .get("buddy_species")
+            .and_then(JsonValue::as_str),
+        Some("mumbo")
+    );
+    assert_eq!(
+        sessions_arr[1]
+            .get("buddy_species")
+            .and_then(JsonValue::as_str),
+        Some("crypto")
+    );
+
+    let mut status_args = BTreeMap::new();
+    status_args.insert(
+        "session_id".into(),
+        JsonValue::Integer(i64::try_from(second_session.raw())?),
+    );
+    let status_resp = extract_tool_payload(&call_tool(
+        &mut server,
+        13,
+        "get_session_status",
+        JsonValue::Object(status_args),
+    )?)?;
+    assert_eq!(
+        status_resp.get("title").and_then(JsonValue::as_str),
+        Some("claude")
+    );
+    assert_eq!(
+        status_resp.get("status").and_then(JsonValue::as_str),
+        Some("running")
+    );
+
+    let mut focus_args = BTreeMap::new();
+    focus_args.insert("session_id".into(), JsonValue::Integer(1));
+    let focus_resp = extract_tool_payload(&call_tool(
+        &mut server,
+        14,
+        "focus_session",
+        JsonValue::Object(focus_args),
+    )?)?;
+    assert_eq!(
+        focus_resp
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        server.backend().runtime().controller().active_session_id(),
+        Some(SessionId::new(1))
+    );
+
+    let tickets_resp = extract_tool_payload(&call_tool(
+        &mut server,
+        15,
+        "list_tickets",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    let tickets_arr = tickets_resp
+        .get("tickets")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing tickets array")?;
+    assert_eq!(tickets_arr.len(), 1);
+    assert_eq!(
+        tickets_arr[0].get("id").and_then(JsonValue::as_str),
+        Some("owo-workshop/owo-mux#18")
+    );
+    assert_eq!(
+        tickets_arr[0].get("state").and_then(JsonValue::as_str),
+        Some("frontier")
+    );
+    Ok(())
+}
+
+#[test]
+fn orchestrate_tools_fail_closed_by_default_and_leave_state_unchanged() -> TestResult {
+    let mut sim = SimControlServer::new_with_local_session()?;
+    sim.set_tickets(vec![sample_ticket(18, "Build MCP server")?]);
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let initial_session_count = server.backend().runtime().controller().sessions().len();
+    assert_eq!(initial_session_count, 1);
+
+    let mut create_args = BTreeMap::new();
+    create_args.insert("title".into(), JsonValue::String("sneaky".into()));
+    let create_resp = call_tool(
+        &mut server,
+        1,
+        "create_session",
+        JsonValue::Object(create_args),
+    )?;
+    assert_eq!(
+        create_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+    assert_eq!(
+        server.backend().runtime().controller().sessions().len(),
+        initial_session_count
+    );
+
+    let mut dispatch_args = BTreeMap::new();
+    dispatch_args.insert(
+        "ticket_id".into(),
+        JsonValue::String("owo-workshop/owo-mux#18".into()),
+    );
+    let dispatch_resp = call_tool(
+        &mut server,
+        2,
+        "dispatch_ticket",
+        JsonValue::Object(dispatch_args),
+    )?;
+    assert_eq!(
+        dispatch_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .linked_sessions_by_ticket()
+            .is_empty()
+    );
+
+    let mut keys_args = BTreeMap::new();
+    keys_args.insert("session_id".into(), JsonValue::Integer(1));
+    keys_args.insert("text".into(), JsonValue::String("rm -rf /".into()));
+    keys_args.insert("enter".into(), JsonValue::Bool(true));
+    let keys_resp = call_tool(&mut server, 3, "send_keys", JsonValue::Object(keys_args))?;
+    assert_eq!(
+        keys_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+    assert_eq!(
+        server
+            .backend()
+            .runtime()
+            .session_backend()
+            .written_input(SessionId::new(1)),
+        Some(&b""[..])
+    );
+    Ok(())
+}
+
+#[test]
+fn orchestrate_tools_succeed_when_explicitly_opted_in() -> TestResult {
+    let mut sim = SimControlServer::new_with_local_session()?;
+    sim.set_tickets(vec![sample_ticket(18, "Build MCP server")?]);
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
+
+    let mut create_args = BTreeMap::new();
+    create_args.insert("title".into(), JsonValue::String("worker".into()));
+    create_args.insert(
+        "working_directory".into(),
+        JsonValue::String("/tmp/work".into()),
+    );
+    let created = extract_tool_payload(&call_tool(
+        &mut server,
+        1,
+        "create_session",
+        JsonValue::Object(create_args),
+    )?)?;
+    let created_id = created
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing created session_id")?;
+    assert_eq!(created_id, 2);
+
+    let mut keys_args = BTreeMap::new();
+    keys_args.insert("session_id".into(), JsonValue::Integer(2));
+    keys_args.insert("text".into(), JsonValue::String("cargo test".into()));
+    keys_args.insert("enter".into(), JsonValue::Bool(true));
+    let sent = extract_tool_payload(&call_tool(
+        &mut server,
+        2,
+        "send_keys",
+        JsonValue::Object(keys_args),
+    )?)?;
+    assert_eq!(sent.get("sent_bytes").and_then(JsonValue::as_u64), Some(11));
+    assert_eq!(
+        server
+            .backend()
+            .runtime()
+            .session_backend()
+            .written_input(SessionId::new(2)),
+        Some(&b"cargo test\r"[..])
+    );
+
+    let mut dispatch_args = BTreeMap::new();
+    dispatch_args.insert(
+        "ticket_id".into(),
+        JsonValue::String("owo-workshop/owo-mux#18".into()),
+    );
+    dispatch_args.insert("host_id".into(), JsonValue::String("local".into()));
+    dispatch_args.insert("agent".into(), JsonValue::String("claude".into()));
+    let dispatched = extract_tool_payload(&call_tool(
+        &mut server,
+        3,
+        "dispatch_ticket",
+        JsonValue::Object(dispatch_args),
+    )?)?;
+    let dispatched_session_id = dispatched
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing dispatched session_id")?;
+    assert_eq!(dispatched_session_id, 3);
+    assert_eq!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .linked_sessions_by_ticket()
+            .get(&TicketId::new("owo-workshop/owo-mux#18")),
+        Some(&SessionId::new(3))
+    );
+    assert_eq!(
+        server.backend().runtime().controller().tickets()[0].state,
+        TicketState::Active
+    );
+
+    let mut oversized_args = BTreeMap::new();
+    oversized_args.insert("session_id".into(), JsonValue::Integer(2));
+    oversized_args.insert(
+        "text".into(),
+        JsonValue::String("x".repeat(MAX_SEND_KEYS_BYTES + 1)),
+    );
+    let oversized_resp = call_tool(
+        &mut server,
+        4,
+        "send_keys",
+        JsonValue::Object(oversized_args),
+    )?;
+    assert_eq!(
+        oversized_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let round_trip_cmd = ControlCommand::SendKeys {
+        session_id: Some(SessionId::new(2)),
+        text: "echo ok".into(),
+        keys: Vec::new(),
+        enter: true,
+        bracketed_paste: false,
+    };
+    assert_eq!(round_trip_cmd.tier(), CapabilityTier::Orchestrate);
+    let re_parsed = ControlCommand::from_tool_call(
+        round_trip_cmd.tool_name(),
+        &round_trip_cmd.to_wire_params(),
+    )?;
+    assert_eq!(re_parsed, round_trip_cmd);
+
+    let mut list_args = BTreeMap::new();
+    list_args.insert(
+        "host_id".into(),
+        JsonValue::String(HostId::new("local").to_string()),
+    );
+    list_args.insert(
+        "status".into(),
+        JsonValue::String(SessionStatus::Running.as_str().into()),
+    );
+    let filtered = extract_tool_payload(&call_tool(
+        &mut server,
+        5,
+        "list_sessions",
+        JsonValue::Object(list_args),
+    )?)?;
+    assert_eq!(
+        filtered
+            .get("sessions")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(3)
+    );
+    Ok(())
+}
+
+#[test]
+fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> TestResult {
+    let exact_depth = format!("{}{}", "[".repeat(64), "]".repeat(64));
+    assert!(parse_json(&exact_depth).is_ok());
+    let over_depth = format!("{}{}", "[".repeat(65), "]".repeat(65));
+    assert!(matches!(
+        parse_json(&over_depth),
+        Err(ControlError::ParseError(_))
+    ));
+
+    let mut server = McpServer::new(
+        McpPolicy::default(),
+        SimControlServer::new_with_local_session()?,
+    );
+    let empty_obj_resp = call_mcp(&mut server, "{}")?;
+    assert_eq!(
+        empty_obj_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(owo_mux_core::JSONRPC_INVALID_REQUEST)
+    );
+    let bad_id_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+    )?;
+    assert_eq!(
+        bad_id_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(owo_mux_core::JSONRPC_INVALID_REQUEST)
+    );
+
+    let denied_before_parse = call_tool(
+        &mut server,
+        10,
+        "send_keys",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    assert_eq!(
+        denied_before_parse
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    let mut reserved_args = BTreeMap::new();
+    reserved_args.insert("id".into(), JsonValue::String("artifact".into()));
+    reserved_args.insert("path".into(), JsonValue::String("/tmp/viz".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("register_wasm_panel", &JsonValue::Object(reserved_args)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut exact_id = BTreeMap::new();
+    exact_id.insert(
+        "id".into(),
+        JsonValue::String("a".repeat(owo_mux_core::MAX_WASM_PANEL_ID_LEN)),
+    );
+    exact_id.insert("path".into(), JsonValue::String("/tmp/viz".into()));
+    assert!(
+        ControlCommand::from_tool_call("register_wasm_panel", &JsonValue::Object(exact_id)).is_ok()
+    );
+
+    let mut over_id = BTreeMap::new();
+    over_id.insert(
+        "id".into(),
+        JsonValue::String("a".repeat(owo_mux_core::MAX_WASM_PANEL_ID_LEN + 1)),
+    );
+    over_id.insert("path".into(), JsonValue::String("/tmp/viz".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("register_wasm_panel", &JsonValue::Object(over_id)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut opt_in = McpServer::new(
+        McpPolicy::with_orchestrate(true),
+        SimControlServer::new_with_local_session()?,
+    );
+    let list_resp = call_mcp(
+        &mut opt_in,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    )?;
+    let tools = list_resp
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing tools")?;
+    let create_tool = tools
+        .iter()
+        .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("create_session"))
+        .ok_or("missing create_session")?;
+    assert_eq!(
+        create_tool
+            .get("inputSchema")
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.get("args"))
+            .and_then(|a| a.get("items"))
+            .and_then(|i| i.get("type"))
+            .and_then(JsonValue::as_str),
+        Some("string")
+    );
+    let note_tool = tools
+        .iter()
+        .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("set_buddy_note"))
+        .ok_or("missing set_buddy_note")?;
+    assert_eq!(
+        note_tool
+            .get("inputSchema")
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.get("note"))
+            .and_then(|n| n.get("type"))
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(2)
+    );
+
+    let mut exact_keys = BTreeMap::new();
+    exact_keys.insert("session_id".into(), JsonValue::Integer(1));
+    exact_keys.insert(
+        "text".into(),
+        JsonValue::String("x".repeat(MAX_SEND_KEYS_BYTES)),
+    );
+    assert!(ControlCommand::from_tool_call("send_keys", &JsonValue::Object(exact_keys)).is_ok());
+
+    let mut enter_only = BTreeMap::new();
+    enter_only.insert("session_id".into(), JsonValue::Integer(1));
+    enter_only.insert("text".into(), JsonValue::String(String::new()));
+    enter_only.insert("enter".into(), JsonValue::Bool(true));
+    let enter_resp = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        2,
+        "send_keys",
+        JsonValue::Object(enter_only),
+    )?)?;
+    assert_eq!(
+        enter_resp.get("sent_bytes").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+
+    let mut sim_dup = SimControlServer::new_with_local_session()?;
+    sim_dup.set_tickets(vec![sample_ticket(18, "MCP server")?]);
+    let mut dup_server = McpServer::new(McpPolicy::with_orchestrate(true), sim_dup);
+    let mut disp_args = BTreeMap::new();
+    disp_args.insert(
+        "ticket_id".into(),
+        JsonValue::String("owo-workshop/owo-mux#18".into()),
+    );
+    let _first = extract_tool_payload(&call_tool(
+        &mut dup_server,
+        1,
+        "dispatch_ticket",
+        JsonValue::Object(disp_args.clone()),
+    )?)?;
+    let second = call_tool(
+        &mut dup_server,
+        2,
+        "dispatch_ticket",
+        JsonValue::Object(disp_args),
+    )?;
+    assert_eq!(
+        second
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        dup_server.backend().runtime().controller().sessions().len(),
+        2
+    );
+
+    let multi_toml = r#"
+[tickets]
+watched_repos = [
+    "owo-workshop/owo-mux",
+]
+
+[mcp]
+allow_orchestrate = true
+socket_path = "~/Library/Application Support/owo-mux/control.sock"
+"#;
+    let parsed_cfg = parse_mcp_config(multi_toml)?;
+    assert!(parsed_cfg.allow_orchestrate);
+    assert_eq!(
+        parsed_cfg.socket_path,
+        Some(PathBuf::from(
+            "~/Library/Application Support/owo-mux/control.sock"
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() -> TestResult {
+    let activate_cmd =
+        ControlCommand::from_tool_call("activate", &JsonValue::Object(BTreeMap::new()))?;
+    assert_eq!(activate_cmd, ControlCommand::Activate);
+    assert_eq!(activate_cmd.tier(), CapabilityTier::Read);
+    assert_eq!(activate_cmd.tool_name(), "activate");
+    assert_eq!(
+        ControlCommand::from_tool_call(activate_cmd.tool_name(), &activate_cmd.to_wire_params())?,
+        ControlCommand::Activate
+    );
+
+    let mut bad_activate_args = BTreeMap::new();
+    bad_activate_args.insert("force".into(), JsonValue::Bool(true));
+    assert!(matches!(
+        ControlCommand::from_tool_call("activate", &JsonValue::Object(bad_activate_args)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut focus_default = BTreeMap::new();
+    focus_default.insert("session_id".into(), JsonValue::Integer(1));
+    let focus_default_cmd =
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(focus_default))?;
+    assert_eq!(
+        focus_default_cmd,
+        ControlCommand::FocusSession {
+            target: FocusTarget::SessionId(SessionId::new(1)),
+            activate: true,
+        }
+    );
+    assert_eq!(focus_default_cmd.to_wire_params().get("activate"), None);
+    let mut focus_null_activate = BTreeMap::new();
+    focus_null_activate.insert("session_id".into(), JsonValue::Integer(1));
+    focus_null_activate.insert("activate".into(), JsonValue::Null);
+    assert_eq!(
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(focus_null_activate))?,
+        focus_default_cmd
+    );
+    let mut focus_no_activate = BTreeMap::new();
+    focus_no_activate.insert("session_id".into(), JsonValue::Integer(1));
+    focus_no_activate.insert("activate".into(), JsonValue::Bool(false));
+    let focus_cmd =
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(focus_no_activate))?;
+    assert_eq!(
+        focus_cmd,
+        ControlCommand::FocusSession {
+            target: FocusTarget::SessionId(SessionId::new(1)),
+            activate: false,
+        }
+    );
+    assert_eq!(
+        focus_cmd.to_wire_params().get("activate"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        ControlCommand::from_tool_call(focus_cmd.tool_name(), &focus_cmd.to_wire_params())?,
+        focus_cmd
+    );
+
+    let mut focus_bad_activate = BTreeMap::new();
+    focus_bad_activate.insert("session_id".into(), JsonValue::Integer(1));
+    focus_bad_activate.insert("activate".into(), JsonValue::String("yes".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(focus_bad_activate)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let create_default =
+        ControlCommand::from_tool_call("create_session", &JsonValue::Object(BTreeMap::new()))?;
+    assert!(matches!(
+        create_default,
+        ControlCommand::CreateSession { activate: true, .. }
+    ));
+    assert_eq!(create_default.to_wire_params().get("activate"), None);
+    let mut create_null_activate = BTreeMap::new();
+    create_null_activate.insert("activate".into(), JsonValue::Null);
+    assert_eq!(
+        ControlCommand::from_tool_call("create_session", &JsonValue::Object(create_null_activate))?,
+        create_default
+    );
+    let mut create_silent_args = BTreeMap::new();
+    create_silent_args.insert("title".into(), JsonValue::String("bg".into()));
+    create_silent_args.insert("activate".into(), JsonValue::Bool(false));
+    let create_silent =
+        ControlCommand::from_tool_call("create_session", &JsonValue::Object(create_silent_args))?;
+    assert!(matches!(
+        create_silent,
+        ControlCommand::CreateSession {
+            activate: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        ControlCommand::from_tool_call(create_silent.tool_name(), &create_silent.to_wire_params())?,
+        create_silent
+    );
+
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let second = sim
+        .runtime_mut()
+        .spawn_local_session("second".into(), None)?;
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
+    assert_eq!(server.backend().window_activation_count(), 0);
+
+    let act_payload = extract_tool_payload(&call_tool(
+        &mut server,
+        1,
+        "activate",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        act_payload.get("activated").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        act_payload
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(second.raw())
+    );
+    assert_eq!(server.backend().window_activation_count(), 1);
+
+    let mut focus_args = BTreeMap::new();
+    focus_args.insert("session_id".into(), JsonValue::Integer(1));
+    let focused = extract_tool_payload(&call_tool(
+        &mut server,
+        2,
+        "focus_session",
+        JsonValue::Object(focus_args),
+    )?)?;
+    assert_eq!(
+        focused.get("activated").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(server.backend().window_activation_count(), 2);
+
+    let mut focus_bg = BTreeMap::new();
+    focus_bg.insert(
+        "session_id".into(),
+        JsonValue::Integer(i64::try_from(second.raw())?),
+    );
+    focus_bg.insert("activate".into(), JsonValue::Bool(false));
+    let focused_bg = extract_tool_payload(&call_tool(
+        &mut server,
+        3,
+        "focus_session",
+        JsonValue::Object(focus_bg),
+    )?)?;
+    assert_eq!(
+        focused_bg.get("activated").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        server.backend().runtime().controller().active_session_id(),
+        Some(second)
+    );
+    assert_eq!(server.backend().window_activation_count(), 2);
+
+    let created_fg = extract_tool_payload(&call_tool(
+        &mut server,
+        4,
+        "create_session",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        created_fg.get("activated").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(server.backend().window_activation_count(), 3);
+
+    let mut create_bg_args = BTreeMap::new();
+    create_bg_args.insert("activate".into(), JsonValue::Bool(false));
+    let created_bg = extract_tool_payload(&call_tool(
+        &mut server,
+        5,
+        "create_session",
+        JsonValue::Object(create_bg_args),
+    )?)?;
+    assert_eq!(
+        created_bg.get("activated").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(server.backend().window_activation_count(), 3);
+    Ok(())
+}
+
+#[test]
+fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
+    let threshold = DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS;
+
+    assert_eq!(
+        evaluate_ui_heartbeat(Some(10_000), 10_000 + threshold, threshold),
+        (HealthStatus::Ok, Some(threshold))
+    );
+    assert_eq!(
+        evaluate_ui_heartbeat(Some(10_000), 10_000 + threshold + 1, threshold),
+        (HealthStatus::UiStalled, Some(threshold + 1))
+    );
+    assert_eq!(
+        evaluate_ui_heartbeat(None, 20_000, threshold),
+        (HealthStatus::UiStalled, None)
+    );
+    assert_eq!(
+        evaluate_ui_heartbeat(Some(50_000), 49_500, threshold),
+        (HealthStatus::Ok, Some(0))
+    );
+
+    let heartbeat = UiHeartbeat::new(Some(100_000), threshold);
+    let ok_report = heartbeat.snapshot_at(100_000 + 250, 4242, Path::new("/tmp/cb.sock"), true);
+    assert_eq!(ok_report.status, HealthStatus::Ok);
+    assert!(ok_report.status.is_healthy());
+    assert_eq!(ok_report.pid, Some(4242));
+    assert_eq!(ok_report.heartbeat_age_ms, Some(250));
+    assert_eq!(ok_report.allow_orchestrate, Some(true));
+    assert_eq!(ok_report.socket_path, "/tmp/cb.sock");
+    assert_eq!(ok_report.version, env!("CARGO_PKG_VERSION"));
+
+    let stalled_report = heartbeat.snapshot_at(
+        100_000 + threshold + 1,
+        4242,
+        Path::new("/tmp/cb.sock"),
+        false,
+    );
+    assert_eq!(stalled_report.status, HealthStatus::UiStalled);
+    assert!(!stalled_report.status.is_healthy());
+    assert_eq!(stalled_report.heartbeat_age_ms, Some(threshold + 1));
+
+    heartbeat.record_beat(100_000 + threshold + 1);
+    let recovered = heartbeat.snapshot_at(
+        100_000 + threshold + 50,
+        4242,
+        Path::new("/tmp/cb.sock"),
+        false,
+    );
+    assert_eq!(recovered.status, HealthStatus::Ok);
+    assert_eq!(recovered.heartbeat_age_ms, Some(49));
+
+    let req_line = encode_control_health_request(7);
+    let mut dispatch_called = false;
+    let resp_line = handle_control_socket_line_with_health(
+        &req_line,
+        McpPolicy::default(),
+        || ok_report.to_json(),
+        |_cmd| {
+            dispatch_called = true;
+            Err(ControlError::ExecutionFailed("should not run".into()))
+        },
+    );
+    assert!(!dispatch_called);
+    let decoded: HealthReport = decode_control_health_response(7, &resp_line)?;
+    assert_eq!(decoded, ok_report);
+
+    let empty_hb = UiHeartbeat::new(None, threshold);
+    assert_eq!(empty_hb.last_beat_epoch_ms(), None);
+    let zero_hb = UiHeartbeat::new(Some(0), threshold);
+    assert_eq!(zero_hb.last_beat_epoch_ms(), Some(0));
+    assert_eq!(
+        zero_hb
+            .snapshot_at(threshold, 1, Path::new("/tmp/cb.sock"), false)
+            .status,
+        HealthStatus::Ok
+    );
+    assert_eq!(
+        zero_hb
+            .snapshot_at(threshold + 1, 1, Path::new("/tmp/cb.sock"), false)
+            .status,
+        HealthStatus::UiStalled
+    );
+    empty_hb.record_beat(0);
+    assert_eq!(empty_hb.last_beat_epoch_ms(), Some(0));
+
+    let unsupported_resp =
+        owo_mux_core::handle_control_socket_line(&req_line, McpPolicy::default(), |_cmd| {
+            Err(ControlError::ExecutionFailed("should not run".into()))
+        });
+    assert!(matches!(
+        decode_control_health_response(7, &unsupported_resp),
+        Err(ControlError::MethodNotFound(_))
+    ));
+
+    assert!(matches!(
+        decode_control_health_response(99, &resp_line),
+        Err(ControlError::ParseError(_))
+    ));
+    assert!(matches!(
+        decode_control_health_response(
+            7,
+            r#"{"jsonrpc":"2.0","id":7,"result":{"status":"bogus","socket_path":"/tmp/cb.sock","version":"0.1.0"}}"#
+        ),
+        Err(ControlError::ParseError(_))
+    ));
+    assert!(matches!(
+        decode_control_health_response(
+            7,
+            r#"{"jsonrpc":"2.0","id":7,"result":{"status":"ok","pid":"not-a-num","socket_path":"/tmp/cb.sock","version":"0.1.0"}}"#
+        ),
+        Err(ControlError::ParseError(_))
+    ));
+    assert!(matches!(
+        HealthReport::from_json(&JsonValue::Null),
+        Err(ControlError::ParseError(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn mcp_open_artifact_and_set_layout_switch_right_drawer_tabs_and_preserve_artifact() -> TestResult {
+    let temp = TempFixtureDir::new("right-drawer-mcp")?;
+    let wasm_dir = temp.path().join("drawer-wasm");
+    fs::create_dir_all(&wasm_dir)?;
+    fs::write(
+        wasm_dir.join("index.html"),
+        "<!doctype html><body>WASM</body>",
+    )?;
+    fs::write(wasm_dir.join("module.wasm"), SAMPLE_MINIMAL_WASM)?;
+
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+    );
+    assert!(
+        !server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact)
+    );
+
+    let mut open_args = BTreeMap::new();
+    open_args.insert(
+        "target".into(),
+        JsonValue::String("https://example.com/preview".into()),
+    );
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        1,
+        "open_artifact",
+        JsonValue::Object(open_args),
+    )?)?;
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact)
+    );
+    assert!(
+        !server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+    );
+
+    let mut tickets_args = BTreeMap::new();
+    tickets_args.insert("tickets".into(), JsonValue::Bool(true));
+    let tickets_layout = extract_tool_payload(&call_tool(
+        &mut server,
+        2,
+        "set_layout",
+        JsonValue::Object(tickets_args),
+    )?)?;
+    assert_eq!(
+        tickets_layout.get("tickets").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        tickets_layout.get("artifact").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut reload_args = BTreeMap::new();
+    reload_args.insert("panel_id".into(), JsonValue::String("artifact".into()));
+    let reloaded = extract_tool_payload(&call_tool(
+        &mut server,
+        3,
+        "reload_panel",
+        JsonValue::Object(reload_args),
+    )?)?;
+    assert_eq!(
+        reloaded.get("reloaded").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut review_args = BTreeMap::new();
+    review_args.insert("preset".into(), JsonValue::String("review".into()));
+    let review = extract_tool_payload(&call_tool(
+        &mut server,
+        4,
+        "set_layout",
+        JsonValue::Object(review_args),
+    )?)?;
+    assert_eq!(
+        review.get("sidebar").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        review.get("tickets").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        review.get("artifact").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut focus_args = BTreeMap::new();
+    focus_args.insert("preset".into(), JsonValue::String("focus".into()));
+    let focus = extract_tool_payload(&call_tool(
+        &mut server,
+        5,
+        "set_layout",
+        JsonValue::Object(focus_args),
+    )?)?;
+    assert_eq!(
+        focus.get("preset").and_then(JsonValue::as_str),
+        Some("focus")
+    );
+    assert_eq!(
+        focus.get("sidebar").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        focus.get("tickets").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        focus.get("artifact").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut default_args = BTreeMap::new();
+    default_args.insert("preset".into(), JsonValue::String("default".into()));
+    let default_layout = extract_tool_payload(&call_tool(
+        &mut server,
+        6,
+        "set_layout",
+        JsonValue::Object(default_args),
+    )?)?;
+    assert_eq!(
+        default_layout.get("sidebar").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        default_layout.get("tickets").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        default_layout.get("artifact").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut both_args = BTreeMap::new();
+    both_args.insert("tickets".into(), JsonValue::Bool(true));
+    both_args.insert("artifact".into(), JsonValue::Bool(true));
+    let both = extract_tool_payload(&call_tool(
+        &mut server,
+        7,
+        "set_layout",
+        JsonValue::Object(both_args),
+    )?)?;
+    assert_eq!(
+        both.get("tickets").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        both.get("artifact").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut wasm_args = BTreeMap::new();
+    wasm_args.insert("id".into(), JsonValue::String("drawer-viz".into()));
+    wasm_args.insert(
+        "path".into(),
+        JsonValue::String(wasm_dir.to_string_lossy().into_owned()),
+    );
+    wasm_args.insert("open".into(), JsonValue::Bool(true));
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        8,
+        "register_wasm_panel",
+        JsonValue::Object(wasm_args),
+    )?)?;
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact)
+    );
+    assert!(
+        !server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+    );
+    Ok(())
+}
+
+#[test]
+fn parse_terminal_key_name_covers_all_required_keys_and_rejects_invalid_names() -> TestResult {
+    let expected_cases: &[(&str, &[u8], &[u8])] = &[
+        ("ctrl-c", b"\x03", b"\x03"),
+        ("CTRL-D", b"\x04", b"\x04"),
+        ("ctrl-z", b"\x1a", b"\x1a"),
+        ("ctrl-space", b"\x00", b"\x00"),
+        ("alt-b", b"\x1bb", b"\x1bb"),
+        ("alt-enter", b"\x1b\r", b"\x1b\r"),
+        ("shift-enter", b"\n", b"\n"),
+        ("alt-backspace", b"\x1b\x7f", b"\x1b\x7f"),
+        ("f1", b"\x1bOP", b"\x1bOP"),
+        ("ctrl-left", b"\x1b[1;5D", b"\x1b[1;5D"),
+        ("escape", b"\x1b", b"\x1b"),
+        ("esc", b"\x1b", b"\x1b"),
+        ("tab", b"\t", b"\t"),
+        ("shift-tab", b"\x1b[Z", b"\x1b[Z"),
+        ("backtab", b"\x1b[Z", b"\x1b[Z"),
+        ("enter", b"\r", b"\r"),
+        ("return", b"\r", b"\r"),
+        ("backspace", b"\x7f", b"\x7f"),
+        ("up", b"\x1b[A", b"\x1bOA"),
+        ("down", b"\x1b[B", b"\x1bOB"),
+        ("left", b"\x1b[D", b"\x1bOD"),
+        ("right", b"\x1b[C", b"\x1bOC"),
+        ("home", b"\x1b[H", b"\x1bOH"),
+        ("end", b"\x1b[F", b"\x1bOF"),
+        ("page-up", b"\x1b[5~", b"\x1b[5~"),
+        ("page-down", b"\x1b[6~", b"\x1b[6~"),
+        ("space", b" ", b" "),
+        ("delete", b"\x1b[3~", b"\x1b[3~"),
+    ];
+
+    for &(name, normal_bytes, app_bytes) in expected_cases {
+        let parsed = parse_terminal_key_name(name)?;
+        assert_eq!(
+            encode_key_input(&parsed, false).as_deref(),
+            Some(normal_bytes),
+            "normal-mode encoding mismatch for key `{name}`"
+        );
+        assert_eq!(
+            encode_key_input(&parsed, true).as_deref(),
+            Some(app_bytes),
+            "application-mode encoding mismatch for key `{name}`"
+        );
+    }
+
+    for invalid in [
+        "",
+        "   ",
+        "bogus",
+        "ctrl-1",
+        "cmd-q",
+        "ctrl-",
+        "meta-a",
+        "ctrl-ctrl-c",
+        "ctrl-enter",
+        "alt-shift-enter",
+        "ctrl-tab",
+        "alt-tab",
+        "shift-backtab",
+        "ctrl-backspace",
+        "shift-backspace",
+        "ctrl-escape",
+        "alt-escape",
+        "shift-escape",
+        "shift-space",
+    ] {
+        assert!(
+            matches!(
+                parse_terminal_key_name(invalid),
+                Err(ControlError::InvalidParams { .. })
+            ),
+            "expected invalid key `{invalid}` to fail"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands() -> TestResult {
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let second = sim
+        .runtime_mut()
+        .spawn_local_session("second".into(), Some("/tmp/second".into()))?;
+    let third = sim
+        .runtime_mut()
+        .spawn_local_session("third".into(), Some("/tmp/third".into()))?;
+    assert_eq!(sim.runtime().controller().active_session_id(), Some(third));
+
+    let mut default_server = McpServer::new(McpPolicy::default(), sim);
+
+    for denied_tool in ["close_session", "read_terminal", "quit"] {
+        let resp = call_tool(
+            &mut default_server,
+            100,
+            denied_tool,
+            JsonValue::Object(BTreeMap::new()),
+        )?;
+        assert_eq!(
+            resp.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(JSONRPC_CAPABILITY_DENIED),
+            "expected default MCP policy to deny `{denied_tool}`"
+        );
+    }
+
+    let mut index_focus = BTreeMap::new();
+    index_focus.insert("index".into(), JsonValue::Integer(1));
+    let focused_1 = extract_tool_payload(&call_tool(
+        &mut default_server,
+        1,
+        "focus_session",
+        JsonValue::Object(index_focus),
+    )?)?;
+    assert_eq!(
+        focused_1
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        focused_1.get("activated").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(default_server.backend().window_activation_count(), 1);
+
+    let mut zero_index = BTreeMap::new();
+    zero_index.insert("index".into(), JsonValue::Integer(0));
+    assert!(matches!(
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(zero_index)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut both_targets = BTreeMap::new();
+    both_targets.insert("session_id".into(), JsonValue::Integer(1));
+    both_targets.insert("index".into(), JsonValue::Integer(1));
+    assert!(matches!(
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(both_targets)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut oob_index = BTreeMap::new();
+    oob_index.insert("index".into(), JsonValue::Integer(4));
+    let oob_resp = call_tool(
+        &mut default_server,
+        2,
+        "focus_session",
+        JsonValue::Object(oob_index),
+    )?;
+    assert_eq!(
+        oob_resp
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut cycle_next = BTreeMap::new();
+    cycle_next.insert("direction".into(), JsonValue::String("next".into()));
+    let next_resp = extract_tool_payload(&call_tool(
+        &mut default_server,
+        3,
+        "cycle_session",
+        JsonValue::Object(cycle_next),
+    )?)?;
+    assert_eq!(
+        next_resp
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(second.raw())
+    );
+    assert_eq!(
+        next_resp
+            .get("session")
+            .and_then(|s| s.get("title"))
+            .and_then(JsonValue::as_str),
+        Some("second")
+    );
+    assert_eq!(default_server.backend().window_activation_count(), 2);
+
+    let mut cycle_prev = BTreeMap::new();
+    cycle_prev.insert("direction".into(), JsonValue::String("prev".into()));
+    cycle_prev.insert("activate".into(), JsonValue::Bool(false));
+    let prev_resp = extract_tool_payload(&call_tool(
+        &mut default_server,
+        4,
+        "cycle_session",
+        JsonValue::Object(cycle_prev.clone()),
+    )?)?;
+    assert_eq!(
+        prev_resp
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        prev_resp.get("activated").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(default_server.backend().window_activation_count(), 2);
+
+    let wrapped_prev = extract_tool_payload(&call_tool(
+        &mut default_server,
+        5,
+        "cycle_session",
+        JsonValue::Object(cycle_prev),
+    )?)?;
+    assert_eq!(
+        wrapped_prev
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(third.raw())
+    );
+
+    let no_attn = extract_tool_payload(&call_tool(
+        &mut default_server,
+        6,
+        "focus_next_attention",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        no_attn.get("focused").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        no_attn.get("activated").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(default_server.backend().window_activation_count(), 2);
+
+    let mut sim_opt_in = SimControlServer::new_with_local_session()?;
+    let worker_id = sim_opt_in
+        .runtime_mut()
+        .spawn_local_session("worker".into(), Some("/tmp/work".into()))?;
+    sim_opt_in
+        .runtime_mut()
+        .session_backend_mut()
+        .push_output(SessionId::new(1), b"hello-one\x07".to_vec())?;
+    sim_opt_in
+        .runtime_mut()
+        .session_backend_mut()
+        .push_output(worker_id, b"\x1b[?1hprompt> ready".to_vec())?;
+    sim_opt_in.runtime_mut().pump_events_at(500)?;
+
+    let mut opt_in = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt_in);
+
+    let attn_hit = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        10,
+        "focus_next_attention",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        attn_hit.get("focused").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        attn_hit
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        attn_hit.get("activated").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(opt_in.backend().window_activation_count(), 1);
+
+    let read_active = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        11,
+        "read_terminal",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        read_active.get("session_id").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        read_active.get("text").and_then(JsonValue::as_str),
+        Some("hello-one")
+    );
+    assert_eq!(
+        read_active.get("cols").and_then(JsonValue::as_u64),
+        Some(80)
+    );
+    assert_eq!(
+        read_active.get("rows").and_then(JsonValue::as_u64),
+        Some(24)
+    );
+
+    let mut read_worker_args = BTreeMap::new();
+    read_worker_args.insert(
+        "session_id".into(),
+        JsonValue::Integer(i64::try_from(worker_id.raw())?),
+    );
+    let read_worker = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        12,
+        "read_terminal",
+        JsonValue::Object(read_worker_args),
+    )?)?;
+    assert_eq!(
+        read_worker.get("text").and_then(JsonValue::as_str),
+        Some("prompt> ready")
+    );
+
+    let mut key_only_args = BTreeMap::new();
+    key_only_args.insert("key".into(), JsonValue::String("ctrl-c".into()));
+    let key_sent = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        13,
+        "send_keys",
+        JsonValue::Object(key_only_args),
+    )?)?;
+    assert_eq!(
+        key_sent.get("session_id").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        key_sent.get("sent_bytes").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        opt_in
+            .backend()
+            .runtime()
+            .session_backend()
+            .written_input(SessionId::new(1)),
+        Some(&b"\x03"[..])
+    );
+
+    let mut combo_args = BTreeMap::new();
+    combo_args.insert(
+        "session_id".into(),
+        JsonValue::Integer(i64::try_from(worker_id.raw())?),
+    );
+    combo_args.insert("text".into(), JsonValue::String("ls".into()));
+    combo_args.insert(
+        "keys".into(),
+        JsonValue::Array(vec![
+            JsonValue::String("up".into()),
+            JsonValue::String("tab".into()),
+        ]),
+    );
+    combo_args.insert("enter".into(), JsonValue::Bool(true));
+    let combo_sent = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        14,
+        "send_keys",
+        JsonValue::Object(combo_args),
+    )?)?;
+    assert_eq!(
+        combo_sent.get("sent_bytes").and_then(JsonValue::as_u64),
+        Some(7)
+    );
+    assert_eq!(
+        opt_in
+            .backend()
+            .runtime()
+            .session_backend()
+            .written_input(worker_id),
+        Some(&b"ls\x1bOA\t\r"[..])
+    );
+
+    let mut both_key_and_keys = BTreeMap::new();
+    both_key_and_keys.insert("key".into(), JsonValue::String("ctrl-c".into()));
+    both_key_and_keys.insert(
+        "keys".into(),
+        JsonValue::Array(vec![JsonValue::String("escape".into())]),
+    );
+    assert!(matches!(
+        ControlCommand::from_tool_call("send_keys", &JsonValue::Object(both_key_and_keys)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let closed_active = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        15,
+        "close_session",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        closed_active.get("closed").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        closed_active.get("session_id").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        closed_active
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(worker_id.raw())
+    );
+    assert_eq!(
+        closed_active
+            .get("remaining_sessions")
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+
+    let quit_resp = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        16,
+        "quit",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        quit_resp.get("quitting").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(opt_in.backend().quit_requested());
+
+    let ctl_cmd = ControlCommand::SendKeys {
+        session_id: None,
+        text: "echo ctl".into(),
+        keys: vec!["escape".into()],
+        enter: true,
+        bracketed_paste: false,
+    };
+    let round_tripped =
+        ControlCommand::from_tool_call(ctl_cmd.tool_name(), &ctl_cmd.to_wire_params())?;
+    assert_eq!(round_tripped, ctl_cmd);
+
+    let tools_line = encode_control_socket_request(20, &ctl_cmd);
+    let ctl_line = encode_control_ctl_request(21, &ctl_cmd);
+    let mut sim_wire = SimControlServer::new_with_local_session()?;
+    let denied_tools = handle_control_socket_line_with_health(
+        &tools_line,
+        McpPolicy::default(),
+        || JsonValue::Object(BTreeMap::new()),
+        |cmd| sim_wire.execute(cmd),
+    );
+    assert!(matches!(
+        decode_control_socket_response(20, "send_keys", CapabilityTier::Orchestrate, &denied_tools),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+
+    let allowed_ctl = handle_control_socket_line_with_health(
+        &ctl_line,
+        McpPolicy::default(),
+        || JsonValue::Object(BTreeMap::new()),
+        |cmd| sim_wire.execute(cmd),
+    );
+    let ctl_result =
+        decode_control_socket_response(21, "send_keys", CapabilityTier::Orchestrate, &allowed_ctl)?;
+    assert_eq!(
+        ctl_result.get("sent_bytes").and_then(JsonValue::as_u64),
+        Some(10)
+    );
+    assert_eq!(
+        sim_wire
+            .runtime()
+            .session_backend()
+            .written_input(SessionId::new(1)),
+        Some(&b"echo ctl\x1b\r"[..])
+    );
+
+    let bad_ctl_line = r#"{"jsonrpc":"2.0","id":22,"method":"ctl/call","params":{"name":"cycle_session","arguments":{"direction":"sideways"}}}"#;
+    let bad_ctl_resp = handle_control_socket_line_with_health(
+        bad_ctl_line,
+        McpPolicy::default(),
+        || JsonValue::Object(BTreeMap::new()),
+        |cmd| sim_wire.execute(cmd),
+    );
+    assert!(matches!(
+        decode_control_socket_response(22, "cycle_session", CapabilityTier::Read, &bad_ctl_resp),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let cycle_cmd = ControlCommand::CycleSession {
+        direction: CycleDirection::Prev,
+        activate: false,
+    };
+    assert_eq!(
+        ControlCommand::from_tool_call(cycle_cmd.tool_name(), &cycle_cmd.to_wire_params())?,
+        cycle_cmd
+    );
+    let focus_idx_cmd = ControlCommand::FocusSession {
+        target: FocusTarget::Index(2),
+        activate: true,
+    };
+    assert_eq!(
+        ControlCommand::from_tool_call(focus_idx_cmd.tool_name(), &focus_idx_cmd.to_wire_params())?,
+        focus_idx_cmd
+    );
+    let attn_cmd = ControlCommand::FocusNextAttention { activate: false };
+    assert_eq!(
+        ControlCommand::from_tool_call(attn_cmd.tool_name(), &attn_cmd.to_wire_params())?,
+        attn_cmd
+    );
+    let close_cmd = ControlCommand::CloseSession { session_id: None };
+    assert_eq!(
+        ControlCommand::from_tool_call(close_cmd.tool_name(), &close_cmd.to_wire_params())?,
+        close_cmd
+    );
+    let read_cmd = ControlCommand::ReadTerminal {
+        session_id: Some(SessionId::new(2)),
+    };
+    assert_eq!(
+        ControlCommand::from_tool_call(read_cmd.tool_name(), &read_cmd.to_wire_params())?,
+        read_cmd
+    );
+    let quit_cmd = ControlCommand::Quit;
+    assert_eq!(
+        ControlCommand::from_tool_call(quit_cmd.tool_name(), &quit_cmd.to_wire_params())?,
+        quit_cmd
+    );
+
+    let mut exact_upper = BTreeMap::new();
+    exact_upper.insert("index".into(), JsonValue::Integer(3));
+    assert!(
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(exact_upper)).is_ok()
+    );
+
+    let mut sim_bounds = SimControlServer::new_with_local_session()?;
+    let second_b = sim_bounds
+        .runtime_mut()
+        .spawn_local_session("two".into(), None)?;
+    assert_eq!(
+        sim_bounds
+            .execute(ControlCommand::FocusSession {
+                target: FocusTarget::Index(2),
+                activate: false,
+            })?
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(second_b.raw())
+    );
+    let oob_err = sim_bounds.execute(ControlCommand::FocusSession {
+        target: FocusTarget::Index(3),
+        activate: false,
+    });
+    assert_eq!(
+        oob_err,
+        Err(ControlError::Core(CoreError::SessionIndexOutOfRange {
+            index: 3,
+            count: 2,
+        }))
+    );
+    assert_eq!(
+        sim_bounds.runtime().controller().active_session_id(),
+        Some(second_b)
+    );
+
+    let bad_send = sim_bounds.execute(ControlCommand::SendKeys {
+        session_id: Some(SessionId::new(1)),
+        text: "must-not-write".into(),
+        keys: vec!["ctrl-enter".into()],
+        enter: true,
+        bracketed_paste: false,
+    });
+    assert!(matches!(bad_send, Err(ControlError::InvalidParams { .. })));
+    assert_eq!(
+        sim_bounds
+            .runtime()
+            .session_backend()
+            .written_input(SessionId::new(1)),
+        Some(&b""[..])
+    );
+
+    let max_keys_ok: Vec<JsonValue> = (0..owo_mux_core::MAX_SEND_KEY_EVENTS)
+        .map(|_| JsonValue::String("up".into()))
+        .collect();
+    let mut exact_keys_args = BTreeMap::new();
+    exact_keys_args.insert("keys".into(), JsonValue::Array(max_keys_ok));
+    assert!(
+        ControlCommand::from_tool_call("send_keys", &JsonValue::Object(exact_keys_args)).is_ok()
+    );
+
+    let over_keys: Vec<JsonValue> = (0..=owo_mux_core::MAX_SEND_KEY_EVENTS)
+        .map(|_| JsonValue::String("up".into()))
+        .collect();
+    let mut over_keys_args = BTreeMap::new();
+    over_keys_args.insert("keys".into(), JsonValue::Array(over_keys));
+    assert!(matches!(
+        ControlCommand::from_tool_call("send_keys", &JsonValue::Object(over_keys_args)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut plus_id_args = BTreeMap::new();
+    plus_id_args.insert("session_id".into(), JsonValue::String("+1".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(plus_id_args)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let closed_explicit = sim_bounds.execute(ControlCommand::CloseSession {
+        session_id: Some(second_b),
+    })?;
+    assert_eq!(
+        closed_explicit
+            .get("session_id")
+            .and_then(JsonValue::as_u64),
+        Some(second_b.raw())
+    );
+    assert_eq!(
+        sim_bounds.execute(ControlCommand::CloseSession {
+            session_id: Some(SessionId::new(999)),
+        }),
+        Err(ControlError::Core(CoreError::UnknownSession(
+            SessionId::new(999)
+        )))
+    );
+    assert_eq!(
+        sim_bounds.execute(ControlCommand::ReadTerminal {
+            session_id: Some(SessionId::new(999)),
+        }),
+        Err(ControlError::Core(CoreError::UnknownSession(
+            SessionId::new(999)
+        )))
+    );
+
+    let _ = sim_bounds.execute(ControlCommand::CloseSession { session_id: None })?;
+    assert!(sim_bounds.runtime().controller().sessions().is_empty());
+    assert!(matches!(
+        sim_bounds.execute(ControlCommand::CycleSession {
+            direction: CycleDirection::Next,
+            activate: false,
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        sim_bounds.execute(ControlCommand::CloseSession { session_id: None }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        sim_bounds.execute(ControlCommand::SendKeys {
+            session_id: None,
+            text: "hi".into(),
+            keys: Vec::new(),
+            enter: false,
+            bracketed_paste: false,
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        sim_bounds.execute(ControlCommand::ReadTerminal { session_id: None }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+
+    let non_ctl_line = r#"{"jsonrpc":"2.0","id":30,"method":"ctl/call","params":{"name":"set_buddy_note","arguments":{"session_id":1,"note":"hi"}}}"#;
+    let non_ctl_resp = handle_control_socket_line_with_health(
+        non_ctl_line,
+        McpPolicy::default(),
+        || JsonValue::Object(BTreeMap::new()),
+        |cmd| sim_bounds.execute(cmd),
+    );
+    assert!(matches!(
+        decode_control_socket_response(
+            30,
+            "set_buddy_note",
+            CapabilityTier::Customize,
+            &non_ctl_resp
+        ),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let method_not_found_line = r#"{"jsonrpc":"2.0","id":31,"error":{"code":-32601,"message":"unsupported control socket method `ctl/call`"}}"#;
+    assert!(matches!(
+        decode_control_socket_response(31, "activate", CapabilityTier::Read, method_not_found_line),
+        Err(ControlError::MethodNotFound(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> TestResult {
+    assert_eq!(tool_tier_by_name("get_state"), Some(CapabilityTier::Read));
+    assert_eq!(
+        tool_tier_by_name("get_keep_alive_status"),
+        Some(CapabilityTier::Read)
+    );
+    assert_eq!(
+        tool_tier_by_name("focus_ticket"),
+        Some(CapabilityTier::Read)
+    );
+    assert_eq!(
+        tool_tier_by_name("toggle_panel"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("reset_layout"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("toggle_keep_alive"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("set_keep_alive_popover"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("close_artifact"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("set_ticket_filter"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("open_ticket_launcher"),
+        Some(CapabilityTier::Orchestrate)
+    );
+    assert_eq!(
+        tool_tier_by_name("select_launcher_host"),
+        Some(CapabilityTier::Orchestrate)
+    );
+    assert_eq!(
+        tool_tier_by_name("select_launcher_agent"),
+        Some(CapabilityTier::Orchestrate)
+    );
+    assert_eq!(
+        tool_tier_by_name("cancel_ticket_launcher"),
+        Some(CapabilityTier::Orchestrate)
+    );
+    assert_eq!(
+        tool_tier_by_name("confirm_ticket_launcher"),
+        Some(CapabilityTier::Orchestrate)
+    );
+
+    let round_trip_commands = vec![
+        ControlCommand::GetState,
+        ControlCommand::TogglePanel {
+            slot: PanelSlot::Sidebar,
+        },
+        ControlCommand::ResetLayout,
+        ControlCommand::GetKeepAliveStatus,
+        ControlCommand::ToggleKeepAlive,
+        ControlCommand::SetKeepAlivePopover {
+            action: PopoverAction::Open,
+        },
+        ControlCommand::SetKeepAlivePopover {
+            action: PopoverAction::Close,
+        },
+        ControlCommand::SetKeepAlivePopover {
+            action: PopoverAction::Toggle,
+        },
+        ControlCommand::CloseArtifact,
+        ControlCommand::SetTicketFilter {
+            filter: TicketFilter::Frontier,
+        },
+        ControlCommand::FocusTicket {
+            ticket_id: TicketId::new("owo-workshop/owo-mux#37"),
+            activate: false,
+        },
+        ControlCommand::OpenTicketLauncher {
+            ticket_id: TicketId::new("owo-workshop/owo-mux#37"),
+        },
+        ControlCommand::SelectLauncherHost {
+            host_id: HostId::new("devbox"),
+        },
+        ControlCommand::SelectLauncherAgent {
+            agent: "claude".into(),
+        },
+        ControlCommand::ConfirmTicketLauncher,
+        ControlCommand::CancelTicketLauncher,
+    ];
+    for cmd in round_trip_commands {
+        let parsed = ControlCommand::from_tool_call(cmd.tool_name(), &cmd.to_wire_params())?;
+        assert_eq!(parsed, cmd);
+    }
+
+    let mut bad_slot = BTreeMap::new();
+    bad_slot.insert("slot".into(), JsonValue::String("bogus".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("toggle_panel", &JsonValue::Object(bad_slot)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut bad_popover = BTreeMap::new();
+    bad_popover.insert("action".into(), JsonValue::String("shake".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("set_keep_alive_popover", &JsonValue::Object(bad_popover)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut bad_filter = BTreeMap::new();
+    bad_filter.insert("filter".into(), JsonValue::String("stale".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("set_ticket_filter", &JsonValue::Object(bad_filter)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut bad_agent = BTreeMap::new();
+    bad_agent.insert("agent".into(), JsonValue::String("claude --bad".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("select_launcher_agent", &JsonValue::Object(bad_agent)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut sim = SimControlServer::new_with_local_session()?;
+    sim.runtime_mut().register_host(Host::remote_ssh(
+        HostId::new("devbox"),
+        "Dev Box",
+        "devbox",
+    ))?;
+    sim.set_host_connection_status(
+        HostId::new("devbox"),
+        HostConnectionStatus::Reconnecting {
+            attempt: 3,
+            last_error: Some("ssh reset".into()),
+        },
+    );
+    sim.set_power_environment(PowerEnvironment {
+        source: PowerSource::Ac,
+        external_display_connected: true,
+    })?;
+    sim.set_last_error(Some("sample transient error".into()));
+    let mut blocked_ticket = sample_ticket(38, "Blocked follow-up")?;
+    blocked_ticket.open_blocker_count = 1;
+    sim.set_tickets(vec![
+        sample_ticket(37, "Cockpit CLI parity")?,
+        blocked_ticket,
+    ]);
+    sim.set_current_repo(Some(RepoSlug::parse("owo-workshop/owo-mux")?));
+
+    let mut default_mcp = McpServer::new(McpPolicy::default(), sim);
+    let denied_confirm = call_tool(
+        &mut default_mcp,
+        1,
+        "confirm_ticket_launcher",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    assert_eq!(
+        denied_confirm
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    let state = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        2,
+        "get_state",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    let hosts = state
+        .get("hosts")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing hosts array")?;
+    assert_eq!(hosts.len(), 2);
+    assert_eq!(
+        hosts[0]
+            .get("connection_status")
+            .and_then(JsonValue::as_str),
+        Some("local")
+    );
+    assert_eq!(
+        hosts[1]
+            .get("connection_status")
+            .and_then(JsonValue::as_str),
+        Some("reconnecting")
+    );
+    assert_eq!(
+        hosts[1]
+            .get("reconnect_attempt")
+            .and_then(JsonValue::as_u64),
+        Some(3)
+    );
+    assert_eq!(
+        hosts[1].get("connection_error").and_then(JsonValue::as_str),
+        Some("ssh reset")
+    );
+    assert_eq!(
+        state.get("active_session_id").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        state
+            .get("layout")
+            .and_then(|l| l.get("preset"))
+            .and_then(JsonValue::as_str),
+        Some("default")
+    );
+    assert_eq!(
+        state
+            .get("theme")
+            .and_then(|t| t.get("preset"))
+            .and_then(JsonValue::as_str),
+        Some("midnight")
+    );
+    assert_eq!(
+        state
+            .get("keep_alive")
+            .and_then(|k| k.get("enabled"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        state
+            .get("artifact")
+            .and_then(|a| a.get("open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        state
+            .get("tickets")
+            .and_then(|t| t.get("filter"))
+            .and_then(JsonValue::as_str),
+        Some("all")
+    );
+    assert_eq!(
+        state
+            .get("tickets")
+            .and_then(|t| t.get("dispatch_launcher"))
+            .and_then(|d| d.get("open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        state.get("last_error").and_then(JsonValue::as_str),
+        Some("sample transient error")
+    );
+
+    let toggled_ka_off = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        3,
+        "toggle_keep_alive",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        toggled_ka_off.get("enabled").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let toggled_ka = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        30,
+        "toggle_keep_alive",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        toggled_ka.get("enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        toggled_ka
+            .get("clamshell_behavior")
+            .and_then(JsonValue::as_str),
+        Some("apple_clamshell_supported")
+    );
+
+    let mut pop_open = BTreeMap::new();
+    pop_open.insert("action".into(), JsonValue::String("open".into()));
+    let pop_res = call_tool(
+        &mut default_mcp,
+        4,
+        "set_keep_alive_popover",
+        JsonValue::Object(pop_open),
+    )?;
+    assert_eq!(
+        pop_res
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let ka_status = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        5,
+        "get_keep_alive_status",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        ka_status.get("enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        ka_status.get("popover_open").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut toggle_sidebar = BTreeMap::new();
+    toggle_sidebar.insert("slot".into(), JsonValue::String("sidebar".into()));
+    let hide_sidebar_panel = call_tool(
+        &mut default_mcp,
+        6,
+        "toggle_panel",
+        JsonValue::Object(toggle_sidebar),
+    )?;
+    assert_eq!(
+        hide_sidebar_panel
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut toggle_buddies = BTreeMap::new();
+    toggle_buddies.insert("slot".into(), JsonValue::String("buddies".into()));
+    let toggled_panel = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        60,
+        "toggle_panel",
+        JsonValue::Object(toggle_buddies),
+    )?)?;
+    assert_eq!(
+        toggled_panel.get("visible").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        toggled_panel
+            .get("layout")
+            .and_then(|l| l.get("preset"))
+            .and_then(JsonValue::as_str),
+        Some("custom")
+    );
+
+    let reset = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        7,
+        "reset_layout",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        reset.get("preset").and_then(JsonValue::as_str),
+        Some("default")
+    );
+    assert_eq!(
+        reset.get("sidebar").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut open_url = BTreeMap::new();
+    open_url.insert(
+        "target".into(),
+        JsonValue::String("https://example.com/demo".into()),
+    );
+    open_url.insert("title".into(), JsonValue::String("Demo".into()));
+    let _ = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        8,
+        "open_artifact",
+        JsonValue::Object(open_url),
+    )?)?;
+    let state_with_art = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        9,
+        "get_state",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        state_with_art
+            .get("artifact")
+            .and_then(|a| a.get("open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        state_with_art
+            .get("artifact")
+            .and_then(|a| a.get("title"))
+            .and_then(JsonValue::as_str),
+        Some("Demo")
+    );
+    assert_eq!(
+        state_with_art
+            .get("keep_alive")
+            .and_then(|k| k.get("popover_open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert!(matches!(
+        state_with_art.get("last_error"),
+        Some(JsonValue::Null)
+    ));
+
+    let closed_art = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        10,
+        "close_artifact",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        closed_art.get("closed").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        closed_art
+            .get("had_active_artifact")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut filter_frontier = BTreeMap::new();
+    filter_frontier.insert("filter".into(), JsonValue::String("frontier".into()));
+    let filtered = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        11,
+        "set_ticket_filter",
+        JsonValue::Object(filter_frontier),
+    )?)?;
+    assert_eq!(
+        filtered.get("filter").and_then(JsonValue::as_str),
+        Some("frontier")
+    );
+    assert_eq!(
+        filtered
+            .get("counts")
+            .and_then(|c| c.get("frontier"))
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        filtered
+            .get("counts")
+            .and_then(|c| c.get("blocked"))
+            .and_then(JsonValue::as_u64),
+        Some(0)
+    );
+
+    for denied_req in [
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"open_ticket_launcher","arguments":{"ticket_id":"owo-workshop/owo-mux#37"}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"select_launcher_host","arguments":{"host_id":"devbox"}}}"#,
+        r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"select_launcher_agent","arguments":{"agent":"claude"}}}"#,
+        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"confirm_ticket_launcher","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"cancel_ticket_launcher","arguments":{}}}"#,
+    ] {
+        let denied = call_mcp(&mut default_mcp, denied_req)?;
+        assert_eq!(
+            denied
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(JSONRPC_CAPABILITY_DENIED),
+            "default tier must deny launcher tool: {denied_req}"
+        );
+    }
+
+    let mut sim_opt = SimControlServer::new_with_local_session()?;
+    sim_opt.runtime_mut().register_host(Host::remote_ssh(
+        HostId::new("devbox"),
+        "Dev Box",
+        "devbox",
+    ))?;
+    sim_opt.set_tickets(vec![sample_ticket(37, "Cockpit CLI parity")?]);
+    let mut opt_in = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt);
+
+    let mut open_launcher = BTreeMap::new();
+    open_launcher.insert(
+        "ticket_id".into(),
+        JsonValue::String("owo-workshop/owo-mux#37".into()),
+    );
+    let launched = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        17,
+        "open_ticket_launcher",
+        JsonValue::Object(open_launcher),
+    )?)?;
+    assert_eq!(
+        launched.get("open").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        launched.get("ticket_id").and_then(JsonValue::as_str),
+        Some("owo-workshop/owo-mux#37")
+    );
+
+    let mut sel_host = BTreeMap::new();
+    sel_host.insert("host_id".into(), JsonValue::String("devbox".into()));
+    let hosted = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        18,
+        "select_launcher_host",
+        JsonValue::Object(sel_host),
+    )?)?;
+    assert_eq!(
+        hosted.get("host_id").and_then(JsonValue::as_str),
+        Some("devbox")
+    );
+
+    let mut sel_agent = BTreeMap::new();
+    sel_agent.insert("agent".into(), JsonValue::String("claude".into()));
+    let agented = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        19,
+        "select_launcher_agent",
+        JsonValue::Object(sel_agent),
+    )?)?;
+    assert_eq!(
+        agented.get("agent").and_then(JsonValue::as_str),
+        Some("claude")
+    );
+
+    let canceled = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        20,
+        "cancel_ticket_launcher",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        canceled.get("open").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        canceled.get("was_open").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    assert!(matches!(
+        opt_in
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"confirm_ticket_launcher","arguments":{}}}"#
+            )
+            .and_then(|line| parse_json(&line).ok())
+            .and_then(|v| v.get("result")?.get("isError")?.as_bool()),
+        Some(true)
+    ));
+
+    let mut open_l2 = BTreeMap::new();
+    open_l2.insert(
+        "ticket_id".into(),
+        JsonValue::String("owo-workshop/owo-mux#37".into()),
+    );
+    let _ = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        21,
+        "open_ticket_launcher",
+        JsonValue::Object(open_l2),
+    )?)?;
+    let confirmed = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        22,
+        "confirm_ticket_launcher",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    let dispatched_session_id = confirmed
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing session_id from confirm_ticket_launcher")?;
+    assert_eq!(
+        confirmed.get("ticket_id").and_then(JsonValue::as_str),
+        Some("owo-workshop/owo-mux#37")
+    );
+
+    let mut focus_s1 = BTreeMap::new();
+    focus_s1.insert("session_id".into(), JsonValue::Integer(1));
+    focus_s1.insert("activate".into(), JsonValue::Bool(false));
+    let _ = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        23,
+        "focus_session",
+        JsonValue::Object(focus_s1),
+    )?)?;
+
+    let mut focus_t = BTreeMap::new();
+    focus_t.insert(
+        "ticket_id".into(),
+        JsonValue::String("owo-workshop/owo-mux#37".into()),
+    );
+    focus_t.insert("activate".into(), JsonValue::Bool(false));
+    let focused_ticket = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        24,
+        "focus_ticket",
+        JsonValue::Object(focus_t),
+    )?)?;
+    assert_eq!(
+        focused_ticket.get("focused").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        focused_ticket
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(dispatched_session_id)
+    );
+    assert_eq!(
+        focused_ticket.get("activated").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn tier4_edge_cases_enforce_sidebar_popover_terminal_toggle_wasm_reload_closed_tickets_and_validation()
+-> TestResult {
+    assert!(matches!(
+        owo_mux_core::validate_wasm_panel_id(""),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let temp = TempFixtureDir::new("tier4-edge-cases")?;
+    let wasm_dir = temp.path().join("edge-wasm");
+    fs::create_dir_all(&wasm_dir)?;
+    fs::write(
+        wasm_dir.join("index.html"),
+        "<!doctype html><body>Edge WASM</body>",
+    )?;
+    fs::write(wasm_dir.join("app.wasm"), SAMPLE_MINIMAL_WASM)?;
+    let wasm_str = wasm_dir.to_string_lossy().into_owned();
+
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let open_ticket = sample_ticket(40, "Open ticket")?;
+    let mut closed_ticket = sample_ticket(41, "Closed ticket")?;
+    closed_ticket.is_open = false;
+    sim.set_tickets(vec![open_ticket, closed_ticket]);
+
+    assert!(matches!(
+        sim.execute(ControlCommand::TogglePanel {
+            slot: PanelSlot::Terminal,
+        }),
+        Err(ControlError::Core(CoreError::BackendFailure { .. }))
+    ));
+    assert!(
+        sim.runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Terminal)
+    );
+
+    assert!(matches!(
+        sim.execute(ControlCommand::FocusTicket {
+            ticket_id: TicketId::new("owo-workshop/owo-mux#40"),
+            activate: false,
+        }),
+        Err(ControlError::Core(CoreError::UnknownTicket(_)))
+    ));
+    assert_eq!(
+        sim.runtime().controller().active_session_id(),
+        Some(SessionId::new(1))
+    );
+
+    assert_eq!(
+        sim.execute(ControlCommand::TogglePanel {
+            slot: PanelSlot::Sidebar,
+        }),
+        Err(ControlError::Core(CoreError::backend(
+            "set panel visibility",
+            "Left Sessions Sidebar cannot be hidden",
+        )))
+    );
+    assert!(matches!(
+        sim.execute(ControlCommand::SetKeepAlivePopover {
+            action: owo_mux_core::PopoverAction::Open,
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        sim.execute(ControlCommand::SetKeepAlivePopover {
+            action: owo_mux_core::PopoverAction::Toggle,
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    let close_popover = sim.execute(ControlCommand::SetKeepAlivePopover {
+        action: owo_mux_core::PopoverAction::Close,
+    })?;
+    assert_eq!(
+        close_popover
+            .get("popover_open")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let _ = sim.execute(ControlCommand::ResetLayout)?;
+
+    let live = sim.execute(ControlCommand::OpenArtifact {
+        target: "https://example.com/live".into(),
+        title: Some("Live Preview".into()),
+    })?;
+    assert!(matches!(live.get("revision"), Some(JsonValue::Null)));
+    let live_reload = sim.execute(ControlCommand::ReloadPanel { panel_id: None })?;
+    assert!(matches!(live_reload.get("revision"), Some(JsonValue::Null)));
+    let _ = sim.execute(ControlCommand::CloseArtifact)?;
+
+    let reg = sim.execute(ControlCommand::RegisterWasmPanel {
+        id: "edge-viz".into(),
+        path: wasm_str,
+        title: Some("Edge Viz".into()),
+        open: false,
+    })?;
+    assert_eq!(reg.get("opened").and_then(JsonValue::as_bool), Some(false));
+    let state_before_reload = sim.execute(ControlCommand::GetState)?;
+    assert_eq!(
+        state_before_reload
+            .get("artifact")
+            .and_then(|a| a.get("open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let reloaded = sim.execute(ControlCommand::ReloadPanel {
+        panel_id: Some("edge-viz".into()),
+    })?;
+    assert_eq!(
+        reloaded.get("revision").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    let state_after_reload = sim.execute(ControlCommand::GetState)?;
+    assert_eq!(
+        state_after_reload
+            .get("artifact")
+            .and_then(|a| a.get("open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        state_after_reload
+            .get("artifact")
+            .and_then(|a| a.get("kind"))
+            .and_then(JsonValue::as_str),
+        Some("wasm_module_directory")
+    );
+    assert_eq!(
+        state_after_reload
+            .get("artifact")
+            .and_then(|a| a.get("title"))
+            .and_then(JsonValue::as_str),
+        Some("Edge Viz")
+    );
+    assert_eq!(
+        state_after_reload
+            .get("artifact")
+            .and_then(|a| a.get("active_wasm_panel_id"))
+            .and_then(JsonValue::as_str),
+        Some("edge-viz")
+    );
+    assert_eq!(
+        state_after_reload
+            .get("artifact")
+            .and_then(|a| a.get("revision"))
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+
+    assert!(matches!(
+        sim.execute(ControlCommand::SelectLauncherHost {
+            host_id: HostId::new("local"),
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        sim.execute(ControlCommand::SelectLauncherAgent {
+            agent: "claude".into(),
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        sim.execute(ControlCommand::OpenTicketLauncher {
+            ticket_id: TicketId::new("owo-workshop/owo-mux#41"),
+        }),
+        Err(ControlError::Core(CoreError::UnknownTicket(_)))
+    ));
+    assert!(matches!(
+        sim.execute(ControlCommand::DispatchTicket {
+            ticket_id: TicketId::new("owo-workshop/owo-mux#41"),
+            host_id: None,
+            agent: None,
+        }),
+        Err(ControlError::Core(CoreError::UnknownTicket(_)))
+    ));
+
+    let _ = sim.execute(ControlCommand::DispatchTicket {
+        ticket_id: TicketId::new("owo-workshop/owo-mux#40"),
+        host_id: None,
+        agent: None,
+    })?;
+    assert!(matches!(
+        sim.execute(ControlCommand::OpenTicketLauncher {
+            ticket_id: TicketId::new("owo-workshop/owo-mux#40"),
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn tickets_state_snapshot_serializes_sync_phase_progress_repo_and_timestamp() -> TestResult {
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let repo = RepoSlug::parse("owo-workshop/owo-mux")?;
+
+    let initial = sim.execute(ControlCommand::GetState)?;
+    let initial_tickets = initial
+        .get("tickets")
+        .ok_or("missing tickets object in get_state")?;
+    assert_eq!(
+        initial_tickets
+            .get("sync_phase")
+            .and_then(JsonValue::as_str),
+        Some("idle")
+    );
+    assert_eq!(
+        initial_tickets
+            .get("sync_completed")
+            .and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        initial_tickets
+            .get("sync_total")
+            .and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(initial_tickets.get("syncing_repo"), Some(&JsonValue::Null));
+    assert_eq!(
+        initial_tickets.get("last_synced_at_ms"),
+        Some(&JsonValue::Null)
+    );
+
+    sim.set_tickets_sync_state(
+        TicketSyncPhase::SyncingRepos {
+            completed: 2,
+            total: 4,
+            current_repo: Some(repo.clone()),
+        },
+        Some(123_456),
+    );
+    let syncing = sim.execute(ControlCommand::GetState)?;
+    let syncing_tickets = syncing
+        .get("tickets")
+        .ok_or("missing tickets object in get_state")?;
+    assert_eq!(
+        syncing_tickets
+            .get("sync_phase")
+            .and_then(JsonValue::as_str),
+        Some("syncing_repos")
+    );
+    assert_eq!(
+        syncing_tickets
+            .get("sync_completed")
+            .and_then(JsonValue::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        syncing_tickets
+            .get("sync_total")
+            .and_then(JsonValue::as_u64),
+        Some(4)
+    );
+    assert_eq!(
+        syncing_tickets
+            .get("syncing_repo")
+            .and_then(JsonValue::as_str),
+        Some("owo-workshop/owo-mux")
+    );
+    assert_eq!(
+        syncing_tickets
+            .get("last_synced_at_ms")
+            .and_then(JsonValue::as_u64),
+        Some(123_456)
+    );
+    assert_eq!(
+        syncing_tickets.get("loading").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        syncing_tickets
+            .get("refresh_in_flight")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    sim.set_tickets_sync_state(TicketSyncPhase::SyncingRepo { repo }, Some(123_999));
+    let single = sim.execute(ControlCommand::SetTicketFilter {
+        filter: TicketFilter::AllWatchedRepos,
+    })?;
+    assert_eq!(
+        single.get("sync_phase").and_then(JsonValue::as_str),
+        Some("syncing_repo")
+    );
+    assert_eq!(
+        single.get("sync_completed").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        single.get("sync_total").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        single.get("syncing_repo").and_then(JsonValue::as_str),
+        Some("owo-workshop/owo-mux")
+    );
+    assert_eq!(
+        single.get("last_synced_at_ms").and_then(JsonValue::as_u64),
+        Some(123_999)
+    );
+    assert_eq!(
+        single.get("loading").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        single.get("refresh_in_flight").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn get_state_exposes_tmux_hosts_synced_readiness_flag() -> Result<(), Box<dyn std::error::Error>> {
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let default_state = sim.execute(ControlCommand::GetState)?;
+    assert_eq!(
+        default_state
+            .get("tmux_hosts_synced")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    sim.set_tmux_hosts_synced(false);
+    let syncing_state = sim.execute(ControlCommand::GetState)?;
+    assert_eq!(
+        syncing_state
+            .get("tmux_hosts_synced")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    sim.set_tmux_hosts_synced(true);
+    let synced_state = sim.execute(ControlCommand::GetState)?;
+    assert_eq!(
+        synced_state
+            .get("tmux_hosts_synced")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let session_id = sim
+        .runtime()
+        .controller()
+        .active_session_id()
+        .ok_or("missing active session")?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    assert_eq!(
+        tool_tier_by_name("get_settings"),
+        Some(CapabilityTier::Read)
+    );
+    assert_eq!(
+        tool_tier_by_name("update_settings"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("navigate_ui"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("capture_screenshot"),
+        Some(CapabilityTier::Orchestrate)
+    );
+
+    let initial_resp = call_tool(
+        &mut server,
+        10,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    let initial = extract_tool_payload(&initial_resp)?;
+    assert_eq!(
+        initial.get("theme_preset").and_then(JsonValue::as_str),
+        Some("midnight")
+    );
+    assert_eq!(initial.get("attention_color"), Some(&JsonValue::Null));
+    assert_eq!(
+        initial.get("icon_pack").and_then(JsonValue::as_str),
+        Some("fitness_frenzy")
+    );
+    assert_eq!(
+        initial
+            .get("show_inline_buddies")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        initial
+            .get("default_sidebar_mode")
+            .and_then(JsonValue::as_str),
+        Some("expanded")
+    );
+    assert_eq!(
+        initial
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_u64),
+        Some(13)
+    );
+    assert_eq!(
+        initial.get("ambient_visible").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        initial.get("ambient_preset").and_then(JsonValue::as_str),
+        Some("aurora_drift")
+    );
+    assert_eq!(
+        initial
+            .get("dangerously_skip_permissions")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut sprite_args = BTreeMap::new();
+    sprite_args.insert(
+        "session_id".into(),
+        JsonValue::Integer(i64::try_from(session_id.raw())?),
+    );
+    sprite_args.insert("species".into(), JsonValue::String("crypto".into()));
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        11,
+        "set_buddy_species",
+        JsonValue::Object(sprite_args),
+    )?)?;
+
+    let mut update_args = BTreeMap::new();
+    update_args.insert(
+        "theme_preset".into(),
+        JsonValue::String("monochrome_dark".into()),
+    );
+    update_args.insert("attention_color".into(), JsonValue::String("cyan".into()));
+    update_args.insert("icon_pack".into(), JsonValue::String("standard".into()));
+    update_args.insert("apply_to_all".into(), JsonValue::Bool(true));
+    update_args.insert("show_inline_buddies".into(), JsonValue::Bool(false));
+    update_args.insert(
+        "default_sidebar_mode".into(),
+        JsonValue::String("condensed".into()),
+    );
+    update_args.insert("terminal_font_size_px".into(), JsonValue::Integer(18));
+    update_args.insert("ambient_visible".into(), JsonValue::Bool(true));
+    update_args.insert(
+        "ambient_preset".into(),
+        JsonValue::String("lava_flow".into()),
+    );
+
+    let updated = extract_tool_payload(&call_tool(
+        &mut server,
+        12,
+        "update_settings",
+        JsonValue::Object(update_args),
+    )?)?;
+    assert_eq!(
+        updated.get("theme_preset").and_then(JsonValue::as_str),
+        Some("monochrome_dark")
+    );
+    assert_eq!(
+        updated.get("attention_color").and_then(JsonValue::as_str),
+        Some("#22D3EE")
+    );
+    assert_eq!(
+        updated
+            .get("effective_attention_color")
+            .and_then(JsonValue::as_str),
+        Some("#22D3EE")
+    );
+    assert_eq!(
+        updated.get("icon_pack").and_then(JsonValue::as_str),
+        Some("code_buddy_standard")
+    );
+    assert_eq!(
+        updated
+            .get("session_override_count")
+            .and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        updated
+            .get("show_inline_buddies")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        updated
+            .get("default_sidebar_mode")
+            .and_then(JsonValue::as_str),
+        Some("condensed")
+    );
+    assert_eq!(
+        updated
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_u64),
+        Some(18)
+    );
+    assert_eq!(
+        updated.get("ambient_visible").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        updated.get("ambient_preset").and_then(JsonValue::as_str),
+        Some("lava_flow")
+    );
+
+    let mut aquarium_args = BTreeMap::new();
+    aquarium_args.insert("ambient_visible".into(), JsonValue::Bool(false));
+    aquarium_args.insert(
+        "ambient_preset".into(),
+        JsonValue::String("aquarium".into()),
+    );
+    let aquarium_updated = extract_tool_payload(&call_tool(
+        &mut server,
+        112,
+        "update_settings",
+        JsonValue::Object(aquarium_args),
+    )?)?;
+    assert_eq!(
+        aquarium_updated
+            .get("ambient_visible")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        aquarium_updated
+            .get("ambient_preset")
+            .and_then(JsonValue::as_str),
+        Some("aquarium")
+    );
+
+    let mut space_args = BTreeMap::new();
+    space_args.insert("ambient_visible".into(), JsonValue::Bool(true));
+    space_args.insert("ambient_preset".into(), JsonValue::String("Space".into()));
+    let space_updated = extract_tool_payload(&call_tool(
+        &mut server,
+        113,
+        "update_settings",
+        JsonValue::Object(space_args),
+    )?)?;
+    assert_eq!(
+        space_updated
+            .get("ambient_visible")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        space_updated
+            .get("ambient_preset")
+            .and_then(JsonValue::as_str),
+        Some("space")
+    );
+
+    let mut bad_ambient_args = BTreeMap::new();
+    bad_ambient_args.insert(
+        "ambient_preset".into(),
+        JsonValue::String("invalid_style".into()),
+    );
+    let bad_ambient_resp = call_tool(
+        &mut server,
+        114,
+        "update_settings",
+        JsonValue::Object(bad_ambient_args),
+    )?;
+    assert_eq!(
+        bad_ambient_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+    let bad_ambient_msg = bad_ambient_resp
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    assert!(bad_ambient_msg.contains("aquarium"));
+    assert!(bad_ambient_msg.contains("space"));
+
+    let unchanged_ambient = extract_tool_payload(&call_tool(
+        &mut server,
+        1140,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        unchanged_ambient
+            .get("ambient_visible")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        unchanged_ambient
+            .get("ambient_preset")
+            .and_then(JsonValue::as_str),
+        Some("space")
+    );
+
+    let mut restore_lava_args = BTreeMap::new();
+    restore_lava_args.insert(
+        "ambient_preset".into(),
+        JsonValue::String("lava_flow".into()),
+    );
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        115,
+        "update_settings",
+        JsonValue::Object(restore_lava_args),
+    )?)?;
+    assert_eq!(
+        updated
+            .get("dangerously_skip_permissions")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        updated
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut toggle_confirm_args = BTreeMap::new();
+    toggle_confirm_args.insert("confirm_close_session".into(), JsonValue::Bool(false));
+    let confirm_disabled = extract_tool_payload(&call_tool(
+        &mut server,
+        118,
+        "update_settings",
+        JsonValue::Object(toggle_confirm_args),
+    )?)?;
+    assert_eq!(
+        confirm_disabled
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut reenable_confirm_args = BTreeMap::new();
+    reenable_confirm_args.insert("confirm_close_session".into(), JsonValue::Bool(true));
+    let confirm_enabled = extract_tool_payload(&call_tool(
+        &mut server,
+        119,
+        "update_settings",
+        JsonValue::Object(reenable_confirm_args),
+    )?)?;
+    assert_eq!(
+        confirm_enabled
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let read_back = extract_tool_payload(&call_tool(
+        &mut server,
+        1190,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        read_back
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut bad_confirm_args = BTreeMap::new();
+    bad_confirm_args.insert(
+        "confirm_close_session".into(),
+        JsonValue::String("yes".into()),
+    );
+    let bad_confirm_resp = call_tool(
+        &mut server,
+        1191,
+        "update_settings",
+        JsonValue::Object(bad_confirm_args),
+    )?;
+    assert_eq!(
+        bad_confirm_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+    let unchanged_after_bad = extract_tool_payload(&call_tool(
+        &mut server,
+        1192,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        unchanged_after_bad
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut deny_skip_args = BTreeMap::new();
+    deny_skip_args.insert("dangerously_skip_permissions".into(), JsonValue::Bool(true));
+    let deny_resp = call_tool(
+        &mut server,
+        120,
+        "update_settings",
+        JsonValue::Object(deny_skip_args.clone()),
+    )?;
+    assert_eq!(
+        deny_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    let mut orchestrate_server = McpServer::new(
+        McpPolicy::with_orchestrate(true),
+        SimControlServer::new_with_local_session()?,
+    );
+    let enabled_skip = extract_tool_payload(&call_tool(
+        &mut orchestrate_server,
+        121,
+        "update_settings",
+        JsonValue::Object(deny_skip_args),
+    )?)?;
+    assert_eq!(
+        enabled_skip
+            .get("dangerously_skip_permissions")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let mut create_agent_args = BTreeMap::new();
+    create_agent_args.insert("program".into(), JsonValue::String("claude".into()));
+    create_agent_args.insert(
+        "args".into(),
+        JsonValue::Array(vec![JsonValue::String("hello".into())]),
+    );
+    let created_agent = extract_tool_payload(&call_tool(
+        &mut orchestrate_server,
+        122,
+        "create_session",
+        JsonValue::Object(create_agent_args),
+    )?)?;
+    let created_id = SessionId::new(
+        created_agent
+            .get("session_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing session_id")?,
+    );
+    assert_eq!(
+        orchestrate_server
+            .backend()
+            .runtime()
+            .session_backend()
+            .spawn_config(created_id)
+            .map(|cfg| cfg.args.as_slice()),
+        Some(
+            &[
+                "--dangerously-skip-permissions".to_string(),
+                "hello".to_string()
+            ][..]
+        )
+    );
+
+    let mut disable_skip_args = BTreeMap::new();
+    disable_skip_args.insert(
+        "dangerously_skip_permissions".into(),
+        JsonValue::Bool(false),
+    );
+    let disabled_skip = extract_tool_payload(&call_tool(
+        &mut orchestrate_server,
+        123,
+        "update_settings",
+        JsonValue::Object(disable_skip_args),
+    )?)?;
+    assert_eq!(
+        disabled_skip
+            .get("dangerously_skip_permissions")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        disabled_skip
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut close_args = BTreeMap::new();
+    close_args.insert(
+        "session_id".into(),
+        JsonValue::Integer(i64::try_from(created_id.raw())?),
+    );
+    let closed_directly = extract_tool_payload(&call_tool(
+        &mut orchestrate_server,
+        124,
+        "close_session",
+        JsonValue::Object(close_args),
+    )?)?;
+    assert_eq!(
+        closed_directly.get("closed").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut reset_attention = BTreeMap::new();
+    reset_attention.insert(
+        "theme_preset".into(),
+        JsonValue::String("monochrome_light".into()),
+    );
+    reset_attention.insert(
+        "attention_color".into(),
+        JsonValue::String("default".into()),
+    );
+    reset_attention.insert("terminal_font_size_px".into(), JsonValue::Float(14.0));
+    let cleared = extract_tool_payload(&call_tool(
+        &mut server,
+        13,
+        "update_settings",
+        JsonValue::Object(reset_attention),
+    )?)?;
+    assert_eq!(
+        cleared.get("theme_preset").and_then(JsonValue::as_str),
+        Some("monochrome_light")
+    );
+    assert_eq!(cleared.get("attention_color"), Some(&JsonValue::Null));
+    assert_eq!(
+        cleared
+            .get("effective_attention_color")
+            .and_then(JsonValue::as_str),
+        Some("#D97706")
+    );
+    assert_eq!(
+        cleared
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_u64),
+        Some(14)
+    );
+    assert_eq!(
+        cleared
+            .get("dangerously_skip_permissions")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let empty_err = call_tool(
+        &mut server,
+        14,
+        "update_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    assert_eq!(
+        empty_err
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut bad_font = BTreeMap::new();
+    bad_font.insert("terminal_font_size_px".into(), JsonValue::Integer(40));
+    let bad_font_err = call_tool(
+        &mut server,
+        15,
+        "update_settings",
+        JsonValue::Object(bad_font),
+    )?;
+    assert_eq!(
+        bad_font_err
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn navigate_ui_controls_every_overlay_and_get_state_exposes_ui_and_windows() -> TestResult {
+    let mut sim = SimControlServer::new_with_local_session()?;
+    sim.set_tickets(vec![sample_ticket(137, "Agent UI control")?]);
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
+
+    fn call_nav<S: ControlServer>(
+        server: &mut McpServer<S>,
+        id: i64,
+        target: &str,
+        action: &str,
+        extra: &[(&str, JsonValue)],
+    ) -> Result<JsonValue, Box<dyn std::error::Error>> {
+        let mut args = BTreeMap::new();
+        args.insert("target".into(), JsonValue::String(target.into()));
+        args.insert("action".into(), JsonValue::String(action.into()));
+        for (k, v) in extra {
+            args.insert((*k).into(), v.clone());
+        }
+        extract_tool_payload(&call_tool(
+            server,
+            id,
+            "navigate_ui",
+            JsonValue::Object(args),
+        )?)
+    }
+
+    let settings_open = call_nav(&mut server, 20, "settings", "open", &[])?;
+    assert_eq!(
+        settings_open
+            .get("ui")
+            .and_then(|u| u.get("settings_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        settings_open
+            .get("windows")
+            .and_then(|w| w.get("settings_window_id"))
+            .and_then(JsonValue::as_u64)
+            .is_some()
+    );
+
+    let kanban_open = call_nav(&mut server, 21, "kanban", "open", &[])?;
+    assert_eq!(
+        kanban_open
+            .get("ui")
+            .and_then(|u| u.get("kanban_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let detail_open = call_nav(
+        &mut server,
+        22,
+        "ticket_detail",
+        "open",
+        &[(
+            "ticket_id",
+            JsonValue::String("owo-workshop/owo-mux#137".into()),
+        )],
+    )?;
+    assert_eq!(
+        detail_open
+            .get("ui")
+            .and_then(|u| u.get("ticket_detail_id"))
+            .and_then(JsonValue::as_str),
+        Some("owo-workshop/owo-mux#137")
+    );
+
+    let palette_open = call_nav(
+        &mut server,
+        23,
+        "command_palette",
+        "open",
+        &[("query", JsonValue::String(">theme".into()))],
+    )?;
+    assert_eq!(
+        palette_open
+            .get("ui")
+            .and_then(|u| u.get("command_palette_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let icon_open = call_nav(&mut server, 24, "icon_picker", "open", &[])?;
+    assert_eq!(
+        icon_open
+            .get("ui")
+            .and_then(|u| u.get("icon_picker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let ambient_open = call_nav(&mut server, 25, "ambient_picker", "open", &[])?;
+    assert_eq!(
+        ambient_open
+            .get("ui")
+            .and_then(|u| u.get("ambient_picker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let sidebar_condensed = call_nav(&mut server, 26, "sidebar_mode", "condensed", &[])?;
+    assert_eq!(
+        sidebar_condensed
+            .get("ui")
+            .and_then(|u| u.get("sidebar_mode"))
+            .and_then(JsonValue::as_str),
+        Some("condensed")
+    );
+
+    let right_artifacts = call_nav(&mut server, 27, "right_tab", "artifacts", &[])?;
+    assert_eq!(
+        right_artifacts
+            .get("ui")
+            .and_then(|u| u.get("right_tab"))
+            .and_then(JsonValue::as_str),
+        Some("artifacts")
+    );
+
+    let state = extract_tool_payload(&call_tool(
+        &mut server,
+        28,
+        "get_state",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert!(
+        state
+            .get("settings")
+            .and_then(JsonValue::as_object)
+            .is_some()
+    );
+    assert_eq!(
+        state
+            .get("ui")
+            .and_then(|u| u.get("sidebar_mode"))
+            .and_then(JsonValue::as_str),
+        Some("condensed")
+    );
+    assert_eq!(
+        state
+            .get("ui")
+            .and_then(|u| u.get("right_tab"))
+            .and_then(JsonValue::as_str),
+        Some("artifacts")
+    );
+    assert!(
+        state
+            .get("windows")
+            .and_then(|w| w.get("main_window_id"))
+            .and_then(JsonValue::as_u64)
+            .is_some()
+    );
+    assert!(
+        state
+            .get("windows")
+            .and_then(|w| w.get("settings_window_id"))
+            .and_then(JsonValue::as_u64)
+            .is_some()
+    );
+
+    let settings_closed = call_nav(&mut server, 29, "settings", "close", &[])?;
+    assert_eq!(
+        settings_closed
+            .get("ui")
+            .and_then(|u| u.get("settings_open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        settings_closed
+            .get("windows")
+            .and_then(|w| w.get("settings_window_id")),
+        Some(&JsonValue::Null)
+    );
+
+    let mut missing_ticket = BTreeMap::new();
+    missing_ticket.insert("target".into(), JsonValue::String("ticket_detail".into()));
+    missing_ticket.insert("action".into(), JsonValue::String("open".into()));
+    let missing_err = call_tool(
+        &mut server,
+        30,
+        "navigate_ui",
+        JsonValue::Object(missing_ticket),
+    )?;
+    assert_eq!(
+        missing_err
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn capture_screenshot_enforces_orchestrate_policy_and_window_validation() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut default_server = McpServer::new(McpPolicy::default(), sim);
+
+    let denied = call_tool(
+        &mut default_server,
+        40,
+        "capture_screenshot",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    assert_eq!(
+        denied
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    let sim_opt_in = SimControlServer::new_with_local_session()?;
+    let mut opt_in_server = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt_in);
+    let main_shot = extract_tool_payload(&call_tool(
+        &mut opt_in_server,
+        41,
+        "capture_screenshot",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        main_shot.get("window").and_then(JsonValue::as_str),
+        Some("main")
+    );
+    assert!(
+        main_shot
+            .get("window_id")
+            .and_then(JsonValue::as_u64)
+            .is_some()
+    );
+
+    let mut closed_settings = BTreeMap::new();
+    closed_settings.insert("window".into(), JsonValue::String("settings".into()));
+    let closed_resp = call_tool(
+        &mut opt_in_server,
+        42,
+        "capture_screenshot",
+        JsonValue::Object(closed_settings),
+    )?;
+    assert_eq!(
+        closed_resp
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut auto_open = BTreeMap::new();
+    auto_open.insert("window".into(), JsonValue::String("settings".into()));
+    auto_open.insert("open".into(), JsonValue::Bool(true));
+    let opened_shot = extract_tool_payload(&call_tool(
+        &mut opt_in_server,
+        43,
+        "capture_screenshot",
+        JsonValue::Object(auto_open),
+    )?)?;
+    assert_eq!(
+        opened_shot.get("window").and_then(JsonValue::as_str),
+        Some("settings")
+    );
+    assert!(
+        opened_shot
+            .get("window_id")
+            .and_then(JsonValue::as_u64)
+            .is_some()
+    );
+
+    let mut bad_window = BTreeMap::new();
+    bad_window.insert("window".into(), JsonValue::String("bogus".into()));
+    let bad_resp = call_tool(
+        &mut opt_in_server,
+        44,
+        "capture_screenshot",
+        JsonValue::Object(bad_window),
+    )?;
+    assert_eq!(
+        bad_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn notification_settings_and_toast_tools_enforce_customize_tier_and_round_trip() -> TestResult {
+    assert_eq!(
+        tool_tier_by_name("send_toast"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("dismiss_toasts"),
+        Some(CapabilityTier::Customize)
+    );
+
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let initial = extract_tool_payload(&call_tool(
+        &mut server,
+        101,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    let notif = initial
+        .get("notifications")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing notifications object in get_settings")?;
+    assert_eq!(
+        notif.get("toast_enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        notif.get("bell_enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        notif.get("auto_dismiss").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        notif.get("auto_dismiss_secs").and_then(JsonValue::as_u64),
+        Some(6)
+    );
+    assert_eq!(
+        notif
+            .get("notify_on_attention")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        notif.get("notify_on_error").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        notif.get("notify_on_info").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(matches!(
+        notif.get("toast_info_color"),
+        Some(JsonValue::Null)
+    ));
+
+    let mut update_args = BTreeMap::new();
+    update_args.insert("bell_enabled".into(), JsonValue::Bool(false));
+    update_args.insert("auto_dismiss".into(), JsonValue::Bool(false));
+    update_args.insert("auto_dismiss_secs".into(), JsonValue::Integer(12));
+    update_args.insert("notify_on_error".into(), JsonValue::Bool(true));
+    update_args.insert(
+        "toast_info_color".into(),
+        JsonValue::String("#38BDF8".into()),
+    );
+    update_args.insert(
+        "toast_attention_color".into(),
+        JsonValue::String("amber".into()),
+    );
+    update_args.insert(
+        "toast_error_color".into(),
+        JsonValue::String("#EF4444".into()),
+    );
+    update_args.insert(
+        "toast_success_color".into(),
+        JsonValue::String("#10B981".into()),
+    );
+    let updated = extract_tool_payload(&call_tool(
+        &mut server,
+        102,
+        "update_settings",
+        JsonValue::Object(update_args),
+    )?)?;
+    let updated_notif = updated
+        .get("notifications")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing notifications object after update_settings")?;
+    assert_eq!(
+        updated_notif
+            .get("bell_enabled")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        updated_notif
+            .get("auto_dismiss")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        updated_notif
+            .get("auto_dismiss_secs")
+            .and_then(JsonValue::as_u64),
+        Some(12)
+    );
+    assert_eq!(
+        updated_notif
+            .get("toast_info_color")
+            .and_then(JsonValue::as_str),
+        Some("#38BDF8")
+    );
+    assert_eq!(
+        updated_notif
+            .get("toast_attention_color")
+            .and_then(JsonValue::as_str),
+        Some("#FBBF24")
+    );
+
+    let mut bad_secs = BTreeMap::new();
+    bad_secs.insert("auto_dismiss_secs".into(), JsonValue::Integer(1));
+    let bad_secs_resp = call_tool(
+        &mut server,
+        103,
+        "update_settings",
+        JsonValue::Object(bad_secs),
+    )?;
+    assert_eq!(
+        bad_secs_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut bad_hex = BTreeMap::new();
+    bad_hex.insert(
+        "toast_error_color".into(),
+        JsonValue::String("not-a-color".into()),
+    );
+    let bad_hex_resp = call_tool(
+        &mut server,
+        104,
+        "update_settings",
+        JsonValue::Object(bad_hex),
+    )?;
+    assert_eq!(
+        bad_hex_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut reset_color = BTreeMap::new();
+    reset_color.insert(
+        "toast_info_color".into(),
+        JsonValue::String("default".into()),
+    );
+    reset_color.insert("bell_enabled".into(), JsonValue::Bool(true));
+    let reset_resp = extract_tool_payload(&call_tool(
+        &mut server,
+        105,
+        "update_settings",
+        JsonValue::Object(reset_color),
+    )?)?;
+    assert!(matches!(
+        reset_resp
+            .get("notifications")
+            .and_then(|n| n.get("toast_info_color")),
+        Some(JsonValue::Null)
+    ));
+
+    let mut send_err_args = BTreeMap::new();
+    send_err_args.insert("kind".into(), JsonValue::String("error".into()));
+    send_err_args.insert(
+        "title".into(),
+        JsonValue::String("Host devbox unreachable".into()),
+    );
+    send_err_args.insert(
+        "body".into(),
+        JsonValue::String("SSH connection refused".into()),
+    );
+    send_err_args.insert("action".into(), JsonValue::String("open_settings".into()));
+    let err_toast = extract_tool_payload(&call_tool(
+        &mut server,
+        106,
+        "send_toast",
+        JsonValue::Object(send_err_args),
+    )?)?;
+    assert_eq!(
+        err_toast.get("shown").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        err_toast.get("bell_played").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        err_toast.get("active_count").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    let err_toast_id = err_toast
+        .get("toast")
+        .and_then(|t| t.get("id"))
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing toast.id in send_toast response")?;
+
+    let mut send_attn_args = BTreeMap::new();
+    send_attn_args.insert("kind".into(), JsonValue::String("attention".into()));
+    send_attn_args.insert(
+        "title".into(),
+        JsonValue::String("alpha needs input".into()),
+    );
+    send_attn_args.insert("session_id".into(), JsonValue::Integer(1));
+    let attn_toast = extract_tool_payload(&call_tool(
+        &mut server,
+        107,
+        "send_toast",
+        JsonValue::Object(send_attn_args),
+    )?)?;
+    assert_eq!(
+        attn_toast.get("shown").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        attn_toast.get("bell_played").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        attn_toast.get("active_count").and_then(JsonValue::as_u64),
+        Some(2)
+    );
+
+    let mut dismiss_one_args = BTreeMap::new();
+    dismiss_one_args.insert("toast_id".into(), JsonValue::Integer(err_toast_id as i64));
+    let dismissed_one = extract_tool_payload(&call_tool(
+        &mut server,
+        108,
+        "dismiss_toasts",
+        JsonValue::Object(dismiss_one_args),
+    )?)?;
+    assert_eq!(
+        dismissed_one.get("dismissed").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        dismissed_one.get("remaining").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+
+    let dismissed_all = extract_tool_payload(&call_tool(
+        &mut server,
+        109,
+        "dismiss_toasts",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        dismissed_all.get("dismissed").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        dismissed_all.get("remaining").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+
+    let mut blank_title = BTreeMap::new();
+    blank_title.insert("title".into(), JsonValue::String("   ".into()));
+    let blank_resp = call_tool(
+        &mut server,
+        110,
+        "send_toast",
+        JsonValue::Object(blank_title),
+    )?;
+    assert_eq!(
+        blank_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    Ok(())
+}

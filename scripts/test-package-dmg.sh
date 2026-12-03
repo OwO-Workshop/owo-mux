@@ -2,8 +2,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [[ -n "${CODE_BUDDY_TEST_TMP_ROOT:-}" ]]; then
-    TMP_BASE="${CODE_BUDDY_TEST_TMP_ROOT}"
+if [[ -n "${OWO_MUX_TEST_TMP_ROOT:-}" ]]; then
+    TMP_BASE="${OWO_MUX_TEST_TMP_ROOT}"
 elif [[ -n "${RUNNER_TEMP:-}" ]]; then
     TMP_BASE="${RUNNER_TEMP}"
 elif [[ -n "${TMPDIR:-}" ]]; then
@@ -96,8 +96,8 @@ cleanup_test_mount() {
 }
 
 test_gitignore_ignores_dist() {
-    git -C "${REPO_ROOT}" check-ignore -q dist/CodeBuddy-0.1.0-arm64.dmg
-    git -C "${REPO_ROOT}" check-ignore -q play-kit/code-buddy
+    git -C "${REPO_ROOT}" check-ignore -q dist/OwOMux-0.1.0-arm64.dmg
+    git -C "${REPO_ROOT}" check-ignore -q play-kit/owo-mux
 }
 
 test_bash_syntax_packaging_scripts() {
@@ -112,10 +112,10 @@ test_info_plist_valid_and_required_keys() {
     local plist="${REPO_ROOT}/packaging/Info.plist"
     assert_file_exists "${plist}"
     plutil -lint -s "${plist}"
-    assert_eq "$(plist_value "${plist}" CFBundleIdentifier)" "dev.constdecimalserrno.code-buddy" "CFBundleIdentifier"
-    assert_eq "$(plist_value "${plist}" CFBundleName)" "Code Buddy" "CFBundleName"
-    assert_eq "$(plist_value "${plist}" CFBundleDisplayName)" "Code Buddy" "CFBundleDisplayName"
-    assert_eq "$(plist_value "${plist}" CFBundleExecutable)" "code-buddy" "CFBundleExecutable"
+    assert_eq "$(plist_value "${plist}" CFBundleIdentifier)" "dev.constdecimalserrno.owo-mux" "CFBundleIdentifier"
+    assert_eq "$(plist_value "${plist}" CFBundleName)" "OwO Mux" "CFBundleName"
+    assert_eq "$(plist_value "${plist}" CFBundleDisplayName)" "OwO Mux" "CFBundleDisplayName"
+    assert_eq "$(plist_value "${plist}" CFBundleExecutable)" "owo-mux" "CFBundleExecutable"
     assert_eq "$(plist_value "${plist}" CFBundleIconFile)" "AppIcon" "CFBundleIconFile"
     assert_eq "$(plist_value "${plist}" CFBundlePackageType)" "APPL" "CFBundlePackageType"
     assert_eq "$(plist_value "${plist}" LSApplicationCategoryType)" "public.app-category.developer-tools" "LSApplicationCategoryType"
@@ -198,32 +198,32 @@ test_docs_logo_committed_and_readme_references_it() {
 
 test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
     local dir="$1"
-    local dummy_bin="${dir}/code-buddy"
+    local dummy_bin="${dir}/owo-mux"
     local out_dir="${dir}/out"
     cp /usr/bin/true "${dummy_bin}"
     chmod 0755 "${dummy_bin}"
 
     CI=true \
-    CODE_BUDDY_TMPDIR="${dir}/tmp" \
-    CODE_BUDDY_SIGN_IDENTITY="" \
+    OWO_MUX_TMPDIR="${dir}/tmp" \
+    OWO_MUX_SIGN_IDENTITY="" \
         "${REPO_ROOT}/scripts/package-dmg.sh" \
             --no-build \
             --bin "${dummy_bin}" \
             --version "v0.2.3" \
             --out-dir "${out_dir}" >/dev/null
 
-    local app="${out_dir}/Code Buddy.app"
-    local dmg="${out_dir}/CodeBuddy-v0.2.3-arm64.dmg"
+    local app="${out_dir}/OwO Mux.app"
+    local dmg="${out_dir}/OwOMux-v0.2.3-arm64.dmg"
     local sums="${out_dir}/SHA256SUMS.txt"
 
     assert_file_exists "${app}/Contents/Info.plist"
     assert_file_exists "${app}/Contents/Resources/AppIcon.icns"
-    assert_file_exists "${app}/Contents/MacOS/code-buddy"
+    assert_file_exists "${app}/Contents/MacOS/owo-mux"
     assert_file_exists "${dmg}"
     assert_file_exists "${sums}"
 
     plutil -lint -s "${app}/Contents/Info.plist"
-    assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleIdentifier)" "dev.constdecimalserrno.code-buddy" "bundle id"
+    assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleIdentifier)" "dev.constdecimalserrno.owo-mux" "bundle id"
     assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleShortVersionString)" "0.2.3" "short version strips leading v"
     assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleVersion)" "0.2.3" "bundle version strips leading v"
 
@@ -252,12 +252,12 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
         return 1
     fi
 
-    assert_file_exists "${TEST_MOUNTED_VOL}/Code Buddy.app/Contents/MacOS/code-buddy"
-    assert_file_exists "${TEST_MOUNTED_VOL}/Code Buddy.app/Contents/Resources/AppIcon.icns"
+    assert_file_exists "${TEST_MOUNTED_VOL}/OwO Mux.app/Contents/MacOS/owo-mux"
+    assert_file_exists "${TEST_MOUNTED_VOL}/OwO Mux.app/Contents/Resources/AppIcon.icns"
     assert_file_exists "${TEST_MOUNTED_VOL}/.background/background.tiff"
     assert_file_exists "${TEST_MOUNTED_VOL}/.VolumeIcon.icns"
 
-    codesign --verify --deep --strict "${TEST_MOUNTED_VOL}/Code Buddy.app"
+    codesign --verify --deep --strict "${TEST_MOUNTED_VOL}/OwO Mux.app"
 
     local tiff_dirs
     tiff_dirs="$(tiffutil -info "${TEST_MOUNTED_VOL}/.background/background.tiff" | grep -c '^Directory at')"
@@ -279,7 +279,7 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
 
 test_package_dmg_require_signing_fails_closed() {
     local dir="$1"
-    local dummy_bin="${dir}/code-buddy"
+    local dummy_bin="${dir}/owo-mux"
     local out_dir="${dir}/out"
     cp /usr/bin/true "${dummy_bin}"
     chmod 0755 "${dummy_bin}"
@@ -287,8 +287,8 @@ test_package_dmg_require_signing_fails_closed() {
     local err_file="${dir}/err1.txt"
     local status=0
     CI=true \
-    CODE_BUDDY_TMPDIR="${dir}/tmp" \
-    CODE_BUDDY_SIGN_IDENTITY="" \
+    OWO_MUX_TMPDIR="${dir}/tmp" \
+    OWO_MUX_SIGN_IDENTITY="" \
         "${REPO_ROOT}/scripts/package-dmg.sh" \
             --no-build \
             --bin "${dummy_bin}" \
@@ -297,7 +297,7 @@ test_package_dmg_require_signing_fails_closed() {
             --require-signing > /dev/null 2>"${err_file}" || status=$?
 
     assert_eq "${status}" "1" "missing identity exit code"
-    assert_contains "$(cat "${err_file}")" "CODE_BUDDY_SIGN_IDENTITY" "missing identity error"
+    assert_contains "$(cat "${err_file}")" "OWO_MUX_SIGN_IDENTITY" "missing identity error"
     if [[ -e "${out_dir}" ]]; then
         echo "  expected out_dir untouched on preflight failure" >&2
         return 1
@@ -306,8 +306,8 @@ test_package_dmg_require_signing_fails_closed() {
     local err_file2="${dir}/err2.txt"
     status=0
     CI=true \
-    CODE_BUDDY_TMPDIR="${dir}/tmp" \
-    CODE_BUDDY_SIGN_IDENTITY="Developer ID Application: Example (TEAMID)" \
+    OWO_MUX_TMPDIR="${dir}/tmp" \
+    OWO_MUX_SIGN_IDENTITY="Developer ID Application: Example (TEAMID)" \
     APPLE_NOTARY_KEYCHAIN_PROFILE="" \
     APPLE_NOTARY_KEY_PATH="" \
     APPLE_NOTARY_KEY_ID="" \
@@ -329,7 +329,7 @@ test_package_dmg_require_signing_fails_closed() {
 
 test_package_dmg_signed_mode_invokes_codesign_notary_stapler_spctl() {
     local dir="$1"
-    local dummy_bin="${dir}/code-buddy"
+    local dummy_bin="${dir}/owo-mux"
     local mock_bin="${dir}/mock-bin"
     local fake_key="${dir}/AuthKey_TEST.p8"
     local log_file="${dir}/calls.log"
@@ -362,11 +362,11 @@ EOF
 
     # Case 1: App Store Connect API key env vars + exact ordered sequence
     CI=true \
-    CODE_BUDDY_TMPDIR="${dir}/tmp1" \
-    CODE_BUDDY_CODESIGN_BIN="${mock_bin}/codesign" \
-    CODE_BUDDY_XCRUN_BIN="${mock_bin}/xcrun" \
-    CODE_BUDDY_SPCTL_BIN="${mock_bin}/spctl" \
-    CODE_BUDDY_SIGN_IDENTITY="Developer ID Application: Test (TEAM123)" \
+    OWO_MUX_TMPDIR="${dir}/tmp1" \
+    OWO_MUX_CODESIGN_BIN="${mock_bin}/codesign" \
+    OWO_MUX_XCRUN_BIN="${mock_bin}/xcrun" \
+    OWO_MUX_SPCTL_BIN="${mock_bin}/spctl" \
+    OWO_MUX_SIGN_IDENTITY="Developer ID Application: Test (TEAM123)" \
     APPLE_NOTARY_KEY_PATH="${fake_key}" \
     APPLE_NOTARY_KEY_ID="KEY123" \
     APPLE_NOTARY_ISSUER_ID="ISSUER123" \
@@ -401,20 +401,20 @@ EOF
         assert_contains "${actual_lines[${line_num}]}" "${expected_ordered[${line_num}]}" "ordered call #$((line_num + 1))"
     done
     assert_contains "${actual_lines[4]}" "[--key] [${fake_key}] [--key-id] [KEY123] [--issuer] [ISSUER123] [--wait] [--output-format] [json]" "notarytool API key flags"
-    assert_contains "${actual_lines[5]}" "CodeBuddy-1.0.0-arm64.dmg]" "staple dmg"
-    assert_contains "${actual_lines[6]}" "Code Buddy.app]" "staple app"
-    assert_file_exists "${dir}/out1/CodeBuddy-1.0.0-arm64.dmg"
+    assert_contains "${actual_lines[5]}" "OwOMux-1.0.0-arm64.dmg]" "staple dmg"
+    assert_contains "${actual_lines[6]}" "OwO Mux.app]" "staple app"
+    assert_file_exists "${dir}/out1/OwOMux-1.0.0-arm64.dmg"
     (cd "${dir}/out1" && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
 
     # Case 2: Keychain profile auth omits API key flags
     : > "${log_file}"
     CI=true \
-    CODE_BUDDY_TMPDIR="${dir}/tmp2" \
-    CODE_BUDDY_CODESIGN_BIN="${mock_bin}/codesign" \
-    CODE_BUDDY_XCRUN_BIN="${mock_bin}/xcrun" \
-    CODE_BUDDY_SPCTL_BIN="${mock_bin}/spctl" \
-    CODE_BUDDY_SIGN_IDENTITY="Developer ID Application: Test (TEAM123)" \
-    APPLE_NOTARY_KEYCHAIN_PROFILE="code-buddy-notary" \
+    OWO_MUX_TMPDIR="${dir}/tmp2" \
+    OWO_MUX_CODESIGN_BIN="${mock_bin}/codesign" \
+    OWO_MUX_XCRUN_BIN="${mock_bin}/xcrun" \
+    OWO_MUX_SPCTL_BIN="${mock_bin}/spctl" \
+    OWO_MUX_SIGN_IDENTITY="Developer ID Application: Test (TEAM123)" \
+    APPLE_NOTARY_KEYCHAIN_PROFILE="owo-mux-notary" \
     APPLE_NOTARY_KEY_PATH="" \
     APPLE_NOTARY_KEY_ID="" \
     APPLE_NOTARY_ISSUER_ID="" \
@@ -427,7 +427,7 @@ EOF
 
     local calls
     calls="$(cat "${log_file}")"
-    assert_contains "${calls}" "[--keychain-profile] [code-buddy-notary] [--wait] [--output-format] [json]" "notarytool keychain profile"
+    assert_contains "${calls}" "[--keychain-profile] [owo-mux-notary] [--wait] [--output-format] [json]" "notarytool keychain profile"
     assert_not_contains "${calls}" "[--key]" "keychain profile omits --key"
 
     # Case 3: Rejected notarization (status=Invalid) fails closed and fetches notarytool log
@@ -436,12 +436,12 @@ EOF
     local reject_err="${dir}/reject.err"
     CI=true \
     MOCK_NOTARY_STATUS="Invalid" \
-    CODE_BUDDY_TMPDIR="${dir}/tmp3" \
-    CODE_BUDDY_CODESIGN_BIN="${mock_bin}/codesign" \
-    CODE_BUDDY_XCRUN_BIN="${mock_bin}/xcrun" \
-    CODE_BUDDY_SPCTL_BIN="${mock_bin}/spctl" \
-    CODE_BUDDY_SIGN_IDENTITY="Developer ID Application: Test (TEAM123)" \
-    APPLE_NOTARY_KEYCHAIN_PROFILE="code-buddy-notary" \
+    OWO_MUX_TMPDIR="${dir}/tmp3" \
+    OWO_MUX_CODESIGN_BIN="${mock_bin}/codesign" \
+    OWO_MUX_XCRUN_BIN="${mock_bin}/xcrun" \
+    OWO_MUX_SPCTL_BIN="${mock_bin}/spctl" \
+    OWO_MUX_SIGN_IDENTITY="Developer ID Application: Test (TEAM123)" \
+    APPLE_NOTARY_KEYCHAIN_PROFILE="owo-mux-notary" \
         "${REPO_ROOT}/scripts/package-dmg.sh" \
             --no-build \
             --bin "${dummy_bin}" \
@@ -450,7 +450,7 @@ EOF
             --require-signing >/dev/null 2>"${reject_err}" || reject_status=$?
     assert_eq "${reject_status}" "1" "rejected notarization exit code"
     assert_contains "$(cat "${log_file}")" "xcrun [notarytool] [log] [sub-123]" "fetches notarytool log on rejection"
-    if [[ -e "${dir}/out3/CodeBuddy-1.0.2-arm64.dmg" ]]; then
+    if [[ -e "${dir}/out3/OwOMux-1.0.2-arm64.dmg" ]]; then
         echo "  expected no DMG published on rejected notarization" >&2
         return 1
     fi
@@ -470,48 +470,48 @@ if [[ "\${1:-}" == "metadata" ]]; then
     printf '{"target_directory":"%s"}\n' "${fake_target}"
     exit 0
 fi
-cp /usr/bin/true "${fake_target}/release/code-buddy"
-chmod 0755 "${fake_target}/release/code-buddy"
+cp /usr/bin/true "${fake_target}/release/owo-mux"
+chmod 0755 "${fake_target}/release/owo-mux"
 exit 0
 EOF
     chmod 0755 "${fake_bin}/cargo"
 
     CI=true \
-    CODE_BUDDY_TMPDIR="${dir}/tmp" \
-    CODE_BUDDY_CARGO_BIN="${fake_bin}/cargo" \
-    CODE_BUDDY_PRECOMPILED_SHADERS="0" \
+    OWO_MUX_TMPDIR="${dir}/tmp" \
+    OWO_MUX_CARGO_BIN="${fake_bin}/cargo" \
+    OWO_MUX_PRECOMPILED_SHADERS="0" \
         "${REPO_ROOT}/scripts/package-dmg.sh" \
             --out-dir "${dir}/out" >/dev/null
 
     local expected_version
     expected_version="$(awk '/^\[workspace\.package\]/{f=1;next}/^\[/{f=0}f && /^version/{gsub(/.*=[[:space:]]*"/,"");gsub(/".*/,"");print;exit}' "${REPO_ROOT}/Cargo.toml")"
-    assert_file_exists "${dir}/out/CodeBuddy-${expected_version}-arm64.dmg"
-    assert_contains "$(cat "${cargo_log}")" "cargo build --release --bin code-buddy" "default build invoked cargo"
+    assert_file_exists "${dir}/out/OwOMux-${expected_version}-arm64.dmg"
+    assert_contains "$(cat "${cargo_log}")" "cargo build --release --bin owo-mux" "default build invoked cargo"
 
     # Reject invalid version, leading-dash version, empty option value, and regular-file --out-dir
-    local dummy_bin="${dir}/code-buddy"
+    local dummy_bin="${dir}/owo-mux"
     cp /usr/bin/true "${dummy_bin}"
     chmod 0755 "${dummy_bin}"
 
     local status=0
-    CI=true CODE_BUDDY_TMPDIR="${dir}/tmp" \
+    CI=true OWO_MUX_TMPDIR="${dir}/tmp" \
         "${REPO_ROOT}/scripts/package-dmg.sh" --no-build --bin "${dummy_bin}" --version "../escape" --out-dir "${dir}/bad1" >/dev/null 2>&1 || status=$?
     assert_eq "${status}" "2" "path traversal version exit code"
 
     status=0
-    CI=true CODE_BUDDY_TMPDIR="${dir}/tmp" \
+    CI=true OWO_MUX_TMPDIR="${dir}/tmp" \
         "${REPO_ROOT}/scripts/package-dmg.sh" --no-build --bin "${dummy_bin}" --version "--no-build" --out-dir "${dir}/bad2" >/dev/null 2>&1 || status=$?
     assert_eq "${status}" "2" "leading-dash version exit code"
 
     status=0
-    CI=true CODE_BUDDY_TMPDIR="${dir}/tmp" \
+    CI=true OWO_MUX_TMPDIR="${dir}/tmp" \
         "${REPO_ROOT}/scripts/package-dmg.sh" --no-build --bin "${dummy_bin}" --version "" --out-dir "${dir}/bad3" >/dev/null 2>&1 || status=$?
     assert_eq "${status}" "2" "empty --version exit code"
 
     local not_a_dir="${dir}/existing-file"
     printf 'file' > "${not_a_dir}"
     status=0
-    CI=true CODE_BUDDY_TMPDIR="${dir}/tmp" \
+    CI=true OWO_MUX_TMPDIR="${dir}/tmp" \
         "${REPO_ROOT}/scripts/package-dmg.sh" --no-build --bin "${dummy_bin}" --version "0.1.0" --out-dir "${not_a_dir}" >/dev/null 2>&1 || status=$?
     assert_eq "${status}" "1" "regular file --out-dir exit code"
 }
@@ -523,7 +523,7 @@ if [[ "${1:-}" == "--run-single" ]]; then
     exit 0
 fi
 
-TEST_ROOT="$(mktemp -d "${TMP_BASE}/code-buddy-pkg-tests.XXXXXX")"
+TEST_ROOT="$(mktemp -d "${TMP_BASE}/owo-mux-pkg-tests.XXXXXX")"
 cleanup() {
     rm -rf "${TEST_ROOT}"
 }

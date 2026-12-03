@@ -1,4 +1,4 @@
-// Code Buddy's app icon (Terminal Buddy): a black Big Sur squircle, a dark-gray terminal chassis,
+// OwO Mux's app icon (Terminal Buddy): a black Big Sur squircle, a dark-gray terminal chassis,
 // a neutral-gray screen housing the UwU face, and a dead-centered >_ prompt on the chin, drawn from vectors at every size.
 // usage: swift scripts/icon.swift [--signed | --ad-hoc] <out-dir> [logo.png]
 import AppKit
@@ -240,7 +240,7 @@ func renderIcon(_ size: Int) throws -> Data {
     return try encodePNG(ctx)
 }
 
-// 640x400 pt Retina DMG background (y-down matching Finder): Code Buddy.app at (160, 185), Applications at (480, 185).
+// 640x400 pt Retina DMG background (y-down matching Finder): OwO Mux.app at (160, 185), Applications at (480, 185).
 func renderBackground(scale: CGFloat, signed: Bool) throws -> Data {
     let pixelWidth = Int(dmgWidth * scale)
     let pixelHeight = Int(dmgHeight * scale)
@@ -279,7 +279,7 @@ func renderBackground(scale: CGFloat, signed: Bool) throws -> Data {
     }
 
     try drawCentered("spawn. focus. ship.", y: 44, pt: 13, weight: .semibold, color: chassisGray)
-    try drawCentered("drag Code Buddy into Applications - then open it from there", y: 300, pt: 15, weight: .medium, color: screenGray)
+    try drawCentered("drag OwO Mux into Applications - then open it from there", y: 300, pt: 15, weight: .medium, color: screenGray)
     if !signed {
         try drawCentered(
             "blocked the first time? System Settings > Privacy & Security > Open Anyway",

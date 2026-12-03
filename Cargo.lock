@@ -765,28 +765,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "code-buddy-app"
-version = "0.1.0"
-dependencies = [
- "code-buddy-core",
- "core-video",
- "ghostty-vt",
- "gpui",
- "image",
- "png 0.18.1",
- "portable-pty",
- "raw-window-handle",
- "wry",
-]
-
-[[package]]
-name = "code-buddy-core"
-version = "0.1.0"
-dependencies = [
- "code-buddy-core",
-]
-
-[[package]]
 name = "codespan-reporting"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3667,6 +3645,28 @@ checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
 dependencies = [
  "futures-core",
  "pin-project-lite",
+]
+
+[[package]]
+name = "owo-mux-app"
+version = "0.1.0"
+dependencies = [
+ "core-video",
+ "ghostty-vt",
+ "gpui",
+ "image",
+ "owo-mux-core",
+ "png 0.18.1",
+ "portable-pty",
+ "raw-window-handle",
+ "wry",
+]
+
+[[package]]
+name = "owo-mux-core"
+version = "0.1.0"
+dependencies = [
+ "owo-mux-core",
 ]
 
 [[package]]

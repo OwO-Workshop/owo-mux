@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ASSET_DIR="${REPO_ROOT}/crates/code-buddy-app/assets/ambient-wasm"
+ASSET_DIR="${REPO_ROOT}/crates/owo-mux-app/assets/ambient-wasm"
 SOURCE_RS="${ASSET_DIR}/lib.rs"
 OUTPUT_WASM="${ASSET_DIR}/module.wasm"
 
@@ -19,6 +19,7 @@ rustc \
     -C opt-level=z \
     -C lto=yes \
     -C panic=abort \
+    -C strip=symbols \
     "${SOURCE_RS}" \
     -o "${OUTPUT_WASM}"
 

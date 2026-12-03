@@ -1,0 +1,4341 @@
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{
+    self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
+};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use owo_mux_core::{
+    CoreError, HostId, LocalHostConfig, RemoteHostConfig, SessionBackend, SessionId,
+    SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig, TerminalSize, TmuxCommandBlock,
+    TmuxControlEvent, TmuxControlParser, TmuxFlowController, TmuxPaneInfo,
+    TmuxPassthroughUnwrapper, build_remote_tmux_command, build_ssh_control_args,
+    compute_redraw_bounce_size, default_control_socket_path, encode_capture_pane,
+    encode_detach_client, encode_kill_pane, encode_list_panes, encode_new_window,
+    encode_refresh_client_pause_after, encode_refresh_client_size, encode_send_keys_hex,
+    encode_set_remain_on_exit, is_idle_shell_command, parse_pane_list, parse_pane_row,
+    validate_pane_id, validate_window_id,
+};
+
+use crate::local_pty::{
+    DEFAULT_COLORTERM, DEFAULT_TERM_PROGRAM, DEFAULT_UTF8_LANG, LocalPtySessionBackend,
+    SCRUBBED_PARENT_ENV_VARS,
+};
+use crate::macos_qos::{ThreadQosClass, apply_thread_qos, sync_thread_qos_for_active};
+use crate::wakeup::WakeupSignal;
+
+/// Read buffer size (64 KiB) for streaming `tmux -C` stdout over local sockets or SSH.
+const TMUX_READ_BUFFER_BYTES: usize = 65_536;
+/// Bounded command queue from UI/SessionBackend calls into the remote worker.
+const MAX_QUEUED_WORKER_COMMANDS: usize = 256;
+/// Bounded per-Session output queue depth isolating background panes from blocking the active Session.
+const MAX_QUEUED_REMOTE_CHUNKS_PER_SESSION: usize = 128;
+/// Maximum coalesced output bytes accumulated per pane before flushing one chunk to its bounded channel (`PROG-051`).
+const MAX_COALESCED_WORKER_OUTPUT_BYTES: usize = 64 * 1024;
+/// Maximum ready `worker_rx` inputs drained per worker cycle before servicing timers, redraws, and wakeup (`PROG-051`).
+const MAX_WORKER_INPUTS_PER_DRAIN_CYCLE: usize = 64;
+/// Bounded queue of newly discovered pre-existing remote `tmux` panes awaiting adoption.
+const MAX_QUEUED_DISCOVERED_PANES: usize = 128;
+/// Maximum active-Session chunks drained and coalesced per UI poll tick.
+const MAX_ACTIVE_REMOTE_CHUNKS_PER_POLL: usize = 64;
+/// Maximum combined background-Session chunks drained per UI poll tick across round-robin panes.
+const MAX_BACKGROUND_REMOTE_CHUNKS_PER_POLL: usize = 64;
+/// Maximum coalesced output bytes drained for a single `tmux` Session in one tick (2 MiB).
+const MAX_COALESCED_REMOTE_BYTES_PER_SESSION_TICK: usize = 2 * 1024 * 1024;
+/// Initial reconnect backoff after an unexpected socket drop or laptop wake.
+const DEFAULT_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+/// Upper bound on exponential reconnect backoff so recovery stays fast after lid-open wake.
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
+/// Multiplier applied to reconnect backoff after each consecutive failed attempt.
+const RECONNECT_BACKOFF_MULTIPLIER: u32 = 2;
+/// Interval for refreshing `list-panes -s` to detect new remote sessions and `pane_dead_status`.
+const DEFAULT_PANE_LIVENESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum wait time for a synchronous `new-window` response when connected.
+const SPAWN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Slice sleep used while backing off so `Drop` wakes and joins cleanly without blocking.
+const BACKOFF_SLEEP_SLICE: Duration = Duration::from_millis(25);
+/// Grace period waiting for `ssh` to exit cleanly after `detach-client` before sending `SIGKILL`.
+const SSH_DETACH_GRACE_PERIOD: Duration = Duration::from_millis(200);
+/// Poll slice while waiting for `ssh` exit during clean detach.
+const SSH_DETACH_POLL_SLICE: Duration = Duration::from_millis(20);
+/// Maximum diagnostic bytes captured from child stderr for connection failure messages.
+const MAX_STDERR_DIAGNOSTIC_BYTES: usize = 1024;
+/// Chunk size read per iteration when draining bounded diagnostic stderr from transport children (`PROG-051`).
+const STDERR_READ_CHUNK_BYTES: usize = 256;
+/// ANSI sequence resetting SGR, clearing scrollback + visible screen, and homing cursor before full resync.
+const TERMINAL_FULL_RESYNC_PREFIX: &[u8] = b"\x1b[0m\x1b[3J\x1b[2J\x1b[H";
+/// Owner-only directory permissions (`0700`) for per-user OpenSSH `ControlPath` socket folders.
+#[cfg(unix)]
+const CONTROL_SOCKET_DIR_MODE: u32 = 0o700;
+/// Ordered `tmux` binary candidates checked explicitly so macOS `.app` bundles work under minimal `launchd` `PATH`.
+const LOCAL_TMUX_BINARY_CANDIDATES: [&str; 3] =
+    ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "tmux"];
+/// Minimum supported local `tmux` version `(3, 2)` required for `pause-after`, `refresh-client -C`, and `-f` control flags.
+const MIN_LOCAL_TMUX_VERSION: (u32, u32) = (3, 2);
+/// Scrollback buffer depth configured on the dedicated `owo-mux-local` `tmux` server (`PROG-051`).
+const LOCAL_TMUX_HISTORY_LIMIT: u32 = 50_000;
+/// Upper bound on synchronous local `tmux` version/bootstrap probes so a wedged socket falls back instead of hanging startup.
+const LOCAL_TMUX_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Grace period waiting for the worker thread to emit `detach-client` and exit before forcing transport teardown.
+const WORKER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(250);
+/// Initial FIFO drain slice in `finish_shutdown` before setting `shutdown_flag` so queued `CloseSession` commands complete first.
+const WORKER_FIFO_SHUTDOWN_SLICE: Duration = Duration::from_millis(120);
+/// Poll interval while waiting for graceful worker exit during `shutdown`.
+const WORKER_SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(10);
+/// Delay between `tmux` bounce `refresh-client -C` and restoring exact dimensions so `SIGWINCH` does not coalesce.
+const TMUX_REDRAW_RESTORE_DELAY: Duration = Duration::from_millis(40);
+/// Settle delay after restoring `tmux` dimensions so full-screen TUIs finish repainting before `capture-pane`.
+const TMUX_REDRAW_CAPTURE_DELAY: Duration = Duration::from_millis(50);
+/// Minimum consecutive remote reconnect attempts before startup considers an unreachable Host settled for local fallback (`PROG-051`).
+const MIN_RECONNECT_ATTEMPTS_FOR_FALLBACK: u32 = 2;
+
+/// Live connection status for a remote SSH Host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteConnectionStatus {
+    Connecting,
+    Connected,
+    Reconnecting {
+        attempt: u32,
+        last_error: Option<String>,
+    },
+    Disconnected,
+}
+
+/// Pre-existing remote `tmux` pane discovered on a remote Host, ready to adopt into the Sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredRemotePane {
+    pub host_id: HostId,
+    pub pane: TmuxPaneInfo,
+}
+
+impl DiscoveredRemotePane {
+    /// Returns a readable Sidebar Session title for an adopted remote pane.
+    pub fn display_title(&self) -> String {
+        let window_name = self.pane.window_name.trim();
+        let session_name = self.pane.session_name.trim();
+        if !window_name.is_empty() && !session_name.is_empty() && window_name != session_name {
+            format!("{session_name}:{window_name}")
+        } else if !window_name.is_empty() {
+            window_name.to_string()
+        } else if !session_name.is_empty() {
+            session_name.to_string()
+        } else {
+            format!("tmux {}", self.pane.pane_id)
+        }
+    }
+}
+
+type ShutdownHook = Box<dyn FnOnce() + Send>;
+type SharedShutdownHook = Arc<Mutex<Option<ShutdownHook>>>;
+
+/// Active bidirectional byte stream returned by a `TmuxTransport` implementation.
+pub struct TmuxTransportConnection {
+    /// Writable control-mode command stream (`tmux -C` stdin).
+    pub stdin: Box<dyn Write + Send>,
+    /// Readable control-mode event stream (`tmux -C` stdout).
+    pub stdout: Box<dyn Read + Send>,
+    /// Gracefully terminates or unblocks the underlying local transport process/stream.
+    pub shutdown: Box<dyn FnOnce() + Send>,
+}
+
+/// Transport seam connecting `RemoteTmuxSessionBackend` to `tmux` Control Mode (`PROG-043`).
+pub trait TmuxTransport: Send + 'static {
+    /// Opens a fresh `tmux -C` control-mode stream (over OpenSSH `ControlPersist` in production).
+    fn connect(&mut self) -> Result<TmuxTransportConnection, CoreError>;
+}
+
+/// Behavior policy configuring a `RemoteTmuxSessionBackend` for shared remote servers vs dedicated local `tmux`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RemoteTmuxOptions {
+    /// When `true`, `close_session` sends `kill-pane` even for panes adopted at startup (`owo-mux-local`).
+    /// When `false`, closing an adopted pane detaches locally so shared remote panes remain alive.
+    pub kill_adopted_on_close: bool,
+    /// When `true`, configures isolated server/session options on connect and sets `remain-on-exit on` on adopted panes.
+    pub configure_isolated_server: bool,
+}
+
+impl RemoteTmuxOptions {
+    /// Returns the dedicated local persistent `tmux` policy (`kill_adopted_on_close` + isolated server options).
+    pub const fn local_persistent() -> Self {
+        Self {
+            kill_adopted_on_close: true,
+            configure_isolated_server: true,
+        }
+    }
+}
+
+/// Parses a `tmux -V` version line (for example `"tmux 3.2a"` or `"tmux next-3.5"`) into `(major, minor)`.
+pub fn parse_tmux_version(version_output: &str) -> Option<(u32, u32)> {
+    let mut tokens = version_output.split_whitespace();
+    if tokens.next()? != "tmux" {
+        return None;
+    }
+    let raw_version = tokens.next()?;
+    let stripped = raw_version.strip_prefix("next-").unwrap_or(raw_version);
+    let (major_str, minor_raw) = stripped.split_once('.')?;
+    if major_str.is_empty() || !major_str.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let minor_digits_len = minor_raw
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if minor_digits_len == 0 {
+        return None;
+    }
+    let major = major_str.parse::<u32>().ok()?;
+    let minor = minor_raw[..minor_digits_len].parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// Returns `true` when `version` meets or exceeds the minimum local `tmux` version (`3.2`).
+pub const fn is_supported_local_tmux_version(version: (u32, u32)) -> bool {
+    version.0 > MIN_LOCAL_TMUX_VERSION.0
+        || (version.0 == MIN_LOCAL_TMUX_VERSION.0 && version.1 >= MIN_LOCAL_TMUX_VERSION.1)
+}
+
+/// Probes `candidates` in order using `run_version_probe` and returns the first `tmux >= 3.2` binary and version.
+pub fn probe_local_tmux_binary_from<F>(
+    candidates: &[&str],
+    mut run_version_probe: F,
+) -> Result<(String, (u32, u32)), CoreError>
+where
+    F: FnMut(&str) -> Result<String, CoreError>,
+{
+    let mut unsupported_version_diagnostic: Option<String> = None;
+    let mut last_diagnostic = String::from("no tmux candidate found");
+    for &candidate in candidates {
+        match run_version_probe(candidate) {
+            Ok(stdout) => match parse_tmux_version(&stdout) {
+                Some(version) if is_supported_local_tmux_version(version) => {
+                    return Ok((candidate.to_string(), version));
+                }
+                Some((major, minor)) => {
+                    let message = format!(
+                        "{candidate} is tmux {major}.{minor}, requires >= {}.{}",
+                        MIN_LOCAL_TMUX_VERSION.0, MIN_LOCAL_TMUX_VERSION.1
+                    );
+                    unsupported_version_diagnostic.get_or_insert(message.clone());
+                    last_diagnostic = message;
+                }
+                None => {
+                    last_diagnostic = format!(
+                        "{candidate} returned unrecognized version output: {:?}",
+                        stdout.trim()
+                    );
+                }
+            },
+            Err(err) => {
+                last_diagnostic = format!("{candidate}: {err}");
+            }
+        }
+    }
+    Err(CoreError::backend(
+        "probe local tmux",
+        unsupported_version_diagnostic.unwrap_or(last_diagnostic),
+    ))
+}
+
+/// Runs a short-lived subprocess with a hard wall-clock timeout so a wedged local `tmux` socket cannot hang startup.
+fn run_command_output_with_timeout(
+    command: &mut Command,
+    context: &str,
+    timeout: Duration,
+) -> Result<std::process::Output, CoreError> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| CoreError::backend(context, err.to_string()))?;
+
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut stdout);
+                }
+                let mut stderr = Vec::new();
+                if let Some(mut err_stream) = child.stderr.take() {
+                    let _ = err_stream.read_to_end(&mut stderr);
+                }
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if deadline.is_none_or(|limit| Instant::now() >= limit) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CoreError::backend(
+                        context,
+                        format!("timed out after {} ms", timeout.as_millis()),
+                    ));
+                }
+                thread::sleep(WORKER_SHUTDOWN_POLL_SLICE);
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CoreError::backend(context, err.to_string()));
+            }
+        }
+    }
+}
+
+/// Probes the standard macOS `tmux` locations (`Homebrew`, `/usr/local`, `PATH`) and verifies `tmux >= 3.2`.
+pub fn probe_local_tmux_binary() -> Result<(String, (u32, u32)), CoreError> {
+    probe_local_tmux_binary_from(&LOCAL_TMUX_BINARY_CANDIDATES, |candidate| {
+        let mut command = Command::new(candidate);
+        command.arg("-V");
+        let output = run_command_output_with_timeout(
+            &mut command,
+            &format!("run {candidate} -V"),
+            LOCAL_TMUX_PROBE_TIMEOUT,
+        )?;
+        if !output.status.success() {
+            return Err(CoreError::backend(
+                format!("run {candidate} -V"),
+                format!("exited with status {}", output.status),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+}
+
+/// Returns the isolated server and session configuration commands sent on connect to `owo-mux-local`.
+pub fn build_local_tmux_server_init_commands() -> Vec<String> {
+    vec![
+        "set-option -g allow-passthrough on\n".to_string(),
+        "set-option -s default-terminal tmux-256color\n".to_string(),
+        "set-option -s terminal-features '*:RGB:extkeys'\n".to_string(),
+        "set-option -s set-clipboard on\n".to_string(),
+        format!("set-option -g history-limit {LOCAL_TMUX_HISTORY_LIMIT}\n"),
+        "set-option -g remain-on-exit on\n".to_string(),
+    ]
+}
+
+/// Applies scrubbed parent env vars, UTF-8 locale fallback, terminal metadata, and `$HOME` cwd to a local `tmux` command.
+fn configure_local_tmux_command(command: &mut Command) {
+    for env_key in SCRUBBED_PARENT_ENV_VARS {
+        command.env_remove(env_key);
+    }
+    if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
+        command.env("LANG", DEFAULT_UTF8_LANG);
+    }
+    command.env("COLORTERM", DEFAULT_COLORTERM);
+    command.env("TERM_PROGRAM", DEFAULT_TERM_PROGRAM);
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir() {
+            command.current_dir(trimmed);
+        }
+    }
+}
+
+/// Wraps a spawned `tmux -C` or `ssh -T` child process into a `TmuxTransportConnection` with bounded stderr draining (`RULE-027`).
+fn transport_connection_from_child(
+    mut child: Child,
+    context: &str,
+    stderr_thread_name: String,
+    log_prefix: String,
+) -> Result<TmuxTransportConnection, CoreError> {
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| CoreError::backend(context, "child process missing piped stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CoreError::backend(context, "child process missing piped stdout"))?;
+
+    if let Some(mut stderr) = child.stderr.take() {
+        let thread_log_prefix = log_prefix.clone();
+        if let Err(err) = thread::Builder::new()
+            .name(stderr_thread_name)
+            .spawn(move || {
+                apply_thread_qos(ThreadQosClass::Utility);
+                let mut captured = Vec::new();
+                let mut chunk = [0_u8; STDERR_READ_CHUNK_BYTES];
+                loop {
+                    match stderr.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            let remaining =
+                                MAX_STDERR_DIAGNOSTIC_BYTES.saturating_sub(captured.len());
+                            if remaining > 0 {
+                                captured.extend_from_slice(&chunk[..count.min(remaining)]);
+                            }
+                        }
+                    }
+                }
+                let message = String::from_utf8_lossy(&captured);
+                let trimmed = message.trim();
+                if !trimmed.is_empty() {
+                    eprintln!("{thread_log_prefix} stderr: {trimmed}");
+                }
+            })
+        {
+            eprintln!("{log_prefix} failed to spawn stderr drain thread: {err}");
+        }
+    }
+
+    Ok(TmuxTransportConnection {
+        stdin: Box::new(stdin),
+        stdout: Box::new(stdout),
+        shutdown: Box::new(move || terminate_child_gracefully(child)),
+    })
+}
+
+/// Local non-SSH `TmuxTransport` driving an isolated `tmux -L <socket> -C` server on the local Host.
+pub struct LocalTmuxTransport {
+    /// Resolved local `tmux` executable path verified to be `>= 3.2`.
+    tmux_binary: String,
+    /// Isolated `-L <socket>` server name.
+    socket_name: String,
+    /// Target `tmux` session name attached or created inside `socket_name`.
+    session_name: String,
+    /// Pre-opened initial `-C` stream handed out on the first `connect()` call and cleaned up on `Drop`.
+    initial_connection: Option<TmuxTransportConnection>,
+}
+
+impl LocalTmuxTransport {
+    /// Validates `socket_name`/`session_name`, probes local `tmux >= 3.2`, bootstraps the isolated server, and opens `-C`.
+    pub fn probe_and_connect(
+        socket_name: impl Into<String>,
+        session_name: impl Into<String>,
+    ) -> Result<Self, CoreError> {
+        Self::probe_and_connect_with_bootstrap(socket_name, session_name, true)
+            .map(|(transport, _)| transport)
+    }
+
+    /// Validates `socket_name`/`session_name` and probes local `tmux >= 3.2`, attaching immediately if
+    /// the isolated session already exists or bootstrapping a new session only when `bootstrap_if_missing` is `true`.
+    ///
+    /// Returns `(transport, connected_to_session)` where `connected_to_session` is `false` when no
+    /// local session existed and `bootstrap_if_missing` was `false` so the worker can start idle.
+    pub fn probe_and_connect_with_bootstrap(
+        socket_name: impl Into<String>,
+        session_name: impl Into<String>,
+        bootstrap_if_missing: bool,
+    ) -> Result<(Self, bool), CoreError> {
+        let socket_name = socket_name.into();
+        let session_name = session_name.into();
+        let validation_config = LocalHostConfig {
+            tmux_socket: socket_name.clone(),
+            tmux_session: session_name.clone(),
+            ..Default::default()
+        };
+        validation_config.validate().map_err(CoreError::from)?;
+
+        let (tmux_binary, _version) = probe_local_tmux_binary()?;
+        let mut transport = Self {
+            tmux_binary,
+            socket_name,
+            session_name,
+            initial_connection: None,
+        };
+        if !transport.has_existing_session()? {
+            if !bootstrap_if_missing {
+                return Ok((transport, false));
+            }
+            transport.ensure_session_started()?;
+        }
+        let initial = transport.spawn_connection()?;
+        transport.initial_connection = Some(initial);
+        Ok((transport, true))
+    }
+
+    /// Returns `true` when `self.session_name` already exists on `self.socket_name` using exact `=` matching.
+    fn has_existing_session(&self) -> Result<bool, CoreError> {
+        let exact_target = format!("={}", self.session_name);
+        let mut check_cmd = Command::new(&self.tmux_binary);
+        check_cmd.args(["-L", &self.socket_name, "has-session", "-t", &exact_target]);
+        configure_local_tmux_command(&mut check_cmd);
+        let output = run_command_output_with_timeout(
+            &mut check_cmd,
+            &format!("check local tmux session ({})", self.socket_name),
+            LOCAL_TMUX_PROBE_TIMEOUT,
+        )?;
+        Ok(output.status.success())
+    }
+
+    /// Ensures the isolated local `tmux` server and session exist with initial server options applied before `%0` spawns.
+    fn ensure_session_started(&self) -> Result<(), CoreError> {
+        if self.has_existing_session()? {
+            return Ok(());
+        }
+
+        let history_limit = LOCAL_TMUX_HISTORY_LIMIT.to_string();
+        let mut start_cmd = Command::new(&self.tmux_binary);
+        start_cmd.args([
+            "-L",
+            &self.socket_name,
+            "-f",
+            "/dev/null",
+            "start-server",
+            ";",
+            "set-option",
+            "-s",
+            "default-terminal",
+            "tmux-256color",
+            ";",
+            "set-option",
+            "-s",
+            "terminal-features",
+            "*:RGB:extkeys",
+            ";",
+            "set-option",
+            "-s",
+            "set-clipboard",
+            "on",
+            ";",
+            "set-option",
+            "-g",
+            "history-limit",
+            &history_limit,
+            ";",
+            "set-option",
+            "-g",
+            "remain-on-exit",
+            "on",
+            ";",
+            "new-session",
+            "-d",
+            "-s",
+            &self.session_name,
+        ]);
+        configure_local_tmux_command(&mut start_cmd);
+        let output = run_command_output_with_timeout(
+            &mut start_cmd,
+            &format!("start local tmux server ({})", self.socket_name),
+            LOCAL_TMUX_PROBE_TIMEOUT,
+        )?;
+        if !output.status.success() {
+            if self.has_existing_session().unwrap_or(false) {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            let message = if detail.is_empty() {
+                format!("tmux new-session exited with status {}", output.status)
+            } else {
+                detail.to_string()
+            };
+            return Err(CoreError::backend(
+                format!("start local tmux server ({})", self.socket_name),
+                message,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Spawns a local piped `tmux -L <socket> -f /dev/null -C new-session -A -s <session>` control client.
+    fn spawn_connection(&self) -> Result<TmuxTransportConnection, CoreError> {
+        let mut command = Command::new(&self.tmux_binary);
+        command
+            .args([
+                "-L",
+                &self.socket_name,
+                "-f",
+                "/dev/null",
+                "-C",
+                "new-session",
+                "-A",
+                "-s",
+                &self.session_name,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_local_tmux_command(&mut command);
+
+        let child = command.spawn().map_err(|err| {
+            CoreError::backend(
+                format!("spawn local tmux -C ({})", self.socket_name),
+                err.to_string(),
+            )
+        })?;
+
+        transport_connection_from_child(
+            child,
+            "local tmux transport",
+            format!("owo-mux-local-tmux-stderr-{}", self.socket_name),
+            format!("owo-mux local tmux ({})", self.socket_name),
+        )
+    }
+}
+
+impl Drop for LocalTmuxTransport {
+    fn drop(&mut self) {
+        if let Some(conn) = self.initial_connection.take() {
+            drop(conn.stdin);
+            (conn.shutdown)();
+        }
+    }
+}
+
+impl TmuxTransport for LocalTmuxTransport {
+    fn connect(&mut self) -> Result<TmuxTransportConnection, CoreError> {
+        if let Some(conn) = self.initial_connection.take() {
+            return Ok(conn);
+        }
+        self.ensure_session_started()?;
+        self.spawn_connection()
+    }
+}
+
+/// Atomically cached Layer-2 liveness and agent-detection metadata for a single remote `tmux` pane.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct PaneRuntimeMetadata {
+    /// Latest polled Layer-2 foreground job liveness (`false` when dead or at an idle shell).
+    liveness: Option<SessionProcessLiveness>,
+    /// Latest live `#{pane_current_command}` (`None` when `pane.is_dead`).
+    foreground_command: Option<String>,
+    /// Latest live `#{pane_title}` (`None` when `pane.is_dead`).
+    pane_title: Option<String>,
+}
+
+/// Derives Layer-2 `SessionProcessLiveness` from a polled `TmuxPaneInfo` snapshot (`RULE-027`).
+fn liveness_from_pane(pane: &TmuxPaneInfo) -> Option<SessionProcessLiveness> {
+    if pane.is_dead {
+        return Some(SessionProcessLiveness {
+            foreground_job_active: false,
+        });
+    }
+    pane.current_command
+        .as_deref()
+        .map(|command| SessionProcessLiveness {
+            foreground_job_active: !is_idle_shell_command(command),
+        })
+}
+
+/// Builds an atomic `PaneRuntimeMetadata` snapshot from a polled `TmuxPaneInfo` row.
+///
+/// Clears foreground command and pane title when `pane.is_dead` is `true` so exited panes
+/// under `remain-on-exit` never resurrect a stale agent icon.
+fn runtime_metadata_from_pane(pane: &TmuxPaneInfo) -> PaneRuntimeMetadata {
+    let liveness = liveness_from_pane(pane);
+    if pane.is_dead {
+        return PaneRuntimeMetadata {
+            liveness,
+            foreground_command: None,
+            pane_title: None,
+        };
+    }
+    PaneRuntimeMetadata {
+        liveness,
+        foreground_command: pane.current_command.clone(),
+        pane_title: pane.pane_title.clone(),
+    }
+}
+
+/// Real OpenSSH `ControlMaster`/`ControlPersist` transport (`ssh -T`, `Compression=no` on LAN).
+struct SshTmuxTransport {
+    host: RemoteHostConfig,
+}
+
+impl SshTmuxTransport {
+    fn new(host: RemoteHostConfig) -> Self {
+        Self { host }
+    }
+}
+
+impl TmuxTransport for SshTmuxTransport {
+    fn connect(&mut self) -> Result<TmuxTransportConnection, CoreError> {
+        let remote_command = build_remote_tmux_command(&self.host).map_err(CoreError::from)?;
+        let socket_path = default_control_socket_path(&self.host);
+        if let Some(parent) = socket_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                CoreError::backend(
+                    format!("create ssh control socket dir {}", parent.display()),
+                    err.to_string(),
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                let permissions = fs::Permissions::from_mode(CONTROL_SOCKET_DIR_MODE);
+                fs::set_permissions(parent, permissions).map_err(|err| {
+                    CoreError::backend(
+                        format!("set permissions on {}", parent.display()),
+                        err.to_string(),
+                    )
+                })?;
+            }
+        }
+        let socket_str = socket_path.to_string_lossy().into_owned();
+        let ssh_args = build_ssh_control_args(&self.host, &socket_str, &remote_command)
+            .map_err(CoreError::from)?;
+
+        let child = Command::new("ssh")
+            .args(&ssh_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
+                CoreError::backend(
+                    format!("spawn ssh control transport for {}", self.host.id),
+                    err.to_string(),
+                )
+            })?;
+
+        transport_connection_from_child(
+            child,
+            "ssh transport",
+            format!("owo-mux-ssh-stderr-{}", self.host.id),
+            format!("owo-mux ssh ({})", self.host.id),
+        )
+    }
+}
+
+/// Waits up to `SSH_DETACH_GRACE_PERIOD` for the local control client (`ssh -T` or `tmux -C`) to exit after detach, then kills it.
+fn terminate_child_gracefully(mut child: Child) {
+    let deadline = Instant::now().checked_add(SSH_DETACH_GRACE_PERIOD);
+    while deadline.is_some_and(|limit| Instant::now() < limit) {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => thread::sleep(SSH_DETACH_POLL_SLICE),
+            Err(_) => break,
+        }
+    }
+    // Only terminates the local client process; `tmux` server and SSH `ControlPersist` stay alive.
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// External commands forwarded from `RemoteTmuxSessionBackend` into the background `RemoteWorker` loop.
+enum WorkerCommand {
+    /// Spawns a new remote `tmux` window and reports completion over `reply_tx`.
+    SpawnSession {
+        config: SessionSpawnConfig,
+        output_tx: SyncSender<Vec<u8>>,
+        reply_tx: Sender<Result<(), CoreError>>,
+    },
+    /// Binds a local `SessionId` to a discovered pre-existing remote `tmux` pane and replays its buffer.
+    AdoptPane {
+        session_id: SessionId,
+        pane: TmuxPaneInfo,
+        size: TerminalSize,
+        output_tx: SyncSender<Vec<u8>>,
+    },
+    /// Sends raw user bytes to the bound remote pane via `send-keys -H`.
+    WriteInput {
+        session_id: SessionId,
+        bytes: Vec<u8>,
+    },
+    /// Updates the remote `tmux` window dimensions via `refresh-client -C`.
+    ResizeSession {
+        session_id: SessionId,
+        size: TerminalSize,
+    },
+    /// Bounces `refresh-client -C` (`bounce -> size`) and captures pane contents to eliminate TUI desync/ghosting.
+    ForceRedrawSession {
+        session_id: SessionId,
+        size: TerminalSize,
+    },
+    /// Triggers an immediate `list-panes -s` metadata poll for titles, CWDs, and agent detection.
+    RefreshMetadata,
+    /// Detaches an adopted pane or kills a OwO Mux-spawned pane and cleans up local tracking.
+    CloseSession { session_id: SessionId },
+}
+
+/// Unified event channel consumed by `RemoteWorker::run`.
+enum WorkerInput {
+    /// External API command bounded by `MAX_QUEUED_WORKER_COMMANDS` via `queued_commands`.
+    Command(Box<WorkerCommand>),
+    /// Priority control-plane shutdown sentinel bypassing the command queue cap while staying FIFO with prior commands.
+    Shutdown,
+    /// Batched `tmux -C` wire events parsed from one `stdout.read()` or EOF flush, tagged with `generation`.
+    WireBatch {
+        generation: u64,
+        events: Vec<TmuxControlEvent>,
+    },
+    /// Reader-thread EOF or protocol error tagged with its connection `generation`.
+    Disconnected { generation: u64, reason: String },
+}
+
+/// In-flight client command awaiting its matching `%begin`/`%end` response block from `tmux -C`.
+enum PendingCommand {
+    /// Fire-and-forget command whose `%end` block is discarded.
+    Ignore,
+    /// `list-panes -s` poll whose output reconciles liveness, working directories, and pane discovery.
+    ListPanes,
+    /// `capture-pane` replay targeting `session_id` (optionally prefixed with screen clear).
+    CapturePane {
+        session_id: SessionId,
+        clear_first: bool,
+    },
+    /// `new-window` response binding the returned pane id to `session_id` and notifying `reply_tx`.
+    SpawnWindow {
+        session_id: SessionId,
+        size: TerminalSize,
+        output_tx: SyncSender<Vec<u8>>,
+        reply_tx: Sender<Result<(), CoreError>>,
+    },
+}
+
+/// Staged hard-redraw timer for a `tmux` pane preventing `SIGWINCH` coalescing and premature `capture-pane`.
+#[derive(Debug, Clone, Copy)]
+enum PendingRedrawStage {
+    /// Waiting to restore the pane's exact `TerminalSize` after the bounce resize took effect.
+    RestoreSize { at: Instant },
+    /// Waiting for the TUI to finish repainting at the restored size before issuing `capture-pane`.
+    CapturePane { at: Instant },
+}
+
+/// Per-Session remote `tmux` pane state owned by `RemoteWorker`.
+struct BoundPane {
+    pane_id: String,
+    window_id: String,
+    last_pane_info: TmuxPaneInfo,
+    size: TerminalSize,
+    adopted: bool,
+    exited: bool,
+    pending_capture_syncs: usize,
+    pending_redraw: Option<PendingRedrawStage>,
+    needs_resync: bool,
+    passthrough: TmuxPassthroughUnwrapper,
+    output_tx: SyncSender<Vec<u8>>,
+}
+
+/// Active `tmux -C` transport connection and its FIFO queue of pending client commands.
+struct ActiveConnection {
+    generation: u64,
+    handshake_confirmed: bool,
+    stdin: Option<Box<dyn Write + Send>>,
+    shutdown: Option<Box<dyn FnOnce() + Send>>,
+    pending_commands: VecDeque<PendingCommand>,
+}
+
+impl ActiveConnection {
+    /// Writes a raw control-mode command string to stdin and flushes immediately.
+    fn write_raw(&mut self, command: &str) -> Result<(), CoreError> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| CoreError::backend("write tmux control stdin", "stdin closed"))?;
+        stdin
+            .write_all(command.as_bytes())
+            .and_then(|()| stdin.flush())
+            .map_err(|err| CoreError::backend("write tmux control stdin", err.to_string()))
+    }
+
+    /// Writes a control-mode command and pushes its matching `PendingCommand` onto the FIFO response queue.
+    fn write_command(&mut self, command: &str, pending: PendingCommand) -> Result<(), CoreError> {
+        self.write_raw(command)?;
+        self.pending_commands.push_back(pending);
+        Ok(())
+    }
+
+    /// Writes multiple fire-and-forget commands in a single `write_all`/`flush`, queuing one `PendingCommand::Ignore` per command.
+    fn write_ignored_commands(&mut self, commands: &[String]) -> Result<(), CoreError> {
+        match commands {
+            [] => Ok(()),
+            [single] => self.write_command(single, PendingCommand::Ignore),
+            many => {
+                let total_len = many
+                    .iter()
+                    .try_fold(0usize, |acc, cmd| acc.checked_add(cmd.len()))
+                    .ok_or(CoreError::ArithmeticOverflow)?;
+                let mut combined = String::with_capacity(total_len);
+                for cmd in many {
+                    combined.push_str(cmd);
+                }
+                self.write_raw(&combined)?;
+                self.pending_commands
+                    .extend(std::iter::repeat_with(|| PendingCommand::Ignore).take(many.len()));
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        // Close stdin before invoking shutdown so the child sees EOF before grace-wait/kill.
+        self.stdin.take();
+        if let Some(shutdown) = self.shutdown.take() {
+            shutdown();
+        }
+    }
+}
+
+/// Atomically reserves one command slot up to `cap` via CAS without risking integer overflow (`RULE-025`, `PROG-072`).
+fn try_reserve_command_slot(counter: &AtomicUsize, cap: usize) -> Result<(), ()> {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current < cap).then(|| current.checked_add(1)).flatten()
+        })
+        .map(|_| ())
+        .map_err(|_| ())
+}
+
+/// Releases one previously reserved command slot without underflowing below zero (`RULE-025`).
+fn release_command_slot(counter: &AtomicUsize) {
+    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        current.checked_sub(1)
+    });
+}
+
+/// Remote SSH `SessionBackend` driving `tmux` Control Mode (`tmux -C`) over OpenSSH `ControlPersist`.
+///
+/// Adopts pre-existing remote `tmux` sessions, forwards raw OSC 7501 and `pane_dead_status`,
+/// recovers automatically from dropped sockets / laptop sleep, and detaches cleanly on `Drop`.
+pub struct RemoteTmuxSessionBackend {
+    host_id: HostId,
+    adopt_existing_sessions: bool,
+    kill_adopted_on_close: bool,
+    worker_tx: Sender<WorkerInput>,
+    queued_commands: Arc<AtomicUsize>,
+    output_rxs: BTreeMap<SessionId, Receiver<Vec<u8>>>,
+    bg_poll_cursor: usize,
+    lifecycle_rx: Receiver<SessionOutputEvent>,
+    discovered_rx: Receiver<DiscoveredRemotePane>,
+    known_sessions: Arc<Mutex<HashSet<SessionId>>>,
+    session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
+    session_runtime_metadata: Arc<Mutex<HashMap<SessionId, PaneRuntimeMetadata>>>,
+    session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
+    session_pane_infos: Arc<Mutex<HashMap<SessionId, (DiscoveredRemotePane, bool)>>>,
+    unattached_live_panes: Arc<Mutex<Vec<DiscoveredRemotePane>>>,
+    unattached_dirty: Arc<AtomicBool>,
+    initial_list_synced: Arc<AtomicBool>,
+    metadata_dirty: Arc<AtomicBool>,
+    host_is_active: Arc<AtomicBool>,
+    wakeup_signal: Option<WakeupSignal>,
+    status: Arc<Mutex<RemoteConnectionStatus>>,
+    shutdown_flag: Arc<AtomicBool>,
+    worker_exited: Arc<AtomicBool>,
+    force_shutdown: SharedShutdownHook,
+    worker_handle: Option<JoinHandle<()>>,
+}
+
+/// Builds a synthetic `RemoteHostConfig` carrier representing an isolated local persistent `tmux` Host (`RULE-027`).
+fn build_local_tmux_carrier(local_config: &LocalHostConfig) -> Result<RemoteHostConfig, CoreError> {
+    local_config.validate().map_err(CoreError::from)?;
+    let mut carrier =
+        RemoteHostConfig::new(local_config.id.clone(), local_config.label.clone(), "local")
+            .map_err(CoreError::from)?;
+    carrier.tmux_socket = Some(local_config.tmux_socket.clone());
+    carrier.tmux_session = local_config.tmux_session.clone();
+    carrier.adopt_existing_sessions = true;
+    Ok(carrier)
+}
+
+impl RemoteTmuxSessionBackend {
+    /// Creates a remote `tmux` backend connected over OpenSSH `ControlMaster`/`ControlPersist`.
+    pub fn new(host_config: RemoteHostConfig) -> Result<Self, CoreError> {
+        Self::new_inner(host_config, None)
+    }
+
+    /// Creates a remote `tmux` backend wired to an event-driven `WakeupSignal`.
+    pub fn new_with_wakeup(
+        host_config: RemoteHostConfig,
+        wakeup_signal: WakeupSignal,
+    ) -> Result<Self, CoreError> {
+        Self::new_inner(host_config, Some(wakeup_signal))
+    }
+
+    /// Validates `host_config`, constructs the SSH transport, and launches the remote `tmux` worker.
+    fn new_inner(
+        host_config: RemoteHostConfig,
+        wakeup_signal: Option<WakeupSignal>,
+    ) -> Result<Self, CoreError> {
+        host_config.validate().map_err(CoreError::from)?;
+        let transport = SshTmuxTransport::new(host_config.clone());
+        Self::with_transport_options_and_wakeup(
+            host_config,
+            transport,
+            DEFAULT_RECONNECT_INITIAL_BACKOFF,
+            DEFAULT_PANE_LIVENESS_POLL_INTERVAL,
+            RemoteTmuxOptions::default(),
+            wakeup_signal,
+        )
+    }
+
+    /// Creates a dedicated persistent local `tmux -C` backend (`owo-mux-local`, zero SSH).
+    pub fn new_local(local_config: &LocalHostConfig) -> Result<Self, CoreError> {
+        Self::new_local_inner(local_config, None, true)
+    }
+
+    /// Creates a dedicated persistent local `tmux -C` backend wired to `wakeup_signal`, deferring
+    /// new session creation when `bootstrap_if_missing` is `false` and no local session exists yet.
+    pub fn new_local_with_wakeup_and_bootstrap(
+        local_config: &LocalHostConfig,
+        wakeup_signal: WakeupSignal,
+        bootstrap_if_missing: bool,
+    ) -> Result<Self, CoreError> {
+        Self::new_local_inner(local_config, Some(wakeup_signal), bootstrap_if_missing)
+    }
+
+    /// Probes local `tmux >= 3.2`, connects the isolated local server, and launches the local `tmux` worker.
+    fn new_local_inner(
+        local_config: &LocalHostConfig,
+        wakeup_signal: Option<WakeupSignal>,
+        bootstrap_if_missing: bool,
+    ) -> Result<Self, CoreError> {
+        let carrier = build_local_tmux_carrier(local_config)?;
+        let (transport, connected_to_session) =
+            LocalTmuxTransport::probe_and_connect_with_bootstrap(
+                &local_config.tmux_socket,
+                &local_config.tmux_session,
+                bootstrap_if_missing,
+            )?;
+        Self::with_transport_options_wakeup_and_idle(
+            carrier,
+            transport,
+            DEFAULT_RECONNECT_INITIAL_BACKOFF,
+            DEFAULT_PANE_LIVENESS_POLL_INTERVAL,
+            RemoteTmuxOptions::local_persistent(),
+            wakeup_signal,
+            !connected_to_session,
+        )
+    }
+
+    /// Creates a dedicated persistent local `tmux` backend with an injected `TmuxTransport` seam (`PROG-039`).
+    pub fn with_local_transport<T: TmuxTransport>(
+        local_config: &LocalHostConfig,
+        transport: T,
+        initial_reconnect_backoff: Duration,
+        liveness_poll_interval: Duration,
+    ) -> Result<Self, CoreError> {
+        let carrier = build_local_tmux_carrier(local_config)?;
+        Self::with_transport_options_and_wakeup(
+            carrier,
+            transport,
+            initial_reconnect_backoff,
+            liveness_poll_interval,
+            RemoteTmuxOptions::local_persistent(),
+            None,
+        )
+    }
+
+    /// Creates a remote `tmux` backend with an injected `TmuxTransport` seam (`PROG-039`, `PROG-043`).
+    pub fn with_transport<T: TmuxTransport>(
+        host_config: RemoteHostConfig,
+        transport: T,
+        initial_reconnect_backoff: Duration,
+        liveness_poll_interval: Duration,
+    ) -> Result<Self, CoreError> {
+        Self::with_transport_options_and_wakeup(
+            host_config,
+            transport,
+            initial_reconnect_backoff,
+            liveness_poll_interval,
+            RemoteTmuxOptions::default(),
+            None,
+        )
+    }
+
+    /// Creates a `tmux -C` backend with an injected `TmuxTransport` seam and explicit close/server `options`.
+    pub fn with_transport_and_options<T: TmuxTransport>(
+        host_config: RemoteHostConfig,
+        transport: T,
+        initial_reconnect_backoff: Duration,
+        liveness_poll_interval: Duration,
+        options: RemoteTmuxOptions,
+    ) -> Result<Self, CoreError> {
+        Self::with_transport_options_and_wakeup(
+            host_config,
+            transport,
+            initial_reconnect_backoff,
+            liveness_poll_interval,
+            options,
+            None,
+        )
+    }
+
+    /// Creates a `tmux -C` backend with an injected `TmuxTransport` seam, explicit `options`, and optional `wakeup_signal`.
+    pub fn with_transport_options_and_wakeup<T: TmuxTransport>(
+        host_config: RemoteHostConfig,
+        transport: T,
+        initial_reconnect_backoff: Duration,
+        liveness_poll_interval: Duration,
+        options: RemoteTmuxOptions,
+        wakeup_signal: Option<WakeupSignal>,
+    ) -> Result<Self, CoreError> {
+        Self::with_transport_options_wakeup_and_idle(
+            host_config,
+            transport,
+            initial_reconnect_backoff,
+            liveness_poll_interval,
+            options,
+            wakeup_signal,
+            false,
+        )
+    }
+
+    /// Shared constructor wiring `RemoteWorker` with optional initial `idle_empty` state (`RULE-027`).
+    fn with_transport_options_wakeup_and_idle<T: TmuxTransport>(
+        host_config: RemoteHostConfig,
+        transport: T,
+        initial_reconnect_backoff: Duration,
+        liveness_poll_interval: Duration,
+        options: RemoteTmuxOptions,
+        wakeup_signal: Option<WakeupSignal>,
+        start_idle_empty: bool,
+    ) -> Result<Self, CoreError> {
+        host_config.validate().map_err(CoreError::from)?;
+
+        let clamped_backoff = initial_reconnect_backoff.min(MAX_RECONNECT_BACKOFF);
+        let (worker_tx, worker_rx) = mpsc::channel::<WorkerInput>();
+        let queued_commands = Arc::new(AtomicUsize::new(0));
+        let (lifecycle_tx, lifecycle_rx) = mpsc::channel::<SessionOutputEvent>();
+        let (discovered_tx, discovered_rx) =
+            mpsc::sync_channel::<DiscoveredRemotePane>(MAX_QUEUED_DISCOVERED_PANES);
+        let known_sessions = Arc::new(Mutex::new(HashSet::new()));
+        let session_cwds = Arc::new(Mutex::new(HashMap::new()));
+        let session_runtime_metadata = Arc::new(Mutex::new(HashMap::new()));
+        let session_pane_ids = Arc::new(Mutex::new(HashMap::new()));
+        let session_pane_infos = Arc::new(Mutex::new(HashMap::new()));
+        let unattached_live_panes = Arc::new(Mutex::new(Vec::new()));
+        let unattached_dirty = Arc::new(AtomicBool::new(false));
+        let initial_list_synced = Arc::new(AtomicBool::new(start_idle_empty));
+        let metadata_dirty = Arc::new(AtomicBool::new(false));
+        let host_is_active = Arc::new(AtomicBool::new(true));
+        let worker_wakeup = wakeup_signal.clone();
+        let initial_status = if start_idle_empty {
+            RemoteConnectionStatus::Disconnected
+        } else {
+            RemoteConnectionStatus::Connecting
+        };
+        let status = Arc::new(Mutex::new(initial_status));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let worker_exited = Arc::new(AtomicBool::new(false));
+        let force_shutdown: SharedShutdownHook = Arc::new(Mutex::new(None));
+
+        let adopt_existing_sessions = host_config.adopt_existing_sessions;
+        let kill_adopted_on_close = options.kill_adopted_on_close;
+        let worker_state = RemoteWorker {
+            host_config: host_config.clone(),
+            options,
+            wakeup_signal: worker_wakeup,
+            transport,
+            worker_tx: worker_tx.clone(),
+            worker_rx,
+            queued_commands: Arc::clone(&queued_commands),
+            lifecycle_tx,
+            discovered_tx,
+            known_sessions: Arc::clone(&known_sessions),
+            session_cwds: Arc::clone(&session_cwds),
+            session_runtime_metadata: Arc::clone(&session_runtime_metadata),
+            session_pane_ids: Arc::clone(&session_pane_ids),
+            session_pane_infos: Arc::clone(&session_pane_infos),
+            unattached_live_panes: Arc::clone(&unattached_live_panes),
+            unattached_dirty: Arc::clone(&unattached_dirty),
+            initial_list_synced: Arc::clone(&initial_list_synced),
+            metadata_dirty: Arc::clone(&metadata_dirty),
+            host_is_active: Arc::clone(&host_is_active),
+            status: Arc::clone(&status),
+            shutdown_flag: Arc::clone(&shutdown_flag),
+            worker_exited: Arc::clone(&worker_exited),
+            force_shutdown: Arc::clone(&force_shutdown),
+            initial_reconnect_backoff: clamped_backoff,
+            liveness_poll_interval,
+            generation: 0,
+            connection: None,
+            pending_reconnect_reason: None,
+            reconnect_attempt: 0,
+            current_backoff: clamped_backoff,
+            flow: TmuxFlowController::new(),
+            sessions_by_id: HashMap::new(),
+            session_by_pane: HashMap::new(),
+            announced_panes: HashSet::new(),
+            closed_panes: HashSet::new(),
+            idle_empty: start_idle_empty,
+            kill_bootstrap_pane_on_next_list: false,
+            last_liveness_poll: Instant::now(),
+        };
+
+        let host_id = host_config.id.clone();
+        let worker_handle = thread::Builder::new()
+            .name(format!("owo-mux-tmux-{host_id}"))
+            .spawn(move || worker_state.run())
+            .map_err(|err| CoreError::backend("spawn remote tmux worker", err.to_string()))?;
+
+        Ok(Self {
+            host_id,
+            adopt_existing_sessions,
+            kill_adopted_on_close,
+            worker_tx,
+            queued_commands,
+            output_rxs: BTreeMap::new(),
+            bg_poll_cursor: 0,
+            lifecycle_rx,
+            discovered_rx,
+            known_sessions,
+            session_cwds,
+            session_runtime_metadata,
+            session_pane_ids,
+            session_pane_infos,
+            unattached_live_panes,
+            unattached_dirty,
+            initial_list_synced,
+            metadata_dirty,
+            host_is_active,
+            wakeup_signal,
+            status,
+            shutdown_flag,
+            worker_exited,
+            force_shutdown,
+            worker_handle: Some(worker_handle),
+        })
+    }
+
+    /// Initiates FIFO worker shutdown (draining prior `CloseSession` commands before detaching).
+    pub(crate) fn begin_shutdown(&self) {
+        if self.worker_handle.is_none() {
+            return;
+        }
+        let _ = self.worker_tx.send(WorkerInput::Shutdown);
+    }
+
+    /// Waits for clean worker exit after `begin_shutdown`, forcing transport teardown only if wedged, and joins the worker thread.
+    pub(crate) fn finish_shutdown(&mut self) {
+        if self.worker_handle.is_none() {
+            return;
+        }
+        let fifo_deadline = Instant::now().checked_add(WORKER_FIFO_SHUTDOWN_SLICE);
+        while !self.worker_exited.load(Ordering::Acquire)
+            && fifo_deadline.is_some_and(|limit| Instant::now() < limit)
+        {
+            thread::sleep(WORKER_SHUTDOWN_POLL_SLICE);
+        }
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        let _ = self.worker_tx.send(WorkerInput::Shutdown);
+        let remaining_grace =
+            WORKER_SHUTDOWN_GRACE_PERIOD.saturating_sub(WORKER_FIFO_SHUTDOWN_SLICE);
+        let deadline = Instant::now().checked_add(remaining_grace);
+        while !self.worker_exited.load(Ordering::Acquire)
+            && deadline.is_some_and(|limit| Instant::now() < limit)
+        {
+            thread::sleep(WORKER_SHUTDOWN_POLL_SLICE);
+        }
+        if !self.worker_exited.load(Ordering::Acquire)
+            && let Ok(mut guard) = self.force_shutdown.lock()
+            && let Some(shutdown) = guard.take()
+        {
+            shutdown();
+        }
+        if let Some(handle) = self.worker_handle.take()
+            && handle.join().is_err()
+        {
+            eprintln!(
+                "owo-mux tmux worker ({}) panicked on shutdown",
+                self.host_id
+            );
+        }
+    }
+
+    /// Idempotently detaches the `tmux -C` control client cleanly and joins the worker thread so sessions survive app exit.
+    pub fn shutdown(&mut self) {
+        self.begin_shutdown();
+        self.finish_shutdown();
+    }
+
+    /// Returns the current connection / reconnect status of the remote SSH transport.
+    pub fn connection_status(&self) -> RemoteConnectionStatus {
+        self.status
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or(RemoteConnectionStatus::Disconnected)
+    }
+
+    /// Drains newly discovered `tmux` panes awaiting adoption into the Sidebar.
+    pub fn drain_discovered_panes(&mut self) -> Vec<DiscoveredRemotePane> {
+        let mut panes = Vec::new();
+        while let Ok(pane) = self.discovered_rx.try_recv() {
+            panes.push(pane);
+        }
+        panes
+    }
+
+    /// Returns `true` once this Host has completed at least one `list-panes` reconciliation pass.
+    pub fn has_completed_initial_sync(&self) -> bool {
+        self.initial_list_synced.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when this Host is configured to discover and adopt pre-existing `tmux` panes.
+    pub fn adopts_existing_sessions(&self) -> bool {
+        self.adopt_existing_sessions
+    }
+
+    /// Returns the latest `DiscoveredRemotePane` snapshot and `adopted` flag for `session_id`, if bound.
+    pub fn session_pane_info(&self, session_id: SessionId) -> Option<(DiscoveredRemotePane, bool)> {
+        self.session_pane_infos
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned())
+    }
+
+    /// Returns all currently live, unattached `tmux` panes last observed on this Host.
+    pub fn unattached_live_panes(&self) -> Vec<DiscoveredRemotePane> {
+        self.unattached_live_panes
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` if `unattached_live_panes` changed since the last check and clears the flag.
+    pub fn take_unattached_dirty(&self) -> bool {
+        self.unattached_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    /// Returns the `tmux` pane identifier (for example `%3`) bound to `session_id`, if any.
+    pub fn session_tmux_pane_id(&self, session_id: SessionId) -> Option<String> {
+        self.session_pane_ids
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned())
+    }
+
+    /// Binds a `SessionId` to a discovered local or remote `tmux` pane and triggers resize + scrollback replay.
+    pub fn adopt_pane(
+        &mut self,
+        session_id: SessionId,
+        discovered: &DiscoveredRemotePane,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        validate_pane_id(&discovered.pane.pane_id).map_err(CoreError::from)?;
+        validate_window_id(&discovered.pane.window_id).map_err(CoreError::from)?;
+        {
+            let mut sessions = self.known_sessions.lock().map_err(|_| {
+                CoreError::backend("adopt remote pane", "session registry poisoned")
+            })?;
+            if sessions.contains(&session_id) {
+                return Err(CoreError::DuplicateSession(session_id));
+            }
+            let mut pane_ids = self.session_pane_ids.lock().map_err(|_| {
+                CoreError::backend("adopt remote pane", "pane id registry poisoned")
+            })?;
+            sessions.insert(session_id);
+            pane_ids.insert(session_id, discovered.pane.pane_id.clone());
+        }
+        if let Ok(mut map) = self.session_runtime_metadata.lock() {
+            map.insert(session_id, runtime_metadata_from_pane(&discovered.pane));
+        }
+        if let Ok(mut infos) = self.session_pane_infos.lock() {
+            infos.insert(session_id, (discovered.clone(), true));
+        }
+        self.metadata_dirty.store(true, Ordering::Release);
+        let (output_tx, output_rx) =
+            mpsc::sync_channel::<Vec<u8>>(MAX_QUEUED_REMOTE_CHUNKS_PER_SESSION);
+        self.output_rxs.insert(session_id, output_rx);
+        if let Err(err) = self.enqueue_command(
+            "adopt remote pane",
+            WorkerCommand::AdoptPane {
+                session_id,
+                pane: discovered.pane.clone(),
+                size,
+                output_tx,
+            },
+        ) {
+            self.output_rxs.remove(&session_id);
+            if let Ok(mut sessions) = self.known_sessions.lock() {
+                sessions.remove(&session_id);
+            }
+            if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
+                pane_ids.remove(&session_id);
+            }
+            if let Ok(mut infos) = self.session_pane_infos.lock() {
+                infos.remove(&session_id);
+            }
+            if let Ok(mut map) = self.session_runtime_metadata.lock() {
+                map.remove(&session_id);
+            }
+            return Err(err);
+        }
+        if let Ok(mut unattached) = self.unattached_live_panes.lock() {
+            let before_len = unattached.len();
+            unattached.retain(|entry| entry.pane.pane_id != discovered.pane.pane_id);
+            if unattached.len() != before_len {
+                self.unattached_dirty.store(true, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
+    /// Triggers the optional wakeup signal when additional queued `tmux` output remains.
+    fn signal_wakeup(&self) {
+        if let Some(signal) = &self.wakeup_signal {
+            signal.signal();
+        }
+    }
+
+    /// Drains and coalesces up to `max_chunks` or `MAX_COALESCED_REMOTE_BYTES_PER_SESSION_TICK` from one `tmux` pane receiver.
+    fn drain_remote_channel(
+        session_id: SessionId,
+        rx: &Receiver<Vec<u8>>,
+        max_chunks: usize,
+        out_events: &mut Vec<SessionOutputEvent>,
+    ) -> (usize, bool) {
+        let mut drained = 0usize;
+        let mut coalesced: Option<Vec<u8>> = None;
+        let mut hit_cap = false;
+
+        while drained < max_chunks {
+            match rx.try_recv() {
+                Ok(bytes) => {
+                    drained += 1;
+                    match &mut coalesced {
+                        Some(buf) => buf.extend_from_slice(&bytes),
+                        None => coalesced = Some(bytes),
+                    }
+                    if coalesced
+                        .as_ref()
+                        .is_some_and(|buf| buf.len() >= MAX_COALESCED_REMOTE_BYTES_PER_SESSION_TICK)
+                    {
+                        hit_cap = true;
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+
+        if drained >= max_chunks {
+            hit_cap = true;
+        }
+
+        if let Some(bytes) = coalesced {
+            out_events.push(SessionOutputEvent::Output { session_id, bytes });
+        }
+        (drained, hit_cap)
+    }
+
+    fn enqueue_command(&self, context: &str, command: WorkerCommand) -> Result<(), CoreError> {
+        if try_reserve_command_slot(&self.queued_commands, MAX_QUEUED_WORKER_COMMANDS).is_err() {
+            return Err(CoreError::backend(
+                context,
+                format!(
+                    "remote host {} command queue is full (cap {MAX_QUEUED_WORKER_COMMANDS})",
+                    self.host_id
+                ),
+            ));
+        }
+        if self
+            .worker_tx
+            .send(WorkerInput::Command(Box::new(command)))
+            .is_err()
+        {
+            release_command_slot(&self.queued_commands);
+            return Err(CoreError::backend(
+                context,
+                format!("remote host {} worker stopped", self.host_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_known_session(&self, session_id: SessionId) -> Result<(), CoreError> {
+        let sessions = self
+            .known_sessions
+            .lock()
+            .map_err(|_| CoreError::backend("remote tmux", "session registry poisoned"))?;
+        if sessions.contains(&session_id) {
+            Ok(())
+        } else {
+            Err(CoreError::UnknownSession(session_id))
+        }
+    }
+}
+
+impl SessionBackend for RemoteTmuxSessionBackend {
+    fn spawn_session(&mut self, config: SessionSpawnConfig) -> Result<(), CoreError> {
+        {
+            let sessions = self.known_sessions.lock().map_err(|_| {
+                CoreError::backend("spawn remote tmux session", "session registry poisoned")
+            })?;
+            if sessions.contains(&config.session_id) {
+                return Err(CoreError::DuplicateSession(config.session_id));
+            }
+        }
+
+        let session_id = config.session_id;
+        self.host_is_active.store(true, Ordering::Relaxed);
+        let (output_tx, output_rx) =
+            mpsc::sync_channel::<Vec<u8>>(MAX_QUEUED_REMOTE_CHUNKS_PER_SESSION);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.enqueue_command(
+            "spawn remote tmux session",
+            WorkerCommand::SpawnSession {
+                config,
+                output_tx,
+                reply_tx,
+            },
+        )?;
+        reply_rx
+            .recv_timeout(SPAWN_RESPONSE_TIMEOUT)
+            .map_err(|err| CoreError::backend("spawn remote tmux session", err.to_string()))??;
+        self.output_rxs.insert(session_id, output_rx);
+        Ok(())
+    }
+
+    fn write_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
+        self.require_known_session(session_id)?;
+        self.host_is_active.store(true, Ordering::Relaxed);
+        self.enqueue_command(
+            "write remote tmux input",
+            WorkerCommand::WriteInput {
+                session_id,
+                bytes: bytes.to_vec(),
+            },
+        )
+    }
+
+    fn resize_session(
+        &mut self,
+        session_id: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        self.require_known_session(session_id)?;
+        self.host_is_active.store(true, Ordering::Relaxed);
+        self.enqueue_command(
+            "resize remote tmux session",
+            WorkerCommand::ResizeSession { session_id, size },
+        )
+    }
+
+    fn force_redraw_session(
+        &mut self,
+        session_id: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        self.require_known_session(session_id)?;
+        self.enqueue_command(
+            "force redraw remote tmux session",
+            WorkerCommand::ForceRedrawSession { session_id, size },
+        )
+    }
+
+    fn refresh_metadata(&mut self) {
+        if let Err(err) = self.enqueue_command(
+            "refresh remote tmux metadata",
+            WorkerCommand::RefreshMetadata,
+        ) {
+            eprintln!(
+                "owo-mux remote tmux ({}) metadata refresh enqueue failed: {err}",
+                self.host_id
+            );
+        }
+    }
+
+    fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
+        self.require_known_session(session_id)?;
+        self.enqueue_command(
+            "close remote tmux session",
+            WorkerCommand::CloseSession { session_id },
+        )?;
+        self.output_rxs.remove(&session_id);
+        if let Ok(mut sessions) = self.known_sessions.lock() {
+            sessions.remove(&session_id);
+        }
+        if let Ok(mut cwds) = self.session_cwds.lock() {
+            cwds.remove(&session_id);
+        }
+        if let Ok(mut metadata) = self.session_runtime_metadata.lock() {
+            metadata.remove(&session_id);
+        }
+        if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
+            pane_ids.remove(&session_id);
+        }
+        let closed_info = self
+            .session_pane_infos
+            .lock()
+            .ok()
+            .and_then(|mut infos| infos.remove(&session_id));
+        if let Some((pane_info, adopted)) = closed_info
+            && adopted
+            && !self.kill_adopted_on_close
+            && !pane_info.pane.is_dead
+            && let Ok(mut unattached) = self.unattached_live_panes.lock()
+            && upsert_discovered_pane(&mut unattached, pane_info)
+        {
+            self.unattached_dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn poll_events(&mut self) -> Vec<SessionOutputEvent> {
+        self.poll_events_prioritized(None)
+    }
+
+    fn poll_events_prioritized(
+        &mut self,
+        active_session: Option<SessionId>,
+    ) -> Vec<SessionOutputEvent> {
+        let owns_active = active_session.is_some_and(|id| self.output_rxs.contains_key(&id));
+        self.host_is_active.store(owns_active, Ordering::Relaxed);
+
+        let mut events = Vec::new();
+        let mut hit_any_cap = false;
+
+        if let Some(active_id) = active_session
+            && let Some(rx) = self.output_rxs.get(&active_id)
+        {
+            let (_, capped) = Self::drain_remote_channel(
+                active_id,
+                rx,
+                MAX_ACTIVE_REMOTE_CHUNKS_PER_POLL,
+                &mut events,
+            );
+            hit_any_cap |= capped;
+        }
+
+        let bg_count = self
+            .output_rxs
+            .len()
+            .saturating_sub(usize::from(owns_active));
+        if let Some(per_session_raw) = MAX_BACKGROUND_REMOTE_CHUNKS_PER_POLL.checked_div(bg_count) {
+            let start = self.bg_poll_cursor % bg_count;
+            self.bg_poll_cursor = self.bg_poll_cursor.wrapping_add(1);
+            let mut remaining = MAX_BACKGROUND_REMOTE_CHUNKS_PER_POLL;
+            let per_session_budget = per_session_raw.max(1);
+
+            let bg_iter = self
+                .output_rxs
+                .iter()
+                .filter(|&(&id, _)| Some(id) != active_session);
+            for (&session_id, rx) in bg_iter.clone().skip(start).chain(bg_iter.take(start)) {
+                if remaining == 0 {
+                    hit_any_cap = true;
+                    break;
+                }
+                let budget = remaining.min(per_session_budget);
+                let (drained, capped) =
+                    Self::drain_remote_channel(session_id, rx, budget, &mut events);
+                remaining = remaining.saturating_sub(drained);
+                hit_any_cap |= capped;
+            }
+        }
+
+        while let Ok(event) = self.lifecycle_rx.try_recv() {
+            events.push(event);
+        }
+
+        if hit_any_cap {
+            self.signal_wakeup();
+        }
+        events
+    }
+
+    fn take_metadata_dirty(&mut self) -> bool {
+        self.metadata_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    fn session_liveness(&self, session_id: SessionId) -> Option<SessionProcessLiveness> {
+        self.session_runtime_metadata
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).and_then(|meta| meta.liveness))
+    }
+
+    fn session_working_directory(&self, session_id: SessionId) -> Option<String> {
+        self.session_cwds
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned())
+    }
+
+    fn session_foreground_command(&self, session_id: SessionId) -> Option<String> {
+        self.session_runtime_metadata.lock().ok().and_then(|guard| {
+            guard
+                .get(&session_id)
+                .and_then(|meta| meta.foreground_command.clone())
+        })
+    }
+
+    fn session_pane_title(&self, session_id: SessionId) -> Option<String> {
+        self.session_runtime_metadata.lock().ok().and_then(|guard| {
+            guard
+                .get(&session_id)
+                .and_then(|meta| meta.pane_title.clone())
+        })
+    }
+}
+
+impl Drop for RemoteTmuxSessionBackend {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Background state machine driving one remote `tmux -C` connection, reconnect backoff, pane discovery, and I/O routing.
+struct RemoteWorker<T: TmuxTransport> {
+    host_config: RemoteHostConfig,
+    options: RemoteTmuxOptions,
+    wakeup_signal: Option<WakeupSignal>,
+    transport: T,
+    worker_tx: Sender<WorkerInput>,
+    worker_rx: Receiver<WorkerInput>,
+    queued_commands: Arc<AtomicUsize>,
+    lifecycle_tx: Sender<SessionOutputEvent>,
+    discovered_tx: SyncSender<DiscoveredRemotePane>,
+    known_sessions: Arc<Mutex<HashSet<SessionId>>>,
+    session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
+    session_runtime_metadata: Arc<Mutex<HashMap<SessionId, PaneRuntimeMetadata>>>,
+    session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
+    session_pane_infos: Arc<Mutex<HashMap<SessionId, (DiscoveredRemotePane, bool)>>>,
+    unattached_live_panes: Arc<Mutex<Vec<DiscoveredRemotePane>>>,
+    unattached_dirty: Arc<AtomicBool>,
+    initial_list_synced: Arc<AtomicBool>,
+    metadata_dirty: Arc<AtomicBool>,
+    host_is_active: Arc<AtomicBool>,
+    status: Arc<Mutex<RemoteConnectionStatus>>,
+    shutdown_flag: Arc<AtomicBool>,
+    worker_exited: Arc<AtomicBool>,
+    force_shutdown: SharedShutdownHook,
+    initial_reconnect_backoff: Duration,
+    liveness_poll_interval: Duration,
+    generation: u64,
+    connection: Option<ActiveConnection>,
+    pending_reconnect_reason: Option<String>,
+    reconnect_attempt: u32,
+    current_backoff: Duration,
+    flow: TmuxFlowController,
+    sessions_by_id: HashMap<SessionId, BoundPane>,
+    session_by_pane: HashMap<String, SessionId>,
+    announced_panes: HashSet<String>,
+    closed_panes: HashSet<String>,
+    idle_empty: bool,
+    kill_bootstrap_pane_on_next_list: bool,
+    last_liveness_poll: Instant,
+}
+
+impl<T: TmuxTransport> RemoteWorker<T> {
+    /// Synchronizes this worker thread's P/E-core QoS class with whether its Host owns the active Session.
+    fn sync_worker_qos(&self, current_active: &mut bool) {
+        let desired = self.host_is_active.load(Ordering::Relaxed);
+        sync_thread_qos_for_active(desired, current_active);
+    }
+
+    /// Triggers the optional coalescing wakeup signal so the UI drains new output, discovery, or metadata.
+    fn signal_wakeup(&self) {
+        if let Some(signal) = &self.wakeup_signal {
+            signal.signal();
+        }
+    }
+
+    /// Releases one reserved command queue slot whenever `input` carries a `WorkerCommand`.
+    fn account_received_input(&self, input: &WorkerInput) {
+        if matches!(input, WorkerInput::Command(_)) {
+            release_command_slot(&self.queued_commands);
+        }
+    }
+
+    /// Blocks for the next `WorkerInput` and releases its command slot if it carried a `WorkerCommand`.
+    fn recv_worker_input(&self) -> Result<WorkerInput, mpsc::RecvError> {
+        let input = self.worker_rx.recv()?;
+        self.account_received_input(&input);
+        Ok(input)
+    }
+
+    /// Waits up to `timeout` for the next `WorkerInput` and releases its command slot if it carried a `WorkerCommand`.
+    fn recv_timeout_worker_input(
+        &self,
+        timeout: Duration,
+    ) -> Result<WorkerInput, RecvTimeoutError> {
+        let input = self.worker_rx.recv_timeout(timeout)?;
+        self.account_received_input(&input);
+        Ok(input)
+    }
+
+    /// Polls one immediately ready `WorkerInput` without blocking and releases its command slot if it carried a `WorkerCommand`.
+    fn try_recv_worker_input(&self) -> Result<WorkerInput, TryRecvError> {
+        let input = self.worker_rx.try_recv()?;
+        self.account_received_input(&input);
+        Ok(input)
+    }
+
+    fn run(mut self) {
+        let mut current_active = self.host_is_active.load(Ordering::Relaxed);
+        apply_thread_qos(ThreadQosClass::for_active(current_active));
+        let mut pending_outputs: Vec<(SessionId, Vec<u8>)> = Vec::new();
+
+        while !self.shutdown_flag.load(Ordering::SeqCst) {
+            self.sync_worker_qos(&mut current_active);
+            if self.idle_empty && self.connection.is_none() {
+                self.pending_reconnect_reason = None;
+                self.set_status(RemoteConnectionStatus::Disconnected);
+                match self.recv_worker_input() {
+                    Ok(WorkerInput::Shutdown) | Err(_) => break,
+                    Ok(WorkerInput::Command(command)) => self.handle_command(*command),
+                    Ok(WorkerInput::WireBatch { .. } | WorkerInput::Disconnected { .. }) => {}
+                }
+                continue;
+            }
+
+            if let Some(reason) = self.pending_reconnect_reason.take() {
+                // Saturate attempt counter at u32::MAX for display-only reconnect telemetry.
+                self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+                self.set_status(RemoteConnectionStatus::Reconnecting {
+                    attempt: self.reconnect_attempt,
+                    last_error: Some(reason),
+                });
+                if self.sleep_backoff_or_drain_commands(self.current_backoff) {
+                    break;
+                }
+                // Clamp exponential backoff at MAX_RECONNECT_BACKOFF so lid-open recovery stays responsive.
+                self.current_backoff = self
+                    .current_backoff
+                    .saturating_mul(RECONNECT_BACKOFF_MULTIPLIER)
+                    .min(MAX_RECONNECT_BACKOFF);
+            }
+
+            if self.connection.is_none()
+                && let Err(err) = self.establish_connection()
+            {
+                self.pending_reconnect_reason = Some(err.to_string());
+                continue;
+            }
+
+            let timeout = self.time_until_next_timer();
+            match self.recv_timeout_worker_input(timeout) {
+                Ok(first_input) => {
+                    let mut should_shutdown = false;
+                    let mut needs_wakeup = false;
+                    let mut drained_inputs = 0usize;
+                    let mut next_input = Some(first_input);
+
+                    while let Some(input) = next_input {
+                        match input {
+                            WorkerInput::Shutdown => {
+                                self.flush_pending_outputs(&mut pending_outputs, &mut needs_wakeup);
+                                should_shutdown = true;
+                                break;
+                            }
+                            WorkerInput::Command(command) => {
+                                self.flush_pending_outputs(&mut pending_outputs, &mut needs_wakeup);
+                                self.handle_command(*command);
+                            }
+                            WorkerInput::WireBatch { generation, events } => {
+                                if self
+                                    .connection
+                                    .as_ref()
+                                    .is_some_and(|conn| conn.generation == generation)
+                                {
+                                    self.confirm_handshake_if_needed();
+                                    self.handle_wire_batch(
+                                        generation,
+                                        events,
+                                        &mut pending_outputs,
+                                        &mut needs_wakeup,
+                                    );
+                                }
+                            }
+                            WorkerInput::Disconnected { generation, reason } => {
+                                if self
+                                    .connection
+                                    .as_ref()
+                                    .is_some_and(|conn| conn.generation == generation)
+                                {
+                                    self.flush_pending_outputs(
+                                        &mut pending_outputs,
+                                        &mut needs_wakeup,
+                                    );
+                                    self.mark_disconnected(reason);
+                                }
+                            }
+                        }
+
+                        drained_inputs += 1;
+                        if self.shutdown_flag.load(Ordering::SeqCst)
+                            || self.connection.is_none()
+                            || self.idle_empty
+                            || drained_inputs >= MAX_WORKER_INPUTS_PER_DRAIN_CYCLE
+                        {
+                            break;
+                        }
+                        next_input = self.try_recv_worker_input().ok();
+                    }
+
+                    self.flush_pending_outputs(&mut pending_outputs, &mut needs_wakeup);
+                    if needs_wakeup {
+                        self.signal_wakeup();
+                    }
+                    if should_shutdown || self.shutdown_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    self.advance_pending_redraws();
+                    if self.connection.is_some() && self.time_until_next_liveness_poll().is_zero() {
+                        self.trigger_liveness_poll();
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.advance_pending_redraws();
+                    if self.connection.is_some() && self.time_until_next_liveness_poll().is_zero() {
+                        self.trigger_liveness_poll();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        while let Ok(input) = self.try_recv_worker_input() {
+            match input {
+                WorkerInput::Command(command) => match *command {
+                    WorkerCommand::CloseSession { session_id } => {
+                        self.handle_command(WorkerCommand::CloseSession { session_id });
+                    }
+                    WorkerCommand::SpawnSession { reply_tx, .. } => {
+                        let _ = reply_tx.send(Err(CoreError::backend(
+                            "spawn tmux session",
+                            format!("host {} is shutting down", self.host_config.id),
+                        )));
+                    }
+                    _ => {}
+                },
+                WorkerInput::Shutdown => break,
+                _ => {}
+            }
+        }
+
+        // Detach cleanly on shutdown so `tmux` sessions outlive local app restarts.
+        if let Some(mut conn) = self.connection.take() {
+            let _ = conn.write_raw(&encode_detach_client());
+            drop(conn);
+        }
+        if let Ok(mut guard) = self.force_shutdown.lock() {
+            guard.take();
+        }
+        self.set_status(RemoteConnectionStatus::Disconnected);
+        self.worker_exited.store(true, Ordering::Release);
+    }
+
+    fn confirm_handshake_if_needed(&mut self) {
+        let should_confirm = self
+            .connection
+            .as_ref()
+            .is_some_and(|conn| !conn.handshake_confirmed);
+        if should_confirm {
+            if let Some(conn) = self.connection.as_mut() {
+                conn.handshake_confirmed = true;
+            }
+            self.reconnect_attempt = 0;
+            self.current_backoff = self.initial_reconnect_backoff;
+            self.set_status(RemoteConnectionStatus::Connected);
+        }
+    }
+
+    fn establish_connection(&mut self) -> Result<(), CoreError> {
+        let transport_conn = self.transport.connect()?;
+        // Wrap around u64 generation counter; stale reader generations only live briefly.
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+
+        // Share shutdown hook so Drop can unblock stalled transport I/O if needed.
+        let shutdown_cell = Arc::new(Mutex::new(Some(transport_conn.shutdown)));
+        let drop_shutdown_cell = Arc::clone(&shutdown_cell);
+        let conn_shutdown: Box<dyn FnOnce() + Send> = Box::new(move || {
+            if let Ok(mut guard) = drop_shutdown_cell.lock()
+                && let Some(shutdown) = guard.take()
+            {
+                shutdown();
+            }
+        });
+        if let Ok(mut guard) = self.force_shutdown.lock() {
+            let force_cell = Arc::clone(&shutdown_cell);
+            *guard = Some(Box::new(move || {
+                if let Ok(mut inner) = force_cell.lock()
+                    && let Some(shutdown) = inner.take()
+                {
+                    shutdown();
+                }
+            }));
+        }
+
+        let mut active = ActiveConnection {
+            generation,
+            handshake_confirmed: false,
+            stdin: Some(transport_conn.stdin),
+            shutdown: Some(conn_shutdown),
+            pending_commands: VecDeque::new(),
+        };
+
+        // Spawn stdout reader BEFORE writing commands so large capture-pane responses can never deadlock the pipe.
+        self.spawn_reader_thread(generation, transport_conn.stdout)?;
+
+        let pause_cmd = encode_refresh_client_pause_after(self.host_config.pause_after_secs);
+        active.write_command(&pause_cmd, PendingCommand::Ignore)?;
+        if self.options.configure_isolated_server {
+            for init_cmd in build_local_tmux_server_init_commands() {
+                active.write_command(&init_cmd, PendingCommand::Ignore)?;
+            }
+        }
+        active.write_command(&encode_list_panes(), PendingCommand::ListPanes)?;
+
+        let mut bound_ids: Vec<SessionId> = self
+            .sessions_by_id
+            .iter()
+            .filter(|(_, bound)| !bound.exited)
+            .map(|(&session_id, _)| session_id)
+            .collect();
+        bound_ids.sort();
+
+        for session_id in bound_ids {
+            if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
+                bound.passthrough.clear();
+                bound.pending_redraw = None;
+                bound.pending_capture_syncs = 1;
+                bound.needs_resync = false;
+                let resize_cmd = encode_refresh_client_size(Some(&bound.window_id), bound.size)
+                    .map_err(CoreError::from)?;
+                active.write_command(&resize_cmd, PendingCommand::Ignore)?;
+                let capture_cmd = encode_capture_pane(&bound.pane_id).map_err(CoreError::from)?;
+                active.write_command(
+                    &capture_cmd,
+                    PendingCommand::CapturePane {
+                        session_id,
+                        clear_first: true,
+                    },
+                )?;
+            }
+        }
+
+        self.flow.clear();
+        self.connection = Some(active);
+        self.last_liveness_poll = Instant::now();
+        Ok(())
+    }
+
+    fn spawn_reader_thread(
+        &self,
+        generation: u64,
+        mut stdout: Box<dyn Read + Send>,
+    ) -> Result<(), CoreError> {
+        let tx = self.worker_tx.clone();
+        let reader_active = Arc::clone(&self.host_is_active);
+        let thread_name = format!("owo-mux-tmux-read-{}-{generation}", self.host_config.id);
+        let mut buffer = vec![0_u8; TMUX_READ_BUFFER_BYTES];
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+        thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let mut current_active = reader_active.load(Ordering::Relaxed);
+                apply_thread_qos(ThreadQosClass::for_active(current_active));
+                let _ = ready_tx.send(());
+                let mut parser = TmuxControlParser::new();
+
+                loop {
+                    let desired_active = reader_active.load(Ordering::Relaxed);
+                    sync_thread_qos_for_active(desired_active, &mut current_active);
+                    match stdout.read(&mut buffer) {
+                        Ok(0) => {
+                            match parser.finish() {
+                                Ok(events) => {
+                                    if !events.is_empty()
+                                        && tx
+                                            .send(WorkerInput::WireBatch { generation, events })
+                                            .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(WorkerInput::Disconnected {
+                                        generation,
+                                        reason: format!("tmux protocol EOF parse error: {err}"),
+                                    });
+                                    return;
+                                }
+                            }
+                            let _ = tx.send(WorkerInput::Disconnected {
+                                generation,
+                                reason: "remote tmux stream reached EOF".into(),
+                            });
+                            break;
+                        }
+                        Ok(count) => match parser.feed(&buffer[..count]) {
+                            Ok(events) => {
+                                if !events.is_empty()
+                                    && tx
+                                        .send(WorkerInput::WireBatch { generation, events })
+                                        .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx.send(WorkerInput::Disconnected {
+                                    generation,
+                                    reason: format!("tmux protocol parse error: {err}"),
+                                });
+                                break;
+                            }
+                        },
+                        Err(err) => {
+                            let _ = tx.send(WorkerInput::Disconnected {
+                                generation,
+                                reason: format!("remote tmux read error: {err}"),
+                            });
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|err| CoreError::backend("spawn tmux reader thread", err.to_string()))?;
+        let _ = ready_rx.recv();
+        Ok(())
+    }
+
+    fn mark_disconnected(&mut self, reason: String) {
+        self.flow.clear();
+        for bound in self.sessions_by_id.values_mut() {
+            bound.pending_capture_syncs = 0;
+            bound.pending_redraw = None;
+        }
+        if let Some(mut conn) = self.connection.take() {
+            while let Some(pending) = conn.pending_commands.pop_front() {
+                if let PendingCommand::SpawnWindow { reply_tx, .. } = pending {
+                    let _ = reply_tx.send(Err(CoreError::backend(
+                        "remote tmux disconnected before spawn completed",
+                        reason.clone(),
+                    )));
+                }
+            }
+            drop(conn);
+        }
+        if let Ok(mut guard) = self.force_shutdown.lock() {
+            guard.take();
+        }
+        self.pending_reconnect_reason = Some(reason);
+    }
+
+    fn sleep_backoff_or_drain_commands(&mut self, duration: Duration) -> bool {
+        let Some(deadline) = Instant::now().checked_add(duration) else {
+            return true;
+        };
+        while Instant::now() < deadline {
+            if self.shutdown_flag.load(Ordering::SeqCst) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let slice = remaining.min(BACKOFF_SLEEP_SLICE);
+            match self.recv_timeout_worker_input(slice) {
+                Ok(WorkerInput::Shutdown) => return true,
+                Ok(WorkerInput::Command(command)) => self.handle_command(*command),
+                Ok(WorkerInput::WireBatch { .. } | WorkerInput::Disconnected { .. }) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return true,
+            }
+        }
+        false
+    }
+
+    fn bind_pane(
+        &mut self,
+        session_id: SessionId,
+        pane: &TmuxPaneInfo,
+        size: TerminalSize,
+        adopted: bool,
+        pending_capture_syncs: usize,
+        output_tx: SyncSender<Vec<u8>>,
+    ) {
+        let pane_id = pane.pane_id.clone();
+        self.closed_panes.remove(&pane_id);
+        self.announced_panes.insert(pane_id.clone());
+        self.session_by_pane.insert(pane_id.clone(), session_id);
+        self.sessions_by_id.insert(
+            session_id,
+            BoundPane {
+                pane_id: pane_id.clone(),
+                window_id: pane.window_id.clone(),
+                last_pane_info: pane.clone(),
+                size,
+                adopted,
+                exited: pane.is_dead,
+                pending_capture_syncs,
+                pending_redraw: None,
+                needs_resync: false,
+                passthrough: TmuxPassthroughUnwrapper::new(),
+                output_tx,
+            },
+        );
+        if let Ok(mut sessions) = self.known_sessions.lock() {
+            sessions.insert(session_id);
+        }
+        if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
+            pane_ids.insert(session_id, pane_id.clone());
+        }
+        if let Ok(mut infos) = self.session_pane_infos.lock() {
+            infos.insert(
+                session_id,
+                (
+                    DiscoveredRemotePane {
+                        host_id: self.host_config.id.clone(),
+                        pane: pane.clone(),
+                    },
+                    adopted,
+                ),
+            );
+        }
+        if let Ok(mut unattached) = self.unattached_live_panes.lock() {
+            let before_len = unattached.len();
+            unattached.retain(|entry| entry.pane.pane_id != pane_id);
+            if unattached.len() != before_len {
+                self.unattached_dirty.store(true, Ordering::Release);
+            }
+        }
+        if let Some(dir) = pane.working_directory.as_deref() {
+            self.update_session_working_directory(session_id, dir);
+        }
+        self.update_session_runtime_metadata(session_id, pane);
+    }
+
+    fn update_session_working_directory(&self, session_id: SessionId, dir: &str) {
+        let mut changed = false;
+        if let Ok(mut cwds) = self.session_cwds.lock()
+            && cwds.get(&session_id).map(String::as_str) != Some(dir)
+        {
+            cwds.insert(session_id, dir.to_string());
+            changed = true;
+        }
+        if changed {
+            self.metadata_dirty.store(true, Ordering::Release);
+            self.signal_wakeup();
+        }
+    }
+
+    /// Atomically updates cached liveness, foreground command (`#{pane_current_command}`), and pane title (`#{pane_title}`).
+    fn update_session_runtime_metadata(&self, session_id: SessionId, pane: &TmuxPaneInfo) {
+        let next = runtime_metadata_from_pane(pane);
+        let mut changed = false;
+        if let Ok(mut map) = self.session_runtime_metadata.lock()
+            && map.get(&session_id) != Some(&next)
+        {
+            map.insert(session_id, next);
+            changed = true;
+        }
+        if changed {
+            self.metadata_dirty.store(true, Ordering::Release);
+            self.signal_wakeup();
+        }
+    }
+
+    fn handle_command(&mut self, command: WorkerCommand) {
+        match command {
+            WorkerCommand::SpawnSession {
+                config,
+                output_tx,
+                reply_tx,
+            } => {
+                if self.sessions_by_id.contains_key(&config.session_id) {
+                    let _ = reply_tx.send(Err(CoreError::DuplicateSession(config.session_id)));
+                    return;
+                }
+                let working_dir = config
+                    .working_directory
+                    .as_deref()
+                    .or(self.host_config.default_working_directory.as_deref());
+                let cmd_str = match encode_new_window(
+                    config.title.as_deref(),
+                    working_dir,
+                    config.program.as_deref(),
+                    &config.args,
+                ) {
+                    Ok(cmd) => cmd,
+                    Err(err) => {
+                        let _ = reply_tx.send(Err(CoreError::from(err)));
+                        return;
+                    }
+                };
+                let mut freshly_reconnected_from_idle = false;
+                if self.idle_empty {
+                    self.idle_empty = false;
+                    self.connection.take();
+                    self.kill_bootstrap_pane_on_next_list = true;
+                    if let Err(err) = self.establish_connection() {
+                        self.idle_empty = true;
+                        self.kill_bootstrap_pane_on_next_list = false;
+                        let _ = reply_tx.send(Err(err));
+                        return;
+                    }
+                    freshly_reconnected_from_idle = true;
+                }
+                let Some(conn) = self.connection.as_mut() else {
+                    let _ = reply_tx.send(Err(CoreError::backend(
+                        "spawn remote session",
+                        format!("remote host {} is not connected", self.host_config.id),
+                    )));
+                    return;
+                };
+                if !freshly_reconnected_from_idle && !conn.handshake_confirmed {
+                    let _ = reply_tx.send(Err(CoreError::backend(
+                        "spawn remote session",
+                        format!("remote host {} is still connecting", self.host_config.id),
+                    )));
+                    return;
+                }
+                if let Err(err) = conn.write_raw(&cmd_str) {
+                    let msg = err.to_string();
+                    let _ = reply_tx.send(Err(err));
+                    self.mark_disconnected(msg);
+                    return;
+                }
+                conn.pending_commands
+                    .push_back(PendingCommand::SpawnWindow {
+                        session_id: config.session_id,
+                        size: config.initial_size,
+                        output_tx,
+                        reply_tx,
+                    });
+            }
+            WorkerCommand::AdoptPane {
+                session_id,
+                pane,
+                size,
+                output_tx,
+            } => {
+                if self.sessions_by_id.contains_key(&session_id)
+                    || self.session_by_pane.contains_key(&pane.pane_id)
+                {
+                    return;
+                }
+                let pane_id = pane.pane_id.clone();
+                let window_id = pane.window_id.clone();
+                let initial_capture_syncs = usize::from(self.connection.is_some());
+                self.bind_pane(
+                    session_id,
+                    &pane,
+                    size,
+                    true,
+                    initial_capture_syncs,
+                    output_tx,
+                );
+
+                let write_err = if let Some(conn) = self.connection.as_mut() {
+                    let initial_step = if self.options.configure_isolated_server {
+                        encode_set_remain_on_exit(&pane_id, true)
+                            .map_err(CoreError::from)
+                            .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                    } else {
+                        Ok(())
+                    };
+                    initial_step
+                        .and_then(|()| {
+                            encode_refresh_client_size(Some(&window_id), size)
+                                .map_err(CoreError::from)
+                        })
+                        .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                        .and_then(|()| encode_capture_pane(&pane_id).map_err(CoreError::from))
+                        .and_then(|cmd| {
+                            conn.write_command(
+                                &cmd,
+                                PendingCommand::CapturePane {
+                                    session_id,
+                                    clear_first: false,
+                                },
+                            )
+                        })
+                        .err()
+                } else {
+                    None
+                };
+
+                if let Some(err) = write_err {
+                    self.mark_disconnected(err.to_string());
+                }
+
+                if pane.is_dead {
+                    self.emit_lifecycle(SessionOutputEvent::Exited {
+                        session_id,
+                        exit_code: pane.effective_exit_code(),
+                    });
+                }
+            }
+            WorkerCommand::WriteInput { session_id, bytes } => {
+                let Some(bound) = self.sessions_by_id.get(&session_id) else {
+                    return;
+                };
+                let Ok(commands) = encode_send_keys_hex(&bound.pane_id, &bytes) else {
+                    return;
+                };
+                let write_err = self
+                    .connection
+                    .as_mut()
+                    .and_then(|conn| conn.write_ignored_commands(&commands).err());
+                if let Some(err) = write_err {
+                    self.mark_disconnected(err.to_string());
+                }
+            }
+            WorkerCommand::ResizeSession { session_id, size } => {
+                let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
+                    return;
+                };
+                bound.size = size;
+                bound.pending_redraw = None;
+                let window_id = bound.window_id.clone();
+                let write_err = if let Some(conn) = self.connection.as_mut() {
+                    encode_refresh_client_size(Some(&window_id), size)
+                        .map_err(CoreError::from)
+                        .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                        .err()
+                } else {
+                    None
+                };
+                if let Some(err) = write_err {
+                    self.mark_disconnected(err.to_string());
+                }
+            }
+            WorkerCommand::ForceRedrawSession { session_id, size } => {
+                let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
+                    return;
+                };
+                if bound.exited {
+                    return;
+                }
+                bound.size = size;
+                bound.passthrough.clear();
+                bound.needs_resync = false;
+                if self.connection.is_none() {
+                    bound.pending_redraw = None;
+                    return;
+                }
+                let window_id = bound.window_id.clone();
+                let pane_id = bound.pane_id.clone();
+                let bounce_size = compute_redraw_bounce_size(size);
+                let restore_at =
+                    bounce_size.and_then(|_| Instant::now().checked_add(TMUX_REDRAW_RESTORE_DELAY));
+                if let (Some(bounce), Some(at)) = (bounce_size, restore_at) {
+                    bound.pending_redraw = Some(PendingRedrawStage::RestoreSize { at });
+                    let write_err = if let Some(conn) = self.connection.as_mut() {
+                        encode_refresh_client_size(Some(&window_id), bounce)
+                            .map_err(CoreError::from)
+                            .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                            .err()
+                    } else {
+                        None
+                    };
+                    if let Some(err) = write_err {
+                        self.mark_disconnected(err.to_string());
+                    }
+                } else {
+                    bound.pending_redraw = None;
+                    bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
+                    let write_err = if let Some(conn) = self.connection.as_mut() {
+                        encode_refresh_client_size(Some(&window_id), size)
+                            .map_err(CoreError::from)
+                            .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                            .and_then(|()| encode_capture_pane(&pane_id).map_err(CoreError::from))
+                            .and_then(|cmd| {
+                                conn.write_command(
+                                    &cmd,
+                                    PendingCommand::CapturePane {
+                                        session_id,
+                                        clear_first: true,
+                                    },
+                                )
+                            })
+                            .err()
+                    } else {
+                        None
+                    };
+                    if let Some(err) = write_err {
+                        self.mark_disconnected(err.to_string());
+                    }
+                }
+            }
+            WorkerCommand::RefreshMetadata => {
+                self.trigger_liveness_poll();
+            }
+            WorkerCommand::CloseSession { session_id } => {
+                let Some(bound) = self.sessions_by_id.remove(&session_id) else {
+                    return;
+                };
+                self.session_by_pane.remove(&bound.pane_id);
+                self.closed_panes.insert(bound.pane_id.clone());
+                if let Ok(mut sessions) = self.known_sessions.lock() {
+                    sessions.remove(&session_id);
+                }
+                if let Ok(mut cwds) = self.session_cwds.lock() {
+                    cwds.remove(&session_id);
+                }
+                if let Ok(mut metadata) = self.session_runtime_metadata.lock() {
+                    metadata.remove(&session_id);
+                }
+                if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
+                    pane_ids.remove(&session_id);
+                }
+                if let Ok(mut infos) = self.session_pane_infos.lock() {
+                    infos.remove(&session_id);
+                }
+                if bound.adopted && !self.options.kill_adopted_on_close && !bound.exited {
+                    let pane_info = DiscoveredRemotePane {
+                        host_id: self.host_config.id.clone(),
+                        pane: bound.last_pane_info,
+                    };
+                    if let Ok(mut unattached) = self.unattached_live_panes.lock()
+                        && upsert_discovered_pane(&mut unattached, pane_info)
+                    {
+                        self.unattached_dirty.store(true, Ordering::Release);
+                        self.signal_wakeup();
+                    }
+                }
+                if self.options.kill_adopted_on_close && self.sessions_by_id.is_empty() {
+                    self.idle_empty = true;
+                    self.closed_panes.clear();
+                    self.announced_panes.clear();
+                }
+                // Only kill panes spawned by OwO Mux unless `kill_adopted_on_close` owns the server (`owo-mux-local`).
+                if !bound.adopted || self.options.kill_adopted_on_close {
+                    let write_err = if let Some(conn) = self.connection.as_mut() {
+                        encode_kill_pane(&bound.pane_id)
+                            .map_err(CoreError::from)
+                            .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                            .err()
+                    } else {
+                        None
+                    };
+                    if let Some(err) = write_err {
+                        self.mark_disconnected(err.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Processes a batched vector of wire events, coalescing consecutive pane outputs up to 64 KiB
+    /// and flushing before any non-output event to preserve causal ordering.
+    fn handle_wire_batch(
+        &mut self,
+        generation: u64,
+        events: Vec<TmuxControlEvent>,
+        pending_outputs: &mut Vec<(SessionId, Vec<u8>)>,
+        needs_wakeup: &mut bool,
+    ) {
+        for event in events {
+            match event {
+                TmuxControlEvent::Output { pane_id, bytes }
+                | TmuxControlEvent::ExtendedOutput { pane_id, bytes, .. } => {
+                    self.handle_wire_output(&pane_id, bytes, pending_outputs, needs_wakeup);
+                }
+                other => {
+                    self.flush_pending_outputs(pending_outputs, needs_wakeup);
+                    self.handle_wire_event(other);
+                    if !self
+                        .connection
+                        .as_ref()
+                        .is_some_and(|conn| conn.generation == generation)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Unwraps passthrough framing for one `%output`/`%extended-output` event and appends into the per-pane coalesce buffer.
+    fn handle_wire_output(
+        &mut self,
+        pane_id: &str,
+        bytes: Vec<u8>,
+        pending_outputs: &mut Vec<(SessionId, Vec<u8>)>,
+        needs_wakeup: &mut bool,
+    ) {
+        let Some(&session_id) = self.session_by_pane.get(pane_id) else {
+            return;
+        };
+        let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
+            return;
+        };
+        if bound.pending_capture_syncs > 0 || bound.pending_redraw.is_some() {
+            return;
+        }
+        let clean_bytes = bound.passthrough.feed(bytes);
+        if !clean_bytes.is_empty() {
+            self.queue_coalesced_output(session_id, clean_bytes, pending_outputs, needs_wakeup);
+        }
+    }
+
+    /// Coalesces consecutive decoded bytes per `session_id` up to `MAX_COALESCED_WORKER_OUTPUT_BYTES` before sending.
+    fn queue_coalesced_output(
+        &mut self,
+        session_id: SessionId,
+        clean_bytes: Vec<u8>,
+        pending_outputs: &mut Vec<(SessionId, Vec<u8>)>,
+        needs_wakeup: &mut bool,
+    ) {
+        if let Some(pos) = pending_outputs.iter().position(|(id, _)| *id == session_id) {
+            let existing_len = pending_outputs[pos].1.len();
+            if existing_len
+                .checked_add(clean_bytes.len())
+                .is_none_or(|sum| sum > MAX_COALESCED_WORKER_OUTPUT_BYTES)
+            {
+                let flushed = std::mem::take(&mut pending_outputs[pos].1);
+                if !flushed.is_empty() && self.try_send_output_chunk(session_id, flushed) {
+                    *needs_wakeup = true;
+                }
+                if clean_bytes.len() >= MAX_COALESCED_WORKER_OUTPUT_BYTES {
+                    if self.try_send_output_chunk(session_id, clean_bytes) {
+                        *needs_wakeup = true;
+                    }
+                    pending_outputs.swap_remove(pos);
+                } else {
+                    pending_outputs[pos].1 = clean_bytes;
+                }
+            } else {
+                pending_outputs[pos].1.extend_from_slice(&clean_bytes);
+                if pending_outputs[pos].1.len() >= MAX_COALESCED_WORKER_OUTPUT_BYTES {
+                    let (_, flushed) = pending_outputs.swap_remove(pos);
+                    if self.try_send_output_chunk(session_id, flushed) {
+                        *needs_wakeup = true;
+                    }
+                }
+            }
+            return;
+        }
+
+        if clean_bytes.len() >= MAX_COALESCED_WORKER_OUTPUT_BYTES {
+            if self.try_send_output_chunk(session_id, clean_bytes) {
+                *needs_wakeup = true;
+            }
+        } else {
+            pending_outputs.push((session_id, clean_bytes));
+        }
+    }
+
+    /// Flushes every accumulated per-pane output buffer into its bounded session channel.
+    fn flush_pending_outputs(
+        &mut self,
+        pending_outputs: &mut Vec<(SessionId, Vec<u8>)>,
+        needs_wakeup: &mut bool,
+    ) {
+        for (session_id, bytes) in pending_outputs.drain(..) {
+            if !bytes.is_empty() && self.try_send_output_chunk(session_id, bytes) {
+                *needs_wakeup = true;
+            }
+        }
+    }
+
+    fn handle_wire_event(&mut self, event: TmuxControlEvent) {
+        match event {
+            TmuxControlEvent::Output { .. } | TmuxControlEvent::ExtendedOutput { .. } => {}
+            TmuxControlEvent::CommandResponse(block) => {
+                self.handle_command_response(block);
+            }
+            TmuxControlEvent::Pause { pane_id } => {
+                if let Ok(Some(recovery)) = self.flow.on_pause(&pane_id) {
+                    let target_session = self.session_by_pane.get(&pane_id).copied();
+                    if self.connection.is_some()
+                        && let Some(session_id) = target_session
+                        && let Some(bound) = self.sessions_by_id.get_mut(&session_id)
+                    {
+                        bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
+                        bound.passthrough.clear();
+                    }
+                    let capture_pending = match target_session {
+                        Some(session_id) => PendingCommand::CapturePane {
+                            session_id,
+                            clear_first: true,
+                        },
+                        None => PendingCommand::Ignore,
+                    };
+                    let write_err = if let Some(conn) = self.connection.as_mut() {
+                        conn.write_command(&recovery.capture_command, capture_pending)
+                            .and_then(|()| {
+                                conn.write_command(
+                                    &recovery.continue_command,
+                                    PendingCommand::Ignore,
+                                )
+                            })
+                            .err()
+                    } else {
+                        None
+                    };
+                    if let Some(err) = write_err {
+                        self.mark_disconnected(err.to_string());
+                    }
+                }
+            }
+            TmuxControlEvent::Continue { pane_id } => {
+                self.flow.on_continue(&pane_id);
+            }
+            TmuxControlEvent::WindowAdd { .. }
+            | TmuxControlEvent::WindowClose { .. }
+            | TmuxControlEvent::WindowRenamed { .. }
+            | TmuxControlEvent::LayoutChange(_)
+            | TmuxControlEvent::SessionsChanged => {
+                self.trigger_liveness_poll();
+            }
+            TmuxControlEvent::Exit { reason } => {
+                let message = reason.unwrap_or_else(|| "tmux control client exited".to_string());
+                self.mark_disconnected(message);
+            }
+            TmuxControlEvent::ControlModeEntered
+            | TmuxControlEvent::ControlModeExited
+            | TmuxControlEvent::SessionChanged { .. }
+            | TmuxControlEvent::SessionRenamed { .. }
+            | TmuxControlEvent::Other { .. } => {}
+        }
+    }
+
+    fn handle_command_response(&mut self, block: TmuxCommandBlock) {
+        if !block.is_client_command() {
+            return;
+        }
+        let pending = self
+            .connection
+            .as_mut()
+            .and_then(|conn| conn.pending_commands.pop_front());
+
+        match pending {
+            Some(PendingCommand::ListPanes) => {
+                if block.is_error {
+                    eprintln!(
+                        "owo-mux remote tmux ({}) list-panes error: {}",
+                        self.host_config.id,
+                        block.lines.join(" ")
+                    );
+                    return;
+                }
+                // Parse each pane row individually so one malformed title cannot break discovery for other panes.
+                let mut panes = Vec::new();
+                for line in &block.lines {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    match parse_pane_row(line) {
+                        Ok(pane) => panes.push(pane),
+                        Err(err) => {
+                            eprintln!(
+                                "owo-mux remote tmux ({}) skipping malformed pane row: {err}",
+                                self.host_config.id
+                            );
+                        }
+                    }
+                }
+                self.reconcile_panes(panes);
+                self.schedule_pending_resyncs();
+            }
+            Some(PendingCommand::CapturePane {
+                session_id,
+                clear_first,
+            }) => {
+                if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
+                    bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_sub(1);
+                }
+                if block.is_error {
+                    self.emit_lifecycle(SessionOutputEvent::Error {
+                        session_id,
+                        message: format!("capture-pane failed: {}", block.lines.join(" ")),
+                    });
+                    return;
+                }
+                let replay = format_capture_pane_replay(&block.lines, clear_first);
+                if !replay.is_empty() {
+                    self.emit_output(session_id, replay);
+                }
+            }
+            Some(PendingCommand::SpawnWindow {
+                session_id,
+                size,
+                output_tx,
+                reply_tx,
+            }) => {
+                if block.is_error {
+                    let _ = reply_tx.send(Err(CoreError::backend(
+                        "tmux new-window",
+                        block.lines.join("\n"),
+                    )));
+                    return;
+                }
+                match parse_pane_list(&block.lines) {
+                    Ok(mut panes) if !panes.is_empty() => {
+                        let pane = panes.remove(0);
+                        let pane_id = pane.pane_id.clone();
+                        let window_id = pane.window_id.clone();
+                        self.bind_pane(session_id, &pane, size, false, 0, output_tx);
+
+                        let write_err = if let Some(conn) = self.connection.as_mut() {
+                            encode_set_remain_on_exit(&pane_id, true)
+                                .map_err(CoreError::from)
+                                .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                                .and_then(|()| {
+                                    encode_refresh_client_size(Some(&window_id), size)
+                                        .map_err(CoreError::from)
+                                })
+                                .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                                .err()
+                        } else {
+                            None
+                        };
+                        if let Some(err) = write_err {
+                            self.mark_disconnected(err.to_string());
+                        }
+                        let _ = reply_tx.send(Ok(()));
+                    }
+                    Ok(_) => {
+                        let _ = reply_tx.send(Err(CoreError::backend(
+                            "tmux new-window",
+                            "tmux returned empty pane metadata",
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(Err(CoreError::from(err)));
+                    }
+                }
+            }
+            Some(PendingCommand::Ignore) | None => {}
+        }
+    }
+
+    fn reconcile_panes(&mut self, panes: Vec<TmuxPaneInfo>) {
+        let mut live_pane_ids = HashSet::with_capacity(panes.len());
+        let mut all_discovered_enqueued = true;
+        let mut unattached_live = Vec::new();
+        let kill_bootstrap_panes = self.kill_bootstrap_pane_on_next_list;
+        if kill_bootstrap_panes {
+            self.kill_bootstrap_pane_on_next_list = false;
+        }
+        let mut bootstrap_panes_to_kill = Vec::new();
+
+        for pane in panes {
+            live_pane_ids.insert(pane.pane_id.clone());
+
+            if let Some(&session_id) = self.session_by_pane.get(&pane.pane_id) {
+                let mut bound_adopted = false;
+                if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
+                    bound.window_id = pane.window_id.clone();
+                    bound.last_pane_info = pane.clone();
+                    bound_adopted = bound.adopted;
+                    if pane.is_dead && !bound.exited {
+                        bound.exited = true;
+                        let exit_code = pane.effective_exit_code();
+                        self.emit_lifecycle(SessionOutputEvent::Exited {
+                            session_id,
+                            exit_code,
+                        });
+                    }
+                }
+                if let Some(dir) = pane.working_directory.as_deref() {
+                    self.update_session_working_directory(session_id, dir);
+                }
+                if let Ok(mut infos) = self.session_pane_infos.lock() {
+                    infos.insert(
+                        session_id,
+                        (
+                            DiscoveredRemotePane {
+                                host_id: self.host_config.id.clone(),
+                                pane: pane.clone(),
+                            },
+                            bound_adopted,
+                        ),
+                    );
+                }
+                self.update_session_runtime_metadata(session_id, &pane);
+                continue;
+            }
+
+            if kill_bootstrap_panes {
+                self.closed_panes.insert(pane.pane_id.clone());
+                bootstrap_panes_to_kill.push(pane.pane_id);
+                continue;
+            }
+
+            let discovered = DiscoveredRemotePane {
+                host_id: self.host_config.id.clone(),
+                pane: pane.clone(),
+            };
+            if !pane.is_dead {
+                unattached_live.push(discovered.clone());
+            }
+
+            let adoptable = !pane.is_dead || self.options.configure_isolated_server;
+            if self.host_config.adopt_existing_sessions
+                && adoptable
+                && !self.closed_panes.contains(&pane.pane_id)
+                && !self.announced_panes.contains(&pane.pane_id)
+            {
+                let pane_id = pane.pane_id;
+                // Insert into `announced_panes` only after enqueue succeeds so a full queue retries next poll.
+                if self.discovered_tx.try_send(discovered).is_ok() {
+                    self.announced_panes.insert(pane_id);
+                    self.signal_wakeup();
+                } else {
+                    all_discovered_enqueued = false;
+                }
+            }
+        }
+
+        if let Ok(mut guard) = self.unattached_live_panes.lock()
+            && *guard != unattached_live
+        {
+            *guard = unattached_live;
+            self.unattached_dirty.store(true, Ordering::Release);
+        }
+
+        for pane_id in bootstrap_panes_to_kill {
+            let write_err = if let Some(conn) = self.connection.as_mut() {
+                encode_kill_pane(&pane_id)
+                    .map_err(CoreError::from)
+                    .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                    .err()
+            } else {
+                None
+            };
+            if let Some(err) = write_err {
+                self.mark_disconnected(err.to_string());
+                break;
+            }
+        }
+
+        if all_discovered_enqueued && !self.initial_list_synced.swap(true, Ordering::AcqRel) {
+            self.signal_wakeup();
+        }
+
+        // Prune closed/unadopted pane IDs no longer present on the remote server (handles server restarts).
+        self.closed_panes
+            .retain(|pane_id| live_pane_ids.contains(pane_id));
+        self.announced_panes.retain(|pane_id| {
+            self.session_by_pane.contains_key(pane_id) || live_pane_ids.contains(pane_id)
+        });
+
+        // Any bound pane that disappeared completely (e.g. remain-on-exit off) transitioned to exited.
+        let disappeared: Vec<SessionId> = self
+            .sessions_by_id
+            .iter()
+            .filter(|(_, bound)| !bound.exited && !live_pane_ids.contains(&bound.pane_id))
+            .map(|(&session_id, _)| session_id)
+            .collect();
+
+        for session_id in disappeared {
+            if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
+                bound.exited = true;
+            }
+            self.emit_lifecycle(SessionOutputEvent::Exited {
+                session_id,
+                exit_code: None,
+            });
+        }
+    }
+
+    fn schedule_pending_resyncs(&mut self) {
+        if self.connection.is_none() {
+            return;
+        }
+        let mut to_resync: Vec<(SessionId, String)> = self
+            .sessions_by_id
+            .iter()
+            .filter(|(_, bound)| {
+                bound.needs_resync
+                    && bound.pending_capture_syncs == 0
+                    && bound.pending_redraw.is_none()
+                    && !bound.exited
+            })
+            .map(|(&session_id, bound)| (session_id, bound.pane_id.clone()))
+            .collect();
+        to_resync.sort_by_key(|(session_id, _)| *session_id);
+
+        for (session_id, pane_id) in to_resync {
+            if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
+                bound.needs_resync = false;
+                bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
+                bound.passthrough.clear();
+            }
+            let write_err = if let Some(conn) = self.connection.as_mut() {
+                encode_capture_pane(&pane_id)
+                    .map_err(CoreError::from)
+                    .and_then(|cmd| {
+                        conn.write_command(
+                            &cmd,
+                            PendingCommand::CapturePane {
+                                session_id,
+                                clear_first: true,
+                            },
+                        )
+                    })
+                    .err()
+            } else {
+                None
+            };
+            if let Some(err) = write_err {
+                self.mark_disconnected(err.to_string());
+                break;
+            }
+        }
+    }
+
+    /// Executes any due staged hard-redraw transitions (`RestoreSize` -> `CapturePane`) without blocking the worker loop.
+    fn advance_pending_redraws(&mut self) {
+        if self.connection.is_none()
+            || !self
+                .sessions_by_id
+                .values()
+                .any(|bound| bound.pending_redraw.is_some())
+        {
+            return;
+        }
+        let now = Instant::now();
+        let mut due: Vec<(SessionId, PendingRedrawStage)> = self
+            .sessions_by_id
+            .iter()
+            .filter_map(|(&session_id, bound)| {
+                let stage = bound.pending_redraw?;
+                let at = match stage {
+                    PendingRedrawStage::RestoreSize { at }
+                    | PendingRedrawStage::CapturePane { at } => at,
+                };
+                (at <= now).then_some((session_id, stage))
+            })
+            .collect();
+        due.sort_by_key(|(session_id, _)| *session_id);
+
+        for (session_id, stage) in due {
+            match stage {
+                PendingRedrawStage::RestoreSize { .. } => {
+                    let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
+                        continue;
+                    };
+                    if bound.exited {
+                        bound.pending_redraw = None;
+                        continue;
+                    }
+                    let target_size = bound.size;
+                    let window_id = bound.window_id.clone();
+                    let pane_id = bound.pane_id.clone();
+                    let capture_at = Instant::now().checked_add(TMUX_REDRAW_CAPTURE_DELAY);
+                    if let Some(at) = capture_at {
+                        bound.pending_redraw = Some(PendingRedrawStage::CapturePane { at });
+                        let write_err = if let Some(conn) = self.connection.as_mut() {
+                            encode_refresh_client_size(Some(&window_id), target_size)
+                                .map_err(CoreError::from)
+                                .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                                .err()
+                        } else {
+                            None
+                        };
+                        if let Some(err) = write_err {
+                            self.mark_disconnected(err.to_string());
+                            return;
+                        }
+                    } else {
+                        bound.pending_redraw = None;
+                        bound.passthrough.clear();
+                        bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
+                        let write_err = if let Some(conn) = self.connection.as_mut() {
+                            encode_refresh_client_size(Some(&window_id), target_size)
+                                .map_err(CoreError::from)
+                                .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                                .and_then(|()| {
+                                    encode_capture_pane(&pane_id).map_err(CoreError::from)
+                                })
+                                .and_then(|cmd| {
+                                    conn.write_command(
+                                        &cmd,
+                                        PendingCommand::CapturePane {
+                                            session_id,
+                                            clear_first: true,
+                                        },
+                                    )
+                                })
+                                .err()
+                        } else {
+                            None
+                        };
+                        if let Some(err) = write_err {
+                            self.mark_disconnected(err.to_string());
+                            return;
+                        }
+                    }
+                }
+                PendingRedrawStage::CapturePane { .. } => {
+                    let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
+                        continue;
+                    };
+                    bound.pending_redraw = None;
+                    if bound.exited {
+                        continue;
+                    }
+                    bound.passthrough.clear();
+                    bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
+                    let pane_id = bound.pane_id.clone();
+                    let write_err = if let Some(conn) = self.connection.as_mut() {
+                        encode_capture_pane(&pane_id)
+                            .map_err(CoreError::from)
+                            .and_then(|cmd| {
+                                conn.write_command(
+                                    &cmd,
+                                    PendingCommand::CapturePane {
+                                        session_id,
+                                        clear_first: true,
+                                    },
+                                )
+                            })
+                            .err()
+                    } else {
+                        None
+                    };
+                    if let Some(err) = write_err {
+                        self.mark_disconnected(err.to_string());
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn trigger_liveness_poll(&mut self) {
+        self.last_liveness_poll = Instant::now();
+        let write_err = if let Some(conn) = self.connection.as_mut() {
+            conn.write_command(&encode_list_panes(), PendingCommand::ListPanes)
+                .err()
+        } else {
+            None
+        };
+        if let Some(err) = write_err {
+            self.mark_disconnected(err.to_string());
+        }
+    }
+
+    fn time_until_next_liveness_poll(&self) -> Duration {
+        let elapsed = self.last_liveness_poll.elapsed();
+        self.liveness_poll_interval.saturating_sub(elapsed)
+    }
+
+    /// Returns the shortest remaining wait across the liveness poll interval and any staged pane redraw timers.
+    fn time_until_next_timer(&self) -> Duration {
+        let mut timeout = self.time_until_next_liveness_poll();
+        if !self
+            .sessions_by_id
+            .values()
+            .any(|bound| bound.pending_redraw.is_some())
+        {
+            return timeout;
+        }
+        let now = Instant::now();
+        for bound in self.sessions_by_id.values() {
+            if let Some(stage) = bound.pending_redraw {
+                let at = match stage {
+                    PendingRedrawStage::RestoreSize { at }
+                    | PendingRedrawStage::CapturePane { at } => at,
+                };
+                timeout = timeout.min(at.saturating_duration_since(now));
+            }
+        }
+        timeout
+    }
+
+    /// Attempts a non-blocking send of one output chunk to `session_id`, marking `needs_resync` on overflow.
+    fn try_send_output_chunk(&mut self, session_id: SessionId, bytes: Vec<u8>) -> bool {
+        let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
+            return false;
+        };
+        match bound.output_tx.try_send(bytes) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                // Schedule a clean `capture-pane` resync rather than silently leaving corrupted VT state.
+                bound.needs_resync = true;
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    fn emit_output(&mut self, session_id: SessionId, bytes: Vec<u8>) {
+        if self.try_send_output_chunk(session_id, bytes) {
+            self.signal_wakeup();
+        }
+    }
+
+    fn emit_lifecycle(&self, event: SessionOutputEvent) {
+        let _ = self.lifecycle_tx.send(event);
+        self.signal_wakeup();
+    }
+
+    fn set_status(&self, new_status: RemoteConnectionStatus) {
+        let changed = if let Ok(mut guard) = self.status.lock() {
+            if *guard != new_status {
+                *guard = new_status;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.signal_wakeup();
+        }
+    }
+}
+
+/// Inserts or refreshes `pane` inside `panes`, matching by `(host_id, pane_id)` (`RULE-027`).
+///
+/// Returns `true` when `pane` was inserted or replaced a differing snapshot.
+pub(crate) fn upsert_discovered_pane(
+    panes: &mut Vec<DiscoveredRemotePane>,
+    pane: DiscoveredRemotePane,
+) -> bool {
+    if let Some(existing) = panes
+        .iter_mut()
+        .find(|entry| entry.host_id == pane.host_id && entry.pane.pane_id == pane.pane.pane_id)
+    {
+        if *existing == pane {
+            return false;
+        }
+        *existing = pane;
+        true
+    } else {
+        panes.push(pane);
+        true
+    }
+}
+
+/// Formats captured `tmux` pane lines into a VT replay byte stream (optionally prefixed with screen clear/reset), trimming trailing blank lines.
+fn format_capture_pane_replay(lines: &[String], clear_first: bool) -> Vec<u8> {
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].is_empty() {
+        end -= 1;
+    }
+    if end == 0 {
+        return if clear_first {
+            TERMINAL_FULL_RESYNC_PREFIX.to_vec()
+        } else {
+            Vec::new()
+        };
+    }
+    let mut output = Vec::new();
+    if clear_first {
+        output.extend_from_slice(TERMINAL_FULL_RESYNC_PREFIX);
+    }
+    for (idx, line) in lines[..end].iter().enumerate() {
+        output.extend_from_slice(line.as_bytes());
+        if idx + 1 < end {
+            output.extend_from_slice(b"\r\n");
+        }
+    }
+    output
+}
+
+/// Local Host `SessionBackend` selecting persistent local `tmux -C` when available or `portable-pty` fallback.
+#[allow(clippy::large_enum_variant)]
+pub enum LocalSessionBackend {
+    /// Dedicated isolated local `tmux -C` server (`owo-mux-local`) surviving app restarts and updates.
+    Tmux(RemoteTmuxSessionBackend),
+    /// Ephemeral local `portable-pty` fallback used when `tmux` is unavailable, `< 3.2`, fails to start, or disabled.
+    Pty(LocalPtySessionBackend),
+}
+
+impl LocalSessionBackend {
+    /// Constructs the local backend from `config`, logging a warning and falling back to `Pty` if local `tmux` is unavailable.
+    pub fn from_config(config: &LocalHostConfig) -> Self {
+        Self::from_config_inner(config, None, true)
+    }
+
+    /// Constructs the local backend from `config` wired to `wakeup_signal`, deferring creation of
+    /// an empty `owo-mux-local` `tmux` session when `bootstrap_if_missing` is `false`.
+    pub fn from_config_with_wakeup_and_bootstrap(
+        config: &LocalHostConfig,
+        wakeup_signal: WakeupSignal,
+        bootstrap_if_missing: bool,
+    ) -> Self {
+        Self::from_config_inner(config, Some(wakeup_signal), bootstrap_if_missing)
+    }
+
+    /// Resolves persistent local `tmux -C` when configured and available, falling back to ephemeral local PTY otherwise.
+    fn from_config_inner(
+        config: &LocalHostConfig,
+        wakeup_signal: Option<WakeupSignal>,
+        bootstrap_if_missing: bool,
+    ) -> Self {
+        if !config.persistent_tmux {
+            return Self::Pty(match wakeup_signal {
+                Some(signal) => LocalPtySessionBackend::with_wakeup_signal(signal),
+                None => LocalPtySessionBackend::new(),
+            });
+        }
+        let tmux_result = RemoteTmuxSessionBackend::new_local_inner(
+            config,
+            wakeup_signal.clone(),
+            bootstrap_if_missing,
+        );
+        match tmux_result {
+            Ok(backend) => Self::Tmux(backend),
+            Err(err) => {
+                eprintln!(
+                    "owo-mux persistent local tmux unavailable ({err}); falling back to ephemeral local PTY"
+                );
+                Self::Pty(match wakeup_signal {
+                    Some(signal) => LocalPtySessionBackend::with_wakeup_signal(signal),
+                    None => LocalPtySessionBackend::new(),
+                })
+            }
+        }
+    }
+
+    /// Returns `true` when local Sessions are backed by persistent local `tmux -C`.
+    pub fn is_tmux(&self) -> bool {
+        matches!(self, Self::Tmux(_))
+    }
+
+    /// Returns the local `tmux` pane identifier bound to `session_id`, or `None` when using `Pty`.
+    pub fn session_tmux_pane_id(&self, session_id: SessionId) -> Option<String> {
+        match self {
+            Self::Tmux(backend) => backend.session_tmux_pane_id(session_id),
+            Self::Pty(_) => None,
+        }
+    }
+
+    /// Returns the latest `DiscoveredRemotePane` snapshot and `adopted` flag for `session_id`, or `None` for ephemeral PTY.
+    pub fn session_pane_info(&self, session_id: SessionId) -> Option<(DiscoveredRemotePane, bool)> {
+        match self {
+            Self::Tmux(backend) => backend.session_pane_info(session_id),
+            Self::Pty(_) => None,
+        }
+    }
+
+    /// Initiates FIFO shutdown on the local `tmux -C` backend when active.
+    pub(crate) fn begin_shutdown_tmux(&self) {
+        if let Self::Tmux(backend) = self {
+            backend.begin_shutdown();
+        }
+    }
+
+    /// Completes shutdown and joins the local `tmux -C` worker when active.
+    pub(crate) fn finish_shutdown_tmux(&mut self) {
+        if let Self::Tmux(backend) = self {
+            backend.finish_shutdown();
+        }
+    }
+}
+
+impl SessionBackend for LocalSessionBackend {
+    fn spawn_session(&mut self, config: SessionSpawnConfig) -> Result<(), CoreError> {
+        match self {
+            Self::Tmux(backend) => backend.spawn_session(config),
+            Self::Pty(backend) => backend.spawn_session(config),
+        }
+    }
+
+    fn write_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
+        match self {
+            Self::Tmux(backend) => backend.write_input(session_id, bytes),
+            Self::Pty(backend) => backend.write_input(session_id, bytes),
+        }
+    }
+
+    fn resize_session(
+        &mut self,
+        session_id: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        match self {
+            Self::Tmux(backend) => backend.resize_session(session_id, size),
+            Self::Pty(backend) => backend.resize_session(session_id, size),
+        }
+    }
+
+    fn force_redraw_session(
+        &mut self,
+        session_id: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        match self {
+            Self::Tmux(backend) => backend.force_redraw_session(session_id, size),
+            Self::Pty(backend) => backend.force_redraw_session(session_id, size),
+        }
+    }
+
+    fn refresh_metadata(&mut self) {
+        match self {
+            Self::Tmux(backend) => backend.refresh_metadata(),
+            Self::Pty(backend) => backend.refresh_metadata(),
+        }
+    }
+
+    fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
+        match self {
+            Self::Tmux(backend) => backend.close_session(session_id),
+            Self::Pty(backend) => backend.close_session(session_id),
+        }
+    }
+
+    fn poll_events(&mut self) -> Vec<SessionOutputEvent> {
+        match self {
+            Self::Tmux(backend) => backend.poll_events(),
+            Self::Pty(backend) => backend.poll_events(),
+        }
+    }
+
+    fn poll_events_prioritized(
+        &mut self,
+        active_session: Option<SessionId>,
+    ) -> Vec<SessionOutputEvent> {
+        match self {
+            Self::Tmux(backend) => backend.poll_events_prioritized(active_session),
+            Self::Pty(backend) => backend.poll_events_prioritized(active_session),
+        }
+    }
+
+    fn notify_osc7_working_directory(
+        &mut self,
+        session_id: SessionId,
+        working_directory: &str,
+        now_ms: u64,
+    ) {
+        match self {
+            Self::Tmux(backend) => {
+                backend.notify_osc7_working_directory(session_id, working_directory, now_ms)
+            }
+            Self::Pty(backend) => {
+                backend.notify_osc7_working_directory(session_id, working_directory, now_ms)
+            }
+        }
+    }
+
+    fn take_metadata_dirty(&mut self) -> bool {
+        match self {
+            Self::Tmux(backend) => backend.take_metadata_dirty(),
+            Self::Pty(backend) => backend.take_metadata_dirty(),
+        }
+    }
+
+    fn session_liveness(&self, session_id: SessionId) -> Option<SessionProcessLiveness> {
+        match self {
+            Self::Tmux(backend) => backend.session_liveness(session_id),
+            Self::Pty(backend) => backend.session_liveness(session_id),
+        }
+    }
+
+    fn session_working_directory(&self, session_id: SessionId) -> Option<String> {
+        match self {
+            Self::Tmux(backend) => backend.session_working_directory(session_id),
+            Self::Pty(backend) => backend.session_working_directory(session_id),
+        }
+    }
+
+    fn session_foreground_command(&self, session_id: SessionId) -> Option<String> {
+        match self {
+            Self::Tmux(backend) => backend.session_foreground_command(session_id),
+            Self::Pty(backend) => backend.session_foreground_command(session_id),
+        }
+    }
+
+    fn session_pane_title(&self, session_id: SessionId) -> Option<String> {
+        match self {
+            Self::Tmux(backend) => backend.session_pane_title(session_id),
+            Self::Pty(backend) => backend.session_pane_title(session_id),
+        }
+    }
+}
+
+/// Composes the local backend (persistent local `tmux -C` or macOS PTY fallback) with zero or more
+/// remote SSH `tmux -C` backends behind the unchanged `SessionBackend` trait.
+pub struct MultiHostSessionBackend {
+    local_host_id: HostId,
+    local: LocalSessionBackend,
+    remotes: BTreeMap<HostId, RemoteTmuxSessionBackend>,
+    session_hosts: HashMap<SessionId, HostId>,
+}
+
+impl MultiHostSessionBackend {
+    /// Creates a multi-host Session router anchored on `local_host_id` using an ephemeral local PTY backend.
+    pub fn new(local_host_id: HostId, local: LocalPtySessionBackend) -> Self {
+        Self::with_local_backend(local_host_id, LocalSessionBackend::Pty(local))
+    }
+
+    /// Creates a multi-host Session router anchored on `local_host_id` with an explicit `LocalSessionBackend`.
+    pub fn with_local_backend(local_host_id: HostId, local: LocalSessionBackend) -> Self {
+        Self {
+            local_host_id,
+            local,
+            remotes: BTreeMap::new(),
+            session_hosts: HashMap::new(),
+        }
+    }
+
+    /// Returns `true` when the local Host is backed by a persistent local `tmux -C` server.
+    pub fn uses_local_tmux(&self) -> bool {
+        self.local.is_tmux()
+    }
+
+    /// Registers a remote SSH `tmux` backend for `host_id`.
+    pub fn add_remote_host(&mut self, host_id: HostId, backend: RemoteTmuxSessionBackend) {
+        self.remotes.insert(host_id, backend);
+    }
+
+    /// Removes and returns the remote SSH `tmux` backend for `host_id`, pruning its tracked session routes
+    /// so the caller can cleanly detach the worker off the UI thread without killing remote `tmux` panes.
+    pub fn remove_remote_host(&mut self, host_id: &HostId) -> Option<RemoteTmuxSessionBackend> {
+        let removed = self.remotes.remove(host_id)?;
+        self.session_hosts.retain(|_, owner| owner != host_id);
+        Some(removed)
+    }
+
+    /// Idempotently detaches all local and remote `tmux -C` clients in parallel so sessions survive app exit without serializing timeouts.
+    pub fn shutdown_all_tmux_clients(&mut self) {
+        self.local.begin_shutdown_tmux();
+        for remote in self.remotes.values() {
+            remote.begin_shutdown();
+        }
+        self.local.finish_shutdown_tmux();
+        for remote in self.remotes.values_mut() {
+            remote.finish_shutdown();
+        }
+    }
+
+    /// Drains newly discovered `tmux` panes across persistent local `tmux` and all remote Hosts deterministically.
+    pub fn drain_discovered_panes(&mut self) -> Vec<DiscoveredRemotePane> {
+        let mut discovered = Vec::new();
+        if let LocalSessionBackend::Tmux(local_tmux) = &mut self.local {
+            discovered.extend(local_tmux.drain_discovered_panes());
+        }
+        for remote in self.remotes.values_mut() {
+            discovered.extend(remote.drain_discovered_panes());
+        }
+        discovered
+    }
+
+    /// Binds a local `SessionId` to a discovered local or remote `tmux` pane on its owning Host.
+    pub fn adopt_pane(
+        &mut self,
+        session_id: SessionId,
+        discovered: &DiscoveredRemotePane,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        if discovered.host_id == self.local_host_id {
+            match &mut self.local {
+                LocalSessionBackend::Tmux(local_tmux) => {
+                    local_tmux.adopt_pane(session_id, discovered, size)?;
+                }
+                LocalSessionBackend::Pty(_) => {
+                    return Err(CoreError::backend(
+                        "adopt local tmux pane",
+                        "local host is not using persistent tmux backend",
+                    ));
+                }
+            }
+        } else {
+            let remote = self
+                .remotes
+                .get_mut(&discovered.host_id)
+                .ok_or_else(|| CoreError::UnknownHost(discovered.host_id.clone()))?;
+            remote.adopt_pane(session_id, discovered, size)?;
+        }
+        self.session_hosts
+            .insert(session_id, discovered.host_id.clone());
+        Ok(())
+    }
+
+    /// Binds a local `SessionId` to a discovered remote `tmux` pane on its owning Host.
+    pub fn adopt_remote_pane(
+        &mut self,
+        session_id: SessionId,
+        discovered: &DiscoveredRemotePane,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        self.adopt_pane(session_id, discovered, size)
+    }
+
+    /// Returns the `tmux` pane identifier (for example `%3`) bound to `session_id`, or `None` for ephemeral PTY Sessions.
+    pub fn session_tmux_pane_id(&self, session_id: SessionId) -> Option<String> {
+        let host_id = self.session_hosts.get(&session_id)?;
+        if host_id == &self.local_host_id {
+            self.local.session_tmux_pane_id(session_id)
+        } else {
+            self.remotes.get(host_id)?.session_tmux_pane_id(session_id)
+        }
+    }
+
+    /// Returns the latest `DiscoveredRemotePane` snapshot and `adopted` flag for `session_id`, if backed by `tmux`.
+    pub fn session_pane_info(&self, session_id: SessionId) -> Option<(DiscoveredRemotePane, bool)> {
+        let host_id = self.session_hosts.get(&session_id)?;
+        if host_id == &self.local_host_id {
+            self.local.session_pane_info(session_id)
+        } else {
+            self.remotes.get(host_id)?.session_pane_info(session_id)
+        }
+    }
+
+    /// Returns `true` when at least one registered remote SSH Host has `adopt_existing_sessions` enabled.
+    pub fn has_adopting_remote_hosts(&self) -> bool {
+        self.remotes
+            .values()
+            .any(RemoteTmuxSessionBackend::adopts_existing_sessions)
+    }
+
+    /// Returns all currently live, unattached `tmux` panes across all registered remote Hosts.
+    pub fn remote_unattached_live_panes(&self) -> Vec<DiscoveredRemotePane> {
+        let mut panes = Vec::new();
+        for remote in self.remotes.values() {
+            panes.extend(remote.unattached_live_panes());
+        }
+        panes
+    }
+
+    /// Returns `true` if any remote Host's unattached live pane snapshot changed since the last check.
+    pub fn take_remote_unattached_dirty(&self) -> bool {
+        let mut dirty = false;
+        for remote in self.remotes.values() {
+            dirty |= remote.take_unattached_dirty();
+        }
+        dirty
+    }
+
+    /// Returns `true` once every configured `tmux` Host has either completed initial pane adoption
+    /// or settled into a disconnected/reconnecting state after repeated connection failures.
+    pub fn are_all_tmux_hosts_settled(&self, adopted_synced_hosts: &HashSet<HostId>) -> bool {
+        self.configured_tmux_host_ids().iter().all(|host_id| {
+            if adopted_synced_hosts.contains(host_id) {
+                return true;
+            }
+            if host_id == &self.local_host_id {
+                return false;
+            }
+            match self.remote_connection_status(host_id) {
+                Some(RemoteConnectionStatus::Disconnected) => true,
+                Some(RemoteConnectionStatus::Reconnecting { attempt, .. }) => {
+                    attempt >= MIN_RECONNECT_ATTEMPTS_FOR_FALLBACK
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Returns all configured `tmux`-backed Host identifiers (local when persistent `tmux` is active, plus all remote Hosts).
+    pub fn configured_tmux_host_ids(&self) -> Vec<HostId> {
+        let mut configured = Vec::new();
+        if self.uses_local_tmux() {
+            configured.push(self.local_host_id.clone());
+        }
+        configured.extend(self.remotes.keys().cloned());
+        configured
+    }
+
+    /// Returns all `tmux`-backed Host identifiers (local and remote) that have completed at least one `list-panes` sync.
+    pub fn synced_tmux_host_ids(&self) -> Vec<HostId> {
+        let mut synced = Vec::new();
+        if let LocalSessionBackend::Tmux(local_tmux) = &self.local
+            && local_tmux.has_completed_initial_sync()
+        {
+            synced.push(self.local_host_id.clone());
+        }
+        synced.extend(self.synced_remote_host_ids());
+        synced
+    }
+
+    /// Returns remote Host identifiers that have completed at least one `list-panes` reconciliation pass.
+    pub fn synced_remote_host_ids(&self) -> Vec<HostId> {
+        self.remotes
+            .iter()
+            .filter(|(_, remote)| remote.has_completed_initial_sync())
+            .map(|(host_id, _)| host_id.clone())
+            .collect()
+    }
+
+    /// Returns the live connection status for remote Host `host_id`, or `None` for local or unregistered Hosts.
+    pub fn remote_connection_status(&self, host_id: &HostId) -> Option<RemoteConnectionStatus> {
+        self.remotes
+            .get(host_id)
+            .map(RemoteTmuxSessionBackend::connection_status)
+    }
+    fn backend_for_host(&self, host_id: &HostId) -> Option<&dyn SessionBackend> {
+        if host_id == &self.local_host_id {
+            Some(&self.local)
+        } else {
+            self.remotes
+                .get(host_id)
+                .map(|remote| remote as &dyn SessionBackend)
+        }
+    }
+
+    fn backend_for_host_mut(
+        &mut self,
+        host_id: &HostId,
+    ) -> Result<&mut dyn SessionBackend, CoreError> {
+        if host_id == &self.local_host_id {
+            Ok(&mut self.local)
+        } else {
+            self.remotes
+                .get_mut(host_id)
+                .map(|remote| remote as &mut dyn SessionBackend)
+                .ok_or_else(|| CoreError::UnknownHost(host_id.clone()))
+        }
+    }
+}
+
+impl SessionBackend for MultiHostSessionBackend {
+    fn spawn_session(&mut self, config: SessionSpawnConfig) -> Result<(), CoreError> {
+        let session_id = config.session_id;
+        let host_id = config.host_id.clone();
+        self.backend_for_host_mut(&host_id)?.spawn_session(config)?;
+        self.session_hosts.insert(session_id, host_id);
+        Ok(())
+    }
+
+    fn write_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
+        let host_id = self
+            .session_hosts
+            .get(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?
+            .clone();
+        self.backend_for_host_mut(&host_id)?
+            .write_input(session_id, bytes)
+    }
+
+    fn resize_session(
+        &mut self,
+        session_id: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        let host_id = self
+            .session_hosts
+            .get(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?
+            .clone();
+        self.backend_for_host_mut(&host_id)?
+            .resize_session(session_id, size)
+    }
+
+    fn force_redraw_session(
+        &mut self,
+        session_id: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        let host_id = self
+            .session_hosts
+            .get(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?
+            .clone();
+        self.backend_for_host_mut(&host_id)?
+            .force_redraw_session(session_id, size)
+    }
+
+    fn refresh_metadata(&mut self) {
+        self.local.refresh_metadata();
+        for remote in self.remotes.values_mut() {
+            remote.refresh_metadata();
+        }
+    }
+
+    fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
+        let host_id = self
+            .session_hosts
+            .get(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?
+            .clone();
+        // Close on the owning backend BEFORE removing from `session_hosts` (PROG-064).
+        match self
+            .backend_for_host_mut(&host_id)?
+            .close_session(session_id)
+        {
+            Ok(()) | Err(CoreError::UnknownSession(_)) => {
+                self.session_hosts.remove(&session_id);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn poll_events(&mut self) -> Vec<SessionOutputEvent> {
+        self.poll_events_prioritized(None)
+    }
+
+    fn poll_events_prioritized(
+        &mut self,
+        active_session: Option<SessionId>,
+    ) -> Vec<SessionOutputEvent> {
+        let active_remote_host = active_session
+            .and_then(|id| self.session_hosts.get(&id))
+            .filter(|host_id| *host_id != &self.local_host_id)
+            .cloned();
+
+        let mut events = Vec::new();
+        if let Some(active_host) = active_remote_host.as_ref() {
+            if let Some(remote) = self.remotes.get_mut(active_host) {
+                events.extend(remote.poll_events_prioritized(active_session));
+            }
+            events.extend(self.local.poll_events_prioritized(None));
+            for (host_id, remote) in &mut self.remotes {
+                if host_id != active_host {
+                    events.extend(remote.poll_events_prioritized(None));
+                }
+            }
+        } else {
+            events.extend(self.local.poll_events_prioritized(active_session));
+            for remote in self.remotes.values_mut() {
+                events.extend(remote.poll_events_prioritized(None));
+            }
+        }
+        events
+    }
+
+    fn notify_osc7_working_directory(
+        &mut self,
+        session_id: SessionId,
+        working_directory: &str,
+        now_ms: u64,
+    ) {
+        if let Some(host_id) = self.session_hosts.get(&session_id).cloned()
+            && let Ok(backend) = self.backend_for_host_mut(&host_id)
+        {
+            backend.notify_osc7_working_directory(session_id, working_directory, now_ms);
+        }
+    }
+
+    fn take_metadata_dirty(&mut self) -> bool {
+        let mut dirty = self.local.take_metadata_dirty();
+        for remote in self.remotes.values_mut() {
+            dirty |= remote.take_metadata_dirty();
+        }
+        dirty
+    }
+
+    fn session_liveness(&self, session_id: SessionId) -> Option<SessionProcessLiveness> {
+        let host_id = self.session_hosts.get(&session_id)?;
+        self.backend_for_host(host_id)?.session_liveness(session_id)
+    }
+
+    fn session_working_directory(&self, session_id: SessionId) -> Option<String> {
+        let host_id = self.session_hosts.get(&session_id)?;
+        self.backend_for_host(host_id)?
+            .session_working_directory(session_id)
+    }
+
+    fn session_foreground_command(&self, session_id: SessionId) -> Option<String> {
+        let host_id = self.session_hosts.get(&session_id)?;
+        self.backend_for_host(host_id)?
+            .session_foreground_command(session_id)
+    }
+
+    fn session_pane_title(&self, session_id: SessionId) -> Option<String> {
+        let host_id = self.session_hosts.get(&session_id)?;
+        self.backend_for_host(host_id)?
+            .session_pane_title(session_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io::{self, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use owo_mux_core::{
+        CoreError, HostId, RemoteHostConfig, SessionBackend, SessionId, TerminalSize,
+    };
+
+    use super::{
+        MAX_COALESCED_WORKER_OUTPUT_BYTES, MAX_QUEUED_WORKER_COMMANDS, RemoteTmuxSessionBackend,
+        TmuxTransport, TmuxTransportConnection, release_command_slot, try_reserve_command_slot,
+    };
+
+    /// Channel pair used to deterministically pause and release `UnitChannelWriter`.
+    type WriteGateSlot = Arc<Mutex<Option<(Sender<()>, Receiver<()>)>>>;
+
+    /// Minimal channel-backed `Read` stream for unit-testing `RemoteTmuxSessionBackend` internals.
+    struct UnitChannelReader {
+        rx: Receiver<Vec<u8>>,
+        buf: VecDeque<u8>,
+    }
+
+    impl Read for UnitChannelReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.buf.is_empty() {
+                match self.rx.recv() {
+                    Ok(chunk) if !chunk.is_empty() => self.buf.extend(chunk),
+                    Ok(_) | Err(_) => return Ok(0),
+                }
+            }
+            let mut written = 0usize;
+            while written < out.len() {
+                match self.buf.pop_front() {
+                    Some(byte) => {
+                        out[written] = byte;
+                        written += 1;
+                    }
+                    None => break,
+                }
+            }
+            Ok(written)
+        }
+    }
+
+    /// Instrumented channel-backed `Write` stream splitting stdin commands on `\n` and counting `write`/`flush` calls.
+    struct UnitChannelWriter {
+        tx: Sender<String>,
+        pending: Vec<u8>,
+        write_calls: Arc<AtomicUsize>,
+        flush_calls: Arc<AtomicUsize>,
+        gate: WriteGateSlot,
+    }
+
+    impl Write for UnitChannelWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let maybe_gate = self
+                .gate
+                .lock()
+                .map_err(|_| io::Error::other("write gate mutex poisoned"))?
+                .take();
+            if let Some((entered_tx, release_rx)) = maybe_gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            self.pending.extend_from_slice(buf);
+            while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=nl).collect();
+                if self
+                    .tx
+                    .send(String::from_utf8_lossy(&line).into_owned())
+                    .is_err()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "unit test receiver closed",
+                    ));
+                }
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flush_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Single-shot transport returning one scripted connection.
+    struct UnitOneShotTransport(Option<TmuxTransportConnection>);
+
+    impl TmuxTransport for UnitOneShotTransport {
+        fn connect(&mut self) -> Result<TmuxTransportConnection, CoreError> {
+            self.0
+                .take()
+                .ok_or_else(|| CoreError::backend("unit transport", "exhausted"))
+        }
+    }
+
+    /// Sends raw wire bytes into `tx` while propagating channel closure as `CoreError` (`RULE-025`).
+    fn send_unit_wire(tx: &Sender<Vec<u8>>, bytes: &[u8]) -> Result<(), CoreError> {
+        tx.send(bytes.to_vec())
+            .map_err(|err| CoreError::backend("unit test send wire", err.to_string()))
+    }
+
+    /// Adopted test fixture exposing backend, wire channels, and writer instrumentation.
+    struct UnitBackendHarness {
+        backend: RemoteTmuxSessionBackend,
+        server_out_tx: Sender<Vec<u8>>,
+        client_in_rx: Receiver<String>,
+        session_ids: Vec<SessionId>,
+        write_calls: Arc<AtomicUsize>,
+        flush_calls: Arc<AtomicUsize>,
+        gate: WriteGateSlot,
+    }
+
+    /// Builds a connected `RemoteTmuxSessionBackend` with `pane_count` adopted panes (`%0`, `%1`, ...) and instrumented stdin.
+    fn setup_unit_backend_with_panes(pane_count: usize) -> Result<UnitBackendHarness, CoreError> {
+        let (server_out_tx, server_out_rx) = mpsc::channel();
+        let (client_in_tx, client_in_rx) = mpsc::channel();
+        let shutdown_tx = server_out_tx.clone();
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let flush_calls = Arc::new(AtomicUsize::new(0));
+        let gate: WriteGateSlot = Arc::new(Mutex::new(None));
+        let transport = UnitOneShotTransport(Some(TmuxTransportConnection {
+            stdin: Box::new(UnitChannelWriter {
+                tx: client_in_tx,
+                pending: Vec::new(),
+                write_calls: Arc::clone(&write_calls),
+                flush_calls: Arc::clone(&flush_calls),
+                gate: Arc::clone(&gate),
+            }),
+            stdout: Box::new(UnitChannelReader {
+                rx: server_out_rx,
+                buf: VecDeque::new(),
+            }),
+            shutdown: Box::new(move || {
+                let _ = shutdown_tx.send(Vec::new());
+            }),
+        }));
+
+        let config = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")
+            .map_err(CoreError::from)?;
+        let mut backend = RemoteTmuxSessionBackend::with_transport(
+            config,
+            transport,
+            Duration::from_millis(25),
+            Duration::from_secs(30),
+        )?;
+
+        send_unit_wire(&server_out_tx, b"%begin 1 1 0\n%end 1 1 0\n")?;
+        let _ = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        send_unit_wire(&server_out_tx, b"%begin 1 2 1\n%end 1 2 1\n")?;
+        let _ = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+
+        let mut list_reply = String::from("%begin 1 3 1\n");
+        for idx in 0..pane_count {
+            list_reply.push_str(&format!(
+                "$0\twork\t@{idx}\tzsh\t%{idx}\t/workspace\t0\t\t\t{}\tzsh\n",
+                100 + idx
+            ));
+        }
+        list_reply.push_str("%end 1 3 1\n");
+        send_unit_wire(&server_out_tx, list_reply.as_bytes())?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut discovered = Vec::new();
+        while Instant::now() < deadline && discovered.len() < pane_count {
+            discovered.extend(backend.drain_discovered_panes());
+            if discovered.len() < pane_count {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(discovered.len(), pane_count);
+
+        let size = TerminalSize::new(80, 24, 8, 16)?;
+        let mut session_ids = Vec::with_capacity(pane_count);
+        let mut seq = 4_u64;
+        for (idx, pane) in discovered.iter().enumerate() {
+            let sid = SessionId::new((idx + 1) as u64);
+            backend.adopt_pane(sid, pane, size)?;
+            for _ in 0..2 {
+                let _ = client_in_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+                send_unit_wire(
+                    &server_out_tx,
+                    format!("%begin 1 {seq} 1\n%end 1 {seq} 1\n").as_bytes(),
+                )?;
+                seq += 1;
+            }
+            session_ids.push(sid);
+        }
+
+        Ok(UnitBackendHarness {
+            backend,
+            server_out_tx,
+            client_in_rx,
+            session_ids,
+            write_calls,
+            flush_calls,
+            gate,
+        })
+    }
+
+    #[test]
+    fn command_slot_cas_enforces_exact_cap_and_never_underflows() {
+        let counter = AtomicUsize::new(0);
+        release_command_slot(&counter);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        for _ in 0..MAX_QUEUED_WORKER_COMMANDS {
+            assert_eq!(
+                try_reserve_command_slot(&counter, MAX_QUEUED_WORKER_COMMANDS),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            try_reserve_command_slot(&counter, MAX_QUEUED_WORKER_COMMANDS),
+            Err(())
+        );
+        assert_eq!(counter.load(Ordering::Acquire), MAX_QUEUED_WORKER_COMMANDS);
+
+        release_command_slot(&counter);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            MAX_QUEUED_WORKER_COMMANDS - 1
+        );
+        assert_eq!(
+            try_reserve_command_slot(&counter, MAX_QUEUED_WORKER_COMMANDS),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn write_input_and_resize_session_promote_host_is_active_flag() -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            mut backend,
+            client_in_rx,
+            session_ids,
+            ..
+        } = setup_unit_backend_with_panes(1)?;
+        let session_id = session_ids[0];
+
+        let _ = backend.poll_events_prioritized(None);
+        assert!(!backend.host_is_active.load(Ordering::Relaxed));
+
+        backend.write_input(session_id, b"a")?;
+        assert!(backend.host_is_active.load(Ordering::Relaxed));
+        let _ = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+
+        let _ = backend.poll_events_prioritized(None);
+        assert!(!backend.host_is_active.load(Ordering::Relaxed));
+
+        let next_size = TerminalSize::new(100, 30, 8, 16)?;
+        backend.resize_session(session_id, next_size)?;
+        assert!(backend.host_is_active.load(Ordering::Relaxed));
+        let _ = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        Ok(())
+    }
+
+    #[test]
+    fn single_read_500_line_burst_coalesces_into_at_most_two_channel_chunks()
+    -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            backend,
+            server_out_tx,
+            client_in_rx,
+            session_ids,
+            ..
+        } = setup_unit_backend_with_panes(1)?;
+        let session_id = session_ids[0];
+
+        let mut wire = String::with_capacity(500 * 32);
+        let mut expected = String::with_capacity(500 * 18);
+        for idx in 0..500_usize {
+            wire.push_str(&format!("%output %0 chunk_line_{idx:03}\\015\\012\n"));
+            expected.push_str(&format!("chunk_line_{idx:03}\r\n"));
+        }
+        send_unit_wire(&server_out_tx, wire.as_bytes())?;
+        send_unit_wire(&server_out_tx, b"%window-renamed @0 ready\n")?;
+
+        let list_cmd = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        assert!(list_cmd.starts_with("list-panes "));
+        send_unit_wire(
+            &server_out_tx,
+            b"%begin 2 6 1\n$0\twork\t@0\tready\t%0\t/workspace\t0\t\t\t100\tzsh\n%end 2 6 1\n",
+        )?;
+        assert!(
+            client_in_rx
+                .recv_timeout(Duration::from_millis(120))
+                .is_err(),
+            "coalesced 500-line burst must not schedule capture-pane resync"
+        );
+
+        let rx = backend
+            .output_rxs
+            .get(&session_id)
+            .ok_or_else(|| CoreError::backend("unit test", "missing output channel"))?;
+        let mut raw_chunks = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            raw_chunks.push(chunk);
+        }
+        assert!(
+            !raw_chunks.is_empty() && raw_chunks.len() <= 2,
+            "expected 500-line burst to coalesce into 1..=2 chunks, got {}",
+            raw_chunks.len()
+        );
+        for chunk in &raw_chunks {
+            assert!(chunk.len() <= MAX_COALESCED_WORKER_OUTPUT_BYTES);
+        }
+        let combined: Vec<u8> = raw_chunks.into_iter().flatten().collect();
+        assert_eq!(String::from_utf8_lossy(&combined), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn output_coalescer_splits_over_64kib_and_preserves_order_across_interleaved_panes()
+    -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            backend,
+            server_out_tx,
+            client_in_rx,
+            session_ids,
+            ..
+        } = setup_unit_backend_with_panes(2)?;
+        let session0 = session_ids[0];
+        let session1 = session_ids[1];
+
+        let mut wire = String::new();
+        let mut expected0 = Vec::new();
+        let mut expected1 = Vec::new();
+        let payload_len = 4096usize;
+        for block in 0..24_usize {
+            let fill0 = b'A' + (block % 26) as u8;
+            let fill1 = b'a' + (block % 26) as u8;
+            let chunk0 = vec![fill0; payload_len];
+            let chunk1 = vec![fill1; payload_len];
+            wire.push_str("%output %0 ");
+            wire.push_str(&String::from_utf8_lossy(&chunk0));
+            wire.push('\n');
+            wire.push_str("%output %1 ");
+            wire.push_str(&String::from_utf8_lossy(&chunk1));
+            wire.push('\n');
+            expected0.extend_from_slice(&chunk0);
+            expected1.extend_from_slice(&chunk1);
+        }
+        send_unit_wire(&server_out_tx, wire.as_bytes())?;
+        send_unit_wire(&server_out_tx, b"%window-renamed @0 split-done\n")?;
+
+        let list_cmd = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        assert!(list_cmd.starts_with("list-panes "));
+        send_unit_wire(
+            &server_out_tx,
+            concat!(
+                "%begin 3 20 1\n",
+                "$0\twork\t@0\tsplit-done\t%0\t/workspace\t0\t\t\t100\tzsh\n",
+                "$0\twork\t@1\tzsh\t%1\t/workspace\t0\t\t\t101\tzsh\n",
+                "%end 3 20 1\n",
+            )
+            .as_bytes(),
+        )?;
+        assert!(
+            client_in_rx
+                .recv_timeout(Duration::from_millis(120))
+                .is_err(),
+            "96 KiB interleaved burst must not schedule capture-pane resync"
+        );
+
+        for (sid, expected) in [(session0, expected0), (session1, expected1)] {
+            let rx = backend
+                .output_rxs
+                .get(&sid)
+                .ok_or_else(|| CoreError::backend("unit test", "missing output channel"))?;
+            let mut chunks = Vec::new();
+            while let Ok(chunk) = rx.try_recv() {
+                assert!(
+                    chunk.len() <= MAX_COALESCED_WORKER_OUTPUT_BYTES,
+                    "chunk exceeded 64 KiB cap: {}",
+                    chunk.len()
+                );
+                chunks.push(chunk);
+            }
+            assert!(
+                chunks.len() >= 2 && chunks.len() <= 4,
+                "expected 96 KiB burst to split into 2..=4 bounded chunks, got {}",
+                chunks.len()
+            );
+            let reassembled: Vec<u8> = chunks.into_iter().flatten().collect();
+            assert_eq!(reassembled, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_chunk_send_keys_coalesces_into_single_write_and_flush() -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            mut backend,
+            server_out_tx,
+            client_in_rx,
+            session_ids,
+            write_calls,
+            flush_calls,
+            ..
+        } = setup_unit_backend_with_panes(1)?;
+        let session_id = session_ids[0];
+
+        write_calls.store(0, Ordering::SeqCst);
+        flush_calls.store(0, Ordering::SeqCst);
+
+        let paste = vec![b'a'; 700];
+        backend.write_input(session_id, &paste)?;
+
+        for seq in 10..13_u64 {
+            let cmd = client_in_rx
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+            assert!(
+                cmd.starts_with("send-keys -t %0 -H "),
+                "expected send-keys -H command, got {cmd:?}"
+            );
+            send_unit_wire(
+                &server_out_tx,
+                format!("%begin 4 {seq} 1\n%end 4 {seq} 1\n").as_bytes(),
+            )?;
+        }
+        assert_eq!(
+            write_calls.load(Ordering::SeqCst),
+            1,
+            "expected 3 send-keys -H chunks to coalesce into 1 write_all call"
+        );
+        assert_eq!(
+            flush_calls.load(Ordering::SeqCst),
+            1,
+            "expected 3 send-keys -H chunks to coalesce into 1 flush call"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_command_cas_cap_rejects_257th_command_and_recovers_after_drain()
+    -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            mut backend,
+            server_out_tx,
+            client_in_rx,
+            session_ids,
+            gate,
+            ..
+        } = setup_unit_backend_with_panes(1)?;
+        let session_id = session_ids[0];
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        {
+            let mut guard = gate
+                .lock()
+                .map_err(|_| CoreError::backend("unit test", "gate mutex poisoned"))?;
+            *guard = Some((entered_tx, release_rx));
+        }
+
+        backend.write_input(session_id, b"hold")?;
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("wait for blocked write", err.to_string()))?;
+
+        for _ in 0..MAX_QUEUED_WORKER_COMMANDS {
+            backend.write_input(session_id, b"x")?;
+        }
+        let overflow = backend.write_input(session_id, b"overflow");
+        assert_eq!(
+            overflow,
+            Err(CoreError::backend(
+                "write remote tmux input",
+                format!(
+                    "remote host devbox command queue is full (cap {MAX_QUEUED_WORKER_COMMANDS})"
+                ),
+            ))
+        );
+
+        release_tx
+            .send(())
+            .map_err(|err| CoreError::backend("release write gate", err.to_string()))?;
+        for seq in 20..(20 + MAX_QUEUED_WORKER_COMMANDS as u64 + 1) {
+            let cmd = client_in_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|err| CoreError::backend("drain queued send-keys", err.to_string()))?;
+            assert!(cmd.starts_with("send-keys -t %0 -H "));
+            send_unit_wire(
+                &server_out_tx,
+                format!("%begin 5 {seq} 1\n%end 5 {seq} 1\n").as_bytes(),
+            )?;
+        }
+
+        backend.write_input(session_id, b"recovered")?;
+        let recovered_cmd = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("recv recovered send-keys", err.to_string()))?;
+        assert_eq!(
+            recovered_cmd,
+            "send-keys -t %0 -H 72 65 63 6f 76 65 72 65 64\n"
+        );
+        Ok(())
+    }
+}
