@@ -26,7 +26,7 @@ use owo_mux_core::{
 
 use crate::local_pty::{
     DEFAULT_COLORTERM, DEFAULT_TERM_PROGRAM, DEFAULT_UTF8_LANG, LocalPtySessionBackend,
-    SCRUBBED_PARENT_ENV_VARS,
+    default_scrubbed_env_vars,
 };
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos, sync_thread_qos_for_active};
 use crate::wakeup::WakeupSignal;
@@ -331,8 +331,8 @@ pub fn build_local_tmux_server_init_commands() -> Vec<String> {
 }
 
 /// Applies scrubbed parent env vars, UTF-8 locale fallback, terminal metadata, and `$HOME` cwd to a local `tmux` command.
-fn configure_local_tmux_command(command: &mut Command) {
-    for env_key in SCRUBBED_PARENT_ENV_VARS {
+fn configure_local_tmux_command(command: &mut Command, scrubbed_env_vars: &[String]) {
+    for env_key in scrubbed_env_vars {
         command.env_remove(env_key);
     }
     if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
@@ -412,6 +412,8 @@ pub struct LocalTmuxTransport {
     session_name: String,
     /// Pre-opened initial `-C` stream handed out on the first `connect()` call and cleaned up on `Drop`.
     initial_connection: Option<TmuxTransportConnection>,
+    /// Universal base + configured `[agents.*].scrub_env` parent environment variables removed from local `tmux` commands.
+    scrubbed_env_vars: Vec<String>,
 }
 
 impl LocalTmuxTransport {
@@ -434,6 +436,21 @@ impl LocalTmuxTransport {
         session_name: impl Into<String>,
         bootstrap_if_missing: bool,
     ) -> Result<(Self, bool), CoreError> {
+        Self::probe_and_connect_with_bootstrap_and_scrub_env(
+            socket_name,
+            session_name,
+            bootstrap_if_missing,
+            default_scrubbed_env_vars(),
+        )
+    }
+
+    /// Validates `socket_name`/`session_name`, probes local `tmux >= 3.2`, and connects while scrubbing `scrubbed_env_vars`.
+    pub fn probe_and_connect_with_bootstrap_and_scrub_env(
+        socket_name: impl Into<String>,
+        session_name: impl Into<String>,
+        bootstrap_if_missing: bool,
+        scrubbed_env_vars: Vec<String>,
+    ) -> Result<(Self, bool), CoreError> {
         let socket_name = socket_name.into();
         let session_name = session_name.into();
         let validation_config = LocalHostConfig {
@@ -449,6 +466,7 @@ impl LocalTmuxTransport {
             socket_name,
             session_name,
             initial_connection: None,
+            scrubbed_env_vars,
         };
         if !transport.has_existing_session()? {
             if !bootstrap_if_missing {
@@ -466,7 +484,7 @@ impl LocalTmuxTransport {
         let exact_target = format!("={}", self.session_name);
         let mut check_cmd = Command::new(&self.tmux_binary);
         check_cmd.args(["-L", &self.socket_name, "has-session", "-t", &exact_target]);
-        configure_local_tmux_command(&mut check_cmd);
+        configure_local_tmux_command(&mut check_cmd, &self.scrubbed_env_vars);
         let output = run_command_output_with_timeout(
             &mut check_cmd,
             &format!("check local tmux session ({})", self.socket_name),
@@ -520,7 +538,7 @@ impl LocalTmuxTransport {
             "-s",
             &self.session_name,
         ]);
-        configure_local_tmux_command(&mut start_cmd);
+        configure_local_tmux_command(&mut start_cmd, &self.scrubbed_env_vars);
         let output = run_command_output_with_timeout(
             &mut start_cmd,
             &format!("start local tmux server ({})", self.socket_name),
@@ -563,7 +581,7 @@ impl LocalTmuxTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        configure_local_tmux_command(&mut command);
+        configure_local_tmux_command(&mut command, &self.scrubbed_env_vars);
 
         let child = command.spawn().map_err(|err| {
             CoreError::backend(
@@ -1051,7 +1069,7 @@ impl RemoteTmuxSessionBackend {
 
     /// Creates a dedicated persistent local `tmux -C` backend (`owo-mux-local`, zero SSH).
     pub fn new_local(local_config: &LocalHostConfig) -> Result<Self, CoreError> {
-        Self::new_local_inner(local_config, None, true)
+        Self::new_local_inner(local_config, None, true, default_scrubbed_env_vars())
     }
 
     /// Creates a dedicated persistent local `tmux -C` backend wired to `wakeup_signal`, deferring
@@ -1061,7 +1079,12 @@ impl RemoteTmuxSessionBackend {
         wakeup_signal: WakeupSignal,
         bootstrap_if_missing: bool,
     ) -> Result<Self, CoreError> {
-        Self::new_local_inner(local_config, Some(wakeup_signal), bootstrap_if_missing)
+        Self::new_local_inner(
+            local_config,
+            Some(wakeup_signal),
+            bootstrap_if_missing,
+            default_scrubbed_env_vars(),
+        )
     }
 
     /// Probes local `tmux >= 3.2`, connects the isolated local server, and launches the local `tmux` worker.
@@ -1069,13 +1092,15 @@ impl RemoteTmuxSessionBackend {
         local_config: &LocalHostConfig,
         wakeup_signal: Option<WakeupSignal>,
         bootstrap_if_missing: bool,
+        scrubbed_env_vars: Vec<String>,
     ) -> Result<Self, CoreError> {
         let carrier = build_local_tmux_carrier(local_config)?;
         let (transport, connected_to_session) =
-            LocalTmuxTransport::probe_and_connect_with_bootstrap(
+            LocalTmuxTransport::probe_and_connect_with_bootstrap_and_scrub_env(
                 &local_config.tmux_socket,
                 &local_config.tmux_session,
                 bootstrap_if_missing,
+                scrubbed_env_vars,
             )?;
         Self::with_transport_options_wakeup_and_idle(
             carrier,
@@ -3347,17 +3372,22 @@ pub enum LocalSessionBackend {
 impl LocalSessionBackend {
     /// Constructs the local backend from `config`, logging a warning and falling back to `Pty` if local `tmux` is unavailable.
     pub fn from_config(config: &LocalHostConfig) -> Self {
-        Self::from_config_inner(config, None, true)
+        Self::from_config_inner(config, None, true, default_scrubbed_env_vars())
     }
 
-    /// Constructs the local backend from `config` wired to `wakeup_signal`, deferring creation of
-    /// an empty `owo-mux-local` `tmux` session when `bootstrap_if_missing` is `false`.
-    pub fn from_config_with_wakeup_and_bootstrap(
+    /// Constructs the local backend from `config` wired to `wakeup_signal` and an explicit parent env scrub list.
+    pub fn from_config_with_wakeup_bootstrap_and_scrub_env(
         config: &LocalHostConfig,
         wakeup_signal: WakeupSignal,
         bootstrap_if_missing: bool,
+        scrubbed_env_vars: Vec<String>,
     ) -> Self {
-        Self::from_config_inner(config, Some(wakeup_signal), bootstrap_if_missing)
+        Self::from_config_inner(
+            config,
+            Some(wakeup_signal),
+            bootstrap_if_missing,
+            scrubbed_env_vars,
+        )
     }
 
     /// Resolves persistent local `tmux -C` when configured and available, falling back to ephemeral local PTY otherwise.
@@ -3365,17 +3395,19 @@ impl LocalSessionBackend {
         config: &LocalHostConfig,
         wakeup_signal: Option<WakeupSignal>,
         bootstrap_if_missing: bool,
+        scrubbed_env_vars: Vec<String>,
     ) -> Self {
         if !config.persistent_tmux {
-            return Self::Pty(match wakeup_signal {
-                Some(signal) => LocalPtySessionBackend::with_wakeup_signal(signal),
-                None => LocalPtySessionBackend::new(),
-            });
+            return Self::Pty(LocalPtySessionBackend::with_wakeup_and_scrub_env(
+                wakeup_signal,
+                scrubbed_env_vars,
+            ));
         }
         let tmux_result = RemoteTmuxSessionBackend::new_local_inner(
             config,
             wakeup_signal.clone(),
             bootstrap_if_missing,
+            scrubbed_env_vars.clone(),
         );
         match tmux_result {
             Ok(backend) => Self::Tmux(backend),
@@ -3383,10 +3415,10 @@ impl LocalSessionBackend {
                 eprintln!(
                     "owo-mux persistent local tmux unavailable ({err}); falling back to ephemeral local PTY"
                 );
-                Self::Pty(match wakeup_signal {
-                    Some(signal) => LocalPtySessionBackend::with_wakeup_signal(signal),
-                    None => LocalPtySessionBackend::new(),
-                })
+                Self::Pty(LocalPtySessionBackend::with_wakeup_and_scrub_env(
+                    wakeup_signal,
+                    scrubbed_env_vars,
+                ))
             }
         }
     }

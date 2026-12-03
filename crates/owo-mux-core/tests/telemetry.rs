@@ -672,3 +672,39 @@ fn runtime_re_dirties_on_idle_to_active_transition_clears_on_error_and_rejects_u
 
     Ok(())
 }
+
+#[test]
+fn runtime_footer_telemetry_uses_configured_agent_profile_keywords() -> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let registry = owo_mux_core::AgentRegistry::parse_toml(
+        r#"
+[agents.mybot]
+command = "mybot"
+telemetry_keywords = ["mybot-status"]
+"#,
+    )?;
+    runtime.set_extra_telemetry_keywords(registry.all_telemetry_keywords());
+    let session_id = runtime.spawn_local_session("mybot".into(), None)?;
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"mybot-status | 37% used | 2 agents\r\n".to_vec(),
+    )?;
+    assert!(runtime.pump_events_at(1_000)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.telemetry),
+        Some(SessionTelemetry {
+            context_used_percent: Some(37),
+            active_subagents: Some(2),
+        })
+    );
+    Ok(())
+}

@@ -4337,3 +4337,138 @@ fn ctl_custom_asset_commands_round_trip_over_unix_control_socket()
 
     Ok(())
 }
+
+#[test]
+fn ctl_dispatch_and_launcher_support_custom_agent_profiles_and_neutral_usage() -> TestResult {
+    let usage = cli_usage_text();
+    assert!(!usage.contains("agy|claude|codex"));
+    assert!(usage.contains("--agent <profile|cmd>"));
+
+    let dir = ShortTempDir::new("custom-agent-dispatch")?;
+    let socket_path = dir.path().join("control.sock");
+    let sock_str = socket_path.to_string_lossy().into_owned();
+
+    let mut server = SimControlServer::new_with_local_session()?;
+    let registry = owo_mux_core::AgentRegistry::parse_toml(
+        r#"
+[agents.mybot]
+command = "/usr/local/bin/mybot-cli"
+prompt_args = ["--task", "{prompt}"]
+scrub_env = ["MYBOT_SESSION"]
+telemetry_keywords = ["mybot"]
+"#,
+    )?;
+    server.set_agent_registry(registry);
+    let repo = RepoSlug::parse("owo-workshop/owo-mux")?;
+    let make_ticket = |number: u64, title: &str| TicketRecord {
+        id: repo.ticket_id(number),
+        repository: repo.clone(),
+        number,
+        title: title.into(),
+        url: format!("https://github.com/{repo}/issues/{number}"),
+        body: String::new(),
+        labels: Vec::new(),
+        assignees: Vec::new(),
+        is_open: true,
+        parent_number: None,
+        sub_issue_total: 0,
+        sub_issue_completed: 0,
+        open_blocker_count: 0,
+        blocked_by_numbers: Vec::new(),
+        updated_at: None,
+        author: None,
+        comment_count: 0,
+    };
+    server.set_tickets(vec![
+        make_ticket(155, "Agent-agnostic profiles"),
+        make_ticket(156, "Launcher custom profile"),
+    ]);
+
+    let sim = Arc::new(Mutex::new(server));
+    let _listener = spawn_sim_listener(socket_path, McpPolicy::default(), Arc::clone(&sim))?;
+
+    let (dispatch_code, dispatch_json) = run_ctl_cli_command(&[
+        "ctl",
+        "tickets",
+        "dispatch",
+        "owo-workshop/owo-mux#155",
+        "--agent",
+        "mybot",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(dispatch_code, Some(0));
+    let dispatch_sid = SessionId::new(
+        dispatch_json
+            .get("session_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing dispatch session_id")?,
+    );
+    {
+        let guard = sim.lock().map_err(|_| "sim lock poisoned")?;
+        let cfg = guard
+            .runtime()
+            .session_backend()
+            .spawn_config(dispatch_sid)
+            .ok_or("missing spawn_config for dispatched mybot session")?;
+        assert_eq!(cfg.program.as_deref(), Some("/usr/local/bin/mybot-cli"));
+        assert_eq!(cfg.args.len(), 2);
+        assert_eq!(cfg.args[0], "--task");
+        assert!(cfg.args[1].contains("Agent-agnostic profiles"));
+    }
+
+    let (open_code, open_json) = run_ctl_cli_command(&[
+        "ctl",
+        "tickets",
+        "launcher",
+        "open",
+        "owo-workshop/owo-mux#156",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(open_code, Some(0));
+    assert_eq!(
+        open_json.get("agent").and_then(JsonValue::as_str),
+        Some("zsh")
+    );
+
+    let (sel_code, sel_json) = run_ctl_cli_command(&[
+        "ctl",
+        "tickets",
+        "launcher",
+        "select-agent",
+        "mybot",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(sel_code, Some(0));
+    assert_eq!(
+        sel_json.get("agent").and_then(JsonValue::as_str),
+        Some("mybot")
+    );
+
+    let (confirm_code, confirm_json) = run_ctl_cli_command(&[
+        "ctl", "tickets", "launcher", "confirm", "--socket", &sock_str,
+    ])?;
+    assert_eq!(confirm_code, Some(0));
+    let confirm_sid = SessionId::new(
+        confirm_json
+            .get("session_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing launcher confirm session_id")?,
+    );
+    {
+        let guard = sim.lock().map_err(|_| "sim lock poisoned")?;
+        let cfg = guard
+            .runtime()
+            .session_backend()
+            .spawn_config(confirm_sid)
+            .ok_or("missing spawn_config for launcher mybot session")?;
+        assert_eq!(cfg.program.as_deref(), Some("/usr/local/bin/mybot-cli"));
+        assert_eq!(cfg.args.len(), 2);
+        assert_eq!(cfg.args[0], "--task");
+        assert!(cfg.args[1].contains("Launcher custom profile"));
+    }
+
+    Ok(())
+}

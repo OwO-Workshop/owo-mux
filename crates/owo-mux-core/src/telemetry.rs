@@ -24,6 +24,10 @@ const STATUSLINE_KEYWORDS: &[&str] = &[
     "codex",
     "agy",
     "antigravity",
+    "opencode",
+    "goose",
+    "crush",
+    "aider",
     "openai",
     "opus",
     "sonnet",
@@ -38,6 +42,13 @@ const STATUSLINE_KEYWORDS: &[&str] = &[
     "shortcuts",
 ];
 
+/// Returns `true` when `keyword` (ASCII case-insensitive) is already covered by built-in `STATUSLINE_KEYWORDS`.
+pub fn is_builtin_statusline_keyword(keyword: &str) -> bool {
+    STATUSLINE_KEYWORDS
+        .iter()
+        .any(|builtin| builtin.eq_ignore_ascii_case(keyword))
+}
+
 /// Combined Layer 2 footer scan output extracted from a single `tail_visible_lines(8)` pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FooterScanResult {
@@ -49,17 +60,35 @@ pub struct FooterScanResult {
 
 /// Parses live context % and active subagent count from the bottom visible terminal rows.
 ///
-/// Delegates to `parse_footer_telemetry_and_agent` so telemetry and Signal 3 agent detection share one pass (`RULE-027`).
+/// Delegates to `parse_footer_telemetry_and_agent_with_keywords` so telemetry and Signal 3 agent detection share one pass (`RULE-027`).
 pub fn parse_footer_telemetry(lines: &[String]) -> SessionTelemetry {
-    parse_footer_telemetry_and_agent(lines).telemetry
+    parse_footer_telemetry_and_agent_with_keywords(lines, &[]).telemetry
+}
+
+/// Parses live context % and active subagent count from the bottom visible terminal rows,
+/// merging extra `AgentProfile::telemetry_keywords` alongside built-in `STATUSLINE_KEYWORDS` (`RULE-027`).
+pub fn parse_footer_telemetry_with_keywords(
+    lines: &[String],
+    extra_keywords: &[String],
+) -> SessionTelemetry {
+    parse_footer_telemetry_and_agent_with_keywords(lines, extra_keywords).telemetry
 }
 
 /// Parses live context %, active subagent count, and Signal 3 coding-agent hints from the bottom visible terminal rows.
+pub fn parse_footer_telemetry_and_agent(lines: &[String]) -> FooterScanResult {
+    parse_footer_telemetry_and_agent_with_keywords(lines, &[])
+}
+
+/// Parses live context %, active subagent count, and Signal 3 coding-agent hints from the bottom visible terminal rows,
+/// accepting extra configured `[agents.*]` `telemetry_keywords`.
 ///
 /// Scans bottom-up so the lowest (most recent) matching footer row wins independently for
 /// `context_used_percent`, `active_subagents`, and `detected_agent`, piggybacking agent detection
 /// strictly on `is_statusline_row` lines so `cat`ing docs never triggers false positives.
-pub fn parse_footer_telemetry_and_agent(lines: &[String]) -> FooterScanResult {
+pub fn parse_footer_telemetry_and_agent_with_keywords(
+    lines: &[String],
+    extra_keywords: &[String],
+) -> FooterScanResult {
     let mut result = FooterScanResult::default();
 
     for line in lines.iter().rev() {
@@ -68,7 +97,7 @@ pub fn parse_footer_telemetry_and_agent(lines: &[String]) -> FooterScanResult {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        let statusline_row = is_statusline_row(&lower);
+        let statusline_row = is_statusline_row(&lower, extra_keywords);
         if result.telemetry.context_used_percent.is_none() {
             result.telemetry.context_used_percent =
                 parse_context_used_percent_line(&lower, statusline_row);
@@ -209,8 +238,8 @@ fn parse_percent_suffix_line(lower: &str, statusline_row: bool) -> Option<u8> {
     None
 }
 
-/// Returns `true` when `lower` carries TUI box/chrome delimiters or agent statusline keywords alongside separators.
-fn is_statusline_row(lower: &str) -> bool {
+/// Returns `true` when `lower` carries TUI box/chrome delimiters or built-in/configured agent statusline keywords alongside separators.
+fn is_statusline_row(lower: &str, extra_keywords: &[String]) -> bool {
     if lower.contains('│')
         || lower.contains('·')
         || lower.contains('─')
@@ -219,10 +248,26 @@ fn is_statusline_row(lower: &str) -> bool {
     {
         return true;
     }
-    (lower.contains('•') || lower.contains(" | "))
-        && STATUSLINE_KEYWORDS
-            .iter()
-            .any(|keyword| contains_word(lower, keyword))
+    if !(lower.contains('•') || lower.contains(" | ")) {
+        return false;
+    }
+    if STATUSLINE_KEYWORDS
+        .iter()
+        .any(|keyword| contains_word(lower, keyword))
+    {
+        return true;
+    }
+    extra_keywords.iter().any(|keyword| {
+        let trimmed = keyword.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            contains_word(lower, &trimmed.to_ascii_lowercase())
+        } else {
+            contains_word(lower, trimmed)
+        }
+    })
 }
 
 /// Extracts active subagent count (`u16`) from a lowercased terminal footer line.
@@ -473,6 +518,9 @@ fn next_ascii_word(input: &str) -> Option<&str> {
 
 /// Returns `true` when `keyword` appears in `haystack` bounded on the left (and on the right unless hyphen-terminated).
 fn contains_word(haystack: &str, keyword: &str) -> bool {
+    if keyword.is_empty() {
+        return false;
+    }
     let bytes = haystack.as_bytes();
     let mut search_from = 0usize;
     while let Some(offset) = haystack[search_from..].find(keyword) {

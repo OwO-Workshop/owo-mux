@@ -1,6 +1,7 @@
 //! Pure-Rust domain model, state machine, and port traits for OwO Mux.
 
 mod agent_detect;
+mod agents;
 mod ambient;
 mod artifact_discovery;
 mod artifacts;
@@ -36,6 +37,11 @@ mod tmux_control;
 pub use agent_detect::{
     AGENT_BUDDY_FRAME_COUNT, CommandClassification, DetectedAgentKind, INTERACTIVE_SHELL_COMMANDS,
     SessionAgentDetector, classify_foreground_command, classify_title, is_idle_shell_command,
+};
+pub use agents::{
+    AgentProfile, AgentRegistry, BASE_SCRUBBED_PARENT_ENV_VARS, BUILTIN_AGENT_IDS,
+    DEFAULT_AGENT_FALLBACK, PROMPT_PLACEHOLDER, is_valid_agent_id, is_valid_env_var_name,
+    resolve_default_agent,
 };
 pub use ambient::{
     AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AMBIENT_PHASE_SPEED,
@@ -257,7 +263,8 @@ pub use system_metrics::{
 };
 pub use telemetry::{
     FOOTER_TELEMETRY_TAIL_ROWS, FooterScanResult, TELEMETRY_POLL_INTERVAL_MS,
-    parse_footer_telemetry, parse_footer_telemetry_and_agent,
+    is_builtin_statusline_keyword, parse_footer_telemetry, parse_footer_telemetry_and_agent,
+    parse_footer_telemetry_and_agent_with_keywords, parse_footer_telemetry_with_keywords,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use terminal::SimTerminalBackend;
@@ -292,7 +299,8 @@ pub use tickets::{
     is_valid_agent_command, match_configured_repo_for_dir, merge_repo_ticket_records,
     merge_watched_repos, next_relative_age_boundary_ms, parse_github_remote_url,
     parse_runbook_rollout_checklist, parse_runbook_step_label, parse_tickets_config,
-    plan_worktree_dispatch, plan_worktree_dispatch_with_skip_permissions, project_kanban_columns,
+    plan_worktree_dispatch, plan_worktree_dispatch_with_registry,
+    plan_worktree_dispatch_with_skip_permissions, project_kanban_columns,
     project_runbook_progress_popover, project_ticket_status_bar, project_tickets_status_bar,
     relative_sync_age_bucket, resolve_active_session_repo, resolve_open_blocker_numbers,
     should_auto_refresh_visible_tickets, slugify_issue_title, tickets_next_deadline_ms,

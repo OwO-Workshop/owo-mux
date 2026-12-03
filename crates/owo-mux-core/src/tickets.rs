@@ -6,16 +6,19 @@ use std::pin::Pin;
 #[cfg(any(test, feature = "sim"))]
 use std::sync::Mutex;
 
+use crate::agents::{AgentRegistry, DEFAULT_AGENT_FALLBACK};
 use crate::controller::CockpitController;
 use crate::domain::{HostId, Session, SessionId, SessionStatus, Ticket, TicketId, TicketState};
 use crate::error::CoreError;
 use crate::selection::is_safe_openable_url;
 
+pub use crate::agents::is_valid_agent_command;
+
 /// Default Host alias used by the 1-click worktree Dispatch launcher when config omits one.
 pub const DEFAULT_DISPATCH_HOST: &str = "local";
 
-/// Default coding agent CLI launched by 1-click worktree Dispatch when config omits one.
-pub const DEFAULT_DISPATCH_AGENT: &str = "agy";
+/// Neutral default coding agent fallback used by worktree Dispatch when config omits `[dispatch].default_agent`.
+pub const DEFAULT_DISPATCH_AGENT: &str = DEFAULT_AGENT_FALLBACK;
 
 /// Config path relative to the user's home directory (`~/.config/owo/mux.toml`).
 pub const CONFIG_RELATIVE_PATH: &str = ".config/owo/mux.toml";
@@ -583,14 +586,6 @@ fn is_valid_host_alias(host: &str) -> bool {
             .all(|byte| !byte.is_ascii_whitespace() && !byte.is_ascii_control())
 }
 
-/// Returns `true` for a single non-empty executable name or path without whitespace or control bytes.
-pub fn is_valid_agent_command(command: &str) -> bool {
-    !command.is_empty()
-        && command
-            .bytes()
-            .all(|byte| !byte.is_ascii_whitespace() && !byte.is_ascii_control())
-}
-
 /// Rich Ticket metadata returned by a `TicketSource` adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketRecord {
@@ -1129,13 +1124,29 @@ pub fn extract_fallback_parent(body: &str) -> Option<u64> {
     None
 }
 
-/// Parsed `~/.config/owo/mux.toml` settings for watched repositories and Dispatch defaults.
+/// Parsed `~/.config/owo/mux.toml` settings for watched repositories, Dispatch defaults, and `[agents.*]` profiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketsConfig {
+    /// Deduplicated GitHub repositories pinned under `[tickets].watched_repos`.
     pub watched_repos: Vec<RepoSlug>,
+    /// Default target Host alias from `[dispatch].default_host`.
     pub default_host: HostId,
+    /// Configured `[dispatch].default_agent` or neutral `DEFAULT_DISPATCH_AGENT` fallback (`"zsh"`).
     pub default_agent: String,
+    /// Mapping of normalized `RepoSlug` to checkout root path from `[repos]`.
     pub repo_paths: BTreeMap<RepoSlug, String>,
+    /// Declarative built-in and user-configured `[agents.*]` dispatch profiles.
+    pub agents: AgentRegistry,
+    /// `true` when `default_agent` was explicitly configured in `mux.toml`.
+    default_agent_configured: bool,
+}
+
+impl TicketsConfig {
+    /// Returns the explicitly configured `[dispatch].default_agent` from `mux.toml`, or `None` when omitted.
+    pub fn configured_default_agent(&self) -> Option<&str> {
+        self.default_agent_configured
+            .then_some(self.default_agent.as_str())
+    }
 }
 
 impl Default for TicketsConfig {
@@ -1145,6 +1156,8 @@ impl Default for TicketsConfig {
             default_host: HostId::new(DEFAULT_DISPATCH_HOST),
             default_agent: DEFAULT_DISPATCH_AGENT.to_string(),
             repo_paths: BTreeMap::new(),
+            agents: AgentRegistry::builtin(),
+            default_agent_configured: false,
         }
     }
 }
@@ -1250,6 +1263,8 @@ pub fn parse_tickets_config(toml_source: &str) -> Result<TicketsConfig, CoreErro
         line_index += 1;
     }
 
+    config.agents = AgentRegistry::parse_toml(toml_source)?;
+
     Ok(config)
 }
 
@@ -1312,6 +1327,7 @@ fn apply_config_entry(
                 });
             }
             config.default_agent = trimmed.to_string();
+            config.default_agent_configured = true;
         }
         ("repos", repo_key) => {
             let slug = RepoSlug::parse(repo_key).map_err(|_| CoreError::InvalidConfig {
@@ -1380,7 +1396,7 @@ fn find_unquoted_byte(input: &str, target: u8) -> Option<usize> {
 }
 
 /// Returns the prefix of `line` before the first unquoted `#` TOML comment marker.
-fn strip_toml_comment(line: &str) -> &str {
+pub(crate) fn strip_toml_comment(line: &str) -> &str {
     match find_unquoted_byte(line, b'#') {
         Some(comment_index) => &line[..comment_index],
         None => line,
@@ -1388,13 +1404,13 @@ fn strip_toml_comment(line: &str) -> &str {
 }
 
 /// Splits `line` at its first unquoted `=` into trimmed `(key, value)`.
-fn split_toml_key_value(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_toml_key_value(line: &str) -> Option<(&str, &str)> {
     let equals_index = find_unquoted_byte(line, b'=')?;
     Some((line[..equals_index].trim(), line[equals_index + 1..].trim()))
 }
 
 /// Parses a bare or quoted TOML key before `=`, returning `CoreError::InvalidConfig` on invalid syntax.
-fn parse_toml_key(raw: &str, line_number: usize) -> Result<String, CoreError> {
+pub(crate) fn parse_toml_key(raw: &str, line_number: usize) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CoreError::InvalidConfig {
@@ -1418,7 +1434,7 @@ fn parse_toml_key(raw: &str, line_number: usize) -> Result<String, CoreError> {
 }
 
 /// Returns `true` once `[` / `]` brackets outside quotes return to depth 0, supporting multi-line TOML arrays.
-fn array_brackets_balanced(value: &str) -> bool {
+pub(crate) fn array_brackets_balanced(value: &str) -> bool {
     let mut depth: usize = 0;
     let mut in_double_quotes = false;
     let mut in_single_quotes = false;
@@ -1464,7 +1480,7 @@ fn array_brackets_balanced(value: &str) -> bool {
 }
 
 /// Parses a comma-separated TOML string array `["a", "b"]` into a `Vec<String>`.
-fn parse_toml_string_array(
+pub(crate) fn parse_toml_string_array(
     raw: &str,
     key: &str,
     line_number: usize,
@@ -1500,7 +1516,11 @@ fn parse_toml_string_array(
 }
 
 /// Parses a single TOML quoted string value, rejecting unexpected trailing tokens.
-fn parse_toml_string(raw: &str, key: &str, line_number: usize) -> Result<String, CoreError> {
+pub(crate) fn parse_toml_string(
+    raw: &str,
+    key: &str,
+    line_number: usize,
+) -> Result<String, CoreError> {
     let (parsed, rest) = consume_toml_string(raw.trim(), key, line_number)?;
     if !rest.trim().is_empty() {
         return Err(CoreError::InvalidConfig {
@@ -1820,6 +1840,8 @@ pub struct DispatchPlan {
     pub worktree_path: String,
     pub branch_name: String,
     pub host_id: HostId,
+    /// Originating `[agents.*]` profile ID or requested command selector preserved for spawn-time flag resolution.
+    pub agent_profile: String,
     pub agent_command: String,
     pub agent_args: Vec<String>,
     pub session_title: String,
@@ -1852,46 +1874,28 @@ pub fn slugify_issue_title(title: &str) -> String {
     }
 }
 
-/// Extracts the trailing executable file name from `agent_command` (`RULE-027`).
-fn agent_binary_name(agent_command: &str) -> &str {
-    let trimmed = agent_command.trim();
-    Path::new(trimmed)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(trimmed)
-}
-
-/// Returns the opt-in skip-permissions CLI flag for a supported coding agent binary (`agy`, `claude`, or `codex`).
+/// Returns the opt-in skip-permissions CLI flag for a built-in coding agent profile (`RULE-027`).
 pub fn agent_skip_permissions_flag(agent_command: &str) -> Option<&'static str> {
-    match agent_binary_name(agent_command) {
-        "agy" | "claude" => Some("--dangerously-skip-permissions"),
-        "codex" => Some("--dangerously-bypass-approvals-and-sandbox"),
-        _ => None,
-    }
+    AgentRegistry::builtin_ref().skip_permissions_flag(agent_command)
 }
 
 /// Prepends the coding agent's skip-permissions flag onto `args` when `dangerously_skip_permissions` is enabled,
 /// leaving `args` unchanged when disabled, unsupported, or when the flag is already present (`RULE-027`).
 pub fn apply_skip_permissions_flag(
     agent_command: &str,
-    mut args: Vec<String>,
+    args: Vec<String>,
     dangerously_skip_permissions: bool,
 ) -> Vec<String> {
-    if !dangerously_skip_permissions {
-        return args;
-    }
-    let Some(flag) = agent_skip_permissions_flag(agent_command) else {
-        return args;
-    };
-    if !args.iter().any(|existing| existing == flag) {
-        args.insert(0, flag.to_string());
-    }
-    args
+    AgentRegistry::builtin_ref().apply_skip_permissions_flag(
+        agent_command,
+        args,
+        dangerously_skip_permissions,
+    )
 }
 
 /// Builds the unmodified native CLI arguments for launching an interactive agent seeded with `initial_prompt`.
 pub fn build_agent_invocation(agent_command: &str, initial_prompt: &str) -> Vec<String> {
-    build_agent_invocation_with_options(agent_command, initial_prompt, false)
+    AgentRegistry::builtin_ref().build_invocation(agent_command, initial_prompt)
 }
 
 /// Builds native CLI arguments for launching an interactive agent seeded with `initial_prompt`,
@@ -1901,12 +1905,11 @@ pub fn build_agent_invocation_with_options(
     initial_prompt: &str,
     dangerously_skip_permissions: bool,
 ) -> Vec<String> {
-    let base_args = match agent_binary_name(agent_command) {
-        "agy" => vec!["-i".to_string(), initial_prompt.to_string()],
-        "zsh" | "bash" | "sh" | "fish" => Vec::new(),
-        _ => vec![initial_prompt.to_string()],
-    };
-    apply_skip_permissions_flag(agent_command, base_args, dangerously_skip_permissions)
+    AgentRegistry::builtin_ref().build_invocation_with_options(
+        agent_command,
+        initial_prompt,
+        dangerously_skip_permissions,
+    )
 }
 
 /// Replaces control characters with spaces and collapses consecutive whitespace into a single space for single-line prompts (`RULE-027`).
@@ -2560,15 +2563,29 @@ pub fn project_ticket_status_bar(
 }
 
 /// Validates `request` and computes the worktree path (`../<repo>-wt/issue-<n>`), branch (`owo/<n>-<slug>`),
-/// and native CLI launch invocation with skip-permissions disabled.
+/// and native CLI launch invocation with skip-permissions disabled using the built-in `AgentRegistry`.
 pub fn plan_worktree_dispatch(request: &DispatchRequest) -> Result<DispatchPlan, CoreError> {
-    plan_worktree_dispatch_with_skip_permissions(request, false)
+    plan_worktree_dispatch_with_registry(request, AgentRegistry::builtin_ref(), false)
 }
 
 /// Validates `request` and computes the worktree path (`../<repo>-wt/issue-<n>`), branch (`owo/<n>-<slug>`),
 /// and native CLI launch invocation, optionally applying the global skip-permissions flag (`RULE-027`).
 pub fn plan_worktree_dispatch_with_skip_permissions(
     request: &DispatchRequest,
+    dangerously_skip_permissions: bool,
+) -> Result<DispatchPlan, CoreError> {
+    plan_worktree_dispatch_with_registry(
+        request,
+        AgentRegistry::builtin_ref(),
+        dangerously_skip_permissions,
+    )
+}
+
+/// Validates `request` and computes the worktree path (`../<repo>-wt/issue-<n>`), branch (`owo/<n>-<slug>`),
+/// and native CLI launch invocation resolved through `registry` (`RULE-027`).
+pub fn plan_worktree_dispatch_with_registry(
+    request: &DispatchRequest,
+    registry: &AgentRegistry,
     dangerously_skip_permissions: bool,
 ) -> Result<DispatchPlan, CoreError> {
     let trimmed_root = request.repo_root.trim().trim_end_matches('/');
@@ -2631,7 +2648,8 @@ pub fn plan_worktree_dispatch_with_skip_permissions(
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
     let initial_prompt = format!("Work on {} — {single_line_title}", request.ticket.url);
-    let agent_args = build_agent_invocation_with_options(
+    let resolved_command = registry.resolve_command(trimmed_agent);
+    let agent_args = registry.build_invocation_with_options(
         trimmed_agent,
         &initial_prompt,
         dangerously_skip_permissions,
@@ -2650,7 +2668,8 @@ pub fn plan_worktree_dispatch_with_skip_permissions(
         worktree_path: worktree_path.to_string_lossy().into_owned(),
         branch_name,
         host_id: HostId::new(trimmed_host),
-        agent_command: trimmed_agent.to_string(),
+        agent_profile: trimmed_agent.to_string(),
+        agent_command: resolved_command,
         agent_args,
         session_title,
         buddy_note,

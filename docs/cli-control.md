@@ -404,10 +404,10 @@ owo-mux ctl tickets list [--state <frontier|active|blocked|closed>] [--repo <own
 owo-mux ctl tickets filter (all | current-repo | frontier | active | blocked)
 owo-mux ctl tickets refresh
 owo-mux ctl tickets focus <ticket_id> [--no-activate]
-owo-mux ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
+owo-mux ctl tickets dispatch <ticket_id> [--host <id>] [--agent <profile|cmd>]
 owo-mux ctl tickets launcher open <ticket_id>
 owo-mux ctl tickets launcher select-host <id>
-owo-mux ctl tickets launcher select-agent <agent>
+owo-mux ctl tickets launcher select-agent <profile|cmd>
 owo-mux ctl tickets launcher confirm
 owo-mux ctl tickets launcher cancel
 ```

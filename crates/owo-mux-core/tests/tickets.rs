@@ -350,11 +350,20 @@ fn worktree_dispatch_planner_builds_paths_branches_and_validates_fields() -> Res
     let repo = RepoSlug::parse("owo-workshop/owo-mux")?;
     let ticket = sample_ticket(&repo, 15, "Build: Right-hand Tickets Panel");
 
-    let plan = plan_worktree_dispatch(&DispatchRequest {
+    let default_plan = plan_worktree_dispatch(&DispatchRequest {
         ticket: ticket.clone(),
         repo_root: "/workspace/owo-mux".into(),
         host_id: HostId::new(DEFAULT_DISPATCH_HOST),
         agent_command: DEFAULT_DISPATCH_AGENT.into(),
+    })?;
+    assert_eq!(default_plan.agent_command, "zsh");
+    assert!(default_plan.agent_args.is_empty());
+
+    let plan = plan_worktree_dispatch(&DispatchRequest {
+        ticket: ticket.clone(),
+        repo_root: "/workspace/owo-mux".into(),
+        host_id: HostId::new(DEFAULT_DISPATCH_HOST),
+        agent_command: "agy".into(),
     })?;
 
     assert_eq!(plan.worktree_parent_dir, "/workspace/owo-mux-wt");

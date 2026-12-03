@@ -28,7 +28,8 @@ use crate::state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector, status_for_exit_code,
 };
 use crate::telemetry::{
-    FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, parse_footer_telemetry_and_agent,
+    FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, is_builtin_statusline_keyword,
+    parse_footer_telemetry_and_agent_with_keywords,
 };
 use crate::terminal::{
     MAX_OSC52_CLIPBOARD_BYTES, ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent,
@@ -113,6 +114,7 @@ where
     agent_enter_grace_until_ms: HashMap<SessionId, u64>,
     osc_telemetry: HashMap<SessionId, SessionTelemetry>,
     footer_telemetry: HashMap<SessionId, SessionTelemetry>,
+    extra_telemetry_keywords: Vec<String>,
     telemetry_dirty_sessions: HashSet<SessionId>,
     artifact_scanners: HashMap<SessionId, ArtifactStreamScanner>,
     discovered_artifacts: HashMap<SessionId, SessionArtifacts>,
@@ -163,6 +165,7 @@ where
             agent_enter_grace_until_ms: HashMap::new(),
             osc_telemetry: HashMap::new(),
             footer_telemetry: HashMap::new(),
+            extra_telemetry_keywords: Vec::new(),
             telemetry_dirty_sessions: HashSet::new(),
             artifact_scanners: HashMap::new(),
             discovered_artifacts: HashMap::new(),
@@ -2179,6 +2182,24 @@ where
         self.sync_session_detected_agent(session_id, detected)
     }
 
+    /// Replaces extra lowercased statusline footer keywords sourced from configured `[agents.*]` profiles,
+    /// filtering out empty entries and keywords already covered by built-in `STATUSLINE_KEYWORDS` so default
+    /// setups perform zero duplicate scans on the 500 ms hot path.
+    pub fn set_extra_telemetry_keywords(&mut self, keywords: Vec<String>) {
+        let mut filtered = Vec::new();
+        for raw in keywords {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || is_builtin_statusline_keyword(trimmed) {
+                continue;
+            }
+            let lowered = trimmed.to_ascii_lowercase();
+            if !filtered.contains(&lowered) {
+                filtered.push(lowered);
+            }
+        }
+        self.extra_telemetry_keywords = filtered;
+    }
+
     /// Scans the bottom visible rows of a dirty non-idle Session for Layer 2 footer telemetry, viewport active-work indicators, and Signal 3 agent hints.
     fn poll_session_footer_telemetry(
         &mut self,
@@ -2202,7 +2223,10 @@ where
         }
         let tail_lines = terminal.tail_visible_lines(FOOTER_TELEMETRY_TAIL_ROWS)?;
         self.telemetry_dirty_sessions.remove(&session_id);
-        let scan = parse_footer_telemetry_and_agent(&tail_lines);
+        let scan = parse_footer_telemetry_and_agent_with_keywords(
+            &tail_lines,
+            &self.extra_telemetry_keywords,
+        );
         if scan.telemetry.is_empty() {
             self.footer_telemetry.remove(&session_id);
         } else {

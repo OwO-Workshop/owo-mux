@@ -7,9 +7,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_mux_core::{
-    CoreError, DEFAULT_FALLBACK_LOGIN_SHELL, INTERACTIVE_SHELL_COMMANDS, SessionBackend, SessionId,
-    SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
-    TerminalSize, compute_redraw_bounce_size, is_idle_shell_command,
+    AgentRegistry, CoreError, DEFAULT_FALLBACK_LOGIN_SHELL, INTERACTIVE_SHELL_COMMANDS,
+    SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness,
+    SessionSpawnConfig, TerminalSize, compute_redraw_bounce_size, is_idle_shell_command,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -50,14 +50,12 @@ pub(crate) const DEFAULT_UTF8_LANG: &str = "en_US.UTF-8";
 pub(crate) const DEFAULT_COLORTERM: &str = "truecolor";
 /// Terminal program identifier advertised to local shells and isolated `tmux` servers (`PROG-051`, `RULE-027`).
 pub const DEFAULT_TERM_PROGRAM: &str = "OwOMux";
-/// Parent-terminal env vars stripped so nested CLI agents (`claude`, `tmux`, etc.) launch cleanly.
-pub(crate) const SCRUBBED_PARENT_ENV_VARS: [&str; 5] = [
-    "CLAUDECODE",
-    "TMUX",
-    "TMUX_PANE",
-    "TERM_PROGRAM_VERSION",
-    "ITERM_SESSION_ID",
-];
+
+/// Returns the default parent environment variables scrubbed from local PTY and `tmux` children:
+/// universal base terminal vars plus the union of built-in `AgentProfile::scrub_env` entries (`RULE-027`).
+pub(crate) fn default_scrubbed_env_vars() -> Vec<String> {
+    AgentRegistry::builtin_ref().all_scrub_env_vars()
+}
 
 /// Shared master PTY handle allowing safe resizing on the main thread and off-thread `tcgetpgrp` probing.
 type SharedMasterPty = Arc<Mutex<Box<dyn MasterPty + Send>>>;
@@ -142,6 +140,8 @@ pub struct LocalPtySessionBackend {
     metadata_dirty: Arc<AtomicBool>,
     /// Lazily spawned `QOS_CLASS_UTILITY` background thread running staggered `tcgetpgrp`/`proc_pidinfo` probes.
     probe_thread: Option<JoinHandle<()>>,
+    /// Universal base + configured `[agents.*].scrub_env` parent environment variables unset before spawning child processes.
+    scrubbed_env_vars: Vec<String>,
 }
 
 impl Default for LocalPtySessionBackend {
@@ -153,16 +153,29 @@ impl Default for LocalPtySessionBackend {
 impl LocalPtySessionBackend {
     /// Creates a new local PTY Session manager with per-Session 64 KiB bounded channels.
     pub fn new() -> Self {
-        Self::create(None)
+        Self::create(None, default_scrubbed_env_vars())
     }
 
     /// Creates a new local PTY Session manager wired to an event-driven `WakeupSignal`.
     pub fn with_wakeup_signal(wakeup_signal: WakeupSignal) -> Self {
-        Self::create(Some(wakeup_signal))
+        Self::create(Some(wakeup_signal), default_scrubbed_env_vars())
     }
 
-    /// Constructs a `LocalPtySessionBackend` with an optional coalescing wakeup signal.
-    fn create(wakeup_signal: Option<WakeupSignal>) -> Self {
+    /// Creates a new local PTY Session manager with an optional `WakeupSignal` and explicit parent env scrub list.
+    pub fn with_wakeup_and_scrub_env(
+        wakeup_signal: Option<WakeupSignal>,
+        scrubbed_env_vars: Vec<String>,
+    ) -> Self {
+        Self::create(wakeup_signal, scrubbed_env_vars)
+    }
+
+    /// Returns the effective list of parent environment variables stripped before spawning local PTY processes.
+    pub fn scrubbed_env_vars(&self) -> &[String] {
+        &self.scrubbed_env_vars
+    }
+
+    /// Constructs a `LocalPtySessionBackend` with an optional coalescing wakeup signal and env scrub list.
+    fn create(wakeup_signal: Option<WakeupSignal>, scrubbed_env_vars: Vec<String>) -> Self {
         let (lifecycle_tx, lifecycle_rx) = mpsc::channel();
         Self {
             sessions: BTreeMap::new(),
@@ -173,6 +186,7 @@ impl LocalPtySessionBackend {
             probe_state: Arc::new((Mutex::new(PtyProbeState::default()), Condvar::new())),
             metadata_dirty: Arc::new(AtomicBool::new(false)),
             probe_thread: None,
+            scrubbed_env_vars,
         }
     }
 
@@ -329,7 +343,7 @@ impl SessionBackend for LocalPtySessionBackend {
         if let Some(dir) = resolved_cwd {
             command.cwd(dir);
         }
-        for env_key in SCRUBBED_PARENT_ENV_VARS {
+        for env_key in &self.scrubbed_env_vars {
             command.env_remove(env_key);
         }
         if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
@@ -1595,5 +1609,45 @@ mod tests {
             "/usr/bin/env",
             &["-i".into()]
         ));
+    }
+
+    #[test]
+    fn local_pty_scrubs_base_env_vars_and_configured_agent_profile_env_vars()
+    -> Result<(), CoreError> {
+        let registry = owo_mux_core::AgentRegistry::parse_toml(
+            r#"
+[agents.mybot]
+command = "mybot"
+scrub_env = ["MYBOT_SESSION_TOKEN", "TMUX"]
+"#,
+        )?;
+        let scrub_vars = registry.all_scrub_env_vars();
+        for base in owo_mux_core::BASE_SCRUBBED_PARENT_ENV_VARS {
+            assert!(
+                scrub_vars.iter().any(|entry| entry == base),
+                "missing universal base env scrub {base}"
+            );
+        }
+        assert!(
+            !owo_mux_core::BASE_SCRUBBED_PARENT_ENV_VARS.contains(&"CLAUDECODE"),
+            "base env scrub list must not hardcode CLAUDECODE"
+        );
+        assert!(scrub_vars.iter().any(|entry| entry == "CLAUDECODE"));
+        assert!(
+            scrub_vars
+                .iter()
+                .any(|entry| entry == "MYBOT_SESSION_TOKEN")
+        );
+        assert_eq!(
+            scrub_vars
+                .iter()
+                .filter(|entry| entry.as_str() == "TMUX")
+                .count(),
+            1
+        );
+
+        let backend = LocalPtySessionBackend::with_wakeup_and_scrub_env(None, scrub_vars.clone());
+        assert_eq!(backend.scrubbed_env_vars(), scrub_vars.as_slice());
+        Ok(())
     }
 }
