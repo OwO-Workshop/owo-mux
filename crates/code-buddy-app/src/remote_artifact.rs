@@ -140,6 +140,21 @@ impl RemoteArtifactRequest {
             Self::ArtifactPull { host, .. } | Self::RemoteFile { host, .. } => host.as_str(),
         }
     }
+
+    /// Returns a clone of this request targeting `resolved_host` after allowlist/fallback resolution.
+    fn with_host(&self, resolved_host: impl Into<String>) -> Self {
+        let host = resolved_host.into();
+        match self {
+            Self::ArtifactPull { title, .. } => Self::ArtifactPull {
+                host,
+                title: title.clone(),
+            },
+            Self::RemoteFile { remote_path, .. } => Self::RemoteFile {
+                host,
+                remote_path: remote_path.clone(),
+            },
+        }
+    }
 }
 
 /// Validated remote POSIX shell command and local cache filename planned before spawning `ssh` (`PROG-064`).
@@ -393,6 +408,69 @@ pub fn resolve_allowlisted_remote_host<'a>(
     })
 }
 
+/// Resolves `requested_host` against `remote_host_configs`, falling back to an originating remote Session's
+/// `fallback_host` when `requested_host` is a non-empty, non-flag alias absent from `config.toml` (`#169`, `PROG-064`).
+///
+/// Always prefers an explicitly allowlisted `requested_host`, and preserves `requested_host` in
+/// `RemoteArtifactError::UnconfiguredHost` when neither host is configured.
+fn resolve_allowlisted_remote_host_with_fallback<'a>(
+    requested_host: &str,
+    fallback_host: Option<&str>,
+    remote_host_configs: &'a HashMap<HostId, RemoteHostConfig>,
+) -> Result<&'a RemoteHostConfig, RemoteArtifactError> {
+    let trimmed = requested_host.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(RemoteArtifactError::UnconfiguredHost {
+            host: requested_host.to_string(),
+        });
+    }
+    match resolve_allowlisted_remote_host(trimmed, remote_host_configs) {
+        Ok(cfg) => Ok(cfg),
+        Err(original_err) => {
+            if let Some(fallback) = fallback_host
+                && let Ok(fallback_cfg) =
+                    resolve_allowlisted_remote_host(fallback, remote_host_configs)
+            {
+                return Ok(fallback_cfg);
+            }
+            Err(original_err)
+        }
+    }
+}
+
+/// Resolves `request`'s target host (with optional originating Session fallback) and returns the allowlisted
+/// `RemoteHostConfig` alongside a normalized `RemoteArtifactRequest` targeting `host_config.id` (`#169`, `PROG-064`).
+pub fn resolve_remote_artifact_request<'a>(
+    request: &RemoteArtifactRequest,
+    fallback_host: Option<&str>,
+    remote_host_configs: &'a HashMap<HostId, RemoteHostConfig>,
+) -> Result<(&'a RemoteHostConfig, RemoteArtifactRequest), RemoteArtifactError> {
+    let host_config = resolve_allowlisted_remote_host_with_fallback(
+        request.requested_host(),
+        fallback_host,
+        remote_host_configs,
+    )?;
+    let normalized = request.with_host(host_config.id.as_str());
+    Ok((host_config, normalized))
+}
+
+/// Returns the home-relative `artifact.sh` store filename and relative path for an optional explicit title (`RULE-027`).
+fn remote_artifact_pull_rel_path(title: Option<&str>) -> (String, String) {
+    let trimmed_title = title.map(str::trim).filter(|val| !val.is_empty());
+    let filename = match trimmed_title {
+        Some(explicit_title) => format!("{}.html", safe_artifact_filename(explicit_title)),
+        None => REMOTE_ARTIFACT_LATEST_FILENAME.to_string(),
+    };
+    let rel_path = format!("{REMOTE_ARTIFACT_STORE_REL_DIR}/{filename}");
+    (filename, rel_path)
+}
+
+/// Returns the home-prefixed remote `artifact.sh` store path (`~/context/artifacts/<stem>.html` or `latest.html`) (`RULE-027`).
+pub fn remote_artifact_pull_display_path(title: Option<&str>) -> String {
+    let (_, rel_path) = remote_artifact_pull_rel_path(title);
+    format!("~/{rel_path}")
+}
+
 /// Validates `request` and plans the POSIX remote fetch command and local filename before spawning `ssh` (`PROG-064`, `RULE-027`).
 ///
 /// Returns `RemoteArtifactError::InvalidRemotePath` if a `RemoteFile` path is empty, oversized,
@@ -407,15 +485,13 @@ pub fn build_remote_artifact_fetch_command(
                 .as_deref()
                 .map(str::trim)
                 .filter(|val| !val.is_empty());
-            let fallback_rel =
-                format!("{REMOTE_ARTIFACT_STORE_REL_DIR}/{REMOTE_ARTIFACT_LATEST_FILENAME}");
+            let (fallback_filename, fallback_rel) = remote_artifact_pull_rel_path(None);
             let quoted_fallback = shell_single_quote(&fallback_rel);
 
             match trimmed_title {
                 Some(explicit_title) => {
-                    let safe_stem = safe_artifact_filename(explicit_title);
-                    let primary_filename = format!("{safe_stem}.html");
-                    let primary_rel = format!("{REMOTE_ARTIFACT_STORE_REL_DIR}/{primary_filename}");
+                    let (primary_filename, primary_rel) =
+                        remote_artifact_pull_rel_path(Some(explicit_title));
                     let quoted_primary = shell_single_quote(&primary_rel);
                     let remote_command = format!(
                         "p=\"$HOME\"/{quoted_primary}; f=\"$HOME\"/{quoted_fallback}; \
@@ -437,7 +513,7 @@ pub fn build_remote_artifact_fetch_command(
                     );
                     Ok(RemoteFetchCommandPlan {
                         remote_command,
-                        local_filename: REMOTE_ARTIFACT_LATEST_FILENAME.to_string(),
+                        local_filename: fallback_filename,
                         display_target: format!("{trimmed_host}:~/{fallback_rel}"),
                     })
                 }

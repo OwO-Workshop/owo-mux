@@ -794,3 +794,336 @@ fn layer2_viewport_scan_skips_phantom_untitled_remote_pull_when_titled_header_sc
     assert!(items[0].is_explicit_artifact_block());
     Ok(())
 }
+
+#[test]
+fn cross_deduplicates_file_path_and_remote_pull_in_either_order_preserving_title_and_path()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime(80, 24)?;
+    runtime.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"))?;
+
+    let path_first = runtime.spawn_session(
+        &HostId::new("devbox"),
+        "devbox-path-first".into(),
+        None,
+        Vec::new(),
+        Some("/workspace/code-buddy".into()),
+    )?;
+    runtime.focus_session(path_first)?;
+    runtime.set_window_focused(true)?;
+
+    runtime.session_backend_mut().push_output(
+        path_first,
+        concat!(
+            "Saved ~/context/artifacts/code-buddy-audits.html\r\n",
+            "\u{1F4C4} Artifact - code-buddy \u{2014} Audits\r\n",
+            "   artifact pull devbox-hostname\r\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100)?;
+
+    let first_items = runtime.session_artifacts(path_first);
+    assert_eq!(
+        first_items.len(),
+        1,
+        "expected 1 unified artifact: {first_items:?}"
+    );
+    assert_eq!(first_items[0].title, "code-buddy \u{2014} Audits");
+    assert_eq!(first_items[0].kind, DiscoveredArtifactKind::Html);
+    assert_eq!(first_items[0].host_id, HostId::new("devbox"));
+    assert!(first_items[0].is_remote_file);
+    assert!(first_items[0].is_explicit_artifact_block());
+    assert_eq!(
+        first_items[0].target,
+        DiscoveredArtifactTarget::FilePath("~/context/artifacts/code-buddy-audits.html".into())
+    );
+
+    let rescan = runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
+    assert!(!rescan.chrome_dirty);
+    assert_eq!(runtime.session_artifacts(path_first).len(), 1);
+
+    let pull_first = runtime.spawn_session(
+        &HostId::new("devbox"),
+        "devbox-pull-first".into(),
+        None,
+        Vec::new(),
+        Some("/workspace/code-buddy".into()),
+    )?;
+    runtime.focus_session(pull_first)?;
+
+    runtime.session_backend_mut().push_output(
+        pull_first,
+        concat!(
+            "\u{1F4C4} Artifact - code-buddy \u{2014} Audits\r\n",
+            "   artifact pull devbox-hostname\r\n",
+            "Saved ~/context/artifacts/code-buddy-audits.html\r\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(200)?;
+
+    let second_items = runtime.session_artifacts(pull_first);
+    assert_eq!(
+        second_items.len(),
+        1,
+        "expected 1 unified artifact: {second_items:?}"
+    );
+    assert_eq!(second_items[0].title, "code-buddy \u{2014} Audits");
+    assert_eq!(second_items[0].kind, DiscoveredArtifactKind::Html);
+    assert_eq!(second_items[0].host_id, HostId::new("devbox"));
+    assert!(second_items[0].is_remote_file);
+    assert!(second_items[0].is_explicit_artifact_block());
+    assert_eq!(
+        second_items[0].target,
+        DiscoveredArtifactTarget::FilePath("~/context/artifacts/code-buddy-audits.html".into())
+    );
+
+    let solo_pull = runtime.spawn_session(
+        &HostId::new("devbox"),
+        "devbox-solo-pull".into(),
+        None,
+        Vec::new(),
+        None,
+    )?;
+    runtime.focus_session(solo_pull)?;
+    runtime.session_backend_mut().push_output(
+        solo_pull,
+        "\u{1F4C4} Artifact - Solo Remote Plan\r\n   artifact pull devbox-hostname\r\n"
+            .as_bytes()
+            .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(300)?;
+    let solo_items = runtime.session_artifacts(solo_pull);
+    assert_eq!(solo_items.len(), 1);
+    assert_eq!(solo_items[0].host_id, HostId::new("devbox"));
+    assert_eq!(
+        solo_items[0].target,
+        DiscoveredArtifactTarget::RemotePull {
+            host: "devbox-hostname".into()
+        }
+    );
+
+    runtime.session_backend_mut().push_output(
+        solo_pull,
+        b"Pointer ~/context/artifacts/latest.html\r\n".to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(400)?;
+    assert_eq!(
+        runtime.session_artifacts(solo_pull).len(),
+        2,
+        "latest.html pointer must not merge with an unrelated titled RemotePull"
+    );
+
+    let distinct_remote = runtime.spawn_session(
+        &HostId::new("devbox"),
+        "devbox-distinct".into(),
+        None,
+        Vec::new(),
+        None,
+    )?;
+    runtime.session_backend_mut().push_output(
+        distinct_remote,
+        b"/tmp/a/q4-audit.html\r\n/tmp/b/q4-audit.html\r\n".to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(500)?;
+    assert_eq!(
+        runtime.session_artifacts(distinct_remote).len(),
+        2,
+        "distinct remote FilePaths with matching stems must stay separate"
+    );
+
+    let seq_check = runtime.spawn_session(
+        &HostId::new("devbox"),
+        "devbox-seq-check".into(),
+        None,
+        Vec::new(),
+        None,
+    )?;
+    runtime.session_backend_mut().push_output(
+        seq_check,
+        "\u{1F4C4} Artifact - Auto Open Once\r\n   artifact pull devbox\r\n"
+            .as_bytes()
+            .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(600)?;
+    let seq_after_pull = runtime.session_artifacts(seq_check)[0].last_seen_seq;
+    runtime.session_backend_mut().push_output(
+        seq_check,
+        b"Saved ~/context/artifacts/auto-open-once.html\r\n".to_vec(),
+    )?;
+    let upgrade_outcome = runtime.pump_events_detailed_at(700)?;
+    assert!(upgrade_outcome.chrome_dirty);
+    let seq_items = runtime.session_artifacts(seq_check);
+    assert_eq!(seq_items.len(), 1);
+    assert_eq!(
+        seq_items[0].last_seen_seq, seq_after_pull,
+        "plain Text FilePath upgrading an ArtifactBlock RemotePull must not bump last_seen_seq"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn local_session_keeps_local_file_path_and_remote_pull_separate_in_both_orders()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime(80, 24)?;
+    let local_path_first = runtime.spawn_local_session("local-path-first".into(), None)?;
+    runtime.session_backend_mut().push_output(
+        local_path_first,
+        concat!(
+            "Local /home/user/q4-audit.html\r\n",
+            "\u{1F4C4} Artifact - Q4 Audit\r\n",
+            "   artifact pull devbox\r\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100)?;
+    let path_first_items = runtime.session_artifacts(local_path_first);
+    assert_eq!(
+        path_first_items.len(),
+        2,
+        "local FilePath and remote RemotePull must stay separate: {path_first_items:?}"
+    );
+    assert!(path_first_items[0].is_remote_file);
+    assert_eq!(path_first_items[0].host_id, HostId::new("devbox"));
+    assert!(!path_first_items[1].is_remote_file);
+    assert_eq!(path_first_items[1].host_id, HostId::new("local"));
+
+    let local_pull_first = runtime.spawn_local_session("local-pull-first".into(), None)?;
+    runtime.session_backend_mut().push_output(
+        local_pull_first,
+        concat!(
+            "\u{1F4C4} Artifact - Q4 Audit\r\n",
+            "   artifact pull devbox\r\n",
+            "Local /home/user/q4-audit.html\r\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(200)?;
+    let pull_first_items = runtime.session_artifacts(local_pull_first);
+    assert_eq!(
+        pull_first_items.len(),
+        2,
+        "remote RemotePull must not be clobbered by a local FilePath: {pull_first_items:?}"
+    );
+    assert!(!pull_first_items[0].is_remote_file);
+    assert!(pull_first_items[1].is_remote_file);
+    assert_eq!(pull_first_items[1].host_id, HostId::new("devbox"));
+    Ok(())
+}
+
+#[test]
+fn layer2_wrapped_line_repairs_cross_deduped_artifact_block_tail_without_duplicates()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime(32, 8)?;
+    runtime.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"))?;
+    let remote = runtime.spawn_session(
+        &HostId::new("devbox"),
+        "devbox-wrapped".into(),
+        None,
+        Vec::new(),
+        Some("/workspace/projects".into()),
+    )?;
+    runtime.focus_session(remote)?;
+    runtime.set_window_focused(false)?;
+
+    runtime.session_backend_mut().push_output(
+        remote,
+        concat!(
+            "\u{1F4C4} Artifact - Q4 Audit\r\n",
+            "   artifact pull devbox-hostname\r\n",
+            "tail /code-buddy/docs/q4-audit.html\r\n",
+            "/workspace/projects/code-buddy/docs/q4-audit.html",
+        )
+        .as_bytes()
+        .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100)?;
+    assert_eq!(runtime.session_artifacts(remote).len(), 1);
+    assert_eq!(
+        runtime.session_artifacts(remote)[0].target,
+        DiscoveredArtifactTarget::FilePath("/code-buddy/docs/q4-audit.html".into())
+    );
+
+    runtime.set_window_focused(true)?;
+    let repaired = runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
+    assert!(repaired.chrome_dirty);
+    let items = runtime.session_artifacts(remote);
+    assert_eq!(
+        items.len(),
+        1,
+        "Layer-2 wrapped reconstruction must upgrade broken ArtifactBlock tail in-place: {items:?}"
+    );
+    assert_eq!(items[0].title, "Q4 Audit");
+    assert!(items[0].is_explicit_artifact_block());
+    assert_eq!(
+        items[0].target,
+        DiscoveredArtifactTarget::FilePath(
+            "/workspace/projects/code-buddy/docs/q4-audit.html".into()
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn layer2_local_artifact_block_does_not_suppress_remote_pull_while_same_host_remote_block_does()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime(40, 4)?;
+    runtime.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"))?;
+
+    let remote = runtime.spawn_session(
+        &HostId::new("devbox"),
+        "devbox-scrolled".into(),
+        None,
+        Vec::new(),
+        None,
+    )?;
+    runtime.focus_session(remote)?;
+    runtime.set_window_focused(true)?;
+    runtime.session_backend_mut().push_output(
+        remote,
+        concat!(
+            "Saved ~/context/artifacts/scrolled-audit.html\r\n",
+            "\u{1F4C4} Artifact - Scrolled Audit\r\n",
+            "   artifact pull devbox-hostname\r\n",
+            "line-1\r\nline-2\r\nline-3",
+        )
+        .as_bytes()
+        .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100)?;
+    runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
+    let remote_items = runtime.session_artifacts(remote);
+    assert_eq!(remote_items.len(), 1, "unexpected items: {remote_items:?}");
+    assert_eq!(remote_items[0].title, "Scrolled Audit");
+
+    let local = runtime.spawn_local_session("local-mixed".into(), None)?;
+    runtime.focus_session(local)?;
+    runtime.set_window_focused(false)?;
+    runtime.session_backend_mut().push_output(
+        local,
+        concat!(
+            "\u{1F4C4} Artifact - Local Notes\r\n",
+            "   open /home/user/local-notes.html\r\n",
+            "artifact pull devbox",
+        )
+        .as_bytes()
+        .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(200)?;
+    assert_eq!(runtime.session_artifacts(local).len(), 1);
+
+    runtime.set_window_focused(true)?;
+    runtime.pump_events_detailed_at(200 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
+    let local_items = runtime.session_artifacts(local);
+    assert_eq!(
+        local_items.len(),
+        2,
+        "local ArtifactBlock must not suppress Layer-2 untitled RemotePull: {local_items:?}"
+    );
+    Ok(())
+}

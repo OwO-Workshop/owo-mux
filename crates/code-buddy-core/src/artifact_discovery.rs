@@ -31,6 +31,8 @@ const MAX_PULL_HOST_BYTES: usize = 128;
 pub const MAX_SAFE_ARTIFACT_FILENAME_CHARS: usize = 40;
 /// Fallback stem returned by `safe_artifact_filename` when a title contains no ASCII alphanumeric characters (matches `artifact.sh`).
 const FALLBACK_SAFE_ARTIFACT_FILENAME: &str = "artifact";
+/// Reserved raw filename stem used by `artifact.sh`'s `latest.html` pointer (`PROG-051`).
+const RESERVED_LATEST_RAW_STEM: &str = "latest";
 /// Replacement stem returned by `safe_artifact_filename` when a title sanitizes to the reserved `latest` pointer name (matches `artifact.sh`).
 const RESERVED_LATEST_ARTIFACT_FILENAME: &str = "latest-artifact";
 /// ASCII Escape byte (`ESC`).
@@ -146,7 +148,7 @@ pub struct DiscoveredArtifact {
     pub dedup_key: String,
     /// Session that emitted this Artifact.
     pub session_id: SessionId,
-    /// Host associated with this Artifact (the Session's Host, or target host for `RemotePull`).
+    /// Host associated with this Artifact (the Session's Host, or target host for local-Session `RemotePull`).
     pub host_id: HostId,
     /// `true` when opening requires remote SSH pull (`#104`) instead of direct local loopback serving.
     pub is_remote_file: bool,
@@ -259,7 +261,11 @@ impl SessionArtifacts {
                 )
             }
             DiscoveredArtifactTarget::RemotePull { host } => {
-                let target_host_id = HostId::new(host.clone());
+                let target_host_id = if session_is_remote {
+                    context.session_host_id.clone()
+                } else {
+                    HostId::new(host.clone())
+                };
                 (
                     DiscoveredArtifactTarget::RemotePull { host },
                     target_host_id,
@@ -279,6 +285,29 @@ impl SessionArtifacts {
             && reconstructed_wrapped_line
             && let DiscoveredArtifactTarget::FilePath(full_path) = &target
         {
+            if let Some(upgraded_tail_idx) = self.items.iter().position(|existing| {
+                existing.source > candidate.source
+                    && existing.is_remote_file == is_remote_file
+                    && existing.host_id == host_id
+                    && matches!(
+                        &existing.target,
+                        DiscoveredArtifactTarget::FilePath(existing_path)
+                            if existing_path != full_path
+                                && is_wrapped_tail_of(
+                                    full_path,
+                                    self.raw_layer1_paths
+                                        .get(&existing.dedup_key)
+                                        .map(String::as_str),
+                                )
+                    )
+            }) && let Some(existing) = self.items.get_mut(upgraded_tail_idx)
+            {
+                let old_key = std::mem::replace(&mut existing.dedup_key, dedup_key);
+                self.raw_layer1_paths.remove(&old_key);
+                existing.target = target;
+                return true;
+            }
+
             let mut evicted_keys: Vec<String> = Vec::new();
             self.items.retain(|existing| {
                 let should_evict = existing.source <= candidate.source
@@ -311,24 +340,51 @@ impl SessionArtifacts {
             && explicit_title.is_none()
             && let DiscoveredArtifactTarget::RemotePull { host } = &target
             && self.items.iter().any(|existing| {
-                matches!(
-                    &existing.target,
-                    DiscoveredArtifactTarget::RemotePull {
-                        host: existing_host
-                    } if existing_host.eq_ignore_ascii_case(host)
-                )
+                (existing.is_explicit_artifact_block()
+                    && existing.is_remote_file
+                    && existing.host_id == host_id)
+                    || matches!(
+                        &existing.target,
+                        DiscoveredArtifactTarget::RemotePull {
+                            host: existing_host
+                        } if existing_host.eq_ignore_ascii_case(host)
+                    )
             })
         {
             return evicted_tail;
         }
 
-        if let Some(existing_idx) = self
+        let matched_idx = self
             .items
             .iter()
             .position(|entry| entry.dedup_key == dedup_key)
-        {
+            .or_else(|| {
+                self.find_cross_target_match(
+                    &target,
+                    is_remote_file,
+                    &host_id,
+                    explicit_title.as_deref(),
+                )
+            });
+
+        if let Some(existing_idx) = matched_idx {
             let mut changed = evicted_tail;
+            let mut upgraded_to_file_path = false;
+            let mut preserve_existing_seq = false;
             if let Some(existing) = self.items.get_mut(existing_idx) {
+                if matches!(existing.target, DiscoveredArtifactTarget::RemotePull { .. })
+                    && matches!(target, DiscoveredArtifactTarget::FilePath(_))
+                {
+                    existing.dedup_key = dedup_key.clone();
+                    existing.target = target;
+                    existing.kind = candidate.kind;
+                    existing.host_id = host_id;
+                    existing.is_remote_file = is_remote_file;
+                    changed = true;
+                    upgraded_to_file_path = true;
+                    preserve_existing_seq = candidate.source < existing.source;
+                }
+
                 if candidate.source > existing.source {
                     existing.source = candidate.source;
                     existing.title = explicit_title.unwrap_or(derived_title);
@@ -342,7 +398,18 @@ impl SessionArtifacts {
                 }
             }
 
-            if promote_existing {
+            if upgraded_to_file_path
+                && promote_existing
+                && matches!(
+                    candidate.source,
+                    DiscoveredArtifactSource::Text | DiscoveredArtifactSource::ArtifactBlock
+                )
+                && let Some(raw_path) = raw_file_path
+            {
+                self.raw_layer1_paths.insert(dedup_key, raw_path);
+            }
+
+            if promote_existing && !preserve_existing_seq {
                 let already_global_top = existing_idx == 0
                     && self
                         .items
@@ -391,6 +458,73 @@ impl SessionArtifacts {
         }
         true
     }
+
+    /// Finds an existing same-Host remote `FilePath` or explicit-titled `RemotePull` entry referring to the same artifact slug (`#169`).
+    fn find_cross_target_match(
+        &self,
+        target: &DiscoveredArtifactTarget,
+        is_remote_file: bool,
+        host_id: &HostId,
+        explicit_title: Option<&str>,
+    ) -> Option<usize> {
+        if !is_remote_file {
+            return None;
+        }
+        match target {
+            DiscoveredArtifactTarget::RemotePull { .. } => {
+                let incoming_slug = safe_artifact_filename(explicit_title?);
+                self.items.iter().position(|existing| {
+                    existing.is_remote_file
+                        && existing.host_id == *host_id
+                        && matches!(
+                            &existing.target,
+                            DiscoveredArtifactTarget::FilePath(existing_path)
+                                if file_artifact_matches_slug(
+                                    existing_path,
+                                    existing
+                                        .is_explicit_artifact_block()
+                                        .then_some(existing.title.as_str()),
+                                    &incoming_slug,
+                                )
+                        )
+                })
+            }
+            DiscoveredArtifactTarget::FilePath(incoming_path) => {
+                self.items.iter().position(|existing| {
+                    existing.is_remote_file
+                        && existing.host_id == *host_id
+                        && matches!(existing.target, DiscoveredArtifactTarget::RemotePull { .. })
+                        && existing.is_explicit_artifact_block()
+                        && file_artifact_matches_slug(
+                            incoming_path,
+                            explicit_title,
+                            &safe_artifact_filename(&existing.title),
+                        )
+                })
+            }
+            DiscoveredArtifactTarget::Url(_) => None,
+        }
+    }
+}
+
+/// Returns `true` when a `FilePath` artifact's stem or explicit title matches a `RemotePull` safe filename slug (`RULE-027`).
+fn file_artifact_matches_slug(path: &str, explicit_title: Option<&str>, target_slug: &str) -> bool {
+    if normalized_file_stem_slug(path).as_deref() == Some(target_slug) {
+        return true;
+    }
+    explicit_title.is_some_and(|title| safe_artifact_filename(title) == target_slug)
+}
+
+/// Normalizes a file path's stem with `safe_artifact_filename`, excluding empty, punctuation-only, and `latest` pointer stems.
+fn normalized_file_stem_slug(path: &str) -> Option<String> {
+    let stem = Path::new(path).file_stem()?.to_str()?;
+    if stem.is_empty()
+        || stem.eq_ignore_ascii_case(RESERVED_LATEST_RAW_STEM)
+        || !stem.chars().any(|ch| ch.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(safe_artifact_filename(stem))
 }
 
 /// Returns `true` when an earlier Layer-1 raw path is a broken wrapped suffix of a Layer-2 reconstructed `full_path`.
@@ -1296,7 +1430,7 @@ pub fn safe_artifact_filename(title: &str) -> String {
     let trimmed = collapsed.trim_matches('-');
     match trimmed {
         "" => FALLBACK_SAFE_ARTIFACT_FILENAME.to_string(),
-        "latest" => RESERVED_LATEST_ARTIFACT_FILENAME.to_string(),
+        RESERVED_LATEST_RAW_STEM => RESERVED_LATEST_ARTIFACT_FILENAME.to_string(),
         other => other.to_string(),
     }
 }

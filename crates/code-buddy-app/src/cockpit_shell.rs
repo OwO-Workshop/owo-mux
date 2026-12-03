@@ -80,7 +80,7 @@ use crate::panels::{
 };
 use crate::remote_artifact::{
     RemoteArtifactCache, RemoteArtifactFetchTracker, RemoteArtifactRequest,
-    build_remote_artifact_fetch_command, fetch_remote_artifact, resolve_allowlisted_remote_host,
+    build_remote_artifact_fetch_command, fetch_remote_artifact, resolve_remote_artifact_request,
 };
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
@@ -5363,7 +5363,26 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Opens a chat-discovered HTML Artifact in the system browser, pulling remote-Host items over SSH `ControlPersist` (`#104`, `#133`).
+    /// Opens or focuses the single-instance Settings window so the user can configure remote Hosts (`#169`).
+    pub(crate) fn open_settings_window(&mut self, cx: &mut Context<Self>) {
+        let slot = Rc::clone(&self.settings_slot);
+        let settings_window_id = Rc::clone(&self.settings_window_id);
+        cx.spawn(async move |this, cx| {
+            let _ = cx.update(|cx| {
+                if let Some(cockpit) = this.upgrade() {
+                    settings_window::open_or_focus_settings_window(
+                        &cockpit,
+                        &slot,
+                        &settings_window_id,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens a chat-discovered HTML Artifact in the system browser, pulling remote-Host items over SSH `ControlPersist` (`#104`, `#133`, `#169`).
     pub(crate) fn open_discovered_artifact(
         &mut self,
         item: DiscoveredArtifact,
@@ -5375,12 +5394,22 @@ impl CockpitShell {
         match item.target {
             DiscoveredArtifactTarget::RemotePull { host } => {
                 let explicit_title = is_explicit_block.then(|| item.title.clone());
+                let local_host_id = self.runtime.local_host_id();
+                let fallback_host = self
+                    .runtime
+                    .controller()
+                    .session(item.session_id)
+                    .map(|session| &session.host_id)
+                    .filter(|host_id| *host_id != local_host_id)
+                    .or_else(|| (&item.host_id != local_host_id).then_some(&item.host_id))
+                    .map(|host_id| host_id.as_str().to_string());
                 self.start_remote_artifact_fetch(
                     RemoteArtifactRequest::ArtifactPull {
                         host,
                         title: explicit_title,
                     },
                     item.title,
+                    fallback_host.as_deref(),
                     cx,
                 );
             }
@@ -5398,6 +5427,7 @@ impl CockpitShell {
                             remote_path: resolved_path,
                         },
                         item.title,
+                        None,
                         cx,
                     );
                 } else {
@@ -5431,7 +5461,8 @@ impl CockpitShell {
         }
     }
 
-    /// Validates allowlist and remote path upfront (`PROG-064`), then pulls the remote HTML artifact over SSH into the persistent session cache and opens it in the system browser.
+    /// Validates allowlist (with optional originating Session fallback) and remote path upfront (`PROG-064`),
+    /// then pulls the remote HTML artifact over SSH into the persistent session cache and opens it in the system browser.
     ///
     /// Retains every successful `fetch-<id>` directory inside `RemoteArtifactCache` until app quit
     /// so previously opened browser tabs remain readable and refreshable across multiple opens.
@@ -5439,22 +5470,24 @@ impl CockpitShell {
         &mut self,
         request: RemoteArtifactRequest,
         display_title: String,
+        fallback_host: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let host_config = match resolve_allowlisted_remote_host(
-            request.requested_host(),
+        let (host_config, resolved_request) = match resolve_remote_artifact_request(
+            &request,
+            fallback_host,
             &self.remote_host_configs,
         ) {
-            Ok(cfg) => cfg,
+            Ok(resolved) => resolved,
             Err(err) => {
                 self.remote_artifact_fetch.invalidate();
-                self.artifact_panel.set_error(err.to_string());
+                self.artifact_panel.set_remote_error(&err);
                 return;
             }
         };
-        if let Err(err) = build_remote_artifact_fetch_command(&request) {
+        if let Err(err) = build_remote_artifact_fetch_command(&resolved_request) {
             self.remote_artifact_fetch.invalidate();
-            self.artifact_panel.set_error(err.to_string());
+            self.artifact_panel.set_remote_error(&err);
             return;
         }
         let loading_label = format!(
@@ -5472,7 +5505,7 @@ impl CockpitShell {
                 }
                 Err(err) => {
                     self.remote_artifact_fetch.invalidate();
-                    self.artifact_panel.set_error(err.to_string());
+                    self.artifact_panel.set_remote_error(&err);
                     return;
                 }
             },
@@ -5488,7 +5521,7 @@ impl CockpitShell {
                 .background_executor()
                 .spawn(async move {
                     let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
-                    fetch_remote_artifact(&request, &remote_host_configs, &cache_for_task)
+                    fetch_remote_artifact(&resolved_request, &remote_host_configs, &cache_for_task)
                 })
                 .await;
 
@@ -5509,7 +5542,7 @@ impl CockpitShell {
                         );
                     }
                     Err(err) => {
-                        shell.artifact_panel.set_error(err.to_string());
+                        shell.artifact_panel.set_remote_error(&err);
                     }
                 }
                 cx.notify();
@@ -5568,6 +5601,7 @@ impl CockpitShell {
                     remote_path: resolved_path,
                 },
                 display_title,
+                None,
                 cx,
             );
             return;
@@ -9363,6 +9397,7 @@ impl Render for CockpitShell {
                                 local_host_id: self.runtime.local_host_id(),
                                 loading_status: self.remote_artifact_fetch.in_flight_label(),
                                 error_message: self.artifact_panel.error_message(),
+                                show_configure_hosts: self.artifact_panel.show_configure_hosts(),
                             },
                         },
                         colors,
