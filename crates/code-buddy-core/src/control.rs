@@ -618,7 +618,7 @@ fn is_valid_table_name(name: &str) -> bool {
 pub enum LayoutPreset {
     /// Sidebar, inline Buddies, and Tickets visible; Artifact hidden.
     Default,
-    /// Inline Buddies enabled; Sidebar, Tickets, and Artifact hidden for full-width Terminal focus.
+    /// Sidebar visible (condensed in the desktop shell), inline Buddies enabled; Tickets and Artifact hidden for Terminal focus.
     Focus,
     /// Sidebar, inline Buddies, and Artifact visible; Tickets hidden for side-by-side review.
     Review,
@@ -653,7 +653,7 @@ impl LayoutPreset {
     pub const fn panel_visibility(self) -> (bool, bool, bool, bool) {
         match self {
             Self::Default => (true, true, true, false),
-            Self::Focus => (false, true, false, false),
+            Self::Focus => (true, true, false, false),
             Self::Review => (true, true, false, true),
         }
     }
@@ -2344,6 +2344,8 @@ pub const fn artifact_kind_wire_name(kind: ArtifactKind) -> &'static str {
 }
 
 /// Shared layout application helper used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+///
+/// Validates non-hideable panel overrides before applying any preset changes (`PROG-064`).
 pub fn apply_layout_to_runtime<S: SessionBackend, T: TerminalBackend>(
     runtime: &mut CockpitRuntime<S, T>,
     preset: Option<LayoutPreset>,
@@ -2352,6 +2354,9 @@ pub fn apply_layout_to_runtime<S: SessionBackend, T: TerminalBackend>(
     tickets: Option<bool>,
     artifact: Option<bool>,
 ) -> Result<JsonValue, ControlError> {
+    if let Some(visible) = sidebar {
+        runtime.set_panel_visible(PanelSlot::Sidebar, visible)?;
+    }
     if let Some(layout_preset) = preset {
         let (preset_sidebar, preset_buddies, preset_tickets, preset_artifact) =
             layout_preset.panel_visibility();
@@ -2359,9 +2364,6 @@ pub fn apply_layout_to_runtime<S: SessionBackend, T: TerminalBackend>(
         runtime.set_panel_visible(PanelSlot::BuddiesSliver, preset_buddies)?;
         runtime.set_panel_visible(PanelSlot::Tickets, preset_tickets)?;
         runtime.set_panel_visible(PanelSlot::Artifact, preset_artifact)?;
-    }
-    if let Some(visible) = sidebar {
-        runtime.set_panel_visible(PanelSlot::Sidebar, visible)?;
     }
     if let Some(visible) = buddies_sliver {
         runtime.set_panel_visible(PanelSlot::BuddiesSliver, visible)?;
@@ -2374,6 +2376,23 @@ pub fn apply_layout_to_runtime<S: SessionBackend, T: TerminalBackend>(
     }
 
     Ok(serialize_layout_payload(runtime.controller()))
+}
+
+/// Shared handler for `ControlCommand::SetKeepAlivePopover` after removal of the Keep Alive popover UI (`RULE-027`).
+///
+/// Accepts idempotent `PopoverAction::Close` with `popover_open: false` and rejects `Open` / `Toggle`.
+pub fn handle_removed_keep_alive_popover(
+    action: PopoverAction,
+    summary: &KeepAliveSummary,
+    error: Option<&str>,
+) -> Result<JsonValue, ControlError> {
+    match action {
+        PopoverAction::Close => Ok(serialize_keep_alive_payload(summary, false, error)),
+        PopoverAction::Open | PopoverAction::Toggle => Err(ControlError::ExecutionFailed(
+            "Keep Alive popover UI has been removed; lid-safe Keep Alive is always on by default"
+                .into(),
+        )),
+    }
 }
 
 /// Derives the active named `LayoutPreset` from current panel visibilities, or `None` when custom.
@@ -4388,12 +4407,12 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "toggle_panel",
-            "Toggle visibility of a single built-in Panel slot (sidebar, buddies, tickets, or artifact).",
+            "Toggle visibility of a single built-in Panel slot (buddies, tickets, or artifact; sidebar and terminal cannot be hidden).",
             json_object_schema(
                 &[(
                     "slot",
                     SchemaType::Scalar("string"),
-                    "Panel slot to toggle: sidebar, buddies, tickets, or artifact",
+                    "Panel slot to toggle: buddies, tickets, or artifact (sidebar and terminal stay visible)",
                 )],
                 &["slot"],
             ),
@@ -4481,7 +4500,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "sidebar",
                         SchemaType::Scalar("boolean"),
-                        "Show/hide the left Sidebar Panel",
+                        "Keep the Left Sessions Sidebar visible (false is rejected because the Sidebar cannot be hidden)",
                     ),
                     (
                         "buddies_sliver",
@@ -5128,8 +5147,6 @@ pub struct SimControlServer {
     keep_alive: KeepAliveController<SimPowerAssertion>,
     /// Handle to the simulated power provider for test environment injection.
     power_sim: SimPowerAssertion,
-    /// Whether the simulated Keep Alive popover is open.
-    keep_alive_popover_open: bool,
     /// Latest simulated Keep Alive probe error, if any.
     keep_alive_error: Option<String>,
     /// Simulated per-Host connection status overrides keyed by `HostId`.
@@ -5191,13 +5208,13 @@ impl SimControlServer {
         );
         runtime.spawn_local_session("zsh".into(), Some("/tmp".into()))?;
         let power_sim = SimPowerAssertion::new(PowerEnvironment::default());
-        let keep_alive = KeepAliveController::new(power_sim.clone());
+        let mut keep_alive = KeepAliveController::new(power_sim.clone());
+        keep_alive.enable()?;
         Ok(Self {
             runtime,
             buddies: BuddyStateController::new(),
             keep_alive,
             power_sim,
-            keep_alive_popover_open: false,
             keep_alive_error: None,
             host_connection_statuses: BTreeMap::new(),
             tmux_hosts_synced: true,
@@ -5448,13 +5465,6 @@ impl SimControlServer {
         {
             self.dispatch_launcher = None;
         }
-        if !self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Sidebar)
-        {
-            self.keep_alive_popover_open = false;
-        }
     }
 
     /// Resolves a default Host ID for simulated Ticket dispatch when none is specified.
@@ -5559,7 +5569,7 @@ impl ControlServer for SimControlServer {
                     wasm_panels: &self.wasm_panels,
                     active_wasm_panel_id: self.active_wasm_id.as_deref(),
                     keep_alive_summary: &keep_alive_summary,
-                    keep_alive_popover_open: self.keep_alive_popover_open,
+                    keep_alive_popover_open: false,
                     keep_alive_error: self.keep_alive_error.as_deref(),
                     artifact: &artifact,
                     tickets: &tickets,
@@ -5593,7 +5603,6 @@ impl ControlServer for SimControlServer {
                     None,
                     None,
                 )?;
-                self.keep_alive_popover_open = false;
                 self.last_error = None;
                 self.sync_sim_drawer_side_effects();
                 Ok(layout)
@@ -5753,13 +5762,13 @@ impl ControlServer for SimControlServer {
                     .summary(controller.hosts(), controller.sessions());
                 Ok(serialize_keep_alive_payload(
                     &summary,
-                    self.keep_alive_popover_open,
+                    false,
                     self.keep_alive_error.as_deref(),
                 ))
             }
             ControlCommand::ToggleKeepAlive => {
                 let state = self.keep_alive.toggle()?;
-                if state.enabled || self.keep_alive_popover_open {
+                if state.enabled {
                     if let Err(err) = self.keep_alive.refresh_environment() {
                         self.keep_alive_error = Some(err.to_string());
                     } else {
@@ -5774,43 +5783,20 @@ impl ControlServer for SimControlServer {
                     .summary(controller.hosts(), controller.sessions());
                 Ok(serialize_keep_alive_payload(
                     &summary,
-                    self.keep_alive_popover_open,
+                    false,
                     self.keep_alive_error.as_deref(),
                 ))
             }
             ControlCommand::SetKeepAlivePopover { action } => {
-                let next_open = match action {
-                    PopoverAction::Open => true,
-                    PopoverAction::Close => false,
-                    PopoverAction::Toggle => !self.keep_alive_popover_open,
-                };
-                if next_open
-                    && !self
-                        .runtime
-                        .controller()
-                        .is_panel_visible(PanelSlot::Sidebar)
-                {
-                    return Err(ControlError::ExecutionFailed(
-                        "cannot open Keep Alive popover while Sidebar is hidden".into(),
-                    ));
-                }
-                self.keep_alive_popover_open = next_open;
-                if self.keep_alive_popover_open {
-                    if let Err(err) = self.keep_alive.refresh_environment() {
-                        self.keep_alive_error = Some(err.to_string());
-                    } else {
-                        self.keep_alive_error = None;
-                    }
-                }
                 let controller = self.runtime.controller();
                 let summary = self
                     .keep_alive
                     .summary(controller.hosts(), controller.sessions());
-                Ok(serialize_keep_alive_payload(
+                handle_removed_keep_alive_popover(
+                    action,
                     &summary,
-                    self.keep_alive_popover_open,
                     self.keep_alive_error.as_deref(),
-                ))
+                )
             }
             ControlCommand::SetBuddySprite { session_id, sprite } => apply_buddy_sprite_command(
                 self.runtime.controller(),

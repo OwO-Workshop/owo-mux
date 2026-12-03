@@ -16,8 +16,8 @@ use crate::panels::buddies_sliver::{
     resolve_buddy_sprite_source,
 };
 use crate::panels::{
-    AmbientFooterProps, BuddiesSliverState, KeepAlivePanelProps, context_usage_color,
-    simple_tooltip_builder, status_color,
+    AmbientFooterProps, BuddiesSliverState, context_usage_color, simple_tooltip_builder,
+    status_color,
 };
 use crate::sidebar_rename::InlineSessionRename;
 use crate::theme::{self, session_status_label};
@@ -41,15 +41,6 @@ const SIDEBAR_BUDDY_BUTTON_SIZE_PX: f32 =
 const TRANSPARENT_RGBA: u32 = 0x0000_0000;
 /// Hover tooltip copy explaining that clicking a Session's Buddy sprite opens the character picker.
 const BUDDY_SPRITE_TOOLTIP: &str = "Click to change icon";
-
-/// Action dispatched when clicking a Left Sidebar header icon button (`›`, `‹`, or `«`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SidebarHeaderIconAction {
-    /// Toggles between `Expanded` (`264 px`) and `Condensed` (`60 px` icon rail).
-    ToggleCondensed,
-    /// Toggles visibility between visible (`Expanded` / `Condensed`) and `Hidden`.
-    ToggleVisibility,
-}
 
 /// Action triggered when clicking a single-action pill in the bottom-left Sidebar shortcut strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,13 +250,12 @@ fn format_condensed_session_tooltip(
     format!("{title}\n{}", parts.join(&separator))
 }
 
-/// Renders a themed Left Sidebar header icon button (`›`, `‹`, or `«`) with paired hover state and tooltip (`RULE-027`).
-fn render_sidebar_header_icon_button(
+/// Renders the themed Left Sidebar header mode-toggle button (`›` or `‹`) with paired hover state and tooltip (`RULE-027`).
+fn render_sidebar_mode_toggle_button(
     id: &'static str,
     glyph: &'static str,
     tooltip: &'static str,
     compact: bool,
-    action: SidebarHeaderIconAction,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
@@ -285,16 +275,9 @@ fn render_sidebar_header_icon_button(
         .text_color(rgb(colors.text_secondary))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |shell, _, window, cx| {
+            cx.listener(|shell, _, window, cx| {
                 cx.stop_propagation();
-                match action {
-                    SidebarHeaderIconAction::ToggleCondensed => {
-                        shell.toggle_sidebar_condensed(window, cx);
-                    }
-                    SidebarHeaderIconAction::ToggleVisibility => {
-                        shell.toggle_sidebar_panel(window, cx);
-                    }
-                }
+                shell.toggle_sidebar_condensed(window, cx);
             }),
         )
         .child(glyph)
@@ -566,7 +549,7 @@ fn render_shortcut_strip(
     strip
 }
 
-/// Renders the compact 60 px Condensed icon-only Sessions rail with header expand/hide/new controls,
+/// Renders the compact 60 px Condensed icon-only Sessions rail with header expand/new controls,
 /// centered 44×44 Buddy tiles with rich hover tooltips, and icon-only footer controls.
 #[allow(clippy::too_many_arguments)]
 fn render_condensed_sidebar_panel(
@@ -574,7 +557,6 @@ fn render_condensed_sidebar_panel(
     buddies_state: &mut BuddiesSliverState,
     active_picker_session_id: Option<SessionId>,
     now_ms: u64,
-    keep_alive_props: KeepAlivePanelProps<'_>,
     ambient_props: AmbientFooterProps,
     colors: ThemeColors,
     window: &mut Window,
@@ -735,13 +717,8 @@ fn render_condensed_sidebar_panel(
         );
     }
 
-    let footer_controls = render_condensed_sidebar_footer_controls(
-        controller,
-        keep_alive_props,
-        ambient_props,
-        colors,
-        cx,
-    );
+    let footer_controls =
+        render_condensed_sidebar_footer_controls(controller, ambient_props, colors, cx);
 
     div()
         .flex_shrink_0()
@@ -766,31 +743,16 @@ fn render_condensed_sidebar_panel(
                 .items_center()
                 .justify_center()
                 .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_1()
-                        .child(render_sidebar_header_icon_button(
-                            "sidebar-expand-button",
-                            "›",
-                            "Expand Sidebar",
-                            true,
-                            SidebarHeaderIconAction::ToggleCondensed,
-                            colors,
-                            cx,
-                        ))
-                        .child(render_sidebar_header_icon_button(
-                            "sidebar-collapse-button",
-                            "«",
-                            "Hide Sidebar (⌘\\)",
-                            true,
-                            SidebarHeaderIconAction::ToggleVisibility,
-                            colors,
-                            cx,
-                        )),
-                )
+                .child(div().flex().items_center().justify_center().gap_1().child(
+                    render_sidebar_mode_toggle_button(
+                        "sidebar-expand-button",
+                        "›",
+                        "Expand Sidebar (⌘\\)",
+                        true,
+                        colors,
+                        cx,
+                    ),
+                ))
                 .child(
                     div()
                         .id("condensed-new-session-button")
@@ -830,7 +792,6 @@ pub(crate) fn render_sidebar_panel(
     active_rename: Option<&InlineSessionRename>,
     active_picker_session_id: Option<SessionId>,
     now_ms: u64,
-    keep_alive_props: KeepAlivePanelProps<'_>,
     ambient_props: AmbientFooterProps,
     colors: ThemeColors,
     window: &mut Window,
@@ -842,7 +803,6 @@ pub(crate) fn render_sidebar_panel(
             buddies_state,
             active_picker_session_id,
             now_ms,
-            keep_alive_props,
             ambient_props,
             colors,
             window,
@@ -1132,8 +1092,7 @@ pub(crate) fn render_sidebar_panel(
         );
     }
 
-    let footer_controls =
-        render_sidebar_footer_controls(controller, keep_alive_props, ambient_props, colors, cx);
+    let footer_controls = render_sidebar_footer_controls(controller, ambient_props, colors, cx);
 
     div()
         .flex_shrink_0()
@@ -1201,21 +1160,11 @@ pub(crate) fn render_sidebar_panel(
                                 )
                                 .child("+ New"),
                         )
-                        .child(render_sidebar_header_icon_button(
+                        .child(render_sidebar_mode_toggle_button(
                             "sidebar-condense-button",
                             "‹",
-                            "Condense Sidebar",
+                            "Condense Sidebar (⌘\\)",
                             false,
-                            SidebarHeaderIconAction::ToggleCondensed,
-                            colors,
-                            cx,
-                        ))
-                        .child(render_sidebar_header_icon_button(
-                            "sidebar-collapse-button",
-                            "«",
-                            "Hide Sidebar (⌘\\)",
-                            false,
-                            SidebarHeaderIconAction::ToggleVisibility,
                             colors,
                             cx,
                         )),

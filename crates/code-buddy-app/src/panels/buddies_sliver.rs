@@ -1,8 +1,8 @@
 use code_buddy_core::{
     BuddyIconId, BuddyPose, BuddySpriteCommand, BuddyStateController, BuddyViewState,
-    ClamshellBehavior, CockpitController, ControlError, DetectedAgentKind, IconPackId,
-    KeepAliveSummary, PanelSlot, RightDrawerTab, SessionId, TYPING_FRAME_DURATION_MS, ThemeColors,
-    apply_buddy_sprite_command, frame_index_for_icon_at,
+    CockpitController, ControlError, DetectedAgentKind, IconPackId, PanelSlot, RightDrawerTab,
+    SessionId, TYPING_FRAME_DURATION_MS, ThemeColors, apply_buddy_sprite_command,
+    frame_index_for_icon_at,
 };
 use gpui::{
     Context, FontWeight, ImageSource, MouseButton, SharedString, div, img, prelude::*, px, rgb,
@@ -13,11 +13,9 @@ use crate::cockpit_shell::CockpitShell;
 use crate::panels::{AmbientFooterProps, simple_tooltip_builder};
 use crate::theme;
 
-/// Width in logical pixels of the Keep Alive popover (wide enough to display honest clamshell copy without cramped line wraps).
-const KEEP_ALIVE_POPOVER_WIDTH_PX: f32 = 344.0;
 /// Number of character columns in the floating Buddy character picker grid (4 columns lay out all 8 Fitness Frenzy and Code Buddy Standard characters across 2 compact rows).
 const BUDDY_PICKER_COLUMNS: usize = 4;
-/// Width in logical pixels of the floating Buddy character picker (matches the Keep Alive popover and fits 4 animated Buddy columns comfortably).
+/// Width in logical pixels of the floating Buddy character picker (fits 4 animated Buddy columns comfortably).
 const BUDDY_PICKER_WIDTH_PX: f32 = 344.0;
 /// Conservative logical height in pixels of the multi-pack Buddy character picker (3 pack tabs + wrap headroom + up to 4 rows of 4 sprites for future packs).
 const BUDDY_PICKER_ESTIMATED_HEIGHT_PX: f32 = 424.0;
@@ -25,12 +23,8 @@ const BUDDY_PICKER_ESTIMATED_HEIGHT_PX: f32 = 424.0;
 const BUDDY_PICKER_VERTICAL_ALIGN_OFFSET_PX: f32 = 24.0;
 /// Horizontal gap in logical pixels separating Sidebar-anchored popovers from the Left Sidebar right border (8 px matches panel gutter spacing).
 const SIDEBAR_POPOVER_HORIZONTAL_GAP_PX: f32 = 8.0;
-/// Bottom inset in logical pixels lifting the Keep Alive popover cleanly above the window bottom edge (12 px matches standard `p_3` chrome padding).
-const KEEP_ALIVE_POPOVER_BOTTOM_OFFSET_PX: f32 = 12.0;
 /// Minimum viewport inset in logical pixels keeping Sidebar-anchored popovers clear of window edges (8 px matches `p_2` chrome padding).
 const SIDEBAR_POPOVER_EDGE_MARGIN_PX: f32 = 8.0;
-/// Maximum width in logical pixels of the `Lid-safe` host list badge inside the 344 px popover so `"Remote Host Persistence"` never overflows.
-const KEEP_ALIVE_POPOVER_BADGE_MAX_WIDTH_PX: f32 = 160.0;
 /// Font size in logical pixels for compact Buddy character picker labels (9 px fits species names beneath 32 px sprites).
 const BUDDY_META_FONT_PX: f32 = 9.0;
 /// Line height in logical pixels for compact Buddy character picker labels (11 px gives 2 px vertical breathing room for 9 px labels).
@@ -44,17 +38,6 @@ const CONDENSED_DRAWER_ICON_PANE_WIDTH_PX: f32 = 5.0;
 /// Hover opacity applied to the Condensed unread attention pill so GPUI 0.2.2 refreshes tooltip dismissal on mouse-leave.
 const CONDENSED_BADGE_HOVER_OPACITY: f32 = 0.85;
 
-/// Anchor coordinates for the Keep Alive clamshell popover floating beside the Left Sidebar footer.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct KeepAlivePopoverAnchor {
-    /// Horizontal offset from the window's left edge in logical pixels, clamped inside narrow viewports.
-    left_px: f32,
-    /// Vertical inset from the window's bottom edge in logical pixels.
-    bottom_px: f32,
-    /// Rendered popover width in logical pixels, shrunk inside margins when the viewport is narrower than 344 px.
-    width_px: f32,
-}
-
 /// Viewport and native `WKWebView` clearance inputs for positioning the floating Buddy character picker.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BuddyCharacterPickerViewport {
@@ -62,7 +45,7 @@ pub(crate) struct BuddyCharacterPickerViewport {
     pub(crate) width_px: f32,
     /// Active GPUI window viewport height in logical pixels.
     pub(crate) height_px: f32,
-    /// Current logical width in pixels of the Left Sessions Sidebar (`264.0` Expanded, `60.0` Condensed, `0.0` Hidden).
+    /// Current logical width in pixels of the Left Sessions Sidebar (`264.0` Expanded or `60.0` Condensed).
     pub(crate) sidebar_width_px: f32,
     /// Whether the top-middle native Ambient Sliver `WKWebView` (`AMBIENT_SLIVER_HEIGHT_PX`) is mounted.
     pub(crate) ambient_visible: bool,
@@ -116,25 +99,6 @@ fn sidebar_popover_horizontal_bounds(
         } else {
             (0.0, preferred_width_px.min(viewport_width_px))
         }
-    }
-}
-
-/// Computes the non-clipping window-relative anchor placing the Keep Alive popover beside the Sidebar footer,
-/// shifting left and shrinking width cleanly when `viewport_width_px` is narrower than the preferred span.
-fn keep_alive_popover_anchor(
-    viewport_width_px: f32,
-    sidebar_width_px: f32,
-) -> KeepAlivePopoverAnchor {
-    let (left_px, width_px) = sidebar_popover_horizontal_bounds(
-        KEEP_ALIVE_POPOVER_WIDTH_PX,
-        viewport_width_px,
-        sidebar_width_px,
-        0.0,
-    );
-    KeepAlivePopoverAnchor {
-        left_px,
-        bottom_px: KEEP_ALIVE_POPOVER_BOTTOM_OFFSET_PX,
-        width_px,
     }
 }
 
@@ -467,14 +431,6 @@ impl BuddiesSliverState {
             (None, None) => None,
         }
     }
-}
-
-/// Bundled Keep Alive state passed into the Left Sidebar footer controls.
-pub(crate) struct KeepAlivePanelProps<'a> {
-    /// Current AC/battery, display, assertion, and remote Lid-safe summary derived from `KeepAliveController`.
-    pub(crate) summary: &'a KeepAliveSummary,
-    /// Whether the Keep Alive clamshell popover is currently visible beside the Sidebar footer.
-    pub(crate) popover_open: bool,
 }
 
 /// Resolves and pre-warms any registered pack's BGRA8 `RenderImage` frame into a synchronous GPUI `ImageSource::Render` (`RULE-027`).
@@ -978,21 +934,17 @@ pub(crate) const fn right_drawer_footer_label(
     }
 }
 
-/// Renders the compact Left Sidebar footer toolbar holding the Keep Alive toggle + `ⓘ` trigger, ambient sliver toggle, and right-drawer toggle.
+/// Renders the compact Left Sidebar footer toolbar holding the ambient sliver toggle and right-drawer toggle.
 pub(super) fn render_sidebar_footer_controls(
     controller: &CockpitController,
-    keep_alive_props: KeepAlivePanelProps<'_>,
     ambient_props: AmbientFooterProps,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
-    let keep_alive = keep_alive_props.summary;
-    let popover_open = keep_alive_props.popover_open;
     let active_right_tab = controller.active_right_drawer_tab();
     let last_right_tab = controller.last_right_drawer_tab();
     let drawer_open = active_right_tab.is_some();
     let drawer_button_label = right_drawer_footer_label(active_right_tab, last_right_tab);
-    let keep_alive_accent = clamshell_accent_color(keep_alive.clamshell_behavior, colors);
     let ambient_label = if ambient_props.visible {
         format!("Ambient · {}", ambient_props.preset.label())
     } else {
@@ -1013,91 +965,6 @@ pub(super) fn render_sidebar_footer_controls(
         .flex()
         .flex_col()
         .gap_1p5()
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .rounded_md()
-                .border_1()
-                .border_color(if keep_alive.enabled {
-                    rgb(keep_alive_accent)
-                } else {
-                    rgb(colors.border_subtle)
-                })
-                .bg(if keep_alive.enabled {
-                    rgb(colors.bg_surface_active)
-                } else {
-                    rgb(colors.bg_surface)
-                })
-                .overflow_hidden()
-                .child(
-                    div()
-                        .id("toggle-keep-alive")
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2()
-                        .py_1()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, _window, cx| {
-                                cx.stop_propagation();
-                                shell.toggle_keep_alive(cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(theme::KEEP_ALIVE_STATUS_DOT_PX))
-                                .rounded_full()
-                                .bg(rgb(keep_alive_accent)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if keep_alive.enabled {
-                                    rgb(colors.text_primary)
-                                } else {
-                                    rgb(colors.text_secondary)
-                                })
-                                .child(keep_alive.button_label.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("toggle-keep-alive-popover")
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_1()
-                        .cursor_pointer()
-                        .border_l_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .bg(if popover_open {
-                            rgb(colors.bg_surface_hover)
-                        } else {
-                            rgb(colors.bg_surface)
-                        })
-                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                        .text_xs()
-                        .text_color(rgb(colors.text_secondary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, _window, cx| {
-                                cx.stop_propagation();
-                                shell.toggle_keep_alive_popover(cx);
-                            }),
-                        )
-                        .child(if popover_open { "◂" } else { "ⓘ" }),
-                ),
-        )
         .child(
             div()
                 .id("toggle-ambient-sliver")
@@ -1215,24 +1082,25 @@ fn condensed_ambient_tooltip(ambient_props: AmbientFooterProps) -> String {
     }
 }
 
+/// Computes the WCAG-contrasting foreground text color for the Condensed unread attention pill.
+fn condensed_unread_attention_text_color(colors: ThemeColors) -> u32 {
+    theme::contrasting_foreground_for_bg(colors.status_attention)
+}
+
 /// Renders compact icon-only footer controls for the 60 px Condensed Sessions rail:
-/// optional unread attention jump badge, split Keep Alive status/popover pill, Ambient Sliver toggle, and Right Drawer split-pane toggle.
+/// optional unread attention jump badge, Ambient Sliver toggle, and Right Drawer split-pane toggle.
 pub(super) fn render_condensed_sidebar_footer_controls(
     controller: &CockpitController,
-    keep_alive_props: KeepAlivePanelProps<'_>,
     ambient_props: AmbientFooterProps,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
-    let keep_alive = keep_alive_props.summary;
-    let popover_open = keep_alive_props.popover_open;
     let unread_count = controller.unread_attention_count();
     let active_right_tab = controller.active_right_drawer_tab();
     let last_right_tab = controller.last_right_drawer_tab();
     let drawer_open = active_right_tab.is_some();
     let drawer_button_label = right_drawer_footer_label(active_right_tab, last_right_tab);
     let drawer_tooltip = format!("{drawer_button_label} (⌘B)");
-    let keep_alive_accent = clamshell_accent_color(keep_alive.clamshell_behavior, colors);
     let ambient_dot_color = if ambient_props.visible {
         colors.status_running
     } else {
@@ -1264,7 +1132,7 @@ pub(super) fn render_condensed_sidebar_footer_controls(
                     .justify_center()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(colors.bg_window))
+                    .text_color(rgb(condensed_unread_attention_text_color(colors)))
                     .hover(|style| style.opacity(CONDENSED_BADGE_HOVER_OPACITY))
                     .tooltip(simple_tooltip_builder(
                         condensed_unread_attention_tooltip(unread_count),
@@ -1280,81 +1148,6 @@ pub(super) fn render_condensed_sidebar_footer_controls(
                     .child(format!("{unread_count}")),
             )
         })
-        .child(
-            div()
-                .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-                .flex()
-                .rounded_md()
-                .border_1()
-                .border_color(if keep_alive.enabled {
-                    rgb(keep_alive_accent)
-                } else {
-                    rgb(colors.border_subtle)
-                })
-                .bg(if keep_alive.enabled {
-                    rgb(colors.bg_surface_active)
-                } else {
-                    rgb(colors.bg_surface)
-                })
-                .overflow_hidden()
-                .child(
-                    div()
-                        .id("condensed-toggle-keep-alive")
-                        .flex_1()
-                        .py_1()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                        .tooltip(simple_tooltip_builder(
-                            keep_alive.button_label.clone(),
-                            colors,
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, _window, cx| {
-                                cx.stop_propagation();
-                                shell.toggle_keep_alive(cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .size(px(theme::KEEP_ALIVE_STATUS_DOT_PX))
-                                .rounded_full()
-                                .bg(rgb(keep_alive_accent)),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("condensed-toggle-keep-alive-popover")
-                        .flex_1()
-                        .py_1()
-                        .cursor_pointer()
-                        .border_l_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .bg(if popover_open {
-                            rgb(colors.bg_surface_hover)
-                        } else {
-                            rgb(colors.bg_surface)
-                        })
-                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                        .tooltip(simple_tooltip_builder("Keep Alive status", colors))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .text_color(rgb(colors.text_secondary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, _window, cx| {
-                                cx.stop_propagation();
-                                shell.toggle_keep_alive_popover(cx);
-                            }),
-                        )
-                        .child(if popover_open { "◂" } else { "ⓘ" }),
-                ),
-        )
         .child(
             div()
                 .id("condensed-toggle-ambient-sliver")
@@ -1465,313 +1258,23 @@ pub(super) fn render_condensed_sidebar_footer_controls(
         )
 }
 
-/// Renders the Keep Alive popover anchored beside the Left Sidebar footer displaying live AC/battery state,
-/// honest macOS clamshell behavior, and remote Host Lid-safe persistence status.
-pub(crate) fn render_keep_alive_popover(
-    keep_alive: &KeepAliveSummary,
-    keep_alive_probe_error: Option<&str>,
-    viewport_width_px: f32,
-    sidebar_width_px: f32,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    let anchor = keep_alive_popover_anchor(viewport_width_px, sidebar_width_px);
-    let accent = clamshell_accent_color(keep_alive.clamshell_behavior, colors);
-    let display_label = if keep_alive.external_display_connected {
-        "Connected"
-    } else {
-        "None detected"
-    };
-    let assertion_label = if keep_alive.enabled {
-        "PreventUserIdleSystemSleep (active)"
-    } else {
-        "Inactive (unprivileged IOKit)"
-    };
-    let remote_badge = if keep_alive.remote_lid_safe_hosts.is_empty() {
-        "Lid-safe (remote)".to_string()
-    } else {
-        format!("Lid-safe ({})", keep_alive.remote_lid_safe_hosts.join(", "))
-    };
-
-    div()
-        .id("keep-alive-popover")
-        .occlude()
-        .absolute()
-        .bottom(px(anchor.bottom_px))
-        .left(px(anchor.left_px))
-        .w(px(anchor.width_px))
-        .p_3()
-        .rounded_lg()
-        .bg(rgb(colors.bg_panel))
-        .border_1()
-        .border_color(rgb(colors.border_accent))
-        .flex()
-        .flex_col()
-        .gap_2p5()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.text_primary))
-                                .child("Keep Alive Status"),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(colors.bg_surface))
-                                .border_1()
-                                .border_color(rgb(accent))
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(accent))
-                                .child(if keep_alive.enabled { "Active" } else { "Off" }),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("close-keep-alive-popover")
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .hover(|style| {
-                            style
-                                .bg(rgb(colors.bg_surface))
-                                .text_color(rgb(colors.text_primary))
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, _window, cx| {
-                                cx.stop_propagation();
-                                shell.toggle_keep_alive_popover(cx);
-                            }),
-                        )
-                        .child("×"),
-                ),
-        )
-        .child(
-            div()
-                .p_2p5()
-                .rounded_md()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(accent))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.text_primary))
-                        .child(keep_alive.headline),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors.text_secondary))
-                        .child(keep_alive.lid_warning),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded_md()
-                .bg(rgb(colors.bg_window))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .child(render_status_row(
-                    "Power Source",
-                    keep_alive.power_source.label(),
-                    colors,
-                ))
-                .child(render_status_row("External Display", display_label, colors))
-                .child(render_status_row(
-                    "IOKit Assertion",
-                    assertion_label,
-                    colors,
-                )),
-        )
-        .child(
-            div()
-                .p_2()
-                .rounded_md()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .min_w_0()
-                        .child(render_lid_safe_badge(remote_badge, colors))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(colors.text_primary))
-                                .child("Remote Host Persistence"),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors.text_secondary))
-                        .child(keep_alive.remote_persistence_note.clone()),
-                ),
-        )
-        .when_some(
-            keep_alive_probe_error.map(str::to_string),
-            |el, error_msg| {
-                el.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgb(colors.bg_window))
-                        .border_1()
-                        .border_color(rgb(colors.status_error))
-                        .text_xs()
-                        .text_color(rgb(colors.status_error))
-                        .child(error_msg),
-                )
-            },
-        )
-        .child(
-            div().flex().items_center().justify_end().child(
-                div()
-                    .id("popover-toggle-keep-alive")
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(if keep_alive.enabled {
-                        rgb(colors.bg_surface_active)
-                    } else {
-                        rgb(colors.accent_primary)
-                    })
-                    .hover(|style| {
-                        style.bg(if keep_alive.enabled {
-                            rgb(colors.bg_surface_hover)
-                        } else {
-                            rgb(colors.accent_primary_hover)
-                        })
-                    })
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(colors.text_primary))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _, _window, cx| {
-                            cx.stop_propagation();
-                            shell.toggle_keep_alive(cx);
-                        }),
-                    )
-                    .child(if keep_alive.enabled {
-                        "Turn Off Keep Alive"
-                    } else {
-                        "Turn On Keep Alive"
-                    }),
-            ),
-        )
-}
-
-/// Renders an explicit emerald `Lid-safe` badge inside the Keep Alive popover.
-fn render_lid_safe_badge(label: String, colors: ThemeColors) -> impl IntoElement {
-    div()
-        .min_w_0()
-        .max_w(px(KEEP_ALIVE_POPOVER_BADGE_MAX_WIDTH_PX))
-        .truncate()
-        .px_1p5()
-        .py_0p5()
-        .rounded_sm()
-        .bg(rgb(colors.bg_panel))
-        .border_1()
-        .border_color(rgb(colors.status_running))
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(colors.status_running))
-        .child(label)
-}
-
-/// Renders a two-column label/value telemetry row inside the Keep Alive popover.
-fn render_status_row(
-    label: &'static str,
-    value: &'static str,
-    colors: ThemeColors,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(colors.text_muted))
-                .child(label),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.text_primary))
-                .child(value),
-        )
-}
-
-/// Maps `ClamshellBehavior` to its status accent color (muted when off, green when lid-safe, amber when idle-only).
-const fn clamshell_accent_color(behavior: ClamshellBehavior, colors: ThemeColors) -> u32 {
-    match behavior {
-        ClamshellBehavior::IdleSleepAllowed => colors.status_stopped,
-        ClamshellBehavior::AppleClamshellSupported => colors.status_running,
-        ClamshellBehavior::IdleOnlyAcNoExternalDisplay
-        | ClamshellBehavior::IdleOnlyOnBattery
-        | ClamshellBehavior::IdleOnlyUnknownPower => colors.status_attention,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use code_buddy_core::{
         BuddyIconId, BuddyPose, BuddySpecies, BuddySpriteCommand, CockpitController,
         DetectedAgentKind, Host, HostId, IconPackId, PanelSlot, RightDrawerTab, SessionStatus,
-        StandardBuddy, TYPING_FRAME_DURATION_MS,
+        StandardBuddy, TYPING_FRAME_DURATION_MS, ThemeColors, ThemePreset,
     };
 
     use super::{
         BUDDY_PICKER_ESTIMATED_HEIGHT_PX, BUDDY_PICKER_VERTICAL_ALIGN_OFFSET_PX,
         BUDDY_PICKER_WIDTH_PX, BuddiesSliverState, BuddyCharacterPickerState,
-        BuddyCharacterPickerViewport, KEEP_ALIVE_POPOVER_WIDTH_PX, SIDEBAR_POPOVER_EDGE_MARGIN_PX,
+        BuddyCharacterPickerViewport, SIDEBAR_POPOVER_EDGE_MARGIN_PX,
         SIDEBAR_POPOVER_HORIZONTAL_GAP_PX, active_builtin_icon_for_session,
         apply_buddy_picker_sprite, buddy_character_picker_anchor, buddy_picker_reset_label,
         buddy_picker_show_use_for_all, condensed_ambient_tooltip,
-        condensed_unread_attention_tooltip, has_any_live_sprite_overrides,
-        keep_alive_popover_anchor, right_drawer_footer_label, select_buddy_picker_pack,
+        condensed_unread_attention_text_color, condensed_unread_attention_tooltip,
+        has_any_live_sprite_overrides, right_drawer_footer_label, select_buddy_picker_pack,
         should_poll_inline_buddies, toggle_buddy_character_picker,
     };
     use crate::panels::AmbientFooterProps;
@@ -1824,7 +1327,14 @@ mod tests {
             TYPING_FRAME_DURATION_MS
         ));
 
-        controller.set_panel_visible(PanelSlot::Sidebar, false)?;
+        assert!(
+            controller
+                .set_panel_visible(PanelSlot::Sidebar, false)
+                .is_err()
+        );
+        assert!(controller.is_panel_visible(PanelSlot::Sidebar));
+
+        controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
         assert!(!should_poll_inline_buddies(&controller, true, false));
         assert!(!buddies.poll_frame_changed_if_visible(
             &controller,
@@ -1839,23 +1349,13 @@ mod tests {
             TYPING_FRAME_DURATION_MS * 3
         ));
 
-        controller.set_panel_visible(PanelSlot::Sidebar, true)?;
-        controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
-        assert!(!should_poll_inline_buddies(&controller, true, false));
-        assert!(!buddies.poll_frame_changed_if_visible(
-            &controller,
-            true,
-            None,
-            TYPING_FRAME_DURATION_MS * 4
-        ));
-
         controller.set_panel_visible(PanelSlot::BuddiesSliver, true)?;
         assert!(!should_poll_inline_buddies(&controller, false, false));
         assert!(!buddies.poll_frame_changed_if_visible(
             &controller,
             false,
             None,
-            TYPING_FRAME_DURATION_MS * 5
+            TYPING_FRAME_DURATION_MS * 4
         ));
 
         assert!(should_poll_inline_buddies(&controller, true, false));
@@ -1925,96 +1425,26 @@ mod tests {
     }
 
     #[test]
-    fn keep_alive_popover_anchors_beside_sidebar_and_clamps_on_narrow_windows() {
-        let preferred_left = theme::SIDEBAR_WIDTH_PX + SIDEBAR_POPOVER_HORIZONTAL_GAP_PX;
-        let condensed_left = theme::SIDEBAR_CONDENSED_WIDTH_PX + SIDEBAR_POPOVER_HORIZONTAL_GAP_PX;
-        let hidden_left = SIDEBAR_POPOVER_HORIZONTAL_GAP_PX;
-        let clamp_boundary =
-            preferred_left + KEEP_ALIVE_POPOVER_WIDTH_PX + SIDEBAR_POPOVER_EDGE_MARGIN_PX;
-
-        let default_anchor =
-            keep_alive_popover_anchor(theme::DEFAULT_WINDOW_WIDTH_PX, theme::SIDEBAR_WIDTH_PX);
-        assert_eq!(default_anchor.left_px, preferred_left);
-        assert_eq!(default_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
-        assert!(default_anchor.bottom_px > 0.0);
-        assert!(
-            default_anchor.left_px + default_anchor.width_px + SIDEBAR_POPOVER_EDGE_MARGIN_PX
-                <= theme::DEFAULT_WINDOW_WIDTH_PX
-        );
-
-        let condensed_anchor = keep_alive_popover_anchor(
-            theme::DEFAULT_WINDOW_WIDTH_PX,
-            theme::SIDEBAR_CONDENSED_WIDTH_PX,
-        );
-        assert_eq!(condensed_anchor.left_px, condensed_left);
-        assert_eq!(condensed_anchor.left_px, 68.0);
-        assert_eq!(condensed_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
-
-        let condensed_clamp_boundary =
-            condensed_left + KEEP_ALIVE_POPOVER_WIDTH_PX + SIDEBAR_POPOVER_EDGE_MARGIN_PX;
-        let condensed_at_boundary =
-            keep_alive_popover_anchor(condensed_clamp_boundary, theme::SIDEBAR_CONDENSED_WIDTH_PX);
-        assert_eq!(condensed_at_boundary.left_px, condensed_left);
-        assert_eq!(condensed_at_boundary.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
-
-        let condensed_just_below = keep_alive_popover_anchor(
-            condensed_clamp_boundary - 1.0,
-            theme::SIDEBAR_CONDENSED_WIDTH_PX,
-        );
-        assert_eq!(condensed_just_below.left_px, condensed_left - 1.0);
-        assert_eq!(condensed_just_below.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
-
-        let hidden_anchor = keep_alive_popover_anchor(theme::DEFAULT_WINDOW_WIDTH_PX, 0.0);
-        assert_eq!(hidden_anchor.left_px, hidden_left);
-        assert_eq!(hidden_anchor.left_px, 8.0);
-
-        for invalid_sidebar in [-12.0, f32::NAN, f32::INFINITY] {
-            let sanitized_anchor =
-                keep_alive_popover_anchor(theme::DEFAULT_WINDOW_WIDTH_PX, invalid_sidebar);
-            assert_eq!(sanitized_anchor.left_px, hidden_left);
-        }
-
-        let compact_anchor =
-            keep_alive_popover_anchor(COMPACT_WINDOW_WIDTH_PX, theme::SIDEBAR_WIDTH_PX);
-        assert_eq!(compact_anchor.left_px, preferred_left);
-        assert_eq!(compact_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
-        assert!(
-            compact_anchor.left_px + compact_anchor.width_px + SIDEBAR_POPOVER_EDGE_MARGIN_PX
-                <= COMPACT_WINDOW_WIDTH_PX
-        );
-
-        let at_boundary = keep_alive_popover_anchor(clamp_boundary, theme::SIDEBAR_WIDTH_PX);
-        assert_eq!(at_boundary.left_px, preferred_left);
-        assert_eq!(at_boundary.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
-
-        let just_below = keep_alive_popover_anchor(clamp_boundary - 1.0, theme::SIDEBAR_WIDTH_PX);
-        assert_eq!(just_below.left_px, preferred_left - 1.0);
-        assert_eq!(just_below.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
-
-        let narrow_anchor =
-            keep_alive_popover_anchor(NARROW_WINDOW_WIDTH_PX, theme::SIDEBAR_WIDTH_PX);
-        assert!(narrow_anchor.left_px >= SIDEBAR_POPOVER_EDGE_MARGIN_PX);
-        assert!(narrow_anchor.left_px < preferred_left);
-        assert_eq!(narrow_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
-        assert!(
-            narrow_anchor.left_px + narrow_anchor.width_px + SIDEBAR_POPOVER_EDGE_MARGIN_PX
-                <= NARROW_WINDOW_WIDTH_PX
-        );
-
-        let tiny_anchor = keep_alive_popover_anchor(TINY_WINDOW_WIDTH_PX, theme::SIDEBAR_WIDTH_PX);
-        assert_eq!(tiny_anchor.left_px, SIDEBAR_POPOVER_EDGE_MARGIN_PX);
+    fn condensed_unread_attention_badge_uses_wcag_contrasting_foreground_for_custom_colors() {
+        let light_attention = ThemeColors::resolve(ThemePreset::MonochromeLight, Some(0xFDE047));
         assert_eq!(
-            tiny_anchor.width_px,
-            TINY_WINDOW_WIDTH_PX - 2.0 * SIDEBAR_POPOVER_EDGE_MARGIN_PX
+            condensed_unread_attention_text_color(light_attention),
+            theme::contrasting_foreground_for_bg(light_attention.status_attention)
         );
-        assert!(
-            tiny_anchor.left_px + tiny_anchor.width_px + SIDEBAR_POPOVER_EDGE_MARGIN_PX
-                <= TINY_WINDOW_WIDTH_PX
+        assert_eq!(
+            condensed_unread_attention_text_color(light_attention),
+            0x0F172A
         );
 
-        let zero_anchor = keep_alive_popover_anchor(0.0, theme::SIDEBAR_WIDTH_PX);
-        assert_eq!(zero_anchor.left_px, preferred_left);
-        assert_eq!(zero_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
+        let dark_attention = ThemeColors::resolve(ThemePreset::Midnight, Some(0x1E3A8A));
+        assert_eq!(
+            condensed_unread_attention_text_color(dark_attention),
+            theme::contrasting_foreground_for_bg(dark_attention.status_attention)
+        );
+        assert_eq!(
+            condensed_unread_attention_text_color(dark_attention),
+            0xFFFFFF
+        );
     }
 
     #[test]
@@ -2116,13 +1546,11 @@ mod tests {
         );
         assert!(visible_deadline.is_some());
 
-        controller.set_panel_visible(PanelSlot::Sidebar, false)?;
-        assert_eq!(
-            buddies.next_frame_deadline_ms(&controller, true, None, 100),
-            None
+        assert!(
+            controller
+                .set_panel_visible(PanelSlot::Sidebar, false)
+                .is_err()
         );
-
-        controller.set_panel_visible(PanelSlot::Sidebar, true)?;
         controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
         assert_eq!(
             buddies.next_frame_deadline_ms(&controller, true, None, 100),
@@ -2581,16 +2009,11 @@ mod tests {
             TYPING_FRAME_DURATION_MS * 2
         ));
 
-        controller.set_panel_visible(PanelSlot::Sidebar, false)?;
-        assert!(!should_poll_inline_buddies(&controller, true, true));
-        assert!(!buddies.poll_frame_changed_if_visible(
-            &controller,
-            true,
-            picker,
-            TYPING_FRAME_DURATION_MS * 3
-        ));
-
-        controller.set_panel_visible(PanelSlot::Sidebar, true)?;
+        assert!(
+            controller
+                .set_panel_visible(PanelSlot::Sidebar, false)
+                .is_err()
+        );
         controller.set_panel_visible(PanelSlot::BuddiesSliver, true)?;
         buddies
             .controller
@@ -2599,13 +2022,13 @@ mod tests {
             &controller,
             true,
             picker,
-            TYPING_FRAME_DURATION_MS * 4
+            TYPING_FRAME_DURATION_MS * 3
         ));
         assert!(buddies.poll_frame_changed_if_visible(
             &controller,
             true,
             picker,
-            TYPING_FRAME_DURATION_MS * 5
+            TYPING_FRAME_DURATION_MS * 4
         ));
         assert!(buddies.poll_frame_changed_if_visible(
             &controller,
@@ -2893,11 +2316,10 @@ mod tests {
     }
 
     #[test]
-    fn kanban_buddies_polling_animates_while_sidebar_is_hidden_and_stops_when_closed_or_blurred()
+    fn kanban_buddies_polling_animates_while_inline_buddies_hidden_and_stops_when_closed_or_blurred()
     -> Result<(), code_buddy_core::CoreError> {
         let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
         let _s1 = controller.create_session(&HostId::new("mbp"), "Linked session".into(), None)?;
-        controller.set_panel_visible(PanelSlot::Sidebar, false)?;
         controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
 
         let mut buddies = BuddiesSliverState::new();

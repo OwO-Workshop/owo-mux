@@ -53,7 +53,7 @@ pub struct PersistedSession {
     pub tmux_pane_id: Option<String>,
 }
 
-/// Display mode of the Left Sessions Sidebar (`Expanded` 264 px, `Condensed` 60 px icon rail, or `Hidden` 0 px).
+/// Display mode of the Left Sessions Sidebar (`Expanded` 264 px or `Condensed` 60 px icon rail).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarMode {
     /// Full 264 px Sessions Sidebar displaying titles, subtitles, hosts, and full footer controls.
@@ -61,8 +61,6 @@ pub enum SidebarMode {
     Expanded,
     /// Compact 60 px icon-only Sessions rail displaying Buddy tiles and compact icon footer controls.
     Condensed,
-    /// Collapsed 0 px Sidebar leaving only the floating top-left restore chip (`»`).
-    Hidden,
 }
 
 impl SidebarMode {
@@ -71,30 +69,24 @@ impl SidebarMode {
         match self {
             Self::Expanded => "expanded",
             Self::Condensed => "condensed",
-            Self::Hidden => "hidden",
         }
     }
 
-    /// Parses a trimmed wire string from `sessions.json` into a `SidebarMode`, returning `None` for unknown values.
+    /// Parses a trimmed, case-insensitive wire string from `sessions.json` into a `SidebarMode`,
+    /// migrating legacy `"hidden"` values gracefully to `Condensed` and returning `None` for unknown values.
     pub fn from_wire_str(raw: &str) -> Option<Self> {
-        match raw.trim() {
+        match raw.trim().to_ascii_lowercase().as_str() {
             "expanded" => Some(Self::Expanded),
-            "condensed" => Some(Self::Condensed),
-            "hidden" => Some(Self::Hidden),
+            "condensed" | "hidden" => Some(Self::Condensed),
             _ => None,
         }
     }
 
-    /// Returns `true` when the Left Sessions Sidebar is visible on screen (`Expanded` or `Condensed`).
-    pub const fn is_visible(self) -> bool {
-        !matches!(self, Self::Hidden)
-    }
-
-    /// Toggles between `Expanded` and `Condensed`, expanding to `Expanded` if currently `Hidden`.
+    /// Toggles between `Expanded` and `Condensed`.
     pub const fn toggle_condensed(self) -> Self {
         match self {
             Self::Expanded => Self::Condensed,
-            Self::Condensed | Self::Hidden => Self::Expanded,
+            Self::Condensed => Self::Expanded,
         }
     }
 }
@@ -104,7 +96,7 @@ impl SidebarMode {
 pub struct PersistedSessionsState {
     /// Persisted Sessions in Sidebar display order.
     pub sessions: Vec<PersistedSession>,
-    /// Persisted Left Sessions Sidebar display mode (`Expanded`, `Condensed`, or `Hidden`).
+    /// Persisted Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
     pub sidebar_mode: SidebarMode,
 }
 
