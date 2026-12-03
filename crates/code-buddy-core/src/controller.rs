@@ -357,6 +357,40 @@ impl CockpitController {
         Ok(())
     }
 
+    /// Moves `session_id` to `target_index` (clamped to the last valid slot) while preserving active focus and 1-to-1 Buddy alignment.
+    ///
+    /// Returns `Ok(true)` when the display order changed, `Ok(false)` on a no-op, or `Err(CoreError::UnknownSession)` if `session_id` is absent.
+    pub fn reorder_session(
+        &mut self,
+        session_id: SessionId,
+        target_index: usize,
+    ) -> Result<bool, CoreError> {
+        let current_index = self
+            .sessions
+            .iter()
+            .position(|session| session.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        let clamped_target = target_index.min(self.sessions.len() - 1);
+        if current_index == clamped_target {
+            return Ok(false);
+        }
+
+        let session = self.sessions.remove(current_index);
+        self.sessions.insert(clamped_target, session);
+
+        if let Some(buddy_index) = self
+            .buddies
+            .iter()
+            .position(|buddy| buddy.session_id == session_id)
+        {
+            let buddy = self.buddies.remove(buddy_index);
+            let buddy_target = clamped_target.min(self.buddies.len());
+            self.buddies.insert(buddy_target, buddy);
+        }
+
+        Ok(true)
+    }
+
     /// Focuses the given Session and clears its unread attention flag.
     pub fn focus_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
         let index = self

@@ -27,23 +27,23 @@ use code_buddy_core::{
     ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase,
     TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
-    artifact_kind_wire_name, build_ticket_dispatch_prompt, capture_persisted_sessions,
-    decode_working_directory_path, default_ambient_state_path, default_sessions_state_path,
-    default_settings_path, encode_primary_screen_cmd_shortcut, execute_get_session_status,
-    execute_list_sessions, execute_read_terminal, execute_send_keys, expand_tilde_path,
-    extract_logical_line_at, extract_word_at, file_url_to_html_path, format_dropped_paths,
-    format_shell_path, group_tickets, handle_removed_keep_alive_popover, is_safe_openable_url,
-    is_ticket_sync_stale, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
-    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
-    normalize_html_artifact_path, plan_worktree_dispatch, resolve_active_session_repo,
+    artifact_kind_wire_name, build_ticket_dispatch_prompt,
+    capture_persisted_sessions_preserving_order, decode_working_directory_path,
+    default_ambient_state_path, default_sessions_state_path, default_settings_path,
+    encode_primary_screen_cmd_shortcut, execute_get_session_status, execute_list_sessions,
+    execute_read_terminal, execute_send_keys, expand_tilde_path, extract_logical_line_at,
+    extract_word_at, file_url_to_html_path, format_dropped_paths, format_shell_path, group_tickets,
+    handle_removed_keep_alive_popover, is_safe_openable_url, is_ticket_sync_stale,
+    is_valid_agent_command, load_ambient_state, load_app_settings_or_default, load_sessions_state,
+    match_configured_repo_for_dir, merge_repo_ticket_records, normalize_html_artifact_path,
+    persisted_adoption_target_index, plan_worktree_dispatch, resolve_active_session_repo,
     resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
     resolve_target_session_id, save_ambient_state_atomic, save_app_settings_atomic,
     save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
     serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
     serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
     serialize_panels_payload, serialize_tickets_payload, serialize_tickets_state_payload,
-    session_id_to_json, should_auto_refresh_visible_tickets, take_matching_persisted_remote,
-    tickets_next_deadline_ms,
+    session_id_to_json, should_auto_refresh_visible_tickets, tickets_next_deadline_ms,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
@@ -66,11 +66,12 @@ use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
 use crate::panels::{
     AmbientFooterProps, AmbientSliverHost, ArtifactListProps, ArtifactPanelHost,
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
-    CommandPaletteState, RightDrawerProps, TicketDetailModalState, TicketsPanelState,
-    ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
-    render_ambient_sliver, render_buddy_character_picker, render_command_palette,
-    render_right_drawer, render_sidebar_panel, render_ticket_detail_modal,
-    render_tickets_kanban_modal, select_buddy_picker_pack, toggle_buddy_character_picker,
+    CommandPaletteState, RightDrawerProps, SessionDragReorderState, SidebarItemSpan,
+    TicketDetailModalState, TicketsPanelState, ZoomModalState, ZoomModalViewport,
+    active_builtin_icon_for_session, apply_buddy_picker_sprite, render_ambient_sliver,
+    render_buddy_character_picker, render_command_palette, render_right_drawer,
+    render_sidebar_panel, render_ticket_detail_modal, render_tickets_kanban_modal,
+    select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 use crate::remote_artifact::{
     RemoteArtifactCache, RemoteArtifactFetchTracker, RemoteArtifactRequest,
@@ -195,10 +196,18 @@ pub struct CockpitShell {
     sidebar_context_menu: Option<(SessionId, Point<Pixels>)>,
     /// Active floating Buddy character picker targeting a Sidebar Session row, if any.
     buddy_picker: Option<BuddyCharacterPickerState>,
+    /// Active or threshold-armed Sidebar Session drag-reorder interaction shared by Expanded and Condensed modes.
+    sidebar_drag: Option<SessionDragReorderState>,
+    /// Window-coordinate vertical spans of rendered Sidebar Session items populated during GPUI `prepaint`.
+    sidebar_item_spans: Rc<RefCell<Vec<SidebarItemSpan>>>,
     /// Resolved path to `~/Library/Application Support/code-buddy/sessions.json`, if `$HOME` is set.
     sessions_state_path: Option<PathBuf>,
-    /// Persisted local/remote `tmux` Session metadata waiting to re-associate as `drain_discovered_panes()` adopts live panes.
-    pending_remote_sessions: Vec<PersistedSession>,
+    /// Persisted local/remote `tmux` Session metadata paired with original `sessions.json` slot indices waiting for adoption.
+    pending_remote_sessions: Vec<(usize, PersistedSession)>,
+    /// Original `sessions.json` slot indices for restored/adopted live Sessions, cleared once the user manually reorders.
+    live_saved_session_slots: HashMap<SessionId, usize>,
+    /// Tracks whether the user manually reordered Sessions after startup so late remote adoption never overrides manual order.
+    user_reordered_sessions: bool,
     /// `tmux`-backed Hosts (local and remote) whose initial `list-panes` sync has already pruned stale persisted entries.
     pruned_remote_hosts: HashSet<HostId>,
     /// Tracks whether the user explicitly changed Session focus after startup so late remote adoption never steals focus.
@@ -408,15 +417,19 @@ impl CockpitShell {
             }
         };
         let initial_ambient_state = restore_startup_ambient_state(ambient_state_path.as_deref());
-        let (pending_remote_sessions, next_session_label_number, sidebar_mode) =
-            restore_startup_sessions(
-                &mut runtime,
-                &mut buddies,
-                sessions_state_path.as_deref(),
-                home_dir.as_deref(),
-                app_settings.default_sidebar_mode.to_sidebar_mode(),
-                &mut last_error,
-            );
+        let RestoredStartupSessions {
+            pending_remote_sessions,
+            live_saved_session_slots,
+            next_session_label_number,
+            sidebar_mode,
+        } = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            sessions_state_path.as_deref(),
+            home_dir.as_deref(),
+            app_settings.default_sidebar_mode.to_sidebar_mode(),
+            &mut last_error,
+        );
         let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller());
         let window_is_active = window.is_window_active();
         if let Err(err) = runtime.set_window_focused(window_is_active)
@@ -449,6 +462,7 @@ impl CockpitShell {
                     shell.sync_modal_webview_occlusion();
                 }
                 shell.terminal_selection.end_interaction();
+                shell.sidebar_drag = None;
                 shell.sidebar_context_menu = None;
                 shell.buddy_picker = None;
                 if shell.right_drawer_resize.end_drag() {
@@ -573,8 +587,12 @@ impl CockpitShell {
             sidebar_mode,
             sidebar_context_menu: None,
             buddy_picker: None,
+            sidebar_drag: None,
+            sidebar_item_spans: Rc::new(RefCell::new(Vec::new())),
             sessions_state_path,
             pending_remote_sessions,
+            live_saved_session_slots,
+            user_reordered_sessions: false,
             pruned_remote_hosts: HashSet::new(),
             user_switched_session: false,
             persisted_on_shutdown: false,
@@ -911,7 +929,7 @@ impl CockpitShell {
         let mut discovered = self.runtime.session_backend_mut().drain_discovered_panes();
         sort_discovered_panes_by_persisted_order(&mut discovered, &self.pending_remote_sessions);
         for pane in discovered {
-            let matched_persisted = take_matching_persisted_remote(
+            let matched_persisted = take_matching_indexed_persisted_remote(
                 &mut self.pending_remote_sessions,
                 &pane.host_id,
                 &pane.pane.pane_id,
@@ -926,8 +944,11 @@ impl CockpitShell {
                     None
                 }
             });
-            let title =
-                resolve_adopted_pane_title(&pane, &local_host_id, matched_persisted.as_ref());
+            let title = resolve_adopted_pane_title(
+                &pane,
+                &local_host_id,
+                matched_persisted.as_ref().map(|(_, entry)| entry),
+            );
             match self.runtime.adopt_session(
                 &pane.host_id,
                 title,
@@ -952,7 +973,22 @@ impl CockpitShell {
                             first_error = Some(err);
                         }
                     } else {
-                        if let Some(saved) = matched_persisted {
+                        if let Some((saved_slot, saved)) = matched_persisted {
+                            if !self.user_reordered_sessions {
+                                if let Some(target_index) = persisted_adoption_target_index(
+                                    self.runtime.controller().sessions(),
+                                    session_id,
+                                    saved_slot,
+                                    &self.live_saved_session_slots,
+                                ) && let Err(reorder_err) =
+                                    self.runtime.reorder_session(session_id, target_index)
+                                {
+                                    eprintln!(
+                                        "code-buddy failed to restore saved order for adopted session {session_id}: {reorder_err}"
+                                    );
+                                }
+                                self.live_saved_session_slots.insert(session_id, saved_slot);
+                            }
                             if saved.linked_ticket_id.is_some() {
                                 adopted_linked_ticket = true;
                             }
@@ -995,7 +1031,7 @@ impl CockpitShell {
             if self.pruned_remote_hosts.insert(host_id.clone()) {
                 let before_len = self.pending_remote_sessions.len();
                 self.pending_remote_sessions
-                    .retain(|entry| entry.host_id != host_id);
+                    .retain(|(_, entry)| entry.host_id != host_id);
                 if self.pending_remote_sessions.len() != before_len {
                     pruned_any = true;
                 }
@@ -1053,10 +1089,11 @@ impl CockpitShell {
             return;
         };
         let backend = self.runtime.session_backend();
-        let state = capture_persisted_sessions(
+        let state = capture_persisted_sessions_preserving_order(
             self.runtime.controller(),
             &self.buddies.controller,
             &self.pending_remote_sessions,
+            &self.live_saved_session_slots,
             |session_id| backend.session_tmux_pane_id(session_id),
         )
         .with_sidebar_mode(self.sidebar_mode);
@@ -2684,6 +2721,7 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
+        self.sidebar_drag = None;
         self.ambient_sliver.set_picker_open(false);
         let was_active = self.runtime.controller().active_session_id() == Some(session_id);
         let close_result = self.runtime.close_session(session_id);
@@ -2692,6 +2730,7 @@ impl CockpitShell {
             .controller
             .prune_closed_sessions(self.runtime.controller().sessions());
         if removed_from_controller {
+            self.live_saved_session_slots.remove(&session_id);
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
             if was_active {
@@ -2714,11 +2753,12 @@ impl CockpitShell {
         }
     }
 
-    /// Dismisses transient popovers, context menus, and inline rename state across the cockpit (`RULE-027`).
+    /// Dismisses transient popovers, context menus, active Sidebar drags, and inline rename state across the cockpit (`RULE-027`).
     fn dismiss_transient_overlays(&mut self) {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
+        self.sidebar_drag = None;
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
     }
@@ -2767,6 +2807,30 @@ impl CockpitShell {
             self.finish_session_focus_change(previous_active != Some(session_id), Some(window), cx);
         }
         cx.notify();
+    }
+
+    /// Focuses `session_id` on single left mouse-down in the Left Sessions Sidebar (Expanded or Condensed)
+    /// and arms a threshold-gated drag-reorder interaction when multiple Sessions exist.
+    pub(crate) fn handle_sidebar_session_mouse_down(
+        &mut self,
+        session_id: SessionId,
+        source_index: usize,
+        press_y_px: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_session_by_id(session_id, window, cx);
+        let sessions = self.runtime.controller().sessions();
+        if sessions.len() > 1
+            && let Some(resolved_index) = sessions
+                .get(source_index)
+                .filter(|session| session.id == session_id)
+                .map(|_| source_index)
+                .or_else(|| sessions.iter().position(|session| session.id == session_id))
+        {
+            self.sidebar_drag =
+                SessionDragReorderState::begin(session_id, resolved_index, press_y_px);
+        }
     }
 
     /// Enters inline rename mode on `session_id`'s Sidebar row, auto-expanding a Condensed Sidebar first
@@ -2846,6 +2910,7 @@ impl CockpitShell {
         }
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.sidebar_drag = None;
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
         let initial_pack = active_builtin_icon_for_session(
@@ -3180,6 +3245,7 @@ impl CockpitShell {
             &mut self.sidebar_rename,
             &mut self.sidebar_context_menu,
         );
+        self.sidebar_drag = None;
         self.terminal_selection.dismiss_context_menu();
         self.ambient_sliver.set_picker_open(false);
         self.artifact_panel.invalidate_bounds();
@@ -5137,7 +5203,78 @@ impl CockpitShell {
         }
     }
 
-    /// Routes root pointer movement to active right-drawer resize drags first, falling back to terminal text selection drags.
+    /// Updates an armed or active Sidebar Session drag from a capture or root pointer move,
+    /// returning `true` when a drag interaction consumed the event.
+    fn handle_sidebar_drag_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut drag) = self.sidebar_drag else {
+            return false;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.sidebar_drag = None;
+            cx.notify();
+            return true;
+        }
+        let sessions = self.runtime.controller().sessions();
+        let session_count = sessions.len();
+        let Some(current_source_index) = sessions
+            .iter()
+            .position(|session| session.id == drag.dragged_session_id)
+        else {
+            self.sidebar_drag = None;
+            cx.notify();
+            return true;
+        };
+        if session_count <= 1 {
+            self.sidebar_drag = None;
+            cx.notify();
+            return true;
+        }
+        drag.source_index = current_source_index;
+        let spans = self.sidebar_item_spans.borrow();
+        let visual_changed =
+            drag.update_pointer(f32::from(event.position.y), &spans, session_count);
+        drop(spans);
+        self.sidebar_drag = Some(drag);
+        if visual_changed {
+            cx.notify();
+        }
+        true
+    }
+
+    /// Finalizes an armed or active Sidebar Session drag on left mouse-up, committing any non-no-op
+    /// reorder and persisting `sessions.json`; returns `true` when a drag interaction consumed the event.
+    fn handle_sidebar_drag_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.button != MouseButton::Left || self.sidebar_drag.is_none() {
+            return false;
+        }
+        match commit_sidebar_drag_drop(
+            &mut self.sidebar_drag,
+            &mut self.runtime,
+            &mut self.live_saved_session_slots,
+            &mut self.user_reordered_sessions,
+        ) {
+            Ok(true) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// Routes root pointer movement to active right-drawer resize drags and Sidebar Session drags first, falling back to terminal text selection drags.
     fn handle_root_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -5146,6 +5283,9 @@ impl CockpitShell {
     ) {
         if self.right_drawer_resize.is_dragging() {
             self.handle_resize_drag_mouse_move(event, window, cx);
+            return;
+        }
+        if self.handle_sidebar_drag_mouse_move(event, cx) {
             return;
         }
         if cx.has_active_drag() {
@@ -5222,6 +5362,9 @@ impl CockpitShell {
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
             cx.notify();
+            return;
+        }
+        if self.handle_sidebar_drag_mouse_up(event, cx) {
             return;
         }
         let active_id = self.runtime.controller().active_session_id();
@@ -5567,6 +5710,16 @@ impl CockpitShell {
         }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+
+        if handle_sidebar_drag_escape_key(
+            &mut self.sidebar_drag,
+            keystroke.key.as_str(),
+            to_key_modifiers(modifiers),
+        ) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
 
         if let Some(rename) = self.sidebar_rename.as_mut() {
             let rename_still_valid = self.sidebar_mode == SidebarMode::Expanded
@@ -7883,12 +8036,59 @@ impl Render for CockpitShell {
             .absolute()
             .size_0()
         });
+        let active_sidebar_drag = self.sidebar_drag.filter(|drag| {
+            controller.sessions().len() > 1 && controller.session(drag.dragged_session_id).is_some()
+        });
+        let sidebar_drag_capture = active_sidebar_drag.map(|drag| {
+            let move_entity = cx.entity().clone();
+            let up_entity = cx.entity().clone();
+            let show_grab_cursor = drag.is_dragging;
+            canvas(
+                |_bounds, _window, _cx| {},
+                move |_bounds, (), window, _cx| {
+                    if show_grab_cursor {
+                        window.set_window_cursor_style(CursorStyle::ClosedHand);
+                    }
+                    window.on_mouse_event({
+                        let entity = move_entity.clone();
+                        move |event: &MouseMoveEvent, phase, _window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let consumed = entity.update(cx, |shell, cx| {
+                                    shell.handle_sidebar_drag_mouse_move(event, cx)
+                                });
+                                if consumed {
+                                    cx.stop_propagation();
+                                }
+                            }
+                        }
+                    });
+                    window.on_mouse_event({
+                        let entity = up_entity.clone();
+                        move |event: &MouseUpEvent, phase, _window, cx| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            {
+                                let consumed = entity.update(cx, |shell, cx| {
+                                    shell.handle_sidebar_drag_mouse_up(event, cx)
+                                });
+                                if consumed {
+                                    cx.stop_propagation();
+                                }
+                            }
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        });
         let sidebar_panel = render_sidebar_panel(
             controller,
             &mut self.buddies,
             sidebar_mode,
             active_sidebar_rename,
             active_buddy_picker.map(|picker| picker.session_id),
+            active_sidebar_drag,
+            &self.sidebar_item_spans,
             now_ms,
             ambient_props,
             colors,
@@ -7988,6 +8188,9 @@ impl Render for CockpitShell {
                     if shell.buddy_picker.take().is_some() {
                         changed = true;
                     }
+                    if shell.sidebar_drag.take().is_some() {
+                        changed = true;
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -8008,6 +8211,9 @@ impl Render for CockpitShell {
                         changed = true;
                     }
                     if shell.buddy_picker.take().is_some() {
+                        changed = true;
+                    }
+                    if shell.sidebar_drag.take().is_some() {
                         changed = true;
                     }
                     if shell.ambient_sliver.set_picker_open(false) {
@@ -8103,6 +8309,7 @@ impl Render for CockpitShell {
                 ))
             })
             .when_some(resize_drag_capture, |el, capture| el.child(capture))
+            .when_some(sidebar_drag_capture, |el, capture| el.child(capture))
     }
 }
 
@@ -8116,30 +8323,42 @@ impl Drop for CockpitShell {
     }
 }
 
-/// Consumes the first pre-#56 legacy local persisted entry (`tmux_pane_id: None`) so upgrading to local `tmux` preserves saved tab metadata.
+/// Removes and returns the persisted `(saved_slot, metadata)` entry matching `(host_id, tmux_pane_id)`, if present.
+fn take_matching_indexed_persisted_remote(
+    pending_remote: &mut Vec<(usize, PersistedSession)>,
+    host_id: &HostId,
+    tmux_pane_id: &str,
+) -> Option<(usize, PersistedSession)> {
+    let position = pending_remote.iter().position(|(_, entry)| {
+        &entry.host_id == host_id && entry.tmux_pane_id.as_deref() == Some(tmux_pane_id)
+    })?;
+    Some(pending_remote.remove(position))
+}
+
+/// Consumes the first pre-#56 legacy local persisted entry (`tmux_pane_id: None`) so upgrading to local `tmux` preserves saved tab metadata and slot order.
 fn take_first_legacy_local_persisted(
-    pending_persisted: &mut Vec<PersistedSession>,
+    pending_persisted: &mut Vec<(usize, PersistedSession)>,
     local_host_id: &HostId,
-) -> Option<PersistedSession> {
+) -> Option<(usize, PersistedSession)> {
     let position = pending_persisted
         .iter()
-        .position(|entry| &entry.host_id == local_host_id && entry.tmux_pane_id.is_none())?;
+        .position(|(_, entry)| &entry.host_id == local_host_id && entry.tmux_pane_id.is_none())?;
     Some(pending_persisted.remove(position))
 }
 
-/// Orders discovered `tmux` panes to match their saved `sessions.json` order, keeping unmatched panes stably afterward.
+/// Orders discovered `tmux` panes to match their saved `sessions.json` slot indices, keeping unmatched panes stably afterward.
 fn sort_discovered_panes_by_persisted_order(
     discovered: &mut [DiscoveredRemotePane],
-    pending_persisted: &[PersistedSession],
+    pending_persisted: &[(usize, PersistedSession)],
 ) {
     discovered.sort_by_key(|pane| {
         pending_persisted
             .iter()
-            .position(|saved| {
+            .find(|(_, saved)| {
                 saved.host_id == pane.host_id
                     && saved.tmux_pane_id.as_deref() == Some(pane.pane.pane_id.as_str())
             })
-            .unwrap_or(usize::MAX)
+            .map_or(usize::MAX, |(saved_slot, _)| *saved_slot)
     });
 }
 
@@ -8207,9 +8426,21 @@ where
     }
 }
 
+/// Startup Session restoration outcome returned by `restore_startup_sessions`.
+struct RestoredStartupSessions {
+    /// Persisted local/remote `tmux` metadata paired with original `sessions.json` slot indices waiting for adoption.
+    pending_remote_sessions: Vec<(usize, PersistedSession)>,
+    /// Original `sessions.json` slot indices for synchronously restored live local Sessions.
+    live_saved_session_slots: HashMap<SessionId, usize>,
+    /// Next numeric suffix counter for newly spawned default Session labels.
+    next_session_label_number: u64,
+    /// Restored Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
+    sidebar_mode: SidebarMode,
+}
+
 /// Restores persisted local Sessions in order on startup (or queues tmux metadata for adoption),
 /// restores persisted `SidebarMode` (defaulting to `default_sidebar_mode` when `sessions.json` is absent),
-/// and returns unmatched metadata, next label counter, and mode.
+/// and returns indexed pending metadata, live restored slot map, next label counter, and mode.
 fn restore_startup_sessions(
     runtime: &mut LiveRuntime,
     buddies: &mut BuddiesSliverState,
@@ -8217,9 +8448,10 @@ fn restore_startup_sessions(
     home_dir: Option<&str>,
     default_sidebar_mode: SidebarMode,
     last_error: &mut Option<String>,
-) -> (Vec<PersistedSession>, u64, SidebarMode) {
+) -> RestoredStartupSessions {
     let uses_local_tmux = runtime.session_backend().uses_local_tmux();
     let mut pending_remote_sessions = Vec::new();
+    let mut live_saved_session_slots = HashMap::new();
     let mut restored_local_count: u64 = 0;
     let mut pending_local_count: u64 = 0;
     let mut max_seen_label_number: u64 = 0;
@@ -8254,7 +8486,7 @@ fn restore_startup_sessions(
         let mut first_restored_local: Option<SessionId> = None;
         let mut active_restored_local: Option<SessionId> = None;
 
-        for entry in state.sessions {
+        for (saved_slot, entry) in state.sessions.into_iter().enumerate() {
             if let Some(label_num) = parse_trailing_session_number(&entry.title) {
                 max_seen_label_number = max_seen_label_number.max(label_num);
             }
@@ -8267,7 +8499,7 @@ fn restore_startup_sessions(
                     {
                         pending_local_count = next_count;
                     }
-                    pending_remote_sessions.push(entry);
+                    pending_remote_sessions.push((saved_slot, entry));
                 }
                 continue;
             }
@@ -8290,6 +8522,7 @@ fn restore_startup_sessions(
 
             match runtime.spawn_local_session(entry.title.clone(), resolved_dir) {
                 Ok(session_id) => {
+                    live_saved_session_slots.insert(session_id, saved_slot);
                     if let Some(next_count) = restored_local_count.checked_add(1) {
                         restored_local_count = next_count;
                     }
@@ -8346,11 +8579,12 @@ fn restore_startup_sessions(
         .checked_add(1)
         .unwrap_or(highest_index)
         .max(INITIAL_SESSION_LABEL_NUMBER);
-    (
+    RestoredStartupSessions {
         pending_remote_sessions,
-        next_label_number,
-        restored_sidebar_mode,
-    )
+        live_saved_session_slots,
+        next_session_label_number: next_label_number,
+        sidebar_mode: restored_sidebar_mode,
+    }
 }
 
 /// Extracts a trailing `#N` label suffix (for example `"zsh #4"` -> `Some(4)`) to prevent duplicate numbers after restore.
@@ -8867,6 +9101,56 @@ fn handle_buddy_picker_key(
     outcome
 }
 
+/// Cancels an armed or active Sidebar Session drag on unmodified `Escape`, returning `true` when consumed.
+fn handle_sidebar_drag_escape_key(
+    sidebar_drag: &mut Option<SessionDragReorderState>,
+    key: &str,
+    modifiers: KeyModifiers,
+) -> bool {
+    if sidebar_drag.is_some()
+        && !modifiers.platform
+        && !modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && key == "escape"
+    {
+        *sidebar_drag = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Completes a Sidebar Session drag on mouse-up: clears `sidebar_drag`, reorders `runtime` if active
+/// and non-no-op, and switches persistence tracking to manual order once Session order changes.
+fn commit_sidebar_drag_drop<S: SessionBackend, T: TerminalBackend>(
+    sidebar_drag: &mut Option<SessionDragReorderState>,
+    runtime: &mut CockpitRuntime<S, T>,
+    live_saved_session_slots: &mut HashMap<SessionId, usize>,
+    user_reordered_sessions: &mut bool,
+) -> Result<bool, CoreError> {
+    let Some(drag) = sidebar_drag.take() else {
+        return Ok(false);
+    };
+    let sessions = runtime.controller().sessions();
+    let session_count = sessions.len();
+    let Some(current_source_index) = sessions
+        .iter()
+        .position(|session| session.id == drag.dragged_session_id)
+    else {
+        return Ok(false);
+    };
+    let Some(target_index) = drag.target_index_for_drop(current_source_index, session_count) else {
+        return Ok(false);
+    };
+    let changed = runtime.reorder_session(drag.dragged_session_id, target_index)?;
+    if changed {
+        *user_reordered_sessions = true;
+        live_saved_session_slots.clear();
+    }
+    Ok(changed)
+}
+
 /// Switches the active workspace Icon Pack to `pack`, clears all live and pending-remote Buddy sprite
 /// overrides so every Session flips to `pack` immediately, and keeps `app_settings` and `buddy_picker` in sync.
 ///
@@ -8875,13 +9159,13 @@ fn apply_icon_pack_to_all_state(
     buddies: &mut code_buddy_core::BuddyStateController,
     app_settings: &mut AppSettings,
     buddy_picker: &mut Option<BuddyCharacterPickerState>,
-    pending_remote_sessions: &mut [PersistedSession],
+    pending_remote_sessions: &mut [(usize, PersistedSession)],
     pack: IconPackId,
 ) -> bool {
     let has_live_overrides = buddies.has_any_sprite_overrides();
     let has_pending_overrides = pending_remote_sessions
         .iter()
-        .any(|session| session.buddy_icon.is_some() || session.buddy_species.is_some());
+        .any(|(_, session)| session.buddy_icon.is_some() || session.buddy_species.is_some());
     if buddies.active_pack() == pack
         && app_settings.icon_pack == pack
         && !has_live_overrides
@@ -8895,7 +9179,7 @@ fn apply_icon_pack_to_all_state(
     if let Some(picker) = buddy_picker.as_mut() {
         picker.selected_pack = pack;
     }
-    for pending in pending_remote_sessions {
+    for (_, pending) in pending_remote_sessions {
         pending.buddy_icon = None;
         pending.buddy_species = None;
     }
@@ -9304,28 +9588,34 @@ mod tests {
         let mbp = HostId::new("mbp");
         let mini = HostId::new("mini");
         let persisted = vec![
-            PersistedSession {
-                host_id: mbp.clone(),
-                title: "Backend".into(),
-                working_directory: None,
-                linked_ticket_id: None,
-                buddy_species: None,
-                buddy_icon: None,
-                buddy_note: None,
-                active: false,
-                tmux_pane_id: Some("%5".into()),
-            },
-            PersistedSession {
-                host_id: mbp.clone(),
-                title: "Frontend".into(),
-                working_directory: None,
-                linked_ticket_id: None,
-                buddy_species: None,
-                buddy_icon: None,
-                buddy_note: None,
-                active: true,
-                tmux_pane_id: Some("%0".into()),
-            },
+            (
+                2usize,
+                PersistedSession {
+                    host_id: mbp.clone(),
+                    title: "Frontend".into(),
+                    working_directory: None,
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    buddy_note: None,
+                    active: true,
+                    tmux_pane_id: Some("%0".into()),
+                },
+            ),
+            (
+                0usize,
+                PersistedSession {
+                    host_id: mbp.clone(),
+                    title: "Backend".into(),
+                    working_directory: None,
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    buddy_note: None,
+                    active: false,
+                    tmux_pane_id: Some("%5".into()),
+                },
+            ),
         ];
 
         let make_pane = |host_id: &HostId, session_name: &str, window_name: &str, pane_id: &str| {
@@ -9361,7 +9651,7 @@ mod tests {
         assert_eq!(ordered_ids, vec!["%5", "%0", "%9"]);
 
         assert_eq!(
-            resolve_adopted_pane_title(&discovered[0], &mbp, Some(&persisted[0])),
+            resolve_adopted_pane_title(&discovered[0], &mbp, Some(&persisted[1].1)),
             "Backend"
         );
         assert_eq!(
@@ -9553,7 +9843,12 @@ mod tests {
         save_sessions_state_atomic(&temp_path, &saved_state)
             .map_err(|err| CoreError::backend("save test sessions", err.to_string()))?;
 
-        let (mut pending, next_label, restored_sidebar_mode) = restore_startup_sessions(
+        let RestoredStartupSessions {
+            pending_remote_sessions: mut pending,
+            live_saved_session_slots: live_slots,
+            next_session_label_number: next_label,
+            sidebar_mode: restored_sidebar_mode,
+        } = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
             Some(&temp_path),
@@ -9566,13 +9861,18 @@ mod tests {
         assert_eq!(restored_sidebar_mode, SidebarMode::Condensed);
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
         assert!(runtime.controller().sessions().is_empty());
+        assert!(live_slots.is_empty());
         assert_eq!(pending.len(), 2);
-        assert_eq!(pending[0].tmux_pane_id.as_deref(), Some("%0"));
-        assert_eq!(pending[1].tmux_pane_id, None);
+        assert_eq!(pending[0].0, 0);
+        assert_eq!(pending[0].1.tmux_pane_id.as_deref(), Some("%0"));
+        assert_eq!(pending[1].0, 1);
+        assert_eq!(pending[1].1.tmux_pane_id, None);
         let legacy = take_first_legacy_local_persisted(&mut pending, &HostId::new("mbp"));
         assert_eq!(
-            legacy.as_ref().map(|entry| entry.title.as_str()),
-            Some("Legacy PTY")
+            legacy
+                .as_ref()
+                .map(|(slot, entry)| (*slot, entry.title.as_str())),
+            Some((1, "Legacy PTY"))
         );
         assert_eq!(next_label, 5);
 
@@ -9581,7 +9881,7 @@ mod tests {
             r#"{"version":1,"sidebar_mode":"hidden","sessions":[]}"#,
         )
         .map_err(|err| CoreError::backend("write legacy hidden sessions", err.to_string()))?;
-        let (_pending_hidden, _next_hidden, restored_hidden_mode) = restore_startup_sessions(
+        let restored_hidden = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
             Some(&temp_path),
@@ -9590,11 +9890,11 @@ mod tests {
             &mut last_error,
         );
         assert_eq!(last_error, None);
-        assert_eq!(restored_hidden_mode, SidebarMode::Condensed);
+        assert_eq!(restored_hidden.sidebar_mode, SidebarMode::Condensed);
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
 
         let missing_path = temp_path.with_file_name("missing-sessions.json");
-        let (_pending_missing, _next_missing, default_mode) = restore_startup_sessions(
+        let restored_missing = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
             Some(&missing_path),
@@ -9603,7 +9903,7 @@ mod tests {
             &mut last_error,
         );
         assert_eq!(last_error, None);
-        assert_eq!(default_mode, SidebarMode::Condensed);
+        assert_eq!(restored_missing.sidebar_mode, SidebarMode::Condensed);
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
         Ok(())
     }
@@ -10016,8 +10316,13 @@ mod tests {
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
 
         let buddies = code_buddy_core::BuddyStateController::new();
-        let persisted = capture_persisted_sessions(runtime.controller(), &buddies, &[], |_| None)
-            .with_sidebar_mode(SidebarMode::Condensed);
+        let persisted = code_buddy_core::capture_persisted_sessions(
+            runtime.controller(),
+            &buddies,
+            &[],
+            |_| None,
+        )
+        .with_sidebar_mode(SidebarMode::Condensed);
         let encoded = code_buddy_core::serialize_sessions_state(&persisted);
         let decoded = code_buddy_core::parse_sessions_state(&encoded)
             .map_err(|err| CoreError::backend("parse sessions", err.to_string()))?;
@@ -10312,19 +10617,22 @@ mod tests {
             anchor_y_px: 120.0,
             selected_pack: IconPackId::FitnessFrenzy,
         });
-        let mut pending_remote = vec![PersistedSession {
-            host_id: HostId::new("mini"),
-            title: "Remote".into(),
-            working_directory: None,
-            linked_ticket_id: None,
-            buddy_species: Some(code_buddy_core::BuddySpecies::Gold),
-            buddy_icon: Some(BuddyIconId::FitnessFrenzy(
-                code_buddy_core::BuddySpecies::Gold,
-            )),
-            buddy_note: Some("remote note".into()),
-            active: false,
-            tmux_pane_id: Some("%4".into()),
-        }];
+        let mut pending_remote = vec![(
+            0usize,
+            PersistedSession {
+                host_id: HostId::new("mini"),
+                title: "Remote".into(),
+                working_directory: None,
+                linked_ticket_id: None,
+                buddy_species: Some(code_buddy_core::BuddySpecies::Gold),
+                buddy_icon: Some(BuddyIconId::FitnessFrenzy(
+                    code_buddy_core::BuddySpecies::Gold,
+                )),
+                buddy_note: Some("remote note".into()),
+                active: false,
+                tmux_pane_id: Some("%4".into()),
+            },
+        )];
 
         assert!(apply_icon_pack_to_all_state(
             &mut buddies,
@@ -10341,9 +10649,12 @@ mod tests {
         );
         assert!(!buddies.has_any_sprite_overrides());
         assert_eq!(buddies.note_override(s2), Some("keep note"));
-        assert_eq!(pending_remote[0].buddy_icon, None);
-        assert_eq!(pending_remote[0].buddy_species, None);
-        assert_eq!(pending_remote[0].buddy_note.as_deref(), Some("remote note"));
+        assert_eq!(pending_remote[0].1.buddy_icon, None);
+        assert_eq!(pending_remote[0].1.buddy_species, None);
+        assert_eq!(
+            pending_remote[0].1.buddy_note.as_deref(),
+            Some("remote note")
+        );
 
         let projected = buddies.project_buddies(&controller, 0);
         assert_eq!(
@@ -10378,5 +10689,192 @@ mod tests {
         ));
         assert!(!buddies.has_any_sprite_overrides());
         Ok(())
+    }
+
+    #[test]
+    fn sidebar_drag_escape_key_cancels_only_on_unmodified_escape() -> Result<(), String> {
+        let mut drag = SessionDragReorderState::begin(SessionId::new(1), 0, 120.0);
+        assert!(drag.is_some());
+
+        for (key, modifiers) in [
+            ("a", key_modifiers(false, false, false, false)),
+            ("enter", key_modifiers(false, false, false, false)),
+            ("escape", key_modifiers(true, false, false, false)),
+            ("escape", key_modifiers(false, true, false, false)),
+            ("escape", key_modifiers(false, false, true, false)),
+            ("escape", key_modifiers(false, false, false, true)),
+        ] {
+            assert!(
+                !handle_sidebar_drag_escape_key(&mut drag, key, modifiers),
+                "expected ({key:?}, {modifiers:?}) not to cancel sidebar drag"
+            );
+            assert!(drag.is_some());
+        }
+
+        assert!(handle_sidebar_drag_escape_key(
+            &mut drag,
+            "escape",
+            key_modifiers(false, false, false, false),
+        ));
+        assert!(drag.is_none());
+
+        assert!(!handle_sidebar_drag_escape_key(
+            &mut drag,
+            "escape",
+            key_modifiers(false, false, false, false),
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn commit_sidebar_drag_drop_reorders_updates_cycling_clears_saved_slots_and_ignores_noops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut runtime = build_sim_runtime()?;
+        let s1 = runtime.spawn_local_session("One".into(), None)?;
+        let s2 = runtime.spawn_local_session("Two".into(), None)?;
+        let s3 = runtime.spawn_local_session("Three".into(), None)?;
+        runtime.focus_session(s1)?;
+
+        let spans = vec![
+            SidebarItemSpan {
+                session_id: s1,
+                top_y_px: 100.0,
+                bottom_y_px: 144.0,
+            },
+            SidebarItemSpan {
+                session_id: s2,
+                top_y_px: 150.0,
+                bottom_y_px: 194.0,
+            },
+            SidebarItemSpan {
+                session_id: s3,
+                top_y_px: 200.0,
+                bottom_y_px: 244.0,
+            },
+        ];
+
+        let mut live_saved_slots = HashMap::from([(s1, 0usize), (s2, 1usize), (s3, 2usize)]);
+        let mut user_reordered = false;
+
+        let mut sub_threshold_drag = SessionDragReorderState::begin(s1, 0, 120.0);
+        if let Some(drag) = sub_threshold_drag.as_mut() {
+            assert!(!drag.update_pointer(124.5, &spans, 3));
+        }
+        assert!(!commit_sidebar_drag_drop(
+            &mut sub_threshold_drag,
+            &mut runtime,
+            &mut live_saved_slots,
+            &mut user_reordered,
+        )?);
+        assert!(sub_threshold_drag.is_none());
+        assert!(!user_reordered);
+        assert_eq!(live_saved_slots.len(), 3);
+
+        let mut noop_slot_drag = SessionDragReorderState::begin(s1, 0, 120.0);
+        if let Some(drag) = noop_slot_drag.as_mut() {
+            assert!(drag.update_pointer(126.0, &spans, 3));
+            assert_eq!(drag.drop_slot_index, 1);
+        }
+        assert!(!commit_sidebar_drag_drop(
+            &mut noop_slot_drag,
+            &mut runtime,
+            &mut live_saved_slots,
+            &mut user_reordered,
+        )?);
+        assert!(noop_slot_drag.is_none());
+        assert!(!user_reordered);
+        assert_eq!(live_saved_slots.len(), 3);
+
+        let mut closed_session_drag = SessionDragReorderState::begin(SessionId::new(999), 0, 120.0);
+        if let Some(drag) = closed_session_drag.as_mut() {
+            assert!(drag.update_pointer(240.0, &spans, 3));
+        }
+        assert!(!commit_sidebar_drag_drop(
+            &mut closed_session_drag,
+            &mut runtime,
+            &mut live_saved_slots,
+            &mut user_reordered,
+        )?);
+        assert!(closed_session_drag.is_none());
+        assert!(!user_reordered);
+
+        let mut active_drag = SessionDragReorderState::begin(s1, 0, 120.0);
+        if let Some(drag) = active_drag.as_mut() {
+            assert!(drag.update_pointer(240.0, &spans, 3));
+            assert_eq!(drag.drop_slot_index, 3);
+        }
+        assert!(commit_sidebar_drag_drop(
+            &mut active_drag,
+            &mut runtime,
+            &mut live_saved_slots,
+            &mut user_reordered,
+        )?);
+        assert!(active_drag.is_none());
+        assert!(user_reordered);
+        assert!(live_saved_slots.is_empty());
+
+        let ordered_ids: Vec<SessionId> = runtime
+            .controller()
+            .sessions()
+            .iter()
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(ordered_ids, vec![s2, s3, s1]);
+        assert_eq!(runtime.controller().active_session_id(), Some(s1));
+
+        assert_eq!(runtime.focus_next_session(), Some(s2));
+        assert_eq!(runtime.focus_next_session(), Some(s3));
+        assert_eq!(runtime.focus_previous_session(), Some(s2));
+        assert_eq!(runtime.focus_previous_session(), Some(s1));
+        Ok(())
+    }
+
+    #[test]
+    fn take_matching_indexed_persisted_remote_preserves_saved_slot_index() {
+        let mini = HostId::new("mini");
+        let mut pending = vec![
+            (
+                0usize,
+                PersistedSession {
+                    host_id: mini.clone(),
+                    title: "Top".into(),
+                    working_directory: None,
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    buddy_note: None,
+                    active: false,
+                    tmux_pane_id: Some("%1".into()),
+                },
+            ),
+            (
+                3usize,
+                PersistedSession {
+                    host_id: mini.clone(),
+                    title: "Bottom".into(),
+                    working_directory: None,
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    buddy_note: None,
+                    active: true,
+                    tmux_pane_id: Some("%4".into()),
+                },
+            ),
+        ];
+
+        let matched = take_matching_indexed_persisted_remote(&mut pending, &mini, "%4");
+        assert_eq!(
+            matched
+                .as_ref()
+                .map(|(slot, entry)| (*slot, entry.title.as_str())),
+            Some((3, "Bottom"))
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, 0);
+        assert_eq!(
+            take_matching_indexed_persisted_remote(&mut pending, &mini, "%4"),
+            None
+        );
     }
 }

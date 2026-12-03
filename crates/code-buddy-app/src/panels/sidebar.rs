@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use code_buddy_core::{
@@ -6,7 +8,7 @@ use code_buddy_core::{
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, ImageSource, MouseButton,
-    SharedString, Window, div, img, prelude::*, pulsating_between, px, rgb, rgba,
+    SharedString, Window, canvas, div, img, prelude::*, pulsating_between, px, rgb, rgba,
 };
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
@@ -41,6 +43,205 @@ const SIDEBAR_BUDDY_BUTTON_SIZE_PX: f32 =
 const TRANSPARENT_RGBA: u32 = 0x0000_0000;
 /// Hover tooltip copy explaining that clicking a Session's Buddy sprite opens the character picker.
 const BUDDY_SPRITE_TOOLTIP: &str = "Click to change icon";
+/// Minimum vertical pointer travel in logical pixels before a Sidebar Session press promotes into a reorder drag (`PROG-051`).
+pub(crate) const SESSION_DRAG_THRESHOLD_PX: f32 = 5.0;
+/// Logical height in pixels of the horizontal accent drop-insertion indicator rendered between Sidebar items while dragging.
+const DROP_INDICATOR_HEIGHT_PX: f32 = 2.0;
+/// Vertical outset in logical pixels centering the `2 px` drop bar inside inter-item gaps without shifting row layout.
+const DROP_INDICATOR_OUTSET_PX: f32 = 3.0;
+/// Dimmed opacity applied to the dragged Session row or Condensed tile while drag-reordering is active.
+const DRAGGED_SESSION_OPACITY: f32 = 0.55;
+
+/// Vertical window-coordinate span of one rendered Sidebar Session row or Condensed icon tile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SidebarItemSpan {
+    /// Session displayed at this visual slot.
+    pub session_id: SessionId,
+    /// Top edge of the rendered item in logical window pixels.
+    pub top_y_px: f32,
+    /// Bottom edge of the rendered item in logical window pixels.
+    pub bottom_y_px: f32,
+}
+
+/// Pure drag-reorder state machine shared by both Expanded rows and Condensed icon tiles (`RULE-027`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SessionDragReorderState {
+    /// Identifier of the Session being pressed or dragged.
+    pub dragged_session_id: SessionId,
+    /// Zero-based index of `dragged_session_id` in `controller.sessions()` when the press began.
+    pub source_index: usize,
+    /// Vertical window coordinate in logical pixels where the left mouse button was pressed.
+    pub press_y_px: f32,
+    /// Latest vertical window coordinate in logical pixels observed during pointer motion.
+    pub current_y_px: f32,
+    /// `true` once vertical travel reaches `SESSION_DRAG_THRESHOLD_PX` (`>= 5.0 px`).
+    pub is_dragging: bool,
+    /// Computed insertion boundary (`0..=session_count`) rendered as a `2 px` accent bar while dragging.
+    pub drop_slot_index: usize,
+}
+
+impl SessionDragReorderState {
+    /// Arms a potential Session drag-reorder interaction from a left mouse-down at `press_y_px`,
+    /// returning `None` if `press_y_px` is non-finite.
+    pub fn begin(session_id: SessionId, source_index: usize, press_y_px: f32) -> Option<Self> {
+        if !press_y_px.is_finite() {
+            return None;
+        }
+        Some(Self {
+            dragged_session_id: session_id,
+            source_index,
+            press_y_px,
+            current_y_px: press_y_px,
+            is_dragging: false,
+            drop_slot_index: source_index,
+        })
+    }
+
+    /// Updates pointer position and activates dragging once travel reaches `SESSION_DRAG_THRESHOLD_PX`.
+    ///
+    /// Returns `true` only when visible drag state changed (activation or `drop_slot_index` change)
+    /// so callers avoid redundant GPUI repaints.
+    pub fn update_pointer(
+        &mut self,
+        pointer_y_px: f32,
+        spans: &[SidebarItemSpan],
+        session_count: usize,
+    ) -> bool {
+        if !pointer_y_px.is_finite() {
+            return false;
+        }
+        self.current_y_px = pointer_y_px;
+        let was_dragging = self.is_dragging;
+        let previous_slot = self.drop_slot_index;
+        if !self.is_dragging && (pointer_y_px - self.press_y_px).abs() >= SESSION_DRAG_THRESHOLD_PX
+        {
+            self.is_dragging = true;
+        }
+        if self.is_dragging {
+            self.drop_slot_index =
+                compute_drop_slot_index(pointer_y_px, spans, session_count, self.source_index);
+        }
+        (!was_dragging && self.is_dragging)
+            || (self.is_dragging && self.drop_slot_index != previous_slot)
+    }
+
+    /// Resolves the final `reorder_session` target index on mouse-up, returning `None` when dragging
+    /// never activated or the drop lands in a no-op slot adjacent to `current_source_index`.
+    pub fn target_index_for_drop(
+        &self,
+        current_source_index: usize,
+        session_count: usize,
+    ) -> Option<usize> {
+        if !self.is_dragging {
+            return None;
+        }
+        drop_slot_to_target_index(current_source_index, self.drop_slot_index, session_count)
+    }
+}
+
+/// Computes the insertion boundary (`0..=session_count`) from vertical pointer position against rendered item midpoints.
+pub(crate) fn compute_drop_slot_index(
+    pointer_y_px: f32,
+    spans: &[SidebarItemSpan],
+    session_count: usize,
+    fallback_slot: usize,
+) -> usize {
+    if session_count == 0 || !pointer_y_px.is_finite() {
+        return 0;
+    }
+    let mut saw_valid_span = false;
+    for (index, span) in spans.iter().take(session_count).enumerate() {
+        if !span.top_y_px.is_finite()
+            || !span.bottom_y_px.is_finite()
+            || span.bottom_y_px <= span.top_y_px
+        {
+            continue;
+        }
+        saw_valid_span = true;
+        let midpoint_y = (span.top_y_px + span.bottom_y_px) * 0.5;
+        if pointer_y_px < midpoint_y {
+            return index;
+        }
+    }
+    if saw_valid_span {
+        spans.len().min(session_count)
+    } else {
+        fallback_slot.min(session_count)
+    }
+}
+
+/// Converts a visual boundary `drop_slot_index` (`0..=session_count`) into the post-removal `target_index`
+/// passed to `CockpitController::reorder_session`, returning `None` on no-op or invalid bounds.
+pub(crate) fn drop_slot_to_target_index(
+    source_index: usize,
+    drop_slot_index: usize,
+    session_count: usize,
+) -> Option<usize> {
+    if session_count <= 1 || source_index >= session_count {
+        return None;
+    }
+    let clamped_slot = drop_slot_index.min(session_count);
+    if clamped_slot == source_index || clamped_slot == source_index.saturating_add(1) {
+        return None;
+    }
+    let target = if clamped_slot > source_index {
+        clamped_slot - 1
+    } else {
+        clamped_slot
+    };
+    Some(target.min(session_count - 1))
+}
+
+/// Edge of a Sidebar item where the `2 px` horizontal drop-insertion bar attaches without shifting layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropBarEdge {
+    /// Horizontal bar anchored just above the top edge of the item.
+    Top,
+    /// Horizontal bar anchored just below the bottom edge of the last item.
+    Bottom,
+}
+
+/// Renders a non-layout-shifting `2 px` accent drop-insertion bar anchored to `edge` (`RULE-027`).
+fn render_drop_insertion_bar(edge: DropBarEdge, colors: ThemeColors) -> AnyElement {
+    let base = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .h(px(DROP_INDICATOR_HEIGHT_PX))
+        .rounded_full()
+        .bg(rgb(colors.border_accent));
+    match edge {
+        DropBarEdge::Top => base.top(px(-DROP_INDICATOR_OUTSET_PX)).into_any_element(),
+        DropBarEdge::Bottom => base
+            .bottom(px(-DROP_INDICATOR_OUTSET_PX))
+            .into_any_element(),
+    }
+}
+
+/// Records the exact window-coordinate vertical span of Sidebar item `index` during GPUI `prepaint`
+/// without inserting a hitbox or blocking pointer/hover interactions.
+fn render_item_span_recorder(
+    index: usize,
+    session_id: SessionId,
+    item_spans: Rc<RefCell<Vec<SidebarItemSpan>>>,
+) -> AnyElement {
+    canvas(
+        move |bounds, _window, _cx| {
+            let mut spans = item_spans.borrow_mut();
+            if let Some(slot) = spans.get_mut(index) {
+                *slot = SidebarItemSpan {
+                    session_id,
+                    top_y_px: f32::from(bounds.origin.y),
+                    bottom_y_px: f32::from(bounds.bottom()),
+                };
+            }
+        },
+        |_bounds, (), _window, _cx| {},
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
 
 /// Action triggered when clicking a single-action pill in the bottom-left Sidebar shortcut strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -556,6 +757,8 @@ fn render_condensed_sidebar_panel(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
     active_picker_session_id: Option<SessionId>,
+    active_drag: Option<SessionDragReorderState>,
+    item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
     now_ms: u64,
     ambient_props: AmbientFooterProps,
     colors: ThemeColors,
@@ -564,6 +767,7 @@ fn render_condensed_sidebar_panel(
 ) -> impl IntoElement + use<> {
     let active_id = controller.active_session_id();
     let sessions = controller.sessions();
+    let active_visual_drag = active_drag.filter(|drag| drag.is_dragging);
     let hosts = controller.hosts();
     let buddies_visible = controller.is_panel_visible(PanelSlot::BuddiesSliver);
     let projected_buddies = if buddies_visible {
@@ -589,6 +793,12 @@ fn render_condensed_sidebar_panel(
         let is_active = active_id == Some(session.id);
         let session_id = session.id;
         let is_picker_target = active_picker_session_id == Some(session_id);
+        let is_dragged_item =
+            active_visual_drag.is_some_and(|drag| drag.dragged_session_id == session_id);
+        let show_drop_before = active_visual_drag.is_some_and(|drag| drag.drop_slot_index == index);
+        let show_drop_after = active_visual_drag.is_some_and(|drag| {
+            index + 1 == sessions.len() && drag.drop_slot_index >= sessions.len()
+        });
         let session_host = hosts.iter().find(|host| host.id == session.host_id);
         let is_lid_safe = session_host.is_some_and(|host| host.is_lid_safe);
         let palette = resolve_session_item_palette(
@@ -654,13 +864,20 @@ fn render_condensed_sidebar_panel(
             .justify_center()
             .border_2()
             .bg(rgb(palette.bg_color))
+            .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
             .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
             .tooltip(simple_tooltip_builder(tooltip, colors))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |shell, _, window, cx| {
+                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    shell.focus_session_by_id(session_id, window, cx);
+                    shell.handle_sidebar_session_mouse_down(
+                        session_id,
+                        index,
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
                 }),
             )
             .on_mouse_down(
@@ -670,7 +887,18 @@ fn render_condensed_sidebar_panel(
                     shell.open_sidebar_context_menu(session_id, event.position, window, cx);
                 }),
             )
-            .child(tile_content);
+            .child(render_item_span_recorder(
+                index,
+                session_id,
+                Rc::clone(item_spans),
+            ))
+            .child(tile_content)
+            .when(show_drop_before, |el| {
+                el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
+            })
+            .when(show_drop_after, |el| {
+                el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
+            });
 
         tile = match palette.border_color {
             Some(hex) => tile.border_color(rgb(hex)),
@@ -789,17 +1017,34 @@ pub(crate) fn render_sidebar_panel(
     sidebar_mode: SidebarMode,
     active_rename: Option<&InlineSessionRename>,
     active_picker_session_id: Option<SessionId>,
+    active_drag: Option<SessionDragReorderState>,
+    item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
     now_ms: u64,
     ambient_props: AmbientFooterProps,
     colors: ThemeColors,
     window: &mut Window,
     cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
+    {
+        let mut spans = item_spans.borrow_mut();
+        spans.clear();
+        spans.resize(
+            controller.sessions().len(),
+            SidebarItemSpan {
+                session_id: SessionId::new(0),
+                top_y_px: 0.0,
+                bottom_y_px: 0.0,
+            },
+        );
+    }
+
     if sidebar_mode == SidebarMode::Condensed {
         return render_condensed_sidebar_panel(
             controller,
             buddies_state,
             active_picker_session_id,
+            active_drag,
+            item_spans,
             now_ms,
             ambient_props,
             colors,
@@ -810,6 +1055,7 @@ pub(crate) fn render_sidebar_panel(
     }
     let active_id = controller.active_session_id();
     let sessions = controller.sessions();
+    let active_visual_drag = active_drag.filter(|drag| drag.is_dragging);
     let unread_count = controller.unread_attention_count();
     let buddies_visible = controller.is_panel_visible(PanelSlot::BuddiesSliver);
     let projected_buddies = if buddies_visible {
@@ -971,11 +1217,19 @@ pub(crate) fn render_sidebar_panel(
             .child(title_element)
             .child(render_sidebar_row_subtitle(subtitle, colors));
 
+        let is_dragged_item =
+            active_visual_drag.is_some_and(|drag| drag.dragged_session_id == session_id);
+        let show_drop_before = active_visual_drag.is_some_and(|drag| drag.drop_slot_index == index);
+        let show_drop_after = active_visual_drag.is_some_and(|drag| {
+            index + 1 == sessions.len() && drag.drop_slot_index >= sessions.len()
+        });
+
         let row = div()
             .id(SharedString::from(format!(
                 "sidebar-session-{}",
                 session_id.raw()
             )))
+            .relative()
             .flex()
             .items_center()
             .justify_between()
@@ -988,6 +1242,7 @@ pub(crate) fn render_sidebar_panel(
             .border_2()
             .border_color(rgb(row_border_color))
             .bg(rgb(row_bg_hex))
+            .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
             .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -996,7 +1251,13 @@ pub(crate) fn render_sidebar_panel(
                     if event.click_count >= DOUBLE_CLICK_COUNT {
                         shell.start_session_rename(session_id, window, cx);
                     } else {
-                        shell.focus_session_by_id(session_id, window, cx);
+                        shell.handle_sidebar_session_mouse_down(
+                            session_id,
+                            index,
+                            f32::from(event.position.y),
+                            window,
+                            cx,
+                        );
                     }
                 }),
             )
@@ -1007,6 +1268,11 @@ pub(crate) fn render_sidebar_panel(
                     shell.open_sidebar_context_menu(session_id, event.position, window, cx);
                 }),
             )
+            .child(render_item_span_recorder(
+                index,
+                session_id,
+                Rc::clone(item_spans),
+            ))
             .child(
                 div()
                     .flex()
@@ -1069,7 +1335,13 @@ pub(crate) fn render_sidebar_panel(
                             )
                             .child("×"),
                     ),
-            );
+            )
+            .when(show_drop_before, |el| {
+                el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
+            })
+            .when(show_drop_after, |el| {
+                el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
+            });
 
         session_list = session_list.child(row);
     }
@@ -1259,13 +1531,14 @@ pub(crate) fn render_sidebar_panel(
 mod tests {
     use std::collections::HashSet;
 
-    use code_buddy_core::{SessionStatus, ThemeColors, ThemePreset};
+    use code_buddy_core::{SessionId, SessionStatus, ThemeColors, ThemePreset};
 
     use super::{
-        BUDDY_SPRITE_TOOLTIP, SHORTCUT_STRIP_ITEMS, SIDEBAR_BUDDY_BUTTON_SIZE_PX,
-        SessionItemPalette, ShortcutStripAction, build_sidebar_row_subtitle,
-        format_condensed_session_tooltip, format_unread_attention_label, normalize_sidebar_note,
-        resolve_session_item_palette,
+        BUDDY_SPRITE_TOOLTIP, SESSION_DRAG_THRESHOLD_PX, SHORTCUT_STRIP_ITEMS,
+        SIDEBAR_BUDDY_BUTTON_SIZE_PX, SessionDragReorderState, SessionItemPalette,
+        ShortcutStripAction, SidebarItemSpan, build_sidebar_row_subtitle, compute_drop_slot_index,
+        drop_slot_to_target_index, format_condensed_session_tooltip, format_unread_attention_label,
+        normalize_sidebar_note, resolve_session_item_palette,
     };
     use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
     use crate::theme::{self, session_status_label};
@@ -1569,5 +1842,140 @@ mod tests {
                 bg_color: colors.bg_panel,
             }
         );
+    }
+
+    #[test]
+    fn session_drag_reorder_requires_five_pixel_threshold_and_rejects_non_finite_coords()
+    -> Result<(), String> {
+        assert_eq!(SESSION_DRAG_THRESHOLD_PX, 5.0);
+        assert_eq!(
+            SessionDragReorderState::begin(SessionId::new(1), 0, f32::NAN),
+            None
+        );
+        assert_eq!(
+            SessionDragReorderState::begin(SessionId::new(1), 0, f32::INFINITY),
+            None
+        );
+
+        let spans = vec![
+            SidebarItemSpan {
+                session_id: SessionId::new(1),
+                top_y_px: 100.0,
+                bottom_y_px: 144.0,
+            },
+            SidebarItemSpan {
+                session_id: SessionId::new(2),
+                top_y_px: 150.0,
+                bottom_y_px: 194.0,
+            },
+            SidebarItemSpan {
+                session_id: SessionId::new(3),
+                top_y_px: 200.0,
+                bottom_y_px: 244.0,
+            },
+        ];
+
+        let mut drag =
+            SessionDragReorderState::begin(SessionId::new(1), 0, 120.0).ok_or_else(|| {
+                "expected finite press coordinate to initialize drag state".to_string()
+            })?;
+        assert!(!drag.is_dragging);
+        assert_eq!(drag.target_index_for_drop(0, 3), None);
+
+        assert!(!drag.update_pointer(124.9, &spans, 3));
+        assert!(!drag.is_dragging);
+        assert_eq!(drag.target_index_for_drop(0, 3), None);
+
+        assert!(!drag.update_pointer(115.1, &spans, 3));
+        assert!(!drag.is_dragging);
+
+        assert!(!drag.update_pointer(f32::NAN, &spans, 3));
+        assert!(!drag.is_dragging);
+
+        assert!(drag.update_pointer(125.0, &spans, 3));
+        assert!(drag.is_dragging);
+        assert_eq!(drag.drop_slot_index, 1);
+
+        assert!(!drag.update_pointer(124.0, &spans, 3));
+        assert!(drag.is_dragging);
+        assert_eq!(drag.drop_slot_index, 1);
+
+        assert!(drag.update_pointer(121.0, &spans, 3));
+        assert!(drag.is_dragging);
+        assert_eq!(drag.drop_slot_index, 0);
+
+        assert!(drag.update_pointer(230.0, &spans, 3));
+        assert_eq!(drag.drop_slot_index, 3);
+        assert_eq!(drag.target_index_for_drop(0, 3), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn session_drag_drop_slot_and_target_index_handle_upward_downward_noop_and_variable_heights() {
+        let expanded_spans = vec![
+            SidebarItemSpan {
+                session_id: SessionId::new(1),
+                top_y_px: 80.0,
+                bottom_y_px: 126.0,
+            },
+            SidebarItemSpan {
+                session_id: SessionId::new(2),
+                top_y_px: 130.0,
+                bottom_y_px: 194.0,
+            },
+            SidebarItemSpan {
+                session_id: SessionId::new(3),
+                top_y_px: 198.0,
+                bottom_y_px: 244.0,
+            },
+            SidebarItemSpan {
+                session_id: SessionId::new(4),
+                top_y_px: 248.0,
+                bottom_y_px: 298.0,
+            },
+        ];
+
+        assert_eq!(compute_drop_slot_index(10.0, &expanded_spans, 4, 1), 0);
+        assert_eq!(compute_drop_slot_index(102.9, &expanded_spans, 4, 1), 0);
+        assert_eq!(compute_drop_slot_index(103.0, &expanded_spans, 4, 1), 1);
+        assert_eq!(compute_drop_slot_index(161.9, &expanded_spans, 4, 1), 1);
+        assert_eq!(compute_drop_slot_index(162.0, &expanded_spans, 4, 1), 2);
+        assert_eq!(compute_drop_slot_index(220.9, &expanded_spans, 4, 1), 2);
+        assert_eq!(compute_drop_slot_index(221.0, &expanded_spans, 4, 1), 3);
+        assert_eq!(compute_drop_slot_index(272.9, &expanded_spans, 4, 1), 3);
+        assert_eq!(compute_drop_slot_index(273.0, &expanded_spans, 4, 1), 4);
+        assert_eq!(compute_drop_slot_index(900.0, &expanded_spans, 4, 1), 4);
+
+        assert_eq!(drop_slot_to_target_index(1, 0, 4), Some(0));
+        assert_eq!(drop_slot_to_target_index(1, 1, 4), None);
+        assert_eq!(drop_slot_to_target_index(1, 2, 4), None);
+        assert_eq!(drop_slot_to_target_index(1, 3, 4), Some(2));
+        assert_eq!(drop_slot_to_target_index(1, 4, 4), Some(3));
+        assert_eq!(drop_slot_to_target_index(1, 99, 4), Some(3));
+
+        assert_eq!(drop_slot_to_target_index(0, 0, 4), None);
+        assert_eq!(drop_slot_to_target_index(0, 1, 4), None);
+        assert_eq!(drop_slot_to_target_index(0, 2, 4), Some(1));
+        assert_eq!(drop_slot_to_target_index(0, 3, 4), Some(2));
+        assert_eq!(drop_slot_to_target_index(0, 4, 4), Some(3));
+
+        assert_eq!(drop_slot_to_target_index(3, 0, 4), Some(0));
+        assert_eq!(drop_slot_to_target_index(3, 1, 4), Some(1));
+        assert_eq!(drop_slot_to_target_index(3, 2, 4), Some(2));
+        assert_eq!(drop_slot_to_target_index(3, 3, 4), None);
+        assert_eq!(drop_slot_to_target_index(3, 4, 4), None);
+
+        assert_eq!(drop_slot_to_target_index(0, 0, 0), None);
+        assert_eq!(drop_slot_to_target_index(0, 1, 1), None);
+        assert_eq!(drop_slot_to_target_index(5, 0, 4), None);
+
+        let degenerate = vec![SidebarItemSpan {
+            session_id: SessionId::new(1),
+            top_y_px: 0.0,
+            bottom_y_px: 0.0,
+        }];
+        assert_eq!(compute_drop_slot_index(200.0, &degenerate, 2, 1), 1);
+        assert_eq!(compute_drop_slot_index(200.0, &[], 2, 1), 1);
+        assert_eq!(compute_drop_slot_index(f32::NAN, &expanded_spans, 4, 2), 0);
     }
 }
