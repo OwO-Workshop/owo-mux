@@ -25,6 +25,10 @@ harness = false
 name = "buddy_sprites_bench"
 harness = false
 
+[[bench]]
+name = "terminal_canvas_bench"
+harness = false
+
 [features]
 default = ["runtime-shaders"]
 # Fallback to runtime MSL shader compilation when Xcode's downloadable Metal Toolchain is absent.

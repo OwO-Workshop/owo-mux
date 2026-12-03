@@ -1,16 +1,18 @@
 use std::collections::HashMap;
+use std::hash::Hash;
 
 use code_buddy_core::{
     ABSENT_ROW_ID, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG,
     DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TERMINAL_LINE_HEIGHT_PX, SessionId, SmartCopyTarget,
     TerminalCell, TerminalCellPoint, TerminalCellStyle, TerminalGridGeometry, TerminalMouseButton,
-    TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalSelection, TerminalSelectionMode,
-    TerminalSize, TerminalSnapshot, ThemeColors, extract_selected_text, hit_test_terminal_cell,
-    is_safe_openable_url, resolve_smart_copy_target,
+    TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRowMeta, TerminalSelection,
+    TerminalSelectionMode, TerminalSize, TerminalSnapshot, ThemeColors, extract_selected_text,
+    hit_test_terminal_cell, is_safe_openable_url, resolve_smart_copy_target,
 };
 use gpui::{
-    App, Bounds, ContentMask, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point,
-    ShapedLine, SharedString, Size, TextRun, UnderlineStyle, Window, fill, outline, px, rgb,
+    App, Bounds, ContentMask, Font, FontFeatures, FontId, FontStyle, FontWeight, GlyphId, Hsla,
+    PaintQuad, Pixels, Point, ShapedLine, SharedString, Size, TextRun, UnderlineStyle, Window,
+    fill, outline, px, rgb,
 };
 
 use crate::theme::{
@@ -49,6 +51,27 @@ const FOCUSED_CURSOR_OPACITY: f32 = 0.65;
 const UNDERLINE_THICKNESS_PX: f32 = 1.0;
 /// Maximum cached shaped terminal rows retained across frames and Session switches (~8x a 65-row 4K viewport).
 pub const MAX_SHAPED_ROW_CACHE_ENTRIES: usize = 512;
+/// First printable non-space ASCII byte cached in the L1-resident direct-glyph table (`'!'`).
+const ASCII_DIRECT_FIRST_BYTE: u8 = b'!';
+/// Last printable non-space ASCII byte cached in the L1-resident direct-glyph table (`'~'`).
+const ASCII_DIRECT_LAST_BYTE: u8 = b'~';
+/// Number of printable non-space ASCII glyphs (`'!'..='~'`) stored per `(bold, italic)` face.
+pub const ASCII_DIRECT_GLYPH_COUNT: usize =
+    (ASCII_DIRECT_LAST_BYTE - ASCII_DIRECT_FIRST_BYTE + 1) as usize;
+/// Number of monospace style variants (`regular`, `italic`, `bold`, `bold_italic`).
+const ASCII_STYLE_VARIANT_COUNT: usize = 4;
+/// Byte stride between adjacent printable ASCII characters in the space-separated probe string (`"c "` -> 2 bytes).
+const ASCII_PROBE_STRIDE: usize = 2;
+/// Byte length of the space-separated printable ASCII probe (`"! \" # ... ~"`), preventing cross-glyph ligatures.
+const ASCII_PROBE_LEN: usize = ASCII_DIRECT_GLYPH_COUNT * ASCII_PROBE_STRIDE - 1;
+/// Underline descent ratio matching GPUI 0.2.2 `ShapedLine::paint` (`descent * 0.618`).
+const GPUI_UNDERLINE_DESCENT_RATIO: f32 = 0.618;
+/// Fallback ascent fraction of `font_size` when an underlined-blank-only row has no font metrics.
+const FALLBACK_ASCENT_RATIO: f32 = 0.8;
+/// Fallback descent fraction of `font_size` when an underlined-blank-only row has no font metrics.
+const FALLBACK_DESCENT_RATIO: f32 = 0.2;
+/// Minimum contiguous blank run inside a fallback narrow segment that splits it before `shape_line`.
+const MIN_INTERNAL_BLANK_GAP_TO_SPLIT: usize = 2;
 /// Minimum WCAG 2.1 AA contrast ratio enforced for ANSI foreground colors painted onto light terminal surfaces.
 const LIGHT_SURFACE_MIN_CONTRAST_RATIO: f64 = 4.5;
 /// Maximum channel spread (`max - min`) treating an ANSI foreground as achromatic white/gray for clean lightness inversion on light surfaces.
@@ -190,120 +213,689 @@ pub fn resolve_cell_colors(
     (bg, fg)
 }
 
-/// One pre-shaped GPUI `ShapedLine` segment anchored at its starting column on a terminal row.
-pub struct CachedShapedSegment {
+/// Read-only view over a shaped GPUI line so production `ShapedLine` paints zero-copy and tests/benches supply safe fakes (`PROG-038`).
+pub trait ShapedSegmentLine {
+    /// Glyph identifier type stored in `AsciiGlyphTable` and forwarded to `paint_glyph`/`paint_emoji`.
+    type Glyph: Copy + Eq + std::fmt::Debug;
+
+    /// Returns the UTF-8 text that was shaped into this line.
+    fn text(&self) -> &str;
+
+    /// Returns the logical font size used when shaping this line.
+    fn font_size(&self) -> Pixels;
+
+    /// Returns the shaped line ascent in logical pixels.
+    fn ascent(&self) -> Pixels;
+
+    /// Returns the shaped line descent in logical pixels.
+    fn descent(&self) -> Pixels;
+
+    /// Visits every positioned glyph across all shaped runs without allocating.
+    fn for_each_glyph(&self, f: impl FnMut(FontId, Self::Glyph, Point<Pixels>, usize, bool));
+}
+
+impl ShapedSegmentLine for ShapedLine {
+    type Glyph = GlyphId;
+
+    #[inline]
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[inline]
+    fn font_size(&self) -> Pixels {
+        self.font_size
+    }
+
+    #[inline]
+    fn ascent(&self) -> Pixels {
+        self.ascent
+    }
+
+    #[inline]
+    fn descent(&self) -> Pixels {
+        self.descent
+    }
+
+    #[inline]
+    fn for_each_glyph(&self, mut f: impl FnMut(FontId, GlyphId, Point<Pixels>, usize, bool)) {
+        for run in &self.runs {
+            for glyph in &run.glyphs {
+                f(
+                    run.font_id,
+                    glyph.id,
+                    glyph.position,
+                    glyph.index,
+                    glyph.is_emoji,
+                );
+            }
+        }
+    }
+}
+
+/// Static-dispatch paint surface seam bridging GPUI `Window` and deterministic test/benchmark harnesses (`PROG-038`).
+pub trait TerminalPaintSurface {
+    /// Shaped line representation returned by `shape_line`.
+    type Line: ShapedSegmentLine;
+
+    /// Returns the active display scale factor (`window.scale_factor()`).
+    fn scale_factor(&self) -> f32;
+
+    /// Resolves `font` to its platform `FontId`.
+    fn resolve_font(&self, font: &Font) -> FontId;
+
+    /// Shapes one single-line UTF-8 segment via CoreText/GPUI `shape_line`.
+    fn shape_line(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        force_width: Option<Pixels>,
+    ) -> Self::Line;
+
+    /// Batches all primitives painted inside `f` under one GPUI Metal scene layer (`BoundsTree::insert` once).
+    fn paint_layer<R>(&mut self, bounds: Bounds<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R;
+
+    /// Paints a solid or outlined quad into the active Metal layer.
+    fn paint_quad(&mut self, quad: PaintQuad);
+
+    /// Paints a single monochrome glyph at its baseline `origin`.
+    fn paint_glyph(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: <Self::Line as ShapedSegmentLine>::Glyph,
+        font_size: Pixels,
+        color: Hsla,
+    ) -> gpui::Result<()>;
+
+    /// Paints a single polychrome emoji glyph at its baseline `origin`.
+    fn paint_emoji(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: <Self::Line as ShapedSegmentLine>::Glyph,
+        font_size: Pixels,
+    ) -> gpui::Result<()>;
+
+    /// Paints a horizontal underline stroke of `width` logical pixels at `origin`.
+    fn paint_underline(&mut self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle);
+}
+
+impl TerminalPaintSurface for Window {
+    type Line = ShapedLine;
+
+    #[inline]
+    fn scale_factor(&self) -> f32 {
+        Window::scale_factor(self)
+    }
+
+    #[inline]
+    fn resolve_font(&self, font: &Font) -> FontId {
+        self.text_system().resolve_font(font)
+    }
+
+    #[inline]
+    fn shape_line(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        force_width: Option<Pixels>,
+    ) -> ShapedLine {
+        self.text_system()
+            .shape_line(text, font_size, runs, force_width)
+    }
+
+    #[inline]
+    fn paint_layer<R>(&mut self, bounds: Bounds<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R {
+        Window::paint_layer(self, bounds, f)
+    }
+
+    #[inline]
+    fn paint_quad(&mut self, quad: PaintQuad) {
+        Window::paint_quad(self, quad);
+    }
+
+    #[inline]
+    fn paint_glyph(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+    ) -> gpui::Result<()> {
+        Window::paint_glyph(self, origin, font_id, glyph_id, font_size, color)
+    }
+
+    #[inline]
+    fn paint_emoji(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+    ) -> gpui::Result<()> {
+        Window::paint_emoji(self, origin, font_id, glyph_id, font_size)
+    }
+
+    #[inline]
+    fn paint_underline(&mut self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) {
+        Window::paint_underline(self, origin, width, style);
+    }
+}
+
+/// Pre-resolved L1-resident glyph table for one `(bold, italic)` monospace ASCII face (`'!'..='~'`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AsciiFontStyleTable<G: Copy = GlyphId> {
+    /// Resolved GPUI font identifier for this `(bold, italic)` face.
+    font_id: FontId,
+    /// Font ascent in logical pixels at the cached font size.
+    ascent: Pixels,
+    /// Font descent in logical pixels at the cached font size.
+    descent: Pixels,
+    /// Direct glyph IDs indexed by `(byte - b'!')`, or `None` when a character must fall back to `ShapedRowCache`.
+    glyphs: [Option<G>; ASCII_DIRECT_GLYPH_COUNT],
+}
+
+/// L1-resident `4 x 94` printable ASCII direct-glyph table cached per `(font_size_bits, scale_factor_bits)`.
+#[derive(Debug, Clone, PartialEq)]
+struct AsciiGlyphTable<G: Copy = GlyphId> {
+    /// IEEE-754 bit pattern of the logical font size used to build this table.
+    font_size_bits: u32,
+    /// IEEE-754 bit pattern of the window display scale factor used to build this table.
+    scale_factor_bits: u32,
+    /// Style-specific glyph tables indexed by `AsciiGlyphTable::style_index(bold, italic)`.
+    variants: [AsciiFontStyleTable<G>; ASCII_STYLE_VARIANT_COUNT],
+}
+
+impl<G: Copy> AsciiGlyphTable<G> {
+    /// Maps `(bold, italic)` flags onto the 4-entry variant index (`0=regular, 1=italic, 2=bold, 3=bold_italic`).
+    #[inline]
+    const fn style_index(bold: bool, italic: bool) -> usize {
+        ((bold as usize) << 1) | (italic as usize)
+    }
+
+    /// Maps a printable non-space ASCII scalar `'!'..='~'` onto its `0..94` table slot, or `None` otherwise.
+    #[inline]
+    const fn glyph_slot(ch: char) -> Option<usize> {
+        let code = ch as u32;
+        if code >= ASCII_DIRECT_FIRST_BYTE as u32 && code <= ASCII_DIRECT_LAST_BYTE as u32 {
+            Some((code - ASCII_DIRECT_FIRST_BYTE as u32) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Constructs a table directly from 4 pre-built style variants for deterministic testing.
+    const fn from_variants(
+        font_size_bits: u32,
+        scale_factor_bits: u32,
+        variants: [AsciiFontStyleTable<G>; ASCII_STYLE_VARIANT_COUNT],
+    ) -> Self {
+        Self {
+            font_size_bits,
+            scale_factor_bits,
+            variants,
+        }
+    }
+
+    /// Returns `true` when this table matches the active `(font_size_bits, scale_factor_bits)`.
+    #[inline]
+    const fn matches_metrics(&self, font_size_bits: u32, scale_factor_bits: u32) -> bool {
+        self.font_size_bits == font_size_bits && self.scale_factor_bits == scale_factor_bits
+    }
+
+    /// Looks up `(font_id, glyph_id, ascent, descent)` using safe `.get()` indexing (`RULE-025`).
+    #[inline]
+    fn lookup(&self, bold: bool, italic: bool, ch: char) -> Option<(FontId, G, Pixels, Pixels)> {
+        let variant = self.variants.get(Self::style_index(bold, italic))?;
+        let slot = Self::glyph_slot(ch)?;
+        let glyph_id = (*variant.glyphs.get(slot)?)?;
+        Some((variant.font_id, glyph_id, variant.ascent, variant.descent))
+    }
+
+    /// Returns the regular monospace face `(ascent, descent)` for uniform row underline alignment.
+    #[inline]
+    fn regular_metrics(&self) -> Option<(Pixels, Pixels)> {
+        self.variants
+            .first()
+            .map(|variant| (variant.ascent, variant.descent))
+    }
+}
+
+/// Builds the 187-byte space-separated printable ASCII probe string (`"! \" # ... ~"`).
+fn build_ascii_probe_string() -> String {
+    let mut probe = String::with_capacity(ASCII_PROBE_LEN);
+    for byte in ASCII_DIRECT_FIRST_BYTE..=ASCII_DIRECT_LAST_BYTE {
+        if byte > ASCII_DIRECT_FIRST_BYTE {
+            probe.push(' ');
+        }
+        probe.push(char::from(byte));
+    }
+    probe
+}
+
+/// Extracts single-glyph non-emoji primary-font ASCII mappings from a shaped space-separated probe line.
+///
+/// Any slot missing from `expected_font_id`, flagged as emoji, or decomposed into multiple glyphs stays `None`
+/// so callers cleanly fall back to `ShapedRowCache` (`RULE-025`). Per-slot occurrence counts saturate at `u8::MAX`
+/// so pathological multi-glyph decompositions cannot wrap back to `1` (`PROG-072`).
+fn extract_ascii_glyphs_from_line<L: ShapedSegmentLine>(
+    line: &L,
+    expected_font_id: FontId,
+) -> [Option<L::Glyph>; ASCII_DIRECT_GLYPH_COUNT] {
+    let mut glyphs = [None; ASCII_DIRECT_GLYPH_COUNT];
+    let mut seen = [0u8; ASCII_DIRECT_GLYPH_COUNT];
+    line.for_each_glyph(|font_id, glyph_id, _pos, byte_index, is_emoji| {
+        if !byte_index.is_multiple_of(ASCII_PROBE_STRIDE) {
+            return;
+        }
+        let slot = byte_index / ASCII_PROBE_STRIDE;
+        let (Some(seen_slot), Some(glyph_slot)) = (seen.get_mut(slot), glyphs.get_mut(slot)) else {
+            return;
+        };
+        *seen_slot = seen_slot.saturating_add(1);
+        if font_id == expected_font_id && !is_emoji && *seen_slot == 1 {
+            *glyph_slot = Some(glyph_id);
+        } else {
+            *glyph_slot = None;
+        }
+    });
+    glyphs
+}
+
+/// Populates a boxed L1-resident `4 x 94` `AsciiGlyphTable` using 4 `shape_line` calls on `surface`.
+fn build_ascii_glyph_table<S: TerminalPaintSurface>(
+    font_size: Pixels,
+    font_size_bits: u32,
+    scale_factor_bits: u32,
+    surface: &S,
+) -> Box<AsciiGlyphTable<<S::Line as ShapedSegmentLine>::Glyph>> {
+    let probe = build_ascii_probe_string();
+    let probe_len = probe.len();
+    let style_flags = [(false, false), (false, true), (true, false), (true, true)];
+    let variants = std::array::from_fn(|variant_idx| {
+        let (bold, italic) = style_flags
+            .get(variant_idx)
+            .copied()
+            .unwrap_or((false, false));
+        let font = terminal_font(bold, italic);
+        let font_id = surface.resolve_font(&font);
+        let run = TextRun {
+            len: probe_len,
+            font,
+            color: Hsla::white(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = surface.shape_line(SharedString::from(probe.clone()), font_size, &[run], None);
+        let glyphs = extract_ascii_glyphs_from_line(&shaped, font_id);
+        AsciiFontStyleTable {
+            font_id,
+            ascent: shaped.ascent(),
+            descent: shaped.descent(),
+            glyphs,
+        }
+    });
+    Box::new(AsciiGlyphTable::from_variants(
+        font_size_bits,
+        scale_factor_bits,
+        variants,
+    ))
+}
+
+/// One coalesced contiguous horizontal background quad span covering columns `start_col..end_col`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CoalescedBgSpan {
+    /// Inclusive starting column index.
+    start_col: usize,
+    /// Exclusive ending column index.
+    end_col: usize,
+    /// Resolved RGB background fill color.
+    color: TerminalRgb,
+}
+
+/// One coalesced contiguous horizontal underline stroke covering columns `start_col..end_col`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CoalescedUnderlineSpan {
+    /// Inclusive starting column index.
+    start_col: usize,
+    /// Exclusive ending column index.
+    end_col: usize,
+    /// Resolved RGB foreground/underline color.
+    color: TerminalRgb,
+}
+
+/// One foreground color decoration run aligned to UTF-8 byte lengths inside a `CachedShapedSegment`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CachedDecorationRun {
+    /// Length of this decoration run in UTF-8 bytes.
+    len: usize,
+    /// Resolved foreground color for glyphs inside this byte range.
+    color: Hsla,
+}
+
+/// One pre-shaped GPUI segment anchored at its starting column on a terminal row.
+struct CachedShapedSegment<L: ShapedSegmentLine = ShapedLine> {
     /// Starting column index for horizontal placement (`origin_x + cell_width * start_col`).
-    pub start_col: usize,
-    /// Pre-shaped GPUI `ShapedLine` ready for direct painting without CoreText re-shaping.
-    pub line: ShapedLine,
+    start_col: usize,
+    /// True for monospace narrow runs that may contain single-space gaps safe to skip during direct painting;
+    /// false for standalone wide/grapheme cluster segments (preserving space-prefixed combining marks like `" \u{0301}"`).
+    skip_ascii_spaces: bool,
+    /// Pre-shaped line painted directly via `LineLayout::runs` without nested `paint_layer`.
+    line: L,
+    /// Coalesced foreground color runs aligned with UTF-8 byte offsets in `line.text()`.
+    decorations: Vec<CachedDecorationRun>,
 }
 
-/// Cache key uniquely identifying one shaped terminal row under its active selection, palette, and font metrics.
+/// Cached fallback shaping payload for one terminal row (trimmed non-blank segments + coalesced underlines).
+struct CachedShapedRow<L: ShapedSegmentLine = ShapedLine> {
+    /// Trimmed non-blank shaped segments painted directly inside Pass 2's single layer.
+    segments: Vec<CachedShapedSegment<L>>,
+    /// Coalesced row underlines covering both visible glyphs and underlined blank cells.
+    underlines: Vec<CoalescedUnderlineSpan>,
+    /// Font ascent used to position row underlines.
+    underline_ascent: Pixels,
+    /// Font descent used to position row underlines.
+    underline_descent: Pixels,
+}
+
+impl<L: ShapedSegmentLine> Default for CachedShapedRow<L> {
+    fn default() -> Self {
+        Self {
+            segments: Vec::new(),
+            underlines: Vec::new(),
+            underline_ascent: px(0.0),
+            underline_descent: px(0.0),
+        }
+    }
+}
+
+/// Stable slot key indexing cached coalesced background spans per `(session_id, row_id)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ShapedRowCacheKey {
-    /// Owning Session ID preventing cross-terminal `RowId` collisions while preserving hits across Session switches.
-    pub session_id: Option<SessionId>,
+struct BgRowSlotKey {
+    /// Owning Session ID preventing cross-terminal `RowId` collisions.
+    session_id: Option<SessionId>,
     /// Stable `libghostty-vt` row identity (`ABSENT_ROW_ID` bypasses caching).
-    pub row_id: [u64; 2],
-    /// Per-row content generation bumped whenever cells on this row change.
-    pub row_generation: u64,
-    /// Inclusive selected column range on this row, if any.
-    pub selection_range: Option<(usize, usize)>,
-    /// Foreground highlight color applied to `selection_range`, if any.
-    pub selection_fg: Option<TerminalRgb>,
-    /// Terminal default foreground color affecting unstyled cells.
-    pub default_fg: TerminalRgb,
-    /// Terminal default background color affecting inverse cells without explicit bg.
-    pub default_bg: TerminalRgb,
-    /// IEEE-754 bit pattern of measured monospace `cell_width`.
-    pub cell_width_bits: u32,
-    /// IEEE-754 bit pattern of `font_size`.
-    pub font_size_bits: u32,
-    /// IEEE-754 bit pattern of `window.scale_factor()` so Retina/non-Retina monitor moves re-shape cleanly.
-    pub scale_factor_bits: u32,
+    row_id: [u64; 2],
 }
 
-impl ShapedRowCacheKey {
+impl BgRowSlotKey {
     /// Returns `true` when this key carries a non-sentinel `RowId` safe for cross-frame reuse.
-    pub const fn is_cacheable(self) -> bool {
+    const fn is_cacheable(self) -> bool {
         self.row_id[0] != ABSENT_ROW_ID[0] || self.row_id[1] != ABSENT_ROW_ID[1]
     }
 }
 
-/// Bounded per-`RowId` `ShapedLine` cache eliminating full-viewport CoreText re-shaping on scrolls and idle Buddy ticks.
-#[derive(Default)]
-pub struct ShapedRowCache {
-    entries: HashMap<ShapedRowCacheKey, (u64, Vec<CachedShapedSegment>)>,
-    frame_counter: u64,
+/// Content/palette signature invalidating a cached background-span slot in-place without reallocating its `Vec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedBgRowSignature {
+    /// Per-row content generation bumped whenever cells on this row change.
+    row_generation: u64,
+    /// Inclusive selected column range on this row, if any.
+    selection_range: Option<(usize, usize)>,
+    /// Background highlight color applied to `selection_range`, if any.
+    selection_bg: Option<TerminalRgb>,
+    /// Terminal default foreground color affecting inverse cells without explicit fg.
+    default_fg: TerminalRgb,
+    /// Terminal default background color affecting inverse light-surface contrast.
+    default_bg: TerminalRgb,
 }
 
-impl ShapedRowCache {
-    /// Creates an empty shaped-row cache.
+/// Cached background spans paired with the signature they were computed for so dirty updates reuse the `Vec` in-place.
+struct CachedBgRowEntry {
+    /// Signature of cell/selection/palette state represented by `spans`.
+    signature: CachedBgRowSignature,
+    /// Coalesced horizontal background quad spans for this row.
+    spans: Vec<CoalescedBgSpan>,
+}
+
+/// Cache key uniquely identifying one shaped terminal row under its active selection, palette, and font metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ShapedRowCacheKey {
+    /// Owning Session ID preventing cross-terminal `RowId` collisions while preserving hits across Session switches.
+    session_id: Option<SessionId>,
+    /// Stable `libghostty-vt` row identity (`ABSENT_ROW_ID` bypasses caching).
+    row_id: [u64; 2],
+    /// Per-row content generation bumped whenever cells on this row change.
+    row_generation: u64,
+    /// Inclusive selected column range on this row, if any.
+    selection_range: Option<(usize, usize)>,
+    /// Foreground highlight color applied to `selection_range`, if any.
+    selection_fg: Option<TerminalRgb>,
+    /// Terminal default foreground color affecting unstyled cells.
+    default_fg: TerminalRgb,
+    /// Terminal default background color affecting inverse cells without explicit bg.
+    default_bg: TerminalRgb,
+    /// IEEE-754 bit pattern of measured monospace `cell_width`.
+    cell_width_bits: u32,
+    /// IEEE-754 bit pattern of `font_size`.
+    font_size_bits: u32,
+    /// IEEE-754 bit pattern of `window.scale_factor()` so Retina/non-Retina monitor moves re-shape cleanly.
+    scale_factor_bits: u32,
+}
+
+impl ShapedRowCacheKey {
+    /// Returns `true` when this key carries a non-sentinel `RowId` safe for cross-frame reuse.
+    const fn is_cacheable(self) -> bool {
+        self.row_id[0] != ABSENT_ROW_ID[0] || self.row_id[1] != ABSENT_ROW_ID[1]
+    }
+}
+
+/// Planned styled UTF-8 run inside `ShapingScratch::text` prior to GPUI `shape_line`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlannedTextRun {
+    /// UTF-8 byte length of this styled run.
+    len: usize,
+    /// Foreground and font-face attributes shared across this run.
+    key: TextRunStyleKey,
+}
+
+/// Planned non-blank segment slice inside `ShapingScratch::text` and `ShapingScratch::planned_runs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlannedSegmentRange {
+    /// Starting terminal column index for this segment.
+    start_col: usize,
+    /// Inclusive UTF-8 byte start offset inside `ShapingScratch::text`.
+    text_start: usize,
+    /// Exclusive UTF-8 byte end offset inside `ShapingScratch::text`.
+    text_end: usize,
+    /// Inclusive start index inside `ShapingScratch::planned_runs`.
+    runs_start: usize,
+    /// Exclusive end index inside `ShapingScratch::planned_runs`.
+    runs_end: usize,
+    /// True when GPUI `force_width` monospace advance should be enforced (narrow cells); false for wide/grapheme cells.
+    force_monospace: bool,
+}
+
+/// Reusable scratch buffers held inside `ShapedRowCache` to eliminate per-row `String`/`Vec<TextRun>` churn.
+#[derive(Default)]
+struct ShapingScratch {
+    /// Reusable UTF-8 text staging buffer for planned fallback segments.
+    text: String,
+    /// Reusable GPUI `TextRun` buffer passed to `shape_line`.
+    runs: Vec<TextRun>,
+    /// Reusable planned styled runs across all segments of the current row.
+    planned_runs: Vec<PlannedTextRun>,
+    /// Reusable planned segment slice ranges for the current row.
+    planned_segments: Vec<PlannedSegmentRange>,
+}
+
+/// Bounded per-`RowId` fallback shaping cache, cached coalesced bg-span table, boxed L1 ASCII glyph table, and reusable scratch buffers.
+///
+/// Boxing `AsciiGlyphTable` keeps `ShapedRowCache::new()` small on the stack (~224 B instead of ~3.3 KB)
+/// while storing the `4 x 94` lookup table as a single L1-resident contiguous block allocated once per font-size/scale change.
+pub struct ShapedRowCache<L: ShapedSegmentLine = ShapedLine> {
+    /// Bounded LRU cache of shaped non-ASCII/fallback rows.
+    entries: HashMap<ShapedRowCacheKey, (u64, CachedShapedRow<L>)>,
+    /// Bounded LRU cache of coalesced row/selection background spans keyed by `(session_id, row_id)`.
+    bg_entries: HashMap<BgRowSlotKey, (u64, CachedBgRowEntry)>,
+    /// Monotonic painted frame counter driving LRU eviction.
+    frame_counter: u64,
+    /// Boxed L1-resident `4 x 94` printable ASCII direct-glyph table cached per `(font_size_bits, scale_factor_bits)`.
+    ascii_table: Option<Box<AsciiGlyphTable<L::Glyph>>>,
+    /// Reusable text and run scratch buffers for fallback shaping.
+    scratch: ShapingScratch,
+    /// Reusable background-span buffer for uncacheable (`ABSENT_ROW_ID`) rows.
+    scratch_bg_spans: Vec<CoalescedBgSpan>,
+}
+
+impl<L: ShapedSegmentLine> Default for ShapedRowCache<L> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bg_entries: HashMap::new(),
+            frame_counter: 0,
+            ascii_table: None,
+            scratch: ShapingScratch::default(),
+            scratch_bg_spans: Vec::new(),
+        }
+    }
+}
+
+impl ShapedRowCache<ShapedLine> {
+    /// Creates an empty shaped-row cache for production GPUI `Window` rendering.
     pub fn new() -> Self {
         Self::default()
     }
+}
 
+impl<L: ShapedSegmentLine> ShapedRowCache<L> {
     /// Advances the internal frame clock once per painted terminal frame for LRU-style eviction.
     pub fn begin_frame(&mut self) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
     }
 
-    /// Returns the number of currently cached rows.
+    /// Returns the number of currently cached fallback shaped rows.
     #[cfg(test)]
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns cached shaped segments for `key`, or invokes `build` once and caches the result with bounded eviction.
-    pub fn get_or_insert_with(
+    /// Returns the number of currently cached coalesced background-span rows.
+    #[cfg(test)]
+    fn bg_len(&self) -> usize {
+        self.bg_entries.len()
+    }
+
+    /// Returns the active L1-resident `4 x 94` ASCII glyph table if initialized.
+    #[inline]
+    fn ascii_table(&self) -> Option<&AsciiGlyphTable<L::Glyph>> {
+        self.ascii_table.as_deref()
+    }
+
+    /// Ensures the cached `4 x 94` `AsciiGlyphTable` matches `(font_size_bits, scale_factor_bits)`, rebuilding once on mismatch.
+    fn ensure_ascii_table<S: TerminalPaintSurface<Line = L>>(
+        &mut self,
+        font_size: Pixels,
+        font_size_bits: u32,
+        scale_factor_bits: u32,
+        surface: &S,
+    ) {
+        let up_to_date = self
+            .ascii_table
+            .as_deref()
+            .is_some_and(|table| table.matches_metrics(font_size_bits, scale_factor_bits));
+        if !up_to_date {
+            self.ascii_table = Some(build_ascii_glyph_table(
+                font_size,
+                font_size_bits,
+                scale_factor_bits,
+                surface,
+            ));
+        }
+    }
+
+    /// Returns a cached fallback shaped row for `key`, or builds and inserts it with bounded eviction (`RULE-027`).
+    fn get_or_insert_row(
         &mut self,
         key: ShapedRowCacheKey,
-        build: impl FnOnce() -> Vec<CachedShapedSegment>,
-    ) -> &[CachedShapedSegment] {
+        build: impl FnOnce(&mut ShapingScratch, Option<(Pixels, Pixels)>) -> CachedShapedRow<L>,
+    ) -> Option<&CachedShapedRow<L>> {
         let frame = self.frame_counter;
         if !self.entries.contains_key(&key) {
             if self.entries.len() >= MAX_SHAPED_ROW_CACHE_ENTRIES {
-                self.evict_stale(frame);
+                evict_stale_map(&mut self.entries, frame);
             }
-            let segments = build();
-            self.entries.insert(key, (frame, segments));
+            let regular_metrics = self
+                .ascii_table
+                .as_deref()
+                .and_then(AsciiGlyphTable::regular_metrics);
+            let row = build(&mut self.scratch, regular_metrics);
+            self.entries.insert(key, (frame, row));
         }
-        let Some((last_used, segments)) = self.entries.get_mut(&key) else {
+        let (last_used, row) = self.entries.get_mut(&key)?;
+        *last_used = frame;
+        Some(&*row)
+    }
+
+    /// Returns cached coalesced background spans for `slot`, clearing and refreshing the `Vec` in-place when `signature` changes.
+    fn get_or_insert_bg_spans(
+        &mut self,
+        slot: BgRowSlotKey,
+        signature: CachedBgRowSignature,
+        build: impl FnOnce(&mut Vec<CoalescedBgSpan>),
+    ) -> &[CoalescedBgSpan] {
+        let frame = self.frame_counter;
+        let inserted_fresh = !self.bg_entries.contains_key(&slot);
+        if inserted_fresh {
+            if self.bg_entries.len() >= MAX_SHAPED_ROW_CACHE_ENTRIES {
+                evict_stale_map(&mut self.bg_entries, frame);
+            }
+            self.bg_entries.insert(
+                slot,
+                (
+                    frame,
+                    CachedBgRowEntry {
+                        signature,
+                        spans: Vec::new(),
+                    },
+                ),
+            );
+        }
+        let Some((last_used, entry)) = self.bg_entries.get_mut(&slot) else {
             return &[];
         };
         *last_used = frame;
-        segments.as_slice()
+        if inserted_fresh || entry.signature != signature {
+            entry.spans.clear();
+            build(&mut entry.spans);
+            entry.signature = signature;
+        }
+        entry.spans.as_slice()
     }
+}
 
-    /// Evicts oldest entries strictly older than `current_frame - 1` down to half capacity so active
-    /// viewport rows from the previous frame and recent background Sessions survive early-row misses.
-    /// Falls back to removing the single oldest entry if all cached entries are from the last two frames.
-    fn evict_stale(&mut self, current_frame: u64) {
-        let target_len = MAX_SHAPED_ROW_CACHE_ENTRIES / 2;
-        let to_remove = self.entries.len().saturating_sub(target_len);
-        if to_remove > 0 {
-            let mut stale: Vec<(u64, ShapedRowCacheKey)> = self
-                .entries
-                .iter()
-                .filter_map(|(&key, &(last_used, _))| {
-                    let age = current_frame.wrapping_sub(last_used);
-                    (age > 1).then_some((age, key))
-                })
-                .collect();
-            stale.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
-            for (_, key) in stale.into_iter().take(to_remove) {
-                self.entries.remove(&key);
-            }
+/// Evicts oldest cache entries strictly older than `current_frame - 1` down to half capacity (`RULE-027`).
+///
+/// Keeps active viewport rows from the previous frame and recent background Sessions warm during early-row misses,
+/// falling back to removing the single oldest entry if every cached key was touched in the last two frames.
+fn evict_stale_map<K: Copy + Eq + Hash, V>(entries: &mut HashMap<K, (u64, V)>, current_frame: u64) {
+    let target_len = MAX_SHAPED_ROW_CACHE_ENTRIES / 2;
+    let to_remove = entries.len().saturating_sub(target_len);
+    if to_remove > 0 {
+        let mut stale: Vec<(u64, K)> = entries
+            .iter()
+            .filter_map(|(&key, &(last_used, _))| {
+                let age = current_frame.wrapping_sub(last_used);
+                (age > 1).then_some((age, key))
+            })
+            .collect();
+        stale.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+        for (_, key) in stale.into_iter().take(to_remove) {
+            entries.remove(&key);
         }
-        if self.entries.len() >= MAX_SHAPED_ROW_CACHE_ENTRIES
-            && let Some(oldest_key) = self
-                .entries
-                .iter()
-                .max_by_key(|(_, (last_used, _))| current_frame.wrapping_sub(*last_used))
-                .map(|(key, _)| *key)
-        {
-            self.entries.remove(&oldest_key);
-        }
+    }
+    if entries.len() >= MAX_SHAPED_ROW_CACHE_ENTRIES
+        && let Some(oldest_key) = entries
+            .iter()
+            .max_by_key(|(_, (last_used, _))| current_frame.wrapping_sub(*last_used))
+            .map(|(key, _)| *key)
+    {
+        entries.remove(&oldest_key);
     }
 }
 
@@ -332,7 +924,7 @@ struct GridRenderMetrics {
 }
 
 /// Style key grouping contiguous narrow cells into a single shaped `TextRun`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TextRunStyleKey {
     /// Resolved foreground color for the run.
     fg: TerminalRgb,
@@ -340,8 +932,6 @@ struct TextRunStyleKey {
     bold: bool,
     /// Whether the run uses italic font style.
     italic: bool,
-    /// Whether the run renders a single-line underline.
-    underline: bool,
 }
 
 /// Converts logical panel bounds and measured font cell geometry into a validated `TerminalSize`.
@@ -877,8 +1467,12 @@ pub fn clamp_menu_origin(
     (clamped_x, clamped_y)
 }
 
-/// Paints a `TerminalSnapshot` directly onto the GPUI Metal scene graph inside a strict clip mask,
-/// reusing per-`RowId` `ShapedLine` segments from `shaped_cache` and skipping unstyled row backgrounds in O(1).
+/// Paints a `TerminalSnapshot` directly onto the GPUI Metal scene graph inside a strict clip mask.
+///
+/// Uses an L1-resident `4 x 94` ASCII direct-glyph table for pure ASCII rows (zero CoreText shaping,
+/// zero space `paint_glyph` calls), trims blank spans with reusable scratch buffers for non-ASCII
+/// fallback rows, and batches all backgrounds (Pass 1) and all glyphs/emojis/underlines (Pass 2)
+/// into two single-layer `paint_layer` calls.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_terminal_snapshot(
     bounds: Bounds<Pixels>,
@@ -890,51 +1484,119 @@ pub fn paint_terminal_snapshot(
     selection: Option<(TerminalSelection, TerminalSelectionColors)>,
     shaped_cache: &mut ShapedRowCache,
     window: &mut Window,
-    cx: &mut App,
+    _cx: &mut App,
+) {
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            session_id,
+            snapshot,
+            theme_colors,
+            canvas_metrics,
+            is_focused,
+            selection,
+            shaped_cache,
+            window,
+        );
+    });
+}
+
+/// Per-frame immutable rendering parameters threaded through Pass 1 and Pass 2 helpers.
+#[derive(Clone, Copy)]
+struct FrameRenderContext {
+    /// Active Session ID scoping per-row cache keys.
+    session_id: Option<SessionId>,
+    /// Right pixel edge of the terminal canvas bounds used for horizontal glyph clipping.
+    bounds_right: Pixels,
+    /// Measured cell advance, line height, and font size metrics for this frame.
+    metrics: GridRenderMetrics,
+    /// IEEE-754 bit pattern of `metrics.cell_width`.
+    cell_width_bits: u32,
+    /// IEEE-754 bit pattern of `metrics.font_size`.
+    font_size_bits: u32,
+    /// IEEE-754 bit pattern of `surface.scale_factor()`.
+    scale_factor_bits: u32,
+    /// Effective terminal foreground/background/cursor palette after theme resolution.
+    palette: TerminalPalette,
+    /// Preconverted `Hsla` for `palette.default_fg` avoiding repeated sRGB->HSLA conversion on unstyled ASCII cells.
+    default_fg_hsla: Hsla,
+}
+
+/// Executes the two-pass single-layer terminal paint pipeline against any `TerminalPaintSurface` (`PROG-038`).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
+    bounds: Bounds<Pixels>,
+    session_id: Option<SessionId>,
+    snapshot: &TerminalSnapshot,
+    theme_colors: ThemeColors,
+    canvas_metrics: TerminalCanvasMetrics,
+    is_focused: bool,
+    selection: Option<(TerminalSelection, TerminalSelectionColors)>,
+    shaped_cache: &mut ShapedRowCache<S::Line>,
+    surface: &mut S,
 ) {
     shaped_cache.begin_frame();
     let effective_palette = resolve_terminal_surface_palette(snapshot.palette, theme_colors);
-    window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        let default_bg = to_hsla(effective_palette.default_bg);
-        let default_fg = to_hsla(effective_palette.default_fg);
-        let cursor_color = effective_palette.cursor.map_or(default_fg, to_hsla);
+    let default_bg = to_hsla(effective_palette.default_bg);
+    let default_fg = to_hsla(effective_palette.default_fg);
+    let cursor_color = effective_palette.cursor.map_or(default_fg, to_hsla);
 
-        window.paint_quad(fill(bounds, default_bg));
-
-        let safe_font_size_px =
-            if canvas_metrics.font_size_px.is_finite() && canvas_metrics.font_size_px >= 1.0 {
-                canvas_metrics.font_size_px
-            } else {
-                TERMINAL_FONT_SIZE_PX
-            };
-        let safe_line_height_px =
-            if canvas_metrics.line_height_px.is_finite() && canvas_metrics.line_height_px >= 1.0 {
-                canvas_metrics.line_height_px
-            } else {
-                TERMINAL_LINE_HEIGHT_PX
-            };
-        let metrics = GridRenderMetrics {
-            origin_x: bounds.origin.x + px(TERMINAL_PADDING_PX),
-            cell_width: canvas_metrics.cell_width,
-            line_height: px(safe_line_height_px),
-            font_size: px(safe_font_size_px),
+    let safe_font_size_px =
+        if canvas_metrics.font_size_px.is_finite() && canvas_metrics.font_size_px >= 1.0 {
+            canvas_metrics.font_size_px
+        } else {
+            TERMINAL_FONT_SIZE_PX
         };
-        let origin_y = bounds.origin.y + px(TERMINAL_PADDING_PX);
-        let cell_width_bits = f32::from(metrics.cell_width).to_bits();
-        let font_size_bits = f32::from(metrics.font_size).to_bits();
-        let scale_factor_bits = window.scale_factor().to_bits();
-        // Resolve selection bounds once per frame so Word/Line boundary scans never repeat per row.
-        let resolved_selection = selection.and_then(|(active, colors)| {
-            active
-                .normalized_bounds(snapshot)
-                .map(|bounds_pair| (bounds_pair, colors))
-        });
+    let safe_line_height_px =
+        if canvas_metrics.line_height_px.is_finite() && canvas_metrics.line_height_px >= 1.0 {
+            canvas_metrics.line_height_px
+        } else {
+            TERMINAL_LINE_HEIGHT_PX
+        };
+    let metrics = GridRenderMetrics {
+        origin_x: bounds.origin.x + px(TERMINAL_PADDING_PX),
+        cell_width: canvas_metrics.cell_width,
+        line_height: px(safe_line_height_px),
+        font_size: px(safe_font_size_px),
+    };
+    let origin_y = bounds.origin.y + px(TERMINAL_PADDING_PX);
+    let bounds_bottom = bounds.origin.y + bounds.size.height;
+    let frame = FrameRenderContext {
+        session_id,
+        bounds_right: bounds.origin.x + bounds.size.width,
+        metrics,
+        cell_width_bits: f32::from(metrics.cell_width).to_bits(),
+        font_size_bits: f32::from(metrics.font_size).to_bits(),
+        scale_factor_bits: surface.scale_factor().to_bits(),
+        palette: effective_palette,
+        default_fg_hsla: default_fg,
+    };
 
-        for row_index in 0..snapshot.row_count() {
-            let row_y = origin_y + metrics.line_height * (row_index as f32);
-            if row_y >= bounds.origin.y + bounds.size.height {
-                break;
-            }
+    shaped_cache.ensure_ascii_table(
+        frame.metrics.font_size,
+        frame.font_size_bits,
+        frame.scale_factor_bits,
+        surface,
+    );
+
+    // Resolve selection bounds once per frame so Word/Line boundary scans never repeat per row.
+    let resolved_selection = selection.and_then(|(active, colors)| {
+        active
+            .normalized_bounds(snapshot)
+            .map(|bounds_pair| (bounds_pair, colors))
+    });
+
+    let visible_rows = count_visible_rows(
+        snapshot.row_count(),
+        origin_y,
+        frame.metrics.line_height,
+        bounds_bottom,
+    );
+
+    surface.paint_layer(bounds, |surface| {
+        surface.paint_quad(fill(bounds, default_bg));
+        for row_index in 0..visible_rows {
+            let row_y = origin_y + frame.metrics.line_height * (row_index as f32);
             let Some(row_cells) = snapshot.row_cells(row_index) else {
                 continue;
             };
@@ -946,89 +1608,153 @@ pub fn paint_terminal_snapshot(
                     .map(|cols| (cols, colors))
             });
             if row_meta.has_bg_or_inverse || row_selection.is_some() {
-                paint_row_backgrounds(
+                paint_cached_row_backgrounds(
+                    frame,
                     row_cells,
+                    *row_meta,
                     row_y,
-                    metrics,
-                    effective_palette,
                     row_selection,
-                    window,
+                    shaped_cache,
+                    surface,
                 );
-            }
-
-            let cache_key = ShapedRowCacheKey {
-                session_id,
-                row_id: row_meta.row_id,
-                row_generation: row_meta.row_generation,
-                selection_range: row_selection.map(|(cols, _)| cols),
-                selection_fg: row_selection.map(|(_, colors)| colors.foreground),
-                default_fg: effective_palette.default_fg,
-                default_bg: effective_palette.default_bg,
-                cell_width_bits,
-                font_size_bits,
-                scale_factor_bits,
-            };
-            if cache_key.is_cacheable() {
-                let segments = shaped_cache.get_or_insert_with(cache_key, || {
-                    shape_row_segments(
-                        row_cells,
-                        metrics,
-                        snapshot,
-                        effective_palette,
-                        row_selection,
-                        window,
-                    )
-                });
-                paint_cached_segments(segments, row_y, metrics, window, cx);
-            } else {
-                let segments = shape_row_segments(
-                    row_cells,
-                    metrics,
-                    snapshot,
-                    effective_palette,
-                    row_selection,
-                    window,
-                );
-                paint_cached_segments(&segments, row_y, metrics, window, cx);
-            }
-        }
-
-        if snapshot.cursor.visible
-            && snapshot.cursor.row < snapshot.rows
-            && snapshot.cursor.col < snapshot.cols
-        {
-            let cursor_origin = Point::new(
-                metrics.origin_x + metrics.cell_width * f32::from(snapshot.cursor.col),
-                origin_y + metrics.line_height * f32::from(snapshot.cursor.row),
-            );
-            let cursor_bounds = Bounds::new(
-                cursor_origin,
-                Size::new(metrics.cell_width, metrics.line_height),
-            );
-            if is_focused {
-                let mut translucent_cursor = cursor_color;
-                translucent_cursor.a = FOCUSED_CURSOR_OPACITY;
-                window.paint_quad(fill(cursor_bounds, translucent_cursor));
-            } else {
-                window.paint_quad(outline(
-                    cursor_bounds,
-                    cursor_color,
-                    gpui::BorderStyle::Solid,
-                ));
             }
         }
     });
+
+    if visible_rows > 0 {
+        surface.paint_layer(bounds, |surface| {
+            for row_index in 0..visible_rows {
+                let row_y = origin_y + frame.metrics.line_height * (row_index as f32);
+                let Some(row_cells) = snapshot.row_cells(row_index) else {
+                    continue;
+                };
+                let Some(row_meta) = snapshot.row_meta(row_index) else {
+                    continue;
+                };
+                let row_selection = resolved_selection.and_then(|((start, end), colors)| {
+                    TerminalSelection::row_col_range_for_bounds(snapshot, start, end, row_index)
+                        .map(|cols| (cols, colors))
+                });
+                if let Some(ascii_table) = shaped_cache.ascii_table()
+                    && row_is_ascii_direct_eligible(row_cells, *row_meta, ascii_table)
+                {
+                    paint_ascii_direct_row(
+                        frame,
+                        row_cells,
+                        row_y,
+                        row_selection,
+                        ascii_table,
+                        surface,
+                    );
+                } else {
+                    paint_fallback_shaped_row(
+                        frame,
+                        row_cells,
+                        *row_meta,
+                        row_y,
+                        snapshot,
+                        row_selection,
+                        shaped_cache,
+                        surface,
+                    );
+                }
+            }
+        });
+    }
+
+    if snapshot.cursor.visible
+        && snapshot.cursor.row < snapshot.rows
+        && snapshot.cursor.col < snapshot.cols
+    {
+        let cursor_origin = Point::new(
+            frame.metrics.origin_x + frame.metrics.cell_width * f32::from(snapshot.cursor.col),
+            origin_y + frame.metrics.line_height * f32::from(snapshot.cursor.row),
+        );
+        let cursor_bounds = Bounds::new(
+            cursor_origin,
+            Size::new(frame.metrics.cell_width, frame.metrics.line_height),
+        );
+        if is_focused {
+            let mut translucent_cursor = cursor_color;
+            translucent_cursor.a = FOCUSED_CURSOR_OPACITY;
+            surface.paint_quad(fill(cursor_bounds, translucent_cursor));
+        } else {
+            surface.paint_quad(outline(
+                cursor_bounds,
+                cursor_color,
+                gpui::BorderStyle::Solid,
+            ));
+        }
+    }
 }
 
-/// Coalesces adjacent cells sharing a resolved background or selection highlight color into minimal GPU quads.
-fn paint_row_backgrounds(
-    row_cells: &[TerminalCell],
-    row_y: Pixels,
-    metrics: GridRenderMetrics,
+/// Counts how many leading snapshot rows start strictly above `bounds_bottom`.
+fn count_visible_rows(
+    row_count: usize,
+    origin_y: Pixels,
+    line_height: Pixels,
+    bounds_bottom: Pixels,
+) -> usize {
+    let mut visible = 0usize;
+    while visible < row_count {
+        let row_y = origin_y + line_height * (visible as f32);
+        if row_y >= bounds_bottom {
+            break;
+        }
+        visible += 1;
+    }
+    visible
+}
+
+/// Resolves the effective foreground RGB for cell `col_index`, applying selection foreground override when selected (`RULE-027`).
+#[inline]
+fn resolve_row_cell_fg(
+    col_index: usize,
+    style: TerminalCellStyle,
     palette: TerminalPalette,
     row_selection: Option<((usize, usize), TerminalSelectionColors)>,
-    window: &mut Window,
+) -> TerminalRgb {
+    if let Some(((start, end), colors)) = row_selection
+        && col_index >= start
+        && col_index <= end
+    {
+        return colors.foreground;
+    }
+    resolve_cell_colors(style, palette).1
+}
+
+/// Computes the vertical baseline coordinate matching GPUI `ShapedLine::paint` (`line.rs:207-208`).
+#[inline]
+fn baseline_y_for_row(
+    row_y: Pixels,
+    line_height: Pixels,
+    ascent: Pixels,
+    descent: Pixels,
+) -> Pixels {
+    let padding_top = (line_height - ascent - descent) / 2.0;
+    row_y + padding_top + ascent
+}
+
+/// Computes the horizontal underline Y coordinate matching GPUI `ShapedLine::paint` (`line.rs:304`).
+#[inline]
+fn underline_y_for_row(
+    row_y: Pixels,
+    line_height: Pixels,
+    ascent: Pixels,
+    descent: Pixels,
+) -> Pixels {
+    baseline_y_for_row(row_y, line_height, ascent, descent)
+        + (descent * GPUI_UNDERLINE_DESCENT_RATIO)
+}
+
+/// Coalesces adjacent cells sharing a resolved background or selection highlight color into `out` (`RULE-027`).
+fn collect_row_bg_spans(
+    row_cells: &[TerminalCell],
+    palette: TerminalPalette,
+    row_selection: Option<((usize, usize), TerminalSelectionColors)>,
+    out: &mut Vec<CoalescedBgSpan>,
 ) {
+    out.clear();
     let mut run_start_col: Option<usize> = None;
     let mut run_bg: Option<TerminalRgb> = None;
 
@@ -1043,211 +1769,721 @@ fn paint_row_backgrounds(
         };
 
         if resolved_bg != run_bg {
-            if let (Some(start), Some(bg_rgb)) = (run_start_col, run_bg) {
-                paint_bg_span(start, col_index, bg_rgb, row_y, metrics, window);
+            if let (Some(start), Some(color)) = (run_start_col, run_bg) {
+                out.push(CoalescedBgSpan {
+                    start_col: start,
+                    end_col: col_index,
+                    color,
+                });
             }
             run_start_col = resolved_bg.map(|_| col_index);
             run_bg = resolved_bg;
         }
     }
 
-    if let (Some(start), Some(bg_rgb)) = (run_start_col, run_bg) {
-        paint_bg_span(start, row_cells.len(), bg_rgb, row_y, metrics, window);
+    if let (Some(start), Some(color)) = (run_start_col, run_bg) {
+        out.push(CoalescedBgSpan {
+            start_col: start,
+            end_col: row_cells.len(),
+            color,
+        });
     }
 }
 
-/// Paints a solid background quad covering columns `start_col..end_col` on `row_y`.
-fn paint_bg_span(
+/// Advances the active coalesced underline span with `start_col..end_col` and emits any finished previous span (`RULE-027`).
+#[inline]
+fn advance_underline_span(
+    active: &mut Option<CoalescedUnderlineSpan>,
     start_col: usize,
     end_col: usize,
-    bg_rgb: TerminalRgb,
-    row_y: Pixels,
-    metrics: GridRenderMetrics,
-    window: &mut Window,
+    color: TerminalRgb,
+    mut emit: impl FnMut(CoalescedUnderlineSpan),
 ) {
-    // Clamp against accidental inverted bounds so we never paint a negative-width quad.
-    let span_cols = end_col.saturating_sub(start_col);
-    if span_cols == 0 {
+    if end_col <= start_col {
         return;
     }
-    let quad_bounds = Bounds::new(
-        Point::new(
-            metrics.origin_x + metrics.cell_width * (start_col as f32),
-            row_y,
-        ),
-        Size::new(metrics.cell_width * (span_cols as f32), metrics.line_height),
-    );
-    window.paint_quad(fill(quad_bounds, to_hsla(bg_rgb)));
-}
-
-/// Paints pre-shaped `CachedShapedSegment`s onto `row_y` without touching row cells or CoreText shaping.
-fn paint_cached_segments(
-    segments: &[CachedShapedSegment],
-    row_y: Pixels,
-    metrics: GridRenderMetrics,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    for segment in segments {
-        let origin = Point::new(
-            metrics.origin_x + metrics.cell_width * (segment.start_col as f32),
-            row_y,
-        );
-        if let Err(err) = segment.line.paint(origin, metrics.line_height, window, cx) {
-            eprintln!("code-buddy failed to paint terminal row: {err}");
+    match active.as_mut() {
+        Some(current) if current.end_col == start_col && current.color == color => {
+            current.end_col = end_col;
+        }
+        _ => {
+            if let Some(previous) = active.replace(CoalescedUnderlineSpan {
+                start_col,
+                end_col,
+                color,
+            }) {
+                emit(previous);
+            }
         }
     }
 }
 
-/// Shapes one terminal row's glyphs into cacheable `CachedShapedSegment`s, isolating wide/complex clusters for column alignment.
-fn shape_row_segments(
+/// Coalesces adjacent underlined cells sharing a resolved foreground color into `out`, honoring wide cell spans (`RULE-027`).
+///
+/// Column endpoints clamp to `row_cells.len()` via saturating addition so pathological cell widths never overflow (`PROG-072`).
+fn collect_row_underline_spans(
     row_cells: &[TerminalCell],
-    metrics: GridRenderMetrics,
-    snapshot: &TerminalSnapshot,
     palette: TerminalPalette,
     row_selection: Option<((usize, usize), TerminalSelectionColors)>,
-    window: &mut Window,
-) -> Vec<CachedShapedSegment> {
-    let mut segments: Vec<CachedShapedSegment> = Vec::new();
-    let mut segment_start_col: Option<usize> = None;
-    let mut segment_text = String::new();
-    let mut segment_runs: Vec<TextRun> = Vec::new();
-    let mut current_key: Option<TextRunStyleKey> = None;
-    let mut segment_has_underline = false;
-    let mut inline_buf = [0u8; 4];
+    out: &mut Vec<CoalescedUnderlineSpan>,
+) {
+    out.clear();
+    let row_len = row_cells.len();
+    let mut active: Option<CoalescedUnderlineSpan> = None;
 
     for (col_index, cell) in row_cells.iter().enumerate() {
         if cell.display_width == 0 {
             continue;
         }
+        if !cell.style.underline {
+            if let Some(span) = active.take() {
+                out.push(span);
+            }
+            continue;
+        }
+        let fg = resolve_row_cell_fg(col_index, cell.style, palette, row_selection);
+        let span_end = col_index
+            .saturating_add(usize::from(cell.display_width))
+            .min(row_len);
+        advance_underline_span(&mut active, col_index, span_end, fg, |span| out.push(span));
+    }
 
-        let selected_fg = row_selection.and_then(|((start, end), colors)| {
-            (col_index >= start && col_index <= end).then_some(colors.foreground)
-        });
-        let fg = if let Some(fg) = selected_fg {
-            fg
-        } else {
-            resolve_cell_colors(cell.style, palette).1
+    if let Some(span) = active {
+        out.push(span);
+    }
+}
+
+/// Paints coalesced row/selection background quads, reusing cached spans per `RowId` or scratch storage when uncacheable.
+fn paint_cached_row_backgrounds<S: TerminalPaintSurface>(
+    frame: FrameRenderContext,
+    row_cells: &[TerminalCell],
+    row_meta: TerminalRowMeta,
+    row_y: Pixels,
+    row_selection: Option<((usize, usize), TerminalSelectionColors)>,
+    shaped_cache: &mut ShapedRowCache<S::Line>,
+    surface: &mut S,
+) {
+    let bg_slot = BgRowSlotKey {
+        session_id: frame.session_id,
+        row_id: row_meta.row_id,
+    };
+    let bg_signature = CachedBgRowSignature {
+        row_generation: row_meta.row_generation,
+        selection_range: row_selection.map(|(cols, _)| cols),
+        selection_bg: row_selection.map(|(_, colors)| colors.background),
+        default_fg: frame.palette.default_fg,
+        default_bg: frame.palette.default_bg,
+    };
+    let spans: &[CoalescedBgSpan] = if bg_slot.is_cacheable() {
+        shaped_cache.get_or_insert_bg_spans(bg_slot, bg_signature, |out| {
+            collect_row_bg_spans(row_cells, frame.palette, row_selection, out);
+        })
+    } else {
+        collect_row_bg_spans(
+            row_cells,
+            frame.palette,
+            row_selection,
+            &mut shaped_cache.scratch_bg_spans,
+        );
+        shaped_cache.scratch_bg_spans.as_slice()
+    };
+    for &span in spans {
+        paint_bg_span(span, row_y, frame.metrics, surface);
+    }
+}
+
+/// Paints a solid background quad covering `span.start_col..span.end_col` on `row_y`.
+fn paint_bg_span<S: TerminalPaintSurface>(
+    span: CoalescedBgSpan,
+    row_y: Pixels,
+    metrics: GridRenderMetrics,
+    surface: &mut S,
+) {
+    // Clamp against accidental inverted bounds so we never paint a negative-width quad.
+    let span_cols = span.end_col.saturating_sub(span.start_col);
+    if span_cols == 0 {
+        return;
+    }
+    let quad_bounds = Bounds::new(
+        Point::new(
+            metrics.origin_x + metrics.cell_width * (span.start_col as f32),
+            row_y,
+        ),
+        Size::new(metrics.cell_width * (span_cols as f32), metrics.line_height),
+    );
+    surface.paint_quad(fill(quad_bounds, to_hsla(span.color)));
+}
+
+/// Emits one horizontal underline primitive covering `span.start_col..span.end_col` at `underline_y`.
+///
+/// Inverted column ranges clamp to zero width via saturating subtraction so no negative-width stroke is emitted (`PROG-072`).
+fn paint_underline_span<S: TerminalPaintSurface>(
+    span: CoalescedUnderlineSpan,
+    underline_y: Pixels,
+    metrics: GridRenderMetrics,
+    surface: &mut S,
+) {
+    let span_cols = span.end_col.saturating_sub(span.start_col);
+    if span_cols == 0 {
+        return;
+    }
+    let origin = Point::new(
+        metrics.origin_x + metrics.cell_width * (span.start_col as f32),
+        underline_y,
+    );
+    let style = UnderlineStyle {
+        color: Some(to_hsla(span.color)),
+        thickness: px(UNDERLINE_THICKNESS_PX),
+        wavy: false,
+    };
+    surface.paint_underline(origin, metrics.cell_width * (span_cols as f32), &style);
+}
+
+/// Returns `true` when every visible cell on `row_cells` is narrow printable ASCII present in `ascii_table`.
+fn row_is_ascii_direct_eligible<G: Copy>(
+    row_cells: &[TerminalCell],
+    row_meta: TerminalRowMeta,
+    ascii_table: &AsciiGlyphTable<G>,
+) -> bool {
+    if row_meta.has_graphemes {
+        return false;
+    }
+    for cell in row_cells {
+        if cell.display_width != 1 {
+            return false;
+        }
+        if cell.style.invisible || cell.glyph.is_empty() {
+            continue;
+        }
+        let Some(ch) = cell.glyph.inline_char() else {
+            return false;
         };
+        if ascii_table
+            .lookup(cell.style.bold, cell.style.italic, ch)
+            .is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Paints a pure-ASCII terminal row directly via the L1 `AsciiGlyphTable`, skipping spaces in 1 branch and coalescing underlines.
+fn paint_ascii_direct_row<S: TerminalPaintSurface>(
+    frame: FrameRenderContext,
+    row_cells: &[TerminalCell],
+    row_y: Pixels,
+    row_selection: Option<((usize, usize), TerminalSelectionColors)>,
+    ascii_table: &AsciiGlyphTable<<S::Line as ShapedSegmentLine>::Glyph>,
+    surface: &mut S,
+) {
+    let (underline_ascent, underline_descent) = ascii_table.regular_metrics().unwrap_or((
+        frame.metrics.font_size * FALLBACK_ASCENT_RATIO,
+        frame.metrics.font_size * FALLBACK_DESCENT_RATIO,
+    ));
+    let underline_y = underline_y_for_row(
+        row_y,
+        frame.metrics.line_height,
+        underline_ascent,
+        underline_descent,
+    );
+    let mut active_underline: Option<CoalescedUnderlineSpan> = None;
+
+    for (col_index, cell) in row_cells.iter().enumerate() {
+        let is_blank = cell.style.invisible || cell.glyph.is_empty();
+        if is_blank && !cell.style.underline {
+            if let Some(span) = active_underline.take() {
+                paint_underline_span(span, underline_y, frame.metrics, surface);
+            }
+            continue;
+        }
+
+        let fg = resolve_row_cell_fg(col_index, cell.style, frame.palette, row_selection);
+        if !is_blank
+            && let Some(ch) = cell.glyph.inline_char()
+            && let Some((font_id, glyph_id, ascent, descent)) =
+                ascii_table.lookup(cell.style.bold, cell.style.italic, ch)
+        {
+            let glyph_x = frame.metrics.origin_x + frame.metrics.cell_width * (col_index as f32);
+            if glyph_x < frame.bounds_right {
+                let color = if fg == frame.palette.default_fg {
+                    frame.default_fg_hsla
+                } else {
+                    to_hsla(fg)
+                };
+                let baseline_y =
+                    baseline_y_for_row(row_y, frame.metrics.line_height, ascent, descent);
+                if let Err(err) = surface.paint_glyph(
+                    Point::new(glyph_x, baseline_y),
+                    font_id,
+                    glyph_id,
+                    frame.metrics.font_size,
+                    color,
+                ) {
+                    eprintln!("code-buddy failed to paint terminal glyph: {err}");
+                }
+            }
+        }
+
+        if cell.style.underline {
+            advance_underline_span(
+                &mut active_underline,
+                col_index,
+                col_index + 1,
+                fg,
+                |span| paint_underline_span(span, underline_y, frame.metrics, surface),
+            );
+        } else if let Some(span) = active_underline.take() {
+            paint_underline_span(span, underline_y, frame.metrics, surface);
+        }
+    }
+
+    if let Some(span) = active_underline {
+        paint_underline_span(span, underline_y, frame.metrics, surface);
+    }
+}
+
+/// Paints a non-ASCII, wide, grapheme, or missing-glyph row through `ShapedRowCache` without nested `paint_layer`.
+#[allow(clippy::too_many_arguments)]
+fn paint_fallback_shaped_row<S: TerminalPaintSurface>(
+    frame: FrameRenderContext,
+    row_cells: &[TerminalCell],
+    row_meta: TerminalRowMeta,
+    row_y: Pixels,
+    snapshot: &TerminalSnapshot,
+    row_selection: Option<((usize, usize), TerminalSelectionColors)>,
+    shaped_cache: &mut ShapedRowCache<S::Line>,
+    surface: &mut S,
+) {
+    let cache_key = ShapedRowCacheKey {
+        session_id: frame.session_id,
+        row_id: row_meta.row_id,
+        row_generation: row_meta.row_generation,
+        selection_range: row_selection.map(|(cols, _)| cols),
+        selection_fg: row_selection.map(|(_, colors)| colors.foreground),
+        default_fg: frame.palette.default_fg,
+        default_bg: frame.palette.default_bg,
+        cell_width_bits: frame.cell_width_bits,
+        font_size_bits: frame.font_size_bits,
+        scale_factor_bits: frame.scale_factor_bits,
+    };
+
+    if cache_key.is_cacheable() {
+        if let Some(cached_row) =
+            shaped_cache.get_or_insert_row(cache_key, |scratch, regular_metrics| {
+                shape_row_into_cached(
+                    frame,
+                    row_cells,
+                    snapshot,
+                    row_selection,
+                    regular_metrics,
+                    scratch,
+                    surface,
+                )
+            })
+        {
+            paint_cached_row_direct(frame, cached_row, row_y, surface);
+        }
+    } else {
+        let regular_metrics = shaped_cache
+            .ascii_table
+            .as_deref()
+            .and_then(AsciiGlyphTable::regular_metrics);
+        let cached_row = shape_row_into_cached(
+            frame,
+            row_cells,
+            snapshot,
+            row_selection,
+            regular_metrics,
+            &mut shaped_cache.scratch,
+            surface,
+        );
+        paint_cached_row_direct(frame, &cached_row, row_y, surface);
+    }
+}
+
+/// Cursor tracking the active foreground color run while iterating positioned glyphs in a `CachedShapedSegment`.
+struct DecorationCursor {
+    /// Index of the next unread `CachedDecorationRun` slice entry.
+    next_index: usize,
+    /// Inclusive UTF-8 byte start of the currently active color run.
+    range_start: usize,
+    /// Exclusive UTF-8 byte end of the currently active color run.
+    range_end: usize,
+    /// Active foreground color for `range_start..range_end`.
+    color: Hsla,
+}
+
+impl DecorationCursor {
+    /// Creates a decoration cursor seeded with `default_color` before scanning a segment's runs.
+    fn new(default_color: Hsla) -> Self {
+        Self {
+            next_index: 0,
+            range_start: 0,
+            range_end: 0,
+            color: default_color,
+        }
+    }
+
+    /// Resolves foreground color at `byte_index` in amortized O(1) for LTR runs while handling RTL jumps safely (`RULE-025`).
+    ///
+    /// Run end offsets clamp with saturating addition so malformed run lengths cannot overflow (`PROG-072`).
+    #[inline]
+    fn color_for_byte(&mut self, decorations: &[CachedDecorationRun], byte_index: usize) -> Hsla {
+        if byte_index >= self.range_start && byte_index < self.range_end {
+            return self.color;
+        }
+        if byte_index < self.range_start {
+            self.next_index = 0;
+            self.range_start = 0;
+            self.range_end = 0;
+        }
+        while let Some(decoration) = decorations.get(self.next_index) {
+            let start = self.range_end;
+            let end = start.saturating_add(decoration.len);
+            self.next_index += 1;
+            self.range_start = start;
+            self.range_end = end;
+            self.color = decoration.color;
+            if byte_index < end {
+                return self.color;
+            }
+        }
+        self.color
+    }
+}
+
+/// Paints a `CachedShapedRow` directly from `LineLayout::runs` inside Pass 2's single layer, skipping narrow ASCII space gaps.
+fn paint_cached_row_direct<S: TerminalPaintSurface>(
+    frame: FrameRenderContext,
+    cached_row: &CachedShapedRow<S::Line>,
+    row_y: Pixels,
+    surface: &mut S,
+) {
+    for segment in &cached_row.segments {
+        let origin_x =
+            frame.metrics.origin_x + frame.metrics.cell_width * (segment.start_col as f32);
+        let baseline_y = baseline_y_for_row(
+            row_y,
+            frame.metrics.line_height,
+            segment.line.ascent(),
+            segment.line.descent(),
+        );
+        let font_size = segment.line.font_size();
+        let text_bytes = segment.line.text().as_bytes();
+        let mut cursor = DecorationCursor::new(frame.default_fg_hsla);
+
+        segment
+            .line
+            .for_each_glyph(|font_id, glyph_id, position, byte_index, is_emoji| {
+                let is_skippable_space = segment.skip_ascii_spaces
+                    && !is_emoji
+                    && text_bytes.get(byte_index) == Some(&b' ')
+                    && text_bytes
+                        .get(byte_index.saturating_add(1))
+                        .is_none_or(u8::is_ascii);
+                if is_skippable_space {
+                    return;
+                }
+                let glyph_x = origin_x + position.x;
+                if glyph_x >= frame.bounds_right {
+                    return;
+                }
+                let glyph_origin = Point::new(glyph_x, baseline_y);
+                if is_emoji {
+                    if let Err(err) =
+                        surface.paint_emoji(glyph_origin, font_id, glyph_id, font_size)
+                    {
+                        eprintln!("code-buddy failed to paint terminal emoji: {err}");
+                    }
+                } else {
+                    let color = cursor.color_for_byte(&segment.decorations, byte_index);
+                    if let Err(err) =
+                        surface.paint_glyph(glyph_origin, font_id, glyph_id, font_size, color)
+                    {
+                        eprintln!("code-buddy failed to paint terminal glyph: {err}");
+                    }
+                }
+            });
+    }
+
+    if !cached_row.underlines.is_empty() {
+        let underline_y = underline_y_for_row(
+            row_y,
+            frame.metrics.line_height,
+            cached_row.underline_ascent,
+            cached_row.underline_descent,
+        );
+        for &span in &cached_row.underlines {
+            paint_underline_span(span, underline_y, frame.metrics, surface);
+        }
+    }
+}
+
+/// Plans trimmed non-blank shaping segments into reusable `scratch` buffers without allocating per row (`RULE-024`).
+///
+/// Flushes open narrow segments on any wide blank/invisible cell or orphan `display_width == 0` spacer so subsequent
+/// columns stay locked to their exact grid offset; blank counts clamp via saturating addition (`PROG-072`).
+fn plan_row_shaping_segments(
+    row_cells: &[TerminalCell],
+    snapshot: &TerminalSnapshot,
+    palette: TerminalPalette,
+    row_selection: Option<((usize, usize), TerminalSelectionColors)>,
+    scratch: &mut ShapingScratch,
+) {
+    scratch.text.clear();
+    scratch.planned_runs.clear();
+    scratch.planned_segments.clear();
+
+    let mut segment_start_col: Option<usize> = None;
+    let mut segment_text_start = 0usize;
+    let mut segment_runs_start = 0usize;
+    let mut current_key: Option<TextRunStyleKey> = None;
+    let mut pending_blanks = 0usize;
+    let mut inline_buf = [0u8; 4];
+
+    let flush_open_narrow = |segment_start_col: &mut Option<usize>,
+                             segment_text_start: usize,
+                             segment_runs_start: usize,
+                             current_key: &mut Option<TextRunStyleKey>,
+                             pending_blanks: &mut usize,
+                             scratch: &mut ShapingScratch| {
+        if let Some(start_col) = segment_start_col.take()
+            && scratch.text.len() > segment_text_start
+        {
+            scratch.planned_segments.push(PlannedSegmentRange {
+                start_col,
+                text_start: segment_text_start,
+                text_end: scratch.text.len(),
+                runs_start: segment_runs_start,
+                runs_end: scratch.planned_runs.len(),
+                force_monospace: true,
+            });
+        }
+        *current_key = None;
+        *pending_blanks = 0;
+    };
+
+    for (col_index, cell) in row_cells.iter().enumerate() {
+        if cell.display_width == 0 {
+            if segment_start_col.is_some() {
+                flush_open_narrow(
+                    &mut segment_start_col,
+                    segment_text_start,
+                    segment_runs_start,
+                    &mut current_key,
+                    &mut pending_blanks,
+                    scratch,
+                );
+            }
+            continue;
+        }
+
+        let is_blank_cell = cell.style.invisible || cell.glyph.is_empty();
+        let resolved_glyph = if is_blank_cell {
+            ""
+        } else {
+            snapshot.cell_text(cell, &mut inline_buf)
+        };
+        let effective_blank = is_blank_cell
+            || resolved_glyph.is_empty()
+            || (cell.display_width == 1
+                && !cell.glyph.is_grapheme_cluster()
+                && resolved_glyph == " ");
+
+        if effective_blank {
+            if segment_start_col.is_some() {
+                pending_blanks = pending_blanks.saturating_add(usize::from(cell.display_width));
+                if pending_blanks >= MIN_INTERNAL_BLANK_GAP_TO_SPLIT {
+                    flush_open_narrow(
+                        &mut segment_start_col,
+                        segment_text_start,
+                        segment_runs_start,
+                        &mut current_key,
+                        &mut pending_blanks,
+                        scratch,
+                    );
+                }
+            }
+            continue;
+        }
+
+        let fg = resolve_row_cell_fg(col_index, cell.style, palette, row_selection);
         let key = TextRunStyleKey {
             fg,
             bold: cell.style.bold,
             italic: cell.style.italic,
-            underline: cell.style.underline,
-        };
-        let glyph = if cell.style.invisible || cell.glyph.is_empty() {
-            " "
-        } else {
-            let resolved = snapshot.cell_text(cell, &mut inline_buf);
-            if resolved.is_empty() { " " } else { resolved }
         };
 
         // Paint wide CJK/emoji cells or multi-scalar grapheme clusters individually at their exact
         // column x-offset so GPUI's monospace `force_width` never shifts subsequent columns left.
-        let is_complex_cell =
-            cell.display_width > 1 || (!cell.style.invisible && cell.glyph.is_grapheme_cluster());
+        let is_complex_cell = cell.display_width > 1 || cell.glyph.is_grapheme_cluster();
         if is_complex_cell {
-            flush_narrow_segment(
+            flush_open_narrow(
                 &mut segment_start_col,
-                &mut segment_text,
-                &mut segment_runs,
+                segment_text_start,
+                segment_runs_start,
                 &mut current_key,
-                &mut segment_has_underline,
-                metrics,
-                window,
-                &mut segments,
+                &mut pending_blanks,
+                scratch,
             );
-            let run = make_text_run(glyph.len(), key);
-            let shaped = window.text_system().shape_line(
-                SharedString::from(glyph.to_string()),
-                metrics.font_size,
-                &[run],
-                None,
-            );
-            segments.push(CachedShapedSegment {
+            let text_start = scratch.text.len();
+            scratch.text.push_str(resolved_glyph);
+            let text_end = scratch.text.len();
+            let runs_start = scratch.planned_runs.len();
+            scratch.planned_runs.push(PlannedTextRun {
+                len: resolved_glyph.len(),
+                key,
+            });
+            let runs_end = scratch.planned_runs.len();
+            scratch.planned_segments.push(PlannedSegmentRange {
                 start_col: col_index,
-                line: shaped,
+                text_start,
+                text_end,
+                runs_start,
+                runs_end,
+                force_monospace: false,
             });
             continue;
         }
 
         if segment_start_col.is_none() {
             segment_start_col = Some(col_index);
+            segment_text_start = scratch.text.len();
+            segment_runs_start = scratch.planned_runs.len();
+            pending_blanks = 0;
+        } else if pending_blanks > 0 {
+            for _ in 0..pending_blanks {
+                scratch.text.push(' ');
+            }
+            if scratch.planned_runs.len() > segment_runs_start
+                && let Some(last_run) = scratch.planned_runs.last_mut()
+            {
+                last_run.len += pending_blanks;
+            } else {
+                scratch.planned_runs.push(PlannedTextRun {
+                    len: pending_blanks,
+                    key,
+                });
+                current_key = Some(key);
+            }
+            pending_blanks = 0;
         }
-        segment_text.push_str(glyph);
-        if key.underline {
-            segment_has_underline = true;
-        }
+
+        scratch.text.push_str(resolved_glyph);
         if current_key == Some(key)
-            && let Some(last_run) = segment_runs.last_mut()
+            && scratch.planned_runs.len() > segment_runs_start
+            && let Some(last_run) = scratch.planned_runs.last_mut()
         {
-            last_run.len += glyph.len();
+            last_run.len += resolved_glyph.len();
         } else {
-            segment_runs.push(make_text_run(glyph.len(), key));
+            scratch.planned_runs.push(PlannedTextRun {
+                len: resolved_glyph.len(),
+                key,
+            });
             current_key = Some(key);
         }
     }
 
-    flush_narrow_segment(
+    flush_open_narrow(
         &mut segment_start_col,
-        &mut segment_text,
-        &mut segment_runs,
+        segment_text_start,
+        segment_runs_start,
         &mut current_key,
-        &mut segment_has_underline,
-        metrics,
-        window,
-        &mut segments,
+        &mut pending_blanks,
+        scratch,
     );
-    segments
 }
 
-/// Shapes the accumulated narrow-cell text buffer into `out_segments`, then resets scratch buffers.
-#[allow(clippy::too_many_arguments)]
-fn flush_narrow_segment(
-    segment_start_col: &mut Option<usize>,
-    segment_text: &mut String,
-    segment_runs: &mut Vec<TextRun>,
-    current_key: &mut Option<TextRunStyleKey>,
-    segment_has_underline: &mut bool,
-    metrics: GridRenderMetrics,
-    window: &mut Window,
-    out_segments: &mut Vec<CachedShapedSegment>,
-) {
-    if let Some(start_col) = segment_start_col.take()
-        && (!segment_text.trim().is_empty() || *segment_has_underline)
-    {
-        let text = std::mem::take(segment_text);
-        let shaped = window.text_system().shape_line(
-            SharedString::from(text),
-            metrics.font_size,
-            segment_runs,
-            Some(metrics.cell_width),
+/// Shapes one fallback terminal row into a `CachedShapedRow`, reusing `scratch` buffers and coalescing underlines.
+///
+/// Prefers `regular_underline_metrics` (regular monospace face metrics from `AsciiGlyphTable`) over shaped segment
+/// metrics so emoji-leading rows keep their underlines vertically aligned with adjacent ASCII rows.
+fn shape_row_into_cached<S: TerminalPaintSurface>(
+    frame: FrameRenderContext,
+    row_cells: &[TerminalCell],
+    snapshot: &TerminalSnapshot,
+    row_selection: Option<((usize, usize), TerminalSelectionColors)>,
+    regular_underline_metrics: Option<(Pixels, Pixels)>,
+    scratch: &mut ShapingScratch,
+    surface: &S,
+) -> CachedShapedRow<S::Line> {
+    plan_row_shaping_segments(row_cells, snapshot, frame.palette, row_selection, scratch);
+
+    let mut segments = Vec::with_capacity(scratch.planned_segments.len());
+    let mut shaped_underline_metrics: Option<(Pixels, Pixels)> = None;
+
+    for plan_idx in 0..scratch.planned_segments.len() {
+        let Some(plan) = scratch.planned_segments.get(plan_idx).copied() else {
+            continue;
+        };
+        let Some(segment_str) = scratch.text.get(plan.text_start..plan.text_end) else {
+            continue;
+        };
+        let Some(planned_runs) = scratch.planned_runs.get(plan.runs_start..plan.runs_end) else {
+            continue;
+        };
+
+        scratch.runs.clear();
+        let mut decorations: Vec<CachedDecorationRun> = Vec::with_capacity(planned_runs.len());
+        for run in planned_runs {
+            let color = to_hsla(run.key.fg);
+            scratch.runs.push(make_text_run(run.len, run.key, color));
+            if let Some(last_decoration) = decorations.last_mut()
+                && last_decoration.color == color
+            {
+                last_decoration.len += run.len;
+            } else {
+                decorations.push(CachedDecorationRun {
+                    len: run.len,
+                    color,
+                });
+            }
+        }
+
+        let force_width = plan.force_monospace.then_some(frame.metrics.cell_width);
+        let shaped = surface.shape_line(
+            SharedString::new(segment_str),
+            frame.metrics.font_size,
+            &scratch.runs,
+            force_width,
         );
-        out_segments.push(CachedShapedSegment {
-            start_col,
+        if shaped_underline_metrics.is_none() {
+            shaped_underline_metrics = Some((shaped.ascent(), shaped.descent()));
+        }
+        segments.push(CachedShapedSegment {
+            start_col: plan.start_col,
+            skip_ascii_spaces: plan.force_monospace,
             line: shaped,
+            decorations,
         });
     }
-    segment_text.clear();
-    segment_runs.clear();
-    *current_key = None;
-    *segment_has_underline = false;
+
+    let mut underlines = Vec::new();
+    collect_row_underline_spans(row_cells, frame.palette, row_selection, &mut underlines);
+    let (underline_ascent, underline_descent) = regular_underline_metrics
+        .or(shaped_underline_metrics)
+        .unwrap_or((
+            frame.metrics.font_size * FALLBACK_ASCENT_RATIO,
+            frame.metrics.font_size * FALLBACK_DESCENT_RATIO,
+        ));
+
+    CachedShapedRow {
+        segments,
+        underlines,
+        underline_ascent,
+        underline_descent,
+    }
 }
 
-/// Builds a GPUI `TextRun` of `byte_len` bytes from a resolved `TextRunStyleKey`.
-fn make_text_run(byte_len: usize, key: TextRunStyleKey) -> TextRun {
-    let color = to_hsla(key.fg);
-    let underline = key.underline.then(|| UnderlineStyle {
-        color: Some(color),
-        thickness: px(UNDERLINE_THICKNESS_PX),
-        wavy: false,
-    });
+/// Builds a GPUI `TextRun` of `byte_len` bytes from a resolved `TextRunStyleKey` and precomputed `color`.
+fn make_text_run(byte_len: usize, key: TextRunStyleKey, color: Hsla) -> TextRun {
     TextRun {
         len: byte_len,
         font: terminal_font(key.bold, key.italic),
         color,
         background_color: None,
-        underline,
+        underline: None,
         strikethrough: None,
     }
 }
@@ -1364,12 +2600,17 @@ mod tests {
         cache.begin_frame();
         let mut shaped_count = 0usize;
         for id in 1u64..=50 {
-            let _ = cache.get_or_insert_with(make_key([1, id], 1), || {
+            let _ = cache.get_or_insert_row(make_key([1, id], 1), |_, _| {
                 shaped_count += 1;
-                vec![CachedShapedSegment {
-                    start_col: 0,
-                    line: ShapedLine::default(),
-                }]
+                CachedShapedRow {
+                    segments: vec![CachedShapedSegment {
+                        start_col: 0,
+                        skip_ascii_spaces: true,
+                        line: ShapedLine::default(),
+                        decorations: Vec::new(),
+                    }],
+                    ..CachedShapedRow::default()
+                }
             });
         }
         assert_eq!(shaped_count, 50);
@@ -1377,37 +2618,38 @@ mod tests {
 
         cache.begin_frame();
         for id in 1u64..=50 {
-            let _ = cache.get_or_insert_with(make_key([1, id], 1), || {
+            let _ = cache.get_or_insert_row(make_key([1, id], 1), |_, _| {
                 shaped_count += 1;
-                Vec::new()
+                CachedShapedRow::default()
             });
         }
         assert_eq!(shaped_count, 50);
 
         cache.begin_frame();
         for id in 2u64..=51 {
-            let _ = cache.get_or_insert_with(make_key([1, id], 1), || {
+            let _ = cache.get_or_insert_row(make_key([1, id], 1), |_, _| {
                 shaped_count += 1;
-                Vec::new()
+                CachedShapedRow::default()
             });
         }
         assert_eq!(shaped_count, 51);
 
-        let _ = cache.get_or_insert_with(make_key([1, 51], 2), || {
+        let _ = cache.get_or_insert_row(make_key([1, 51], 2), |_, _| {
             shaped_count += 1;
-            Vec::new()
+            CachedShapedRow::default()
         });
         let mut selected_key = make_key([1, 51], 2);
         selected_key.selection_range = Some((0, 5));
-        let _ = cache.get_or_insert_with(selected_key, || {
+        let _ = cache.get_or_insert_row(selected_key, |_, _| {
             shaped_count += 1;
-            Vec::new()
+            CachedShapedRow::default()
         });
         assert_eq!(shaped_count, 53);
 
         cache.begin_frame();
         for id in 1_000u64..(1_000 + MAX_SHAPED_ROW_CACHE_ENTRIES as u64 + 64) {
-            let _ = cache.get_or_insert_with(make_key([2, id], 1), Vec::new);
+            let _ =
+                cache.get_or_insert_row(make_key([2, id], 1), |_, _| CachedShapedRow::default());
         }
         assert!(cache.len() <= MAX_SHAPED_ROW_CACHE_ENTRIES);
     }
@@ -1432,26 +2674,26 @@ mod tests {
         let stale_rows = (MAX_SHAPED_ROW_CACHE_ENTRIES as u64) - viewport_rows;
         cache.begin_frame();
         for id in 1..=stale_rows {
-            let _ = cache.get_or_insert_with(make_key(99, id), Vec::new);
+            let _ = cache.get_or_insert_row(make_key(99, id), |_, _| CachedShapedRow::default());
         }
 
         cache.begin_frame();
         cache.begin_frame();
         for id in 1..=viewport_rows {
-            let _ = cache.get_or_insert_with(make_key(1, id), Vec::new);
+            let _ = cache.get_or_insert_row(make_key(1, id), |_, _| CachedShapedRow::default());
         }
         assert_eq!(cache.len(), MAX_SHAPED_ROW_CACHE_ENTRIES);
 
         cache.begin_frame();
         let mut miss_count = 0usize;
-        let _ = cache.get_or_insert_with(make_key(1, 0), || {
+        let _ = cache.get_or_insert_row(make_key(1, 0), |_, _| {
             miss_count += 1;
-            Vec::new()
+            CachedShapedRow::default()
         });
         for id in 1..viewport_rows {
-            let _ = cache.get_or_insert_with(make_key(1, id), || {
+            let _ = cache.get_or_insert_row(make_key(1, id), |_, _| {
                 miss_count += 1;
-                Vec::new()
+                CachedShapedRow::default()
             });
         }
         assert_eq!(
@@ -2004,5 +3246,1062 @@ mod tests {
             bright_yellow
         );
         assert_ne!(DEFAULT_TERMINAL_CURSOR.to_u32(), mono_light.terminal_cursor);
+    }
+
+    struct MockGlyph {
+        font_id: FontId,
+        id: u32,
+        position: Point<Pixels>,
+        index: usize,
+        is_emoji: bool,
+    }
+
+    struct MockShapedLine {
+        text: SharedString,
+        font_size: Pixels,
+        ascent: Pixels,
+        descent: Pixels,
+        glyphs: Vec<MockGlyph>,
+    }
+
+    impl ShapedSegmentLine for MockShapedLine {
+        type Glyph = u32;
+
+        fn text(&self) -> &str {
+            &self.text
+        }
+
+        fn font_size(&self) -> Pixels {
+            self.font_size
+        }
+
+        fn ascent(&self) -> Pixels {
+            self.ascent
+        }
+
+        fn descent(&self) -> Pixels {
+            self.descent
+        }
+
+        fn for_each_glyph(&self, mut f: impl FnMut(FontId, u32, Point<Pixels>, usize, bool)) {
+            for glyph in &self.glyphs {
+                f(
+                    glyph.font_id,
+                    glyph.id,
+                    glyph.position,
+                    glyph.index,
+                    glyph.is_emoji,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_glyph_table_indexes_4x94_safely_rejects_out_of_range_fallback_and_multi_glyph_slots() {
+        assert_eq!(AsciiGlyphTable::<u32>::glyph_slot(' '), None);
+        assert_eq!(AsciiGlyphTable::<u32>::glyph_slot('\0'), None);
+        assert_eq!(AsciiGlyphTable::<u32>::glyph_slot('!'), Some(0));
+        assert_eq!(
+            AsciiGlyphTable::<u32>::glyph_slot('~'),
+            Some(ASCII_DIRECT_GLYPH_COUNT - 1)
+        );
+        assert_eq!(AsciiGlyphTable::<u32>::glyph_slot('\x7f'), None);
+        assert_eq!(AsciiGlyphTable::<u32>::glyph_slot('é'), None);
+
+        let expected_font = FontId(7);
+        let fallback_font = FontId(99);
+        let probe_line = MockShapedLine {
+            text: SharedString::from(build_ascii_probe_string()),
+            font_size: px(13.0),
+            ascent: px(10.0),
+            descent: px(3.0),
+            glyphs: vec![
+                MockGlyph {
+                    font_id: expected_font,
+                    id: 101,
+                    position: Point::default(),
+                    index: 0,
+                    is_emoji: false,
+                },
+                MockGlyph {
+                    font_id: expected_font,
+                    id: 999,
+                    position: Point::default(),
+                    index: 1,
+                    is_emoji: false,
+                },
+                MockGlyph {
+                    font_id: expected_font,
+                    id: 102,
+                    position: Point::default(),
+                    index: 2,
+                    is_emoji: false,
+                },
+                MockGlyph {
+                    font_id: expected_font,
+                    id: 103,
+                    position: Point::default(),
+                    index: 2,
+                    is_emoji: false,
+                },
+                MockGlyph {
+                    font_id: expected_font,
+                    id: 104,
+                    position: Point::default(),
+                    index: 4,
+                    is_emoji: true,
+                },
+                MockGlyph {
+                    font_id: expected_font,
+                    id: 105,
+                    position: Point::default(),
+                    index: 999,
+                    is_emoji: false,
+                },
+                MockGlyph {
+                    font_id: fallback_font,
+                    id: 200,
+                    position: Point::default(),
+                    index: 6,
+                    is_emoji: false,
+                },
+            ],
+        };
+        let extracted = extract_ascii_glyphs_from_line(&probe_line, expected_font);
+        assert_eq!(extracted[0], Some(101));
+        assert_eq!(
+            extracted[1], None,
+            "decomposed multi-glyph slot must reject"
+        );
+        assert_eq!(extracted[2], None, "emoji glyph slot must reject");
+        assert_eq!(extracted[3], None, "fallback font slot must reject");
+
+        let make_variant = |font_idx: usize, glyph_base: u32| AsciiFontStyleTable {
+            font_id: FontId(font_idx),
+            ascent: px(10.0 + font_idx as f32),
+            descent: px(3.0),
+            glyphs: std::array::from_fn(|slot| Some(glyph_base + slot as u32)),
+        };
+        let table = AsciiGlyphTable::from_variants(
+            13.0f32.to_bits(),
+            2.0f32.to_bits(),
+            [
+                make_variant(1, 1000),
+                make_variant(2, 2000),
+                make_variant(3, 3000),
+                make_variant(4, 4000),
+            ],
+        );
+        assert!(table.matches_metrics(13.0f32.to_bits(), 2.0f32.to_bits()));
+        assert!(!table.matches_metrics(14.0f32.to_bits(), 2.0f32.to_bits()));
+        assert!(!table.matches_metrics(13.0f32.to_bits(), 1.0f32.to_bits()));
+
+        assert_eq!(
+            table.lookup(false, false, '!'),
+            Some((FontId(1), 1000, px(11.0), px(3.0)))
+        );
+        assert_eq!(
+            table.lookup(false, true, '!'),
+            Some((FontId(2), 2000, px(12.0), px(3.0)))
+        );
+        assert_eq!(
+            table.lookup(true, false, '!'),
+            Some((FontId(3), 3000, px(13.0), px(3.0)))
+        );
+        assert_eq!(
+            table.lookup(true, true, '~'),
+            Some((FontId(4), 4093, px(14.0), px(3.0)))
+        );
+        assert_eq!(table.lookup(false, false, ' '), None);
+        assert_eq!(table.lookup(false, false, '→'), None);
+    }
+
+    #[test]
+    fn blank_span_trimming_elides_leading_trailing_internal_gaps_and_reuses_scratch() {
+        use code_buddy_core::{CellGlyph, TerminalCursor, TerminalRowMeta};
+
+        let mut cells = vec![TerminalCell::blank(); 24];
+        let style = TerminalCellStyle::default();
+        for (idx, ch) in "hi".chars().enumerate() {
+            cells[3 + idx] = TerminalCell::from_char(ch, style, 1);
+        }
+        cells[6] = TerminalCell::from_char('→', style, 1);
+        for (idx, ch) in "ok".chars().enumerate() {
+            cells[10 + idx] = TerminalCell::from_char(ch, style, 1);
+        }
+        cells[13] = TerminalCell::from_char('世', style, 2);
+        cells[14] = TerminalCell {
+            glyph: CellGlyph::EMPTY,
+            style,
+            display_width: 0,
+            semantic_content: code_buddy_core::CellSemanticContent::Output,
+        };
+        cells[16] = TerminalCell {
+            glyph: CellGlyph::from_char('X'),
+            style: TerminalCellStyle {
+                invisible: true,
+                underline: true,
+                ..style
+            },
+            display_width: 1,
+            semantic_content: code_buddy_core::CellSemanticContent::Output,
+        };
+        let snapshot = TerminalSnapshot {
+            cols: 24,
+            rows: 1,
+            cells: cells.clone(),
+            row_meta: vec![TerminalRowMeta::default()],
+            graphemes: Vec::new(),
+            cursor: TerminalCursor {
+                col: 0,
+                row: 0,
+                visible: false,
+            },
+            palette: TerminalPalette::default(),
+        };
+
+        let mut scratch = ShapingScratch::default();
+        plan_row_shaping_segments(
+            &cells,
+            &snapshot,
+            TerminalPalette::default(),
+            None,
+            &mut scratch,
+        );
+
+        let rendered: Vec<(usize, &str, bool)> = scratch
+            .planned_segments
+            .iter()
+            .map(|seg| {
+                (
+                    seg.start_col,
+                    &scratch.text[seg.text_start..seg.text_end],
+                    seg.force_monospace,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![(3, "hi →", true), (10, "ok", true), (13, "世", false)]
+        );
+
+        let text_cap_before = scratch.text.capacity();
+        let runs_cap_before = scratch.planned_runs.capacity();
+        let blank_row = vec![TerminalCell::blank(); 24];
+        plan_row_shaping_segments(
+            &blank_row,
+            &snapshot,
+            TerminalPalette::default(),
+            None,
+            &mut scratch,
+        );
+        assert!(scratch.planned_segments.is_empty());
+        assert!(scratch.text.capacity() >= text_cap_before);
+        assert!(scratch.planned_runs.capacity() >= runs_cap_before);
+    }
+
+    #[test]
+    fn bg_and_underline_coalescing_merges_contiguous_runs_across_wide_cells_and_selection() {
+        use code_buddy_core::CellGlyph;
+
+        let red = TerminalRgb {
+            r: 0xCC,
+            g: 0x22,
+            b: 0x22,
+        };
+        let blue = TerminalRgb {
+            r: 0x22,
+            g: 0x44,
+            b: 0xEE,
+        };
+        let sel_colors = TerminalSelectionColors {
+            background: TerminalRgb {
+                r: 0x33,
+                g: 0x55,
+                b: 0x88,
+            },
+            foreground: TerminalRgb {
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            },
+        };
+        let palette = TerminalPalette::default();
+        let mut cells = vec![TerminalCell::blank(); 10];
+        let red_bg_ul = TerminalCellStyle {
+            fg: Some(red),
+            bg: Some(blue),
+            underline: true,
+            ..TerminalCellStyle::default()
+        };
+        cells[1] = TerminalCell::from_char('a', red_bg_ul, 1);
+        cells[2] = TerminalCell::from_char('世', red_bg_ul, 2);
+        cells[3] = TerminalCell {
+            glyph: CellGlyph::EMPTY,
+            style: red_bg_ul,
+            display_width: 0,
+            semantic_content: code_buddy_core::CellSemanticContent::Output,
+        };
+        cells[4] = TerminalCell {
+            glyph: CellGlyph::EMPTY,
+            style: red_bg_ul,
+            display_width: 1,
+            semantic_content: code_buddy_core::CellSemanticContent::Output,
+        };
+        cells[5] = TerminalCell::from_char(
+            'b',
+            TerminalCellStyle {
+                fg: Some(blue),
+                underline: true,
+                ..TerminalCellStyle::default()
+            },
+            1,
+        );
+
+        let mut bg_spans = Vec::new();
+        collect_row_bg_spans(&cells, palette, Some(((3, 5), sel_colors)), &mut bg_spans);
+        assert_eq!(
+            bg_spans,
+            vec![
+                CoalescedBgSpan {
+                    start_col: 1,
+                    end_col: 3,
+                    color: blue,
+                },
+                CoalescedBgSpan {
+                    start_col: 3,
+                    end_col: 6,
+                    color: sel_colors.background,
+                },
+            ]
+        );
+
+        let mut ul_spans = Vec::new();
+        collect_row_underline_spans(&cells, palette, Some(((4, 5), sel_colors)), &mut ul_spans);
+        assert_eq!(
+            ul_spans,
+            vec![
+                CoalescedUnderlineSpan {
+                    start_col: 1,
+                    end_col: 4,
+                    color: red,
+                },
+                CoalescedUnderlineSpan {
+                    start_col: 4,
+                    end_col: 6,
+                    color: sel_colors.foreground,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn two_pass_single_layer_batching_skips_spaces_avoids_ascii_shaping_and_falls_back_cleanly() {
+        use code_buddy_core::{
+            CellGlyph, TerminalCursor, TerminalRowMeta, ThemeColors, ThemePreset,
+        };
+        use std::cell::Cell;
+
+        struct RecordingSurface {
+            scale_factor: f32,
+            missing_ascii_char: Option<char>,
+            reverse_fallback_glyph_order: bool,
+            shape_line_calls: Cell<usize>,
+            layer_depth: usize,
+            layer_count: usize,
+            bg_quad_layers: Vec<usize>,
+            glyph_layers: Vec<usize>,
+            emoji_layers: Vec<usize>,
+            underline_layers: Vec<usize>,
+            painted_glyphs: Vec<(u32, Point<Pixels>, Hsla)>,
+            painted_emojis: Vec<u32>,
+            painted_underlines: Vec<(Point<Pixels>, Pixels)>,
+            cursor_quads_outside_layers: usize,
+        }
+
+        impl RecordingSurface {
+            fn new() -> Self {
+                Self {
+                    scale_factor: 2.0,
+                    missing_ascii_char: None,
+                    reverse_fallback_glyph_order: false,
+                    shape_line_calls: Cell::new(0),
+                    layer_depth: 0,
+                    layer_count: 0,
+                    bg_quad_layers: Vec::new(),
+                    glyph_layers: Vec::new(),
+                    emoji_layers: Vec::new(),
+                    underline_layers: Vec::new(),
+                    painted_glyphs: Vec::new(),
+                    painted_emojis: Vec::new(),
+                    painted_underlines: Vec::new(),
+                    cursor_quads_outside_layers: 0,
+                }
+            }
+
+            fn reset_frame_counters(&mut self) {
+                self.shape_line_calls.set(0);
+                self.layer_count = 0;
+                self.bg_quad_layers.clear();
+                self.glyph_layers.clear();
+                self.emoji_layers.clear();
+                self.underline_layers.clear();
+                self.painted_glyphs.clear();
+                self.painted_emojis.clear();
+                self.painted_underlines.clear();
+                self.cursor_quads_outside_layers = 0;
+            }
+        }
+
+        impl TerminalPaintSurface for RecordingSurface {
+            type Line = MockShapedLine;
+
+            fn scale_factor(&self) -> f32 {
+                self.scale_factor
+            }
+
+            fn resolve_font(&self, font: &Font) -> FontId {
+                let bold = font.weight == FontWeight::BOLD;
+                let italic = font.style == FontStyle::Italic;
+                FontId(1 + AsciiGlyphTable::<u32>::style_index(bold, italic))
+            }
+
+            fn shape_line(
+                &self,
+                text: SharedString,
+                font_size: Pixels,
+                runs: &[TextRun],
+                force_width: Option<Pixels>,
+            ) -> MockShapedLine {
+                self.shape_line_calls.set(self.shape_line_calls.get() + 1);
+                let font_id = runs
+                    .first()
+                    .map_or(FontId(1), |run| self.resolve_font(&run.font));
+                let advance = force_width.unwrap_or(px(8.0));
+                let mut glyphs = Vec::new();
+                for (col_idx, (byte_idx, ch)) in text.char_indices().enumerate() {
+                    if self.missing_ascii_char == Some(ch) && text.len() == ASCII_PROBE_LEN {
+                        continue;
+                    }
+                    glyphs.push(MockGlyph {
+                        font_id,
+                        id: ch as u32,
+                        position: Point::new(advance * (col_idx as f32), px(0.0)),
+                        index: byte_idx,
+                        is_emoji: ch == '🚀',
+                    });
+                }
+                if self.reverse_fallback_glyph_order && text.len() != ASCII_PROBE_LEN {
+                    glyphs.reverse();
+                }
+                MockShapedLine {
+                    text,
+                    font_size,
+                    ascent: px(10.0),
+                    descent: px(3.0),
+                    glyphs,
+                }
+            }
+
+            fn paint_layer<R>(
+                &mut self,
+                _bounds: Bounds<Pixels>,
+                f: impl FnOnce(&mut Self) -> R,
+            ) -> R {
+                self.layer_count += 1;
+                self.layer_depth += 1;
+                let result = f(self);
+                self.layer_depth -= 1;
+                result
+            }
+
+            fn paint_quad(&mut self, _quad: PaintQuad) {
+                if self.layer_depth == 0 {
+                    self.cursor_quads_outside_layers += 1;
+                } else {
+                    self.bg_quad_layers.push(self.layer_count);
+                }
+            }
+
+            fn paint_glyph(
+                &mut self,
+                origin: Point<Pixels>,
+                _font_id: FontId,
+                glyph_id: u32,
+                _font_size: Pixels,
+                color: Hsla,
+            ) -> gpui::Result<()> {
+                assert_ne!(glyph_id, ' ' as u32, "space must never invoke paint_glyph");
+                self.glyph_layers.push(self.layer_count);
+                self.painted_glyphs.push((glyph_id, origin, color));
+                Ok(())
+            }
+
+            fn paint_emoji(
+                &mut self,
+                _origin: Point<Pixels>,
+                _font_id: FontId,
+                glyph_id: u32,
+                _font_size: Pixels,
+            ) -> gpui::Result<()> {
+                self.emoji_layers.push(self.layer_count);
+                self.painted_emojis.push(glyph_id);
+                Ok(())
+            }
+
+            fn paint_underline(
+                &mut self,
+                origin: Point<Pixels>,
+                width: Pixels,
+                _style: &UnderlineStyle,
+            ) {
+                self.underline_layers.push(self.layer_count);
+                self.painted_underlines.push((origin, width));
+            }
+        }
+
+        let cols = 40u16;
+        let rows = 65u16;
+        let mut cells = vec![TerminalCell::blank(); usize::from(cols) * usize::from(rows)];
+        let mut row_meta = Vec::with_capacity(usize::from(rows));
+        let accent_bg = TerminalRgb {
+            r: 0x22,
+            g: 0x33,
+            b: 0x44,
+        };
+        let ul_style = TerminalCellStyle {
+            bg: Some(accent_bg),
+            underline: true,
+            ..TerminalCellStyle::default()
+        };
+        for r in 0..usize::from(rows) {
+            let base = r * usize::from(cols);
+            let mut has_bg = false;
+            if r == 0 {
+                for (i, ch) in "  hello world   ".chars().enumerate() {
+                    cells[base + i] = TerminalCell::from_char(ch, ul_style, 1);
+                }
+                has_bg = true;
+            } else if r == 1 {
+                cells[base] = TerminalCell::from_char('❯', TerminalCellStyle::default(), 1);
+                cells[base + 2] = TerminalCell::from_char('a', TerminalCellStyle::default(), 1);
+                cells[base + 4] = TerminalCell::from_char('🚀', TerminalCellStyle::default(), 2);
+                cells[base + 5] = TerminalCell {
+                    glyph: CellGlyph::EMPTY,
+                    style: TerminalCellStyle::default(),
+                    display_width: 0,
+                    semantic_content: code_buddy_core::CellSemanticContent::Output,
+                };
+            } else if r == 2 {
+                cells[base] = TerminalCell::from_char('~', TerminalCellStyle::default(), 1);
+                cells[base + 1] = TerminalCell::from_char('!', TerminalCellStyle::default(), 1);
+            } else {
+                for (i, ch) in "abc 123".chars().enumerate() {
+                    cells[base + i] = TerminalCell::from_char(ch, TerminalCellStyle::default(), 1);
+                }
+            }
+            row_meta.push(TerminalRowMeta {
+                row_id: [1, (r + 1) as u64],
+                row_generation: 1,
+                wrapped: false,
+                has_bg_or_inverse: has_bg,
+                has_graphemes: false,
+            });
+        }
+        let mut snapshot = TerminalSnapshot {
+            cols,
+            rows,
+            cells,
+            row_meta,
+            graphemes: Vec::new(),
+            cursor: TerminalCursor {
+                col: 2,
+                row: 0,
+                visible: true,
+            },
+            palette: TerminalPalette::default(),
+        };
+
+        let bounds = Bounds::new(
+            Point::new(px(0.0), px(0.0)),
+            Size::new(px(600.0), px(2000.0)),
+        );
+        let theme = ThemeColors::from_preset(ThemePreset::MonochromeDark);
+        let metrics = TerminalCanvasMetrics {
+            font_size_px: TERMINAL_FONT_SIZE_PX,
+            line_height_px: TERMINAL_LINE_HEIGHT_PX,
+            cell_width: px(8.0),
+        };
+        let mut cache = ShapedRowCache::<MockShapedLine>::default();
+        let mut surface = RecordingSurface::new();
+        surface.missing_ascii_char = Some('~');
+        surface.reverse_fallback_glyph_order = true;
+
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &snapshot,
+            theme,
+            metrics,
+            true,
+            None,
+            &mut cache,
+            &mut surface,
+        );
+
+        assert_eq!(
+            surface.layer_count, 2,
+            "must collapse all rows into 2 layers"
+        );
+        assert!(surface.bg_quad_layers.iter().all(|&layer| layer == 1));
+        assert!(surface.glyph_layers.iter().all(|&layer| layer == 2));
+        assert!(surface.emoji_layers.iter().all(|&layer| layer == 2));
+        assert!(surface.underline_layers.iter().all(|&layer| layer == 2));
+        assert_eq!(surface.cursor_quads_outside_layers, 1);
+        assert_eq!(surface.painted_emojis, vec!['🚀' as u32]);
+        assert!(
+            surface
+                .painted_glyphs
+                .iter()
+                .any(|(id, _, _)| *id == '~' as u32),
+            "missing ASCII glyph must fall back to ShapedRowCache and still paint"
+        );
+        assert_eq!(
+            surface.shape_line_calls.get(),
+            4 + 2 + 1,
+            "expected 4 ASCII table builds + 2 segments on row 1 (narrow + emoji) + 1 segment on row 2"
+        );
+        assert_eq!(cache.bg_len(), 1);
+        assert_eq!(
+            surface.painted_underlines.len(),
+            1,
+            "contiguous underlined row 0 must coalesce into 1 paint_underline call"
+        );
+        assert_eq!(surface.painted_underlines[0].1, px(8.0 * 16.0));
+
+        surface.reset_frame_counters();
+        for meta in &mut snapshot.row_meta[3..] {
+            meta.row_generation += 1;
+        }
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &snapshot,
+            theme,
+            metrics,
+            false,
+            None,
+            &mut cache,
+            &mut surface,
+        );
+        assert_eq!(surface.layer_count, 2);
+        assert_eq!(
+            surface.shape_line_calls.get(),
+            0,
+            "dirty pure-ASCII rows and cached fallback rows must perform 0 shape_line calls"
+        );
+
+        surface.reset_frame_counters();
+        surface.scale_factor = 1.0;
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &snapshot,
+            theme,
+            metrics,
+            false,
+            None,
+            &mut cache,
+            &mut surface,
+        );
+        assert_eq!(
+            surface.shape_line_calls.get(),
+            4 + 2 + 1,
+            "scale_factor change must rebuild ASCII table and re-shape fallback rows"
+        );
+    }
+
+    #[test]
+    fn bg_span_cache_eviction_and_rtl_decoration_cursor_preserve_correctness() {
+        let mut cache = ShapedRowCache::new();
+        let make_bg_slot = |row_id: u64| BgRowSlotKey {
+            session_id: Some(SessionId::new(1)),
+            row_id: [1, row_id],
+        };
+        let bg_sig = CachedBgRowSignature {
+            row_generation: 1,
+            selection_range: None,
+            selection_bg: None,
+            default_fg: code_buddy_core::DEFAULT_TERMINAL_FG,
+            default_bg: code_buddy_core::DEFAULT_TERMINAL_BG,
+        };
+        cache.begin_frame();
+        for id in 0..(MAX_SHAPED_ROW_CACHE_ENTRIES as u64 + 64) {
+            let _ = cache.get_or_insert_bg_spans(make_bg_slot(id), bg_sig, |out| {
+                out.clear();
+                out.push(CoalescedBgSpan {
+                    start_col: 0,
+                    end_col: 4,
+                    color: code_buddy_core::DEFAULT_TERMINAL_FG,
+                });
+            });
+        }
+        assert!(cache.bg_len() <= MAX_SHAPED_ROW_CACHE_ENTRIES);
+
+        let c1 = to_hsla(TerminalRgb {
+            r: 0xFF,
+            g: 0x00,
+            b: 0x00,
+        });
+        let c2 = to_hsla(TerminalRgb {
+            r: 0x00,
+            g: 0xFF,
+            b: 0x00,
+        });
+        let c3 = to_hsla(TerminalRgb {
+            r: 0x00,
+            g: 0x00,
+            b: 0xFF,
+        });
+        let decorations = [
+            CachedDecorationRun { len: 3, color: c1 },
+            CachedDecorationRun { len: 4, color: c2 },
+            CachedDecorationRun { len: 2, color: c3 },
+        ];
+        let mut cursor = DecorationCursor::new(Hsla::white());
+        assert_eq!(cursor.color_for_byte(&decorations, 0), c1);
+        assert_eq!(cursor.color_for_byte(&decorations, 2), c1);
+        assert_eq!(cursor.color_for_byte(&decorations, 3), c2);
+        assert_eq!(cursor.color_for_byte(&decorations, 7), c3);
+        assert_eq!(cursor.color_for_byte(&decorations, 1), c1);
+        assert_eq!(cursor.color_for_byte(&decorations, 6), c2);
+        assert_eq!(cursor.color_for_byte(&decorations, 8), c3);
+    }
+
+    #[test]
+    fn invisible_wide_cells_preserve_column_alignment_space_graphemes_render_and_direct_matches_fallback()
+     {
+        use code_buddy_core::{
+            CellGlyph, CellSemanticContent, TerminalCursor, TerminalRowMeta, ThemeColors,
+            ThemePreset,
+        };
+
+        struct ParitySurface {
+            omit_ascii_char: Option<char>,
+            emoji_ascent_px: f32,
+            glyphs: Vec<(u32, Point<Pixels>, Hsla)>,
+            underlines: Vec<(Point<Pixels>, Pixels)>,
+        }
+
+        impl ParitySurface {
+            fn new(omit_ascii_char: Option<char>) -> Self {
+                Self {
+                    omit_ascii_char,
+                    emoji_ascent_px: 14.0,
+                    glyphs: Vec::new(),
+                    underlines: Vec::new(),
+                }
+            }
+        }
+
+        impl TerminalPaintSurface for ParitySurface {
+            type Line = MockShapedLine;
+
+            fn scale_factor(&self) -> f32 {
+                2.0
+            }
+
+            fn resolve_font(&self, font: &Font) -> FontId {
+                let bold = font.weight == FontWeight::BOLD;
+                let italic = font.style == FontStyle::Italic;
+                FontId(1 + AsciiGlyphTable::<u32>::style_index(bold, italic))
+            }
+
+            fn shape_line(
+                &self,
+                text: SharedString,
+                font_size: Pixels,
+                runs: &[TextRun],
+                force_width: Option<Pixels>,
+            ) -> MockShapedLine {
+                let font_id = runs
+                    .first()
+                    .map_or(FontId(1), |run| self.resolve_font(&run.font));
+                let advance = force_width.unwrap_or(px(8.0));
+                let is_emoji_segment = text.as_ref() == "🚀";
+                let mut glyphs = Vec::new();
+                if text.as_ref() == " \u{0301}" {
+                    glyphs.push(MockGlyph {
+                        font_id,
+                        id: 0x0301,
+                        position: Point::new(px(0.0), px(0.0)),
+                        index: 0,
+                        is_emoji: false,
+                    });
+                } else {
+                    for (col_idx, (byte_idx, ch)) in text.char_indices().enumerate() {
+                        if self.omit_ascii_char == Some(ch) && text.len() == ASCII_PROBE_LEN {
+                            continue;
+                        }
+                        glyphs.push(MockGlyph {
+                            font_id,
+                            id: ch as u32,
+                            position: Point::new(advance * (col_idx as f32), px(0.0)),
+                            index: byte_idx,
+                            is_emoji: ch == '🚀',
+                        });
+                    }
+                }
+                MockShapedLine {
+                    text,
+                    font_size,
+                    ascent: if is_emoji_segment {
+                        px(self.emoji_ascent_px)
+                    } else {
+                        px(10.0)
+                    },
+                    descent: px(3.0),
+                    glyphs,
+                }
+            }
+
+            fn paint_layer<R>(
+                &mut self,
+                _bounds: Bounds<Pixels>,
+                f: impl FnOnce(&mut Self) -> R,
+            ) -> R {
+                f(self)
+            }
+
+            fn paint_quad(&mut self, _quad: PaintQuad) {}
+
+            fn paint_glyph(
+                &mut self,
+                origin: Point<Pixels>,
+                _font_id: FontId,
+                glyph_id: u32,
+                _font_size: Pixels,
+                color: Hsla,
+            ) -> gpui::Result<()> {
+                self.glyphs.push((glyph_id, origin, color));
+                Ok(())
+            }
+
+            fn paint_emoji(
+                &mut self,
+                _origin: Point<Pixels>,
+                _font_id: FontId,
+                _glyph_id: u32,
+                _font_size: Pixels,
+            ) -> gpui::Result<()> {
+                Ok(())
+            }
+
+            fn paint_underline(
+                &mut self,
+                origin: Point<Pixels>,
+                width: Pixels,
+                _style: &UnderlineStyle,
+            ) {
+                self.underlines.push((origin, width));
+            }
+        }
+
+        let style = TerminalCellStyle::default();
+        let invisible_wide_cells = vec![
+            TerminalCell::from_char('a', style, 1),
+            TerminalCell::from_char(
+                '世',
+                TerminalCellStyle {
+                    invisible: true,
+                    ..style
+                },
+                2,
+            ),
+            TerminalCell {
+                glyph: CellGlyph::EMPTY,
+                style,
+                display_width: 0,
+                semantic_content: CellSemanticContent::Output,
+            },
+            TerminalCell::from_char('b', style, 1),
+        ];
+        let invisible_snapshot = TerminalSnapshot {
+            cols: 4,
+            rows: 1,
+            cells: invisible_wide_cells.clone(),
+            row_meta: vec![TerminalRowMeta::default()],
+            graphemes: Vec::new(),
+            cursor: TerminalCursor {
+                col: 0,
+                row: 0,
+                visible: false,
+            },
+            palette: TerminalPalette::default(),
+        };
+        let mut scratch = ShapingScratch::default();
+        plan_row_shaping_segments(
+            &invisible_wide_cells,
+            &invisible_snapshot,
+            TerminalPalette::default(),
+            None,
+            &mut scratch,
+        );
+        let planned: Vec<(usize, &str)> = scratch
+            .planned_segments
+            .iter()
+            .map(|seg| (seg.start_col, &scratch.text[seg.text_start..seg.text_end]))
+            .collect();
+        assert_eq!(
+            planned,
+            vec![(0, "a"), (3, "b")],
+            "invisible wide cell must flush open segment so col 3 stays aligned"
+        );
+
+        let accent = TerminalRgb {
+            r: 0x44,
+            g: 0xCC,
+            b: 0x88,
+        };
+        let styled_ul = TerminalCellStyle {
+            fg: Some(accent),
+            bold: true,
+            underline: true,
+            ..style
+        };
+        let mut parity_cells = vec![TerminalCell::blank(); 16];
+        for (idx, ch) in "hi ~ok".chars().enumerate() {
+            parity_cells[2 + idx] = TerminalCell::from_char(ch, styled_ul, 1);
+        }
+        let parity_snapshot = TerminalSnapshot {
+            cols: 16,
+            rows: 1,
+            cells: parity_cells,
+            row_meta: vec![TerminalRowMeta {
+                row_id: [1, 1],
+                row_generation: 1,
+                wrapped: false,
+                has_bg_or_inverse: false,
+                has_graphemes: false,
+            }],
+            graphemes: Vec::new(),
+            cursor: TerminalCursor {
+                col: 0,
+                row: 0,
+                visible: false,
+            },
+            palette: TerminalPalette::default(),
+        };
+        let bounds = Bounds::new(
+            Point::new(px(0.0), px(0.0)),
+            Size::new(px(400.0), px(200.0)),
+        );
+        let theme = ThemeColors::from_preset(ThemePreset::MonochromeDark);
+        let metrics = TerminalCanvasMetrics {
+            font_size_px: TERMINAL_FONT_SIZE_PX,
+            line_height_px: TERMINAL_LINE_HEIGHT_PX,
+            cell_width: px(8.0),
+        };
+        let mut direct_cache = ShapedRowCache::<MockShapedLine>::default();
+        let mut direct_surface = ParitySurface::new(None);
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &parity_snapshot,
+            theme,
+            metrics,
+            false,
+            None,
+            &mut direct_cache,
+            &mut direct_surface,
+        );
+
+        let mut fallback_cache = ShapedRowCache::<MockShapedLine>::default();
+        let mut fallback_surface = ParitySurface::new(Some('~'));
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &parity_snapshot,
+            theme,
+            metrics,
+            false,
+            None,
+            &mut fallback_cache,
+            &mut fallback_surface,
+        );
+        assert_eq!(
+            direct_surface.glyphs, fallback_surface.glyphs,
+            "ASCII direct and ShapedRowCache fallback must produce identical glyphs, positions, and colors"
+        );
+        assert_eq!(
+            direct_surface.underlines, fallback_surface.underlines,
+            "ASCII direct and ShapedRowCache fallback must produce identical underline geometry"
+        );
+
+        let mut grapheme_cells = vec![TerminalCell::blank(); 8];
+        let grapheme_glyph = CellGlyph::from_grapheme_index(0).unwrap_or(CellGlyph::EMPTY);
+        grapheme_cells[0] = TerminalCell::from_char(
+            '🚀',
+            TerminalCellStyle {
+                underline: true,
+                ..style
+            },
+            2,
+        );
+        grapheme_cells[1] = TerminalCell {
+            glyph: CellGlyph::EMPTY,
+            style,
+            display_width: 0,
+            semantic_content: CellSemanticContent::Output,
+        };
+        grapheme_cells[3] = TerminalCell {
+            glyph: grapheme_glyph,
+            style,
+            display_width: 1,
+            semantic_content: CellSemanticContent::Output,
+        };
+        let grapheme_snapshot = TerminalSnapshot {
+            cols: 8,
+            rows: 1,
+            cells: grapheme_cells,
+            row_meta: vec![TerminalRowMeta {
+                row_id: [1, 2],
+                row_generation: 1,
+                wrapped: false,
+                has_bg_or_inverse: false,
+                has_graphemes: true,
+            }],
+            graphemes: vec![" \u{0301}".to_string()],
+            cursor: TerminalCursor {
+                col: 0,
+                row: 0,
+                visible: false,
+            },
+            palette: TerminalPalette::default(),
+        };
+        let mut grapheme_cache = ShapedRowCache::<MockShapedLine>::default();
+        let mut grapheme_surface = ParitySurface::new(None);
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &grapheme_snapshot,
+            theme,
+            metrics,
+            false,
+            None,
+            &mut grapheme_cache,
+            &mut grapheme_surface,
+        );
+        assert!(
+            grapheme_surface
+                .glyphs
+                .iter()
+                .any(|(id, _, _)| *id == 0x0301),
+            "space-prefixed combining grapheme cluster must not be skipped"
+        );
+        assert_eq!(
+            grapheme_surface.underlines[0].0.y, direct_surface.underlines[0].0.y,
+            "emoji-leading fallback row underline must align vertically with regular Menlo rows"
+        );
     }
 }
