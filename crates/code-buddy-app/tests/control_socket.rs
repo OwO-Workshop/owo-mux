@@ -2750,6 +2750,8 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
             "true".into(),
             "--ambient-preset".into(),
             "lava_flow".into(),
+            "--dangerously-skip-permissions".into(),
+            "true".into(),
         ])?,
         CliCommand::Ctl {
             command: ControlCommand::UpdateSettings {
@@ -2762,10 +2764,52 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 terminal_font_size_px: Some(16),
                 ambient_visible: Some(true),
                 ambient_preset: Some(AmbientPreset::LavaFlow),
+                dangerously_skip_permissions: Some(true),
             },
             socket_path: None,
         }
     );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--dangerously-skip-permissions".into(),
+            "false".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                attention_color: None,
+                icon_pack: None,
+                apply_to_all: false,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: None,
+                ambient_visible: None,
+                ambient_preset: None,
+                dangerously_skip_permissions: Some(false),
+            },
+            socket_path: None,
+        }
+    );
+
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--dangerously-skip-permissions".into(),
+            "maybe".into(),
+        ]),
+        Err(CliError::InvalidValue {
+            flag: "--dangerously-skip-permissions",
+            ..
+        })
+    ));
 
     assert!(matches!(
         parse_cli_args([

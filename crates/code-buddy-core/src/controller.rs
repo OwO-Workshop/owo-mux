@@ -109,6 +109,35 @@ impl CockpitController {
         Ok(())
     }
 
+    /// Unregisters a non-local remote SSH Host when no tracked Sessions remain on it.
+    pub fn unregister_host(&mut self, host_id: &HostId) -> Result<Host, CoreError> {
+        let position = self
+            .hosts
+            .iter()
+            .position(|existing| &existing.id == host_id)
+            .ok_or_else(|| CoreError::UnknownHost(host_id.clone()))?;
+        if !matches!(
+            self.hosts[position].kind,
+            crate::domain::HostKind::RemoteSsh { .. }
+        ) {
+            return Err(CoreError::backend(
+                "unregister host",
+                format!("cannot remove local host: {host_id}"),
+            ));
+        }
+        if self
+            .sessions
+            .iter()
+            .any(|session| &session.host_id == host_id)
+        {
+            return Err(CoreError::backend(
+                "unregister host",
+                format!("cannot remove host with active sessions: {host_id}"),
+            ));
+        }
+        Ok(self.hosts.remove(position))
+    }
+
     /// Returns all tracked Sessions in display order.
     pub fn sessions(&self) -> &[Session] {
         &self.sessions

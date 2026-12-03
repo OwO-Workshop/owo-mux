@@ -364,7 +364,8 @@ code-buddy ctl settings set \
   [--default-sidebar-mode <expanded|condensed>] \
   [--terminal-font-size <9..=28>] \
   [--ambient-visible <true|false>] \
-  [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow>]
+  [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow>] \
+  [--dangerously-skip-permissions <true|false>]
 ```
 
 - `settings get` (`get_settings`, `CapabilityTier::Read`) and `settings set` (`update_settings`, `CapabilityTier::Customize`) return the full persisted preferences object:
@@ -374,6 +375,7 @@ code-buddy ctl settings set \
   "ambient_preset": "lava_flow",
   "ambient_visible": true,
   "attention_color": "#22D3EE",
+  "dangerously_skip_permissions": false,
   "default_sidebar_mode": "condensed",
   "effective_attention_color": "#22D3EE",
   "icon_pack": "code_buddy_standard",
@@ -387,6 +389,7 @@ code-buddy ctl settings set \
 - Every mutation updates live UI state across the main cockpit and any open Settings window, clears terminal `shaped_row_cache` where needed, and persists atomically to `settings.json` / `ambient.json`.
 - `--apply-to-all` clears all per-Session Buddy sprite overrides immediately so every open Session uses the active Icon Pack (preserving custom Buddy notes).
 - Pass `--attention-color default` (or JSON `"default"` / `null` in MCP) to clear the custom Needs-Attention override back to the active theme preset's default.
+- Updating `dangerously_skip_permissions` via MCP `update_settings` requires the opt-in `orchestrate` tier (`--allow-orchestrate` or `[mcp] allow_orchestrate = true`), while local `code-buddy ctl settings set --dangerously-skip-permissions <true|false>` is always permitted.
 
 ### 9. UI Navigation
 

@@ -1,12 +1,18 @@
-use std::path::Path;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use code_buddy_core::{
     CodeBuddyConfig, DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_LOCAL_HOST_ID, DEFAULT_LOCAL_HOST_LABEL,
     DEFAULT_LOCAL_TMUX_SESSION, DEFAULT_LOCAL_TMUX_SOCKET, DEFAULT_PAUSE_AFTER_SECS,
     DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
     DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_TMUX_SESSION_NAME, HostConfigError, HostId, HostKind,
-    LocalHostConfig, MAX_CONTROL_PATH_BYTES, RemoteHostConfig, build_remote_tmux_command,
-    build_ssh_control_args, default_control_socket_path,
+    LocalHostConfig, MAX_CONTROL_PATH_BYTES, RemoteHostConfig, add_remote_host_to_config_path,
+    add_remote_host_to_toml, build_remote_tmux_command, build_ssh_control_args,
+    default_control_socket_path, parse_mcp_config, parse_tickets_config,
+    remove_remote_host_from_config_path, remove_remote_host_from_toml,
 };
 
 #[test]
@@ -543,5 +549,190 @@ fn parses_local_persistent_tmux_defaults_overrides_and_rejects_invalid_values()
         CodeBuddyConfig::parse_toml(bad_bool),
         Err(HostConfigError::Parse { .. })
     ));
+    Ok(())
+}
+
+static NEXT_TEMP_CONFIG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempConfigDir {
+    path: PathBuf,
+}
+
+impl TempConfigDir {
+    fn new(label: &str) -> Result<Self, std::io::Error> {
+        let seq = NEXT_TEMP_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "code-buddy-host-config-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempConfigDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn add_and_remove_remote_host_preserves_other_config_sections_and_validates_strictly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let original = r#"# User Code Buddy config
+[local]
+id = "mbp"
+label = "MacBook Pro"
+
+[tickets]
+watched_repos = ["OwO-Workshop/owo-mux"]
+
+[dispatch]
+default_host = "mini"
+default_agent = "agy"
+
+[repos]
+"OwO-Workshop/owo-mux" = "/Volumes/Tabletop/Office/code-buddy"
+
+[mcp]
+allow_orchestrate = false
+
+[hosts.mini]
+label = "Mac Mini"
+ssh_alias = "mini"
+default_working_directory = "/Volumes/Tabletop/Office"
+"#;
+
+    let mut studio = RemoteHostConfig::new(HostId::new("studio.1"), "Mac Studio", "studio-ssh")?;
+    studio.tmux_session = "dev-work".to_string();
+    studio.default_working_directory = Some("/Users/dev/src".to_string());
+
+    let added = add_remote_host_to_toml(original, &studio)?;
+    assert!(added.contains("[hosts.\"studio.1\"]"));
+    assert!(added.contains("[tickets]"));
+    assert!(added.contains("[dispatch]"));
+    assert!(added.contains("[repos]"));
+    assert!(added.contains("[mcp]"));
+    assert!(added.contains("[hosts.mini]"));
+
+    let parsed_added = CodeBuddyConfig::parse_toml(&added)?;
+    assert_eq!(parsed_added.hosts.len(), 2);
+    assert_eq!(parsed_added.hosts[0].id, HostId::new("mini"));
+    assert_eq!(parsed_added.hosts[1].id, HostId::new("studio.1"));
+    assert_eq!(parsed_added.hosts[1].label, "Mac Studio");
+    assert_eq!(parsed_added.hosts[1].ssh_alias, "studio-ssh");
+    assert_eq!(parsed_added.hosts[1].tmux_session, "dev-work");
+    assert_eq!(
+        parsed_added.hosts[1].default_working_directory.as_deref(),
+        Some("/Users/dev/src")
+    );
+    assert_eq!(
+        parse_tickets_config(&added)?,
+        parse_tickets_config(original)?
+    );
+    assert_eq!(parse_mcp_config(&added)?, parse_mcp_config(original)?);
+
+    assert_eq!(
+        add_remote_host_to_toml(&added, &studio),
+        Err(HostConfigError::DuplicateHostId("studio.1".into()))
+    );
+
+    let local_collision = RemoteHostConfig::new(HostId::new("mbp"), "Duplicate Local", "mbp-ssh")?;
+    assert!(matches!(
+        add_remote_host_to_toml(original, &local_collision),
+        Err(HostConfigError::InvalidField { field: "id", .. })
+    ));
+
+    let (after_remove, removed) = remove_remote_host_from_toml(&added, &HostId::new("mini"))?;
+    assert!(removed);
+    let parsed_after = CodeBuddyConfig::parse_toml(&after_remove)?;
+    assert_eq!(parsed_after.hosts.len(), 1);
+    assert_eq!(parsed_after.hosts[0].id, HostId::new("studio.1"));
+    assert_eq!(
+        parse_tickets_config(&after_remove)?,
+        parse_tickets_config(original)?
+    );
+    assert_eq!(
+        parse_mcp_config(&after_remove)?,
+        parse_mcp_config(original)?
+    );
+
+    let (unchanged, removed_again) =
+        remove_remote_host_from_toml(&after_remove, &HostId::new("mini"))?;
+    assert!(!removed_again);
+    assert_eq!(unchanged, after_remove);
+
+    let array_toml = r#"[tickets]
+watched_repos = ["OwO-Workshop/owo-mux"]
+
+[[hosts]]
+id = "alpha"
+ssh_alias = "alpha-box"
+
+[[hosts]]
+id = "beta"
+ssh_alias = "beta-box"
+"#;
+    let (after_array_remove, array_removed) =
+        remove_remote_host_from_toml(array_toml, &HostId::new("alpha"))?;
+    assert!(array_removed);
+    let parsed_array = CodeBuddyConfig::parse_toml(&after_array_remove)?;
+    assert_eq!(parsed_array.hosts.len(), 1);
+    assert_eq!(parsed_array.hosts[0].id, HostId::new("beta"));
+
+    let with_following_header_comment = r#"[hosts.mini]
+label = "Mac Mini"
+ssh_alias = "mini"
+
+# Tickets configuration header
+[tickets]
+watched_repos = ["OwO-Workshop/owo-mux"]
+"#;
+    let (after_comment_preserve, preserved_removed) =
+        remove_remote_host_from_toml(with_following_header_comment, &HostId::new("mini"))?;
+    assert!(preserved_removed);
+    assert!(after_comment_preserve.contains("# Tickets configuration header"));
+    assert!(after_comment_preserve.contains("[tickets]"));
+
+    let mut bad_cwd_host = RemoteHostConfig::new(HostId::new("badcwd"), "Bad CWD", "badcwd")?;
+    bad_cwd_host.default_working_directory = Some("/tmp/bad\x1bpath".into());
+    assert!(matches!(
+        bad_cwd_host.validate(),
+        Err(HostConfigError::InvalidField {
+            field: "default_working_directory",
+            ..
+        })
+    ));
+
+    assert!(matches!(
+        add_remote_host_to_toml("not valid toml = 1\n", &studio),
+        Err(HostConfigError::Parse { .. })
+    ));
+
+    let dir = TempConfigDir::new("atomic")?;
+    let cfg_path = dir.path.join("code-buddy/config.toml");
+    assert!(!remove_remote_host_from_config_path(
+        &cfg_path,
+        &HostId::new("mini")
+    )?);
+
+    let mini = RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini")?;
+    add_remote_host_to_config_path(&cfg_path, &mini)?;
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&cfg_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let loaded = CodeBuddyConfig::load_from_path(&cfg_path)?;
+    assert_eq!(loaded.hosts.len(), 1);
+    assert_eq!(loaded.hosts[0].id, HostId::new("mini"));
+
+    assert!(remove_remote_host_from_config_path(
+        &cfg_path,
+        &HostId::new("mini")
+    )?);
+    let loaded_empty = CodeBuddyConfig::load_from_path(&cfg_path)?;
+    assert!(loaded_empty.hosts.is_empty());
+
     Ok(())
 }

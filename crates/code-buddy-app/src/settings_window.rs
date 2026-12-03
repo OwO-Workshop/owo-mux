@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     AppSettings, BuddyIconId, BuddyPose, BuddyStateController, CockpitRuntime, CoreError,
-    DEFAULT_TERMINAL_FONT_SIZE_PX, DefaultSidebarMode, IconPackId, KeyModifiers,
-    MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX, PanelSlot, SessionBackend,
+    DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TMUX_SESSION_NAME, DefaultSidebarMode, HostConfigError,
+    HostConnectionStatus, HostId, IconPackId, KeyModifiers, MAX_TERMINAL_FONT_SIZE_PX,
+    MIN_TERMINAL_FONT_SIZE_PX, PanelSlot, RemoteHostConfig, SessionBackend,
     TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors, ThemePreset, frame_index_for_icon_at,
 };
 use gpui::{
@@ -21,7 +22,7 @@ use crate::panels::{resolve_icon_sprite_source, simple_tooltip_builder};
 
 /// Default width in logical pixels of the native macOS Settings window (520 px fits 8 preview sprites and 4 wrapping theme swatches per row cleanly).
 pub const SETTINGS_WINDOW_WIDTH_PX: f32 = 520.0;
-/// Default height in logical pixels of the native macOS Settings window (480 px fits all 3 preference sections comfortably with scroll headroom).
+/// Default height in logical pixels of the native macOS Settings window (480 px opens comfortably with vertical scrolling across all preference sections).
 pub const SETTINGS_WINDOW_HEIGHT_PX: f32 = 480.0;
 /// Maximum number of animated character sprites shown per Icon Pack preview strip (8 matches `BuddySpecies::DEFAULT_ROTATION` and `StandardBuddy::ALL` on a single 464 px card row).
 pub const SETTINGS_PREVIEW_MAX_ICONS: usize = 8;
@@ -104,6 +105,237 @@ const SETTINGS_FONT_SIZE_READOUT_WIDTH_PX: f32 = 46.0;
 const SETTINGS_STEPPER_BUTTON_SIZE_PX: f32 = 22.0;
 /// Animation tick interval for live Settings character strip previews (matches 8 FPS `TYPING_FRAME_DURATION_MS`).
 const SETTINGS_ANIMATION_INTERVAL: Duration = Duration::from_millis(TYPING_FRAME_DURATION_MS);
+/// Maximum character count accepted per inline Add Remote Host text input field so form fields stay bounded.
+const MAX_HOST_FORM_FIELD_CHARS: usize = 256;
+
+/// Live Host summary row projected from `CockpitShell` into `SettingsWindow`'s `HOSTS` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsHostRow {
+    /// Stable Host identifier (for example `"mbp"` or `"mini"`).
+    pub id: HostId,
+    /// Human-readable Host display label shown in the Sidebar and Settings.
+    pub label: String,
+    /// `true` for the local Host running this instance (cannot be removed).
+    pub is_local: bool,
+    /// OpenSSH host alias for remote Hosts (`None` for the local Host).
+    pub ssh_alias: Option<String>,
+    /// Configured `tmux` anchor session name for remote Hosts, if any.
+    pub tmux_session: Option<String>,
+    /// Optional configured default working directory for remote Hosts.
+    pub default_working_directory: Option<String>,
+    /// Live connection status projected from `MultiHostSessionBackend`.
+    pub connection_status: HostConnectionStatus,
+}
+
+/// Ordered text input fields inside the Settings window's inline Add Remote Host form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddRemoteHostField {
+    /// Required Host identifier (`[hosts.<id>]`, e.g. `mini`).
+    HostId,
+    /// Optional human-readable display label (defaults to Host ID when blank).
+    Label,
+    /// Required OpenSSH host alias from `~/.ssh/config` (e.g. `mini`).
+    SshAlias,
+    /// Optional remote `tmux` session name (defaults to `code-buddy`).
+    TmuxSession,
+    /// Optional default working directory path on the remote Host.
+    DefaultWorkingDirectory,
+}
+
+impl AddRemoteHostField {
+    /// Canonical ordered list of all fields in the Add Remote Host form.
+    pub const ALL: [Self; 5] = [
+        Self::HostId,
+        Self::Label,
+        Self::SshAlias,
+        Self::TmuxSession,
+        Self::DefaultWorkingDirectory,
+    ];
+
+    /// Short display label rendered above the input box.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HostId => "Host ID *",
+            Self::Label => "Label",
+            Self::SshAlias => "SSH Alias *",
+            Self::TmuxSession => "tmux Session",
+            Self::DefaultWorkingDirectory => "Default Working Directory",
+        }
+    }
+
+    /// Placeholder text rendered when the field is empty.
+    pub const fn placeholder(self) -> &'static str {
+        match self {
+            Self::HostId => "mini",
+            Self::Label => "Mac Mini (optional)",
+            Self::SshAlias => "mini",
+            Self::TmuxSession => DEFAULT_TMUX_SESSION_NAME,
+            Self::DefaultWorkingDirectory => "/Volumes/Tabletop/Office (optional)",
+        }
+    }
+
+    /// Stable lowercase slug used for GPUI element IDs.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::HostId => "host-id",
+            Self::Label => "label",
+            Self::SshAlias => "ssh-alias",
+            Self::TmuxSession => "tmux-session",
+            Self::DefaultWorkingDirectory => "default-cwd",
+        }
+    }
+
+    /// Advances focus to the next field in form order, wrapping around at the end.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::HostId => Self::Label,
+            Self::Label => Self::SshAlias,
+            Self::SshAlias => Self::TmuxSession,
+            Self::TmuxSession => Self::DefaultWorkingDirectory,
+            Self::DefaultWorkingDirectory => Self::HostId,
+        }
+    }
+
+    /// Moves focus to the previous field in form order, wrapping around at the start.
+    pub const fn previous(self) -> Self {
+        match self {
+            Self::HostId => Self::DefaultWorkingDirectory,
+            Self::Label => Self::HostId,
+            Self::SshAlias => Self::Label,
+            Self::TmuxSession => Self::SshAlias,
+            Self::DefaultWorkingDirectory => Self::TmuxSession,
+        }
+    }
+}
+
+/// Pure-Rust editable state for the Settings window's inline Add Remote Host form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddRemoteHostFormState {
+    /// Currently focused input field receiving typed characters and backspace.
+    active_field: AddRemoteHostField,
+    /// Draft Host ID value (`[hosts.<id>]`).
+    host_id: String,
+    /// Optional draft display label value.
+    label: String,
+    /// Draft OpenSSH host alias value.
+    ssh_alias: String,
+    /// Optional draft `tmux` session override value.
+    tmux_session: String,
+    /// Optional draft default remote working directory value.
+    default_working_directory: String,
+}
+
+impl Default for AddRemoteHostFormState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AddRemoteHostFormState {
+    /// Creates an empty Add Remote Host form focused on `AddRemoteHostField::HostId`.
+    pub fn new() -> Self {
+        Self {
+            active_field: AddRemoteHostField::HostId,
+            host_id: String::new(),
+            label: String::new(),
+            ssh_alias: String::new(),
+            tmux_session: String::new(),
+            default_working_directory: String::new(),
+        }
+    }
+
+    /// Returns the currently focused form field.
+    pub const fn active_field(&self) -> AddRemoteHostField {
+        self.active_field
+    }
+
+    /// Focuses `field` for subsequent text input.
+    pub fn set_active_field(&mut self, field: AddRemoteHostField) {
+        self.active_field = field;
+    }
+
+    /// Moves keyboard focus to the next field in tab order.
+    pub fn focus_next_field(&mut self) {
+        self.active_field = self.active_field.next();
+    }
+
+    /// Moves keyboard focus to the previous field in reverse tab order.
+    pub fn focus_previous_field(&mut self) {
+        self.active_field = self.active_field.previous();
+    }
+
+    /// Returns the current text stored in `field`.
+    pub fn field_value(&self, field: AddRemoteHostField) -> &str {
+        match field {
+            AddRemoteHostField::HostId => &self.host_id,
+            AddRemoteHostField::Label => &self.label,
+            AddRemoteHostField::SshAlias => &self.ssh_alias,
+            AddRemoteHostField::TmuxSession => &self.tmux_session,
+            AddRemoteHostField::DefaultWorkingDirectory => &self.default_working_directory,
+        }
+    }
+
+    /// Returns a mutable reference to the currently focused field buffer.
+    fn active_buffer_mut(&mut self) -> &mut String {
+        match self.active_field {
+            AddRemoteHostField::HostId => &mut self.host_id,
+            AddRemoteHostField::Label => &mut self.label,
+            AddRemoteHostField::SshAlias => &mut self.ssh_alias,
+            AddRemoteHostField::TmuxSession => &mut self.tmux_session,
+            AddRemoteHostField::DefaultWorkingDirectory => &mut self.default_working_directory,
+        }
+    }
+
+    /// Appends single-line non-control characters from `raw` into the active field, bounded to `MAX_HOST_FORM_FIELD_CHARS`.
+    ///
+    /// Returns `true` when at least one character was inserted.
+    pub fn insert_text(&mut self, raw: &str) -> bool {
+        let buffer = self.active_buffer_mut();
+        let existing_chars = buffer.chars().count();
+        if existing_chars >= MAX_HOST_FORM_FIELD_CHARS {
+            return false;
+        }
+        let budget = MAX_HOST_FORM_FIELD_CHARS - existing_chars;
+        let before_len = buffer.len();
+        for ch in raw.chars().filter(|ch| !ch.is_control()).take(budget) {
+            buffer.push(ch);
+        }
+        buffer.len() > before_len
+    }
+
+    /// Removes the last Unicode scalar from the active field, if non-empty.
+    pub fn backspace(&mut self) {
+        self.active_buffer_mut().pop();
+    }
+
+    /// Clears the entire active field buffer.
+    pub fn clear_active_field(&mut self) {
+        self.active_buffer_mut().clear();
+    }
+
+    /// Validates all form inputs and constructs a `RemoteHostConfig` ready for persistence and live registration (`PROG-064`, `PROG-075`).
+    pub fn build_remote_host_config(&self) -> Result<RemoteHostConfig, HostConfigError> {
+        let host_id = self.host_id.trim();
+        let ssh_alias = self.ssh_alias.trim();
+        let label_trimmed = self.label.trim();
+        let effective_label = if label_trimmed.is_empty() {
+            host_id
+        } else {
+            label_trimmed
+        };
+        let mut config = RemoteHostConfig::new(HostId::new(host_id), effective_label, ssh_alias)?;
+        let tmux_trimmed = self.tmux_session.trim();
+        if !tmux_trimmed.is_empty() {
+            config.tmux_session = tmux_trimmed.to_string();
+        }
+        let cwd_trimmed = self.default_working_directory.trim();
+        if !cwd_trimmed.is_empty() {
+            config.default_working_directory = Some(cwd_trimmed.to_string());
+        }
+        config.validate()?;
+        Ok(config)
+    }
+}
 
 /// Outcome of handling a keystroke while the native macOS Settings window has focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +346,15 @@ pub enum SettingsWindowKeyAction {
     Ignore,
 }
 
+/// Returns `true` for the standard macOS `Cmd+W` close-window shortcut (`RULE-027`).
+fn is_cmd_w_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.platform
+        && !modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && key.eq_ignore_ascii_case("w")
+}
+
 /// Resolves whether a keystroke in the focused Settings window should close it (`Esc` or `Cmd+W`).
 pub fn resolve_settings_window_key(key: &str, modifiers: KeyModifiers) -> SettingsWindowKeyAction {
     let is_plain_escape = !modifiers.platform
@@ -121,12 +362,7 @@ pub fn resolve_settings_window_key(key: &str, modifiers: KeyModifiers) -> Settin
         && !modifiers.alt
         && !modifiers.shift
         && key == "escape";
-    let is_cmd_w = modifiers.platform
-        && !modifiers.control
-        && !modifiers.alt
-        && !modifiers.shift
-        && key.eq_ignore_ascii_case("w");
-    if is_plain_escape || is_cmd_w {
+    if is_plain_escape || is_cmd_w_shortcut(key, modifiers) {
         SettingsWindowKeyAction::Close
     } else {
         SettingsWindowKeyAction::Ignore
@@ -153,7 +389,7 @@ pub fn pack_preview_strip(pack: IconPackId) -> PackPreviewStrip {
 }
 
 /// Live snapshot of cockpit settings read by `SettingsWindow` on every render.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSnapshot {
     /// Active workspace-wide Buddy Icon Pack.
     pub icon_pack: IconPackId,
@@ -169,8 +405,12 @@ pub struct SettingsSnapshot {
     pub default_sidebar_mode: DefaultSidebarMode,
     /// Active terminal monospace font size in logical pixels (`9..=28`).
     pub terminal_font_size_px: u8,
+    /// Whether supported coding agents launch with skip-permissions flags enabled (off by default).
+    pub dangerously_skip_permissions: bool,
     /// Count of live Sessions currently carrying an explicit Buddy sprite override.
     pub session_override_count: usize,
+    /// Ordered list of the local Host and configured remote SSH Hosts for the `HOSTS` section.
+    pub hosts: Vec<SettingsHostRow>,
 }
 
 /// Applies loaded `AppSettings` to `runtime` and `buddies` on startup, returning the resolved `(ThemePreset, ThemeColors)`.
@@ -306,6 +546,10 @@ pub struct SettingsWindow {
     _activation_subscription: Subscription,
     /// Lightweight 8 FPS animation task active only while the Settings window is focused.
     animation_task: Option<Task<()>>,
+    /// Active inline Add Remote Host form state when the user opens the Hosts add panel.
+    add_host_form: Option<AddRemoteHostFormState>,
+    /// Inline validation or persistence error shown beneath the Hosts list/form.
+    host_action_error: Option<String>,
 }
 
 impl Drop for SettingsWindow {
@@ -359,6 +603,8 @@ impl SettingsWindow {
             _cockpit_subscription: cockpit_subscription,
             _activation_subscription: activation_subscription,
             animation_task: None,
+            add_host_form: None,
+            host_action_error: None,
         };
         view.sync_animation_task(cx);
         view
@@ -398,7 +644,7 @@ impl SettingsWindow {
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Closes the Settings window cleanly on `Esc` or `Cmd+W` without quitting Code Buddy.
+    /// Closes the Settings window cleanly on `Esc` or `Cmd+W`, or routes keyboard input to the active inline Add Remote Host form.
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -406,18 +652,153 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         let modifiers = to_key_modifiers(event.keystroke.modifiers);
-        if resolve_settings_window_key(event.keystroke.key.as_str(), modifiers)
-            == SettingsWindowKeyAction::Close
-        {
+        let key = event.keystroke.key.as_str();
+        if is_cmd_w_shortcut(key, modifiers) {
+            cx.stop_propagation();
+            window.remove_window();
+            return;
+        }
+
+        if let Some(form) = self.add_host_form.as_mut() {
+            if key == "escape" {
+                if !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift {
+                    cx.stop_propagation();
+                    self.add_host_form = None;
+                    self.host_action_error = None;
+                    cx.notify();
+                }
+                return;
+            }
+            if key == "tab" {
+                if !modifiers.platform && !modifiers.control && !modifiers.alt {
+                    cx.stop_propagation();
+                    if modifiers.shift {
+                        form.focus_previous_field();
+                    } else {
+                        form.focus_next_field();
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            if key == "enter" {
+                if !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift {
+                    cx.stop_propagation();
+                    self.submit_add_remote_host(cx);
+                }
+                return;
+            }
+            if key == "backspace" {
+                cx.stop_propagation();
+                if modifiers.platform {
+                    form.clear_active_field();
+                } else {
+                    form.backspace();
+                }
+                self.host_action_error = None;
+                cx.notify();
+                return;
+            }
+            if modifiers.platform
+                && !modifiers.control
+                && !modifiers.alt
+                && !modifiers.shift
+                && key.eq_ignore_ascii_case("v")
+            {
+                cx.stop_propagation();
+                if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && form.insert_text(&pasted)
+                {
+                    self.host_action_error = None;
+                    cx.notify();
+                }
+                return;
+            }
+            if !modifiers.platform && !modifiers.control {
+                let inserted = event
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| {
+                        if modifiers.alt {
+                            None
+                        } else if key == "space" {
+                            Some(" ")
+                        } else if key.chars().count() == 1 {
+                            Some(key)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(text) = inserted {
+                    cx.stop_propagation();
+                    if form.insert_text(text) {
+                        self.host_action_error = None;
+                        cx.notify();
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+
+        if resolve_settings_window_key(key, modifiers) == SettingsWindowKeyAction::Close {
             cx.stop_propagation();
             window.remove_window();
         }
     }
 
+    /// Validates the inline Add Remote Host form and asks `CockpitShell` to persist and hot-register the Host.
+    fn submit_add_remote_host(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.add_host_form.as_ref() else {
+            return;
+        };
+        let config = match form.build_remote_host_config() {
+            Ok(config) => config,
+            Err(err) => {
+                self.host_action_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(cockpit) = self.cockpit.upgrade() else {
+            return;
+        };
+        let result = cockpit.update(cx, |shell, cx| shell.add_remote_host(config, cx));
+        match result {
+            Ok(()) => {
+                self.add_host_form = None;
+                self.host_action_error = None;
+            }
+            Err(err) => {
+                self.host_action_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Asks `CockpitShell` to remove remote Host `host_id` from `config.toml` and live runtime state.
+    fn remove_remote_host(&mut self, host_id: HostId, cx: &mut Context<Self>) {
+        let Some(cockpit) = self.cockpit.upgrade() else {
+            return;
+        };
+        let result = cockpit.update(cx, |shell, cx| shell.remove_remote_host(&host_id, cx));
+        match result {
+            Ok(()) => {
+                self.host_action_error = None;
+            }
+            Err(err) => {
+                self.host_action_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
     /// Renders the dynamic Buddy Icon Pack selector cards (iterating `IconPackId::ALL`) and override reset button.
     fn render_icon_pack_section(
         &mut self,
-        snapshot: SettingsSnapshot,
+        snapshot: &SettingsSnapshot,
         now_ms: u64,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -611,7 +992,7 @@ impl SettingsWindow {
     /// Renders the wrapping Theme Preset swatch cards (`ThemePreset::ALL`) and Needs-Attention highlight color picker.
     fn render_theme_section(
         &self,
-        snapshot: SettingsSnapshot,
+        snapshot: &SettingsSnapshot,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = snapshot.theme_colors;
@@ -853,7 +1234,7 @@ impl SettingsWindow {
     /// Renders the Interface preferences section (inline Sidebar Buddies toggle and default Sidebar mode selector).
     fn render_interface_section(
         &self,
-        snapshot: SettingsSnapshot,
+        snapshot: &SettingsSnapshot,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = snapshot.theme_colors;
@@ -953,47 +1334,21 @@ impl SettingsWindow {
                                             .child("Show animated characters beside Sessions"),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id("settings-toggle-inline-buddies")
-                                    .w(px(SETTINGS_TOGGLE_TRACK_WIDTH_PX))
-                                    .h(px(SETTINGS_TOGGLE_TRACK_HEIGHT_PX))
-                                    .px_0p5()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(if inline_enabled {
-                                        rgb(colors.border_accent)
-                                    } else {
-                                        rgb(colors.border_subtle)
-                                    })
-                                    .bg(if inline_enabled {
-                                        rgb(colors.accent_primary)
-                                    } else {
-                                        rgb(colors.bg_window)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .when(inline_enabled, |el| el.justify_end())
-                                    .when(!inline_enabled, |el| el.justify_start())
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|view, _, _window, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(cockpit) = view.cockpit.upgrade() {
-                                                cockpit.update(cx, |shell, cx| {
-                                                    shell.toggle_show_inline_buddies(cx);
-                                                });
-                                            }
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .size(px(SETTINGS_TOGGLE_KNOB_PX))
-                                            .rounded_full()
-                                            .bg(rgb(colors.text_primary)),
-                                    ),
-                            ),
+                            .child(render_toggle_switch(
+                                "settings-toggle-inline-buddies",
+                                inline_enabled,
+                                colors.border_accent,
+                                colors.accent_primary,
+                                colors,
+                                cx.listener(|view, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cockpit) = view.cockpit.upgrade() {
+                                        cockpit.update(cx, |shell, cx| {
+                                            shell.toggle_show_inline_buddies(cx);
+                                        });
+                                    }
+                                }),
+                            )),
                     )
                     .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
                     .child(
@@ -1031,6 +1386,459 @@ impl SettingsWindow {
                         cx,
                     )),
             )
+    }
+
+    /// Renders the Coding Agents launch section with the global opt-in `Dangerously Skip Permissions` toggle and warning subtitle.
+    fn render_agents_section(
+        &self,
+        snapshot: &SettingsSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = snapshot.theme_colors;
+        let enabled = snapshot.dangerously_skip_permissions;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading("AGENTS", colors))
+            .child(
+                div()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_lg()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(if enabled {
+                        rgb(colors.status_attention)
+                    } else {
+                        rgb(colors.border_subtle)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text_primary))
+                                            .child("Dangerously Skip Permissions"),
+                                    )
+                                    .when(enabled, |el| {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(rgb(colors.bg_window))
+                                                .border_1()
+                                                .border_color(rgb(colors.status_attention))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(colors.status_attention))
+                                                .child("Warning: Active"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if enabled {
+                                        rgb(colors.status_attention)
+                                    } else {
+                                        rgb(colors.text_muted)
+                                    })
+                                    .child(
+                                        "Off by default. Bypasses confirmation prompts on agy, claude, and codex launches.",
+                                    ),
+                            ),
+                    )
+                    .child(render_toggle_switch(
+                        "settings-toggle-dangerously-skip-permissions",
+                        enabled,
+                        colors.status_attention,
+                        colors.status_attention,
+                        colors,
+                        cx.listener(|view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.toggle_dangerously_skip_permissions(cx);
+                                });
+                            }
+                        }),
+                    )),
+            )
+    }
+
+    /// Renders the Hosts section listing the local Host and configured remote SSH Hosts with inline add and remove controls.
+    fn render_hosts_section(
+        &self,
+        snapshot: &SettingsSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = snapshot.theme_colors;
+        let form_open = self.add_host_form.is_some();
+
+        let mut host_rows = div()
+            .rounded_lg()
+            .bg(rgb(colors.bg_surface))
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .flex()
+            .flex_col();
+
+        for (index, host) in snapshot.hosts.iter().enumerate() {
+            if index > 0 {
+                host_rows = host_rows.child(div().h_px().w_full().bg(rgb(colors.border_subtle)));
+            }
+            let status_text = match &host.connection_status {
+                HostConnectionStatus::Local => "Local".to_string(),
+                HostConnectionStatus::Connected => "Connected".to_string(),
+                HostConnectionStatus::Connecting => "Connecting…".to_string(),
+                HostConnectionStatus::Reconnecting { attempt, .. } => {
+                    format!("Reconnecting ({attempt})…")
+                }
+                HostConnectionStatus::Disconnected => "Offline".to_string(),
+            };
+            let status_color = match &host.connection_status {
+                HostConnectionStatus::Local => colors.text_secondary,
+                HostConnectionStatus::Connected => colors.status_running,
+                HostConnectionStatus::Connecting | HostConnectionStatus::Reconnecting { .. } => {
+                    colors.status_attention
+                }
+                HostConnectionStatus::Disconnected => colors.text_muted,
+            };
+
+            let mut detail_parts = vec![format!("id: {}", host.id)];
+            if let Some(alias) = &host.ssh_alias {
+                detail_parts.push(format!("ssh {alias}"));
+            }
+            if let Some(session) = &host.tmux_session {
+                detail_parts.push(format!("tmux: {session}"));
+            }
+            if let Some(cwd) = &host.default_working_directory {
+                detail_parts.push(cwd.clone());
+            }
+            let detail_line = detail_parts.join(" · ");
+            let remove_host_id = host.id.clone();
+
+            host_rows = host_rows.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text_primary))
+                                            .truncate()
+                                            .child(host.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(colors.bg_window))
+                                            .border_1()
+                                            .border_color(rgb(colors.border_subtle))
+                                            .text_xs()
+                                            .text_color(rgb(status_color))
+                                            .child(status_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(colors.text_muted))
+                                    .truncate()
+                                    .child(detail_line),
+                            ),
+                    )
+                    .when(!host.is_local, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "settings-remove-host-{}",
+                                    remove_host_id.as_str()
+                                )))
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(rgb(colors.bg_window))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| {
+                                    style
+                                        .bg(rgb(colors.bg_surface_hover))
+                                        .border_color(rgb(colors.status_error))
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.status_error))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        view.remove_remote_host(remove_host_id.clone(), cx);
+                                    }),
+                                )
+                                .child("Remove"),
+                        )
+                    }),
+            );
+        }
+
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(section_heading("HOSTS", colors))
+                    .child(
+                        div()
+                            .id("settings-add-remote-host-toggle")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(rgb(colors.border_accent))
+                            .bg(rgb(colors.bg_surface))
+                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if view.add_host_form.is_some() {
+                                        view.add_host_form = None;
+                                    } else {
+                                        view.add_host_form = Some(AddRemoteHostFormState::new());
+                                        view.focus_handle.focus(window);
+                                    }
+                                    view.host_action_error = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if form_open {
+                                "Cancel"
+                            } else {
+                                "+ Add Remote Host"
+                            }),
+                    ),
+            )
+            .child(host_rows);
+
+        if let Some(error) = &self.host_action_error {
+            section = section.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.status_error))
+                    .text_xs()
+                    .text_color(rgb(colors.status_error))
+                    .child(error.clone()),
+            );
+        }
+
+        if let Some(form) = &self.add_host_form {
+            let mut form_fields = div().flex().flex_col().gap_2();
+            for field in AddRemoteHostField::ALL {
+                let is_focused = form.active_field() == field;
+                let value = form.field_value(field);
+                let display_value = if value.is_empty() {
+                    field.placeholder().to_string()
+                } else {
+                    value.to_string()
+                };
+                form_fields = form_fields.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text_secondary))
+                                .child(field.label()),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "settings-host-field-{}",
+                                    field.slug()
+                                )))
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .cursor_text()
+                                .bg(rgb(colors.bg_window))
+                                .border_1()
+                                .border_color(if is_focused {
+                                    rgb(colors.border_accent)
+                                } else {
+                                    rgb(colors.border_subtle)
+                                })
+                                .flex()
+                                .items_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(active_form) = view.add_host_form.as_mut() {
+                                            active_form.set_active_field(field);
+                                        }
+                                        view.focus_handle.focus(window);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if value.is_empty() {
+                                            rgb(colors.text_muted)
+                                        } else {
+                                            rgb(colors.text_primary)
+                                        })
+                                        .truncate()
+                                        .child(display_value),
+                                )
+                                .when(is_focused, |el| {
+                                    el.child(
+                                        div()
+                                            .ml_0p5()
+                                            .w(px(1.5))
+                                            .h(px(12.0))
+                                            .bg(rgb(colors.border_accent)),
+                                    )
+                                }),
+                        ),
+                );
+            }
+
+            section = section.child(
+                div()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_lg()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.border_accent))
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(form_fields)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_xs().text_color(rgb(colors.text_muted)).child(
+                                "Saved to ~/.config/code-buddy/config.toml · Tab to switch fields",
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id("settings-host-form-cancel")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(rgb(colors.bg_window))
+                                            .border_1()
+                                            .border_color(rgb(colors.border_subtle))
+                                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                            .text_xs()
+                                            .text_color(rgb(colors.text_secondary))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|view, _, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    view.add_host_form = None;
+                                                    view.host_action_error = None;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-host-form-submit")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(rgb(colors.accent_primary))
+                                            .border_1()
+                                            .border_color(rgb(colors.border_accent))
+                                            .hover(|style| style.bg(rgb(colors.bg_surface_active)))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(colors.text_primary))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|view, _, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    view.submit_add_remote_host(cx);
+                                                }),
+                                            )
+                                            .child("Add Host"),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+
+        section
     }
 }
 
@@ -1218,7 +2026,7 @@ impl Render for SettingsWindow {
             return div().size_full().into_any_element();
         };
         let snapshot = cockpit.read(cx).settings_snapshot();
-        self.last_snapshot = snapshot;
+        self.last_snapshot = snapshot.clone();
         let colors = snapshot.theme_colors;
         let now_ms = self.elapsed_ms();
 
@@ -1241,9 +2049,11 @@ impl Render for SettingsWindow {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(self.render_icon_pack_section(snapshot, now_ms, cx))
-                    .child(self.render_theme_section(snapshot, cx))
-                    .child(self.render_interface_section(snapshot, cx)),
+                    .child(self.render_icon_pack_section(&snapshot, now_ms, cx))
+                    .child(self.render_theme_section(&snapshot, cx))
+                    .child(self.render_interface_section(&snapshot, cx))
+                    .child(self.render_agents_section(&snapshot, cx))
+                    .child(self.render_hosts_section(&snapshot, cx)),
             )
             .child(
                 div()
@@ -1263,6 +2073,47 @@ impl Render for SettingsWindow {
             )
             .into_any_element()
     }
+}
+
+/// Renders a shared 38×20 pill toggle switch control inside Settings rows (`RULE-027`).
+fn render_toggle_switch(
+    id: &'static str,
+    enabled: bool,
+    active_border: u32,
+    active_bg: u32,
+    colors: ThemeColors,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .w(px(SETTINGS_TOGGLE_TRACK_WIDTH_PX))
+        .h(px(SETTINGS_TOGGLE_TRACK_HEIGHT_PX))
+        .px_0p5()
+        .rounded_full()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if enabled {
+            rgb(active_border)
+        } else {
+            rgb(colors.border_subtle)
+        })
+        .bg(if enabled {
+            rgb(active_bg)
+        } else {
+            rgb(colors.bg_window)
+        })
+        .flex()
+        .items_center()
+        .when(enabled, |el| el.justify_end())
+        .when(!enabled, |el| el.justify_start())
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(
+            div()
+                .size(px(SETTINGS_TOGGLE_KNOB_PX))
+                .rounded_full()
+                .bg(rgb(colors.text_primary)),
+        )
 }
 
 /// Renders a consistent uppercase muted section heading inside the Settings window (`RULE-027`).

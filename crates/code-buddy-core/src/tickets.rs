@@ -1826,18 +1826,61 @@ pub fn slugify_issue_title(title: &str) -> String {
     }
 }
 
-/// Builds the unmodified native CLI arguments for launching an interactive agent seeded with `initial_prompt`.
-pub fn build_agent_invocation(agent_command: &str, initial_prompt: &str) -> Vec<String> {
-    let binary_name = Path::new(agent_command.trim())
+/// Extracts the trailing executable file name from `agent_command` (`RULE-027`).
+fn agent_binary_name(agent_command: &str) -> &str {
+    let trimmed = agent_command.trim();
+    Path::new(trimmed)
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or(agent_command.trim());
+        .unwrap_or(trimmed)
+}
 
-    match binary_name {
+/// Returns the opt-in skip-permissions CLI flag for a supported coding agent binary (`agy`, `claude`, or `codex`).
+pub fn agent_skip_permissions_flag(agent_command: &str) -> Option<&'static str> {
+    match agent_binary_name(agent_command) {
+        "agy" | "claude" => Some("--dangerously-skip-permissions"),
+        "codex" => Some("--dangerously-bypass-approvals-and-sandbox"),
+        _ => None,
+    }
+}
+
+/// Prepends the coding agent's skip-permissions flag onto `args` when `dangerously_skip_permissions` is enabled,
+/// leaving `args` unchanged when disabled, unsupported, or when the flag is already present (`RULE-027`).
+pub fn apply_skip_permissions_flag(
+    agent_command: &str,
+    mut args: Vec<String>,
+    dangerously_skip_permissions: bool,
+) -> Vec<String> {
+    if !dangerously_skip_permissions {
+        return args;
+    }
+    let Some(flag) = agent_skip_permissions_flag(agent_command) else {
+        return args;
+    };
+    if !args.iter().any(|existing| existing == flag) {
+        args.insert(0, flag.to_string());
+    }
+    args
+}
+
+/// Builds the unmodified native CLI arguments for launching an interactive agent seeded with `initial_prompt`.
+pub fn build_agent_invocation(agent_command: &str, initial_prompt: &str) -> Vec<String> {
+    build_agent_invocation_with_options(agent_command, initial_prompt, false)
+}
+
+/// Builds native CLI arguments for launching an interactive agent seeded with `initial_prompt`,
+/// prepending the agent's opt-in skip-permissions flag when `dangerously_skip_permissions` is `true` (`RULE-027`).
+pub fn build_agent_invocation_with_options(
+    agent_command: &str,
+    initial_prompt: &str,
+    dangerously_skip_permissions: bool,
+) -> Vec<String> {
+    let base_args = match agent_binary_name(agent_command) {
         "agy" => vec!["-i".to_string(), initial_prompt.to_string()],
         "zsh" | "bash" | "sh" | "fish" => Vec::new(),
         _ => vec![initial_prompt.to_string()],
-    }
+    };
+    apply_skip_permissions_flag(agent_command, base_args, dangerously_skip_permissions)
 }
 
 /// Replaces control characters with spaces and collapses consecutive whitespace into a single space for single-line prompts (`RULE-027`).
@@ -2115,8 +2158,17 @@ pub fn project_ticket_status_bar(
 }
 
 /// Validates `request` and computes the worktree path (`../<repo>-wt/issue-<n>`), branch (`cb/<n>-<slug>`),
-/// and native CLI launch invocation.
+/// and native CLI launch invocation with skip-permissions disabled.
 pub fn plan_worktree_dispatch(request: &DispatchRequest) -> Result<DispatchPlan, CoreError> {
+    plan_worktree_dispatch_with_skip_permissions(request, false)
+}
+
+/// Validates `request` and computes the worktree path (`../<repo>-wt/issue-<n>`), branch (`cb/<n>-<slug>`),
+/// and native CLI launch invocation, optionally applying the global skip-permissions flag (`RULE-027`).
+pub fn plan_worktree_dispatch_with_skip_permissions(
+    request: &DispatchRequest,
+    dangerously_skip_permissions: bool,
+) -> Result<DispatchPlan, CoreError> {
     let trimmed_root = request.repo_root.trim().trim_end_matches('/');
     if trimmed_root.is_empty() || trimmed_root.contains('\0') {
         return Err(CoreError::InvalidDispatchRequest {
@@ -2177,7 +2229,11 @@ pub fn plan_worktree_dispatch(request: &DispatchRequest) -> Result<DispatchPlan,
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
     let initial_prompt = format!("Work on {} — {single_line_title}", request.ticket.url);
-    let agent_args = build_agent_invocation(trimmed_agent, &initial_prompt);
+    let agent_args = build_agent_invocation_with_options(
+        trimmed_agent,
+        &initial_prompt,
+        dangerously_skip_permissions,
+    );
 
     let raw_session_title = format!("#{} {}", request.ticket.number, request.ticket.title.trim());
     let session_title = truncate_display_title(&raw_session_title, MAX_DISPATCH_SESSION_TITLE_LEN);

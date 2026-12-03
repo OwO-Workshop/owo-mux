@@ -27,8 +27,9 @@ use code_buddy_core::{
     TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
     ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord,
     TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat, UiNavigationTarget,
-    UiStateSnapshot, WindowsStateSnapshot, apply_buddy_note_command, apply_buddy_sprite_command,
-    apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
+    UiStateSnapshot, WindowsStateSnapshot, add_remote_host_to_config_path,
+    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
+    apply_restored_session_metadata, apply_skip_permissions_flag, artifact_kind_wire_name,
     build_ticket_dispatch_prompt, capture_persisted_sessions_preserving_order,
     clamp_terminal_font_size_px, decode_working_directory_path, default_ambient_state_path,
     default_sessions_state_path, default_settings_path, encode_primary_screen_cmd_shortcut,
@@ -38,15 +39,16 @@ use code_buddy_core::{
     is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
     load_app_settings_or_default, load_sessions_state, match_configured_repo_for_dir,
     merge_repo_ticket_records, normalize_html_artifact_path, persisted_adoption_target_index,
-    plan_worktree_dispatch, resolve_active_session_repo, resolve_relative_artifact_path,
-    resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
-    save_ambient_state_atomic, save_app_settings_atomic, save_sessions_state_atomic,
-    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
-    serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
-    serialize_keep_alive_payload, serialize_layout_payload, serialize_navigate_ui_payload,
-    serialize_panels_payload, serialize_settings_state_payload, serialize_tickets_payload,
-    serialize_tickets_state_payload, session_id_to_json, should_auto_refresh_visible_tickets,
-    terminal_line_height_for_font_size, tickets_next_deadline_ms,
+    plan_worktree_dispatch, remove_remote_host_from_config_path, resolve_active_session_repo,
+    resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
+    resolve_target_session_id, save_ambient_state_atomic, save_app_settings_atomic,
+    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
+    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
+    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
+    serialize_navigate_ui_payload, serialize_panels_payload, serialize_settings_state_payload,
+    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
+    should_auto_refresh_visible_tickets, terminal_line_height_for_font_size,
+    tickets_next_deadline_ms,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
@@ -84,7 +86,9 @@ use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
     RemoteTmuxSessionBackend,
 };
-use crate::settings_window::{self, SettingsSnapshot, SettingsWindow, apply_startup_app_settings};
+use crate::settings_window::{
+    self, SettingsHostRow, SettingsSnapshot, SettingsWindow, apply_startup_app_settings,
+};
 use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
 use crate::terminal_canvas::{
     ShapedRowCache, TERMINAL_PADDING_PX, TerminalCanvasMetrics, TerminalContextMenuState,
@@ -232,6 +236,8 @@ pub struct CockpitShell {
     ambient_state_path: Option<PathBuf>,
     /// Resolved path to `~/Library/Application Support/code-buddy/settings.json`, if `$HOME` is set.
     settings_path: Option<PathBuf>,
+    /// Resolved path to `~/.config/code-buddy/config.toml` used for persisting Host additions/removals.
+    host_config_path: Option<PathBuf>,
     /// User-configured application preferences persisted atomically to `settings.json`.
     app_settings: AppSettings,
     /// Lazily initialized `0o700` temp cache retaining remote SSH-pulled HTML files until app quit (`Drop`/`cleanup`).
@@ -356,6 +362,7 @@ impl CockpitShell {
             INITIAL_CELL_HEIGHT_PX,
         );
         let mut last_error: Option<String> = None;
+        let host_config_path = CodeBuddyConfig::default_path();
         let loaded_config = match CodeBuddyConfig::load_default() {
             Ok(config) => config,
             Err(err) => {
@@ -638,6 +645,7 @@ impl CockpitShell {
             ambient_sliver,
             ambient_state_path,
             settings_path,
+            host_config_path,
             app_settings,
             remote_artifact_cache: None,
             remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
@@ -1459,6 +1467,7 @@ impl CockpitShell {
                 terminal_font_size_px,
                 ambient_visible,
                 ambient_preset,
+                dangerously_skip_permissions,
             } => {
                 if theme_preset.is_some() || attention_color.is_some() {
                     let _ = self.apply_theme_update(
@@ -1498,6 +1507,9 @@ impl CockpitShell {
                 {
                     self.ambient_sliver.set_preset(preset);
                     self.persist_ambient_state_now();
+                }
+                if let Some(enabled) = dangerously_skip_permissions {
+                    self.set_dangerously_skip_permissions(enabled, cx);
                 }
                 cx.notify();
                 (
@@ -2196,11 +2208,19 @@ impl CockpitShell {
                 let label_number = self.next_session_label_number;
                 let session_title =
                     title.unwrap_or_else(|| format!("{target_host} #{label_number}"));
+                let effective_args = match program.as_deref() {
+                    Some(cmd) => apply_skip_permissions_flag(
+                        cmd,
+                        args,
+                        self.app_settings.dangerously_skip_permissions,
+                    ),
+                    None => args,
+                };
                 match self.runtime.spawn_session(
                     &target_host,
                     session_title.clone(),
                     program,
-                    args,
+                    effective_args,
                     working_directory.clone(),
                 ) {
                     Ok(session_id) => {
@@ -2576,7 +2596,13 @@ impl CockpitShell {
             ));
         }
         let login_shell = LocalPtySessionBackend::default_login_shell();
-        let spawn_command = build_dispatch_spawn_command(plan, host, &login_shell);
+        let mut effective_plan = plan.clone();
+        effective_plan.agent_args = apply_skip_permissions_flag(
+            &effective_plan.agent_command,
+            effective_plan.agent_args,
+            self.app_settings.dangerously_skip_permissions,
+        );
+        let spawn_command = build_dispatch_spawn_command(&effective_plan, host, &login_shell);
         let session_id = self.runtime.spawn_session(
             &plan.host_id,
             plan.session_title.clone(),
@@ -3177,6 +3203,7 @@ impl CockpitShell {
             terminal_font_size_px: snapshot.terminal_font_size_px,
             ambient_visible: self.ambient_sliver.is_visible(),
             ambient_preset: self.ambient_sliver.preset(),
+            dangerously_skip_permissions: snapshot.dangerously_skip_permissions,
             session_override_count: snapshot.session_override_count,
         }
     }
@@ -3455,7 +3482,7 @@ impl CockpitShell {
         }
     }
 
-    /// Returns a live snapshot of cockpit preferences and Session override counts for `SettingsWindow`.
+    /// Returns a live snapshot of cockpit preferences, Hosts, and Session override counts for `SettingsWindow`.
     pub(crate) fn settings_snapshot(&self) -> SettingsSnapshot {
         let controller = self.runtime.controller();
         let session_override_count = controller
@@ -3463,6 +3490,35 @@ impl CockpitShell {
             .iter()
             .filter(|session| self.buddies.controller.has_sprite_override(session.id))
             .count();
+        let connection_statuses = self.build_host_connection_statuses();
+        let hosts = controller
+            .hosts()
+            .iter()
+            .map(|host| {
+                let remote_cfg = self.remote_host_configs.get(&host.id);
+                let ssh_alias = match &host.kind {
+                    HostKind::Local => None,
+                    HostKind::RemoteSsh { alias } => Some(alias.clone()),
+                };
+                let connection_status = connection_statuses.get(&host.id).cloned().unwrap_or(
+                    if matches!(host.kind, HostKind::Local) {
+                        HostConnectionStatus::Local
+                    } else {
+                        HostConnectionStatus::Disconnected
+                    },
+                );
+                SettingsHostRow {
+                    id: host.id.clone(),
+                    label: host.label.clone(),
+                    is_local: matches!(host.kind, HostKind::Local),
+                    ssh_alias,
+                    tmux_session: remote_cfg.map(|cfg| cfg.tmux_session.clone()),
+                    default_working_directory: remote_cfg
+                        .and_then(|cfg| cfg.default_working_directory.clone()),
+                    connection_status,
+                }
+            })
+            .collect();
         SettingsSnapshot {
             icon_pack: self.buddies.controller.active_pack(),
             theme_preset: self.theme_preset,
@@ -3473,7 +3529,9 @@ impl CockpitShell {
             terminal_font_size_px: clamp_terminal_font_size_px(
                 self.app_settings.terminal_font_size_px,
             ),
+            dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
             session_override_count,
+            hosts,
         }
     }
 
@@ -3687,6 +3745,201 @@ impl CockpitShell {
             self.persist_settings_now();
         }
         cx.notify();
+    }
+
+    /// Toggles the global `dangerously_skip_permissions` setting and persists `settings.json` atomically.
+    pub(crate) fn toggle_dangerously_skip_permissions(&mut self, cx: &mut Context<Self>) {
+        let next = !self.app_settings.dangerously_skip_permissions;
+        self.set_dangerously_skip_permissions(next, cx);
+    }
+
+    /// Sets the global `dangerously_skip_permissions` preference and persists `settings.json` atomically.
+    pub(crate) fn set_dangerously_skip_permissions(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_settings.dangerously_skip_permissions == enabled {
+            return;
+        }
+        self.app_settings.dangerously_skip_permissions = enabled;
+        self.persist_settings_now();
+        cx.notify();
+    }
+
+    /// Persists a validated remote SSH Host into `config.toml` and hot-registers its live `tmux` backend so it appears immediately in the Sidebar Host carousel.
+    pub(crate) fn add_remote_host(
+        &mut self,
+        config: RemoteHostConfig,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        config.validate().map_err(|err| err.to_string())?;
+        if &config.id == self.runtime.local_host_id() {
+            return Err(format!(
+                "Host ID `{}` conflicts with the local Host.",
+                config.id
+            ));
+        }
+        if self
+            .runtime
+            .controller()
+            .hosts()
+            .iter()
+            .any(|existing| existing.id == config.id)
+        {
+            return Err(format!("Host `{}` is already configured.", config.id));
+        }
+        let Some(config_path) = self.host_config_path.clone() else {
+            return Err("Unable to resolve ~/.config/code-buddy/config.toml ($HOME unset).".into());
+        };
+
+        add_remote_host_to_config_path(&config_path, &config).map_err(|err| err.to_string())?;
+
+        let remote_backend = match RemoteTmuxSessionBackend::new_with_wakeup(
+            config.clone(),
+            self.pty_wakeup_signal.clone(),
+        ) {
+            Ok(backend) => backend,
+            Err(err) => {
+                if let Err(rollback_err) =
+                    remove_remote_host_from_config_path(&config_path, &config.id)
+                {
+                    eprintln!(
+                        "code-buddy failed to roll back config.toml for host `{}`: {rollback_err}",
+                        config.id
+                    );
+                }
+                return Err(err.to_string());
+            }
+        };
+
+        let host_id = config.id.clone();
+        if let Err(err) = self.runtime.register_host(config.to_host()) {
+            let mut backend = remote_backend;
+            backend.begin_shutdown();
+            cx.background_executor()
+                .spawn(async move {
+                    backend.finish_shutdown();
+                })
+                .detach();
+            if let Err(rollback_err) = remove_remote_host_from_config_path(&config_path, &host_id) {
+                eprintln!(
+                    "code-buddy failed to roll back config.toml for host `{host_id}`: {rollback_err}"
+                );
+            }
+            return Err(err.to_string());
+        }
+
+        self.remote_host_configs.insert(host_id.clone(), config);
+        self.pruned_remote_hosts.remove(&host_id);
+        self.runtime
+            .session_backend_mut()
+            .add_remote_host(host_id, remote_backend);
+        self.last_error = None;
+        self.pty_wakeup_signal.signal();
+        self.reschedule_deadline_timer_if_sooner(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Removes a configured remote SSH Host from `config.toml`, detaches its live Sessions and `tmux -C` worker without killing remote panes, and updates the UI immediately.
+    pub(crate) fn remove_remote_host(
+        &mut self,
+        host_id: &HostId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if host_id == self.runtime.local_host_id() {
+            return Err(format!("Cannot remove the local Host `{host_id}`."));
+        }
+        let is_registered_remote = self
+            .runtime
+            .controller()
+            .hosts()
+            .iter()
+            .any(|host| &host.id == host_id && matches!(host.kind, HostKind::RemoteSsh { .. }));
+        if !is_registered_remote {
+            return Err(format!("Remote Host `{host_id}` is not registered."));
+        }
+        let Some(config_path) = self.host_config_path.clone() else {
+            return Err("Unable to resolve ~/.config/code-buddy/config.toml ($HOME unset).".into());
+        };
+
+        remove_remote_host_from_config_path(&config_path, host_id)
+            .map_err(|err| err.to_string())?;
+
+        let detached_session_ids = self
+            .runtime
+            .unregister_remote_host(host_id)
+            .map_err(|err| err.to_string())?;
+
+        self.remote_host_configs.remove(host_id);
+        self.pruned_remote_hosts.remove(host_id);
+        self.pending_remote_sessions
+            .retain(|(_, persisted)| &persisted.host_id != host_id);
+        self.tickets
+            .dir_repo_cache
+            .retain(|(cached_host, _), _| cached_host != host_id);
+        self.file_index_cache.bump_generation();
+        self.remote_artifact_fetch.invalidate();
+
+        if let Some(mut remote) = self
+            .runtime
+            .session_backend_mut()
+            .remove_remote_host(host_id)
+        {
+            remote.begin_shutdown();
+            cx.background_executor()
+                .spawn(async move {
+                    remote.finish_shutdown();
+                })
+                .detach();
+        }
+
+        for session_id in &detached_session_ids {
+            self.live_saved_session_slots.remove(session_id);
+        }
+        self.buddies
+            .controller
+            .prune_closed_sessions(self.runtime.controller().sessions());
+        if !detached_session_ids.is_empty() {
+            self.dismiss_transient_overlays();
+            self.terminal_selection.clear();
+            self.scroll_pixel_remainder = 0.0;
+        }
+
+        let fallback_target = self
+            .tickets
+            .dispatch_launcher
+            .as_ref()
+            .filter(|launcher| &launcher.selected_host_id == host_id)
+            .map(|launcher| (launcher.ticket.repository.clone(), launcher.launching));
+        if let Some((repo_slug, was_launching)) = fallback_target
+            && let Some(fallback_host) = self.runtime.controller().hosts().first().cloned()
+        {
+            if was_launching {
+                self.tickets.dispatch_generation = self.tickets.dispatch_generation.wrapping_add(1);
+            }
+            let resolved_root = self
+                .tickets
+                .resolve_repo_root_for_host(&repo_slug, Some(&fallback_host.kind));
+            if let Some(launcher) = self.tickets.dispatch_launcher.as_mut() {
+                launcher.launching = false;
+                launcher.selected_host_id = fallback_host.id;
+                launcher.repo_root = resolved_root;
+                launcher.error = None;
+                launcher.recompute_preview();
+            }
+        }
+
+        self.cached_snapshot = None;
+        self.snapshot_dirty = true;
+        self.last_error = None;
+        self.sync_active_session_repo(cx);
+        self.sync_tickets_to_controller();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer(cx);
+        cx.notify();
+        Ok(())
     }
 
     /// Synchronizes live preferences and persists `self.app_settings` atomically to `settings.json` (`0o600`), logging errors without disrupting UI state.

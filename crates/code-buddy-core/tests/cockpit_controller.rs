@@ -367,3 +367,33 @@ fn reorder_session_moves_items_clamps_bounds_preserves_focus_and_follows_navigat
     assert_eq!(controller.active_session_id(), Some(s4));
     Ok(())
 }
+
+#[test]
+fn unregister_host_removes_empty_remote_host_and_rejects_local_unknown_or_busy()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let mini_id = HostId::new("mini");
+    controller.register_host(Host::remote_ssh(mini_id.clone(), "Mac Mini", "mini"))?;
+
+    assert_eq!(
+        controller.unregister_host(&HostId::new("unknown")),
+        Err(CoreError::UnknownHost(HostId::new("unknown")))
+    );
+    assert!(matches!(
+        controller.unregister_host(&HostId::new("mbp")),
+        Err(CoreError::BackendFailure { context, .. }) if context == "unregister host"
+    ));
+
+    let remote_session = controller.create_session(&mini_id, "remote".into(), None)?;
+    assert!(matches!(
+        controller.unregister_host(&mini_id),
+        Err(CoreError::BackendFailure { context, .. }) if context == "unregister host"
+    ));
+
+    controller.close_session(remote_session)?;
+    let removed = controller.unregister_host(&mini_id)?;
+    assert_eq!(removed.id, mini_id);
+    assert_eq!(controller.hosts().len(), 1);
+    assert_eq!(controller.hosts()[0].id, HostId::new("mbp"));
+    Ok(())
+}

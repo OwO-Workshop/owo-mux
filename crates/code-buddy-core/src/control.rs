@@ -362,6 +362,19 @@ impl McpPolicy {
             reason: "orchestrate tier is disabled by default; opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/code-buddy/config.toml`".into(),
         })
     }
+
+    /// Authorizes a parsed `ControlCommand` against `self`, enforcing parameter-dependent tier escalations (`PROG-064`).
+    pub fn authorize_command(&self, command: &ControlCommand) -> Result<(), ControlError> {
+        let tier = command.tier();
+        if self.allows(tier) {
+            return Ok(());
+        }
+        Err(ControlError::CapabilityDenied {
+            tool: command.tool_name().to_string(),
+            tier,
+            reason: "orchestrate tier is disabled by default; opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/code-buddy/config.toml`".into(),
+        })
+    }
 }
 
 /// Parsed `[mcp]` configuration loaded from `~/.config/code-buddy/config.toml`.
@@ -1252,6 +1265,8 @@ pub enum ControlCommand {
         ambient_visible: Option<bool>,
         /// Optional ambient visualization preset selection.
         ambient_preset: Option<AmbientPreset>,
+        /// Optional opt-in flag passing skip-permissions flags to supported coding agents on launch.
+        dangerously_skip_permissions: Option<bool>,
     },
     /// Navigates cockpit UI overlays, modals, popovers, Sidebar mode, right-drawer tab, or Settings window.
     NavigateUi {
@@ -1482,7 +1497,14 @@ impl ControlCommand {
             | Self::Activate
             | Self::ListTickets { .. }
             | Self::FocusTicket { .. } => CapabilityTier::Read,
-            Self::UpdateSettings { .. }
+            Self::UpdateSettings {
+                dangerously_skip_permissions: Some(_),
+                ..
+            } => CapabilityTier::Orchestrate,
+            Self::UpdateSettings {
+                dangerously_skip_permissions: None,
+                ..
+            }
             | Self::NavigateUi { .. }
             | Self::TogglePanel { .. }
             | Self::ResetLayout
@@ -1594,6 +1616,7 @@ impl ControlCommand {
                         "terminal_font_size_px",
                         "ambient_visible",
                         "ambient_preset",
+                        "dangerously_skip_permissions",
                     ],
                 )?;
                 let theme_preset = optional_non_empty_string(name, args, "theme_preset")?
@@ -1648,6 +1671,8 @@ impl ControlCommand {
                 let ambient_preset = optional_non_empty_string(name, args, "ambient_preset")?
                     .map(|raw| parse_ambient_preset_arg(name, &raw))
                     .transpose()?;
+                let dangerously_skip_permissions =
+                    optional_bool(name, args, "dangerously_skip_permissions")?;
 
                 if theme_preset.is_none()
                     && attention_color.is_none()
@@ -1658,6 +1683,7 @@ impl ControlCommand {
                     && terminal_font_size_px.is_none()
                     && ambient_visible.is_none()
                     && ambient_preset.is_none()
+                    && dangerously_skip_permissions.is_none()
                 {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
@@ -1675,6 +1701,7 @@ impl ControlCommand {
                     terminal_font_size_px,
                     ambient_visible,
                     ambient_preset,
+                    dangerously_skip_permissions,
                 })
             }
             "navigate_ui" => {
@@ -2369,6 +2396,7 @@ impl ControlCommand {
                 terminal_font_size_px,
                 ambient_visible,
                 ambient_preset,
+                dangerously_skip_permissions,
             } => {
                 if let Some(preset) = theme_preset {
                     map.insert(
@@ -2410,6 +2438,12 @@ impl ControlCommand {
                     map.insert(
                         "ambient_preset".into(),
                         JsonValue::String(preset.slug().into()),
+                    );
+                }
+                if let Some(skip_permissions) = dangerously_skip_permissions {
+                    map.insert(
+                        "dangerously_skip_permissions".into(),
+                        JsonValue::Bool(*skip_permissions),
                     );
                 }
             }
@@ -3269,6 +3303,8 @@ pub struct SettingsStateSnapshot {
     pub ambient_visible: bool,
     /// Currently selected slow ambient visualization preset.
     pub ambient_preset: AmbientPreset,
+    /// Whether supported coding agents launch with skip-permissions flags enabled (off by default).
+    pub dangerously_skip_permissions: bool,
     /// Count of live Sessions carrying a per-Session Buddy sprite override.
     pub session_override_count: usize,
 }
@@ -3287,6 +3323,7 @@ impl Default for SettingsStateSnapshot {
             terminal_font_size_px: defaults.terminal_font_size_px,
             ambient_visible: false,
             ambient_preset: AmbientPreset::default(),
+            dangerously_skip_permissions: defaults.dangerously_skip_permissions,
             session_override_count: 0,
         }
     }
@@ -3365,6 +3402,10 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
     out.insert(
         "ambient_preset".into(),
         JsonValue::String(settings.ambient_preset.slug().into()),
+    );
+    out.insert(
+        "dangerously_skip_permissions".into(),
+        JsonValue::Bool(settings.dangerously_skip_permissions),
     );
     out.insert(
         "session_override_count".into(),
@@ -4505,7 +4546,7 @@ fn parse_jsonrpc_envelope(line: &str) -> Result<JsonRpcEnvelope, (JsonValue, Con
     })
 }
 
-/// Authorizes a `tools/call` tool name against `policy` before parsing its `arguments` into a `ControlCommand`.
+/// Authorizes a `tools/call` tool name and parsed `ControlCommand` against `policy` fail-closed (`PROG-064`).
 fn parse_and_authorize_tool_call(
     params: &JsonValue,
     policy: McpPolicy,
@@ -4513,7 +4554,9 @@ fn parse_and_authorize_tool_call(
     let (tool_name, arguments) = extract_call_params("tools/call", params)?;
     // Enforce fail-closed capability gate BEFORE validating arguments (`PROG-064`).
     policy.authorize_tool_name(tool_name)?;
-    ControlCommand::from_tool_call(tool_name, &arguments)
+    let command = ControlCommand::from_tool_call(tool_name, &arguments)?;
+    policy.authorize_command(&command)?;
+    Ok(command)
 }
 
 /// Returns `true` for the cockpit CLI commands exposed on the native `code-buddy ctl` (`ctl/call`) channel.
@@ -5300,7 +5343,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "get_settings",
-            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, and session_override_count).",
+            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, dangerously_skip_permissions, and session_override_count).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
@@ -5352,6 +5395,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "ambient_preset",
                         SchemaType::Scalar("string"),
                         "Ambient visualization preset: aurora_drift, liquid_plasma, breathing_moire, or lava_flow",
+                    ),
+                    (
+                        "dangerously_skip_permissions",
+                        SchemaType::Scalar("boolean"),
+                        "Pass skip-permissions flags when launching coding agents (agy, claude, codex); off by default (requires orchestrate tier in MCP)",
                     ),
                 ],
                 &[],
@@ -6385,6 +6433,7 @@ impl SimControlServer {
             ),
             ambient_visible: self.ambient.is_visible(),
             ambient_preset: self.ambient.preset(),
+            dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
             session_override_count,
         }
     }
@@ -6595,13 +6644,18 @@ impl SimControlServer {
         }
     }
 
-    /// Spawns and links a simulated Session for a prepared `DispatchPlan`, rolling back on failure.
+    /// Spawns and links a simulated Session for a prepared `DispatchPlan`, applying `dangerously_skip_permissions` and rolling back on failure.
     fn finish_sim_dispatch(&mut self, plan: DispatchPlan) -> Result<JsonValue, ControlError> {
+        let effective_args = crate::tickets::apply_skip_permissions_flag(
+            &plan.agent_command,
+            plan.agent_args.clone(),
+            self.app_settings.dangerously_skip_permissions,
+        );
         let session_id = self.runtime.spawn_session(
             &plan.host_id,
             plan.session_title.clone(),
             Some(plan.agent_command.clone()),
-            Vec::new(),
+            effective_args,
             Some(plan.worktree_path.clone()),
         )?;
         if let Err(err) = self.runtime.link_session_to_ticket(
@@ -6704,6 +6758,7 @@ impl ControlServer for SimControlServer {
                 terminal_font_size_px,
                 ambient_visible,
                 ambient_preset,
+                dangerously_skip_permissions,
             } => {
                 if let Some(next_preset) = theme_preset {
                     self.theme_preset = next_preset;
@@ -6746,6 +6801,9 @@ impl ControlServer for SimControlServer {
                 }
                 if let Some(preset) = ambient_preset {
                     self.ambient.set_preset(preset);
+                }
+                if let Some(skip_permissions) = dangerously_skip_permissions {
+                    self.app_settings.dangerously_skip_permissions = skip_permissions;
                 }
                 Ok(serialize_settings_state_payload(
                     &self.settings_state_snapshot(),
@@ -7342,11 +7400,19 @@ impl ControlServer for SimControlServer {
             } => {
                 let target_host = host_id.unwrap_or_else(|| HostId::new("mbp"));
                 let session_title = title.unwrap_or_else(|| format!("{target_host} session"));
+                let effective_args = match program.as_deref() {
+                    Some(cmd) => crate::tickets::apply_skip_permissions_flag(
+                        cmd,
+                        args,
+                        self.app_settings.dangerously_skip_permissions,
+                    ),
+                    None => args,
+                };
                 let session_id = self.runtime.spawn_session(
                     &target_host,
                     session_title.clone(),
                     program,
-                    args,
+                    effective_args,
                     working_directory.clone(),
                 )?;
                 if activate {
