@@ -5,6 +5,34 @@ use crate::domain::{HostId, SessionId};
 use crate::error::CoreError;
 use crate::terminal::TerminalSize;
 
+/// Minimum column or row count required before shrinking by 1 cell during a `SIGWINCH` hard-redraw bounce (`PROG-051`).
+const MIN_REDRAW_BOUNCE_DIMENSION: u16 = 3;
+
+/// Computes the temporary 1-cell shrink target used to force a `SIGWINCH` full-screen repaint before restoring `size`.
+///
+/// Prefers shrinking width (`cols - 1`) when `cols >= 3`, falls back to shrinking height (`rows - 1`)
+/// for ultra-narrow terminals (`cols < 3 && rows >= 3`), and returns `None` for tiny `< 3x3` grids so
+/// no dimension is ever crushed below `2` cells.
+pub fn compute_redraw_bounce_size(size: TerminalSize) -> Option<TerminalSize> {
+    if size.cols() >= MIN_REDRAW_BOUNCE_DIMENSION {
+        Some(TerminalSize::new_clamped(
+            size.cols() - 1,
+            size.rows(),
+            size.cell_width_px(),
+            size.cell_height_px(),
+        ))
+    } else if size.rows() >= MIN_REDRAW_BOUNCE_DIMENSION {
+        Some(TerminalSize::new_clamped(
+            size.cols(),
+            size.rows() - 1,
+            size.cell_width_px(),
+            size.cell_height_px(),
+        ))
+    } else {
+        None
+    }
+}
+
 /// OS-level foreground process liveness snapshot for a running Session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionProcessLiveness {
@@ -60,6 +88,18 @@ pub trait SessionBackend {
         session_id: SessionId,
         size: TerminalSize,
     ) -> Result<(), CoreError>;
+
+    /// Forces a clean full-screen redraw of `session_id` at `size` (e.g. `SIGWINCH` resize bounce and/or tmux resync).
+    fn force_redraw_session(
+        &mut self,
+        _session_id: SessionId,
+        _size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Triggers an immediate asynchronous refresh of backend Session metadata (tmux pane titles, CWDs, and foreground commands).
+    fn refresh_metadata(&mut self) {}
 
     /// Terminates and cleans up a running Session.
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError>;
@@ -120,6 +160,10 @@ struct SimSessionRecord {
     written_input: Vec<u8>,
     /// Latest `TerminalSize` applied via spawn or `resize_session`.
     current_size: TerminalSize,
+    /// Ordered sequence of sizes applied via `resize_session` and `force_redraw_session`.
+    resize_history: Vec<TerminalSize>,
+    /// Number of `force_redraw_session` calls observed for this Session.
+    redraw_count: usize,
     /// Injected Layer 2 foreground job liveness returned by `session_liveness`.
     liveness: Option<SessionProcessLiveness>,
     /// Injected OS/transport working directory returned by `session_working_directory`.
@@ -142,6 +186,8 @@ pub struct SimSessionBackend {
     fail_next_spawn: Option<String>,
     /// One-shot `(session_id, message)` error injected into the next matching `write_input` call.
     fail_next_write: Option<(SessionId, String)>,
+    /// Number of `refresh_metadata` calls observed on this simulated backend.
+    metadata_refresh_count: usize,
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -173,6 +219,25 @@ impl SimSessionBackend {
         self.sessions
             .get(&session_id)
             .map(|record| record.current_size)
+    }
+
+    /// Returns the ordered resize history applied to a simulated Session via `resize_session` and `force_redraw_session`.
+    pub fn resize_history(&self, session_id: SessionId) -> Option<&[TerminalSize]> {
+        self.sessions
+            .get(&session_id)
+            .map(|record| record.resize_history.as_slice())
+    }
+
+    /// Returns how many times `force_redraw_session` ran on a simulated Session.
+    pub fn redraw_count(&self, session_id: SessionId) -> Option<usize> {
+        self.sessions
+            .get(&session_id)
+            .map(|record| record.redraw_count)
+    }
+
+    /// Returns how many times `refresh_metadata` ran on this simulated backend.
+    pub const fn metadata_refresh_count(&self) -> usize {
+        self.metadata_refresh_count
     }
 
     /// Returns the recorded spawn title for a simulated Session, if any.
@@ -307,6 +372,8 @@ impl SessionBackend for SimSessionBackend {
                 spawn_config: config,
                 written_input: Vec::new(),
                 current_size,
+                resize_history: Vec::new(),
+                redraw_count: 0,
                 liveness: None,
                 working_directory: None,
                 foreground_command: None,
@@ -341,7 +408,30 @@ impl SessionBackend for SimSessionBackend {
             .get_mut(&session_id)
             .ok_or(CoreError::UnknownSession(session_id))?;
         record.current_size = size;
+        record.resize_history.push(size);
         Ok(())
+    }
+
+    fn force_redraw_session(
+        &mut self,
+        session_id: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        let record = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        if let Some(bounce) = compute_redraw_bounce_size(size) {
+            record.resize_history.push(bounce);
+        }
+        record.resize_history.push(size);
+        record.current_size = size;
+        record.redraw_count = record.redraw_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn refresh_metadata(&mut self) {
+        self.metadata_refresh_count = self.metadata_refresh_count.saturating_add(1);
     }
 
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
