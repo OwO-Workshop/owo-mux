@@ -585,7 +585,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         active_host_label: None,
     })
     .ok_or("expected sanitized usage view")?;
-    assert_eq!(sanitized_view.plain_text(), "5h 50% │ 7d 0% │ pace ±0%");
+    assert_eq!(sanitized_view.plain_text(), "5h 50% · 7d 0% · pace ±0%");
     assert_eq!(sanitized_view.segments[0].tone, StatusBarTone::Yellow);
     assert_eq!(sanitized_view.segments[1].tone, StatusBarTone::Green);
 
@@ -623,7 +623,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
     .ok_or("expected visible status bar view")?;
     assert_eq!(
         full_view.plain_text(),
-        "ctx 27% │ ⚡2 │ 5h 32% ⟳3h36m │ 7d 5% ⟳6d8h │ pace +4% │ ☕ Keep Alive"
+        "ctx 27% · ⚡2 · 5h 32% (3h) · 7d 5% (6d) · pace +4% · ☕ On"
     );
     assert_eq!(full_view.segments.len(), 5);
     assert_eq!(full_view.segments[0].kind, StatusBarSegmentKind::ContextWindow);
@@ -639,9 +639,12 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         .system_pill
         .as_ref()
         .ok_or("expected Keep Alive pill")?;
-    assert_eq!(pill.label, "☕ Keep Alive");
+    assert_eq!(pill.label, "☕ On");
     assert_eq!(pill.tone, StatusBarTone::Green);
-    assert!(pill.tooltip.contains("Dev Box"));
+    assert_eq!(
+        pill.tooltip,
+        "System Monitor (⌘S) · Keep Alive On · Dev Box"
+    );
 
     let stale_view = project_status_bar(&StatusBarInput {
         settings: StatusBarSettings::default(),
@@ -669,10 +672,13 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
     assert_eq!(stale_badge.kind, StatusBarSegmentKind::StaleIndicator);
     assert_eq!(stale_badge.value, "(stale)");
     assert_eq!(stale_badge.tone, StatusBarTone::Dim);
-    assert_eq!(
-        stale_view.system_pill.as_ref().map(|p| p.label.as_str()),
-        Some("System")
-    );
+    let stale_pill = stale_view
+        .system_pill
+        .as_ref()
+        .ok_or("expected Keep Alive Off pill")?;
+    assert_eq!(stale_pill.label, "☕ Off");
+    assert_eq!(stale_pill.tone, StatusBarTone::Dim);
+    assert_eq!(stale_pill.tooltip, "System Monitor (⌘S) · Keep Alive Off");
 
     let missing_view = project_status_bar(&StatusBarInput {
         settings: StatusBarSettings::default(),
@@ -685,7 +691,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
     .ok_or("expected missing-usage status bar view")?;
     assert_eq!(
         missing_view.plain_text(),
-        "ctx -- │ plan n/a │ ☕ Keep Alive"
+        "ctx -- · plan n/a · ☕ On"
     );
     assert_eq!(missing_view.segments[0].tone, StatusBarTone::Dim);
     assert_eq!(
@@ -746,7 +752,33 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
     .ok_or("expected plan-only status bar view")?;
     assert_eq!(
         now_reset_view.plain_text(),
-        "5h 54% ⟳2h15m │ 7d 81% │ pace -15%"
+        "5h 54% (2h) · 7d 81% · pace -15%"
+    );
+    let short_unit_usage = UsageCacheState::Available(AgentUsageMetrics {
+        epoch_secs: 2_000,
+        five_hour_percent: 18.0,
+        five_hour_reset: "45m".into(),
+        seven_day_percent: 31.0,
+        seven_day_reset: "<1m".into(),
+        pace_percent: 4,
+    });
+    let short_unit_view = project_status_bar(&StatusBarInput {
+        settings: StatusBarSettings {
+            show_context_window: false,
+            show_subagents: false,
+            show_system_summary: false,
+            ..StatusBarSettings::default()
+        },
+        telemetry: SessionTelemetry::default(),
+        usage: &short_unit_usage,
+        now_epoch_secs: 2_000,
+        keep_alive_enabled: false,
+        active_host_label: None,
+    })
+    .ok_or("expected short-unit status bar view")?;
+    assert_eq!(
+        short_unit_view.plain_text(),
+        "5h 18% (45m) · 7d 31% (<1m) · pace +4%"
     );
     assert_eq!(now_reset_view.segments[0].tone, StatusBarTone::Yellow);
     assert_eq!(now_reset_view.segments[1].tone, StatusBarTone::Red);

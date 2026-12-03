@@ -16,7 +16,7 @@ use crate::panels::command_palette::{
 use crate::panels::simple_tooltip_builder;
 use crate::theme;
 
-/// Live UI state for the open `Cmd+S` Session Tracker & History modal.
+/// Live UI state for the open `Cmd+Shift+S` Session Tracker & History modal.
 pub(crate) struct SessionTrackerState {
     /// Pure-Rust query editor and row-selection state machine shared with `Cmd+K` (`RULE-027`).
     pub(crate) input: PaletteInputState,
@@ -141,14 +141,14 @@ pub(crate) fn results_list_scroll_target_index(
 /// Returns the contextual keyboard action hint copy for the currently selected Session Tracker row.
 pub(crate) fn footer_action_hint(selected: Option<&RankedSessionTrackerItem>) -> &'static str {
     let Some(entry) = selected else {
-        return "↑↓ / ^N^P Navigate   ⌘S / Esc Close";
+        return "↑↓ / ^N^P Navigate   ⌘⇧S / Esc Close";
     };
     match &entry.item {
         SessionTrackerItem::UnattachedPane(_) => {
-            "↵ Attach Live Pane   ↑↓ / ^N^P Navigate   ⌘S / Esc Close"
+            "↵ Attach Live Pane   ↑↓ / ^N^P Navigate   ⌘⇧S / Esc Close"
         }
         SessionTrackerItem::PreviousSession(_) => {
-            "↵ Reopen Session   ↑↓ / ^N^P Navigate   ⌘S / Esc Close"
+            "↵ Reopen Session   ↑↓ / ^N^P Navigate   ⌘⇧S / Esc Close"
         }
     }
 }
@@ -411,7 +411,7 @@ fn render_tracker_row(
         .into_any_element()
 }
 
-/// Renders the centered `Cmd+S` Session Tracker & History modal over a click-to-dismiss backdrop scrim.
+/// Renders the centered `Cmd+Shift+S` Session Tracker & History modal over a click-to-dismiss backdrop scrim.
 pub(crate) fn render_session_tracker(
     state: &SessionTrackerState,
     viewport_width_px: f32,
@@ -539,7 +539,7 @@ pub(crate) fn render_session_tracker(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
-                        .child("⌘S"),
+                        .child("⌘⇧S"),
                 )
                 .child(
                     div()
@@ -768,6 +768,8 @@ mod tests {
         );
 
         assert!(footer_action_hint(state.selected_item()).contains("Attach Live Pane"));
+        assert!(footer_action_hint(state.selected_item()).contains("⌘⇧S / Esc Close"));
+        assert!(footer_action_hint(None).contains("⌘⇧S / Esc Close"));
 
         let plain = KeyModifiers {
             control: false,
@@ -775,14 +777,49 @@ mod tests {
             shift: false,
             platform: false,
         };
-        let action = state.input.handle_key_with_dismiss_key(
+        let cmd_only = KeyModifiers {
+            control: false,
+            alt: false,
+            shift: false,
+            platform: true,
+        };
+        let cmd_shift = KeyModifiers {
+            control: false,
+            alt: false,
+            shift: true,
+            platform: true,
+        };
+        let action = state.input.handle_key_with_dismiss_chord(
             "down",
             None,
             plain,
             state.ranked_items().len(),
             "s",
+            true,
         );
         assert_eq!(action, PaletteKeyAction::SelectNext);
+        assert_eq!(
+            state.input.handle_key_with_dismiss_chord(
+                "s",
+                Some("s"),
+                cmd_only,
+                state.ranked_items().len(),
+                "s",
+                true,
+            ),
+            PaletteKeyAction::Consumed
+        );
+        assert_eq!(
+            state.input.handle_key_with_dismiss_chord(
+                "s",
+                Some("S"),
+                cmd_shift,
+                state.ranked_items().len(),
+                "s",
+                true,
+            ),
+            PaletteKeyAction::Dismiss
+        );
         assert_eq!(state.input.selected_index(), 1);
         assert!(footer_action_hint(state.selected_item()).contains("Reopen Session"));
 

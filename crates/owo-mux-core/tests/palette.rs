@@ -25,6 +25,15 @@ fn cmd_mods() -> KeyModifiers {
     }
 }
 
+fn cmd_shift_mods() -> KeyModifiers {
+    KeyModifiers {
+        control: false,
+        alt: false,
+        shift: true,
+        platform: true,
+    }
+}
+
 fn ctrl_mods() -> KeyModifiers {
     KeyModifiers {
         control: true,
@@ -536,7 +545,7 @@ fn palette_surfaces_reopen_history_and_attach_unattached_panes_in_search_and_ses
         title: "Session Tracker / History".into(),
         subtitle: "Browse and reopen closed or unattached Sessions".into(),
         keywords: "history reopen attach tracker".into(),
-        shortcut: Some("⌘S"),
+        shortcut: Some("⌘⇧S"),
         default_priority: 1,
         kind: PaletteItemKind::Action(PaletteActionKind::OpenSessionTracker),
     };
@@ -602,11 +611,51 @@ fn palette_surfaces_reopen_history_and_attach_unattached_panes_in_search_and_ses
 }
 
 #[test]
-fn palette_input_state_supports_custom_cmd_s_dismiss_key_for_session_tracker() {
+fn palette_input_state_supports_custom_cmd_shift_s_dismiss_chord_for_session_tracker() {
     let mut state = PaletteInputState::new();
+    assert_eq!(
+        state.handle_key_with_dismiss_chord("s", Some("S"), cmd_shift_mods(), 3, "s", true),
+        PaletteKeyAction::Dismiss
+    );
+    assert_eq!(
+        state.handle_key_with_dismiss_chord("S", Some("S"), cmd_shift_mods(), 3, "s", true),
+        PaletteKeyAction::Dismiss
+    );
+    assert_eq!(
+        state.handle_key_with_dismiss_chord("s", Some("s"), cmd_mods(), 3, "s", true),
+        PaletteKeyAction::Consumed
+    );
+    assert_eq!(
+        state.handle_key_with_dismiss_chord(
+            "s",
+            Some("S"),
+            KeyModifiers {
+                control: false,
+                alt: true,
+                shift: true,
+                platform: true,
+            },
+            3,
+            "s",
+            true
+        ),
+        PaletteKeyAction::Consumed
+    );
+    assert_eq!(
+        state.handle_key_with_dismiss_chord("q", Some("q"), cmd_mods(), 3, "s", true),
+        PaletteKeyAction::PassThroughQuit
+    );
+    assert_eq!(
+        state.handle_key_with_dismiss_chord("escape", None, plain_mods(), 3, "s", true),
+        PaletteKeyAction::Dismiss
+    );
     assert_eq!(
         state.handle_key_with_dismiss_key("s", Some("s"), cmd_mods(), 3, "s"),
         PaletteKeyAction::Dismiss
+    );
+    assert_eq!(
+        state.handle_key_with_dismiss_key("s", Some("S"), cmd_shift_mods(), 3, "s"),
+        PaletteKeyAction::Consumed
     );
     assert_eq!(
         state.handle_key_with_dismiss_key("k", Some("k"), cmd_mods(), 3, "s"),

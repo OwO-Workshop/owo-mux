@@ -46,7 +46,7 @@ const MAX_DISPLAYED_STORAGE_VOLUMES: usize = 8;
 /// Seconds per minute used to convert stale usage cache age into whole minutes.
 const SECS_PER_MINUTE: i64 = 60;
 
-/// Live UI state for the open `⌘⇧M` multi-Host System Monitor modal.
+/// Live UI state for the open `⌘S` multi-Host System Monitor modal.
 pub(crate) struct SystemMonitorState {
     /// Currently selected Host whose live metrics are displayed and polled.
     selected_host_id: HostId,
@@ -731,7 +731,7 @@ fn render_keep_alive_card(
         .into_any_element()
 }
 
-/// Renders the centered `⌘⇧M` multi-Host System Monitor modal over a click-to-dismiss backdrop scrim.
+/// Renders the centered `⌘S` multi-Host System Monitor modal over a click-to-dismiss backdrop scrim.
 pub(crate) fn render_system_monitor_modal(
     props: SystemMonitorRenderProps<'_>,
     colors: ThemeColors,
@@ -982,7 +982,7 @@ pub(crate) fn render_system_monitor_modal(
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(colors.text_primary))
-                                .child("⌘⇧M"),
+                                .child("⌘S"),
                         )
                         .child(
                             div()
@@ -1084,7 +1084,7 @@ pub(crate) fn render_system_monitor_modal(
                         .truncate()
                         .text_xs()
                         .text_color(rgb(colors.text_muted))
-                        .child("←→ / Tab Switch Host · ⌘⇧M / Esc Close · 1s live refresh (0 Hz when closed)"),
+                        .child("←→ / Tab Switch Host · ⌘S / Esc Close · 1s live refresh (0 Hz when closed)"),
                 )
                 .child(
                     div()

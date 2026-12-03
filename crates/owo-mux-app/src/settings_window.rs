@@ -1983,7 +1983,7 @@ impl SettingsWindow {
                     .child(render_notification_toggle_row(
                         "settings-status-bar-visible",
                         "Show Bottom Status Bar",
-                        "Compact 26 px bar for context fill, plan quota, pace, and Keep Alive",
+                        "Compact 22 px terminal bar for context fill, plan quota, pace, and Keep Alive",
                         sb.visible,
                         colors,
                         cx.listener(move |view, _, _window, cx| {
@@ -2115,7 +2115,7 @@ impl SettingsWindow {
                     .child(render_notification_toggle_row(
                         "settings-status-bar-system-summary",
                         "System / Keep Alive Pill",
-                        "Show clickable right-hand Keep Alive pill toggling System Monitor (⌘⇧M)",
+                        "Show clickable right-hand Keep Alive pill toggling System Monitor (⌘S)",
                         sb.show_system_summary,
                         colors,
                         cx.listener(move |view, _, _window, cx| {
@@ -2902,7 +2902,7 @@ impl SettingsWindow {
                                                     }
                                                 }),
                                             )
-                                            .child("System Monitor ⌘⇧M"),
+                                            .child("System Monitor ⌘S"),
                                     ),
                             )
                             .child(

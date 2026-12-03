@@ -280,7 +280,7 @@ pub(crate) fn render_right_drawer(
                                                 .border_color(rgb(colors.border_accent))
                                         })
                                         .tooltip(simple_tooltip_builder(
-                                            "System Monitor (⌘⇧M)",
+                                            "System Monitor (⌘S)",
                                             colors,
                                         ))
                                         .text_xs()
@@ -292,7 +292,7 @@ pub(crate) fn render_right_drawer(
                                                 shell.toggle_system_monitor(window, cx);
                                             }),
                                         )
-                                        .child("⌘⇧M"),
+                                        .child("⌘S"),
                                 )
                                 .child(
                                     div()

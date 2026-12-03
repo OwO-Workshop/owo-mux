@@ -848,7 +848,7 @@ pub fn parse_palette_query(raw: &str) -> ParsedPaletteQuery<'_> {
 pub enum PaletteActionKind {
     /// Spawns a new local terminal Session (`Cmd+N`).
     NewSession,
-    /// Opens the searchable Session Tracker & History modal (`Cmd+S`).
+    /// Opens the searchable Session Tracker & History modal (`Cmd+Shift+S`).
     OpenSessionTracker,
     /// Switches the Left Sessions Sidebar between Expanded and Condensed (`Cmd+\`).
     ToggleSidebar,
@@ -1272,7 +1272,7 @@ pub fn rank_palette_items(
 /// High-level outcome produced by routing one keyboard event through `PaletteInputState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteKeyAction {
-    /// Close the active searchable modal (`Esc`, `Cmd+K` for Command Palette, or `Cmd+S` for Session Tracker) and restore terminal focus.
+    /// Close the active searchable modal (`Esc`, `Cmd+K` for Command Palette, or `Cmd+Shift+S` for Session Tracker) and restore terminal focus.
     Dismiss,
     /// Move selection upward (`Up` or `Ctrl+P`).
     SelectPrev,
@@ -1397,10 +1397,10 @@ impl PaletteInputState {
         modifiers: KeyModifiers,
         result_count: usize,
     ) -> PaletteKeyAction {
-        self.handle_key_with_dismiss_key(key, key_char, modifiers, result_count, "k")
+        self.handle_key_with_dismiss_chord(key, key_char, modifiers, result_count, "k", false)
     }
 
-    /// Routes one keyboard event for a searchable modal whose toggle chord is `Cmd+<dismiss_cmd_key>`, guaranteeing zero leakage to the PTY (`RULE-027`).
+    /// Routes one keyboard event for a searchable modal whose toggle chord is plain `Cmd+<dismiss_cmd_key>`, guaranteeing zero leakage to the PTY (`RULE-027`).
     pub fn handle_key_with_dismiss_key(
         &mut self,
         key: &str,
@@ -1409,34 +1409,58 @@ impl PaletteInputState {
         result_count: usize,
         dismiss_cmd_key: &str,
     ) -> PaletteKeyAction {
+        self.handle_key_with_dismiss_chord(
+            key,
+            key_char,
+            modifiers,
+            result_count,
+            dismiss_cmd_key,
+            false,
+        )
+    }
+
+    /// Routes one keyboard event for a searchable modal whose toggle chord is `Cmd+[Shift+]<dismiss_cmd_key>`, guaranteeing zero leakage to the PTY (`RULE-027`).
+    pub fn handle_key_with_dismiss_chord(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        modifiers: KeyModifiers,
+        result_count: usize,
+        dismiss_cmd_key: &str,
+        dismiss_requires_shift: bool,
+    ) -> PaletteKeyAction {
         if modifiers.platform {
-            if !modifiers.control && !modifiers.alt && !modifiers.shift {
-                if key.eq_ignore_ascii_case("q") {
+            if !modifiers.control && !modifiers.alt {
+                if !modifiers.shift && key.eq_ignore_ascii_case("q") {
                     return PaletteKeyAction::PassThroughQuit;
                 }
-                if key.eq_ignore_ascii_case(dismiss_cmd_key) {
+                if modifiers.shift == dismiss_requires_shift
+                    && key.eq_ignore_ascii_case(dismiss_cmd_key)
+                {
                     return PaletteKeyAction::Dismiss;
                 }
-                if key.eq_ignore_ascii_case("c") {
-                    return PaletteKeyAction::CopySelected;
-                }
-                if key.eq_ignore_ascii_case("v") {
-                    return PaletteKeyAction::PasteClipboard;
-                }
-                if key.eq_ignore_ascii_case("a") {
-                    let next = !self.query.is_empty();
-                    if self.selected_all != next {
-                        self.selected_all = next;
-                        return PaletteKeyAction::SelectionHighlightChanged;
+                if !modifiers.shift {
+                    if key.eq_ignore_ascii_case("c") {
+                        return PaletteKeyAction::CopySelected;
                     }
-                    return PaletteKeyAction::Consumed;
-                }
-                if key == "backspace" {
-                    if !self.query.is_empty() || self.selected_all {
-                        self.clear();
-                        return PaletteKeyAction::QueryChanged;
+                    if key.eq_ignore_ascii_case("v") {
+                        return PaletteKeyAction::PasteClipboard;
                     }
-                    return PaletteKeyAction::Consumed;
+                    if key.eq_ignore_ascii_case("a") {
+                        let next = !self.query.is_empty();
+                        if self.selected_all != next {
+                            self.selected_all = next;
+                            return PaletteKeyAction::SelectionHighlightChanged;
+                        }
+                        return PaletteKeyAction::Consumed;
+                    }
+                    if key == "backspace" {
+                        if !self.query.is_empty() || self.selected_all {
+                            self.clear();
+                            return PaletteKeyAction::QueryChanged;
+                        }
+                        return PaletteKeyAction::Consumed;
+                    }
                 }
             }
             return PaletteKeyAction::Consumed;
