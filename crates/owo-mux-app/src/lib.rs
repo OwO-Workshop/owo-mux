@@ -14,6 +14,7 @@ mod macos_power;
 pub mod macos_qos;
 pub mod macos_window;
 mod panels;
+mod persistence_worker;
 pub mod remote_artifact;
 mod remote_tmux;
 pub mod settings_window;
@@ -45,7 +46,8 @@ pub use ghostty_backend::GhosttyTerminalBackend;
 pub use local_pty::{DEFAULT_TERM_PROGRAM, LocalPtySessionBackend};
 pub use macos_power::{MacOsPowerAssertion, probe_macos_power_environment};
 pub use macos_qos::{
-    ScopedThreadQos, ThreadQosClass, apply_thread_qos, current_thread_qos, set_current_thread_qos,
+    QosQueueTask, ScopedThreadQos, ThreadQosClass, apply_thread_qos, current_thread_qos,
+    set_current_thread_qos, spawn_on_qos_queue,
 };
 pub use remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, LocalTmuxTransport, MultiHostSessionBackend,

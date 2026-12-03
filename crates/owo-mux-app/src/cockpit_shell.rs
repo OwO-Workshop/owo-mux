@@ -58,15 +58,15 @@ use owo_mux_core::{
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
     resolve_active_session_repo, resolve_relative_artifact_path,
     resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
-    save_ambient_state_atomic, save_app_settings_atomic, save_session_history_atomic,
-    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
-    serialize_cockpit_state, serialize_cycle_result, serialize_dismiss_toasts_payload,
-    serialize_dispatch_launcher_payload, serialize_dispatch_result, serialize_keep_alive_payload,
-    serialize_layout_payload, serialize_navigate_ui_payload, serialize_panels_payload,
-    serialize_send_toast_payload, serialize_settings_state_payload, serialize_tickets_payload,
-    serialize_tickets_state_payload, session_id_to_json, should_auto_adopt_discovered_remote_pane,
-    should_auto_refresh_visible_tickets, step_toast_auto_dismiss_secs,
-    terminal_line_height_for_font_size, tickets_next_deadline_ms,
+    serialize_ambient_state, serialize_app_settings, serialize_attention_result,
+    serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
+    serialize_dismiss_toasts_payload, serialize_dispatch_launcher_payload,
+    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
+    serialize_navigate_ui_payload, serialize_panels_payload, serialize_send_toast_payload,
+    serialize_session_history, serialize_sessions_state, serialize_settings_state_payload,
+    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
+    should_auto_adopt_discovered_remote_pane, should_auto_refresh_visible_tickets,
+    step_toast_auto_dismiss_secs, terminal_line_height_for_font_size, tickets_next_deadline_ms,
 };
 
 use crate::control_socket::UnixControlListener;
@@ -79,7 +79,7 @@ use crate::gh_tickets::{GhTicketSource, load_tickets_config};
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::{MacOsPowerAssertion, probe_macos_power_environment};
-use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
+use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
 use crate::panels::{
     AmbientSliverHost, ArtifactListProps, ArtifactPanelHost, BuddiesSliverState,
@@ -95,6 +95,7 @@ use crate::panels::{
     render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
     select_buddy_picker_pack, toggle_buddy_character_picker,
 };
+use crate::persistence_worker::PersistenceWorker;
 use crate::remote_artifact::{
     RemoteArtifactCache, RemoteArtifactFetchTracker, RemoteArtifactRequest,
     build_remote_artifact_fetch_command, fetch_remote_artifact, resolve_remote_artifact_request,
@@ -399,6 +400,8 @@ pub struct CockpitShell {
     user_switched_session: bool,
     /// Tracks whether `persist_sessions_on_quit` already flushed state during app shutdown so `Drop` avoids duplicate I/O.
     persisted_on_shutdown: bool,
+    /// Coalescing `QOS_CLASS_UTILITY` background writer offloading atomic persistence off the GPUI main thread.
+    persistence_worker: PersistenceWorker,
     /// Fingerprint of all live Session titles and working directories for debounced `sessions.json` saves.
     last_sessions_cwd_hash: u64,
     /// Monotonic timestamp when a title or working-directory change first dirtied persisted session state.
@@ -885,6 +888,7 @@ impl CockpitShell {
             startup_fallback_shell_pending,
             user_switched_session: false,
             persisted_on_shutdown: false,
+            persistence_worker: PersistenceWorker::new(),
             last_sessions_cwd_hash,
             sessions_cwd_dirty_since_ms: None,
             scroll_pixel_remainder: 0.0,
@@ -1213,13 +1217,9 @@ impl CockpitShell {
                         Ok(Some(handle)) => handle,
                         Ok(None) | Err(_) => break,
                     };
-                let poll_outcome = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
-                        handle.poll_hot_reload()
-                    })
-                    .await;
+                let poll_outcome =
+                    spawn_on_qos_queue(ThreadQosClass::Utility, move || handle.poll_hot_reload())
+                        .await;
                 let update_result = match poll_outcome {
                     Ok(Some(new_revision)) => this.update(cx, |shell, cx| {
                         shell.artifact_panel.apply_hot_reload(new_revision);
@@ -1346,13 +1346,18 @@ impl CockpitShell {
         Ok(session_id)
     }
 
-    /// Flushes persisted open Sessions during `on_app_quit` and marks shutdown persistence complete.
+    /// Flushes all pending persistence writes synchronously during `on_app_quit` and marks shutdown persistence complete.
     pub(crate) fn persist_sessions_on_quit(&mut self) {
+        if self.persisted_on_shutdown {
+            self.persistence_worker.flush_and_join();
+            return;
+        }
         self.persist_sessions_now();
+        self.persistence_worker.flush_and_join();
         self.persisted_on_shutdown = true;
     }
 
-    /// Atomically persists the current open Sessions (plus still-unadopted remote metadata) to `sessions.json`.
+    /// Serializes and enqueues the current open Sessions (plus still-unadopted remote metadata) to `sessions.json` on the coalescing E-core writer.
     fn persist_sessions_now(&mut self) {
         self.last_sessions_cwd_hash = compute_sessions_cwd_hash(self.runtime.controller());
         self.sessions_cwd_dirty_since_ms = None;
@@ -1369,15 +1374,11 @@ impl CockpitShell {
         )
         .with_sidebar_mode(self.sidebar_mode)
         .with_dismissed_remote_panes(self.dismissed_remote_panes.clone());
-        if let Err(err) = save_sessions_state_atomic(path, &state) {
-            eprintln!(
-                "owo-mux failed to persist sessions ({}): {err}",
-                path.display()
-            );
-        }
+        let payload = serialize_sessions_state(&state);
+        self.persistence_worker.enqueue(path.to_path_buf(), payload);
     }
 
-    /// Atomically persists the closed-session history list to `session-history.json`.
+    /// Serializes and enqueues the closed-session history list to `session-history.json` on the coalescing E-core writer.
     fn persist_session_history_now(&self) {
         if !self.session_history_persist_enabled {
             return;
@@ -1385,15 +1386,11 @@ impl CockpitShell {
         let Some(path) = self.session_history_path.as_deref() else {
             return;
         };
-        if let Err(err) = save_session_history_atomic(path, &self.session_history) {
-            eprintln!(
-                "owo-mux failed to persist session history ({}): {err}",
-                path.display()
-            );
-        }
+        let payload = serialize_session_history(&self.session_history);
+        self.persistence_worker.enqueue(path.to_path_buf(), payload);
     }
 
-    /// Records a newly closed Session into `session_history`, flushes `session-history.json` atomically,
+    /// Records a newly closed Session into `session_history`, enqueues `session-history.json` on the coalescing E-core writer,
     /// and refreshes any open Session Tracker modal so external closes stay live.
     fn record_closed_session_history(&mut self, entry: SessionHistoryEntry) {
         self.session_history.record(entry);
@@ -2827,10 +2824,10 @@ impl CockpitShell {
         cx.spawn(async move |this, cx| {
             let background_plan = plan.clone();
             let background_host = host.clone();
-            let worktree_result = cx
-                .background_executor()
-                .spawn(async move { prepare_worktree_for_host(&background_plan, &background_host) })
-                .await;
+            let worktree_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                prepare_worktree_for_host(&background_plan, &background_host)
+            })
+            .await;
 
             let update_outcome = this.update(cx, |shell, cx| {
                 shell.in_flight_dispatches.remove(&tracked_ticket_id);
@@ -2985,10 +2982,10 @@ impl CockpitShell {
         let claim_repo = plan.repository.clone();
         let claim_number = plan.issue_number;
         cx.spawn(async move |this, cx| {
-            let claim_result = cx
-                .background_executor()
-                .spawn(async move { source.claim(&claim_repo, claim_number).await })
-                .await;
+            let claim_result = spawn_future_on_qos_queue(ThreadQosClass::Utility, async move {
+                source.claim(&claim_repo, claim_number).await
+            })
+            .await;
             if let Err(err) = claim_result {
                 let _ = this.update(cx, |shell, cx| {
                     shell.tickets.status_error = Some(format!("Claim failed: {err}"));
@@ -3002,7 +2999,7 @@ impl CockpitShell {
         Ok(session_id)
     }
 
-    /// Validates and executes an async MCP `dispatch_ticket` request on a background executor, replying over `reply`.
+    /// Validates and executes an async MCP `dispatch_ticket` request on a `QOS_CLASS_UTILITY` libdispatch queue, replying over `reply`.
     fn execute_control_dispatch_ticket(
         &mut self,
         ticket_id: TicketId,
@@ -3104,10 +3101,10 @@ impl CockpitShell {
         cx.spawn(async move |this, cx| {
             let background_plan = plan.clone();
             let background_host = host.clone();
-            let worktree_result = cx
-                .background_executor()
-                .spawn(async move { prepare_worktree_for_host(&background_plan, &background_host) })
-                .await;
+            let worktree_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                prepare_worktree_for_host(&background_plan, &background_host)
+            })
+            .await;
 
             let update_outcome = this.update(cx, |shell, cx| {
                 shell.in_flight_dispatches.remove(&tracked_ticket_id);
@@ -4387,10 +4384,10 @@ impl CockpitShell {
             }
             loop {
                 let target_for_poll = target.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { collect_usage_cache_for_host(&target_for_poll) })
-                    .await;
+                let result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                    collect_usage_cache_for_host(&target_for_poll)
+                })
+                .await;
 
                 let keep_polling = this.update(cx, |shell, cx| {
                     if shell.status_bar_usage_poll_generation != generation
@@ -4769,11 +4766,10 @@ impl CockpitShell {
         if let Err(err) = self.runtime.register_host(config.to_host()) {
             let mut backend = remote_backend;
             backend.begin_shutdown();
-            cx.background_executor()
-                .spawn(async move {
-                    backend.finish_shutdown();
-                })
-                .detach();
+            spawn_on_qos_queue(ThreadQosClass::Background, move || {
+                backend.finish_shutdown();
+            })
+            .detach();
             if let Err(rollback_err) = remove_remote_host_from_config_path(&config_path, &host_id) {
                 eprintln!(
                     "owo-mux failed to roll back mux.toml for host `{host_id}`: {rollback_err}"
@@ -4856,11 +4852,10 @@ impl CockpitShell {
             .remove_remote_host(host_id)
         {
             remote.begin_shutdown();
-            cx.background_executor()
-                .spawn(async move {
-                    remote.finish_shutdown();
-                })
-                .detach();
+            spawn_on_qos_queue(ThreadQosClass::Background, move || {
+                remote.finish_shutdown();
+            })
+            .detach();
         }
 
         for session_id in &detached_session_ids {
@@ -4922,7 +4917,7 @@ impl CockpitShell {
         Ok(())
     }
 
-    /// Synchronizes live preferences and persists `self.app_settings` atomically to `settings.json` (`0o600`), logging errors without disrupting UI state.
+    /// Synchronizes live preferences and enqueues `self.app_settings` for atomic persistence to `settings.json` (`0o600`) on the coalescing E-core writer.
     fn persist_settings_now(&mut self) {
         self.app_settings.icon_pack = self.buddies.controller.active_pack();
         self.app_settings.theme_preset = self.theme_preset;
@@ -4933,12 +4928,8 @@ impl CockpitShell {
         let Some(path) = self.settings_path.as_deref() else {
             return;
         };
-        if let Err(err) = save_app_settings_atomic(path, &self.app_settings) {
-            eprintln!(
-                "owo-mux failed to save settings ({}): {err}",
-                path.display()
-            );
-        }
+        let payload = serialize_app_settings(&self.app_settings);
+        self.persistence_worker.enqueue(path.to_path_buf(), payload);
     }
 
     /// Dismisses the floating Buddy character picker and returns keyboard focus to the terminal.
@@ -5487,55 +5478,54 @@ impl CockpitShell {
             let discovery_result = if discovery_targets.is_empty() {
                 (BTreeMap::new(), BTreeSet::new(), Vec::new())
             } else {
-                cx.background_executor()
-                    .spawn(async move {
-                        let mut newly_discovered_local_paths: BTreeMap<RepoSlug, String> =
-                            BTreeMap::new();
-                        let mut newly_discovered_repos: BTreeSet<RepoSlug> = BTreeSet::new();
-                        let mut dir_cache_updates: Vec<((HostId, String), Option<RepoSlug>)> =
-                            Vec::new();
-                        let mut failed_remote_hosts: HashSet<HostId> = HashSet::new();
+                spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                    let mut newly_discovered_local_paths: BTreeMap<RepoSlug, String> =
+                        BTreeMap::new();
+                    let mut newly_discovered_repos: BTreeSet<RepoSlug> = BTreeSet::new();
+                    let mut dir_cache_updates: Vec<((HostId, String), Option<RepoSlug>)> =
+                        Vec::new();
+                    let mut failed_remote_hosts: HashSet<HostId> = HashSet::new();
 
-                        for target in discovery_targets {
-                            if matches!(target.host_kind, HostKind::RemoteSsh { .. })
-                                && failed_remote_hosts.contains(&target.host_id)
-                            {
-                                continue;
+                    for target in discovery_targets {
+                        if matches!(target.host_kind, HostKind::RemoteSsh { .. })
+                            && failed_remote_hosts.contains(&target.host_id)
+                        {
+                            continue;
+                        }
+                        match probe_repo_for_target(&target, &repo_paths) {
+                            Ok(Some((slug, maybe_local_root))) => {
+                                if let Some(root) = maybe_local_root {
+                                    newly_discovered_local_paths
+                                        .entry(slug.clone())
+                                        .or_insert(root);
+                                }
+                                newly_discovered_repos.insert(slug.clone());
+                                dir_cache_updates.push((
+                                    (target.host_id, target.normalized_dir),
+                                    Some(slug),
+                                ));
                             }
-                            match probe_repo_for_target(&target, &repo_paths) {
-                                Ok(Some((slug, maybe_local_root))) => {
-                                    if let Some(root) = maybe_local_root {
-                                        newly_discovered_local_paths
-                                            .entry(slug.clone())
-                                            .or_insert(root);
-                                    }
-                                    newly_discovered_repos.insert(slug.clone());
-                                    dir_cache_updates.push((
-                                        (target.host_id, target.normalized_dir),
-                                        Some(slug),
-                                    ));
-                                }
-                                Ok(None) => {
-                                    dir_cache_updates
-                                        .push(((target.host_id, target.normalized_dir), None));
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "owo-mux remote repo probe ({}:{}) failed: {err}",
-                                        target.host_id, target.normalized_dir
-                                    );
-                                    failed_remote_hosts.insert(target.host_id);
-                                }
+                            Ok(None) => {
+                                dir_cache_updates
+                                    .push(((target.host_id, target.normalized_dir), None));
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "owo-mux remote repo probe ({}:{}) failed: {err}",
+                                    target.host_id, target.normalized_dir
+                                );
+                                failed_remote_hosts.insert(target.host_id);
                             }
                         }
+                    }
 
-                        (
-                            newly_discovered_local_paths,
-                            newly_discovered_repos,
-                            dir_cache_updates,
-                        )
-                    })
-                    .await
+                    (
+                        newly_discovered_local_paths,
+                        newly_discovered_repos,
+                        dir_cache_updates,
+                    )
+                })
+                .await
             };
 
             let stage_two_plan = this.update(cx, |shell, cx| {
@@ -5591,10 +5581,10 @@ impl CockpitShell {
             for (index, repo) in watched_repos.iter().enumerate() {
                 let fetch_source = source.clone();
                 let fetch_repo = repo.clone();
-                let repo_result = cx
-                    .background_executor()
-                    .spawn(async move { fetch_source.list_open(&fetch_repo).await })
-                    .await;
+                let repo_result = spawn_future_on_qos_queue(ThreadQosClass::Utility, async move {
+                    fetch_source.list_open(&fetch_repo).await
+                })
+                .await;
 
                 let next_repo = watched_repos.get(index + 1).cloned();
                 let expected_gen = repo_generations.get(repo).copied();
@@ -5732,10 +5722,10 @@ impl CockpitShell {
         let task = cx.spawn(async move |this, cx| {
             let background_plan = plan.clone();
             let background_host = host.clone();
-            let worktree_result = cx
-                .background_executor()
-                .spawn(async move { prepare_worktree_for_host(&background_plan, &background_host) })
-                .await;
+            let worktree_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                prepare_worktree_for_host(&background_plan, &background_host)
+            })
+            .await;
 
             let _ = this.update(cx, |shell, cx| {
                 shell.in_flight_dispatches.remove(&tracked_ticket_id);
@@ -5990,10 +5980,10 @@ impl CockpitShell {
         let repo_paths = self.tickets.config.repo_paths.clone();
 
         cx.spawn(async move |this, cx| {
-            let lookup_result = cx
-                .background_executor()
-                .spawn(async move { probe_repo_for_target(&target, &repo_paths) })
-                .await;
+            let lookup_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                probe_repo_for_target(&target, &repo_paths)
+            })
+            .await;
 
             let _ = this.update(cx, |shell, cx| {
                 shell.tickets.in_flight_dir_lookups.remove(&cache_key);
@@ -6048,10 +6038,10 @@ impl CockpitShell {
 
         cx.spawn(async move |this, cx| {
             let fetch_repo = repo.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move { source.list_open(&fetch_repo).await })
-                .await;
+            let result = spawn_future_on_qos_queue(ThreadQosClass::Utility, async move {
+                source.list_open(&fetch_repo).await
+            })
+            .await;
 
             let _ = this.update(cx, |shell, cx| {
                 shell.tickets.in_flight_repo_fetches.remove(&repo);
@@ -6148,13 +6138,8 @@ impl CockpitShell {
         }
         self.power_probe_in_flight = true;
         cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
-                    probe_macos_power_environment()
-                })
-                .await;
+            let outcome =
+                spawn_on_qos_queue(ThreadQosClass::Utility, probe_macos_power_environment).await;
             let _ = this.update(cx, |shell, cx| {
                 shell.power_probe_in_flight = false;
                 let changed = match outcome {
@@ -6379,13 +6364,10 @@ impl CockpitShell {
         let cache_for_task = Arc::clone(&cache);
 
         cx.spawn(async move |this, cx| {
-            let fetch_result = cx
-                .background_executor()
-                .spawn(async move {
-                    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
-                    fetch_remote_artifact(&resolved_request, &remote_host_configs, &cache_for_task)
-                })
-                .await;
+            let fetch_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                fetch_remote_artifact(&resolved_request, &remote_host_configs, &cache_for_task)
+            })
+            .await;
 
             let _ = this.update(cx, |shell, cx| {
                 if !shell.remote_artifact_fetch.finish_if_current(generation) {
@@ -6555,17 +6537,13 @@ impl CockpitShell {
         self.focus_handle.focus(window);
     }
 
-    /// Atomically persists the ambient sliver's visibility and chosen preset to `ambient.json`.
+    /// Serializes and enqueues the ambient sliver's visibility and chosen preset to `ambient.json` on the coalescing E-core writer.
     fn persist_ambient_state_now(&self) {
         let Some(path) = self.ambient_state_path.as_deref() else {
             return;
         };
-        if let Err(err) = save_ambient_state_atomic(path, &self.ambient_sliver.state()) {
-            eprintln!(
-                "owo-mux failed to persist ambient state ({}): {err}",
-                path.display()
-            );
-        }
+        let payload = serialize_ambient_state(&self.ambient_sliver.state());
+        self.persistence_worker.enqueue(path.to_path_buf(), payload);
     }
 
     /// Ensures the unified right drawer is open on the `Artifacts` tab before loading content.
@@ -7513,18 +7491,16 @@ impl CockpitShell {
                 cx.notify();
 
                 cx.spawn(async move |this, cx| {
-                    let staging_result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            stage_dropped_paths_to_remote(
-                                &dropped_paths,
-                                &alias,
-                                &host_label,
-                                remote_config.as_ref(),
-                                &drop_id,
-                            )
-                        })
-                        .await;
+                    let staging_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                        stage_dropped_paths_to_remote(
+                            &dropped_paths,
+                            &alias,
+                            &host_label,
+                            remote_config.as_ref(),
+                            &drop_id,
+                        )
+                    })
+                    .await;
 
                     let _ = this.update(cx, |shell, cx| {
                         shell.in_flight_remote_drops.remove(&drop_seq);
@@ -8880,12 +8856,10 @@ impl CockpitShell {
             loop {
                 let target_for_poll = target.clone();
                 let ticks_for_poll = prev_ticks.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        collect_metrics_for_host(&target_for_poll, ticks_for_poll.as_ref())
-                    })
-                    .await;
+                let result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                    collect_metrics_for_host(&target_for_poll, ticks_for_poll.as_ref())
+                })
+                .await;
 
                 let keep_polling = this.update(cx, |shell, cx| {
                     if shell.system_monitor_generation != generation {
@@ -9475,20 +9449,17 @@ impl CockpitShell {
         }
     }
 
-    /// Runs local or remote workspace file indexing on `background_executor()` at `ThreadQosClass::Utility` with generation cancellation.
+    /// Runs local or remote workspace file indexing on a `QOS_CLASS_UTILITY` libdispatch queue with generation cancellation.
     fn spawn_workspace_file_index(&mut self, target: FileIndexTarget, cx: &mut Context<Self>) {
         let generation = self.file_index_cache.bump_generation();
         let cache_key = (target.host_id.clone(), target.root_dir.clone());
         self.in_flight_file_index_key = Some(cache_key.clone());
         let target_for_bg = target.clone();
         let task = cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
-                    index_workspace_target(&target_for_bg)
-                })
-                .await;
+            let outcome = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                index_workspace_target(&target_for_bg)
+            })
+            .await;
 
             let _ = this.update(cx, |shell, cx| {
                 if shell.file_index_cache.generation() != generation {
@@ -10553,12 +10524,12 @@ impl CockpitShell {
         }
     }
 
-    /// Launches macOS `open -- <path>` on the background executor so the child process is always reaped cleanly and failures surface in `last_error`.
+    /// Launches macOS `open -- <path>` on a `QOS_CLASS_UTILITY` queue so the child process is always reaped cleanly and failures surface in `last_error`.
     fn open_local_path_in_system(&mut self, full_path: &str, cx: &mut Context<Self>) {
         self.open_local_path_in_system_with_banner(full_path, false, cx);
     }
 
-    /// Launches macOS `open -- <path>` on the background executor, routing any failure to `last_error` and optionally the Artifacts error banner (`RULE-027`).
+    /// Launches macOS `open -- <path>` on a `QOS_CLASS_UTILITY` queue, routing any failure to `last_error` and optionally the Artifacts error banner (`RULE-027`).
     fn open_local_path_in_system_with_banner(
         &mut self,
         full_path: &str,
@@ -10568,17 +10539,14 @@ impl CockpitShell {
         let target_path = full_path.to_string();
         cx.spawn(async move |this, cx| {
             let path_for_bg = target_path.clone();
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
-                    Command::new("open")
-                        .arg("--")
-                        .arg(&path_for_bg)
-                        .stdin(Stdio::null())
-                        .output()
-                })
-                .await;
+            let outcome = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                Command::new("open")
+                    .arg("--")
+                    .arg(&path_for_bg)
+                    .stdin(Stdio::null())
+                    .output()
+            })
+            .await;
 
             let error_msg = match outcome {
                 Ok(output) if output.status.success() => None,
@@ -11245,6 +11213,7 @@ impl Drop for CockpitShell {
         if !self.persisted_on_shutdown {
             self.persist_sessions_now();
         }
+        self.persistence_worker.flush_and_join();
         self.shutdown_sessions();
         self.cleanup_remote_artifact_cache();
     }
@@ -12002,12 +11971,11 @@ struct RepoDiscoveryTarget {
     normalized_dir: String,
 }
 
-/// Resolves a single local or remote directory target consistently (`[repos]` config before git/SSH) at `Utility` QoS.
+/// Resolves a single local or remote directory target consistently (`[repos]` config before git/SSH) on a `Utility` queue.
 fn probe_repo_for_target(
     target: &RepoDiscoveryTarget,
     repo_paths: &BTreeMap<RepoSlug, String>,
 ) -> Result<Option<(RepoSlug, Option<String>)>, CoreError> {
-    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
     if let Some(configured) = match_configured_repo_for_dir(&target.normalized_dir, repo_paths) {
         let local_root = match target.host_kind {
             HostKind::Local => discover_git_repo_from_dir(&target.normalized_dir)
@@ -12943,7 +12911,7 @@ fn resolve_right_drawer_layout_widths(
 
 #[cfg(test)]
 mod tests {
-    use owo_mux_core::{SimSessionBackend, SimTerminalBackend};
+    use owo_mux_core::{SimSessionBackend, SimTerminalBackend, save_sessions_state_atomic};
 
     use super::*;
 

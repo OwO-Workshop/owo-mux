@@ -206,7 +206,7 @@ pub use session_persistence::{
     load_sessions_state, parse_sessions_state, persisted_adoption_target_index,
     record_dismissed_remote_pane, resolve_restored_working_directory, save_sessions_state_atomic,
     serialize_sessions_state, should_auto_adopt_discovered_remote_pane,
-    take_matching_persisted_remote,
+    take_matching_persisted_remote, write_text_file_atomic,
 };
 pub use settings::{
     AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DEFAULT_TERMINAL_FONT_SIZE_PX,

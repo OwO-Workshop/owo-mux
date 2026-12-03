@@ -398,7 +398,7 @@ fn ensure_private_parent_dir(parent: &Path) -> Result<(), (String, std::io::Erro
 }
 
 /// Writes UTF-8 `payload` atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
-pub(crate) fn write_text_file_atomic(
+pub fn write_text_file_atomic(
     path: &Path,
     payload: &str,
 ) -> Result<(), (String, std::io::Error)> {
