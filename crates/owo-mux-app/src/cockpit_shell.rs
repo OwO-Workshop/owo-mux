@@ -23,12 +23,13 @@ use owo_mux_core::{
     ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate, BridgesConfig,
     BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
     CockpitStateSnapshot, ControlCommand, ControlError, CoreError, CustomAmbientSpec,
-    CustomBuddyCharacter, CycleDirection, DEFAULT_AGENT_FALLBACK, DEFAULT_SPEAK_LIST_LIMIT,
-    DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode,
-    DetectedAgentKind, DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot,
-    DispatchPlan, DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, FocusTarget, Host,
-    HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
-    KeyModifiers, LayoutPreset, LocalBuddyPack, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
+    CustomBuddyCharacter, CycleDirection, DEFAULT_AGENT_FALLBACK, DEFAULT_MOUSE_SCROLL_MULTIPLIER,
+    DEFAULT_SPEAK_LIST_LIMIT, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS,
+    DefaultSidebarMode, DetectedAgentKind, DiscoveredArtifact, DiscoveredArtifactTarget,
+    DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, EasterEggClickOutcome,
+    EasterEggClickTracker, FocusTarget, GhosttyImportReport, Host, HostConnectionStatus, HostId,
+    HostKind, IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
+    LocalBuddyPack, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig,
     McpPolicy, NotificationSettingsUpdate, OwOAddonId, OwoMuxConfig, PaletteActionKind,
     PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
@@ -39,26 +40,28 @@ use owo_mux_core::{
     SessionId, SessionStatus, SessionTerminalTextSnapshot, SessionTrackerAction,
     SessionTrackerItem, SettingsStateSnapshot, SidebarMode, SmartCopyTarget, SpeakBridgeError,
     SpeakBridgePort, StatusBarInput, StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
-    TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalKeyInput,
-    TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize,
-    TerminalSnapshot, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId,
-    TicketRecord, TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo,
-    ToastActionButton, ToastCenter, ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome,
-    ToastRequest, UiHeartbeat, UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem,
-    UnixSpeakBridgeClient, UsageCacheState, WindowsStateSnapshot,
-    add_remote_host_to_config_path_with_legacy, apply_buddy_note_command,
-    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
-    artifact_kind_wire_name, build_attach_pane_palette_item, build_reopen_session_palette_item,
-    build_terminal_text_palette_items, build_ticket_dispatch_prompt,
-    capture_closed_session_history_entry, capture_persisted_sessions_preserving_order,
-    clamp_terminal_font_size_px, clear_dismissed_remote_pane, current_epoch_ms,
-    decode_working_directory_path, default_ambient_state_path, default_assets_dir,
-    default_session_history_path, default_sessions_state_path, default_settings_path,
-    encode_primary_screen_cmd_shortcut, execute_get_session_status, execute_list_sessions,
-    execute_read_terminal, execute_send_keys, expand_tilde_path, extract_logical_line_at,
-    extract_word_at, file_url_to_html_path, format_dropped_paths, format_shell_path, group_tickets,
-    handle_removed_keep_alive_popover, is_owo_control_installed, is_safe_openable_url,
-    is_ticket_sync_stale, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
+    TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalCursor,
+    TerminalKeyInput, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
+    TerminalScroll, TerminalSettings, TerminalSettingsUpdate, TerminalSize, TerminalSnapshot, ThemeColors,
+    ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase,
+    TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, ToastActionButton, ToastCenter,
+    ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest, UiHeartbeat,
+    UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UnixSpeakBridgeClient,
+    UsageCacheState, WindowsStateSnapshot, add_remote_host_to_config_path_with_legacy,
+    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
+    apply_restored_session_metadata, artifact_kind_wire_name, build_attach_pane_palette_item,
+    build_reopen_session_palette_item, build_terminal_text_palette_items,
+    build_ticket_dispatch_prompt, capture_closed_session_history_entry,
+    capture_persisted_sessions_preserving_order, clamp_mouse_scroll_multiplier,
+    clamp_terminal_font_size_px, clamp_terminal_padding_px, clear_dismissed_remote_pane,
+    current_epoch_ms, decode_working_directory_path, default_ambient_state_path,
+    default_assets_dir, default_ghostty_config_paths, default_session_history_path,
+    default_sessions_state_path, default_settings_path, encode_primary_screen_cmd_shortcut,
+    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
+    format_dropped_paths, format_shell_path, group_tickets, handle_removed_keep_alive_popover,
+    is_owo_control_installed, is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command,
+    load_ambient_state, load_app_settings_or_default, load_ghostty_config_file,
     load_session_history, load_sessions_state, match_configured_repo_for_dir,
     merge_repo_ticket_records, normalize_html_artifact_path, parse_local_pack_character_id,
     persisted_adoption_target_index, plan_worktree_dispatch_with_registry,
@@ -75,8 +78,8 @@ use owo_mux_core::{
     serialize_send_toast_payload, serialize_session_history, serialize_sessions_state,
     serialize_settings_state_payload, serialize_tickets_payload, serialize_tickets_state_payload,
     session_id_to_json, should_auto_adopt_discovered_remote_pane,
-    should_auto_refresh_visible_tickets, step_toast_auto_dismiss_secs,
-    terminal_line_height_for_font_size, tickets_next_deadline_ms,
+    should_auto_refresh_visible_tickets, step_toast_auto_dismiss_secs, tickets_next_deadline_ms,
+    validate_font_family,
 };
 
 use crate::app_adapters::{
@@ -145,14 +148,14 @@ use crate::system_metrics::{
 };
 use crate::terminal_bridge::TerminalBridgeController;
 use crate::terminal_canvas::{
-    ShapedRowCache, TERMINAL_PADDING_PX, TerminalCanvasMetrics, TerminalContextMenuState,
-    TerminalSelectionState, clamp_menu_origin, compute_terminal_size_from_pixels,
-    estimate_terminal_context_menu_height, measure_cell_width, paint_terminal_snapshot,
+    ShapedRowCache, TerminalContextMenuState, TerminalRenderConfig, TerminalSelectionState,
+    clamp_menu_origin, compute_terminal_size_from_pixels_with_padding,
+    estimate_terminal_context_menu_height, measure_cell_width_with_config, paint_terminal_snapshot,
     resolve_cmd_click_open_url, resolve_cmd_shift_c_copy_text, resolve_selected_copy_text,
 };
 use crate::theme::{
     ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_WIDTH_PX,
-    TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX, sidebar_width_px, terminal_selection_colors,
+    TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX, sidebar_width_px,
 };
 use crate::wakeup::{WakeupSignal, wakeup_channel};
 use crate::worktree_dispatch::{
@@ -181,8 +184,8 @@ const INITIAL_TERMINAL_ROWS: u16 = 32;
 const INITIAL_CELL_WIDTH_PX: u32 = 8;
 /// Initial fallback cell height in pixels before CoreText measures the font.
 const INITIAL_CELL_HEIGHT_PX: u32 = 19;
-/// Scroll wheel multiplier translating discrete mouse wheel notches into viewport lines.
-const SCROLL_LINES_MULTIPLIER: f32 = 3.0;
+/// Half-period in milliseconds for optional terminal cursor blinking (~530 ms standard macOS caret cadence).
+const CURSOR_BLINK_HALF_PERIOD_MS: u64 = 530;
 /// Maximum lines scrolled per wheel event to keep viewport updates bounded and overflow-safe.
 const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 /// Maximum mouse wheel button reports (`64`/`65`) sent per wheel event to prevent PTY flooding during fast trackpad flicks.
@@ -638,8 +641,16 @@ pub struct CockpitShell {
     cached_snapshot: Option<Arc<TerminalSnapshot>>,
     /// Marks `cached_snapshot` stale after active-Session PTY output, resize, input, scroll, or Session switches.
     snapshot_dirty: bool,
-    /// Cached `(scale_factor_bits, font_size_bits, measured_cell_width)` avoiding per-frame CoreText `"M"` shaping.
-    cached_cell_width: Option<(u32, u32, Pixels)>,
+    /// Cached `(scale_factor_bits, font_size_bits, font_family_hash, measured_cell_width)` avoiding per-frame CoreText `"M"` shaping.
+    cached_cell_width: Option<(u32, u32, u64, Pixels)>,
+    /// Tracks whether `focus_handle` currently holds keyboard focus for 0 Hz idle cursor-blink gating.
+    terminal_is_focused: bool,
+    /// Active cursor blink visibility phase (`true` = drawn, `false` = hidden during blink-off half-period).
+    cursor_blink_visible: bool,
+    /// Monotonic millisecond deadline of the next cursor blink toggle, or `None` when steady/idle.
+    cursor_blink_next_toggle_ms: Option<u64>,
+    /// `true` while `mouse_hide_while_typing` has hidden the pointer over the terminal surface until the next mouse move.
+    mouse_hidden_while_typing: bool,
     /// Bounded per-`RowId` GPUI `ShapedLine` cache shared with the terminal canvas paint closure.
     shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
     /// Cached terminal geometry, drag/click selection state, and right-click context menu anchor.
@@ -1064,7 +1075,8 @@ impl CockpitShell {
         let settings_path = home_dir
             .as_deref()
             .map(|home| default_settings_path(Path::new(home)));
-        let app_settings = restore_startup_settings(settings_path.as_deref());
+        let mut app_settings = restore_startup_settings(settings_path.as_deref());
+        sync_app_settings_terminal_font_size(&mut app_settings);
         let (theme_preset, mut theme_colors) = match apply_startup_app_settings(
             &mut runtime,
             &mut buddies.controller,
@@ -1130,6 +1142,7 @@ impl CockpitShell {
             theme_colors = palette
                 .colors
                 .with_attention_color(app_settings.attention_color);
+            runtime.apply_terminal_config(app_settings.terminal.to_vt_config(&theme_colors));
         }
         if let Some(ref pack_id) = startup_selections.workspace_pack_id
             && let Some(pack) = local_buddy_packs.iter().find(|p| p.id() == pack_id)
@@ -1220,6 +1233,9 @@ impl CockpitShell {
             shell.window_is_active = is_active;
             shell.ambient_sliver.set_window_active(is_active);
             if !is_active {
+                shell.mouse_hidden_while_typing = false;
+                shell.cursor_blink_next_toggle_ms = None;
+                shell.cursor_blink_visible = true;
                 shell.close_command_palette_on_blur();
                 shell.close_session_tracker_on_blur();
                 let kanban_snapped = shell.kanban_modal.snap_on_blur();
@@ -1243,7 +1259,11 @@ impl CockpitShell {
                     shell.pty_wakeup_signal.signal();
                 }
             }
-            shell.runtime.set_timestamp_ms(shell.elapsed_ms());
+            let now_ms = shell.elapsed_ms();
+            if is_active {
+                shell.reset_cursor_blink_solid(now_ms);
+            }
+            shell.runtime.set_timestamp_ms(now_ms);
             if let Err(err) = shell.runtime.set_window_focused(is_active) {
                 shell.last_error = Some(err.to_string());
             }
@@ -1382,9 +1402,18 @@ impl CockpitShell {
             shell.notify_all_cached_panels(cx);
         });
         let terminal_focus_subscription = cx.on_focus(&focus_handle, window, |shell, _, cx| {
+            shell.terminal_is_focused = true;
+            let now_ms = shell.elapsed_ms();
+            shell.reset_cursor_blink_solid(now_ms);
+            shell.reschedule_deadline_timer(cx);
             shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
         });
         let terminal_blur_subscription = cx.on_blur(&focus_handle, window, |shell, _, cx| {
+            shell.terminal_is_focused = false;
+            shell.cursor_blink_next_toggle_ms = None;
+            shell.cursor_blink_visible = true;
+            shell.mouse_hidden_while_typing = false;
+            shell.reschedule_deadline_timer(cx);
             shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
         });
 
@@ -1414,6 +1443,10 @@ impl CockpitShell {
             cached_snapshot: None,
             snapshot_dirty: true,
             cached_cell_width: None,
+            terminal_is_focused: true,
+            cursor_blink_visible: true,
+            cursor_blink_next_toggle_ms: None,
+            mouse_hidden_while_typing: false,
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             sidebar_rename: None,
@@ -1598,6 +1631,7 @@ impl CockpitShell {
         let mut app_settings = fixture.app_settings.clone();
         app_settings.theme_preset = fixture.theme_preset;
         app_settings.keep_alive_enabled = fixture.keep_alive_enabled;
+        sync_app_settings_terminal_font_size(&mut app_settings);
         let (theme_preset, theme_colors) =
             apply_startup_app_settings(&mut runtime, &mut buddies.controller, &app_settings)?;
 
@@ -1745,9 +1779,18 @@ impl CockpitShell {
             shell.notify_all_cached_panels(cx);
         });
         let terminal_focus_subscription = cx.on_focus(&focus_handle, window, |shell, _, cx| {
+            shell.terminal_is_focused = true;
+            let now_ms = shell.elapsed_ms();
+            shell.reset_cursor_blink_solid(now_ms);
+            shell.reschedule_deadline_timer(cx);
             shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
         });
         let terminal_blur_subscription = cx.on_blur(&focus_handle, window, |shell, _, cx| {
+            shell.terminal_is_focused = false;
+            shell.cursor_blink_next_toggle_ms = None;
+            shell.cursor_blink_visible = true;
+            shell.mouse_hidden_while_typing = false;
+            shell.reschedule_deadline_timer(cx);
             shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
         });
 
@@ -1777,6 +1820,10 @@ impl CockpitShell {
             cached_snapshot: None,
             snapshot_dirty: true,
             cached_cell_width: None,
+            terminal_is_focused: true,
+            cursor_blink_visible: true,
+            cursor_blink_next_toggle_ms: None,
+            mouse_hidden_while_typing: false,
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             sidebar_rename: None,
@@ -2190,7 +2237,29 @@ impl CockpitShell {
                 .is_some_and(|ticket_id| linked.contains_key(ticket_id))
     }
 
-    /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, ambient bar frames, runtime timers, debounced saves, power probes, Tickets status/auto-refresh, or idle heartbeat.
+    /// Returns `true` only when cursor blinking should actively arm `deadline_timer_task` (0 Hz idle when off, unfocused, or hidden).
+    fn should_blink_cursor(&self) -> bool {
+        should_blink_terminal_cursor(
+            self.window_is_active,
+            self.terminal_is_focused,
+            self.cached_snapshot.as_ref().map(|snap| snap.cursor),
+            self.app_settings.terminal.cursor_blink,
+        )
+    }
+
+    /// Resets the cursor to solid-visible and re-arms the next half-period blink deadline only when blinking is active.
+    fn reset_cursor_blink_solid(&mut self, now_ms: u64) -> bool {
+        let became_visible = !self.cursor_blink_visible;
+        self.cursor_blink_visible = true;
+        self.cursor_blink_next_toggle_ms = if self.should_blink_cursor() {
+            Some(now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS))
+        } else {
+            None
+        };
+        became_visible
+    }
+
+    /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, ambient bar frames, runtime timers, debounced saves, power probes, Tickets status/auto-refresh, cursor blink, or idle heartbeat.
     fn compute_next_deadline_ms(&self, now_ms: u64) -> u64 {
         let buddy_deadline = self.buddies.next_frame_deadline_ms_with_kanban(
             self.runtime.controller(),
@@ -2230,13 +2299,21 @@ impl CockpitShell {
             tickets_deadline,
             toast_deadline,
         );
-        match self
+        let with_bridge = match self
             .terminal_bridge
             .as_ref()
             .and_then(TerminalBridgeController::next_deadline_ms)
         {
             Some(bridge_deadline) => base_deadline.min(bridge_deadline),
             None => base_deadline,
+        };
+        if self.should_blink_cursor() {
+            let blink_deadline = self
+                .cursor_blink_next_toggle_ms
+                .unwrap_or_else(|| now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
+            with_bridge.min(blink_deadline)
+        } else {
+            with_bridge
         }
     }
 
@@ -2365,6 +2442,28 @@ impl CockpitShell {
             now_ms,
         ) {
             tick_inputs.tickets_status_tick_changed = true;
+        }
+
+        if self.should_blink_cursor() {
+            match self.cursor_blink_next_toggle_ms {
+                Some(deadline) if now_ms >= deadline => {
+                    self.cursor_blink_visible = !self.cursor_blink_visible;
+                    self.cursor_blink_next_toggle_ms =
+                        Some(now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
+                    dirty_mask = dirty_mask.union(PanelDirtyMask::TERMINAL);
+                }
+                None => {
+                    self.cursor_blink_next_toggle_ms =
+                        Some(now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
+                }
+                Some(_) => {}
+            }
+        } else {
+            self.cursor_blink_next_toggle_ms = None;
+            if !self.cursor_blink_visible {
+                self.cursor_blink_visible = true;
+                dirty_mask = dirty_mask.union(PanelDirtyMask::TERMINAL);
+            }
         }
 
         dirty_mask = dirty_mask.union(route_panel_dirty_mask(tick_inputs));
@@ -6359,8 +6458,9 @@ impl CockpitShell {
             show_inline_buddies: controller.is_panel_visible(PanelSlot::BuddiesSliver),
             default_sidebar_mode: self.app_settings.default_sidebar_mode,
             terminal_font_size_px: clamp_terminal_font_size_px(
-                self.app_settings.terminal_font_size_px,
+                self.app_settings.terminal.font_size_px,
             ),
+            terminal: self.app_settings.terminal.sanitized(),
             ambient_visible: self.ambient_sliver.is_visible(),
             ambient_preset: self.ambient_sliver.preset(),
             custom_ambient_id: self.ambient_sliver.custom_ambient_id().map(str::to_string),
@@ -6378,21 +6478,136 @@ impl CockpitShell {
         }
     }
 
-    /// Returns the active clamped terminal monospace font size in logical pixels.
-    fn active_terminal_font_size_px(&self) -> f32 {
-        f32::from(clamp_terminal_font_size_px(
-            self.app_settings.terminal_font_size_px,
-        ))
-    }
-
-    /// Returns the active proportional terminal row line height in logical pixels.
+    /// Returns the active terminal row line height in logical pixels derived from `font_size_px` and `line_height_percent`.
     fn active_terminal_line_height_px(&self) -> f32 {
-        terminal_line_height_for_font_size(self.active_terminal_font_size_px())
+        self.app_settings.terminal.effective_line_height_px()
     }
 
-    /// Sets the terminal monospace font size (clamped `9..=28 px`), clears shaped-row caches,
-    /// immediately resizes PTY/tmux viewports when window geometry is available, persists `settings.json`,
-    /// and notifies observers including `SettingsWindow`.
+    /// Builds the live per-frame `TerminalRenderConfig` reflecting `app_settings.terminal` and blink phase.
+    fn active_terminal_render_config(&self) -> TerminalRenderConfig {
+        TerminalRenderConfig::from_terminal_settings(
+            &self.app_settings.terminal,
+            self.cursor_blink_visible,
+        )
+    }
+
+    /// Pushes the resolved `TerminalVtConfig` and `macos_option_as_alt` live into every active terminal backend.
+    fn sync_terminal_vt_config(&mut self) {
+        let vt_config = self.app_settings.terminal.to_vt_config(&self.theme_colors);
+        self.runtime.apply_terminal_config(vt_config);
+        self.runtime
+            .set_option_as_alt(self.app_settings.terminal.macos_option_as_alt);
+    }
+
+    /// Finalizes any `app_settings.terminal` mutation with live VT sync, cache invalidation, PTY resize, timer sync, and persistence.
+    fn finish_terminal_settings_change(
+        &mut self,
+        before: &TerminalSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let after = &self.app_settings.terminal;
+        let layout_changed = before.font_family != after.font_family
+            || before.font_size_px != after.font_size_px
+            || before.line_height_percent != after.line_height_percent
+            || before.padding_x_px != after.padding_x_px
+            || before.padding_y_px != after.padding_y_px;
+        let font_metrics_changed =
+            before.font_family != after.font_family || before.font_size_px != after.font_size_px;
+
+        self.sync_terminal_vt_config();
+        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+        self.cached_snapshot = None;
+        self.snapshot_dirty = true;
+
+        if font_metrics_changed {
+            self.cached_cell_width = None;
+        }
+        if layout_changed {
+            self.terminal_selection.clear();
+            self.terminal_selection.dismiss_context_menu();
+            self.scroll_pixel_remainder = 0.0;
+            if let Some(bounds) = self.terminal_selection.canvas_bounds()
+                && let Some((_, _, _, cached_width)) = self.cached_cell_width
+            {
+                let _ = self.resize_and_snapshot(bounds, f32::from(cached_width), cx);
+            }
+        }
+        if !self.app_settings.terminal.mouse_hide_while_typing {
+            self.mouse_hidden_while_typing = false;
+        }
+        let now_ms = self.elapsed_ms();
+        self.reset_cursor_blink_solid(now_ms);
+        self.reschedule_deadline_timer(cx);
+        self.persist_settings_now();
+        cx.notify();
+    }
+
+    /// Applies a partial `TerminalSettingsUpdate` live across VT backends, renderer caches, input handlers, and `settings.json`.
+    pub(crate) fn apply_terminal_settings_update(
+        &mut self,
+        update: TerminalSettingsUpdate,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if let Some(ref raw_family) = update.font_family {
+            let _ = validate_font_family(raw_family).map_err(|err| err.to_string())?;
+        }
+        let before = self.app_settings.terminal.clone();
+        self.app_settings.terminal.apply_update(&update);
+        self.app_settings.terminal = self.app_settings.terminal.sanitized();
+        self.app_settings.terminal_font_size_px = self.app_settings.terminal.font_size_px;
+        self.finish_terminal_settings_change(&before, cx);
+        Ok(())
+    }
+
+    /// Resets every terminal typography, color, cursor, padding, scrollback, and input preference back to defaults live.
+    #[allow(dead_code)]
+    pub(crate) fn reset_terminal_settings(&mut self, cx: &mut Context<Self>) {
+        let before = self.app_settings.terminal.clone();
+        self.app_settings.terminal = TerminalSettings::default();
+        self.app_settings.terminal_font_size_px = self.app_settings.terminal.font_size_px;
+        self.finish_terminal_settings_change(&before, cx);
+    }
+
+    /// Applies a pre-parsed Ghostty `TerminalSettingsUpdate` live across the cockpit.
+    #[allow(dead_code)]
+    pub(crate) fn import_ghostty_config_from_update(
+        &mut self,
+        update: TerminalSettingsUpdate,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.apply_terminal_settings_update(update, cx)
+    }
+
+    /// Loads a Ghostty configuration file from `path` (or the first existing standard macOS path) and applies it live.
+    #[allow(dead_code)]
+    pub(crate) fn import_ghostty_config(
+        &mut self,
+        path: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> Result<GhosttyImportReport, String> {
+        let resolved_path = match path {
+            Some(explicit) => explicit.to_path_buf(),
+            None => {
+                let home = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .ok_or_else(|| "HOME is not set; pass an explicit Ghostty config path".to_string())?;
+                default_ghostty_config_paths(&home)
+                    .into_iter()
+                    .find(|candidate| candidate.exists())
+                    .ok_or_else(|| {
+                        "no Ghostty config found in ~/.config/ghostty/config or ~/Library/Application Support/com.mitchellh.ghostty/config".to_string()
+                    })?
+            }
+        };
+        let (update, report) =
+            load_ghostty_config_file(&resolved_path).map_err(|err| err.to_string())?;
+        self.apply_terminal_settings_update(update, cx)?;
+        Ok(report)
+    }
+
+    /// Sets the terminal monospace font size (clamped `9..=28 px`), mirrors `app_settings.terminal.font_size_px`,
+    /// clears shaped-row caches, immediately resizes PTY/tmux viewports when window geometry is available,
+    /// persists `settings.json`, and notifies observers including `SettingsWindow`.
     pub(crate) fn set_terminal_font_size_px(
         &mut self,
         next_px: u8,
@@ -6400,11 +6615,15 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let clamped = clamp_terminal_font_size_px(next_px);
-        let current = clamp_terminal_font_size_px(self.app_settings.terminal_font_size_px);
-        if clamped == current && self.app_settings.terminal_font_size_px == clamped {
+        let current = clamp_terminal_font_size_px(self.app_settings.terminal.font_size_px);
+        if clamped == current
+            && self.app_settings.terminal_font_size_px == clamped
+            && self.app_settings.terminal.font_size_px == clamped
+        {
             return;
         }
         self.app_settings.terminal_font_size_px = clamped;
+        self.app_settings.terminal.font_size_px = clamped;
         self.cached_cell_width = None;
         *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
         self.terminal_selection.clear();
@@ -6827,6 +7046,9 @@ impl CockpitShell {
             }
             self.app_settings.attention_color = target_attention;
             self.theme_colors = next_colors;
+            self.sync_terminal_vt_config();
+            self.cached_snapshot = None;
+            self.snapshot_dirty = true;
             *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
             if attention_changed {
                 self.persist_settings_now();
@@ -6853,6 +7075,9 @@ impl CockpitShell {
                     next_colors = next_colors.with_overrides(ov);
                 }
                 self.theme_colors = next_colors;
+                self.sync_terminal_vt_config();
+                self.cached_snapshot = None;
+                self.snapshot_dirty = true;
                 *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
                 self.persist_asset_selections_now();
                 cx.notify();
@@ -6864,6 +7089,9 @@ impl CockpitShell {
         self.theme_colors = transition.colors;
         self.app_settings.theme_preset = transition.preset;
         self.app_settings.attention_color = transition.attention_color;
+        self.sync_terminal_vt_config();
+        self.cached_snapshot = None;
+        self.snapshot_dirty = true;
         *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
         if transition.settings_changed {
             self.persist_settings_now();
@@ -6889,6 +7117,9 @@ impl CockpitShell {
         }
         self.custom_palette_id = Some(palette_id.to_string());
         self.theme_colors = next_colors;
+        self.sync_terminal_vt_config();
+        self.cached_snapshot = None;
+        self.snapshot_dirty = true;
         *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
         self.persist_asset_selections_now();
         cx.notify();
@@ -10611,19 +10842,21 @@ impl CockpitShell {
         true
     }
 
-    /// Returns the cached monospace cell advance width, re-measuring via CoreText only on scale-factor or font-size changes.
+    /// Returns the cached monospace cell advance width, re-measuring via CoreText only on scale-factor, font-size, or font-family changes.
     fn cached_or_measure_cell_width(&mut self, window: &mut Window) -> Pixels {
         let scale_bits = window.scale_factor().to_bits();
-        let font_size_px = self.active_terminal_font_size_px();
-        let font_bits = font_size_px.to_bits();
-        if let Some((cached_scale, cached_font, width)) = self.cached_cell_width
+        let render_config = self.active_terminal_render_config();
+        let font_bits = render_config.sanitized_font_size_px().to_bits();
+        let family_hash = render_config.font_family_hash();
+        if let Some((cached_scale, cached_font, cached_family, width)) = self.cached_cell_width
             && cached_scale == scale_bits
             && cached_font == font_bits
+            && cached_family == family_hash
         {
             return width;
         }
-        let measured = measure_cell_width(window, font_size_px);
-        self.cached_cell_width = Some((scale_bits, font_bits, measured));
+        let measured = measure_cell_width_with_config(window, &render_config);
+        self.cached_cell_width = Some((scale_bits, font_bits, family_hash, measured));
         measured
     }
 
@@ -10640,20 +10873,34 @@ impl CockpitShell {
     ) {
         let previous_error = self.last_error.clone();
         let line_height_px = self.active_terminal_line_height_px();
-        self.terminal_selection
-            .update_geometry(bounds, cell_width_px, line_height_px);
+        let padding_x_px = f32::from(clamp_terminal_padding_px(
+            self.app_settings.terminal.padding_x_px,
+        ));
+        let padding_y_px = f32::from(clamp_terminal_padding_px(
+            self.app_settings.terminal.padding_y_px,
+        ));
+        self.terminal_selection.update_geometry_with_padding(
+            bounds,
+            cell_width_px,
+            line_height_px,
+            padding_x_px,
+            padding_y_px,
+        );
         let width_px = f32::from(bounds.size.width);
         let height_px = f32::from(bounds.size.height);
         let mut needs_notify = false;
 
         // Guard against transient 0x0 or minimized bounds so live PTYs are never crushed to 1x1.
-        let min_usable = TERMINAL_PADDING_PX * 2.0 + 1.0;
-        if width_px >= min_usable && height_px >= min_usable {
-            let target_size = compute_terminal_size_from_pixels(
+        let min_usable_width = padding_x_px * 2.0 + 1.0;
+        let min_usable_height = padding_y_px * 2.0 + 1.0;
+        if width_px >= min_usable_width && height_px >= min_usable_height {
+            let target_size = compute_terminal_size_from_pixels_with_padding(
                 width_px,
                 height_px,
                 cell_width_px,
                 line_height_px,
+                padding_x_px,
+                padding_y_px,
             );
             if self.runtime.controller().sessions().is_empty() {
                 self.cached_snapshot = None;
@@ -10697,6 +10944,16 @@ impl CockpitShell {
                     self.last_error = Some(err.to_string());
                     self.cached_snapshot = None;
                 }
+            }
+            if self.should_blink_cursor() {
+                if self.cursor_blink_next_toggle_ms.is_none() {
+                    self.cursor_blink_next_toggle_ms =
+                        Some(self.elapsed_ms().saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
+                    self.reschedule_deadline_timer_if_sooner(cx);
+                }
+            } else {
+                self.cursor_blink_next_toggle_ms = None;
+                self.cursor_blink_visible = true;
             }
         }
 
@@ -11219,6 +11476,10 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mouse_hidden_while_typing {
+            self.mouse_hidden_while_typing = false;
+            self.notify_panels(PanelDirtyMask::TERMINAL, cx);
+        }
         if self.right_drawer_resize.is_dragging() {
             self.handle_resize_drag_mouse_move(event, window, cx);
             return;
@@ -11327,12 +11588,24 @@ impl CockpitShell {
             return;
         }
 
+        let was_dragging_selection = self.terminal_selection.is_dragging();
         if let Some(target_cell) = self.terminal_selection.take_click_to_cursor_target(
             active_id,
             event.position,
             self.cached_snapshot.as_deref(),
         ) {
             self.dispatch_click_to_cursor(target_cell, ClickCursorTrigger::PlainClick, cx);
+        } else if was_dragging_selection && self.app_settings.terminal.copy_on_select {
+            self.copy_active_terminal_selection_to_clipboard(cx);
+        }
+    }
+
+    /// Copies the active terminal text selection to the macOS clipboard when non-empty.
+    fn copy_active_terminal_selection_to_clipboard(&self, cx: &mut Context<Self>) {
+        let active_id = self.runtime.controller().active_session_id();
+        let selection = self.terminal_selection.selection_for(active_id);
+        if let Some(text) = resolve_selected_copy_text(self.cached_snapshot.as_deref(), selection) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
@@ -11928,11 +12201,22 @@ impl CockpitShell {
                 let cleared_error = self.last_error.take().is_some();
                 self.snapshot_dirty = true;
                 let cleared_selection = self.terminal_selection.clear();
+                let blink_changed = self.reset_cursor_blink_solid(now_ms);
+                let cursor_hidden_changed = if self.app_settings.terminal.mouse_hide_while_typing
+                    && !self.mouse_hidden_while_typing
+                {
+                    self.mouse_hidden_while_typing = true;
+                    true
+                } else {
+                    false
+                };
                 self.sync_terminal_bridge(now_ms);
                 self.reschedule_deadline_timer_if_sooner(cx);
                 cx.stop_propagation();
                 if cleared_error || cleared_selection {
                     cx.notify();
+                } else if blink_changed || cursor_hidden_changed {
+                    self.notify_panels(PanelDirtyMask::TERMINAL, cx);
                 }
             }
             Ok(false) => {}
@@ -12128,22 +12412,28 @@ impl CockpitShell {
     /// `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen, or local viewport scrollback.
     fn handle_scroll_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
+        let scroll_multiplier = f32::from(clamp_mouse_scroll_multiplier(
+            self.app_settings.terminal.mouse_scroll_multiplier,
+        ));
         let delta_lines = match event.delta {
             ScrollDelta::Lines(point) => {
                 self.scroll_pixel_remainder = 0.0;
                 if !point.y.is_finite() {
                     return;
                 }
-                (point.y * SCROLL_LINES_MULTIPLIER).round().clamp(
+                (point.y * scroll_multiplier).round().clamp(
                     -(MAX_SCROLL_LINES_PER_EVENT as f32),
                     MAX_SCROLL_LINES_PER_EVENT as f32,
                 ) as isize
             }
             ScrollDelta::Pixels(point) => {
-                let delta_y = f32::from(point.y);
-                if !delta_y.is_finite() {
+                let raw_delta_y = f32::from(point.y);
+                if !raw_delta_y.is_finite() {
                     return;
                 }
+                let pixel_scale =
+                    scroll_multiplier / f32::from(DEFAULT_MOUSE_SCROLL_MULTIPLIER);
+                let delta_y = raw_delta_y * pixel_scale;
                 if (delta_y > 0.0 && self.scroll_pixel_remainder < 0.0)
                     || (delta_y < 0.0 && self.scroll_pixel_remainder > 0.0)
                 {
@@ -12250,7 +12540,10 @@ impl CockpitShell {
     /// Renders the center full-height raw Terminal canvas (plus top error banner, floating drop-staging overlay, or empty-state prompt).
     fn render_terminal_panel(&self, is_focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.theme_colors;
-        let selection_colors = terminal_selection_colors(colors);
+        let render_config = self.active_terminal_render_config();
+        let selection_colors = render_config.resolved_selection_colors(colors);
+        let effective_terminal_bg = self.app_settings.terminal.to_vt_config(&colors).default_bg;
+        let mouse_hidden_while_typing = self.mouse_hidden_while_typing;
         let ambient_visible = self.ambient_sliver.is_visible();
         let shell_entity = cx.entity().clone();
         let has_active_session = self.runtime.controller().active_session_id().is_some();
@@ -12265,20 +12558,13 @@ impl CockpitShell {
         let terminal_surface = canvas(
             move |bounds, window, cx| {
                 shell_entity.update(cx, |shell, cx| {
-                    let font_size_px = shell.active_terminal_font_size_px();
-                    let line_height_px = shell.active_terminal_line_height_px();
                     let cell_width = shell.cached_or_measure_cell_width(window);
                     let (session_id, snapshot, selection) =
                         shell.resize_and_snapshot(bounds, f32::from(cell_width), cx);
-                    let canvas_metrics = TerminalCanvasMetrics {
-                        font_size_px,
-                        line_height_px,
-                        cell_width,
-                    };
-                    (canvas_metrics, session_id, snapshot, selection)
+                    (cell_width, session_id, snapshot, selection)
                 })
             },
-            move |bounds, (canvas_metrics, session_id, snapshot, selection), window, cx| {
+            move |bounds, (cell_width, session_id, snapshot, selection), window, cx| {
                 if let Some(snapshot) = snapshot {
                     let mut fallback_cache = ShapedRowCache::new();
                     let mut borrowed_cache = shaped_row_cache.try_borrow_mut().ok();
@@ -12288,7 +12574,8 @@ impl CockpitShell {
                         session_id,
                         &snapshot,
                         colors,
-                        canvas_metrics,
+                        &render_config,
+                        cell_width,
                         is_focused,
                         selection.map(|active| (active, selection_colors)),
                         active_cache,
@@ -12309,9 +12596,9 @@ impl CockpitShell {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(rgb(colors.terminal_bg))
+            .bg(rgb(effective_terminal_bg))
             .border_2()
-            .border_color(rgb(colors.terminal_bg))
+            .border_color(rgb(effective_terminal_bg))
             .overflow_hidden()
             .can_drop(move |dragged, _window, _cx| {
                 has_active_session
@@ -12346,7 +12633,11 @@ impl CockpitShell {
                     .when(ambient_visible, |el| {
                         el.pt(px(AMBIENT_TERMINAL_TOP_INSET_PX))
                     })
-                    .cursor_text()
+                    .cursor(if mouse_hidden_while_typing {
+                        CursorStyle::None
+                    } else {
+                        CursorStyle::IBeam
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(Self::handle_terminal_mouse_down),
@@ -17164,6 +17455,41 @@ fn is_refresh_all_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     modifiers.platform && !modifiers.control && !modifiers.alt && key.eq_ignore_ascii_case("r")
 }
 
+/// Keeps legacy top-level `terminal_font_size_px` and nested `terminal.font_size_px` synchronized on startup.
+fn sync_app_settings_terminal_font_size(settings: &mut AppSettings) {
+    let legacy = clamp_terminal_font_size_px(settings.terminal_font_size_px);
+    let nested = clamp_terminal_font_size_px(settings.terminal.font_size_px);
+    let resolved = if nested != DEFAULT_TERMINAL_FONT_SIZE_PX {
+        nested
+    } else {
+        legacy
+    };
+    settings.terminal_font_size_px = resolved;
+    settings.terminal.font_size_px = resolved;
+}
+
+/// Pure gating helper ensuring cursor blinking arms a timer ONLY when active, focused, visible, and enabled (strictly 0 Hz idle otherwise).
+const fn should_blink_terminal_cursor(
+    window_is_active: bool,
+    terminal_is_focused: bool,
+    cursor: Option<TerminalCursor>,
+    setting_override: Option<bool>,
+) -> bool {
+    if !window_is_active || !terminal_is_focused {
+        return false;
+    }
+    let Some(cursor) = cursor else {
+        return false;
+    };
+    if !cursor.visible {
+        return false;
+    }
+    match setting_override {
+        Some(flag) => flag,
+        None => cursor.blinking,
+    }
+}
+
 /// Computes the exact earliest next wakeup deadline across Buddy animation frames, ambient bar frames, runtime silence/telemetry timers,
 /// debounced session saves, active Keep Alive probes, Tickets status/auto-refresh deadlines, active toast auto-dismiss deadlines, and the 0.5 Hz idle `UiHeartbeat` ceiling.
 #[allow(clippy::too_many_arguments)]
@@ -21828,5 +22154,62 @@ command = "true"
             None
         );
         Ok(())
+    }
+
+    #[test]
+    fn cursor_blink_gating_is_strictly_zero_hz_when_off_unfocused_inactive_or_hidden() {
+        let mut cursor = TerminalCursor::new(0, 0, true);
+        cursor.blinking = false;
+        assert!(!should_blink_terminal_cursor(true, true, Some(cursor), None));
+        assert!(!should_blink_terminal_cursor(
+            true,
+            true,
+            Some(cursor),
+            Some(false)
+        ));
+        assert!(should_blink_terminal_cursor(
+            true,
+            true,
+            Some(cursor),
+            Some(true)
+        ));
+        assert!(!should_blink_terminal_cursor(
+            false,
+            true,
+            Some(cursor),
+            Some(true)
+        ));
+        assert!(!should_blink_terminal_cursor(
+            true,
+            false,
+            Some(cursor),
+            Some(true)
+        ));
+        assert!(!should_blink_terminal_cursor(true, true, None, Some(true)));
+
+        cursor.blinking = true;
+        assert!(should_blink_terminal_cursor(true, true, Some(cursor), None));
+        assert!(!should_blink_terminal_cursor(
+            true,
+            true,
+            Some(cursor),
+            Some(false)
+        ));
+
+        cursor.visible = false;
+        assert!(!should_blink_terminal_cursor(
+            true,
+            true,
+            Some(cursor),
+            Some(true)
+        ));
+
+        let mut legacy = AppSettings {
+            terminal_font_size_px: 18,
+            ..AppSettings::default()
+        };
+        sync_app_settings_terminal_font_size(&mut legacy);
+        assert_eq!(legacy.terminal_font_size_px, 18);
+        assert_eq!(legacy.terminal.font_size_px, 18);
     }
 }

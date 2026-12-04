@@ -12,7 +12,8 @@ use ghostty_vt::mouse::{
     Position as GhosttyMousePosition,
 };
 use ghostty_vt::render::{
-    CellIteration, CellIterator, Dirty, RenderState, RowIteration, RowIterator, Snapshot,
+    CellIteration, CellIterator, CursorVisualStyle, Dirty, RenderState, RowIteration, RowIterator,
+    Snapshot,
 };
 use ghostty_vt::screen::{
     CellContentTag, CellSemanticContent as GhosttyCellSemanticContent, CellWide, GridRef,
@@ -20,19 +21,22 @@ use ghostty_vt::screen::{
 };
 use ghostty_vt::selection::{FormatOptions, Selection};
 use ghostty_vt::style::{
-    Id as GhosttyStyleId, RgbColor, Style as GhosttyStyle, StyleColor, Underline,
+    Id as GhosttyStyleId, Palette as GhosttyPalette, PaletteIndex, RgbColor, Style as GhosttyStyle,
+    StyleColor, Underline,
 };
 use ghostty_vt::terminal::{
-    ClipboardLocation, ClipboardWrite, Event as GhosttyEvent, Mode, Options, Point,
-    PointCoordinate, ScrollViewport, Terminal,
+    ClipboardLocation, ClipboardWrite, ClipboardWritePolicy as GhosttyClipboardWritePolicy,
+    ColorScheme as GhosttyColorScheme, CursorStyle as GhosttyCursorStyle, Event as GhosttyEvent,
+    Mode, Options, Point, PointCoordinate, ScrollViewport, Terminal,
 };
 use owo_mux_core::{
     ABSENT_ROW_ID, CellGlyph, CellSemanticContent, CoreError, DEFAULT_TERMINAL_BG,
     DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, JsonValue, KeyModifiers,
     MAX_OSC52_CLIPBOARD_BYTES, OscSignalScanner, TerminalBackend, TerminalCell, TerminalCellPoint,
-    TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalMouseAction, TerminalMouseButton,
-    TerminalMouseEvent, TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRowMeta,
-    TerminalScroll, TerminalSize, TerminalSnapshot, parse_json,
+    TerminalCellStyle, TerminalClipboardWritePolicy, TerminalCursor, TerminalCursorStyle,
+    TerminalEvent, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
+    TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRowMeta, TerminalScroll,
+    TerminalSize, TerminalSnapshot, TerminalVtConfig, parse_json,
 };
 
 /// Default scrollback memory cap per Session terminal (~10 MB, matching Ghostty defaults).
@@ -527,6 +531,7 @@ pub struct GhosttyTerminalBackend {
     grapheme_scratch: String,
     graphemes_need_compaction: bool,
     has_semantic_prompts: bool,
+    bold_is_bright: bool,
 }
 
 impl GhosttyTerminalBackend {
@@ -588,6 +593,7 @@ impl GhosttyTerminalBackend {
             grapheme_scratch: String::new(),
             graphemes_need_compaction: false,
             has_semantic_prompts: false,
+            bold_is_bright: false,
         })
     }
 
@@ -1042,6 +1048,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
                         row_idx,
                         cols_usize,
                         &colors.palette,
+                        self.bold_is_bright,
                         self.has_semantic_prompts,
                         bit_layout,
                         &mut self.grapheme_scratch,
@@ -1077,6 +1084,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
                         row_idx,
                         cols_usize,
                         &colors.palette,
+                        self.bold_is_bright,
                         self.has_semantic_prompts,
                         bit_layout,
                         &mut self.grapheme_scratch,
@@ -1477,6 +1485,90 @@ impl TerminalBackend for GhosttyTerminalBackend {
         }
         Ok(None)
     }
+
+    fn apply_terminal_config(&mut self, config: &TerminalVtConfig) {
+        if let Err(err) = self
+            .terminal
+            .set_default_cursor_style(Some(to_ghostty_cursor_style(config.cursor_style)))
+        {
+            eprintln!("owo-mux failed to set ghostty default cursor style: {err}");
+        }
+        if let Err(err) = self.terminal.set_default_cursor_blink(config.cursor_blink) {
+            eprintln!("owo-mux failed to set ghostty default cursor blink: {err}");
+        }
+
+        let mut palette = GhosttyPalette::default();
+        for (idx, &rgb) in config.ansi_palette.iter().enumerate() {
+            if let Ok(slot) = u8::try_from(idx) {
+                palette.set(
+                    PaletteIndex(slot),
+                    to_ghostty_rgb(TerminalRgb::from_u32(rgb)),
+                );
+            }
+        }
+        if let Err(err) = self.terminal.set_default_color_palette(Some(palette)) {
+            eprintln!("owo-mux failed to set ghostty default color palette: {err}");
+        }
+        if let Err(err) = self
+            .terminal
+            .set_default_fg_color(Some(to_ghostty_rgb(TerminalRgb::from_u32(config.default_fg))))
+        {
+            eprintln!("owo-mux failed to set ghostty default fg color: {err}");
+        }
+        if let Err(err) = self
+            .terminal
+            .set_default_bg_color(Some(to_ghostty_rgb(TerminalRgb::from_u32(config.default_bg))))
+        {
+            eprintln!("owo-mux failed to set ghostty default bg color: {err}");
+        }
+        if let Err(err) = self.terminal.set_default_cursor_color(
+            config
+                .cursor_color
+                .map(|rgb| to_ghostty_rgb(TerminalRgb::from_u32(rgb))),
+        ) {
+            eprintln!("owo-mux failed to set ghostty default cursor color: {err}");
+        }
+        if let Err(err) = self
+            .terminal
+            .set_scrollback_max_bytes(Some(config.scrollback_limit_bytes))
+        {
+            eprintln!("owo-mux failed to set ghostty scrollback limit: {err}");
+        }
+        self.terminal
+            .set_clipboard_write_policy(to_ghostty_clipboard_write_policy(
+                config.clipboard_write_policy,
+            ));
+        self.terminal.set_color_scheme(Some(if config.is_light {
+            GhosttyColorScheme::Light
+        } else {
+            GhosttyColorScheme::Dark
+        }));
+
+        self.bold_is_bright = config.bold_is_bright;
+        self.backing_snapshot = None;
+        self.row_fingerprints.clear();
+        self.graphemes_need_compaction = false;
+    }
+}
+
+/// Maps core `TerminalCursorStyle` onto `ghostty_vt::terminal::CursorStyle`.
+const fn to_ghostty_cursor_style(style: TerminalCursorStyle) -> GhosttyCursorStyle {
+    match style {
+        TerminalCursorStyle::Block => GhosttyCursorStyle::Block,
+        TerminalCursorStyle::Bar => GhosttyCursorStyle::Bar,
+        TerminalCursorStyle::Underline => GhosttyCursorStyle::Underline,
+        TerminalCursorStyle::BlockHollow => GhosttyCursorStyle::BlockHollow,
+    }
+}
+
+/// Maps core `TerminalClipboardWritePolicy` onto `ghostty_vt::terminal::ClipboardWritePolicy`.
+const fn to_ghostty_clipboard_write_policy(
+    policy: TerminalClipboardWritePolicy,
+) -> GhosttyClipboardWritePolicy {
+    match policy {
+        TerminalClipboardWritePolicy::Allow => GhosttyClipboardWritePolicy::Allow,
+        TerminalClipboardWritePolicy::Deny => GhosttyClipboardWritePolicy::Deny,
+    }
 }
 
 /// Maps a core `TerminalMouseAction` to `ghostty_vt::mouse::Action`.
@@ -1555,6 +1647,7 @@ fn extract_row_into_snapshot<'r>(
     row_idx: usize,
     cols_usize: usize,
     palette_256: &[RgbColor; 256],
+    bold_is_bright: bool,
     has_semantic_prompts: bool,
     bit_layout: Option<&CellBitLayout>,
     grapheme_scratch: &mut String,
@@ -1589,6 +1682,7 @@ fn extract_row_into_snapshot<'r>(
             row_start,
             cols_usize,
             palette_256,
+            bold_is_bright,
             grapheme_scratch,
             initial_hash,
             target,
@@ -1600,6 +1694,7 @@ fn extract_row_into_snapshot<'r>(
             row_start,
             cols_usize,
             palette_256,
+            bold_is_bright,
             has_semantic_prompts,
             grapheme_scratch,
             initial_hash,
@@ -1670,6 +1765,7 @@ fn extract_row_cells_raw<'r>(
     row_start: usize,
     cols_usize: usize,
     palette_256: &[RgbColor; 256],
+    bold_is_bright: bool,
     grapheme_scratch: &mut String,
     mut content_hash: u64,
     target: &mut TerminalSnapshot,
@@ -1750,7 +1846,7 @@ fn extract_row_cells_raw<'r>(
             let raw_style = iter
                 .style()
                 .map_err(|err| CoreError::backend("ghostty cell style", err.to_string()))?;
-            let resolved_style = resolve_ghostty_style(&raw_style, palette_256);
+            let resolved_style = resolve_ghostty_style(&raw_style, palette_256, bold_is_bright);
             cached_style = Some((style_id, resolved_style));
             resolved_style
         };
@@ -1791,6 +1887,7 @@ fn extract_row_cells_fallback(
     row_start: usize,
     cols_usize: usize,
     palette_256: &[RgbColor; 256],
+    bold_is_bright: bool,
     has_semantic_prompts: bool,
     grapheme_scratch: &mut String,
     mut content_hash: u64,
@@ -1876,7 +1973,7 @@ fn extract_row_cells_fallback(
                     let raw_style = cell
                         .style()
                         .map_err(|err| CoreError::backend("ghostty cell style", err.to_string()))?;
-                    resolve_ghostty_style(&raw_style, palette_256)
+                    resolve_ghostty_style(&raw_style, palette_256, bold_is_bright)
                 } else {
                     TerminalCellStyle::default()
                 };
@@ -1914,11 +2011,32 @@ fn extract_row_cells_fallback(
     })
 }
 
-/// Converts a `ghostty_vt::render::Cursor` into a core `TerminalCursor`.
+/// Converts a `ghostty_vt::render::Cursor` into a core `TerminalCursor`, preserving visual style, blink state, and wide-tail placement.
 const fn cursor_from_ghostty(cursor: ghostty_vt::render::Cursor) -> TerminalCursor {
+    let style = match cursor.visual_style {
+        CursorVisualStyle::Block => TerminalCursorStyle::Block,
+        CursorVisualStyle::Bar => TerminalCursorStyle::Bar,
+        CursorVisualStyle::Underline => TerminalCursorStyle::Underline,
+        CursorVisualStyle::BlockHollow => TerminalCursorStyle::BlockHollow,
+        _ => TerminalCursorStyle::Block,
+    };
     match cursor.viewport {
-        Some(viewport) => TerminalCursor::new(viewport.x, viewport.y, cursor.visible),
-        None => TerminalCursor::hidden(),
+        Some(viewport) => TerminalCursor {
+            col: viewport.x,
+            row: viewport.y,
+            visible: cursor.visible,
+            style,
+            blinking: cursor.blinking,
+            at_wide_tail: viewport.at_wide_tail,
+        },
+        None => TerminalCursor {
+            col: 0,
+            row: 0,
+            visible: false,
+            style,
+            blinking: cursor.blinking,
+            at_wide_tail: false,
+        },
     }
 }
 
@@ -1951,10 +2069,22 @@ const fn semantic_content_from_ghostty(
     }
 }
 
-/// Resolves a `ghostty_vt::style::Style` against the active 256-color palette without per-cell color FFI calls.
-fn resolve_ghostty_style(style: &GhosttyStyle, palette: &[RgbColor; 256]) -> TerminalCellStyle {
+/// Resolves a `ghostty_vt::style::Style` against the active 256-color palette, optionally promoting bold ANSI `0..=7` foregrounds to `8..=15`.
+fn resolve_ghostty_style(
+    style: &GhosttyStyle,
+    palette: &[RgbColor; 256],
+    bold_is_bright: bool,
+) -> TerminalCellStyle {
+    let fg_color = if bold_is_bright && style.bold {
+        match style.fg_color {
+            StyleColor::Palette(idx) if idx.0 < 8 => StyleColor::Palette(PaletteIndex(idx.0 + 8)),
+            other => other,
+        }
+    } else {
+        style.fg_color
+    };
     TerminalCellStyle {
-        fg: resolve_style_color(style.fg_color, palette),
+        fg: resolve_style_color(fg_color, palette),
         bg: resolve_style_color(style.bg_color, palette),
         bold: style.bold,
         italic: style.italic,
@@ -2307,6 +2437,7 @@ mod tests {
                 row_idx,
                 usize::from(cols),
                 &colors.palette,
+                backend.bold_is_bright,
                 backend.has_semantic_prompts,
                 None,
                 &mut grapheme_scratch,
@@ -2896,6 +3027,182 @@ mod tests {
                 .any(|line| line.contains("history-line-00")),
             "alternate screen must not leak primary scrollback: {alt_lines:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ghostty_apply_terminal_config_updates_palette_bold_is_bright_cursor_policy_scheme_and_scrollback()
+    -> Result<(), CoreError> {
+        use owo_mux_core::{TerminalPalettePreset, TerminalSettings, ThemeColors};
+
+        let size = TerminalSize::new(32, 6, 8, 16)?;
+        let mut backend = GhosttyTerminalBackend::new(size)?;
+
+        backend.feed_bytes(
+            b"\x1b[1;31mB\x1b[0m\x1b[31mN\x1b[0m\x1b[1;38;2;12;34;56mR\x1b[0m",
+        )?;
+        let before = backend.snapshot_shared()?;
+        let default_bold_fg = before.cell(0, 0).and_then(|cell| cell.style.fg);
+        let default_normal_fg = before.cell(0, 1).and_then(|cell| cell.style.fg);
+        let truecolor_before = before.cell(0, 2).and_then(|cell| cell.style.fg);
+        assert_eq!(default_bold_fg, default_normal_fg);
+        assert_eq!(
+            truecolor_before,
+            Some(TerminalRgb {
+                r: 12,
+                g: 34,
+                b: 56,
+            })
+        );
+        drop(before);
+
+        let mut settings = TerminalSettings {
+            ansi_palette_preset: TerminalPalettePreset::CatppuccinMocha,
+            bold_is_bright: true,
+            cursor_style: TerminalCursorStyle::Bar,
+            cursor_blink: Some(true),
+            clipboard_write_policy: TerminalClipboardWritePolicy::Deny,
+            scrollback_limit_bytes: 0,
+            ..TerminalSettings::default()
+        };
+        settings.ansi_palette_overrides[1] = Some(0xAA1122);
+        settings.ansi_palette_overrides[9] = Some(0xFF5566);
+        let mocha_vt = settings.to_vt_config(&ThemeColors::default());
+        backend.apply_terminal_config(&mocha_vt);
+
+        let after = backend.snapshot_shared()?;
+        assert_eq!(after.palette.default_bg, TerminalRgb::from_u32(mocha_vt.default_bg));
+        assert_eq!(after.palette.default_fg, TerminalRgb::from_u32(mocha_vt.default_fg));
+        assert_eq!(
+            after.palette.cursor,
+            mocha_vt.cursor_color.map(TerminalRgb::from_u32)
+        );
+        assert_eq!(
+            after.cell(0, 0).and_then(|cell| cell.style.fg),
+            Some(TerminalRgb::from_u32(0xFF5566)),
+            "bold_is_bright must promote bold ANSI 1 to bright ANSI 9"
+        );
+        assert_eq!(
+            after.cell(0, 1).and_then(|cell| cell.style.fg),
+            Some(TerminalRgb::from_u32(0xAA1122)),
+            "normal ANSI 1 must stay unpromoted"
+        );
+        assert_eq!(
+            after.cell(0, 2).and_then(|cell| cell.style.fg),
+            Some(TerminalRgb {
+                r: 12,
+                g: 34,
+                b: 56,
+            }),
+            "bold_is_bright must never corrupt truecolor RGB"
+        );
+        let fallback_after = extract_full_snapshot_fallback(&backend)?;
+        assert_eq!(after.cells, fallback_after.cells);
+        assert_eq!(
+            after.cursor.style,
+            TerminalCursorStyle::Bar,
+            "set_default_cursor_style must update live cursor visual style immediately"
+        );
+        assert!(
+            after.cursor.blinking,
+            "set_default_cursor_blink(Some(true)) must update live cursor blinking immediately"
+        );
+        drop(after);
+
+        backend.feed_bytes(b"\x1b[2 q")?;
+        let decscusr_block = backend.snapshot_shared()?;
+        assert_eq!(decscusr_block.cursor.style, TerminalCursorStyle::Block);
+        assert!(!decscusr_block.cursor.blinking);
+        drop(decscusr_block);
+
+        backend.feed_bytes(b"\x1b[0 q")?;
+        let decscusr_reset = backend.snapshot_shared()?;
+        assert_eq!(decscusr_reset.cursor.style, TerminalCursorStyle::Bar);
+        assert!(decscusr_reset.cursor.blinking);
+        drop(decscusr_reset);
+
+        backend.feed_bytes(b"\x1b[4 q")?;
+        let decscusr_underline = backend.snapshot_shared()?;
+        assert_eq!(
+            decscusr_underline.cursor.style,
+            TerminalCursorStyle::Underline
+        );
+        assert!(!decscusr_underline.cursor.blinking);
+        drop(decscusr_underline);
+
+        backend.feed_bytes("\x1b[2J\x1b[H漢\x1b[1;2H".as_bytes())?;
+        let wide_tail_snap = backend.snapshot_shared()?;
+        assert_eq!(wide_tail_snap.cursor.col, 1);
+        assert!(
+            wide_tail_snap.cursor.at_wide_tail,
+            "cursor positioned on second column of wide glyph must set at_wide_tail"
+        );
+        drop(wide_tail_snap);
+
+        let _ = backend.drain_events();
+        backend.feed_bytes(b"\x1b]52;c;aGVsbG8=\x07")?;
+        let denied_events = backend.drain_events();
+        assert!(
+            !denied_events
+                .iter()
+                .any(|event| matches!(event, TerminalEvent::ClipboardWrite(_))),
+            "ClipboardWritePolicy::Deny must block OSC 52 events: {denied_events:?}"
+        );
+
+        let mut light_settings = TerminalSettings {
+            ansi_palette_preset: TerminalPalettePreset::SolarizedLight,
+            clipboard_write_policy: TerminalClipboardWritePolicy::Allow,
+            ..TerminalSettings::default()
+        };
+        light_settings.scrollback_limit_bytes = 0;
+        let light_vt = light_settings.to_vt_config(&ThemeColors::default());
+        assert!(light_vt.is_light);
+        backend.apply_terminal_config(&light_vt);
+        let _ = backend.drain_events();
+        backend.feed_bytes(b"\x1b[?996n\x1b]52;c;aGVsbG8=\x07")?;
+        let light_events = backend.drain_events();
+        assert!(
+            light_events
+                .iter()
+                .any(|event| matches!(event, TerminalEvent::PtyWrite(bytes) if bytes == b"\x1b[?997;2n")),
+            "light color scheme must answer CSI ? 996 n with light report: {light_events:?}"
+        );
+        assert!(
+            light_events
+                .iter()
+                .any(|event| matches!(event, TerminalEvent::ClipboardWrite(text) if text == "hello")),
+            "ClipboardWritePolicy::Allow must emit OSC 52 clipboard text: {light_events:?}"
+        );
+
+        let dark_vt = TerminalSettings {
+            ansi_palette_preset: TerminalPalettePreset::TokyoNight,
+            scrollback_limit_bytes: 0,
+            ..TerminalSettings::default()
+        }
+        .to_vt_config(&ThemeColors::default());
+        backend.apply_terminal_config(&dark_vt);
+        let _ = backend.drain_events();
+        backend.feed_bytes(b"\x1b[?996n")?;
+        let dark_events = backend.drain_events();
+        assert!(
+            dark_events
+                .iter()
+                .any(|event| matches!(event, TerminalEvent::PtyWrite(bytes) if bytes == b"\x1b[?997;1n")),
+            "dark color scheme must answer CSI ? 996 n with dark report: {dark_events:?}"
+        );
+
+        for idx in 0..30 {
+            backend.feed_bytes(format!("line-{idx}\r\n").as_bytes())?;
+        }
+        let scrollback_rows = backend
+            .terminal
+            .scrollback_rows()
+            .map_err(|err| CoreError::backend("ghostty test scrollback_rows", err.to_string()))?;
+        assert_eq!(
+            scrollback_rows, 0,
+            "scrollback_limit_bytes = 0 must keep zero scrollback rows"
+        );
+
         Ok(())
     }
 }

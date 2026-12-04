@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ContentMask, Font, FontFeatures, FontId, FontStyle, FontWeight, GlyphId, Hsla,
@@ -8,11 +9,13 @@ use gpui::{
 };
 use owo_mux_core::{
     ABSENT_ROW_ID, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG,
-    DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TERMINAL_LINE_HEIGHT_PX, SessionId, SmartCopyTarget,
-    TerminalCell, TerminalCellPoint, TerminalCellStyle, TerminalGridGeometry, TerminalMouseButton,
-    TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRowMeta, TerminalSelection,
-    TerminalSelectionMode, TerminalSize, TerminalSnapshot, ThemeColors, extract_selected_text,
-    hit_test_terminal_cell, is_safe_openable_url, resolve_smart_copy_target,
+    DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TERMINAL_LINE_HEIGHT_PX, MAX_TERMINAL_PADDING_PX,
+    SessionId, SmartCopyTarget, TerminalCell, TerminalCellPoint, TerminalCellStyle,
+    TerminalCursorStyle, TerminalGridGeometry, TerminalMouseButton, TerminalMouseSurface,
+    TerminalPalette, TerminalPalettePreset, TerminalRgb, TerminalRowMeta, TerminalSelection,
+    TerminalSelectionMode, TerminalSettings, TerminalSize, TerminalSnapshot, ThemeColors,
+    extract_selected_text, hit_test_terminal_cell, is_safe_openable_url,
+    resolve_smart_copy_target,
 };
 
 use crate::theme::{
@@ -20,7 +23,8 @@ use crate::theme::{
     TERMINAL_CONTEXT_MENU_ROW_HEIGHT_PX, TERMINAL_CONTEXT_MENU_SEPARATOR_HEIGHT_PX,
     TERMINAL_CONTEXT_MENU_VERTICAL_PADDING_PX, TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX,
     TerminalSelectionColors, WCAG_LUMINANCE_OFFSET, contrasting_foreground_for_bg, is_light_rgb,
-    linear_to_srgb_channel, relative_luminance, rgb_from_u32, srgb_channel_to_linear,
+    linear_to_srgb_channel, linear_to_srgb_channel_ceil, relative_luminance, rgb_from_u32,
+    srgb_channel_to_linear, terminal_selection_colors_with_overrides, wcag_contrast_ratio,
 };
 
 /// Default monospace font family on macOS for terminal cells.
@@ -47,6 +51,30 @@ const MAX_CELL_DIMENSION_PX: f32 = 256.0;
 const MAX_MOUSE_SURFACE_DIMENSION_PX: f32 = 65_535.0;
 /// Alpha opacity of the focused block cursor so the character underneath stays legible.
 const FOCUSED_CURSOR_OPACITY: f32 = 0.65;
+/// Minimum allowed focused cursor opacity (`10%`).
+const MIN_CURSOR_OPACITY: f32 = 0.1;
+/// Maximum allowed focused cursor opacity (`100%`).
+const MAX_CURSOR_OPACITY: f32 = 1.0;
+/// Opacity threshold at or above which a `Block` cursor is treated as opaque and repaints the covered cell glyph.
+const OPAQUE_CURSOR_OPACITY_THRESHOLD: f32 = 0.99;
+/// Logical width in pixels of the vertical `Bar` cursor.
+const CURSOR_BAR_WIDTH_PX: f32 = 2.0;
+/// Logical height in pixels of the horizontal `Underline` cursor.
+const CURSOR_UNDERLINE_HEIGHT_PX: f32 = 2.0;
+/// Maximum WCAG 2.1 contrast ratio ceiling (pure black against pure white).
+const MAX_WCAG_CONTRAST_RATIO: f64 = 21.0;
+/// FNV-1a 64-bit offset basis for fast stack-only font-configuration cache fingerprints.
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64-bit prime multiplier.
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// Pure black RGB constant returned when maximum contrast tightening bottoms out on light backgrounds.
+const PURE_BLACK_RGB: TerminalRgb = TerminalRgb { r: 0, g: 0, b: 0 };
+/// Pure white RGB constant returned when maximum contrast lightening tops out on dark backgrounds.
+const PURE_WHITE_RGB: TerminalRgb = TerminalRgb {
+    r: 0xFF,
+    g: 0xFF,
+    b: 0xFF,
+};
 /// Underline stroke thickness in logical pixels.
 const UNDERLINE_THICKNESS_PX: f32 = 1.0;
 /// Maximum cached shaped terminal rows retained across frames and Session switches (~8x a 65-row 4K viewport).
@@ -76,6 +104,247 @@ const MIN_INTERNAL_BLANK_GAP_TO_SPLIT: usize = 2;
 const LIGHT_SURFACE_MIN_CONTRAST_RATIO: f64 = 4.5;
 /// Maximum channel spread (`max - min`) treating an ANSI foreground as achromatic white/gray for clean lightness inversion on light surfaces.
 const ACHROMATIC_CHROMA_THRESHOLD: u8 = 24;
+
+/// Complete per-frame terminal typography, padding, cursor, contrast, and color-override configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalRenderConfig {
+    /// Monospace font family name (default `"Menlo"`).
+    pub font_family: SharedString,
+    /// Active terminal font size in logical pixels.
+    pub font_size_px: f32,
+    /// Active terminal row line height in logical pixels.
+    pub line_height_px: f32,
+    /// Enables programming font ligatures (bypasses `AsciiGlyphTable` when `true`).
+    pub font_ligatures: bool,
+    /// Explicit OpenType feature overrides (`(tag, value)`), bypassing `AsciiGlyphTable` when non-empty.
+    pub font_features: Vec<(String, u32)>,
+    /// Horizontal inner terminal canvas padding in logical pixels (`0.0..=48.0`, default `10.0`).
+    pub padding_x_px: f32,
+    /// Vertical inner terminal canvas padding in logical pixels (`0.0..=48.0`, default `10.0`).
+    pub padding_y_px: f32,
+    /// Default cursor shape configured by user settings (pushed live into the VT engine).
+    #[allow(dead_code)]
+    pub cursor_style: TerminalCursorStyle,
+    /// Focused cursor fill opacity in `0.1..=1.0` (default `0.65`).
+    pub cursor_opacity: f32,
+    /// Optional explicit cursor color override.
+    pub cursor_color: Option<TerminalRgb>,
+    /// Optional explicit glyph color rendered on top of an opaque `Block` cursor.
+    pub cursor_text_color: Option<TerminalRgb>,
+    /// Active cursor blink visibility phase (`true` = drawn, `false` = hidden during blink-off half-period).
+    pub cursor_blink_visible: bool,
+    /// Minimum WCAG 2.1 contrast ratio (`1.0..=21.0`; `<= 1.0` keeps default light-surface `4.5:1` readability).
+    pub minimum_contrast: f64,
+    /// Optional explicit terminal canvas background color override.
+    pub background_override: Option<TerminalRgb>,
+    /// Optional explicit default terminal foreground color override.
+    pub foreground_override: Option<TerminalRgb>,
+    /// Optional explicit selection highlight background override.
+    pub selection_bg_override: Option<TerminalRgb>,
+    /// Optional explicit selection highlight foreground override.
+    pub selection_fg_override: Option<TerminalRgb>,
+}
+
+impl Default for TerminalRenderConfig {
+    fn default() -> Self {
+        Self {
+            font_family: SharedString::from(TERMINAL_FONT_FAMILY),
+            font_size_px: TERMINAL_FONT_SIZE_PX,
+            line_height_px: TERMINAL_LINE_HEIGHT_PX,
+            font_ligatures: false,
+            font_features: Vec::new(),
+            padding_x_px: TERMINAL_PADDING_PX,
+            padding_y_px: TERMINAL_PADDING_PX,
+            cursor_style: TerminalCursorStyle::Block,
+            cursor_opacity: FOCUSED_CURSOR_OPACITY,
+            cursor_color: None,
+            cursor_text_color: None,
+            cursor_blink_visible: true,
+            minimum_contrast: 1.0,
+            background_override: None,
+            foreground_override: None,
+            selection_bg_override: None,
+            selection_fg_override: None,
+        }
+    }
+}
+
+impl TerminalRenderConfig {
+    /// Projects persisted `TerminalSettings` and active blink visibility into a per-frame `TerminalRenderConfig`.
+    pub fn from_terminal_settings(settings: &TerminalSettings, cursor_blink_visible: bool) -> Self {
+        let clean = settings.sanitized();
+        let preset_spec = (clean.ansi_palette_preset != TerminalPalettePreset::ThemeDefault)
+            .then(|| clean.ansi_palette_preset.spec());
+        let selection_bg_override = clean
+            .selection_background
+            .or_else(|| preset_spec.map(|spec| spec.selection_bg))
+            .map(TerminalRgb::from_u32);
+        let selection_fg_override = clean
+            .selection_foreground
+            .or_else(|| preset_spec.and_then(|spec| spec.selection_fg))
+            .map(TerminalRgb::from_u32);
+        Self {
+            font_family: SharedString::from(clean.font_family.clone()),
+            font_size_px: f32::from(clean.font_size_px),
+            line_height_px: clean.effective_line_height_px(),
+            font_ligatures: clean.font_ligatures,
+            font_features: clean.font_features,
+            padding_x_px: f32::from(clean.padding_x_px),
+            padding_y_px: f32::from(clean.padding_y_px),
+            cursor_style: clean.cursor_style,
+            cursor_opacity: f32::from(clean.cursor_opacity_percent) / 100.0,
+            cursor_color: clean.cursor_color.map(TerminalRgb::from_u32),
+            cursor_text_color: clean.cursor_text_color.map(TerminalRgb::from_u32),
+            cursor_blink_visible,
+            minimum_contrast: f64::from(clean.minimum_contrast_tenths) / 10.0,
+            background_override: clean.background_color.map(TerminalRgb::from_u32),
+            foreground_override: clean.foreground_color.map(TerminalRgb::from_u32),
+            selection_bg_override,
+            selection_fg_override,
+        }
+    }
+
+    /// Returns `true` when ligatures or explicit OpenType features require full CoreText shaping instead of `AsciiGlyphTable`.
+    #[inline]
+    pub fn uses_custom_shaping(&self) -> bool {
+        self.font_ligatures || !self.font_features.is_empty()
+    }
+
+    /// Returns the sanitized font family name, falling back to `TERMINAL_FONT_FAMILY` when blank.
+    #[inline]
+    pub fn effective_font_family(&self) -> SharedString {
+        if self.font_family.trim().is_empty() {
+            SharedString::from(TERMINAL_FONT_FAMILY)
+        } else {
+            self.font_family.clone()
+        }
+    }
+
+    /// Returns sanitized font size in logical pixels (`>= 1.0`).
+    #[inline]
+    pub fn sanitized_font_size_px(&self) -> f32 {
+        if self.font_size_px.is_finite() && self.font_size_px >= 1.0 {
+            self.font_size_px
+        } else {
+            TERMINAL_FONT_SIZE_PX
+        }
+    }
+
+    /// Returns sanitized row line height in logical pixels (`>= 1.0`).
+    #[inline]
+    pub fn sanitized_line_height_px(&self) -> f32 {
+        if self.line_height_px.is_finite() && self.line_height_px >= 1.0 {
+            self.line_height_px
+        } else {
+            TERMINAL_LINE_HEIGHT_PX
+        }
+    }
+
+    /// Returns clamped horizontal inner padding in logical pixels (`0.0..=48.0`).
+    #[inline]
+    pub fn sanitized_padding_x_px(&self) -> f32 {
+        sanitize_padding_px(self.padding_x_px)
+    }
+
+    /// Returns clamped vertical inner padding in logical pixels (`0.0..=48.0`).
+    #[inline]
+    pub fn sanitized_padding_y_px(&self) -> f32 {
+        sanitize_padding_px(self.padding_y_px)
+    }
+
+    /// Returns clamped focused cursor opacity (`0.1..=1.0`).
+    #[inline]
+    pub fn sanitized_cursor_opacity(&self) -> f32 {
+        if self.cursor_opacity.is_finite() {
+            self.cursor_opacity
+                .clamp(MIN_CURSOR_OPACITY, MAX_CURSOR_OPACITY)
+        } else {
+            FOCUSED_CURSOR_OPACITY
+        }
+    }
+
+    /// Returns clamped WCAG 2.1 minimum contrast ratio (`1.0..=21.0`).
+    #[inline]
+    pub fn sanitized_minimum_contrast(&self) -> f64 {
+        if self.minimum_contrast.is_finite() {
+            self.minimum_contrast.clamp(1.0, MAX_WCAG_CONTRAST_RATIO)
+        } else {
+            1.0
+        }
+    }
+
+    /// Builds GPUI `FontFeatures` honoring `font_ligatures` and explicit OpenType feature overrides.
+    pub fn gpui_font_features(&self) -> FontFeatures {
+        if !self.font_ligatures && self.font_features.is_empty() {
+            return FontFeatures::disable_ligatures();
+        }
+        let mut features = Vec::with_capacity(self.font_features.len() + 2);
+        let has_tag = |target: &str| self.font_features.iter().any(|(tag, _)| tag == target);
+        let default_lig = u32::from(self.font_ligatures);
+        if !has_tag("calt") {
+            features.push(("calt".to_string(), default_lig));
+        }
+        if !has_tag("liga") {
+            features.push(("liga".to_string(), default_lig));
+        }
+        for (tag, value) in &self.font_features {
+            features.push((tag.clone(), *value));
+        }
+        FontFeatures(Arc::new(features))
+    }
+
+    /// Computes a deterministic 64-bit hash of the configured font family name.
+    #[inline]
+    pub fn font_family_hash(&self) -> u64 {
+        let family = if self.font_family.trim().is_empty() {
+            TERMINAL_FONT_FAMILY
+        } else {
+            self.font_family.as_ref()
+        };
+        fnv1a_bytes(FNV1A_OFFSET_BASIS, family.as_bytes())
+    }
+
+    /// Computes a deterministic 64-bit hash of `(font_family, font_ligatures, font_features)`.
+    #[inline]
+    pub fn font_config_hash(&self) -> u64 {
+        let mut hash = self.font_family_hash();
+        hash = fnv1a_bytes(hash, &[u8::from(self.font_ligatures)]);
+        for (tag, value) in &self.font_features {
+            hash = fnv1a_bytes(hash, tag.as_bytes());
+            hash = fnv1a_bytes(hash, &value.to_le_bytes());
+        }
+        hash
+    }
+
+    /// Resolves terminal text selection highlight colors applying any configured BG/FG overrides.
+    pub fn resolved_selection_colors(&self, theme_colors: ThemeColors) -> TerminalSelectionColors {
+        terminal_selection_colors_with_overrides(
+            theme_colors,
+            self.selection_bg_override.map(TerminalRgb::to_u32),
+            self.selection_fg_override.map(TerminalRgb::to_u32),
+        )
+    }
+}
+
+/// Folds `bytes` into a running 64-bit FNV-1a hash with zero heap allocations.
+#[inline]
+fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+/// Sanitizes a logical inner canvas padding value into `[0.0, MAX_TERMINAL_PADDING_PX]`.
+#[inline]
+fn sanitize_padding_px(raw: f32) -> f32 {
+    if raw.is_finite() && raw >= 0.0 {
+        raw.min(f32::from(MAX_TERMINAL_PADDING_PX))
+    } else {
+        TERMINAL_PADDING_PX
+    }
+}
 
 /// Resolves the effective terminal surface palette from `snapshot_palette` and the active `theme_colors` (`RULE-027`).
 ///
@@ -107,6 +376,20 @@ pub fn resolve_terminal_surface_palette(
     }
 }
 
+/// Resolves the effective terminal surface palette layering explicit `TerminalRenderConfig` color overrides.
+pub fn resolve_terminal_surface_palette_with_config(
+    snapshot_palette: TerminalPalette,
+    theme_colors: ThemeColors,
+    render_config: &TerminalRenderConfig,
+) -> TerminalPalette {
+    let base = resolve_terminal_surface_palette(snapshot_palette, theme_colors);
+    TerminalPalette {
+        default_fg: render_config.foreground_override.unwrap_or(base.default_fg),
+        default_bg: render_config.background_override.unwrap_or(base.default_bg),
+        cursor: render_config.cursor_color.or(base.cursor),
+    }
+}
+
 /// Adjusts an explicit ANSI foreground `fg` so bright dark-theme ANSI colors meet WCAG AA (`>= 4.5:1`) on light terminal surfaces.
 ///
 /// Dark surfaces return `fg` unchanged. On light surfaces (`is_light_rgb(bg)`), already-dark colors
@@ -117,34 +400,74 @@ pub fn resolve_readable_terminal_fg(
     bg: TerminalRgb,
     default_fg: TerminalRgb,
 ) -> TerminalRgb {
-    if !is_light_rgb(bg) {
+    resolve_readable_terminal_fg_with_min_contrast(fg, bg, default_fg, 1.0)
+}
+
+/// Adjusts `fg` against `bg` to satisfy `minimum_contrast` (`1.0..=21.0`) on both light and dark surfaces.
+///
+/// When `minimum_contrast <= 1.0` (or non-finite), preserves the default `4.5:1` readability adjustment on
+/// light backgrounds while returning `fg` unchanged on dark backgrounds. When `minimum_contrast > 1.0`,
+/// darkens `fg` on light backgrounds and lightens `fg` on dark backgrounds until the requested WCAG ratio
+/// is met or the pure black/white ceiling is reached.
+pub fn resolve_readable_terminal_fg_with_min_contrast(
+    fg: TerminalRgb,
+    bg: TerminalRgb,
+    default_fg: TerminalRgb,
+    minimum_contrast: f64,
+) -> TerminalRgb {
+    let explicit_min = minimum_contrast.is_finite() && minimum_contrast > 1.0;
+    let light_bg = is_light_rgb(bg);
+    if !explicit_min && !light_bg {
         return fg;
     }
+
+    let target_ratio = if explicit_min {
+        minimum_contrast.clamp(1.0, MAX_WCAG_CONTRAST_RATIO)
+    } else {
+        LIGHT_SURFACE_MIN_CONTRAST_RATIO
+    };
+
+    if explicit_min && wcag_contrast_ratio(fg, bg) >= target_ratio {
+        return fg;
+    }
+
     let bg_lum = relative_luminance(bg);
-    let max_fg_lum =
-        (bg_lum + WCAG_LUMINANCE_OFFSET) / LIGHT_SURFACE_MIN_CONTRAST_RATIO - WCAG_LUMINANCE_OFFSET;
-    if max_fg_lum <= 0.0 {
-        return default_fg;
-    }
-    let fg_lum = relative_luminance(fg);
-    if fg_lum <= max_fg_lum {
-        return fg;
-    }
-    let max_channel = fg.r.max(fg.g).max(fg.b);
-    let min_channel = fg.r.min(fg.g).min(fg.b);
-    if max_channel.saturating_sub(min_channel) < ACHROMATIC_CHROMA_THRESHOLD {
-        let inverted = TerminalRgb {
-            r: u8::MAX - fg.r,
-            g: u8::MAX - fg.g,
-            b: u8::MAX - fg.b,
+    if light_bg {
+        let max_fg_lum = (bg_lum + WCAG_LUMINANCE_OFFSET) / target_ratio - WCAG_LUMINANCE_OFFSET;
+        let dark_fallback = if explicit_min {
+            PURE_BLACK_RGB
+        } else {
+            default_fg
         };
-        let inv_lum = relative_luminance(inverted);
-        if inv_lum <= max_fg_lum {
-            return inverted;
+        if max_fg_lum <= 0.0 {
+            return dark_fallback;
         }
-        return scale_rgb_linear_to_luminance(inverted, inv_lum, max_fg_lum, default_fg);
+        let fg_lum = relative_luminance(fg);
+        if fg_lum <= max_fg_lum {
+            return fg;
+        }
+        let max_channel = fg.r.max(fg.g).max(fg.b);
+        let min_channel = fg.r.min(fg.g).min(fg.b);
+        if max_channel.saturating_sub(min_channel) < ACHROMATIC_CHROMA_THRESHOLD {
+            let inverted = TerminalRgb {
+                r: u8::MAX - fg.r,
+                g: u8::MAX - fg.g,
+                b: u8::MAX - fg.b,
+            };
+            let inv_lum = relative_luminance(inverted);
+            if inv_lum <= max_fg_lum {
+                return inverted;
+            }
+            return scale_rgb_linear_to_luminance(inverted, inv_lum, max_fg_lum, dark_fallback);
+        }
+        return scale_rgb_linear_to_luminance(fg, fg_lum, max_fg_lum, dark_fallback);
     }
-    scale_rgb_linear_to_luminance(fg, fg_lum, max_fg_lum, default_fg)
+
+    let min_fg_lum = target_ratio * (bg_lum + WCAG_LUMINANCE_OFFSET) - WCAG_LUMINANCE_OFFSET;
+    if min_fg_lum >= 1.0 {
+        return PURE_WHITE_RGB;
+    }
+    lighten_rgb_linear_to_luminance(fg, min_fg_lum)
 }
 
 /// Darkens `color` proportionally in linear sRGB so its relative luminance does not exceed `target_lum` (`RULE-027`).
@@ -165,14 +488,55 @@ fn scale_rgb_linear_to_luminance(
     }
 }
 
+/// Lightens `color` in linear sRGB so its relative luminance reaches at least `target_lum`, preserving hue when possible (`RULE-027`).
+fn lighten_rgb_linear_to_luminance(color: TerminalRgb, target_lum: f64) -> TerminalRgb {
+    let clamped_target = target_lum.clamp(0.0, 1.0);
+    let lr = srgb_channel_to_linear(color.r);
+    let lg = srgb_channel_to_linear(color.g);
+    let lb = srgb_channel_to_linear(color.b);
+    let current_lum = relative_luminance(color);
+    if current_lum >= clamped_target {
+        return color;
+    }
+    if current_lum > 0.0 {
+        let scale = clamped_target / current_lum;
+        let max_chan = lr.max(lg).max(lb);
+        if max_chan * scale <= 1.0 {
+            return TerminalRgb {
+                r: linear_to_srgb_channel_ceil(lr * scale),
+                g: linear_to_srgb_channel_ceil(lg * scale),
+                b: linear_to_srgb_channel_ceil(lb * scale),
+            };
+        }
+    }
+    let denom = (1.0 - current_lum).max(f64::EPSILON);
+    let blend = ((clamped_target - current_lum) / denom).clamp(0.0, 1.0);
+    TerminalRgb {
+        r: linear_to_srgb_channel_ceil(lr + blend * (1.0 - lr)),
+        g: linear_to_srgb_channel_ceil(lg + blend * (1.0 - lg)),
+        b: linear_to_srgb_channel_ceil(lb + blend * (1.0 - lb)),
+    }
+}
+
 /// Resolves `(background_quad, foreground)` colors for one terminal cell across normal and inverse video (`RULE-027`).
 ///
 /// Guarantees readable contrast on light terminal surfaces for both normal cells and inverse-video
 /// cells (such as vim/tmux/less status bars emitting `\x1b[7;37m` or `\x1b[7;40m`).
+#[cfg(test)]
 pub fn resolve_cell_colors(
     style: TerminalCellStyle,
     palette: TerminalPalette,
 ) -> (Option<TerminalRgb>, TerminalRgb) {
+    resolve_cell_colors_with_min_contrast(style, palette, 1.0)
+}
+
+/// Resolves `(background_quad, foreground)` colors for one terminal cell while enforcing `minimum_contrast`.
+pub fn resolve_cell_colors_with_min_contrast(
+    style: TerminalCellStyle,
+    palette: TerminalPalette,
+    minimum_contrast: f64,
+) -> (Option<TerminalRgb>, TerminalRgb) {
+    let explicit_min = minimum_contrast.is_finite() && minimum_contrast > 1.0;
     if style.inverse {
         let bg = match (style.fg, style.bg) {
             (Some(explicit_fg), None) => {
@@ -181,7 +545,7 @@ pub fn resolve_cell_colors(
             (Some(explicit_fg), Some(_)) => explicit_fg,
             (None, _) => palette.default_fg,
         };
-        let fg = match (style.bg, style.fg) {
+        let base_fg = match (style.bg, style.fg) {
             (Some(explicit_bg), None) => {
                 if is_light_rgb(explicit_bg) == is_light_rgb(bg) {
                     rgb_from_u32(contrasting_foreground_for_bg(bg.to_u32()))
@@ -192,14 +556,28 @@ pub fn resolve_cell_colors(
             (Some(explicit_bg), Some(_)) => explicit_bg,
             (None, _) => palette.default_bg,
         };
+        let fg = if explicit_min {
+            resolve_readable_terminal_fg_with_min_contrast(
+                base_fg,
+                bg,
+                palette.default_bg,
+                minimum_contrast,
+            )
+        } else {
+            base_fg
+        };
         return (Some(bg), fg);
     }
 
     let bg = style.bg;
-    let fg = match (style.fg, style.bg) {
-        (Some(explicit_fg), None) => {
-            resolve_readable_terminal_fg(explicit_fg, palette.default_bg, palette.default_fg)
-        }
+    let effective_bg = bg.unwrap_or(palette.default_bg);
+    let base_fg = match (style.fg, style.bg) {
+        (Some(explicit_fg), None) => resolve_readable_terminal_fg_with_min_contrast(
+            explicit_fg,
+            palette.default_bg,
+            palette.default_fg,
+            minimum_contrast,
+        ),
         (Some(explicit_fg), Some(_)) => explicit_fg,
         (None, Some(explicit_bg)) => {
             if is_light_rgb(explicit_bg) == is_light_rgb(palette.default_fg) {
@@ -209,6 +587,16 @@ pub fn resolve_cell_colors(
             }
         }
         (None, None) => palette.default_fg,
+    };
+    let fg = if explicit_min {
+        resolve_readable_terminal_fg_with_min_contrast(
+            base_fg,
+            effective_bg,
+            palette.default_fg,
+            minimum_contrast,
+        )
+    } else {
+        base_fg
     };
     (bg, fg)
 }
@@ -399,9 +787,11 @@ struct AsciiFontStyleTable<G: Copy = GlyphId> {
     glyphs: [Option<G>; ASCII_DIRECT_GLYPH_COUNT],
 }
 
-/// L1-resident `4 x 94` printable ASCII direct-glyph table cached per `(font_size_bits, scale_factor_bits)`.
+/// L1-resident `4 x 94` printable ASCII direct-glyph table cached per `(font_family_hash, font_size_bits, scale_factor_bits)`.
 #[derive(Debug, Clone, PartialEq)]
 struct AsciiGlyphTable<G: Copy = GlyphId> {
+    /// 64-bit FNV-1a hash of the monospace font family used to build this table.
+    font_family_hash: u64,
     /// IEEE-754 bit pattern of the logical font size used to build this table.
     font_size_bits: u32,
     /// IEEE-754 bit pattern of the window display scale factor used to build this table.
@@ -430,21 +820,30 @@ impl<G: Copy> AsciiGlyphTable<G> {
 
     /// Constructs a table directly from 4 pre-built style variants for deterministic testing.
     const fn from_variants(
+        font_family_hash: u64,
         font_size_bits: u32,
         scale_factor_bits: u32,
         variants: [AsciiFontStyleTable<G>; ASCII_STYLE_VARIANT_COUNT],
     ) -> Self {
         Self {
+            font_family_hash,
             font_size_bits,
             scale_factor_bits,
             variants,
         }
     }
 
-    /// Returns `true` when this table matches the active `(font_size_bits, scale_factor_bits)`.
+    /// Returns `true` when this table matches the active `(font_family_hash, font_size_bits, scale_factor_bits)`.
     #[inline]
-    const fn matches_metrics(&self, font_size_bits: u32, scale_factor_bits: u32) -> bool {
-        self.font_size_bits == font_size_bits && self.scale_factor_bits == scale_factor_bits
+    const fn matches_metrics(
+        &self,
+        font_family_hash: u64,
+        font_size_bits: u32,
+        scale_factor_bits: u32,
+    ) -> bool {
+        self.font_family_hash == font_family_hash
+            && self.font_size_bits == font_size_bits
+            && self.scale_factor_bits == scale_factor_bits
     }
 
     /// Looks up `(font_id, glyph_id, ascent, descent)` using safe `.get()` indexing (`RULE-025`).
@@ -508,6 +907,8 @@ fn extract_ascii_glyphs_from_line<L: ShapedSegmentLine>(
 
 /// Populates a boxed L1-resident `4 x 94` `AsciiGlyphTable` using 4 `shape_line` calls on `surface`.
 fn build_ascii_glyph_table<S: TerminalPaintSurface>(
+    font_family: &SharedString,
+    font_family_hash: u64,
     font_size: Pixels,
     font_size_bits: u32,
     scale_factor_bits: u32,
@@ -515,13 +916,14 @@ fn build_ascii_glyph_table<S: TerminalPaintSurface>(
 ) -> Box<AsciiGlyphTable<<S::Line as ShapedSegmentLine>::Glyph>> {
     let probe = build_ascii_probe_string();
     let probe_len = probe.len();
+    let features = FontFeatures::disable_ligatures();
     let style_flags = [(false, false), (false, true), (true, false), (true, true)];
     let variants = std::array::from_fn(|variant_idx| {
         let (bold, italic) = style_flags
             .get(variant_idx)
             .copied()
             .unwrap_or((false, false));
-        let font = terminal_font(bold, italic);
+        let font = terminal_font_with_family(font_family, &features, bold, italic);
         let font_id = surface.resolve_font(&font);
         let run = TextRun {
             len: probe_len,
@@ -541,6 +943,7 @@ fn build_ascii_glyph_table<S: TerminalPaintSurface>(
         }
     });
     Box::new(AsciiGlyphTable::from_variants(
+        font_family_hash,
         font_size_bits,
         scale_factor_bits,
         variants,
@@ -643,6 +1046,8 @@ struct CachedBgRowSignature {
     default_fg: TerminalRgb,
     /// Terminal default background color affecting inverse light-surface contrast.
     default_bg: TerminalRgb,
+    /// IEEE-754 bit pattern of configured `minimum_contrast` affecting inverse cell backgrounds.
+    minimum_contrast_bits: u64,
 }
 
 /// Cached background spans paired with the signature they were computed for so dirty updates reuse the `Vec` in-place.
@@ -676,6 +1081,10 @@ struct ShapedRowCacheKey {
     font_size_bits: u32,
     /// IEEE-754 bit pattern of `window.scale_factor()` so Retina/non-Retina monitor moves re-shape cleanly.
     scale_factor_bits: u32,
+    /// 64-bit hash of `(font_family, font_ligatures, font_features)`.
+    font_config_hash: u64,
+    /// IEEE-754 bit pattern of configured `minimum_contrast`.
+    minimum_contrast_bits: u64,
 }
 
 impl ShapedRowCacheKey {
@@ -787,20 +1196,23 @@ impl<L: ShapedSegmentLine> ShapedRowCache<L> {
         self.ascii_table.as_deref()
     }
 
-    /// Ensures the cached `4 x 94` `AsciiGlyphTable` matches `(font_size_bits, scale_factor_bits)`, rebuilding once on mismatch.
+    /// Ensures the cached `4 x 94` `AsciiGlyphTable` matches `(font_family_hash, font_size_bits, scale_factor_bits)`, rebuilding once on mismatch.
     fn ensure_ascii_table<S: TerminalPaintSurface<Line = L>>(
         &mut self,
+        font_family: &SharedString,
+        font_family_hash: u64,
         font_size: Pixels,
         font_size_bits: u32,
         scale_factor_bits: u32,
         surface: &S,
     ) {
-        let up_to_date = self
-            .ascii_table
-            .as_deref()
-            .is_some_and(|table| table.matches_metrics(font_size_bits, scale_factor_bits));
+        let up_to_date = self.ascii_table.as_deref().is_some_and(|table| {
+            table.matches_metrics(font_family_hash, font_size_bits, scale_factor_bits)
+        });
         if !up_to_date {
             self.ascii_table = Some(build_ascii_glyph_table(
+                font_family,
+                font_family_hash,
                 font_size,
                 font_size_bits,
                 scale_factor_bits,
@@ -899,7 +1311,8 @@ fn evict_stale_map<K: Copy + Eq + Hash, V>(entries: &mut HashMap<K, (u64, V)>, c
     }
 }
 
-/// Dynamic monospace typography and cell advance metrics passed to `paint_terminal_snapshot`.
+/// Dynamic monospace typography and cell advance metrics retained for unit tests.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerminalCanvasMetrics {
     /// Active terminal font size in logical pixels.
@@ -934,12 +1347,32 @@ struct TextRunStyleKey {
     italic: bool,
 }
 
-/// Converts logical panel bounds and measured font cell geometry into a validated `TerminalSize`.
+/// Converts logical panel bounds and measured font cell geometry into a validated `TerminalSize` using default uniform padding.
+#[cfg(test)]
 pub fn compute_terminal_size_from_pixels(
     width_px: f32,
     height_px: f32,
     cell_width_px: f32,
     line_height_px: f32,
+) -> TerminalSize {
+    compute_terminal_size_from_pixels_with_padding(
+        width_px,
+        height_px,
+        cell_width_px,
+        line_height_px,
+        TERMINAL_PADDING_PX,
+        TERMINAL_PADDING_PX,
+    )
+}
+
+/// Converts logical panel bounds, measured cell geometry, and independent X/Y inner padding into a validated `TerminalSize`.
+pub fn compute_terminal_size_from_pixels_with_padding(
+    width_px: f32,
+    height_px: f32,
+    cell_width_px: f32,
+    line_height_px: f32,
+    padding_x_px: f32,
+    padding_y_px: f32,
 ) -> TerminalSize {
     let clamped_cell_width = if cell_width_px.is_finite() && cell_width_px >= 1.0 {
         cell_width_px
@@ -951,9 +1384,11 @@ pub fn compute_terminal_size_from_pixels(
     } else {
         TERMINAL_LINE_HEIGHT_PX
     };
+    let pad_x = sanitize_padding_px(padding_x_px);
+    let pad_y = sanitize_padding_px(padding_y_px);
 
-    let usable_width = (width_px - (TERMINAL_PADDING_PX * 2.0)).max(0.0);
-    let usable_height = (height_px - (TERMINAL_PADDING_PX * 2.0)).max(0.0);
+    let usable_width = (width_px - (pad_x * 2.0)).max(0.0);
+    let usable_height = (height_px - (pad_y * 2.0)).max(0.0);
 
     let cols = clamp_dimension(
         (usable_width / clamped_cell_width).floor(),
@@ -985,14 +1420,15 @@ fn clamp_dimension(raw: f32, min: u16, max: u16) -> u16 {
     raw as u16
 }
 
-/// Measures the monospace cell advance width for the terminal font at `font_size_px` on the active window.
-pub fn measure_cell_width(window: &mut Window, font_size_px: f32) -> Pixels {
-    let safe_font_size = if font_size_px.is_finite() && font_size_px >= 1.0 {
-        font_size_px
-    } else {
-        TERMINAL_FONT_SIZE_PX
-    };
-    let font = terminal_font(false, false);
+/// Measures the monospace cell advance width for `render_config`'s configured font family and size on `window`.
+pub fn measure_cell_width_with_config(
+    window: &mut Window,
+    render_config: &TerminalRenderConfig,
+) -> Pixels {
+    let safe_font_size = render_config.sanitized_font_size_px();
+    let family = render_config.effective_font_family();
+    let features = render_config.gpui_font_features();
+    let font = terminal_font_with_family(&family, &features, false, false);
     let run = TextRun {
         len: 1,
         font,
@@ -1039,6 +1475,8 @@ pub struct TerminalSelectionState {
     canvas_bounds: Option<Bounds<Pixels>>,
     cell_width_px: f32,
     line_height_px: f32,
+    padding_x_px: f32,
+    padding_y_px: f32,
     selection: Option<(SessionId, TerminalSelection)>,
     drag_anchor: Option<(SessionId, TerminalCellPoint)>,
     drag_mode: TerminalSelectionMode,
@@ -1054,6 +1492,8 @@ impl TerminalSelectionState {
             canvas_bounds: None,
             cell_width_px: initial_cell_width_px,
             line_height_px: TERMINAL_LINE_HEIGHT_PX,
+            padding_x_px: TERMINAL_PADDING_PX,
+            padding_y_px: TERMINAL_PADDING_PX,
             selection: None,
             drag_anchor: None,
             drag_mode: TerminalSelectionMode::Character,
@@ -1068,12 +1508,31 @@ impl TerminalSelectionState {
         self.canvas_bounds
     }
 
-    /// Caches the latest painted terminal canvas bounds, measured monospace cell width, and active line height.
+    /// Caches the latest painted terminal canvas bounds, measured monospace cell width, and active line height using default padding.
+    #[cfg(test)]
     pub fn update_geometry(
         &mut self,
         bounds: Bounds<Pixels>,
         cell_width_px: f32,
         line_height_px: f32,
+    ) {
+        self.update_geometry_with_padding(
+            bounds,
+            cell_width_px,
+            line_height_px,
+            TERMINAL_PADDING_PX,
+            TERMINAL_PADDING_PX,
+        );
+    }
+
+    /// Caches the latest painted terminal canvas bounds, cell metrics, and independent horizontal/vertical inner padding.
+    pub fn update_geometry_with_padding(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        cell_width_px: f32,
+        line_height_px: f32,
+        padding_x_px: f32,
+        padding_y_px: f32,
     ) {
         self.canvas_bounds = Some(bounds);
         self.cell_width_px = cell_width_px;
@@ -1082,6 +1541,8 @@ impl TerminalSelectionState {
         } else {
             TERMINAL_LINE_HEIGHT_PX
         };
+        self.padding_x_px = sanitize_padding_px(padding_x_px);
+        self.padding_y_px = sanitize_padding_px(padding_y_px);
     }
 
     /// Returns the active selection when it belongs to `active_session_id`.
@@ -1168,13 +1629,16 @@ impl TerminalSelectionState {
         } else {
             0.0
         };
-        let surface = TerminalMouseSurface::with_uniform_padding(
-            clamp_surface_pixel_u32(width_f32),
-            clamp_surface_pixel_u32(height_f32),
-            clamp_surface_pixel_u32(self.cell_width_px),
-            clamp_surface_pixel_u32(self.line_height_px),
-            TERMINAL_PADDING_PX as u32,
-        );
+        let surface = TerminalMouseSurface {
+            width_px: clamp_surface_pixel_u32(width_f32),
+            height_px: clamp_surface_pixel_u32(height_f32),
+            cell_width_px: clamp_surface_pixel_u32(self.cell_width_px),
+            cell_height_px: clamp_surface_pixel_u32(self.line_height_px),
+            padding_x_px: self.padding_x_px.round().clamp(0.0, f32::from(MAX_TERMINAL_PADDING_PX))
+                as u32,
+            padding_y_px: self.padding_y_px.round().clamp(0.0, f32::from(MAX_TERMINAL_PADDING_PX))
+                as u32,
+        };
         Some((surface, surface_x_px, surface_y_px, cell))
     }
 
@@ -1277,15 +1741,16 @@ impl TerminalSelectionState {
         hit_test_terminal_cell(
             f32::from(position.x),
             f32::from(position.y),
-            TerminalGridGeometry::with_uniform_padding(
-                f32::from(bounds.origin.x),
-                f32::from(bounds.origin.y),
-                TERMINAL_PADDING_PX,
-                self.cell_width_px,
-                self.line_height_px,
-                snapshot.cols,
-                snapshot.rows,
-            ),
+            TerminalGridGeometry {
+                bounds_origin_x: f32::from(bounds.origin.x),
+                bounds_origin_y: f32::from(bounds.origin.y),
+                padding_x_px: self.padding_x_px,
+                padding_y_px: self.padding_y_px,
+                cell_width_px: self.cell_width_px,
+                line_height_px: self.line_height_px,
+                cols: snapshot.cols,
+                rows: snapshot.rows,
+            },
         )
     }
 
@@ -1479,7 +1944,8 @@ pub fn paint_terminal_snapshot(
     session_id: Option<SessionId>,
     snapshot: &TerminalSnapshot,
     theme_colors: ThemeColors,
-    canvas_metrics: TerminalCanvasMetrics,
+    render_config: &TerminalRenderConfig,
+    cell_width: Pixels,
     is_focused: bool,
     selection: Option<(TerminalSelection, TerminalSelectionColors)>,
     shaped_cache: &mut ShapedRowCache,
@@ -1492,7 +1958,8 @@ pub fn paint_terminal_snapshot(
             session_id,
             snapshot,
             theme_colors,
-            canvas_metrics,
+            render_config,
+            cell_width,
             is_focused,
             selection,
             shaped_cache,
@@ -1503,9 +1970,11 @@ pub fn paint_terminal_snapshot(
 
 /// Per-frame immutable rendering parameters threaded through Pass 1 and Pass 2 helpers.
 #[derive(Clone, Copy)]
-struct FrameRenderContext {
+struct FrameRenderContext<'a> {
     /// Active Session ID scoping per-row cache keys.
     session_id: Option<SessionId>,
+    /// Borrowed per-frame terminal render configuration (zero allocation on hot path).
+    config: &'a TerminalRenderConfig,
     /// Right pixel edge of the terminal canvas bounds used for horizontal glyph clipping.
     bounds_right: Pixels,
     /// Measured cell advance, line height, and font size metrics for this frame.
@@ -1516,7 +1985,15 @@ struct FrameRenderContext {
     font_size_bits: u32,
     /// IEEE-754 bit pattern of `surface.scale_factor()`.
     scale_factor_bits: u32,
-    /// Effective terminal foreground/background/cursor palette after theme resolution.
+    /// 64-bit hash of `(font_family, font_ligatures, font_features)`.
+    font_config_hash: u64,
+    /// Sanitized WCAG 2.1 minimum contrast ratio (`1.0..=21.0`).
+    minimum_contrast: f64,
+    /// IEEE-754 bit pattern of `minimum_contrast`.
+    minimum_contrast_bits: u64,
+    /// `true` when ligatures or explicit OpenType features bypass `AsciiGlyphTable`.
+    uses_custom_shaping: bool,
+    /// Effective terminal foreground/background/cursor palette after theme and config resolution.
     palette: TerminalPalette,
     /// Preconverted `Hsla` for `palette.default_fg` avoiding repeated sRGB->HSLA conversion on unstyled ASCII cells.
     default_fg_hsla: Hsla,
@@ -1529,55 +2006,64 @@ pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
     session_id: Option<SessionId>,
     snapshot: &TerminalSnapshot,
     theme_colors: ThemeColors,
-    canvas_metrics: TerminalCanvasMetrics,
+    render_config: &TerminalRenderConfig,
+    cell_width: Pixels,
     is_focused: bool,
     selection: Option<(TerminalSelection, TerminalSelectionColors)>,
     shaped_cache: &mut ShapedRowCache<S::Line>,
     surface: &mut S,
 ) {
     shaped_cache.begin_frame();
-    let effective_palette = resolve_terminal_surface_palette(snapshot.palette, theme_colors);
+    let effective_palette =
+        resolve_terminal_surface_palette_with_config(snapshot.palette, theme_colors, render_config);
     let default_bg = to_hsla(effective_palette.default_bg);
     let default_fg = to_hsla(effective_palette.default_fg);
-    let cursor_color = effective_palette.cursor.map_or(default_fg, to_hsla);
+    let cursor_rgb = effective_palette
+        .cursor
+        .unwrap_or(effective_palette.default_fg);
 
-    let safe_font_size_px =
-        if canvas_metrics.font_size_px.is_finite() && canvas_metrics.font_size_px >= 1.0 {
-            canvas_metrics.font_size_px
-        } else {
-            TERMINAL_FONT_SIZE_PX
-        };
-    let safe_line_height_px =
-        if canvas_metrics.line_height_px.is_finite() && canvas_metrics.line_height_px >= 1.0 {
-            canvas_metrics.line_height_px
-        } else {
-            TERMINAL_LINE_HEIGHT_PX
-        };
+    let safe_font_size_px = render_config.sanitized_font_size_px();
+    let safe_line_height_px = render_config.sanitized_line_height_px();
+    let padding_x_px = render_config.sanitized_padding_x_px();
+    let padding_y_px = render_config.sanitized_padding_y_px();
+    let minimum_contrast = render_config.sanitized_minimum_contrast();
+    let uses_custom_shaping = render_config.uses_custom_shaping();
     let metrics = GridRenderMetrics {
-        origin_x: bounds.origin.x + px(TERMINAL_PADDING_PX),
-        cell_width: canvas_metrics.cell_width,
+        origin_x: bounds.origin.x + px(padding_x_px),
+        cell_width,
         line_height: px(safe_line_height_px),
         font_size: px(safe_font_size_px),
     };
-    let origin_y = bounds.origin.y + px(TERMINAL_PADDING_PX);
+    let origin_y = bounds.origin.y + px(padding_y_px);
     let bounds_bottom = bounds.origin.y + bounds.size.height;
     let frame = FrameRenderContext {
         session_id,
+        config: render_config,
         bounds_right: bounds.origin.x + bounds.size.width,
         metrics,
         cell_width_bits: f32::from(metrics.cell_width).to_bits(),
         font_size_bits: f32::from(metrics.font_size).to_bits(),
         scale_factor_bits: surface.scale_factor().to_bits(),
+        font_config_hash: render_config.font_config_hash(),
+        minimum_contrast,
+        minimum_contrast_bits: minimum_contrast.to_bits(),
+        uses_custom_shaping,
         palette: effective_palette,
         default_fg_hsla: default_fg,
     };
 
-    shaped_cache.ensure_ascii_table(
-        frame.metrics.font_size,
-        frame.font_size_bits,
-        frame.scale_factor_bits,
-        surface,
-    );
+    if !uses_custom_shaping {
+        let font_family = render_config.effective_font_family();
+        let font_family_hash = render_config.font_family_hash();
+        shaped_cache.ensure_ascii_table(
+            &font_family,
+            font_family_hash,
+            frame.metrics.font_size,
+            frame.font_size_bits,
+            frame.scale_factor_bits,
+            surface,
+        );
+    }
 
     // Resolve selection bounds once per frame so Word/Line boundary scans never repeat per row.
     let resolved_selection = selection.and_then(|(active, colors)| {
@@ -1635,7 +2121,8 @@ pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
                     TerminalSelection::row_col_range_for_bounds(snapshot, start, end, row_index)
                         .map(|cols| (cols, colors))
                 });
-                if let Some(ascii_table) = shaped_cache.ascii_table()
+                if !frame.uses_custom_shaping
+                    && let Some(ascii_table) = shaped_cache.ascii_table()
                     && row_is_ascii_direct_eligible(row_cells, *row_meta, ascii_table)
                 {
                     paint_ascii_direct_row(
@@ -1662,30 +2149,220 @@ pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
         });
     }
 
-    if snapshot.cursor.visible
-        && snapshot.cursor.row < snapshot.rows
-        && snapshot.cursor.col < snapshot.cols
+    paint_terminal_cursor(
+        frame,
+        snapshot,
+        origin_y,
+        cursor_rgb,
+        is_focused,
+        shaped_cache,
+        surface,
+    );
+}
+
+/// Paints the active terminal cursor across all 4 cursor shapes, honoring blink visibility, wide-cell span, opacity, and opaque block text repainting.
+fn paint_terminal_cursor<S: TerminalPaintSurface>(
+    frame: FrameRenderContext<'_>,
+    snapshot: &TerminalSnapshot,
+    origin_y: Pixels,
+    cursor_rgb: TerminalRgb,
+    is_focused: bool,
+    shaped_cache: &ShapedRowCache<S::Line>,
+    surface: &mut S,
+) {
+    if !snapshot.cursor.visible
+        || snapshot.cursor.row >= snapshot.rows
+        || snapshot.cursor.col >= snapshot.cols
     {
-        let cursor_origin = Point::new(
-            frame.metrics.origin_x + frame.metrics.cell_width * f32::from(snapshot.cursor.col),
-            origin_y + frame.metrics.line_height * f32::from(snapshot.cursor.row),
-        );
-        let cursor_bounds = Bounds::new(
-            cursor_origin,
-            Size::new(frame.metrics.cell_width, frame.metrics.line_height),
-        );
-        if is_focused {
-            let mut translucent_cursor = cursor_color;
-            translucent_cursor.a = FOCUSED_CURSOR_OPACITY;
-            surface.paint_quad(fill(cursor_bounds, translucent_cursor));
+        return;
+    }
+    if is_focused && !frame.config.cursor_blink_visible {
+        return;
+    }
+
+    let (cursor_col, cursor_span_cols) =
+        if snapshot.cursor.at_wide_tail && snapshot.cursor.col > 0 {
+            let lead_col = snapshot.cursor.col - 1;
+            let span = 2u16
+                .min(snapshot.cols.saturating_sub(lead_col))
+                .max(1);
+            (lead_col, span)
+        } else if snapshot
+            .cell(
+                usize::from(snapshot.cursor.row),
+                usize::from(snapshot.cursor.col),
+            )
+            .is_some_and(|cell| cell.display_width == 2)
+        {
+            let span = 2u16
+                .min(snapshot.cols.saturating_sub(snapshot.cursor.col))
+                .max(1);
+            (snapshot.cursor.col, span)
         } else {
+            (snapshot.cursor.col, 1)
+        };
+
+    let row_y = origin_y + frame.metrics.line_height * f32::from(snapshot.cursor.row);
+    let cursor_origin = Point::new(
+        frame.metrics.origin_x + frame.metrics.cell_width * f32::from(cursor_col),
+        row_y,
+    );
+    let cursor_width = frame.metrics.cell_width * f32::from(cursor_span_cols);
+    let cursor_height = frame.metrics.line_height;
+    let full_bounds = Bounds::new(cursor_origin, Size::new(cursor_width, cursor_height));
+    let cursor_hsla = to_hsla(cursor_rgb);
+
+    if !is_focused {
+        surface.paint_quad(outline(
+            full_bounds,
+            cursor_hsla,
+            gpui::BorderStyle::Solid,
+        ));
+        return;
+    }
+
+    let effective_style = snapshot.cursor.style;
+    let opacity = frame.config.sanitized_cursor_opacity();
+
+    match effective_style {
+        TerminalCursorStyle::Block => {
+            let mut fill_color = cursor_hsla;
+            fill_color.a = opacity;
+            surface.paint_quad(fill(full_bounds, fill_color));
+            if frame.config.cursor_text_color.is_some()
+                || opacity >= OPAQUE_CURSOR_OPACITY_THRESHOLD
+            {
+                let text_rgb = frame
+                    .config
+                    .cursor_text_color
+                    .unwrap_or_else(|| rgb_from_u32(contrasting_foreground_for_bg(cursor_rgb.to_u32())));
+                repaint_cursor_covered_cell(
+                    frame,
+                    snapshot,
+                    usize::from(snapshot.cursor.row),
+                    usize::from(cursor_col),
+                    cursor_origin.x,
+                    row_y,
+                    to_hsla(text_rgb),
+                    shaped_cache,
+                    surface,
+                );
+            }
+        }
+        TerminalCursorStyle::Bar => {
+            let bar_width = px(CURSOR_BAR_WIDTH_PX).min(frame.metrics.cell_width);
+            let mut fill_color = cursor_hsla;
+            fill_color.a = opacity;
+            surface.paint_quad(fill(
+                Bounds::new(cursor_origin, Size::new(bar_width, cursor_height)),
+                fill_color,
+            ));
+        }
+        TerminalCursorStyle::Underline => {
+            let bar_height = px(CURSOR_UNDERLINE_HEIGHT_PX).min(cursor_height);
+            let mut fill_color = cursor_hsla;
+            fill_color.a = opacity;
+            surface.paint_quad(fill(
+                Bounds::new(
+                    Point::new(cursor_origin.x, cursor_origin.y + cursor_height - bar_height),
+                    Size::new(cursor_width, bar_height),
+                ),
+                fill_color,
+            ));
+        }
+        TerminalCursorStyle::BlockHollow => {
+            let mut stroke_color = cursor_hsla;
+            stroke_color.a = opacity;
             surface.paint_quad(outline(
-                cursor_bounds,
-                cursor_color,
+                full_bounds,
+                stroke_color,
                 gpui::BorderStyle::Solid,
             ));
         }
     }
+}
+
+/// Repaints the glyph inside an opaque or explicitly `cursor_text_color`-styled `Block` cursor cell.
+#[allow(clippy::too_many_arguments)]
+fn repaint_cursor_covered_cell<S: TerminalPaintSurface>(
+    frame: FrameRenderContext<'_>,
+    snapshot: &TerminalSnapshot,
+    row_idx: usize,
+    col_idx: usize,
+    cell_x: Pixels,
+    row_y: Pixels,
+    text_color: Hsla,
+    shaped_cache: &ShapedRowCache<S::Line>,
+    surface: &mut S,
+) {
+    let Some(cell) = snapshot.cell(row_idx, col_idx) else {
+        return;
+    };
+    if cell.display_width == 0 || cell.style.invisible || cell.glyph.is_empty() {
+        return;
+    }
+    if !frame.uses_custom_shaping
+        && let Some(ch) = cell.glyph.inline_char()
+        && let Some(ascii_table) = shaped_cache.ascii_table()
+        && let Some((font_id, glyph_id, ascent, descent)) =
+            ascii_table.lookup(cell.style.bold, cell.style.italic, ch)
+    {
+        let baseline_y = baseline_y_for_row(row_y, frame.metrics.line_height, ascent, descent);
+        if let Err(err) = surface.paint_glyph(
+            Point::new(cell_x, baseline_y),
+            font_id,
+            glyph_id,
+            frame.metrics.font_size,
+            text_color,
+        ) {
+            eprintln!("owo-mux failed to paint cursor glyph: {err}");
+        }
+        return;
+    }
+
+    let mut inline_buf = [0u8; 4];
+    let text = snapshot.cell_text(cell, &mut inline_buf);
+    if text.is_empty() || text == " " {
+        return;
+    }
+    let family = frame.config.effective_font_family();
+    let features = frame.config.gpui_font_features();
+    let run = TextRun {
+        len: text.len(),
+        font: terminal_font_with_family(&family, &features, cell.style.bold, cell.style.italic),
+        color: text_color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let force_width =
+        (cell.display_width == 1 && !cell.glyph.is_grapheme_cluster() && !frame.uses_custom_shaping)
+            .then_some(frame.metrics.cell_width);
+    let shaped = surface.shape_line(
+        SharedString::new(text),
+        frame.metrics.font_size,
+        &[run],
+        force_width,
+    );
+    let baseline_y = baseline_y_for_row(
+        row_y,
+        frame.metrics.line_height,
+        shaped.ascent(),
+        shaped.descent(),
+    );
+    let font_size = shaped.font_size();
+    shaped.for_each_glyph(|font_id, glyph_id, position, _byte_index, is_emoji| {
+        let origin = Point::new(cell_x + position.x, baseline_y);
+        if is_emoji {
+            if let Err(err) = surface.paint_emoji(origin, font_id, glyph_id, font_size) {
+                eprintln!("owo-mux failed to paint cursor emoji: {err}");
+            }
+        } else if let Err(err) =
+            surface.paint_glyph(origin, font_id, glyph_id, font_size, text_color)
+        {
+            eprintln!("owo-mux failed to paint cursor glyph: {err}");
+        }
+    });
 }
 
 /// Counts how many leading snapshot rows start strictly above `bounds_bottom`.
@@ -1706,12 +2383,13 @@ fn count_visible_rows(
     visible
 }
 
-/// Resolves the effective foreground RGB for cell `col_index`, applying selection foreground override when selected (`RULE-027`).
+/// Resolves the effective foreground RGB for cell `col_index`, applying selection foreground override and `minimum_contrast` (`RULE-027`).
 #[inline]
 fn resolve_row_cell_fg(
     col_index: usize,
     style: TerminalCellStyle,
     palette: TerminalPalette,
+    minimum_contrast: f64,
     row_selection: Option<((usize, usize), TerminalSelectionColors)>,
 ) -> TerminalRgb {
     if let Some(((start, end), colors)) = row_selection
@@ -1720,7 +2398,7 @@ fn resolve_row_cell_fg(
     {
         return colors.foreground;
     }
-    resolve_cell_colors(style, palette).1
+    resolve_cell_colors_with_min_contrast(style, palette, minimum_contrast).1
 }
 
 /// Computes the vertical baseline coordinate matching GPUI `ShapedLine::paint` (`line.rs:207-208`).
@@ -1751,6 +2429,7 @@ fn underline_y_for_row(
 fn collect_row_bg_spans(
     row_cells: &[TerminalCell],
     palette: TerminalPalette,
+    minimum_contrast: f64,
     row_selection: Option<((usize, usize), TerminalSelectionColors)>,
     out: &mut Vec<CoalescedBgSpan>,
 ) {
@@ -1765,7 +2444,7 @@ fn collect_row_bg_spans(
         let resolved_bg = if let Some(bg) = selected_bg {
             Some(bg)
         } else {
-            resolve_cell_colors(cell.style, palette).0
+            resolve_cell_colors_with_min_contrast(cell.style, palette, minimum_contrast).0
         };
 
         if resolved_bg != run_bg {
@@ -1824,6 +2503,7 @@ fn advance_underline_span(
 fn collect_row_underline_spans(
     row_cells: &[TerminalCell],
     palette: TerminalPalette,
+    minimum_contrast: f64,
     row_selection: Option<((usize, usize), TerminalSelectionColors)>,
     out: &mut Vec<CoalescedUnderlineSpan>,
 ) {
@@ -1841,7 +2521,13 @@ fn collect_row_underline_spans(
             }
             continue;
         }
-        let fg = resolve_row_cell_fg(col_index, cell.style, palette, row_selection);
+        let fg = resolve_row_cell_fg(
+            col_index,
+            cell.style,
+            palette,
+            minimum_contrast,
+            row_selection,
+        );
         let span_end = col_index
             .saturating_add(usize::from(cell.display_width))
             .min(row_len);
@@ -1855,7 +2541,7 @@ fn collect_row_underline_spans(
 
 /// Paints coalesced row/selection background quads, reusing cached spans per `RowId` or scratch storage when uncacheable.
 fn paint_cached_row_backgrounds<S: TerminalPaintSurface>(
-    frame: FrameRenderContext,
+    frame: FrameRenderContext<'_>,
     row_cells: &[TerminalCell],
     row_meta: TerminalRowMeta,
     row_y: Pixels,
@@ -1873,15 +2559,23 @@ fn paint_cached_row_backgrounds<S: TerminalPaintSurface>(
         selection_bg: row_selection.map(|(_, colors)| colors.background),
         default_fg: frame.palette.default_fg,
         default_bg: frame.palette.default_bg,
+        minimum_contrast_bits: frame.minimum_contrast_bits,
     };
     let spans: &[CoalescedBgSpan] = if bg_slot.is_cacheable() {
         shaped_cache.get_or_insert_bg_spans(bg_slot, bg_signature, |out| {
-            collect_row_bg_spans(row_cells, frame.palette, row_selection, out);
+            collect_row_bg_spans(
+                row_cells,
+                frame.palette,
+                frame.minimum_contrast,
+                row_selection,
+                out,
+            );
         })
     } else {
         collect_row_bg_spans(
             row_cells,
             frame.palette,
+            frame.minimum_contrast,
             row_selection,
             &mut shaped_cache.scratch_bg_spans,
         );
@@ -1970,7 +2664,7 @@ fn row_is_ascii_direct_eligible<G: Copy>(
 
 /// Paints a pure-ASCII terminal row directly via the L1 `AsciiGlyphTable`, skipping spaces in 1 branch and coalescing underlines.
 fn paint_ascii_direct_row<S: TerminalPaintSurface>(
-    frame: FrameRenderContext,
+    frame: FrameRenderContext<'_>,
     row_cells: &[TerminalCell],
     row_y: Pixels,
     row_selection: Option<((usize, usize), TerminalSelectionColors)>,
@@ -1998,7 +2692,13 @@ fn paint_ascii_direct_row<S: TerminalPaintSurface>(
             continue;
         }
 
-        let fg = resolve_row_cell_fg(col_index, cell.style, frame.palette, row_selection);
+        let fg = resolve_row_cell_fg(
+            col_index,
+            cell.style,
+            frame.palette,
+            frame.minimum_contrast,
+            row_selection,
+        );
         if !is_blank
             && let Some(ch) = cell.glyph.inline_char()
             && let Some((font_id, glyph_id, ascent, descent)) =
@@ -2043,10 +2743,10 @@ fn paint_ascii_direct_row<S: TerminalPaintSurface>(
     }
 }
 
-/// Paints a non-ASCII, wide, grapheme, or missing-glyph row through `ShapedRowCache` without nested `paint_layer`.
+/// Paints a non-ASCII, wide, grapheme, ligature, or missing-glyph row through `ShapedRowCache` without nested `paint_layer`.
 #[allow(clippy::too_many_arguments)]
 fn paint_fallback_shaped_row<S: TerminalPaintSurface>(
-    frame: FrameRenderContext,
+    frame: FrameRenderContext<'_>,
     row_cells: &[TerminalCell],
     row_meta: TerminalRowMeta,
     row_y: Pixels,
@@ -2066,6 +2766,8 @@ fn paint_fallback_shaped_row<S: TerminalPaintSurface>(
         cell_width_bits: frame.cell_width_bits,
         font_size_bits: frame.font_size_bits,
         scale_factor_bits: frame.scale_factor_bits,
+        font_config_hash: frame.font_config_hash,
+        minimum_contrast_bits: frame.minimum_contrast_bits,
     };
 
     if cache_key.is_cacheable() {
@@ -2155,7 +2857,7 @@ impl DecorationCursor {
 
 /// Paints a `CachedShapedRow` directly from `LineLayout::runs` inside Pass 2's single layer, skipping narrow ASCII space gaps.
 fn paint_cached_row_direct<S: TerminalPaintSurface>(
-    frame: FrameRenderContext,
+    frame: FrameRenderContext<'_>,
     cached_row: &CachedShapedRow<S::Line>,
     row_y: Pixels,
     surface: &mut S,
@@ -2228,6 +2930,7 @@ fn plan_row_shaping_segments(
     row_cells: &[TerminalCell],
     snapshot: &TerminalSnapshot,
     palette: TerminalPalette,
+    minimum_contrast: f64,
     row_selection: Option<((usize, usize), TerminalSelectionColors)>,
     scratch: &mut ShapingScratch,
 ) {
@@ -2308,7 +3011,13 @@ fn plan_row_shaping_segments(
             continue;
         }
 
-        let fg = resolve_row_cell_fg(col_index, cell.style, palette, row_selection);
+        let fg = resolve_row_cell_fg(
+            col_index,
+            cell.style,
+            palette,
+            minimum_contrast,
+            row_selection,
+        );
         let key = TextRunStyleKey {
             fg,
             bold: cell.style.bold,
@@ -2400,7 +3109,7 @@ fn plan_row_shaping_segments(
 /// Prefers `regular_underline_metrics` (regular monospace face metrics from `AsciiGlyphTable`) over shaped segment
 /// metrics so emoji-leading rows keep their underlines vertically aligned with adjacent ASCII rows.
 fn shape_row_into_cached<S: TerminalPaintSurface>(
-    frame: FrameRenderContext,
+    frame: FrameRenderContext<'_>,
     row_cells: &[TerminalCell],
     snapshot: &TerminalSnapshot,
     row_selection: Option<((usize, usize), TerminalSelectionColors)>,
@@ -2408,10 +3117,19 @@ fn shape_row_into_cached<S: TerminalPaintSurface>(
     scratch: &mut ShapingScratch,
     surface: &S,
 ) -> CachedShapedRow<S::Line> {
-    plan_row_shaping_segments(row_cells, snapshot, frame.palette, row_selection, scratch);
+    plan_row_shaping_segments(
+        row_cells,
+        snapshot,
+        frame.palette,
+        frame.minimum_contrast,
+        row_selection,
+        scratch,
+    );
 
     let mut segments = Vec::with_capacity(scratch.planned_segments.len());
     let mut shaped_underline_metrics: Option<(Pixels, Pixels)> = None;
+    let font_family = frame.config.effective_font_family();
+    let font_features = frame.config.gpui_font_features();
 
     for plan_idx in 0..scratch.planned_segments.len() {
         let Some(plan) = scratch.planned_segments.get(plan_idx).copied() else {
@@ -2428,7 +3146,13 @@ fn shape_row_into_cached<S: TerminalPaintSurface>(
         let mut decorations: Vec<CachedDecorationRun> = Vec::with_capacity(planned_runs.len());
         for run in planned_runs {
             let color = to_hsla(run.key.fg);
-            scratch.runs.push(make_text_run(run.len, run.key, color));
+            scratch.runs.push(make_text_run(
+                run.len,
+                run.key,
+                color,
+                &font_family,
+                &font_features,
+            ));
             if let Some(last_decoration) = decorations.last_mut()
                 && last_decoration.color == color
             {
@@ -2441,7 +3165,8 @@ fn shape_row_into_cached<S: TerminalPaintSurface>(
             }
         }
 
-        let force_width = plan.force_monospace.then_some(frame.metrics.cell_width);
+        let force_width = (plan.force_monospace && !frame.uses_custom_shaping)
+            .then_some(frame.metrics.cell_width);
         let shaped = surface.shape_line(
             SharedString::new(segment_str),
             frame.metrics.font_size,
@@ -2460,13 +3185,22 @@ fn shape_row_into_cached<S: TerminalPaintSurface>(
     }
 
     let mut underlines = Vec::new();
-    collect_row_underline_spans(row_cells, frame.palette, row_selection, &mut underlines);
-    let (underline_ascent, underline_descent) = regular_underline_metrics
-        .or(shaped_underline_metrics)
-        .unwrap_or((
-            frame.metrics.font_size * FALLBACK_ASCENT_RATIO,
-            frame.metrics.font_size * FALLBACK_DESCENT_RATIO,
-        ));
+    collect_row_underline_spans(
+        row_cells,
+        frame.palette,
+        frame.minimum_contrast,
+        row_selection,
+        &mut underlines,
+    );
+    let (underline_ascent, underline_descent) = if frame.uses_custom_shaping {
+        shaped_underline_metrics.or(regular_underline_metrics)
+    } else {
+        regular_underline_metrics.or(shaped_underline_metrics)
+    }
+    .unwrap_or((
+        frame.metrics.font_size * FALLBACK_ASCENT_RATIO,
+        frame.metrics.font_size * FALLBACK_DESCENT_RATIO,
+    ));
 
     CachedShapedRow {
         segments,
@@ -2476,11 +3210,17 @@ fn shape_row_into_cached<S: TerminalPaintSurface>(
     }
 }
 
-/// Builds a GPUI `TextRun` of `byte_len` bytes from a resolved `TextRunStyleKey` and precomputed `color`.
-fn make_text_run(byte_len: usize, key: TextRunStyleKey, color: Hsla) -> TextRun {
+/// Builds a GPUI `TextRun` of `byte_len` bytes from a resolved `TextRunStyleKey`, precomputed `color`, font family, and OpenType features.
+fn make_text_run(
+    byte_len: usize,
+    key: TextRunStyleKey,
+    color: Hsla,
+    font_family: &SharedString,
+    font_features: &FontFeatures,
+) -> TextRun {
     TextRun {
         len: byte_len,
-        font: terminal_font(key.bold, key.italic),
+        font: terminal_font_with_family(font_family, font_features, key.bold, key.italic),
         color,
         background_color: None,
         underline: None,
@@ -2488,11 +3228,16 @@ fn make_text_run(byte_len: usize, key: TextRunStyleKey, color: Hsla) -> TextRun 
     }
 }
 
-/// Constructs the monospace terminal `Font` for the requested bold/italic flags.
-fn terminal_font(bold: bool, italic: bool) -> Font {
+/// Constructs a monospace terminal `Font` for `font_family`, `font_features`, and bold/italic flags.
+fn terminal_font_with_family(
+    font_family: &SharedString,
+    font_features: &FontFeatures,
+    bold: bool,
+    italic: bool,
+) -> Font {
     Font {
-        family: SharedString::from(TERMINAL_FONT_FAMILY),
-        features: FontFeatures::default(),
+        family: font_family.clone(),
+        features: font_features.clone(),
         fallbacks: None,
         weight: if bold {
             FontWeight::BOLD
@@ -2588,6 +3333,8 @@ mod tests {
             cell_width_bits: 7.8f32.to_bits(),
             font_size_bits: TERMINAL_FONT_SIZE_PX.to_bits(),
             scale_factor_bits: 2.0f32.to_bits(),
+            font_config_hash: TerminalRenderConfig::default().font_config_hash(),
+            minimum_contrast_bits: 1.0f64.to_bits(),
         };
 
         assert!(!make_key(ABSENT_ROW_ID, 1).is_cacheable());
@@ -2664,6 +3411,8 @@ mod tests {
             cell_width_bits: 7.8f32.to_bits(),
             font_size_bits: TERMINAL_FONT_SIZE_PX.to_bits(),
             scale_factor_bits: 2.0f32.to_bits(),
+            font_config_hash: TerminalRenderConfig::default().font_config_hash(),
+            minimum_contrast_bits: 1.0f64.to_bits(),
         };
 
         let viewport_rows = 65u64;
@@ -3379,7 +4128,9 @@ mod tests {
             descent: px(3.0),
             glyphs: std::array::from_fn(|slot| Some(glyph_base + slot as u32)),
         };
+        let family_hash = TerminalRenderConfig::default().font_family_hash();
         let table = AsciiGlyphTable::from_variants(
+            family_hash,
             13.0f32.to_bits(),
             2.0f32.to_bits(),
             [
@@ -3389,9 +4140,10 @@ mod tests {
                 make_variant(4, 4000),
             ],
         );
-        assert!(table.matches_metrics(13.0f32.to_bits(), 2.0f32.to_bits()));
-        assert!(!table.matches_metrics(14.0f32.to_bits(), 2.0f32.to_bits()));
-        assert!(!table.matches_metrics(13.0f32.to_bits(), 1.0f32.to_bits()));
+        assert!(table.matches_metrics(family_hash, 13.0f32.to_bits(), 2.0f32.to_bits()));
+        assert!(!table.matches_metrics(family_hash ^ 1, 13.0f32.to_bits(), 2.0f32.to_bits()));
+        assert!(!table.matches_metrics(family_hash, 14.0f32.to_bits(), 2.0f32.to_bits()));
+        assert!(!table.matches_metrics(family_hash, 13.0f32.to_bits(), 1.0f32.to_bits()));
 
         assert_eq!(
             table.lookup(false, false, '!'),
@@ -3458,6 +4210,7 @@ mod tests {
             &cells,
             &snapshot,
             TerminalPalette::default(),
+            1.0,
             None,
             &mut scratch,
         );
@@ -3485,6 +4238,7 @@ mod tests {
             &blank_row,
             &snapshot,
             TerminalPalette::default(),
+            1.0,
             None,
             &mut scratch,
         );
@@ -3552,7 +4306,7 @@ mod tests {
         );
 
         let mut bg_spans = Vec::new();
-        collect_row_bg_spans(&cells, palette, Some(((3, 5), sel_colors)), &mut bg_spans);
+        collect_row_bg_spans(&cells, palette, 1.0, Some(((3, 5), sel_colors)), &mut bg_spans);
         assert_eq!(
             bg_spans,
             vec![
@@ -3570,7 +4324,13 @@ mod tests {
         );
 
         let mut ul_spans = Vec::new();
-        collect_row_underline_spans(&cells, palette, Some(((4, 5), sel_colors)), &mut ul_spans);
+        collect_row_underline_spans(
+            &cells,
+            palette,
+            1.0,
+            Some(((4, 5), sel_colors)),
+            &mut ul_spans,
+        );
         assert_eq!(
             ul_spans,
             vec![
@@ -3814,11 +4574,8 @@ mod tests {
             Size::new(px(600.0), px(2000.0)),
         );
         let theme = ThemeColors::from_preset(ThemePreset::MonochromeDark);
-        let metrics = TerminalCanvasMetrics {
-            font_size_px: TERMINAL_FONT_SIZE_PX,
-            line_height_px: TERMINAL_LINE_HEIGHT_PX,
-            cell_width: px(8.0),
-        };
+        let render_config = TerminalRenderConfig::default();
+        let cell_width = px(8.0);
         let mut cache = ShapedRowCache::<MockShapedLine>::default();
         let mut surface = RecordingSurface::new();
         surface.missing_ascii_char = Some('~');
@@ -3829,7 +4586,8 @@ mod tests {
             Some(SessionId::new(1)),
             &snapshot,
             theme,
-            metrics,
+            &render_config,
+            cell_width,
             true,
             None,
             &mut cache,
@@ -3875,7 +4633,8 @@ mod tests {
             Some(SessionId::new(1)),
             &snapshot,
             theme,
-            metrics,
+            &render_config,
+            cell_width,
             false,
             None,
             &mut cache,
@@ -3895,7 +4654,8 @@ mod tests {
             Some(SessionId::new(1)),
             &snapshot,
             theme,
-            metrics,
+            &render_config,
+            cell_width,
             false,
             None,
             &mut cache,
@@ -3921,6 +4681,7 @@ mod tests {
             selection_bg: None,
             default_fg: owo_mux_core::DEFAULT_TERMINAL_FG,
             default_bg: owo_mux_core::DEFAULT_TERMINAL_BG,
+            minimum_contrast_bits: 1.0f64.to_bits(),
         };
         cache.begin_frame();
         for id in 0..(MAX_SHAPED_ROW_CACHE_ENTRIES as u64 + 64) {
@@ -4127,6 +4888,7 @@ mod tests {
             &invisible_wide_cells,
             &invisible_snapshot,
             TerminalPalette::default(),
+            1.0,
             None,
             &mut scratch,
         );
@@ -4176,11 +4938,8 @@ mod tests {
             Size::new(px(400.0), px(200.0)),
         );
         let theme = ThemeColors::from_preset(ThemePreset::MonochromeDark);
-        let metrics = TerminalCanvasMetrics {
-            font_size_px: TERMINAL_FONT_SIZE_PX,
-            line_height_px: TERMINAL_LINE_HEIGHT_PX,
-            cell_width: px(8.0),
-        };
+        let render_config = TerminalRenderConfig::default();
+        let cell_width = px(8.0);
         let mut direct_cache = ShapedRowCache::<MockShapedLine>::default();
         let mut direct_surface = ParitySurface::new(None);
         paint_terminal_snapshot_to_surface(
@@ -4188,7 +4947,8 @@ mod tests {
             Some(SessionId::new(1)),
             &parity_snapshot,
             theme,
-            metrics,
+            &render_config,
+            cell_width,
             false,
             None,
             &mut direct_cache,
@@ -4202,7 +4962,8 @@ mod tests {
             Some(SessionId::new(1)),
             &parity_snapshot,
             theme,
-            metrics,
+            &render_config,
+            cell_width,
             false,
             None,
             &mut fallback_cache,
@@ -4261,7 +5022,8 @@ mod tests {
             Some(SessionId::new(1)),
             &grapheme_snapshot,
             theme,
-            metrics,
+            &render_config,
+            cell_width,
             false,
             None,
             &mut grapheme_cache,
@@ -4277,6 +5039,605 @@ mod tests {
         assert_eq!(
             grapheme_surface.underlines[0].0.y, direct_surface.underlines[0].0.y,
             "emoji-leading fallback row underline must align vertically with regular Menlo rows"
+        );
+    }
+
+    #[test]
+    fn paint_terminal_cursor_renders_all_four_shapes_wide_tail_blink_opacity_and_opaque_text() {
+        use owo_mux_core::{CellGlyph, TerminalCursor, TerminalRowMeta, ThemeColors, ThemePreset};
+
+        struct CursorSpySurface {
+            layer_depth: usize,
+            cursor_quads: Vec<PaintQuad>,
+            cursor_glyphs: Vec<(u32, Point<Pixels>, Hsla)>,
+        }
+
+        impl CursorSpySurface {
+            fn new() -> Self {
+                Self {
+                    layer_depth: 0,
+                    cursor_quads: Vec::new(),
+                    cursor_glyphs: Vec::new(),
+                }
+            }
+
+            fn clear(&mut self) {
+                self.cursor_quads.clear();
+                self.cursor_glyphs.clear();
+            }
+        }
+
+        impl TerminalPaintSurface for CursorSpySurface {
+            type Line = MockShapedLine;
+
+            fn scale_factor(&self) -> f32 {
+                2.0
+            }
+
+            fn resolve_font(&self, font: &Font) -> FontId {
+                let bold = font.weight == FontWeight::BOLD;
+                let italic = font.style == FontStyle::Italic;
+                FontId(1 + AsciiGlyphTable::<u32>::style_index(bold, italic))
+            }
+
+            fn shape_line(
+                &self,
+                text: SharedString,
+                font_size: Pixels,
+                runs: &[TextRun],
+                force_width: Option<Pixels>,
+            ) -> MockShapedLine {
+                let font_id = runs
+                    .first()
+                    .map_or(FontId(1), |run| self.resolve_font(&run.font));
+                let advance = force_width.unwrap_or(px(8.0));
+                let glyphs = text
+                    .char_indices()
+                    .enumerate()
+                    .map(|(idx, (byte_idx, ch))| MockGlyph {
+                        font_id,
+                        id: ch as u32,
+                        position: Point::new(advance * (idx as f32), px(0.0)),
+                        index: byte_idx,
+                        is_emoji: false,
+                    })
+                    .collect();
+                MockShapedLine {
+                    text,
+                    font_size,
+                    ascent: px(10.0),
+                    descent: px(3.0),
+                    glyphs,
+                }
+            }
+
+            fn paint_layer<R>(
+                &mut self,
+                _bounds: Bounds<Pixels>,
+                f: impl FnOnce(&mut Self) -> R,
+            ) -> R {
+                self.layer_depth += 1;
+                let out = f(self);
+                self.layer_depth -= 1;
+                out
+            }
+
+            fn paint_quad(&mut self, quad: PaintQuad) {
+                if self.layer_depth == 0 {
+                    self.cursor_quads.push(quad);
+                }
+            }
+
+            fn paint_glyph(
+                &mut self,
+                origin: Point<Pixels>,
+                _font_id: FontId,
+                glyph_id: u32,
+                _font_size: Pixels,
+                color: Hsla,
+            ) -> gpui::Result<()> {
+                if self.layer_depth == 0 {
+                    self.cursor_glyphs.push((glyph_id, origin, color));
+                }
+                Ok(())
+            }
+
+            fn paint_emoji(
+                &mut self,
+                _origin: Point<Pixels>,
+                _font_id: FontId,
+                _glyph_id: u32,
+                _font_size: Pixels,
+            ) -> gpui::Result<()> {
+                Ok(())
+            }
+
+            fn paint_underline(
+                &mut self,
+                _origin: Point<Pixels>,
+                _width: Pixels,
+                _style: &UnderlineStyle,
+            ) {
+            }
+        }
+
+        let bounds = Bounds::new(
+            Point::new(px(0.0), px(0.0)),
+            Size::new(px(300.0), px(120.0)),
+        );
+        let theme = ThemeColors::from_preset(ThemePreset::MonochromeDark);
+        let cell_width = px(8.0);
+        let mut cells = vec![TerminalCell::blank(); 8];
+        cells[1] = TerminalCell::from_char('A', TerminalCellStyle::default(), 1);
+        cells[2] = TerminalCell::from_char('漢', TerminalCellStyle::default(), 2);
+        cells[3] = TerminalCell {
+            glyph: CellGlyph::EMPTY,
+            style: TerminalCellStyle::default(),
+            display_width: 0,
+            semantic_content: owo_mux_core::CellSemanticContent::Output,
+        };
+        let mut snapshot = TerminalSnapshot {
+            cols: 8,
+            rows: 1,
+            cells,
+            row_meta: vec![TerminalRowMeta {
+                row_id: [1, 1],
+                row_generation: 1,
+                wrapped: false,
+                has_bg_or_inverse: false,
+                has_graphemes: false,
+            }],
+            graphemes: Vec::new(),
+            cursor: TerminalCursor::new(1, 0, true),
+            palette: TerminalPalette::default(),
+        };
+        let mut cache = ShapedRowCache::<MockShapedLine>::default();
+        let mut surface = CursorSpySurface::new();
+
+        let opaque_block_cfg = TerminalRenderConfig {
+            cursor_style: TerminalCursorStyle::Bar,
+            cursor_opacity: 1.0,
+            cursor_color: Some(TerminalRgb::from_u32(0xFFAA00)),
+            cursor_text_color: Some(TerminalRgb::from_u32(0x112233)),
+            ..TerminalRenderConfig::default()
+        };
+        snapshot.cursor.style = TerminalCursorStyle::Block;
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &snapshot,
+            theme,
+            &opaque_block_cfg,
+            cell_width,
+            true,
+            None,
+            &mut cache,
+            &mut surface,
+        );
+        assert_eq!(surface.cursor_quads.len(), 1);
+        assert_eq!(surface.cursor_quads[0].bounds.size.width, px(8.0));
+        assert_eq!(
+            surface.cursor_quads[0].bounds.size.height,
+            px(TERMINAL_LINE_HEIGHT_PX)
+        );
+        let expected_block_bg: gpui::Background = to_hsla(TerminalRgb::from_u32(0xFFAA00)).into();
+        assert_eq!(surface.cursor_quads[0].background, expected_block_bg);
+        assert_eq!(surface.cursor_glyphs.len(), 1);
+        assert_eq!(surface.cursor_glyphs[0].0, 'A' as u32);
+        assert_eq!(
+            surface.cursor_glyphs[0].2,
+            to_hsla(TerminalRgb::from_u32(0x112233))
+        );
+
+        surface.clear();
+        snapshot.cursor.style = TerminalCursorStyle::Bar;
+        let bar_cfg = TerminalRenderConfig {
+            cursor_style: TerminalCursorStyle::Bar,
+            cursor_opacity: 0.8,
+            ..TerminalRenderConfig::default()
+        };
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &snapshot,
+            theme,
+            &bar_cfg,
+            cell_width,
+            true,
+            None,
+            &mut cache,
+            &mut surface,
+        );
+        assert_eq!(surface.cursor_quads.len(), 1);
+        assert_eq!(surface.cursor_quads[0].bounds.size.width, px(2.0));
+        assert_eq!(
+            surface.cursor_quads[0].bounds.size.height,
+            px(TERMINAL_LINE_HEIGHT_PX)
+        );
+        assert!(surface.cursor_glyphs.is_empty());
+
+        surface.clear();
+        snapshot.cursor.col = 3;
+        snapshot.cursor.at_wide_tail = true;
+        snapshot.cursor.style = TerminalCursorStyle::Underline;
+        let underline_cfg = TerminalRenderConfig {
+            cursor_style: TerminalCursorStyle::Underline,
+            ..TerminalRenderConfig::default()
+        };
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &snapshot,
+            theme,
+            &underline_cfg,
+            cell_width,
+            true,
+            None,
+            &mut cache,
+            &mut surface,
+        );
+        assert_eq!(surface.cursor_quads.len(), 1);
+        assert_eq!(
+            surface.cursor_quads[0].bounds.origin.x,
+            px(TERMINAL_PADDING_PX + 16.0)
+        );
+        assert_eq!(
+            surface.cursor_quads[0].bounds.size.width,
+            px(16.0),
+            "at_wide_tail must span 2 full cells starting at the lead cell"
+        );
+        assert_eq!(surface.cursor_quads[0].bounds.size.height, px(2.0));
+        assert_eq!(
+            surface.cursor_quads[0].bounds.origin.y,
+            px(TERMINAL_PADDING_PX + TERMINAL_LINE_HEIGHT_PX - 2.0)
+        );
+
+        surface.clear();
+        snapshot.cursor.style = TerminalCursorStyle::BlockHollow;
+        let hollow_cfg = TerminalRenderConfig {
+            cursor_style: TerminalCursorStyle::BlockHollow,
+            ..TerminalRenderConfig::default()
+        };
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &snapshot,
+            theme,
+            &hollow_cfg,
+            cell_width,
+            true,
+            None,
+            &mut cache,
+            &mut surface,
+        );
+        assert_eq!(surface.cursor_quads.len(), 1);
+        assert_eq!(surface.cursor_quads[0].border_widths.top, px(1.0));
+        assert_eq!(surface.cursor_quads[0].bounds.size.width, px(16.0));
+        let expected_transparent: gpui::Background = gpui::transparent_black().into();
+        assert_eq!(surface.cursor_quads[0].background, expected_transparent);
+
+        surface.clear();
+        let blink_off_cfg = TerminalRenderConfig {
+            cursor_blink_visible: false,
+            ..hollow_cfg
+        };
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &snapshot,
+            theme,
+            &blink_off_cfg,
+            cell_width,
+            true,
+            None,
+            &mut cache,
+            &mut surface,
+        );
+        assert!(
+            surface.cursor_quads.is_empty(),
+            "cursor_blink_visible = false must suppress focused cursor quad"
+        );
+    }
+
+    #[test]
+    fn generalized_minimum_contrast_enforces_ratio_on_both_dark_and_light_backgrounds() {
+        let dark_bg = TerminalRgb::from_u32(0x101113);
+        let light_bg = TerminalRgb::from_u32(0xFDF6E3);
+        let default_dark_fg = TerminalRgb::from_u32(0xECEAE4);
+        let default_light_fg = TerminalRgb::from_u32(0x657B83);
+
+        let dark_samples = [
+            TerminalRgb::from_u32(0x000000),
+            TerminalRgb::from_u32(0x1A1B26),
+            TerminalRgb::from_u32(0x000080),
+            TerminalRgb::from_u32(0x005500),
+            TerminalRgb::from_u32(0x552200),
+            TerminalRgb::from_u32(0x444444),
+        ];
+        for fg in dark_samples {
+            assert_eq!(
+                resolve_readable_terminal_fg_with_min_contrast(fg, dark_bg, default_dark_fg, 1.0),
+                fg,
+                "minimum_contrast <= 1.0 must leave dark surface fg untouched"
+            );
+            let lightened =
+                resolve_readable_terminal_fg_with_min_contrast(fg, dark_bg, default_dark_fg, 4.5);
+            let ratio = wcag_contrast_ratio(lightened, dark_bg);
+            assert!(
+                ratio >= 4.5,
+                "expected >= 4.5 contrast on dark bg for {fg:?}, got {ratio:.2} ({lightened:?})"
+            );
+            let high =
+                resolve_readable_terminal_fg_with_min_contrast(fg, dark_bg, default_dark_fg, 7.0);
+            assert!(
+                wcag_contrast_ratio(high, dark_bg) >= 7.0,
+                "expected >= 7.0 contrast on dark bg for {fg:?}"
+            );
+        }
+
+        let light_samples = [
+            TerminalRgb::from_u32(0xFFFFFF),
+            TerminalRgb::from_u32(0xFFFF55),
+            TerminalRgb::from_u32(0x55FFFF),
+            TerminalRgb::from_u32(0xFFAA88),
+        ];
+        for fg in light_samples {
+            let default_light =
+                resolve_readable_terminal_fg_with_min_contrast(fg, light_bg, default_light_fg, 1.0);
+            assert!(
+                wcag_contrast_ratio(default_light, light_bg) >= 4.5,
+                "minimum_contrast <= 1.0 must preserve light-surface 4.5:1 default readability"
+            );
+            let strict_light =
+                resolve_readable_terminal_fg_with_min_contrast(fg, light_bg, default_light_fg, 7.0);
+            assert!(
+                wcag_contrast_ratio(strict_light, light_bg) >= 7.0,
+                "explicit minimum_contrast = 7.0 must tighten light-surface contrast"
+            );
+        }
+
+        assert_eq!(
+            resolve_readable_terminal_fg_with_min_contrast(
+                TerminalRgb::from_u32(0x101010),
+                dark_bg,
+                default_dark_fg,
+                21.0
+            ),
+            PURE_WHITE_RGB
+        );
+        assert_eq!(
+            resolve_readable_terminal_fg_with_min_contrast(
+                TerminalRgb::from_u32(0xEEEEEE),
+                light_bg,
+                default_light_fg,
+                21.0
+            ),
+            PURE_BLACK_RGB
+        );
+    }
+
+    #[test]
+    fn independent_xy_padding_drives_layout_hit_testing_and_mouse_surface() {
+        let size = compute_terminal_size_from_pixels_with_padding(
+            848.0, 512.0, 8.0, 16.0, 24.0, 16.0,
+        );
+        assert_eq!(size.cols(), 100);
+        assert_eq!(size.rows(), 30);
+
+        let snapshot = sample_snapshot();
+        let mut state = TerminalSelectionState::new(8.0);
+        let bounds = Bounds::new(
+            Point::new(px(100.0), px(50.0)),
+            Size::new(px(200.0), px(120.0)),
+        );
+        state.update_geometry_with_padding(bounds, 8.0, 16.0, 24.0, 6.0);
+
+        let hit_pos = Point::new(px(100.0 + 24.0 + 17.0), px(50.0 + 6.0 + 18.0));
+        assert_eq!(
+            state.hit_test(hit_pos, &snapshot),
+            Some(TerminalCellPoint { col: 2, row: 1 })
+        );
+        let surface_hit = state.mouse_surface_and_position(hit_pos, &snapshot);
+        assert!(surface_hit.is_some());
+        if let Some((surface, _, _, cell)) = surface_hit {
+            assert_eq!(surface.padding_x_px, 24);
+            assert_eq!(surface.padding_y_px, 6);
+            assert_eq!(cell, TerminalCellPoint { col: 2, row: 1 });
+        }
+    }
+
+    #[test]
+    fn ligatures_and_font_features_bypass_ascii_table_preserve_natural_advance_and_cache_by_row_id()
+    {
+        use owo_mux_core::{TerminalCursor, TerminalRowMeta, ThemeColors, ThemePreset};
+        use std::cell::RefCell;
+
+        struct RecordedShapeRun {
+            family: SharedString,
+            force_width: Option<Pixels>,
+            features: Vec<(String, u32)>,
+        }
+
+        struct FeatureSpySurface {
+            recorded_runs: RefCell<Vec<RecordedShapeRun>>,
+        }
+
+        impl FeatureSpySurface {
+            fn new() -> Self {
+                Self {
+                    recorded_runs: RefCell::new(Vec::new()),
+                }
+            }
+        }
+
+        impl TerminalPaintSurface for FeatureSpySurface {
+            type Line = MockShapedLine;
+
+            fn scale_factor(&self) -> f32 {
+                2.0
+            }
+
+            fn resolve_font(&self, _font: &Font) -> FontId {
+                FontId(1)
+            }
+
+            fn shape_line(
+                &self,
+                text: SharedString,
+                font_size: Pixels,
+                runs: &[TextRun],
+                force_width: Option<Pixels>,
+            ) -> MockShapedLine {
+                let family = runs
+                    .first()
+                    .map_or_else(|| SharedString::from(""), |r| r.font.family.clone());
+                let features = runs
+                    .first()
+                    .map(|r| r.font.features.tag_value_list().to_vec())
+                    .unwrap_or_default();
+                self.recorded_runs.borrow_mut().push(RecordedShapeRun {
+                    family,
+                    force_width,
+                    features,
+                });
+                let glyphs = text
+                    .char_indices()
+                    .enumerate()
+                    .map(|(idx, (byte_idx, ch))| MockGlyph {
+                        font_id: FontId(1),
+                        id: ch as u32,
+                        position: Point::new(px(8.0 * idx as f32), px(0.0)),
+                        index: byte_idx,
+                        is_emoji: false,
+                    })
+                    .collect();
+                MockShapedLine {
+                    text,
+                    font_size,
+                    ascent: px(10.0),
+                    descent: px(3.0),
+                    glyphs,
+                }
+            }
+
+            fn paint_layer<R>(
+                &mut self,
+                _bounds: Bounds<Pixels>,
+                f: impl FnOnce(&mut Self) -> R,
+            ) -> R {
+                f(self)
+            }
+
+            fn paint_quad(&mut self, _quad: PaintQuad) {}
+
+            fn paint_glyph(
+                &mut self,
+                _origin: Point<Pixels>,
+                _font_id: FontId,
+                _glyph_id: u32,
+                _font_size: Pixels,
+                _color: Hsla,
+            ) -> gpui::Result<()> {
+                Ok(())
+            }
+
+            fn paint_emoji(
+                &mut self,
+                _origin: Point<Pixels>,
+                _font_id: FontId,
+                _glyph_id: u32,
+                _font_size: Pixels,
+            ) -> gpui::Result<()> {
+                Ok(())
+            }
+
+            fn paint_underline(
+                &mut self,
+                _origin: Point<Pixels>,
+                _width: Pixels,
+                _style: &UnderlineStyle,
+            ) {
+            }
+        }
+
+        let mut cells = vec![TerminalCell::blank(); 8];
+        for (idx, ch) in "a != b".chars().enumerate() {
+            cells[idx] = TerminalCell::from_char(ch, TerminalCellStyle::default(), 1);
+        }
+        let snapshot = TerminalSnapshot {
+            cols: 8,
+            rows: 1,
+            cells,
+            row_meta: vec![TerminalRowMeta {
+                row_id: [7, 1],
+                row_generation: 1,
+                wrapped: false,
+                has_bg_or_inverse: false,
+                has_graphemes: false,
+            }],
+            graphemes: Vec::new(),
+            cursor: TerminalCursor::hidden(),
+            palette: TerminalPalette::default(),
+        };
+        let bounds = Bounds::new(
+            Point::new(px(0.0), px(0.0)),
+            Size::new(px(200.0), px(80.0)),
+        );
+        let theme = ThemeColors::from_preset(ThemePreset::MonochromeDark);
+        let cfg = TerminalRenderConfig {
+            font_family: SharedString::from("JetBrains Mono"),
+            font_ligatures: true,
+            font_features: vec![("ss01".to_string(), 1)],
+            ..TerminalRenderConfig::default()
+        };
+        let mut cache = ShapedRowCache::<MockShapedLine>::default();
+        let mut surface = FeatureSpySurface::new();
+
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &snapshot,
+            theme,
+            &cfg,
+            px(8.0),
+            false,
+            None,
+            &mut cache,
+            &mut surface,
+        );
+        assert_eq!(
+            surface.recorded_runs.borrow().len(),
+            1,
+            "ligature mode must bypass AsciiGlyphTable probe and shape the ASCII row once"
+        );
+        {
+            let recorded = surface.recorded_runs.borrow();
+            assert_eq!(recorded[0].family.as_ref(), "JetBrains Mono");
+            assert_eq!(
+                recorded[0].force_width, None,
+                "ligature mode must pass force_width = None so CoreText ligatures are not collapsed"
+            );
+            assert!(recorded[0].features.contains(&("calt".to_string(), 1)));
+            assert!(recorded[0].features.contains(&("liga".to_string(), 1)));
+            assert!(recorded[0].features.contains(&("ss01".to_string(), 1)));
+        }
+
+        surface.recorded_runs.borrow_mut().clear();
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &snapshot,
+            theme,
+            &cfg,
+            px(8.0),
+            false,
+            None,
+            &mut cache,
+            &mut surface,
+        );
+        assert!(
+            surface.recorded_runs.borrow().is_empty(),
+            "second steady-state frame with ligatures must hit RowId ShapedRowCache with 0 shape_line calls"
         );
     }
 }

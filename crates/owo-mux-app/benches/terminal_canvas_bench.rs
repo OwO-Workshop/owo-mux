@@ -29,7 +29,7 @@ use owo_mux_core::{
 };
 use terminal_canvas::{
     ASCII_DIRECT_GLYPH_COUNT, ShapedRowCache, ShapedSegmentLine, TERMINAL_FONT_SIZE_PX,
-    TERMINAL_LINE_HEIGHT_PX, TerminalCanvasMetrics, TerminalPaintSurface,
+    TERMINAL_LINE_HEIGHT_PX, TerminalPaintSurface, TerminalRenderConfig,
     paint_terminal_snapshot_to_surface,
 };
 
@@ -547,11 +547,12 @@ fn bench_scenario(label: &str, mut snapshot: TerminalSnapshot, dirty_pct: usize)
         Size::new(px(BENCH_CANVAS_WIDTH_PX), px(BENCH_CANVAS_HEIGHT_PX)),
     );
     let theme = ThemeColors::from_preset(ThemePreset::MonochromeDark);
-    let metrics = TerminalCanvasMetrics {
+    let render_config = TerminalRenderConfig {
         font_size_px: TERMINAL_FONT_SIZE_PX,
         line_height_px: TERMINAL_LINE_HEIGHT_PX,
-        cell_width: px(BENCH_CELL_WIDTH_PX),
+        ..TerminalRenderConfig::default()
     };
+    let cell_width = px(BENCH_CELL_WIDTH_PX);
     let dirty_rows = if dirty_pct == 0 {
         0
     } else {
@@ -569,7 +570,8 @@ fn bench_scenario(label: &str, mut snapshot: TerminalSnapshot, dirty_pct: usize)
         Some(SessionId::new(1)),
         &snapshot,
         theme,
-        metrics,
+        &render_config,
+        cell_width,
         true,
         None,
         &mut cache,
@@ -588,7 +590,8 @@ fn bench_scenario(label: &str, mut snapshot: TerminalSnapshot, dirty_pct: usize)
             Some(SessionId::new(1)),
             &snapshot,
             theme,
-            metrics,
+            &render_config,
+            cell_width,
             true,
             None,
             &mut cache,
@@ -611,7 +614,8 @@ fn bench_scenario(label: &str, mut snapshot: TerminalSnapshot, dirty_pct: usize)
         Some(SessionId::new(1)),
         &snapshot,
         theme,
-        metrics,
+        &render_config,
+        cell_width,
         true,
         None,
         &mut cache,

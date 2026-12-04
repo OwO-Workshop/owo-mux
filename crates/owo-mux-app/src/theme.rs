@@ -354,7 +354,7 @@ pub(crate) fn srgb_channel_to_linear(channel: u8) -> f64 {
     }
 }
 
-/// Encodes a linear-light channel (`0.0..=1.0`) back into a clamped 8-bit sRGB channel (`RULE-027`).
+/// Encodes a linear-light channel (`0.0..=1.0`) back into a clamped 8-bit sRGB channel rounding down (`RULE-027`).
 pub(crate) fn linear_to_srgb_channel(linear: f64) -> u8 {
     let clamped = linear.clamp(0.0, 1.0);
     let encoded = if clamped <= LINEAR_SRGB_THRESHOLD {
@@ -364,6 +364,19 @@ pub(crate) fn linear_to_srgb_channel(linear: f64) -> u8 {
     };
     (encoded * SRGB_CHANNEL_MAX)
         .floor()
+        .clamp(0.0, SRGB_CHANNEL_MAX) as u8
+}
+
+/// Encodes a linear-light channel (`0.0..=1.0`) back into a clamped 8-bit sRGB channel rounding up (`RULE-027`).
+pub(crate) fn linear_to_srgb_channel_ceil(linear: f64) -> u8 {
+    let clamped = linear.clamp(0.0, 1.0);
+    let encoded = if clamped <= LINEAR_SRGB_THRESHOLD {
+        clamped * SRGB_LINEAR_SLOPE
+    } else {
+        SRGB_GAMMA_SCALE * clamped.powf(1.0 / SRGB_GAMMA_EXPONENT) - SRGB_GAMMA_OFFSET
+    };
+    (encoded * SRGB_CHANNEL_MAX)
+        .ceil()
         .clamp(0.0, SRGB_CHANNEL_MAX) as u8
 }
 
@@ -399,6 +412,30 @@ pub const fn terminal_selection_colors(colors: ThemeColors) -> TerminalSelection
         SELECTION_DARK_FG
     } else {
         SELECTION_LIGHT_FG
+    };
+    TerminalSelectionColors {
+        background,
+        foreground,
+    }
+}
+
+/// Computes terminal text selection colors from `colors`, layering optional `#RRGGBB` overrides.
+///
+/// When `bg_override` is supplied without `fg_override`, automatically selects whichever of
+/// dark or light ink maximizes WCAG contrast against the overridden selection background.
+pub fn terminal_selection_colors_with_overrides(
+    colors: ThemeColors,
+    bg_override: Option<u32>,
+    fg_override: Option<u32>,
+) -> TerminalSelectionColors {
+    let base = terminal_selection_colors(colors);
+    let background = bg_override.map_or(base.background, rgb_from_u32);
+    let foreground = match fg_override {
+        Some(fg) => rgb_from_u32(fg),
+        None if bg_override.is_some() => {
+            rgb_from_u32(contrasting_foreground_for_bg(background.to_u32()))
+        }
+        None => base.foreground,
     };
     TerminalSelectionColors {
         background,
@@ -450,6 +487,27 @@ mod tests {
                 "expected WCAG AA contrast for custom attention color #{custom_bg:06X}, got {ratio:.2}"
             );
         }
+
+        let dark_theme = ThemeColors::from_preset(ThemePreset::Midnight);
+        assert_eq!(
+            terminal_selection_colors_with_overrides(dark_theme, None, None),
+            terminal_selection_colors(dark_theme)
+        );
+        let light_bg_override =
+            terminal_selection_colors_with_overrides(dark_theme, Some(0xF5E0DC), None);
+        assert_eq!(light_bg_override.background, rgb_from_u32(0xF5E0DC));
+        assert!(wcag_contrast_ratio(light_bg_override.background, light_bg_override.foreground) >= 4.5);
+        let dark_bg_override =
+            terminal_selection_colors_with_overrides(dark_theme, Some(0x1E1E2E), None);
+        assert_eq!(dark_bg_override.background, rgb_from_u32(0x1E1E2E));
+        assert!(wcag_contrast_ratio(dark_bg_override.background, dark_bg_override.foreground) >= 4.5);
+        let explicit_both = terminal_selection_colors_with_overrides(
+            dark_theme,
+            Some(0x283457),
+            Some(0xC0CAF5),
+        );
+        assert_eq!(explicit_both.background, rgb_from_u32(0x283457));
+        assert_eq!(explicit_both.foreground, rgb_from_u32(0xC0CAF5));
     }
 
     #[test]
