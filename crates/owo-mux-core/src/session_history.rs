@@ -70,6 +70,7 @@ impl SessionHistoryEntry {
             linked_ticket_id: self.linked_ticket_id.clone(),
             buddy_species: self.buddy_species,
             buddy_icon: self.buddy_icon,
+            custom_buddy_id: None,
             buddy_note: None,
             active: false,
             tmux_pane_id: self.tmux_pane_id.clone(),

@@ -262,6 +262,8 @@ pub struct AppSettings {
     pub notifications: NotificationSettings,
     /// Bottom Status Bar visibility and per-segment display toggles.
     pub status_bar: StatusBarSettings,
+    /// When `true`, hidden local Buddy sprite packs under `assets/packs/` are unlocked and visible in pickers and Settings.
+    pub easter_egg_packs_unlocked: bool,
 }
 
 impl Default for AppSettings {
@@ -278,6 +280,7 @@ impl Default for AppSettings {
             keep_alive_enabled: true,
             notifications: NotificationSettings::default(),
             status_bar: StatusBarSettings::default(),
+            easter_egg_packs_unlocked: false,
         }
     }
 }
@@ -384,6 +387,10 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
     root.insert(
         "status_bar".into(),
         JsonValue::Object(status_bar_settings_to_json_map(&settings.status_bar)),
+    );
+    root.insert(
+        "easter_egg_packs_unlocked".into(),
+        JsonValue::Bool(settings.easter_egg_packs_unlocked),
     );
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
@@ -754,6 +761,11 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
     };
     let notifications = parse_notification_settings(root.get("notifications"))?;
     let status_bar = parse_status_bar_settings(root.get("status_bar"))?;
+    let easter_egg_packs_unlocked = parse_optional_bool_field(
+        root,
+        "easter_egg_packs_unlocked",
+        defaults.easter_egg_packs_unlocked,
+    )?;
 
     Ok(AppSettings {
         icon_pack,
@@ -767,6 +779,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         keep_alive_enabled,
         notifications,
         status_bar,
+        easter_egg_packs_unlocked,
     })
 }
 

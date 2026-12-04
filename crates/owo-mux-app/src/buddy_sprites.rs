@@ -7,7 +7,7 @@ use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use owo_mux_core::{
     AGENT_BUDDY_FRAME_COUNT, BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyIconId,
-    BuddyPose, BuddySpecies, CustomSpriteGrid, STANDARD_BUDDY_FRAME_COUNT,
+    BuddyPose, BuddySpecies, CustomSpriteGrid, MAX_PACK_STRIP_DIM, STANDARD_BUDDY_FRAME_COUNT,
 };
 
 use crate::agent_sprites::{AGENT_SPRITE_PIXEL_DIM, render_agent_buddy_bgra};
@@ -31,7 +31,7 @@ const TARGET_RETINA_SPRITE_PX: u32 = BUDDY_SPRITE_GRID_SIZE as u32 * BUDDY_SPRIT
 /// Maximum allowed output width or height after upscaling to bound memory usage.
 pub const MAX_UPSCALED_SPRITE_DIM: u32 = 512;
 /// Maximum number of cached custom sprite textures retained in `BuddySpriteAtlas`.
-pub const MAX_CACHED_CUSTOM_SPRITES: usize = 64;
+pub const MAX_CACHED_CUSTOM_SPRITES: usize = 192;
 
 /// Number of bytes per RGBA/BGRA pixel.
 const RGBA_BYTES_PER_PIXEL: usize = 4;
@@ -87,6 +87,13 @@ impl std::error::Error for SpriteError {}
 /// Decodes a standard 8-bit RGBA PNG byte slice enforcing `MAX_UPSCALED_SPRITE_DIM` bounds.
 pub fn decode_rgba_png(png_bytes: &[u8]) -> Result<RgbaSpriteBuffer, SpriteError> {
     decode_rgba_png_with_limits(png_bytes, MAX_UPSCALED_SPRITE_DIM, MAX_UPSCALED_SPRITE_DIM)
+}
+
+/// Decodes a local Buddy pack strip PNG enforcing `MAX_PACK_STRIP_DIM` bounds for `LocalBuddyPackAsset::to_pack` (`RULE-027`).
+pub fn decode_pack_strip_png(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let buf = decode_rgba_png_with_limits(png_bytes, MAX_PACK_STRIP_DIM, MAX_PACK_STRIP_DIM)
+        .map_err(|err| err.to_string())?;
+    Ok((buf.width, buf.height, buf.rgba))
 }
 
 /// Decodes a standard 8-bit RGBA PNG byte slice enforcing explicit `max_width x max_height` bounds (`PROG-064`).

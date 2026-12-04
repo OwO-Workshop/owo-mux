@@ -24,9 +24,10 @@ use owo_mux_core::{
     CockpitStateSnapshot, ControlCommand, ControlError, CoreError, CustomAmbientSpec,
     CustomBuddyCharacter, CycleDirection, DEFAULT_TERMINAL_FONT_SIZE_PX,
     DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode, DiscoveredArtifact,
-    DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget,
+    DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan, DispatchRequest,
+    EasterEggClickOutcome, EasterEggClickTracker, FocusTarget,
     Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
-    KeyModifiers, LayoutPreset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
+    KeyModifiers, LayoutPreset, LocalBuddyPack, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig,
     McpPolicy, NotificationSettingsUpdate, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction,
     PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter,
@@ -58,7 +59,7 @@ use owo_mux_core::{
     handle_removed_keep_alive_popover, is_safe_openable_url, is_ticket_sync_stale,
     is_valid_agent_command, load_ambient_state, load_app_settings_or_default, load_session_history,
     load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
-    normalize_html_artifact_path, persisted_adoption_target_index,
+    normalize_html_artifact_path, parse_local_pack_character_id, persisted_adoption_target_index,
     plan_worktree_dispatch_with_registry, project_status_bar, record_dismissed_remote_pane, remove_remote_host_from_config_path,
     remove_remote_host_from_config_path_with_legacy, resolve_active_session_repo,
     resolve_relative_artifact_path, resolve_restored_working_directory,
@@ -77,7 +78,7 @@ use owo_mux_core::{
     tickets_next_deadline_ms,
 };
 
-use crate::buddy_sprites::decode_rgba_png;
+use crate::buddy_sprites::{decode_pack_strip_png, decode_rgba_png};
 use crate::control_socket::UnixControlListener;
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::file_index::{
@@ -107,7 +108,8 @@ use crate::panels::{
     render_right_drawer, render_right_drawer_sliver, render_runbook_step_popover,
     render_session_tracker, render_sidebar_panel, render_status_bar, render_system_monitor_modal,
     render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
-    select_buddy_picker_custom_tab, select_buddy_picker_pack, toggle_buddy_character_picker,
+    select_buddy_picker_custom_tab, select_buddy_picker_local_pack, select_buddy_picker_pack,
+    toggle_buddy_character_picker_with_local_pack,
 };
 use crate::persistence_worker::PersistenceWorker;
 use crate::terminal_bridge::TerminalBridgeController;
@@ -613,6 +615,8 @@ pub struct CockpitShell {
     sidebar_context_menu: Option<(SidebarContextMenuTarget, Point<Pixels>)>,
     /// Active floating Buddy character picker targeting a Sidebar Session row, if any.
     buddy_picker: Option<BuddyCharacterPickerState>,
+    /// Rapid-click streak tracker backing the 8-click `"Choose Character"` Easter egg unlock.
+    easter_egg_clicks: EasterEggClickTracker,
     /// Active or threshold-armed Sidebar Session drag-reorder interaction shared by Expanded and Condensed modes.
     sidebar_drag: Option<SessionDragReorderState>,
     /// Window-coordinate vertical spans of rendered Sidebar Session items populated during GPUI `prepaint`.
@@ -675,6 +679,8 @@ pub struct CockpitShell {
     custom_palette_id: Option<String>,
     /// Pre-decoded animated multi-state custom Buddy characters keyed by asset slug.
     custom_buddy_characters: BTreeMap<String, Arc<CustomBuddyCharacter>>,
+    /// Pre-decoded visible local Buddy sprite packs loaded from `assets/packs/`.
+    local_buddy_packs: Vec<Arc<LocalBuddyPack>>,
     /// Lazily initialized `0o700` temp cache retaining remote SSH-pulled HTML files until app quit (`Drop`/`cleanup`).
     remote_artifact_cache: Option<Arc<RemoteArtifactCache>>,
     /// Monotonic generation tracker suppressing stale async remote SSH Artifact pulls.
@@ -1002,6 +1008,8 @@ impl CockpitShell {
                 }
             }
         }
+        let local_buddy_packs =
+            decode_visible_local_buddy_packs(&assets, app_settings.easter_egg_packs_unlocked);
         let custom_palette_id = startup_selections
             .palette_id
             .filter(|id| assets.palette(id).is_some());
@@ -1012,12 +1020,23 @@ impl CockpitShell {
                 .colors
                 .with_attention_color(app_settings.attention_color);
         }
-        if let Some(ref buddy_id) = startup_selections.workspace_buddy_id
-            && let Some(character) = custom_buddy_characters.get(buddy_id)
+        if let Some(ref pack_id) = startup_selections.workspace_pack_id
+            && let Some(pack) = local_buddy_packs.iter().find(|p| p.id() == pack_id)
         {
             buddies
                 .controller
-                .set_active_custom_buddy(Some(Arc::clone(character)));
+                .set_active_local_pack(Some(Arc::clone(pack)));
+        }
+        if let Some(ref buddy_id) = startup_selections.workspace_buddy_id
+            && let Some(character) = resolve_buddy_character_by_id(
+                &custom_buddy_characters,
+                &local_buddy_packs,
+                buddy_id,
+            )
+        {
+            buddies
+                .controller
+                .set_active_custom_buddy(Some(character));
         }
         let mut initial_ambient_state = restore_startup_ambient_state(ambient_state_path.as_deref());
         let startup_custom_ambient = initial_ambient_state
@@ -1036,6 +1055,7 @@ impl CockpitShell {
             dismissed_remote_panes,
             saved_remote_roster_hosts,
             startup_fallback_shell_pending,
+            restored_custom_buddies,
         } = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
@@ -1044,6 +1064,17 @@ impl CockpitShell {
             app_settings.default_sidebar_mode.to_sidebar_mode(),
             &mut last_error,
         );
+        for (session_id, custom_id) in restored_custom_buddies {
+            if let Some(character) = resolve_buddy_character_by_id(
+                &custom_buddy_characters,
+                &local_buddy_packs,
+                &custom_id,
+            ) {
+                buddies
+                    .controller
+                    .set_custom_character_override(session_id, character);
+            }
+        }
         let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller());
         let window_is_active = window.is_window_active();
         if let Err(err) = runtime.set_window_focused(window_is_active)
@@ -1270,6 +1301,7 @@ impl CockpitShell {
             sidebar_mode,
             sidebar_context_menu: None,
             buddy_picker: None,
+            easter_egg_clicks: EasterEggClickTracker::new(),
             sidebar_drag: None,
             sidebar_item_spans: Rc::new(RefCell::new(Vec::new())),
             sessions_state_path,
@@ -1301,6 +1333,7 @@ impl CockpitShell {
             assets,
             custom_palette_id,
             custom_buddy_characters,
+            local_buddy_packs,
             remote_artifact_cache: None,
             remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
             right_drawer_resize: RightPanelResizeState::new(),
@@ -1540,7 +1573,7 @@ impl CockpitShell {
         let buddy_deadline = self.buddies.next_frame_deadline_ms_with_kanban(
             self.runtime.controller(),
             self.window_is_active,
-            self.buddy_picker,
+            self.buddy_picker.as_ref(),
             self.kanban_buddies_visible(),
             now_ms,
         );
@@ -1673,7 +1706,7 @@ impl CockpitShell {
         if self.buddies.poll_frame_changed_if_visible_with_kanban(
             self.runtime.controller(),
             self.window_is_active,
-            self.buddy_picker,
+            self.buddy_picker.as_ref(),
             self.kanban_buddies_visible(),
             now_ms,
         ) {
@@ -1782,6 +1815,7 @@ impl CockpitShell {
             adopted_linked_ticket,
             spawned_fallback_shell,
             mut first_error,
+            restored_custom_buddies,
         } = reconcile_discovered_panes_into_runtime(
             &mut self.runtime,
             &mut self.buddies.controller,
@@ -1796,6 +1830,13 @@ impl CockpitShell {
             &mut self.startup_fallback_shell_pending,
             &mut self.next_session_label_number,
         );
+        for (session_id, custom_id) in restored_custom_buddies {
+            if let Some(character) = self.resolve_custom_or_pack_character(&custom_id) {
+                self.buddies
+                    .controller
+                    .set_custom_character_override(session_id, character);
+            }
+        }
 
         if adopted_linked_ticket {
             self.sync_tickets_to_controller();
@@ -2289,7 +2330,7 @@ impl CockpitShell {
                 }
                 let resolved_custom_buddy = match custom_buddy_id {
                     Some(Some(ref buddy_id)) => {
-                        let Some(character) = self.custom_buddy_characters.get(buddy_id).cloned()
+                        let Some(character) = self.resolve_custom_or_pack_character(buddy_id)
                         else {
                             return (
                                 Err(ControlError::Asset(
@@ -2938,7 +2979,7 @@ impl CockpitShell {
                             false,
                         );
                     }
-                    let Some(character) = self.custom_buddy_characters.get(&id).cloned() else {
+                    let Some(character) = self.resolve_custom_or_pack_character(&id) else {
                         return (
                             Err(ControlError::Asset(
                                 owo_mux_core::AssetError::NotFound {
@@ -4666,20 +4707,109 @@ impl CockpitShell {
             session_id,
         )
         .map_or_else(|| self.buddies.controller.active_pack(), BuddyIconId::pack);
-        let _opened = toggle_buddy_character_picker(
+        let initial_local_pack_id = self
+            .buddies
+            .controller
+            .custom_character_override_id(session_id)
+            .and_then(parse_local_pack_character_id)
+            .map(|(pack_id, _)| pack_id)
+            .or_else(|| {
+                (!self.buddies.controller.has_sprite_override(session_id))
+                    .then(|| self.buddies.controller.active_local_pack_id())
+                    .flatten()
+            })
+            .filter(|pack_id| self.local_buddy_packs.iter().any(|p| p.id() == *pack_id))
+            .map(str::to_string);
+        let _opened = toggle_buddy_character_picker_with_local_pack(
             &mut self.buddy_picker,
             session_id,
             anchor_y_px,
             initial_pack,
+            initial_local_pack_id,
         );
         self.reschedule_deadline_timer_if_sooner(cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
 
+    /// Resolves a standalone custom Buddy or unlocked local-pack character by ID (`RULE-027`).
+    fn resolve_custom_or_pack_character(&self, id: &str) -> Option<Arc<CustomBuddyCharacter>> {
+        resolve_buddy_character_by_id(&self.custom_buddy_characters, &self.local_buddy_packs, id)
+    }
+
+    /// Reloads local Buddy sprite packs from `assets/packs/` under the current unlock flag.
+    fn reload_local_buddy_packs(&mut self) {
+        if let Err(err) = self.assets.reload_packs() {
+            eprintln!("owo-mux failed to reload local buddy packs: {err}");
+        }
+        self.local_buddy_packs = decode_visible_local_buddy_packs(
+            &self.assets,
+            self.app_settings.easter_egg_packs_unlocked,
+        );
+    }
+
+    /// Handles a click on the `"Choose Character"` or `"BUDDY ICON PACK"` header for the 8-fast-click Easter egg unlock.
+    pub(crate) fn handle_easter_egg_header_click(&mut self, cx: &mut Context<Self>) {
+        let now_ms = self.elapsed_ms();
+        let previous_packs = self.local_buddy_packs.clone();
+        let outcome = apply_easter_egg_click_state(
+            &mut self.easter_egg_clicks,
+            &mut self.app_settings,
+            now_ms,
+        );
+        match outcome {
+            EasterEggHeaderOutcome::InProgress => {}
+            EasterEggHeaderOutcome::NewlyUnlocked => {
+                self.persist_settings_now();
+                self.reload_local_buddy_packs();
+                if let Some(first_hidden) = self
+                    .local_buddy_packs
+                    .iter()
+                    .find(|pack| pack.hidden())
+                    .cloned()
+                {
+                    let _ = select_buddy_picker_local_pack(&mut self.buddy_picker, first_hidden.id());
+                    let _ = self.push_toast(
+                        ToastRequest::new(ToastKind::Info, "Secret character pack unlocked!")
+                            .with_body(format!(
+                                "{} is now available in Choose Character and Settings.",
+                                first_hidden.label()
+                            )),
+                        cx,
+                    );
+                } else {
+                    let _ = self.push_toast(
+                        ToastRequest::new(ToastKind::Info, "Secret character packs unlocked!")
+                            .with_body(
+                                "Install local sprite packs in ~/Library/Application Support/owo-mux/assets/packs/<pack-id>/.",
+                            ),
+                        cx,
+                    );
+                }
+                self.reschedule_deadline_timer_if_sooner(cx);
+                cx.notify();
+            }
+            EasterEggHeaderOutcome::AlreadyUnlocked => {
+                self.reload_local_buddy_packs();
+                if self.local_buddy_packs != previous_packs {
+                    self.reschedule_deadline_timer_if_sooner(cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     /// Switches the preview pack tab inside the open Buddy character picker without closing it.
     pub(crate) fn select_buddy_picker_pack(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
         if select_buddy_picker_pack(&mut self.buddy_picker, pack) {
+            self.reschedule_deadline_timer_if_sooner(cx);
+            cx.notify();
+        }
+    }
+
+    /// Switches the open Buddy character picker to an unlocked local Buddy pack tab without closing it.
+    pub(crate) fn select_buddy_picker_local_pack(&mut self, pack_id: &str, cx: &mut Context<Self>) {
+        if select_buddy_picker_local_pack(&mut self.buddy_picker, pack_id) {
             self.reschedule_deadline_timer_if_sooner(cx);
             cx.notify();
         }
@@ -4693,6 +4823,59 @@ impl CockpitShell {
         }
     }
 
+    /// Applies an unlocked local Buddy pack workspace-wide to non-overridden Sessions without clearing overrides.
+    pub(crate) fn set_active_local_pack(&mut self, pack_id: &str, cx: &mut Context<Self>) {
+        let Some(pack) = self
+            .local_buddy_packs
+            .iter()
+            .find(|pack| pack.id() == pack_id)
+            .cloned()
+        else {
+            return;
+        };
+        if self.buddies.controller.active_local_pack_id() == Some(pack_id)
+            && self.buddies.controller.active_custom_buddy().is_none()
+        {
+            return;
+        }
+        self.buddies.controller.set_active_local_pack(Some(pack));
+        if let Some(picker) = self.buddy_picker.as_mut() {
+            picker.custom_tab_selected = false;
+            picker.selected_local_pack_id = Some(pack_id.to_string());
+        }
+        self.persist_asset_selections_now();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer_if_sooner(cx);
+        cx.notify();
+    }
+
+    /// Applies an unlocked local Buddy pack workspace-wide and clears every per-Session sprite override.
+    pub(crate) fn apply_local_pack_to_all(&mut self, pack_id: &str, cx: &mut Context<Self>) {
+        let Some(pack) = self
+            .local_buddy_packs
+            .iter()
+            .find(|pack| pack.id() == pack_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.buddies.controller.set_active_local_pack(Some(pack));
+        self.buddies.controller.clear_all_sprite_overrides();
+        for (_, pending) in &mut self.pending_remote_sessions {
+            pending.buddy_icon = None;
+            pending.buddy_species = None;
+            pending.custom_buddy_id = None;
+        }
+        if let Some(picker) = self.buddy_picker.as_mut() {
+            picker.custom_tab_selected = false;
+            picker.selected_local_pack_id = Some(pack_id.to_string());
+        }
+        self.persist_asset_selections_now();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer_if_sooner(cx);
+        cx.notify();
+    }
+
     /// Applies a saved custom Buddy character workspace-wide to all Sessions, closes the picker, and persists selection.
     pub(crate) fn apply_custom_buddy_to_all(
         &mut self,
@@ -4700,7 +4883,7 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(character) = self.custom_buddy_characters.get(buddy_id).cloned() {
+        if let Some(character) = self.resolve_custom_or_pack_character(buddy_id) {
             self.buddies.controller.clear_all_sprite_overrides();
             self.buddies
                 .controller
@@ -4722,6 +4905,7 @@ impl CockpitShell {
         if self.buddies.controller.active_pack() == pack
             && self.app_settings.icon_pack == pack
             && self.buddies.controller.active_custom_buddy().is_none()
+            && self.buddies.controller.active_local_pack().is_none()
         {
             return;
         }
@@ -4730,6 +4914,7 @@ impl CockpitShell {
         if let Some(picker) = self.buddy_picker.as_mut() {
             picker.selected_pack = pack;
             picker.custom_tab_selected = false;
+            picker.selected_local_pack_id = None;
         }
         self.persist_settings_now();
         self.persist_asset_selections_now();
@@ -4741,7 +4926,8 @@ impl CockpitShell {
     /// Switches the workspace-wide active Icon Pack and clears every per-Session sprite override
     /// so all open Sessions immediately display `pack` while preserving custom Buddy notes.
     pub(crate) fn apply_icon_pack_to_all(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
-        let had_custom_workspace = self.buddies.controller.active_custom_buddy().is_some();
+        let had_custom_workspace = self.buddies.controller.active_custom_buddy().is_some()
+            || self.buddies.controller.active_local_pack().is_some();
         if !apply_icon_pack_to_all_state(
             &mut self.buddies.controller,
             &mut self.app_settings,
@@ -4978,6 +5164,7 @@ impl CockpitShell {
                         anchor_y_px,
                         selected_pack: initial_pack,
                         custom_tab_selected: false,
+                        selected_local_pack_id: None,
                     });
                     self.reschedule_deadline_timer_if_sooner(cx);
                 } else {
@@ -5169,6 +5356,12 @@ impl CockpitShell {
             .collect();
         SettingsSnapshot {
             icon_pack: self.buddies.controller.active_pack(),
+            active_local_pack_id: self
+                .buddies
+                .controller
+                .active_local_pack_id()
+                .map(str::to_string),
+            visible_local_packs: self.local_buddy_packs.clone(),
             theme_preset: self.theme_preset,
             custom_palette_id: self.custom_palette_id.clone(),
             custom_palettes,
@@ -5392,7 +5585,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Atomically persists active custom palette and workspace custom Buddy selections to `assets/selections.json`.
+    /// Atomically persists active custom palette, workspace Buddy, and local pack selections to `assets/selections.json`.
     fn persist_asset_selections_now(&self) {
         let selections = ActiveAssetSelections {
             palette_id: self.custom_palette_id.clone(),
@@ -5400,6 +5593,11 @@ impl CockpitShell {
                 .buddies
                 .controller
                 .active_custom_buddy_id()
+                .map(str::to_string),
+            workspace_pack_id: self
+                .buddies
+                .controller
+                .active_local_pack_id()
                 .map(str::to_string),
         };
         if let Err(err) = self.assets.save_selections(&selections) {
@@ -6227,7 +6425,7 @@ impl CockpitShell {
                 self.buddy_picker = None;
                 if self.runtime.controller().session(session_id).is_none() {
                     Err(ControlError::Core(CoreError::UnknownSession(session_id)))
-                } else if let Some(character) = self.custom_buddy_characters.get(&id).cloned() {
+                } else if let Some(character) = self.resolve_custom_or_pack_character(&id) {
                     self.buddies
                         .controller
                         .set_custom_character_override(session_id, character);
@@ -9096,7 +9294,7 @@ impl CockpitShell {
             }
         }
 
-        let has_live_buddy_picker = self.buddy_picker.is_some_and(|picker| {
+        let has_live_buddy_picker = self.buddy_picker.as_ref().is_some_and(|picker| {
             let controller = self.runtime.controller();
             controller.is_panel_visible(PanelSlot::Sidebar)
                 && controller.session(picker.session_id).is_some()
@@ -12160,6 +12358,7 @@ impl CockpitShell {
         };
         let active_buddy_picker_session_id = self
             .buddy_picker
+            .as_ref()
             .filter(|picker| controller.session(picker.session_id).is_some())
             .map(|picker| picker.session_id);
         let active_sidebar_drag = self
@@ -12453,7 +12652,9 @@ impl Render for CockpitShell {
         });
         let active_buddy_picker = self
             .buddy_picker
-            .filter(|picker| controller.session(picker.session_id).is_some());
+            .as_ref()
+            .filter(|picker| controller.session(picker.session_id).is_some())
+            .cloned();
         let is_resizing_right_drawer = self.right_drawer_resize.is_dragging();
         let resize_drag_capture = is_resizing_right_drawer.then(|| {
             let move_entity = cx.entity().clone();
@@ -12592,6 +12793,7 @@ impl Render for CockpitShell {
                 controller,
                 &mut self.buddies,
                 &custom_buddy_list,
+                &self.local_buddy_packs,
                 picker,
                 now_ms,
                 BuddyCharacterPickerViewport {
@@ -13056,6 +13258,8 @@ struct RestoredStartupSessions {
     saved_remote_roster_hosts: HashSet<HostId>,
     /// `true` when startup deferred spawning a fallback local shell until configured `tmux` Hosts settle.
     startup_fallback_shell_pending: bool,
+    /// Restored `(session_id, custom_buddy_id)` pairs applied after `restore_startup_sessions`.
+    restored_custom_buddies: Vec<(SessionId, String)>,
 }
 
 /// Determines whether local persistent `tmux` should eagerly bootstrap an empty `owo-mux-local`
@@ -13191,6 +13395,8 @@ struct ReconcileDiscoveredOutcome {
     spawned_fallback_shell: bool,
     /// First non-fatal backend/runtime error observed during reconciliation, if any.
     first_error: Option<CoreError>,
+    /// Restored `(session_id, custom_buddy_id)` pairs from adopted persisted `tmux` Sessions.
+    restored_custom_buddies: Vec<(SessionId, String)>,
 }
 
 /// Drains discovered `tmux` panes, adopts eligible saved/local/first-seen panes in saved order,
@@ -13308,6 +13514,9 @@ fn reconcile_discovered_panes_into_runtime(
                             eprintln!(
                                 "owo-mux failed to restore metadata for remote session {session_id}: {meta_err}"
                             );
+                        }
+                        if let Some(custom_id) = saved.custom_buddy_id.clone() {
+                            outcome.restored_custom_buddies.push((session_id, custom_id));
                         }
                         if saved.active
                             && !user_switched_session
@@ -13476,6 +13685,7 @@ fn restore_startup_sessions(
     let mut pending_local_count: u64 = 0;
     let mut max_seen_label_number: u64 = 0;
     let mut restored_sidebar_mode = default_sidebar_mode;
+    let mut restored_custom_buddies: Vec<(SessionId, String)> = Vec::new();
 
     if let Some(state) = loaded_state {
         restored_sidebar_mode = state.sidebar_mode;
@@ -13556,6 +13766,9 @@ fn restore_startup_sessions(
                             "owo-mux failed to restore metadata for local session {session_id}: {err}"
                         );
                     }
+                    if let Some(custom_id) = entry.custom_buddy_id.clone() {
+                        restored_custom_buddies.push((session_id, custom_id));
+                    }
                 }
                 Err(err) => {
                     eprintln!(
@@ -13608,6 +13821,7 @@ fn restore_startup_sessions(
         dismissed_remote_panes,
         saved_remote_roster_hosts,
         startup_fallback_shell_pending,
+        restored_custom_buddies,
     }
 }
 
@@ -13647,6 +13861,73 @@ fn default_shell_label() -> String {
 fn decode_custom_buddy_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let buf = decode_rgba_png(bytes).map_err(|err| err.to_string())?;
     Ok((buf.width, buf.height, buf.rgba))
+}
+
+/// Decodes all visible local Buddy sprite packs from `assets` under `easter_egg_unlocked`, logging corrupt packs without failing startup (`RULE-025`).
+fn decode_visible_local_buddy_packs(
+    assets: &AssetRegistry,
+    easter_egg_unlocked: bool,
+) -> Vec<Arc<LocalBuddyPack>> {
+    let mut decoded = Vec::new();
+    for pack_asset in assets.visible_packs(easter_egg_unlocked) {
+        match pack_asset.to_pack(decode_pack_strip_png) {
+            Ok(pack) => decoded.push(pack),
+            Err(err) => {
+                eprintln!(
+                    "owo-mux failed to decode local buddy pack `{}`: {err}",
+                    pack_asset.id
+                );
+            }
+        }
+    }
+    decoded
+}
+
+/// Resolves a Buddy character ID against standalone custom Buddies and unlocked local Buddy packs (`RULE-027`).
+fn resolve_buddy_character_by_id(
+    custom_buddies: &BTreeMap<String, Arc<CustomBuddyCharacter>>,
+    local_packs: &[Arc<LocalBuddyPack>],
+    id: &str,
+) -> Option<Arc<CustomBuddyCharacter>> {
+    if let Some(character) = custom_buddies.get(id) {
+        return Some(Arc::clone(character));
+    }
+    for pack in local_packs {
+        if let Some(character) = pack.character_by_id(id) {
+            return Some(Arc::clone(character));
+        }
+    }
+    None
+}
+
+/// Pure outcome of advancing the `"Choose Character"` 8-fast-click Easter egg state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EasterEggHeaderOutcome {
+    /// Click streak progressed without reaching 8 consecutive fast clicks yet.
+    InProgress,
+    /// Click streak hit 8 fast clicks and flipped `app_settings.easter_egg_packs_unlocked` from `false` to `true`.
+    NewlyUnlocked,
+    /// Click streak hit 8 fast clicks while hidden packs were already unlocked (idempotent).
+    AlreadyUnlocked,
+}
+
+/// Purely advances `tracker` at monotonic `now_ms` and flips `app_settings.easter_egg_packs_unlocked` once (`RULE-024`).
+fn apply_easter_egg_click_state(
+    tracker: &mut EasterEggClickTracker,
+    app_settings: &mut AppSettings,
+    now_ms: u64,
+) -> EasterEggHeaderOutcome {
+    match tracker.register_click(now_ms) {
+        EasterEggClickOutcome::Progress { .. } => EasterEggHeaderOutcome::InProgress,
+        EasterEggClickOutcome::Unlocked => {
+            if app_settings.easter_egg_packs_unlocked {
+                EasterEggHeaderOutcome::AlreadyUnlocked
+            } else {
+                app_settings.easter_egg_packs_unlocked = true;
+                EasterEggHeaderOutcome::NewlyUnlocked
+            }
+        }
+    }
 }
 
 /// Owned snapshot of one local or remote directory passed into background git repository discovery.
@@ -14854,11 +15135,14 @@ fn apply_icon_pack_to_all_state(
     pack: IconPackId,
 ) -> bool {
     let has_live_overrides = buddies.has_any_sprite_overrides();
-    let has_pending_overrides = pending_remote_sessions
-        .iter()
-        .any(|(_, session)| session.buddy_icon.is_some() || session.buddy_species.is_some());
+    let has_pending_overrides = pending_remote_sessions.iter().any(|(_, session)| {
+        session.buddy_icon.is_some()
+            || session.buddy_species.is_some()
+            || session.custom_buddy_id.is_some()
+    });
     if buddies.active_pack() == pack
         && app_settings.icon_pack == pack
+        && buddies.active_local_pack().is_none()
         && !has_live_overrides
         && !has_pending_overrides
     {
@@ -14869,10 +15153,13 @@ fn apply_icon_pack_to_all_state(
     app_settings.icon_pack = pack;
     if let Some(picker) = buddy_picker.as_mut() {
         picker.selected_pack = pack;
+        picker.custom_tab_selected = false;
+        picker.selected_local_pack_id = None;
     }
     for (_, pending) in pending_remote_sessions {
         pending.buddy_icon = None;
         pending.buddy_species = None;
+        pending.custom_buddy_id = None;
     }
     true
 }
@@ -15264,6 +15551,7 @@ mod tests {
             anchor_y_px: 120.0,
             selected_pack: IconPackId::OwOStandard,
             custom_tab_selected: false,
+            selected_local_pack_id: None,
         });
 
         assert_eq!(
@@ -15326,6 +15614,7 @@ mod tests {
                     linked_ticket_id: None,
                     buddy_species: None,
                     buddy_icon: None,
+                    custom_buddy_id: None,
                     buddy_note: None,
                     active: true,
                     tmux_pane_id: Some("%0".into()),
@@ -15341,6 +15630,7 @@ mod tests {
                     linked_ticket_id: None,
                     buddy_species: None,
                     buddy_icon: None,
+                    custom_buddy_id: None,
                     buddy_note: None,
                     active: false,
                     tmux_pane_id: Some("%5".into()),
@@ -15649,6 +15939,7 @@ mod tests {
                     linked_ticket_id: None,
                     buddy_species: None,
                     buddy_icon: None,
+                    custom_buddy_id: None,
                     buddy_note: None,
                     active: true,
                     tmux_pane_id: Some("%0".into()),
@@ -15661,6 +15952,7 @@ mod tests {
                     linked_ticket_id: None,
                     buddy_species: None,
                     buddy_icon: None,
+                    custom_buddy_id: None,
                     buddy_note: None,
                     active: false,
                     tmux_pane_id: None,
@@ -15682,6 +15974,7 @@ mod tests {
             dismissed_remote_panes: _,
             saved_remote_roster_hosts: _,
             startup_fallback_shell_pending: _,
+            restored_custom_buddies: _,
         } = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
@@ -15838,6 +16131,7 @@ mod tests {
                 linked_ticket_id: None,
                 buddy_species: None,
                 buddy_icon: None,
+                custom_buddy_id: None,
                 buddy_note: None,
                 active: true,
                 tmux_pane_id: Some("%1".into()),
@@ -15863,6 +16157,7 @@ mod tests {
                     linked_ticket_id: None,
                     buddy_species: None,
                     buddy_icon: None,
+                    custom_buddy_id: None,
                     buddy_note: None,
                     active: true,
                     tmux_pane_id: Some("%0".into()),
@@ -15927,6 +16222,7 @@ mod tests {
                     linked_ticket_id: None,
                     buddy_species: None,
                     buddy_icon: None,
+                    custom_buddy_id: None,
                     buddy_note: None,
                     active: false,
                     tmux_pane_id: Some("%1".into()),
@@ -15939,6 +16235,7 @@ mod tests {
                     linked_ticket_id: None,
                     buddy_species: None,
                     buddy_icon: None,
+                    custom_buddy_id: None,
                     buddy_note: None,
                     active: true,
                     tmux_pane_id: Some("%2".into()),
@@ -17092,6 +17389,7 @@ mod tests {
             anchor_y_px: 120.0,
             selected_pack: IconPackId::OwOStandard,
             custom_tab_selected: false,
+            selected_local_pack_id: None,
         });
         let mut pending_remote = vec![(
             0usize,
@@ -17102,6 +17400,7 @@ mod tests {
                 linked_ticket_id: None,
                 buddy_species: Some(owo_mux_core::BuddySpecies::Clack),
                 buddy_icon: Some(BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Clack)),
+                custom_buddy_id: None,
                 buddy_note: Some("remote note".into()),
                 active: false,
                 tmux_pane_id: Some("%4".into()),
@@ -17119,7 +17418,7 @@ mod tests {
         assert_eq!(buddies.active_pack(), IconPackId::Agent);
         assert_eq!(app_settings.icon_pack, IconPackId::Agent);
         assert_eq!(
-            picker.map(|state| state.selected_pack),
+            picker.as_ref().map(|state| state.selected_pack),
             Some(IconPackId::Agent)
         );
         assert!(!buddies.has_any_sprite_overrides());
@@ -17740,6 +18039,7 @@ mod tests {
                     linked_ticket_id: None,
                     buddy_species: None,
                     buddy_icon: None,
+                    custom_buddy_id: None,
                     buddy_note: None,
                     active: false,
                     tmux_pane_id: Some("%1".into()),
@@ -17755,6 +18055,7 @@ mod tests {
                     linked_ticket_id: None,
                     buddy_species: None,
                     buddy_icon: None,
+                    custom_buddy_id: None,
                     buddy_note: None,
                     active: true,
                     tmux_pane_id: Some("%4".into()),
@@ -18179,5 +18480,82 @@ mod tests {
         assert!(!toast_only.contains(PanelDirtyMask::TERMINAL));
         assert!(!toast_only.contains(PanelDirtyMask::SIDEBAR));
         assert!(!toast_only.contains(PanelDirtyMask::AMBIENT));
+    }
+
+    #[test]
+    fn easter_egg_header_click_state_unlocks_once_and_is_idempotent() {
+        let mut tracker = EasterEggClickTracker::new();
+        let mut settings = AppSettings::default();
+        assert!(!settings.easter_egg_packs_unlocked);
+
+        for click in 1..8u64 {
+            assert_eq!(
+                apply_easter_egg_click_state(&mut tracker, &mut settings, click * 150),
+                EasterEggHeaderOutcome::InProgress
+            );
+            assert!(!settings.easter_egg_packs_unlocked);
+        }
+        assert_eq!(
+            apply_easter_egg_click_state(&mut tracker, &mut settings, 8 * 150),
+            EasterEggHeaderOutcome::NewlyUnlocked
+        );
+        assert!(settings.easter_egg_packs_unlocked);
+
+        for click in 1..8u64 {
+            assert_eq!(
+                apply_easter_egg_click_state(&mut tracker, &mut settings, 5_000 + click * 150),
+                EasterEggHeaderOutcome::InProgress
+            );
+        }
+        assert_eq!(
+            apply_easter_egg_click_state(&mut tracker, &mut settings, 5_000 + 8 * 150),
+            EasterEggHeaderOutcome::AlreadyUnlocked
+        );
+        assert!(settings.easter_egg_packs_unlocked);
+    }
+
+    #[test]
+    fn resolve_buddy_character_by_id_finds_standalone_and_local_pack_characters()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let grid = owo_mux_core::CustomSpriteGrid::new(2, 2, vec![255u8; 16])?;
+        let standalone = Arc::new(CustomBuddyCharacter::new(
+            "pixel_fox".into(),
+            "Pixel Fox".into(),
+            vec![grid.clone()],
+            vec![grid.clone()],
+            vec![grid.clone()],
+            vec![grid.clone()],
+        ));
+        let pack_char = Arc::new(CustomBuddyCharacter::new(
+            "pack:retro-pack:demo-pal".into(),
+            "Demo Pal".into(),
+            vec![grid.clone()],
+            vec![grid.clone()],
+            vec![grid.clone()],
+            vec![grid],
+        ));
+        let mut custom = BTreeMap::new();
+        custom.insert("pixel_fox".to_string(), Arc::clone(&standalone));
+        let packs = vec![Arc::new(LocalBuddyPack::new(
+            "retro-pack".into(),
+            "Retro Pack".into(),
+            None,
+            true,
+            vec![Arc::clone(&pack_char)],
+        ))];
+
+        assert_eq!(
+            resolve_buddy_character_by_id(&custom, &packs, "pixel_fox"),
+            Some(standalone)
+        );
+        assert_eq!(
+            resolve_buddy_character_by_id(&custom, &packs, "pack:retro-pack:demo-pal"),
+            Some(pack_char)
+        );
+        assert_eq!(
+            resolve_buddy_character_by_id(&custom, &packs, "pack:retro-pack:missing"),
+            None
+        );
+        Ok(())
     }
 }

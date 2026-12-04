@@ -89,6 +89,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 linked_ticket_id: Some(TicketId::new("owner/repo#31")),
                 buddy_species: Some(BuddySpecies::Wisp),
                 buddy_icon: None,
+                custom_buddy_id: None,
                 buddy_note: Some("Shipping v2".into()),
                 active: false,
                 tmux_pane_id: None,
@@ -101,6 +102,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 linked_ticket_id: None,
                 buddy_species: Some(BuddySpecies::Clack),
                 buddy_icon: None,
+                custom_buddy_id: None,
                 buddy_note: None,
                 active: true,
                 tmux_pane_id: Some("%3".into()),
@@ -137,6 +139,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             linked_ticket_id: None,
             buddy_species: Some(BuddySpecies::Pincer),
             buddy_icon: None,
+            custom_buddy_id: None,
             buddy_note: Some("hello".into()),
             active: true,
             tmux_pane_id: None,
@@ -157,6 +160,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             linked_ticket_id: Some(TicketId::new("owner/repo#42")),
             buddy_species: Some(BuddySpecies::Spark),
             buddy_icon: None,
+            custom_buddy_id: None,
             buddy_note: None,
             active: true,
             tmux_pane_id: None,
@@ -279,6 +283,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             linked_ticket_id: Some(TicketId::new("owner/repo#99")),
             buddy_species: Some(BuddySpecies::Pip),
             buddy_icon: None,
+            custom_buddy_id: None,
             buddy_note: Some("Pending".into()),
             active: true,
             tmux_pane_id: Some("%7".into()),
@@ -291,6 +296,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             linked_ticket_id: None,
             buddy_species: None,
             buddy_icon: None,
+            custom_buddy_id: None,
             buddy_note: None,
             active: false,
             tmux_pane_id: Some("%3".into()),
@@ -394,6 +400,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
         linked_ticket_id: None,
         buddy_species: Some(BuddySpecies::Spark),
         buddy_icon: None,
+        custom_buddy_id: None,
         buddy_note: Some("Standalone note".into()),
         active: true,
         tmux_pane_id: None,
@@ -412,6 +419,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
         linked_ticket_id: None,
         buddy_species: Some(BuddySpecies::Hex),
         buddy_icon: None,
+        custom_buddy_id: None,
         buddy_note: Some(oversized_note),
         active: false,
         tmux_pane_id: None,
@@ -639,6 +647,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         linked_ticket_id: None,
         buddy_species: None,
         buddy_icon: None,
+        custom_buddy_id: None,
         buddy_note: None,
         active: true,
         tmux_pane_id: Some("%5".into()),
@@ -651,6 +660,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         linked_ticket_id: None,
         buddy_species: None,
         buddy_icon: None,
+        custom_buddy_id: None,
         buddy_note: None,
         active: false,
         tmux_pane_id: Some("%2".into()),
@@ -782,6 +792,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
                 linked_ticket_id: None,
                 buddy_species: None,
                 buddy_icon: None,
+                custom_buddy_id: None,
                 buddy_note: None,
                 active: false,
                 tmux_pane_id: Some("%99".into()),
@@ -1007,6 +1018,7 @@ fn sessions_state_persists_folders_backward_compatibly_and_normalizes_dangling_f
         linked_ticket_id: None,
         buddy_species: None,
         buddy_icon: None,
+        custom_buddy_id: None,
         buddy_note: None,
         active: false,
         tmux_pane_id: Some("%11".into()),
@@ -1080,6 +1092,7 @@ fn reordered_folders_round_trip_through_sessions_json_and_remote_adoption()
             linked_ticket_id: None,
             buddy_species: None,
             buddy_icon: None,
+            custom_buddy_id: None,
             buddy_note: None,
             active: false,
             tmux_pane_id: Some("%21".into()),
@@ -1137,5 +1150,56 @@ fn reordered_folders_round_trip_through_sessions_json_and_remote_adoption()
             .and_then(|session| session.folder_id.as_deref()),
         Some(f_gamma.id.as_str())
     );
+    Ok(())
+}
+
+#[test]
+fn persisted_session_custom_buddy_id_round_trips_and_defaults_none_for_legacy_json()
+-> Result<(), Box<dyn std::error::Error>> {
+    let legacy_json = r#"{
+      "version": 1,
+      "sessions": [
+        {"host_id": "local", "title": "zsh #1", "active": true}
+      ]
+    }"#;
+    let legacy = parse_sessions_state(legacy_json)?;
+    assert_eq!(legacy.sessions.len(), 1);
+    assert_eq!(legacy.sessions[0].custom_buddy_id, None);
+
+    let mut runtime = build_sim_runtime()?;
+    let mut buddies = BuddyStateController::new();
+    let s1 = runtime.spawn_local_session("pack-session".into(), None)?;
+    let frame = owo_mux_core::CustomSpriteGrid::new(2, 2, vec![255u8; 16])?;
+    let character = std::sync::Arc::new(owo_mux_core::CustomBuddyCharacter::new(
+        "pack:retro-pack:pixel-pal".into(),
+        "Pixel Pal".into(),
+        vec![frame.clone()],
+        vec![frame.clone()],
+        vec![frame.clone()],
+        vec![frame],
+    ));
+    buddies.set_custom_character_override(s1, character);
+
+    let captured = capture_persisted_sessions(runtime.controller(), &buddies, &[], |_| None);
+    assert_eq!(
+        captured.sessions[0].custom_buddy_id.as_deref(),
+        Some("pack:retro-pack:pixel-pal")
+    );
+    let serialized = serialize_sessions_state(&captured);
+    assert!(serialized.contains("\"custom_buddy_id\":\"pack:retro-pack:pixel-pal\""));
+    let reparsed = parse_sessions_state(&serialized)?;
+    assert_eq!(
+        reparsed.sessions[0].custom_buddy_id.as_deref(),
+        Some("pack:retro-pack:pixel-pal")
+    );
+
+    let invalid_custom_json = r#"{
+      "version": 1,
+      "sessions": [
+        {"host_id": "local", "title": "bad", "custom_buddy_id": "../evil", "active": false}
+      ]
+    }"#;
+    let reparsed_invalid = parse_sessions_state(invalid_custom_json)?;
+    assert_eq!(reparsed_invalid.sessions[0].custom_buddy_id, None);
     Ok(())
 }

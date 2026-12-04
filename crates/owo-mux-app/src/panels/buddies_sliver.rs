@@ -6,8 +6,8 @@ use gpui::{
 use owo_mux_core::{
     BuddyIconId, BuddyPose, BuddySpriteCommand, BuddyStateController, BuddyViewState,
     CockpitController, ControlError, CustomBuddyCharacter, DetectedAgentKind, IconPackId,
-    PanelSlot, SessionId, TYPING_FRAME_DURATION_MS, ThemeColors, apply_buddy_sprite_command,
-    frame_index_for_icon_at,
+    LocalBuddyPack, PanelSlot, SessionId, TYPING_FRAME_DURATION_MS, ThemeColors,
+    apply_buddy_sprite_command, frame_index_for_icon_at,
 };
 
 use crate::buddy_sprites::{BUDDY_SPRITE_LOGICAL_PX, BuddySpriteAtlas};
@@ -151,7 +151,7 @@ fn buddy_character_picker_anchor(
 }
 
 /// Transient UI state for the floating multi-pack Sidebar Buddy character picker popover.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BuddyCharacterPickerState {
     /// Target Session whose Buddy character will be updated on selection.
     pub(crate) session_id: SessionId,
@@ -161,16 +161,33 @@ pub(crate) struct BuddyCharacterPickerState {
     pub(crate) selected_pack: IconPackId,
     /// When `true`, displays the saved Custom Buddy characters tab instead of `selected_pack`.
     pub(crate) custom_tab_selected: bool,
+    /// When `Some(pack_id)`, displays the unlocked local Buddy sprite pack tab instead of built-in or Custom tabs.
+    pub(crate) selected_local_pack_id: Option<String>,
 }
 
 /// Toggles the Buddy character picker for `session_id`: closes if already targeting `session_id`, otherwise opens or switches target on `initial_pack`.
+#[cfg(test)]
 pub(crate) fn toggle_buddy_character_picker(
     picker: &mut Option<BuddyCharacterPickerState>,
     session_id: SessionId,
     anchor_y_px: f32,
     initial_pack: IconPackId,
 ) -> bool {
-    if picker.is_some_and(|state| state.session_id == session_id) {
+    toggle_buddy_character_picker_with_local_pack(picker, session_id, anchor_y_px, initial_pack, None)
+}
+
+/// Toggles the Buddy character picker for `session_id`, optionally focusing an unlocked local pack tab on open.
+pub(crate) fn toggle_buddy_character_picker_with_local_pack(
+    picker: &mut Option<BuddyCharacterPickerState>,
+    session_id: SessionId,
+    anchor_y_px: f32,
+    initial_pack: IconPackId,
+    initial_local_pack_id: Option<String>,
+) -> bool {
+    if picker
+        .as_ref()
+        .is_some_and(|state| state.session_id == session_id)
+    {
         *picker = None;
         false
     } else {
@@ -179,6 +196,7 @@ pub(crate) fn toggle_buddy_character_picker(
             anchor_y_px,
             selected_pack: initial_pack,
             custom_tab_selected: false,
+            selected_local_pack_id: initial_local_pack_id,
         });
         true
     }
@@ -192,11 +210,15 @@ pub(crate) fn select_buddy_picker_pack(
     let Some(state) = picker.as_mut() else {
         return false;
     };
-    if state.selected_pack == pack && !state.custom_tab_selected {
+    if state.selected_pack == pack
+        && !state.custom_tab_selected
+        && state.selected_local_pack_id.is_none()
+    {
         return false;
     }
     state.selected_pack = pack;
     state.custom_tab_selected = false;
+    state.selected_local_pack_id = None;
     true
 }
 
@@ -207,10 +229,27 @@ pub(crate) fn select_buddy_picker_custom_tab(
     let Some(state) = picker.as_mut() else {
         return false;
     };
-    if state.custom_tab_selected {
+    if state.custom_tab_selected && state.selected_local_pack_id.is_none() {
         return false;
     }
     state.custom_tab_selected = true;
+    state.selected_local_pack_id = None;
+    true
+}
+
+/// Switches the Buddy character picker to an unlocked local Buddy sprite pack tab, returning `true` if changed.
+pub(crate) fn select_buddy_picker_local_pack(
+    picker: &mut Option<BuddyCharacterPickerState>,
+    pack_id: &str,
+) -> bool {
+    let Some(state) = picker.as_mut() else {
+        return false;
+    };
+    if !state.custom_tab_selected && state.selected_local_pack_id.as_deref() == Some(pack_id) {
+        return false;
+    }
+    state.custom_tab_selected = false;
+    state.selected_local_pack_id = Some(pack_id.to_string());
     true
 }
 
@@ -328,7 +367,7 @@ impl BuddiesSliverState {
         &mut self,
         cockpit: &CockpitController,
         window_is_active: bool,
-        picker: Option<BuddyCharacterPickerState>,
+        picker: Option<&BuddyCharacterPickerState>,
         now_ms: u64,
     ) -> bool {
         self.poll_frame_changed_if_visible_with_kanban(
@@ -348,7 +387,7 @@ impl BuddiesSliverState {
         &mut self,
         cockpit: &CockpitController,
         window_is_active: bool,
-        picker: Option<BuddyCharacterPickerState>,
+        picker: Option<&BuddyCharacterPickerState>,
         kanban_buddies_visible: bool,
         now_ms: u64,
     ) -> bool {
@@ -378,13 +417,24 @@ impl BuddiesSliverState {
             signature = signature
                 .wrapping_mul(BUDDY_PICKER_SIGNATURE_MIX)
                 .wrapping_add(active_picker.session_id.raw());
-            signature = signature
-                .wrapping_mul(BUDDY_PICKER_SIGNATURE_MIX)
-                .wrapping_add(if active_picker.custom_tab_selected {
-                    IconPackId::ALL.len() as u64
-                } else {
-                    active_picker.selected_pack.index() as u64
-                });
+            if let Some(local_pack_id) = active_picker.selected_local_pack_id.as_deref() {
+                signature = signature
+                    .wrapping_mul(BUDDY_PICKER_SIGNATURE_MIX)
+                    .wrapping_add((IconPackId::ALL.len() + 1) as u64);
+                for &byte in local_pack_id.as_bytes() {
+                    signature = signature
+                        .wrapping_mul(BUDDY_PICKER_SIGNATURE_MIX)
+                        .wrapping_add(u64::from(byte));
+                }
+            } else {
+                signature = signature
+                    .wrapping_mul(BUDDY_PICKER_SIGNATURE_MIX)
+                    .wrapping_add(if active_picker.custom_tab_selected {
+                        IconPackId::ALL.len() as u64
+                    } else {
+                        active_picker.selected_pack.index() as u64
+                    });
+            }
             signature = signature
                 .wrapping_mul(BUDDY_PICKER_SIGNATURE_MIX)
                 .wrapping_add(picker_step);
@@ -403,7 +453,7 @@ impl BuddiesSliverState {
         &self,
         cockpit: &CockpitController,
         window_is_active: bool,
-        picker: Option<BuddyCharacterPickerState>,
+        picker: Option<&BuddyCharacterPickerState>,
         now_ms: u64,
     ) -> Option<u64> {
         self.next_frame_deadline_ms_with_kanban(cockpit, window_is_active, picker, false, now_ms)
@@ -414,7 +464,7 @@ impl BuddiesSliverState {
         &self,
         cockpit: &CockpitController,
         window_is_active: bool,
-        picker: Option<BuddyCharacterPickerState>,
+        picker: Option<&BuddyCharacterPickerState>,
         kanban_buddies_visible: bool,
         now_ms: u64,
     ) -> Option<u64> {
@@ -503,6 +553,7 @@ pub(crate) fn render_buddy_character_picker(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
     custom_buddies: &[Arc<CustomBuddyCharacter>],
+    local_packs: &[Arc<LocalBuddyPack>],
     picker: BuddyCharacterPickerState,
     now_ms: u64,
     viewport: BuddyCharacterPickerViewport,
@@ -512,8 +563,16 @@ pub(crate) fn render_buddy_character_picker(
     let anchor = buddy_character_picker_anchor(picker.anchor_y_px, viewport);
     let session_id = picker.session_id;
     let selected_pack = picker.selected_pack;
-    let custom_tab_selected = picker.custom_tab_selected;
+    let selected_local_pack = picker
+        .selected_local_pack_id
+        .as_deref()
+        .and_then(|id| local_packs.iter().find(|pack| pack.id() == id));
+    let custom_tab_selected = picker.custom_tab_selected && selected_local_pack.is_none();
     let active_pack = buddies_state.controller.active_pack();
+    let active_local_pack_id = buddies_state
+        .controller
+        .active_local_pack_id()
+        .map(str::to_string);
     let active_workspace_custom_id = buddies_state
         .controller
         .active_custom_buddy_id()
@@ -525,6 +584,18 @@ pub(crate) fn render_buddy_character_picker(
         .or_else(|| {
             (!buddies_state.controller.has_sprite_override(session_id))
                 .then(|| active_workspace_custom_id.clone())
+                .flatten()
+        })
+        .or_else(|| {
+            (!buddies_state.controller.has_sprite_override(session_id))
+                .then(|| {
+                    buddies_state
+                        .controller
+                        .project_buddies(controller, now_ms)
+                        .into_iter()
+                        .find(|view| view.session_id == session_id)
+                        .and_then(|view| view.custom_buddy_id)
+                })
                 .flatten()
         });
     let has_override = buddies_state.controller.has_sprite_override(session_id);
@@ -538,7 +609,11 @@ pub(crate) fn render_buddy_character_picker(
     let active_icon =
         active_builtin_icon_for_session(controller, &buddies_state.controller, session_id);
     let has_custom_sprite = active_icon.is_none();
-    let reset_label = buddy_picker_reset_label(active_pack);
+    let reset_label = if active_local_pack_id.is_some() {
+        "Pack Default"
+    } else {
+        buddy_picker_reset_label(active_pack)
+    };
 
     let mut pack_tabs = div()
         .flex()
@@ -551,7 +626,8 @@ pub(crate) fn render_buddy_character_picker(
         .border_1()
         .border_color(rgb(colors.border_subtle));
     for pack in IconPackId::ALL {
-        let is_tab_active = !custom_tab_selected && pack == selected_pack;
+        let is_tab_active =
+            !custom_tab_selected && selected_local_pack.is_none() && pack == selected_pack;
         pack_tabs = pack_tabs.child(
             div()
                 .id(SharedString::from(format!(
@@ -589,6 +665,52 @@ pub(crate) fn render_buddy_character_picker(
                     }),
                 )
                 .child(pack.label()),
+        );
+    }
+    for local_pack in local_packs {
+        let pack_id = local_pack.id().to_string();
+        let pack_label = local_pack.label().to_string();
+        let is_tab_active =
+            selected_local_pack.is_some_and(|selected| selected.id() == local_pack.id());
+        let pack_id_for_click = pack_id.clone();
+        pack_tabs = pack_tabs.child(
+            div()
+                .id(SharedString::from(format!(
+                    "buddy-picker-local-pack-tab-{pack_id}"
+                )))
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(if is_tab_active {
+                    rgb(colors.bg_surface_active)
+                } else {
+                    rgb(colors.bg_window)
+                })
+                .when(!is_tab_active, |el| {
+                    el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                })
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_xs()
+                .font_weight(if is_tab_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if is_tab_active {
+                    rgb(colors.text_primary)
+                } else {
+                    rgb(colors.text_secondary)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _, _window, cx| {
+                        cx.stop_propagation();
+                        shell.select_buddy_picker_local_pack(&pack_id_for_click, cx);
+                    }),
+                )
+                .child(pack_label),
         );
     }
     let custom_tab_label = if custom_buddies.is_empty() {
@@ -639,10 +761,53 @@ pub(crate) fn render_buddy_character_picker(
         .justify_between()
         .gap_1p5()
         .child(pack_tabs)
-        .when(!custom_tab_selected, |el| {
+        .when_some(selected_local_pack, |el, local_pack| {
+            let local_pack_id = local_pack.id().to_string();
+            let show_use_for_all =
+                active_local_pack_id.as_deref() != Some(local_pack.id()) || has_any_overrides;
+            el.child(if show_use_for_all {
+                div()
+                    .id("buddy-picker-set-active-local-pack")
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.border_accent))
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .text_size(px(BUDDY_META_FONT_PX))
+                    .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, _window, cx| {
+                            cx.stop_propagation();
+                            shell.apply_local_pack_to_all(&local_pack_id, cx);
+                        }),
+                    )
+                    .child("Use for All")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .text_size(px(BUDDY_META_FONT_PX))
+                    .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                    .text_color(rgb(colors.text_muted))
+                    .child("Active pack")
+                    .into_any_element()
+            })
+        })
+        .when(!custom_tab_selected && selected_local_pack.is_none(), |el| {
             el.child(
                 if buddy_picker_show_use_for_all(selected_pack, active_pack, has_any_overrides)
                     || active_workspace_custom_id.is_some()
+                    || active_local_pack_id.is_some()
                 {
                     div()
                         .id("buddy-picker-set-active-pack")
@@ -684,7 +849,91 @@ pub(crate) fn render_buddy_character_picker(
         });
 
     let mut grid = div().flex().flex_col().gap_1p5();
-    if custom_tab_selected {
+    if let Some(local_pack) = selected_local_pack {
+        for chunk in local_pack.characters().chunks(BUDDY_PICKER_COLUMNS) {
+            let mut row = div().w_full().flex().gap_1p5();
+            for character in chunk {
+                let id = character.id().to_string();
+                let id_for_session = id.clone();
+                let label = character.label().to_string();
+                let is_selected = session_custom_buddy_id.as_deref() == Some(character.id());
+                let preview_source = character
+                    .preview_frame_at(BuddyPose::Typing, now_ms)
+                    .and_then(|grid| buddies_state.sprites.custom_image(grid).ok())
+                    .map(ImageSource::Render);
+                let sprite_element = match preview_source {
+                    Some(source) => img(source)
+                        .size(px(BUDDY_SPRITE_LOGICAL_PX))
+                        .into_any_element(),
+                    None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
+                };
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("buddy-picker-pack-char-{id}")))
+                        .flex_1()
+                        .min_w_0()
+                        .px_1()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .border_1()
+                        .border_color(if is_selected {
+                            rgb(colors.border_accent)
+                        } else {
+                            rgb(colors.border_subtle)
+                        })
+                        .bg(if is_selected {
+                            rgb(colors.bg_surface_active)
+                        } else {
+                            rgb(colors.bg_surface)
+                        })
+                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.apply_buddy_picker_sprite(
+                                    session_id,
+                                    BuddySpriteCommand::CustomBuddy {
+                                        id: id_for_session.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(sprite_element)
+                        .child(
+                            div()
+                                .max_w_full()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(BUDDY_META_FONT_PX))
+                                .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_selected {
+                                    rgb(colors.text_primary)
+                                } else {
+                                    rgb(colors.text_secondary)
+                                })
+                                .child(label),
+                        ),
+                );
+            }
+            for _ in chunk.len()..BUDDY_PICKER_COLUMNS {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            grid = grid.child(row);
+        }
+    } else if custom_tab_selected {
         if custom_buddies.is_empty() {
             grid = grid.child(
                 div()
@@ -1043,9 +1292,17 @@ pub(crate) fn render_buddy_character_picker(
                         .flex_col()
                         .child(
                             div()
+                                .id("buddy-picker-header-title")
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(colors.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        shell.handle_easter_egg_header_click(cx);
+                                    }),
+                                )
                                 .child("Choose Character"),
                         )
                         .child(
@@ -1723,9 +1980,10 @@ mod tests {
             anchor_y_px: 120.0,
             selected_pack: IconPackId::OwOStandard,
             custom_tab_selected: false,
+            selected_local_pack_id: None,
         });
         assert_eq!(
-            buddies.next_frame_deadline_ms(&controller, true, picker, 100),
+            buddies.next_frame_deadline_ms(&controller, true, picker.as_ref(), 100),
             Some(TYPING_FRAME_DURATION_MS)
         );
         Ok(())
@@ -1957,6 +2215,7 @@ mod tests {
                 anchor_y_px: 140.0,
                 selected_pack: IconPackId::OwOStandard,
                 custom_tab_selected: false,
+                selected_local_pack_id: None,
             })
         );
 
@@ -1987,6 +2246,7 @@ mod tests {
                 anchor_y_px: 220.0,
                 selected_pack: IconPackId::Agent,
                 custom_tab_selected: false,
+                selected_local_pack_id: None,
             })
         );
 
@@ -2088,6 +2348,7 @@ mod tests {
                 anchor_y_px: 100.0,
                 selected_pack: IconPackId::OwOStandard,
                 custom_tab_selected: false,
+                selected_local_pack_id: None,
             });
             apply_buddy_picker_sprite(
                 runtime.controller(),
@@ -2146,29 +2407,30 @@ mod tests {
             anchor_y_px: 120.0,
             selected_pack: IconPackId::OwOStandard,
             custom_tab_selected: false,
+            selected_local_pack_id: None,
         });
 
         controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
         assert!(!should_poll_inline_buddies(&controller, true, false));
         assert!(should_poll_inline_buddies(&controller, true, true));
-        assert!(buddies.poll_frame_changed_if_visible(&controller, true, picker, 0));
+        assert!(buddies.poll_frame_changed_if_visible(&controller, true, picker.as_ref(), 0));
         assert!(!buddies.poll_frame_changed_if_visible(
             &controller,
             true,
-            picker,
+            picker.as_ref(),
             TYPING_FRAME_DURATION_MS - 1
         ));
         assert!(buddies.poll_frame_changed_if_visible(
             &controller,
             true,
-            picker,
+            picker.as_ref(),
             TYPING_FRAME_DURATION_MS
         ));
 
         assert!(!buddies.poll_frame_changed_if_visible(
             &controller,
             false,
-            picker,
+            picker.as_ref(),
             TYPING_FRAME_DURATION_MS * 2
         ));
 
@@ -2184,13 +2446,13 @@ mod tests {
         assert!(buddies.poll_frame_changed_if_visible(
             &controller,
             true,
-            picker,
+            picker.as_ref(),
             TYPING_FRAME_DURATION_MS * 3
         ));
         assert!(buddies.poll_frame_changed_if_visible(
             &controller,
             true,
-            picker,
+            picker.as_ref(),
             TYPING_FRAME_DURATION_MS * 4
         ));
         assert!(buddies.poll_frame_changed_if_visible(
@@ -2212,11 +2474,12 @@ mod tests {
             anchor_y_px: 120.0,
             selected_pack: IconPackId::OwOStandard,
             custom_tab_selected: false,
+            selected_local_pack_id: None,
         });
         assert!(!buddies.poll_frame_changed_if_visible(
             &controller,
             true,
-            stale_picker,
+            stale_picker.as_ref(),
             TYPING_FRAME_DURATION_MS * 7
         ));
         Ok(())
@@ -2245,14 +2508,27 @@ mod tests {
             100.0,
             IconPackId::OwOStandard
         ));
-        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, picker, 0));
+        assert!(buddies.poll_frame_changed_if_visible(
+            runtime.controller(),
+            true,
+            picker.as_ref(),
+            0
+        ));
         assert!(!select_buddy_picker_pack(
             &mut picker,
             IconPackId::OwOStandard
         ));
         assert!(select_buddy_picker_pack(&mut picker, IconPackId::Agent));
-        assert_eq!(picker.map(|p| p.selected_pack), Some(IconPackId::Agent));
-        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, picker, 0));
+        assert_eq!(
+            picker.as_ref().map(|p| p.selected_pack),
+            Some(IconPackId::Agent)
+        );
+        assert!(buddies.poll_frame_changed_if_visible(
+            runtime.controller(),
+            true,
+            picker.as_ref(),
+            0
+        ));
         picker = None;
 
         for &companion in &StandardBuddy::ALL {
@@ -2614,6 +2890,34 @@ mod tests {
                 .find(|view| view.session_id == s1)
                 .and_then(|view| view.custom_buddy_id),
             Some("pixel_fox".into())
+        );
+
+        assert!(super::select_buddy_picker_local_pack(
+            &mut picker,
+            "retro-pack"
+        ));
+        assert!(!super::select_buddy_picker_local_pack(
+            &mut picker,
+            "retro-pack"
+        ));
+        assert_eq!(
+            picker
+                .as_ref()
+                .and_then(|state| state.selected_local_pack_id.as_deref()),
+            Some("retro-pack")
+        );
+        assert!(
+            picker
+                .as_ref()
+                .is_some_and(|state| !state.custom_tab_selected)
+        );
+        assert!(buddies.poll_frame_changed_if_visible(&controller, true, picker.as_ref(), 0));
+        assert!(select_buddy_picker_pack(&mut picker, IconPackId::OwOStandard));
+        assert_eq!(
+            picker
+                .as_ref()
+                .and_then(|state| state.selected_local_pack_id.as_deref()),
+            None
         );
         Ok(())
     }

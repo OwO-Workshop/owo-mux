@@ -195,6 +195,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         keep_alive_enabled: true,
         notifications: NotificationSettings::default(),
         status_bar: owo_mux_core::StatusBarSettings::default(),
+        easter_egg_packs_unlocked: false,
     };
     let (preset, colors) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &custom_settings)?;
@@ -229,6 +230,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         keep_alive_enabled: false,
         notifications: NotificationSettings::default(),
         status_bar: owo_mux_core::StatusBarSettings::default(),
+        easter_egg_packs_unlocked: false,
     };
     let (preset2, colors2) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &expanded_settings)?;
@@ -358,6 +360,8 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
 
     let hidden_aquarium = SettingsSnapshot {
         icon_pack: IconPackId::OwOStandard,
+        active_local_pack_id: None,
+        visible_local_packs: Vec::new(),
         theme_preset: ThemePreset::Midnight,
         custom_palette_id: None,
         custom_palettes: Vec::new(),

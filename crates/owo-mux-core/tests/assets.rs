@@ -11,9 +11,10 @@ use owo_mux_core::{
     CustomAmbientSpec, CustomBuddyAsset, CustomBuddyFrameData, CustomBuddyFrameInput,
     CustomBuddyState, CustomPaletteAsset, Host, HostId, JsonValue, MAX_AMBIENT_JSON_BYTES,
     MAX_ASSET_ID_LEN, MAX_PALETTE_JSON_BYTES, SessionStatus, ThemeColors, ThemePreset,
-    default_assets_dir, parse_ambient_state, render_custom_ambient_frame,
-    render_custom_ambient_frame_bgra, render_custom_ambient_nv12_planes,
-    render_custom_ambient_pixel, serialize_ambient_state, validate_asset_id,
+    apply_chroma_key_rgba, default_assets_dir, local_pack_character_id, parse_ambient_state,
+    parse_local_pack_character_id, render_custom_ambient_frame, render_custom_ambient_frame_bgra,
+    render_custom_ambient_nv12_planes, render_custom_ambient_pixel, serialize_ambient_state,
+    slice_strip_pose_frames, validate_asset_id, validate_buddy_selection_id,
     validate_custom_ambient_id, validate_custom_palette_id,
 };
 
@@ -273,6 +274,7 @@ fn palette_crud_persists_atomically_and_reloads_cleanly() -> TestResult {
     let mut selections = ActiveAssetSelections {
         palette_id: Some("cyber_dusk".into()),
         workspace_buddy_id: None,
+        workspace_pack_id: None,
     };
     registry.save_selections(&selections)?;
     assert_eq!(AssetRegistry::load_selections(&dir)?, selections);
@@ -595,5 +597,270 @@ fn palette_and_ambient_json_roundtrip_helpers_validate_fields() -> TestResult {
     assert_eq!(ambient_reparsed.particles.len(), ambient.particles.len());
     assert_eq!(ambient_reparsed.events.len(), ambient.events.len());
     let _ = CustomBuddyAsset::default_label_from_id("ocean_glow");
+    Ok(())
+}
+
+fn minimal_png_header_bytes(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes
+}
+
+#[test]
+fn local_buddy_pack_loads_validates_filters_hidden_and_slices_poses() -> TestResult {
+    let dir = fresh_temp_assets_dir("local-packs")?;
+
+    let hidden_dir = dir.join("packs/retro-pack");
+    fs::create_dir_all(hidden_dir.join("strips"))?;
+    fs::write(
+        hidden_dir.join("strips/pixel-pal.png"),
+        minimal_png_header_bytes(4, 8),
+    )?;
+    fs::write(
+        hidden_dir.join("pack.json"),
+        r#"{
+  "version": 1,
+  "id": "retro-pack",
+  "label": "Retro Pack",
+  "description": "Unlockable retro roster",
+  "hidden": true,
+  "chroma_key_rgb": [255, 0, 255],
+  "characters": [
+    {
+      "id": "pixel-pal",
+      "label": "Pixel Pal",
+      "strip_png": "strips/pixel-pal.png",
+      "frame_width": 2,
+      "frame_height": 2,
+      "frames_per_pose": 2
+    }
+  ]
+}"#,
+    )?;
+
+    let public_dir = dir.join("packs/demo-pack");
+    fs::create_dir_all(&public_dir)?;
+    fs::write(public_dir.join("bot.png"), minimal_png_header_bytes(2, 2))?;
+    fs::write(
+        public_dir.join("pack.json"),
+        r#"{
+  "version": 1,
+  "id": "demo-pack",
+  "label": "Demo Pack",
+  "hidden": false,
+  "characters": [
+    {
+      "id": "bot",
+      "strip_png": "bot.png",
+      "frame_width": 2,
+      "frame_height": 2,
+      "frames_per_pose": 1
+    }
+  ]
+}"#,
+    )?;
+
+    let registry = AssetRegistry::load_from_dir(&dir)?;
+    assert_eq!(registry.packs().len(), 2);
+
+    let locked_visible: Vec<&str> = registry
+        .visible_packs(false)
+        .into_iter()
+        .map(|p| p.id.as_str())
+        .collect();
+    assert_eq!(locked_visible, vec!["demo-pack"]);
+
+    let unlocked_visible: Vec<&str> = registry
+        .visible_packs(true)
+        .into_iter()
+        .map(|p| p.id.as_str())
+        .collect();
+    assert_eq!(unlocked_visible, vec!["demo-pack", "retro-pack"]);
+
+    let hidden_only: Vec<&str> = registry
+        .hidden_packs()
+        .into_iter()
+        .map(|p| p.id.as_str())
+        .collect();
+    assert_eq!(hidden_only, vec!["retro-pack"]);
+
+    let retro = registry
+        .pack("retro-pack")
+        .ok_or("retro-pack should load")?;
+    let mut sheet_rgba = vec![0u8; 4 * 8 * 4];
+    for row in 0..4usize {
+        for frame in 0..2usize {
+            let color = [
+                ((row + 1) * 40) as u8,
+                ((frame + 1) * 50) as u8,
+                128u8,
+                255u8,
+            ];
+            for py in 0..2usize {
+                for px in 0..2usize {
+                    let x = frame * 2 + px;
+                    let y = row * 2 + py;
+                    let idx = (y * 4 + x) * 4;
+                    if px == 0 && py == 0 {
+                        sheet_rgba[idx..idx + 4].copy_from_slice(&[255, 0, 255, 255]);
+                    } else {
+                        sheet_rgba[idx..idx + 4].copy_from_slice(&color);
+                    }
+                }
+            }
+        }
+    }
+    let decoded_pack = retro.to_pack(|_png| Ok((4, 8, sheet_rgba.clone())))?;
+    assert_eq!(decoded_pack.id(), "retro-pack");
+    assert_eq!(decoded_pack.label(), "Retro Pack");
+    assert!(decoded_pack.hidden());
+    assert_eq!(decoded_pack.characters().len(), 1);
+
+    let pal = &decoded_pack.characters()[0];
+    assert_eq!(pal.id(), "pack:retro-pack:pixel-pal");
+    assert_eq!(pal.label(), "Pixel Pal");
+    assert_eq!(pal.frames_for_pose(BuddyPose::Typing).len(), 2);
+    assert_eq!(pal.frames_for_pose(BuddyPose::Waving).len(), 2);
+    assert_eq!(pal.frames_for_pose(BuddyPose::Snoozing).len(), 2);
+    assert_eq!(pal.frames_for_pose(BuddyPose::Alarmed).len(), 2);
+    assert_eq!(
+        &pal.frames_for_pose(BuddyPose::Typing)[0].rgba()[0..4],
+        &[0, 0, 0, 0],
+        "chroma-keyed magenta pixel must become fully transparent"
+    );
+    assert_eq!(
+        &pal.frames_for_pose(BuddyPose::Typing)[0].rgba()[4..8],
+        &[40, 50, 128, 255]
+    );
+    assert_eq!(
+        &pal.frames_for_pose(BuddyPose::Alarmed)[1].rgba()[4..8],
+        &[160, 100, 128, 255]
+    );
+
+    assert_eq!(
+        local_pack_character_id("retro-pack", "pixel-pal"),
+        "pack:retro-pack:pixel-pal"
+    );
+    assert_eq!(
+        parse_local_pack_character_id("pack:retro-pack:pixel-pal"),
+        Some(("retro-pack", "pixel-pal"))
+    );
+    assert_eq!(parse_local_pack_character_id("pack:../escape:hero"), None);
+    assert!(validate_buddy_selection_id("pixel_fox").is_ok());
+    assert!(validate_buddy_selection_id("pack:retro-pack:pixel-pal").is_ok());
+    assert!(validate_buddy_selection_id("pack:../bad:hero").is_err());
+
+    let selections = ActiveAssetSelections {
+        palette_id: None,
+        workspace_buddy_id: Some("pack:retro-pack:pixel-pal".into()),
+        workspace_pack_id: Some("retro-pack".into()),
+    };
+    registry.save_selections(&selections)?;
+    assert_eq!(AssetRegistry::load_selections(&dir)?, selections);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn local_buddy_pack_rejects_path_traversal_symlinks_and_bad_slugs() -> TestResult {
+    let dir = fresh_temp_assets_dir("local-packs-invalid")?;
+
+    let traversal_dir = dir.join("packs/traversal-pack");
+    fs::create_dir_all(&traversal_dir)?;
+    fs::write(dir.join("outside.png"), minimal_png_header_bytes(2, 2))?;
+    fs::write(
+        traversal_dir.join("pack.json"),
+        r#"{
+  "version": 1,
+  "id": "traversal-pack",
+  "hidden": true,
+  "characters": [
+    {
+      "id": "hero",
+      "strip_png": "../outside.png",
+      "frame_width": 2,
+      "frame_height": 2,
+      "frames_per_pose": 1
+    }
+  ]
+}"#,
+    )?;
+
+    let bad_slug_dir = dir.join("packs/bad-char-pack");
+    fs::create_dir_all(&bad_slug_dir)?;
+    fs::write(bad_slug_dir.join("hero.png"), minimal_png_header_bytes(2, 2))?;
+    fs::write(
+        bad_slug_dir.join("pack.json"),
+        r#"{
+  "version": 1,
+  "id": "bad-char-pack",
+  "hidden": false,
+  "characters": [
+    {
+      "id": "../evil",
+      "strip_png": "hero.png",
+      "frame_width": 2,
+      "frame_height": 2,
+      "frames_per_pose": 1
+    }
+  ]
+}"#,
+    )?;
+
+    #[cfg(unix)]
+    {
+        let symlink_pack_dir = dir.join("packs/symlink-pack");
+        fs::create_dir_all(&symlink_pack_dir)?;
+        std::os::unix::fs::symlink(
+            dir.join("outside.png"),
+            symlink_pack_dir.join("linked.png"),
+        )?;
+        fs::write(
+            symlink_pack_dir.join("pack.json"),
+            r#"{
+  "version": 1,
+  "id": "symlink-pack",
+  "hidden": true,
+  "characters": [
+    {
+      "id": "hero",
+      "strip_png": "linked.png",
+      "frame_width": 2,
+      "frame_height": 2,
+      "frames_per_pose": 1
+    }
+  ]
+}"#,
+        )?;
+    }
+
+    let registry = AssetRegistry::load_from_dir(&dir)?;
+    assert!(
+        registry.packs().is_empty(),
+        "traversal, bad slug, and symlinked strip PNG packs must all be rejected"
+    );
+
+    let mut rgba = vec![255, 0, 255, 255, 250, 2, 253, 255, 10, 20, 30, 255];
+    apply_chroma_key_rgba(&mut rgba, [255, 0, 255], 5);
+    assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+    assert_eq!(&rgba[4..8], &[0, 0, 0, 0]);
+    assert_eq!(&rgba[8..12], &[10, 20, 30, 255]);
+
+    let one_row_rgba = vec![99u8; 2 * 2 * 4];
+    let (idle, working, attention, error) =
+        slice_strip_pose_frames(&one_row_rgba, 2, 2, 2, 2, 1)?;
+    assert_eq!(idle.len(), 1);
+    assert_eq!(working.len(), 1);
+    assert_eq!(attention.len(), 1);
+    assert_eq!(error.len(), 1);
+    assert_eq!(idle[0], working[0]);
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
