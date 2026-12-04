@@ -104,10 +104,7 @@ use crate::artifact_snapshot::{
     ArtifactSnapshotCache, ArtifactSnapshotCacheKey, CapturedArtifactSnapshot,
     OffscreenArtifactSnapshotter,
 };
-use crate::file_index::{
-    FileCacheStatus, FileIndexCache, FileIndexTarget, RemoteFileIndexTarget, WorkspaceFileIndex,
-    index_workspace_target, join_workspace_path,
-};
+use crate::file_index::join_workspace_path;
 use crate::gh_tickets::{GhTicketSource, load_tickets_config};
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_capture;
@@ -128,9 +125,10 @@ use crate::panels::{
     SidebarItemSpan, SpeakFilterTab, SystemMonitorRenderProps, SystemMonitorState,
     TicketDetailModalState, TicketsPanelState, TranscriptsPanelState, ZoomModalState,
     ZoomModalViewport,
-    active_builtin_icon_for_session, apply_buddy_picker_sprite, compute_artifact_preview_layout,
-    detect_completed_tickets, detect_installed_agents, drop_slot_to_target_index,
-    error_should_offer_configure_hosts, render_ambient_sliver, render_ambient_style_popover_overlay,
+    active_builtin_icon_for_session, apply_buddy_picker_sprite, artifact_row_subtitle,
+    compute_artifact_preview_layout, detect_completed_tickets, detect_installed_agents,
+    drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
+    render_ambient_sliver, render_ambient_style_popover_overlay,
     render_buddy_character_picker, render_command_palette, render_right_drawer,
     render_runbook_step_popover, render_session_tracker,
     render_sidebar_panel, render_status_bar, render_system_monitor_modal,
@@ -1016,12 +1014,6 @@ pub struct CockpitShell {
     manual_refresh_task: Option<Task<()>>,
     /// Monotonic generation counter superseding overlapping `⌘R` full-refresh background probes.
     manual_refresh_generation: u64,
-    /// 30-second per-`(HostId, root_dir)` cache and generation tracker for off-thread workspace file indexing.
-    file_index_cache: FileIndexCache,
-    /// `(HostId, root_dir)` currently being scanned by `file_index_task` to deduplicate overlapping scans.
-    in_flight_file_index_key: Option<(HostId, String)>,
-    /// Owned background workspace file indexing task replaced when switching workspace targets.
-    file_index_task: Option<Task<()>>,
     /// `true` strictly when constructed via `CockpitShell::new_simulated`, disabling live OS/SSH/GitHub background pollers (`PROG-045`).
     sim_mode: bool,
     /// Deterministic per-Host `SystemMetricsSnapshot` map served to System Monitor in `sim_mode`.
@@ -1737,9 +1729,6 @@ impl CockpitShell {
             status_bar_usage_poll_generation: 0,
             manual_refresh_task: None,
             manual_refresh_generation: 0,
-            file_index_cache: FileIndexCache::new(),
-            in_flight_file_index_key: None,
-            file_index_task: None,
             sim_mode: false,
             #[cfg(any(test, feature = "sim-harness"))]
             sim_system_metrics: BTreeMap::new(),
@@ -2158,9 +2147,6 @@ impl CockpitShell {
             status_bar_usage_poll_generation: 0,
             manual_refresh_task: None,
             manual_refresh_generation: 0,
-            file_index_cache: FileIndexCache::new(),
-            in_flight_file_index_key: None,
-            file_index_task: None,
             sim_mode: true,
             sim_system_metrics,
             sim_epoch_ms,
@@ -8689,7 +8675,6 @@ impl CockpitShell {
         self.tickets
             .dir_repo_cache
             .retain(|(cached_host, _), _| cached_host != host_id);
-        self.file_index_cache.bump_generation();
         self.remote_artifact_fetch.invalidate();
 
         if let Some(mut remote) = self
@@ -15191,70 +15176,8 @@ impl CockpitShell {
         self.session_tracker = None;
         let closed_kanban = self.prepare_for_full_window_modal();
 
-        let static_items = self.build_command_palette_static_items();
-        let file_target = self.resolve_active_file_index_target();
-        let (
-            initial_files,
-            file_target_key,
-            file_target_label,
-            files_loading,
-            files_truncated,
-            should_fetch,
-        ) = match &file_target {
-            Some(target) => {
-                let label = format_workspace_target_label(target);
-                let cache_key = (target.host_id.clone(), target.root_dir.clone());
-                let already_in_flight = self.file_index_task.is_some()
-                    && self.in_flight_file_index_key.as_ref() == Some(&cache_key);
-                let (status, cached) = self.file_index_cache.lookup(&cache_key, Instant::now());
-                match status {
-                    FileCacheStatus::Fresh => {
-                        let (items, truncated) = cached
-                            .map(|index| (build_file_palette_items(target, index), index.truncated))
-                            .unwrap_or_else(|| (Vec::new(), false));
-                        (
-                            items,
-                            Some(cache_key),
-                            Some(label),
-                            already_in_flight,
-                            truncated,
-                            false,
-                        )
-                    }
-                    FileCacheStatus::Stale => {
-                        let (items, truncated) = cached
-                            .map(|index| (build_file_palette_items(target, index), index.truncated))
-                            .unwrap_or_else(|| (Vec::new(), false));
-                        (
-                            items,
-                            Some(cache_key),
-                            Some(label),
-                            true,
-                            truncated,
-                            !already_in_flight,
-                        )
-                    }
-                    FileCacheStatus::Miss => (
-                        Vec::new(),
-                        Some(cache_key),
-                        Some(label),
-                        true,
-                        false,
-                        !already_in_flight,
-                    ),
-                }
-            }
-            None => (Vec::new(), None, None, false, false, false),
-        };
-
-        let mut palette = CommandPaletteState::new(
-            static_items,
-            initial_files,
-            file_target_key,
-            file_target_label,
-            files_loading,
-            files_truncated,
-        );
+        let items = self.build_command_palette_static_items();
+        let mut palette = CommandPaletteState::new(items);
         if let Some(query) = initial_query {
             palette.input.set_query(&query);
             palette.refresh_ranking();
@@ -15264,12 +15187,9 @@ impl CockpitShell {
         if closed_kanban || self.ambient_sliver.is_visible() {
             self.reschedule_deadline_timer(cx);
         }
-        if should_fetch && let Some(target) = file_target {
-            self.spawn_workspace_file_index(target, cx);
-        }
     }
 
-    /// Opens the Cmd+K Command Palette, occludes native `WKWebView`s non-destructively, and launches off-thread file indexing with stale-while-revalidate caching.
+    /// Opens the Cmd+K Command Palette and occludes native `WKWebView`s non-destructively.
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_command_palette_inner(None, cx);
         self.focus_handle.focus(window);
@@ -15300,7 +15220,7 @@ impl CockpitShell {
         let _ = self.close_command_palette_state();
     }
 
-    /// Toggles one of the clickable prefix filter chips (`@`, `$`, `/`, `#`, `>`) inside the open Command Palette.
+    /// Toggles one of the clickable prefix filter chips (`>`, `@`, `#`, `$`) inside the open Command Palette.
     pub(crate) fn toggle_command_palette_prefix(
         &mut self,
         prefix: &str,
@@ -15331,100 +15251,6 @@ impl CockpitShell {
         };
         self.close_command_palette(window, cx);
         self.execute_command_palette_item(selected, secondary, window, cx);
-    }
-
-    /// Resolves the active Session's local or remote workspace target for off-thread file indexing.
-    fn resolve_active_file_index_target(&self) -> Option<FileIndexTarget> {
-        let controller = self.runtime.controller();
-        let active_id = controller.active_session_id()?;
-        let session = controller.session(active_id)?;
-        let host = controller
-            .hosts()
-            .iter()
-            .find(|candidate| candidate.id == session.host_id)?;
-        let decoded_cwd = session
-            .working_directory
-            .as_deref()
-            .and_then(decode_working_directory_path);
-
-        match &host.kind {
-            HostKind::Local => {
-                let root_dir = decoded_cwd?;
-                Some(FileIndexTarget {
-                    host_id: host.id.clone(),
-                    root_dir,
-                    remote_ssh: None,
-                })
-            }
-            HostKind::RemoteSsh { alias } => {
-                let host_config = self.remote_host_configs.get(&host.id).cloned();
-                let root_dir = decoded_cwd.or_else(|| {
-                    host_config
-                        .as_ref()
-                        .and_then(|cfg| cfg.default_working_directory.clone())
-                })?;
-                Some(FileIndexTarget {
-                    host_id: host.id.clone(),
-                    root_dir,
-                    remote_ssh: Some(RemoteFileIndexTarget {
-                        ssh_alias: alias.clone(),
-                        host_config,
-                    }),
-                })
-            }
-        }
-    }
-
-    /// Runs local or remote workspace file indexing on a `QOS_CLASS_UTILITY` libdispatch queue with generation cancellation.
-    fn spawn_workspace_file_index(&mut self, target: FileIndexTarget, cx: &mut Context<Self>) {
-        if self.sim_mode {
-            return;
-        }
-        let generation = self.file_index_cache.bump_generation();
-        let cache_key = (target.host_id.clone(), target.root_dir.clone());
-        self.in_flight_file_index_key = Some(cache_key.clone());
-        let target_for_bg = target.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let outcome = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                index_workspace_target(&target_for_bg)
-            })
-            .await;
-
-            let _ = this.update(cx, |shell, cx| {
-                if shell.file_index_cache.generation() != generation {
-                    return;
-                }
-                shell.file_index_task = None;
-                shell.in_flight_file_index_key = None;
-                match outcome {
-                    Ok(index) => {
-                        let items = build_file_palette_items(&target, &index);
-                        let truncated = index.truncated;
-                        let _ = shell.file_index_cache.insert_if_generation_matches(
-                            generation,
-                            cache_key.clone(),
-                            index,
-                            Instant::now(),
-                        );
-                        if let Some(palette) = shell.command_palette.as_mut()
-                            && palette.file_target_key() == Some(&cache_key)
-                        {
-                            palette.apply_file_index_result(Some((items, truncated)), None);
-                            cx.notify();
-                        }
-                    }
-                    Err(err) => {
-                        if let Some(palette) = shell.command_palette.as_mut()
-                            && palette.file_target_key() == Some(&cache_key)
-                        {
-                            palette.apply_file_index_result(None, Some(err));
-                            cx.notify();
-                        }
-                    }
-                }
-            });
-        });
-        self.file_index_task = Some(task);
     }
 
     /// Builds static Command Palette candidates across Sessions, live terminal text snapshots, synced Tickets, Artifacts/WASM panels, and Quick Actions.
@@ -15570,6 +15396,15 @@ impl CockpitShell {
             });
             artifact_priority = artifact_priority.saturating_add(1);
         }
+
+        let discovered_artifact_items = build_discovered_artifact_palette_items(
+            self.runtime.active_session_artifacts(),
+            self.runtime.local_host_id(),
+            artifact_priority,
+        );
+        artifact_priority = artifact_priority
+            .saturating_add(u32::try_from(discovered_artifact_items.len()).unwrap_or(u32::MAX));
+        items.extend(discovered_artifact_items);
 
         for panel in self.registered_wasm_panels.values() {
             items.push(PaletteItem {
@@ -15929,6 +15764,20 @@ impl CockpitShell {
                 pane.working_directory.as_deref(),
                 &pane.title,
             )),
+            PaletteItemKind::Artifact(PaletteArtifactAction::OpenDiscovered {
+                session_id,
+                dedup_key,
+            }) => self
+                .runtime
+                .session_artifacts(*session_id)
+                .iter()
+                .find(|candidate| &candidate.dedup_key == dedup_key)
+                .map(|artifact| match &artifact.target {
+                    DiscoveredArtifactTarget::FilePath(path) => path.clone(),
+                    DiscoveredArtifactTarget::Url(url) => url.clone(),
+                    DiscoveredArtifactTarget::RemotePull { .. } => artifact.title.clone(),
+                })
+                .or_else(|| Some(item.title.clone())),
             _ => Some(item.title.clone()),
         }
     }
@@ -16007,6 +15856,20 @@ impl CockpitShell {
                 | PaletteArtifactAction::OpenFilePicker
                 | PaletteArtifactAction::OpenClipboard => {
                     self.select_right_drawer_tab(RightDrawerTab::Artifact, window, cx);
+                }
+                PaletteArtifactAction::OpenDiscovered {
+                    session_id,
+                    dedup_key,
+                } => {
+                    if let Some(artifact) = self
+                        .runtime
+                        .session_artifacts(session_id)
+                        .iter()
+                        .find(|candidate| candidate.dedup_key == dedup_key)
+                        .cloned()
+                    {
+                        self.open_discovered_artifact(artifact, window, cx);
+                    }
                 }
                 PaletteArtifactAction::OpenRegisteredWasm { panel_id, .. } => {
                     self.open_registered_wasm_panel(&panel_id, cx);
@@ -19810,46 +19673,45 @@ const fn to_terminal_mouse_button(button: MouseButton) -> Option<TerminalMouseBu
     }
 }
 
-/// Formats a compact `"host · folder"` workspace label for the Command Palette footer and File subtitles.
-fn format_workspace_target_label(target: &FileIndexTarget) -> String {
-    let folder = Path::new(&target.root_dir)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(target.root_dir.as_str());
-    format!("{} · {folder}", target.host_id)
-}
-
-/// Projects indexed local or remote workspace files into searchable `PaletteItem` rows (`RULE-027`).
-fn build_file_palette_items(
-    target: &FileIndexTarget,
-    index: &WorkspaceFileIndex,
+/// Projects valid discovered HTML artifacts for the active Session into searchable `PaletteCategory::Artifact` rows (`RULE-027`).
+fn build_discovered_artifact_palette_items(
+    items: &[DiscoveredArtifact],
+    local_host_id: &HostId,
+    start_priority: u32,
 ) -> Vec<PaletteItem> {
-    let subtitle = format_workspace_target_label(target);
-    let is_remote = target.remote_ssh.is_some();
-    let host_keywords = if is_remote {
-        format!("file remote {}", target.host_id)
-    } else {
-        format!("file local {}", target.host_id)
-    };
-    index
-        .files
-        .iter()
+    filter_valid_artifacts(items)
+        .into_iter()
         .enumerate()
-        .map(|(idx, relative_path)| PaletteItem {
-            id: format!("file:{}:{relative_path}", target.host_id),
-            category: PaletteCategory::File,
-            title: relative_path.clone(),
-            subtitle: subtitle.clone(),
-            keywords: host_keywords.clone(),
-            shortcut: None,
-            default_priority: u32::try_from(idx).unwrap_or(u32::MAX),
-            kind: PaletteItemKind::File {
-                host_id: target.host_id.clone(),
-                root_dir: target.root_dir.clone(),
-                relative_path: relative_path.clone(),
-                is_remote,
-            },
+        .map(|(idx, artifact)| {
+            let subtitle = artifact_row_subtitle(artifact, local_host_id);
+            let host_label = if artifact.is_remote_file || &artifact.host_id != local_host_id {
+                artifact.host_id.as_str()
+            } else {
+                "local"
+            };
+            let target_keyword = match &artifact.target {
+                DiscoveredArtifactTarget::FilePath(path) => path.as_str(),
+                DiscoveredArtifactTarget::Url(url) => url.as_str(),
+                DiscoveredArtifactTarget::RemotePull { host } => host.as_str(),
+            };
+            PaletteItem {
+                id: format!(
+                    "artifact:discovered:{}:{}",
+                    artifact.session_id.raw(),
+                    artifact.dedup_key
+                ),
+                category: PaletteCategory::Artifact,
+                title: artifact.title.clone(),
+                subtitle,
+                keywords: format!("artifact html discovered {host_label} {target_keyword}"),
+                shortcut: None,
+                default_priority: start_priority
+                    .saturating_add(u32::try_from(idx).unwrap_or(u32::MAX)),
+                kind: PaletteItemKind::Artifact(PaletteArtifactAction::OpenDiscovered {
+                    session_id: artifact.session_id,
+                    dedup_key: artifact.dedup_key.clone(),
+                }),
+            }
         })
         .collect()
 }
@@ -21731,34 +21593,75 @@ mod tests {
     }
 
     #[test]
-    fn build_file_palette_items_projects_host_metadata_and_root_paths() {
-        let target = FileIndexTarget {
-            host_id: HostId::new("devbox"),
-            root_dir: "/workspace/owo-mux".into(),
-            remote_ssh: Some(RemoteFileIndexTarget {
-                ssh_alias: "devbox".into(),
-                host_config: None,
-            }),
-        };
-        let index = WorkspaceFileIndex {
-            files: vec!["crates/owo-mux-core/src/palette.rs".into()],
-            truncated: false,
-        };
-        assert_eq!(format_workspace_target_label(&target), "devbox · owo-mux");
+    fn build_discovered_artifact_palette_items_projects_valid_html_artifacts_and_drops_degenerate_titles()
+    {
+        let local_host = HostId::new("local");
+        let session_id = SessionId::new(4);
+        let discovered = vec![
+            DiscoveredArtifact {
+                session_id,
+                host_id: local_host.clone(),
+                title: "Architecture Overview".into(),
+                kind: owo_mux_core::DiscoveredArtifactKind::Html,
+                source: owo_mux_core::DiscoveredArtifactSource::ArtifactBlock,
+                target: DiscoveredArtifactTarget::FilePath("/workspace/docs/arch.html".into()),
+                dedup_key: "file:/workspace/docs/arch.html".into(),
+                last_seen_seq: 12,
+                is_remote_file: false,
+            },
+            DiscoveredArtifact {
+                session_id,
+                host_id: local_host.clone(),
+                title: "...".into(),
+                kind: owo_mux_core::DiscoveredArtifactKind::Html,
+                source: owo_mux_core::DiscoveredArtifactSource::Text,
+                target: DiscoveredArtifactTarget::FilePath("/workspace/docs/degenerate.html".into()),
+                dedup_key: "file:/workspace/docs/degenerate.html".into(),
+                last_seen_seq: 11,
+                is_remote_file: false,
+            },
+            DiscoveredArtifact {
+                session_id,
+                host_id: HostId::new("devbox"),
+                title: "Remote Audit".into(),
+                kind: owo_mux_core::DiscoveredArtifactKind::Html,
+                source: owo_mux_core::DiscoveredArtifactSource::ArtifactBlock,
+                target: DiscoveredArtifactTarget::FilePath("/home/devbox/audit.html".into()),
+                dedup_key: "file:/home/devbox/audit.html".into(),
+                last_seen_seq: 10,
+                is_remote_file: true,
+            },
+        ];
 
-        let items = build_file_palette_items(&target, &index);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].category, PaletteCategory::File);
-        assert_eq!(items[0].title, "crates/owo-mux-core/src/palette.rs");
-        assert_eq!(items[0].subtitle, "devbox · owo-mux");
+        let items = build_discovered_artifact_palette_items(&discovered, &local_host, 1);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].category, PaletteCategory::Artifact);
+        assert_eq!(items[0].title, "Architecture Overview");
+        assert_eq!(items[0].subtitle, "local · /workspace/docs/arch.html");
+        assert_eq!(items[0].default_priority, 1);
         assert_eq!(
             items[0].kind,
-            PaletteItemKind::File {
-                host_id: HostId::new("devbox"),
-                root_dir: "/workspace/owo-mux".into(),
-                relative_path: "crates/owo-mux-core/src/palette.rs".into(),
-                is_remote: true,
-            }
+            PaletteItemKind::Artifact(PaletteArtifactAction::OpenDiscovered {
+                session_id,
+                dedup_key: "file:/workspace/docs/arch.html".into(),
+            })
+        );
+        assert_eq!(items[1].title, "Remote Audit");
+        assert_eq!(items[1].subtitle, "devbox · /home/devbox/audit.html");
+        assert_eq!(items[1].default_priority, 2);
+
+        let ranked = owo_mux_core::rank_palette_items(
+            "Architecture Overview",
+            &items,
+            owo_mux_core::DEFAULT_MAX_PALETTE_RESULTS,
+        );
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(
+            ranked[0].item.kind,
+            PaletteItemKind::Artifact(PaletteArtifactAction::OpenDiscovered {
+                session_id,
+                dedup_key: "file:/workspace/docs/arch.html".into(),
+            })
         );
     }
 

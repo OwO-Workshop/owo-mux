@@ -997,7 +997,7 @@ fn render_discovered_items_scroll_region(
 }
 
 /// Formats the subtle host/path metadata subtitle for a unified Artifact row (`#169`, `RULE-027`).
-fn artifact_row_subtitle(item: &DiscoveredArtifact, local_host_id: &HostId) -> String {
+pub(crate) fn artifact_row_subtitle(item: &DiscoveredArtifact, local_host_id: &HostId) -> String {
     let host_label = if item.is_remote_file || &item.host_id != local_host_id {
         item.host_id.as_str()
     } else {
