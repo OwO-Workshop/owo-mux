@@ -15,6 +15,15 @@ const EXIT_CODE_USAGE: u8 = 2;
 /// Deterministic command-palette query matching live seeded terminal output in `SimFixture::showcase()`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const COMMAND_PALETTE_LIVE_QUERY: &str = "verification";
+/// Deterministic sample artifact title hovered in `12-artifact-hover-preview.png` (`SimFixture::showcase()`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const ARTIFACT_HOVER_PREVIEW_TITLE: &str = "Architecture Overview";
+/// Maximum milliseconds to wait for the offscreen `1440×900` `WKWebView` snapshot to finish during smoke capture (`PROG-051`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const ARTIFACT_PREVIEW_WAIT_TIMEOUT_MS: u64 = 8_000;
+/// Polling step in milliseconds while awaiting the offscreen `WKWebView` snapshot completion in `owo-mux-smoke` (`PROG-051`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const ARTIFACT_PREVIEW_POLL_STEP_MS: u64 = 25;
 
 /// Ordered identifier for every screenshot captured in one `owo-mux-smoke` verification run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +39,7 @@ enum SmokeShotId {
     SessionTracker,
     BuddyPicker,
     AmbientPopover,
+    ArtifactHoverPreview,
 }
 
 /// Static metadata defining one screenshot in the deterministic smoke verification sequence.
@@ -45,7 +55,7 @@ struct SmokeShotSpec {
     delta_kind: Option<ShotDeltaKind>,
 }
 
-/// Canonical 11-shot visual coverage plan spanning layout modes, drawers, modals, and popovers.
+/// Canonical 12-shot visual coverage plan spanning layout modes, drawers, modals, popovers, and desktop Artifact hover preview.
 const SMOKE_SHOT_PLAN: &[SmokeShotSpec] = &[
     SmokeShotSpec {
         id: SmokeShotId::DefaultExpanded,
@@ -113,6 +123,12 @@ const SMOKE_SHOT_PLAN: &[SmokeShotSpec] = &[
         file: "11-ambient-popover.png",
         delta_kind: Some(ShotDeltaKind::AmbientStylePopover),
     },
+    SmokeShotSpec {
+        id: SmokeShotId::ArtifactHoverPreview,
+        name: "12-artifact-hover-preview",
+        file: "12-artifact-hover-preview.png",
+        delta_kind: Some(ShotDeltaKind::ArtifactHoverPreview),
+    },
 ];
 
 fn main() -> ExitCode {
@@ -142,7 +158,7 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
     use std::fs;
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use gpui::{
         Application, Bounds, Context, Entity, KeyBinding, Render, Window, WindowBounds,
@@ -157,8 +173,8 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
         write_file_atomically,
     };
     use owo_mux_app::{
-        CockpitShell, OpenSettings, QuitApp, ResetLayout, SimFixture, ToggleCommandPalette,
-        ToggleSystemMonitor, ToggleTicketsKanban,
+        CockpitShell, OpenSettings, QuitApp, ResetLayout, SimArtifactPreviewState, SimFixture,
+        ToggleCommandPalette, ToggleSystemMonitor, ToggleTicketsKanban,
     };
     use owo_mux_core::{PanelSlot, RightDrawerTab, SidebarMode, UiNavigationTarget};
 
@@ -309,6 +325,18 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                     .map_err(|err| format!("failed to open ambient style popover: {err}"))?;
                 Ok(())
             }
+            SmokeShotId::ArtifactHoverPreview => {
+                shell
+                    .sim_navigate_ui(UiNavigationTarget::AmbientPicker { open: false }, cx)
+                    .map_err(|err| format!("failed to close ambient style popover: {err}"))?;
+                shell
+                    .sim_navigate_ui(UiNavigationTarget::RightTab(RightDrawerTab::Artifact), cx)
+                    .map_err(|err| format!("failed to open artifacts tab for preview: {err}"))?;
+                shell
+                    .sim_activate_artifact_preview(ARTIFACT_HOVER_PREVIEW_TITLE, cx)
+                    .map_err(|err| format!("failed to activate artifact hover preview: {err}"))?;
+                Ok(())
+            }
         }
     }
 
@@ -404,7 +432,7 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
 
         cx.spawn(async move |cx| {
             let suite_start = Instant::now();
-            let outcome: Result<SmokeManifest, String> = (|| {
+            let outcome: Result<SmokeManifest, String> = async {
                 // Prime initial GPUI layout & terminal cell-size measurement before capturing shot 01.
                 shell_entity
                     .update(cx, |_shell, cx| {
@@ -422,6 +450,7 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                     .map_err(|err| format!("warmup Metal frame capture failed: {err}"))?;
 
                 let mut baseline_image: Option<DecodedRgbaImage> = None;
+                let mut artifacts_tab_image: Option<DecodedRgbaImage> = None;
                 let mut detected_scale: Option<u32> = None;
                 let mut layout_regions: Option<SmokeLayoutRegions> = None;
                 let mut reports: Vec<SmokeShotReport> = Vec::with_capacity(SMOKE_SHOT_PLAN.len());
@@ -431,6 +460,44 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                     shell_entity
                         .update(cx, |shell, cx| apply_shot_transition(shell, spec.id, cx))
                         .map_err(|err| format!("{}: shell update failed: {err}", spec.name))??;
+
+                    if spec.id == SmokeShotId::ArtifactHoverPreview {
+                        let deadline =
+                            Instant::now() + Duration::from_millis(ARTIFACT_PREVIEW_WAIT_TIMEOUT_MS);
+                        loop {
+                            let preview_state = shell_entity
+                                .read_with(cx, |shell, _| shell.sim_artifact_preview_state())
+                                .map_err(|err| {
+                                    format!("{}: read preview state failed: {err}", spec.name)
+                                })?;
+                            match preview_state {
+                                SimArtifactPreviewState::Ready => break,
+                                SimArtifactPreviewState::Error(msg) => {
+                                    return Err(format!(
+                                        "{}: artifact hover preview failed: {msg}",
+                                        spec.name
+                                    ));
+                                }
+                                SimArtifactPreviewState::Idle => {
+                                    return Err(format!(
+                                        "{}: artifact hover preview unexpectedly returned to Idle",
+                                        spec.name
+                                    ));
+                                }
+                                SimArtifactPreviewState::Loading => {
+                                    if Instant::now() >= deadline {
+                                        return Err(format!(
+                                            "{}: timed out after {ARTIFACT_PREVIEW_WAIT_TIMEOUT_MS} ms waiting for offscreen WKWebView snapshot",
+                                            spec.name
+                                        ));
+                                    }
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(ARTIFACT_PREVIEW_POLL_STEP_MS))
+                                        .await;
+                                }
+                            }
+                        }
+                    }
 
                     let ns_view = window_handle
                         .update(cx, |_, window, _| {
@@ -480,17 +547,30 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                             results
                         }
                         Some(delta_kind) => {
-                            let base = baseline_image.as_ref().ok_or_else(|| {
-                                format!("{}: baseline image missing before delta check", spec.name)
-                            })?;
+                            let comparison_base = match delta_kind {
+                                ShotDeltaKind::ArtifactHoverPreview => {
+                                    artifacts_tab_image.as_ref().ok_or_else(|| {
+                                        format!(
+                                            "{}: 04-artifacts-tab image missing before hover preview diff",
+                                            spec.name
+                                        )
+                                    })?
+                                }
+                                _ => baseline_image.as_ref().ok_or_else(|| {
+                                    format!(
+                                        "{}: baseline image missing before delta check",
+                                        spec.name
+                                    )
+                                })?,
+                            };
                             let scale = detected_scale.ok_or_else(|| {
                                 format!("{}: backing_scale missing before delta check", spec.name)
                             })?;
                             let regions = layout_regions.as_ref().ok_or_else(|| {
                                 format!("{}: layout_regions missing before delta check", spec.name)
                             })?;
-                            evaluate_delta_shot_checks(
-                                base,
+                            let results = evaluate_delta_shot_checks(
+                                comparison_base,
                                 &decoded,
                                 logical_width,
                                 logical_height,
@@ -498,7 +578,11 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                                 regions,
                                 delta_kind,
                             )
-                            .map_err(|err| format!("{}: {err}", spec.name))?
+                            .map_err(|err| format!("{}: {err}", spec.name))?;
+                            if spec.id == SmokeShotId::ArtifactsTab {
+                                artifacts_tab_image = Some(decoded);
+                            }
+                            results
                         }
                     };
 
@@ -549,7 +633,8 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                 write_file_atomically(&manifest_path, manifest.to_pretty_json_string().as_bytes())
                     .map_err(|err| format!("failed to write manifest.json: {err}"))?;
                 Ok(manifest)
-            })();
+            }
+            .await;
 
             let _ = window_handle.update(cx, |_, window, _| {
                 window.remove_window();
@@ -607,8 +692,8 @@ mod tests {
     use super::{COMMAND_PALETTE_LIVE_QUERY, SMOKE_SHOT_PLAN, SmokeShotId};
 
     #[test]
-    fn smoke_shot_plan_covers_all_eleven_unique_ui_states_in_order() {
-        assert_eq!(SMOKE_SHOT_PLAN.len(), 11);
+    fn smoke_shot_plan_covers_all_twelve_unique_ui_states_in_order() {
+        assert_eq!(SMOKE_SHOT_PLAN.len(), 12);
         assert_eq!(SMOKE_SHOT_PLAN[0].id, SmokeShotId::DefaultExpanded);
         assert_eq!(SMOKE_SHOT_PLAN[0].delta_kind, None);
         assert_eq!(SMOKE_SHOT_PLAN[0].file, "01-default-expanded.png");
@@ -671,6 +756,10 @@ mod tests {
         assert_eq!(
             SMOKE_SHOT_PLAN[10].delta_kind,
             Some(ShotDeltaKind::AmbientStylePopover)
+        );
+        assert_eq!(
+            SMOKE_SHOT_PLAN[11].delta_kind,
+            Some(ShotDeltaKind::ArtifactHoverPreview)
         );
         assert!(!COMMAND_PALETTE_LIVE_QUERY.trim().is_empty());
     }
