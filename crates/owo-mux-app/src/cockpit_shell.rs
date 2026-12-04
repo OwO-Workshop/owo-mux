@@ -33,7 +33,8 @@ use owo_mux_core::{
     RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab,
     STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS, SessionBackend,
     SessionHistory, SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
-    SessionTrackerItem, SettingsStateSnapshot, SidebarMode, SmartCopyTarget, StatusBarInput,
+    SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot, SidebarMode, SmartCopyTarget,
+    StatusBarInput,
     StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX, TICKET_SYNC_STALE_THRESHOLD_MS,
     TerminalBackend, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
     TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot, ThemeColors,
@@ -57,7 +58,8 @@ use owo_mux_core::{
     normalize_html_artifact_path, persisted_adoption_target_index,
     plan_worktree_dispatch_with_registry, project_status_bar, record_dismissed_remote_pane, remove_remote_host_from_config_path,
     remove_remote_host_from_config_path_with_legacy, resolve_active_session_repo,
-    resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
+    resolve_relative_artifact_path, resolve_restored_working_directory,
+    resolve_session_tracker_action, resolve_smart_copy_target,
     resolve_target_session_id, serialize_ambient_state, serialize_ambients_list_payload,
     serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
     serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
@@ -10065,7 +10067,13 @@ impl CockpitShell {
                                     }
                                 }),
                             )
-                            .child(div().truncate().child(label)),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(label),
+                            ),
                     );
                 }
             }
@@ -10931,7 +10939,8 @@ impl CockpitShell {
             });
         }
 
-        let unattached_panes = self.unattached_live_panes();
+        let live_sessions_by_pane = self.live_sessions_by_tmux_pane();
+        let unattached_panes = self.unattached_live_panes_excluding(&live_sessions_by_pane);
         let unattached_pane_keys: HashSet<(HostId, String)> = unattached_panes
             .iter()
             .map(|pane| (pane.host_id.clone(), pane.tmux_pane_id.clone()))
@@ -10953,7 +10962,8 @@ impl CockpitShell {
         let now_epoch_ms = current_epoch_ms();
         for (index, entry) in self.session_history.entries().iter().enumerate() {
             if let Some(pane_id) = entry.tmux_pane_id.as_ref()
-                && unattached_pane_keys.contains(&(entry.host_id.clone(), pane_id.clone()))
+                && (unattached_pane_keys.contains(&(entry.host_id.clone(), pane_id.clone()))
+                    || live_sessions_by_pane.contains_key(&(entry.host_id.clone(), pane_id.clone())))
             {
                 continue;
             }
@@ -11475,11 +11485,34 @@ impl CockpitShell {
         }
     }
 
+    /// Builds a lookup of currently open live Sessions keyed by `(host_id, tmux_pane_id)` (`RULE-027`).
+    fn live_sessions_by_tmux_pane(&self) -> HashMap<(HostId, String), SessionId> {
+        let backend = self.runtime.session_backend();
+        let mut live = HashMap::new();
+        for session in self.runtime.controller().sessions() {
+            if let Some(pane_id) = backend.session_tmux_pane_id(session.id) {
+                live.entry((session.host_id.clone(), pane_id))
+                    .or_insert(session.id);
+            }
+        }
+        live
+    }
+
     /// Projects any live unattached `tmux` panes into the pure `&[UnattachedPaneItem]` seam consumed
-    /// by both the Session Tracker modal and `Cmd+K` Command Palette (`RULE-027`).
-    fn unattached_live_panes(&self) -> Vec<UnattachedPaneItem> {
+    /// by both the Session Tracker modal and `Cmd+K` Command Palette (`RULE-027`), excluding panes
+    /// already present in `live_sessions`.
+    fn unattached_live_panes_excluding(
+        &self,
+        live_sessions: &HashMap<(HostId, String), SessionId>,
+    ) -> Vec<UnattachedPaneItem> {
         self.unadopted_remote_panes
             .iter()
+            .filter(|discovered| {
+                !live_sessions.contains_key(&(
+                    discovered.host_id.clone(),
+                    discovered.pane.pane_id.clone(),
+                ))
+            })
             .map(|discovered| UnattachedPaneItem {
                 host_id: discovered.host_id.clone(),
                 tmux_pane_id: discovered.pane.pane_id.clone(),
@@ -11508,10 +11541,12 @@ impl CockpitShell {
         self.command_palette = None;
         let _ = self.prepare_for_full_window_modal();
 
-        let unattached = self.unattached_live_panes();
-        let tracker = SessionTrackerState::new(
+        let live_sessions = self.live_sessions_by_tmux_pane();
+        let unattached = self.unattached_live_panes_excluding(&live_sessions);
+        let tracker = SessionTrackerState::new_with_live_sessions(
             &unattached,
             self.session_history.entries(),
+            live_sessions,
             current_epoch_ms(),
         );
         self.session_tracker = Some(tracker);
@@ -11642,18 +11677,26 @@ impl CockpitShell {
         self.execute_session_tracker_item(selected, window, cx);
     }
 
-    /// Dispatches either live pane re-attachment or closed-session reopening for a Session Tracker row.
+    /// Dispatches live-session focus, live pane re-attachment, or closed-session reopening for a Session Tracker row.
     fn execute_session_tracker_item(
         &mut self,
         item: SessionTrackerItem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match item {
-            SessionTrackerItem::UnattachedPane(pane) => {
-                self.attach_unattached_pane(pane, None, window, cx);
+        let live_sessions = self.live_sessions_by_tmux_pane();
+        let unattached = self.unattached_live_panes_excluding(&live_sessions);
+        match resolve_session_tracker_action(&item, &live_sessions, &unattached) {
+            SessionTrackerAction::FocusLiveSession(existing_id) => {
+                self.focus_session_by_id(existing_id, window, cx);
             }
-            SessionTrackerItem::PreviousSession(entry) => {
+            SessionTrackerAction::AttachUnattachedPane {
+                pane,
+                restored_metadata,
+            } => {
+                self.attach_unattached_pane(pane, restored_metadata.as_ref(), window, cx);
+            }
+            SessionTrackerAction::ReopenClosedSession(entry) => {
                 self.reopen_session_from_history(entry, window, cx);
             }
         }
@@ -11686,11 +11729,13 @@ impl CockpitShell {
         if self.session_tracker.is_none() {
             return;
         }
-        let unattached = self.unattached_live_panes();
+        let live_sessions = self.live_sessions_by_tmux_pane();
+        let unattached = self.unattached_live_panes_excluding(&live_sessions);
         if let Some(tracker) = self.session_tracker.as_mut() {
-            tracker.replace_data(
+            tracker.replace_data_with_live_sessions(
                 &unattached,
                 self.session_history.entries(),
+                live_sessions,
                 current_epoch_ms(),
             );
         }
@@ -11830,40 +11875,34 @@ impl CockpitShell {
         }
     }
 
-    /// Reopens a closed Session from `session-history.json`, preferring a matching live remote `tmux` pane
-    /// before spawning a fresh Session on the original Host and working directory with title, Buddy, and Ticket restored.
+    /// Reopens a closed Session from `session-history.json`, focusing an already-open live Session or
+    /// re-attaching a matching live unattached `tmux` pane before spawning a fresh Session.
     fn reopen_session_from_history(
         &mut self,
         entry: SessionHistoryEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(pane_id) = entry.tmux_pane_id.as_deref() {
-            if let Some(live_pane) = self
-                .unattached_live_panes()
-                .into_iter()
-                .find(|pane| pane.host_id == entry.host_id && pane.tmux_pane_id == pane_id)
-            {
-                self.attach_unattached_pane(live_pane, Some(&entry), window, cx);
-                return;
-            }
-            if entry.host_id != *self.runtime.local_host_id()
-                && let Some(existing_id) =
-                    self.find_live_session_for_tmux_pane(&entry.host_id, pane_id)
-                && self
-                    .runtime
-                    .controller()
-                    .session(existing_id)
-                    .is_some_and(|session| {
-                        session.title == entry.title
-                            || (entry.working_directory.is_some()
-                                && session.working_directory == entry.working_directory)
-                    })
-            {
+        let live_sessions = self.live_sessions_by_tmux_pane();
+        let unattached = self.unattached_live_panes_excluding(&live_sessions);
+        let entry = match resolve_session_tracker_action(
+            &SessionTrackerItem::PreviousSession(entry),
+            &live_sessions,
+            &unattached,
+        ) {
+            SessionTrackerAction::FocusLiveSession(existing_id) => {
                 self.focus_session_by_id(existing_id, window, cx);
                 return;
             }
-        }
+            SessionTrackerAction::AttachUnattachedPane {
+                pane,
+                restored_metadata,
+            } => {
+                self.attach_unattached_pane(pane, restored_metadata.as_ref(), window, cx);
+                return;
+            }
+            SessionTrackerAction::ReopenClosedSession(entry) => entry,
+        };
 
         let host_registered = self
             .runtime

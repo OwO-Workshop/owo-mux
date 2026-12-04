@@ -275,6 +275,9 @@ impl SessionArtifacts {
         let derived_title = explicit_title
             .clone()
             .unwrap_or_else(|| derive_default_title(&target));
+        if is_degenerate_artifact_title(&derived_title) {
+            return false;
+        }
 
         let mut evicted_tail = false;
         if !promote_existing
@@ -1493,7 +1496,16 @@ fn normalize_url_dedup_key(url: &str) -> String {
     format!("{scheme}://{authority}{normalized_tail}")
 }
 
-/// Trims control characters and caps display title length to `MAX_ARTIFACT_TITLE_CHARS`.
+/// Returns `true` when an artifact title is empty, whitespace-only, or composed solely of dot/ellipsis placeholders (`RULE-027`).
+pub fn is_degenerate_artifact_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || trimmed
+            .chars()
+            .all(|ch| ch.is_whitespace() || matches!(ch, '.' | '\u{2026}' | '\u{00B7}'))
+}
+
+/// Trims control characters and caps display title length to `MAX_ARTIFACT_TITLE_CHARS`, rejecting degenerate dot-only titles.
 fn sanitize_title(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .trim()
@@ -1502,7 +1514,7 @@ fn sanitize_title(raw: &str) -> Option<String> {
         .take(MAX_ARTIFACT_TITLE_CHARS)
         .collect();
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+    if is_degenerate_artifact_title(trimmed) {
         None
     } else {
         Some(trimmed.to_string())
@@ -1525,12 +1537,12 @@ fn derive_default_title(target: &DiscoveredArtifactTarget) -> String {
         DiscoveredArtifactTarget::FilePath(path) => Path::new(path)
             .file_stem()
             .and_then(|stem| stem.to_str())
-            .filter(|stem| !stem.is_empty())
+            .filter(|stem| !is_degenerate_artifact_title(stem))
             .or_else(|| {
                 Path::new(path)
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .filter(|name| !name.is_empty())
+                    .filter(|name| !is_degenerate_artifact_title(name))
             })
             .map_or_else(|| path.clone(), ToOwned::to_owned),
         DiscoveredArtifactTarget::RemotePull { host } => format!("Remote artifact ({host})"),

@@ -58,7 +58,8 @@ pub use artifact_discovery::{
     ArtifactStreamScanner, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
     DiscoveredArtifactTarget, MAX_ARTIFACTS_PER_SESSION, MAX_SAFE_ARTIFACT_FILENAME_CHARS,
     RawArtifactCandidate, file_url_to_html_path, file_url_to_renderable_path,
-    is_html_artifact_file, is_renderable_artifact_path_candidate, line_may_contain_artifact,
+    is_degenerate_artifact_title, is_html_artifact_file, is_renderable_artifact_path_candidate,
+    line_may_contain_artifact,
     normalize_home_env_prefix, normalize_html_artifact_path, normalize_renderable_artifact_path,
     resolve_relative_artifact_path, safe_artifact_filename,
 };
@@ -216,11 +217,12 @@ pub use session_backend::{
 pub use session_history::{
     DEFAULT_SESSION_HISTORY_RELATIVE_PATH, MAX_SESSION_HISTORY_ENTRIES, RankedSessionTrackerItem,
     SESSION_HISTORY_SCHEMA_VERSION, SessionHistory, SessionHistoryEntry, SessionHistoryError,
-    SessionTrackerItem, SessionTrackerSection, UnattachedPaneItem,
+    SessionTrackerAction, SessionTrackerItem, SessionTrackerSection, UnattachedPaneItem,
     capture_closed_session_history_entry, default_session_history_path,
     format_history_entry_subtitle, format_relative_closed_age, format_unattached_pane_subtitle,
     load_session_history, parse_session_history, rank_session_tracker_items,
-    save_session_history_atomic, serialize_session_history,
+    resolve_session_tracker_action, save_session_history_atomic, serialize_session_history,
+    tracker_item_live_session_id,
 };
 pub use session_persistence::{
     DEFAULT_SESSIONS_STATE_RELATIVE_PATH, PersistedSession, PersistedSessionsState,
