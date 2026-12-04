@@ -153,6 +153,12 @@ pub(crate) fn dispatch_agent_pill_entries(
 /// Diameter in logical pixels of section accent dots and linked-Session status indicators in the Tickets Panel (6 px balances `text_xs` headers).
 const TICKET_STATUS_DOT_PX: f32 = 6.0;
 
+/// Line height in logical pixels for unboxed inline Ticket header and runbook subtext rows (15 px keeps wrapped `text_xs` rows legible without overlapping titles).
+const TICKET_SUBTEXT_LINE_HEIGHT_PX: f32 = 15.0;
+
+/// Line height in logical pixels for multi-line Ticket card titles (16 px gives crisp vertical rhythm between `#number` headers and `Step X/Y` subtext).
+const TICKET_TITLE_LINE_HEIGHT_PX: f32 = 16.0;
+
 /// Duration in milliseconds of the smooth zoom-in transition opening Tickets zoom modals (`PROG-051`).
 pub(crate) const ZOOM_MODAL_OPEN_DURATION_MS: u64 = 200;
 
@@ -1417,6 +1423,8 @@ pub(crate) fn render_tickets_tab_content(
     let mut content = div()
         .id("tickets-panel-scroll")
         .flex_1()
+        .w_full()
+        .min_w_0()
         .min_h_0()
         .overflow_y_scroll()
         .p_2p5()
@@ -1447,6 +1455,9 @@ pub(crate) fn render_tickets_tab_content(
     if watched_repos.is_empty() && !state.loading {
         content = content.child(
             div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .p_3()
                 .rounded_md()
                 .bg(rgb(colors.bg_surface))
@@ -1479,6 +1490,9 @@ pub(crate) fn render_tickets_tab_content(
         };
         content = content.child(
             div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .p_3()
                 .rounded_md()
                 .bg(rgb(colors.bg_surface))
@@ -1540,6 +1554,8 @@ pub(crate) fn render_tickets_tab_content(
         .flex_col()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex_shrink_0()
                 .px_2p5()
                 .py_2()
@@ -1571,6 +1587,7 @@ pub(crate) fn render_tickets_tab_content(
                             div()
                                 .id("tickets-kanban-expand-button")
                                 .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
@@ -1584,7 +1601,7 @@ pub(crate) fn render_tickets_tab_content(
                                         .border_color(rgb(colors.border_accent))
                                 })
                                 .tooltip(simple_tooltip_builder(
-                                    "Open Tickets Kanban Board (⌘B)",
+                                    "Open Tickets Kanban Board (⌘M)",
                                     colors,
                                 ))
                                 .text_xs()
@@ -1603,6 +1620,7 @@ pub(crate) fn render_tickets_tab_content(
                             div()
                                 .id("tickets-refresh-button")
                                 .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
@@ -1701,6 +1719,7 @@ fn render_tickets_sync_status_parts(
         .child(indicator)
         .child(
             div()
+                .flex_1()
                 .min_w_0()
                 .text_xs()
                 .text_color(rgb(text_color))
@@ -1759,6 +1778,8 @@ fn render_tickets_status_bar(
 
     div()
         .id("tickets-status-bar")
+        .w_full()
+        .min_w_0()
         .flex_shrink_0()
         .px_2p5()
         .py_1p5()
@@ -1776,6 +1797,9 @@ fn render_tickets_status_bar(
 /// Renders a bordered error banner inside the Tickets Panel for config or `gh` sync errors.
 fn render_error_banner(message: &str, colors: ThemeColors) -> impl IntoElement {
     div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
         .p_2()
         .rounded_md()
         .bg(rgb(colors.bg_surface))
@@ -1797,6 +1821,9 @@ fn render_dispatch_notice_banner(
         .id(SharedString::from(format!(
             "{id_prefix}-tickets-dispatch-notice"
         )))
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
         .p_2()
         .rounded_md()
         .bg(rgb(colors.bg_surface))
@@ -2098,12 +2125,22 @@ const fn ticket_subtext_tone_color(tone: TicketSubtextTone, colors: ThemeColors)
 
 /// Renders an unboxed dot-separated (`·`) inline subtext row shared across Ticket Drawer rows and Kanban cards (`RULE-027`).
 fn render_ticket_subtext_row(segments: &[TicketSubtextSegment], colors: ThemeColors) -> Div {
-    let mut row = div().flex().items_center().flex_wrap().gap_1();
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_x_1()
+        .gap_y_0p5();
     for (index, segment) in segments.iter().enumerate() {
         if index > 0 {
             row = row.child(
                 div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .text_xs()
+                    .line_height(px(TICKET_SUBTEXT_LINE_HEIGHT_PX))
                     .text_color(rgb(colors.text_muted))
                     .child("·"),
             );
@@ -2111,8 +2148,12 @@ fn render_ticket_subtext_row(segments: &[TicketSubtextSegment], colors: ThemeCol
         let color = ticket_subtext_tone_color(segment.tone, colors);
         row = row.child(
             div()
-                .min_w_0()
+                .flex_shrink_0()
+                .max_w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_xs()
+                .line_height(px(TICKET_SUBTEXT_LINE_HEIGHT_PX))
                 .when(segment.emphasized, |el| el.font_weight(FontWeight::MEDIUM))
                 .text_color(rgb(color))
                 .child(segment.text.clone()),
@@ -2137,6 +2178,7 @@ fn render_detail_runbook_subtext(
             "detail-runbook-subtext-{}",
             ticket_id.as_str()
         )))
+        .flex_1()
         .min_w_0()
         .max_w_full()
         .overflow_hidden()
@@ -2189,6 +2231,9 @@ fn append_runbook_step_rows<E: ParentElement>(
 
         container = container.child(
             div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .px_2()
                 .py_1()
                 .rounded_sm()
@@ -2225,6 +2270,7 @@ fn append_runbook_step_rows<E: ParentElement>(
                         )
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
@@ -2238,6 +2284,7 @@ fn append_runbook_step_rows<E: ParentElement>(
                     row.child(
                         div()
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_1()
                             .rounded_sm()
                             .bg(rgb(colors.bg_panel))
@@ -2251,6 +2298,7 @@ fn append_runbook_step_rows<E: ParentElement>(
                     row.child(
                         div()
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_xs()
                             .text_color(rgb(colors.text_muted))
                             .child("n/a"),
@@ -2276,32 +2324,43 @@ fn render_section(
         cached_runbook_steps,
         colors,
     } = display;
-    let mut section = div().flex().flex_col().gap_1p5().child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px_0p5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .size(px(TICKET_STATUS_DOT_PX))
-                            .rounded_full()
-                            .bg(rgb(accent_color)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(colors.text_secondary))
-                            .child(format!("{title} ({})", tickets.len())),
-                    ),
-            ),
-    );
+    let mut section = div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_0p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(TICKET_STATUS_DOT_PX))
+                                .rounded_full()
+                                .bg(rgb(accent_color)),
+                        )
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.text_secondary))
+                                .child(format!("{title} ({})", tickets.len())),
+                        ),
+                ),
+        );
 
     if tickets.is_empty() {
         section = section.child(
@@ -2369,6 +2428,9 @@ fn render_ticket_row(
             "ticket-row-{}",
             ticket_id.as_str()
         )))
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
         .p_2()
         .rounded_md()
         .cursor_pointer()
@@ -2397,7 +2459,10 @@ fn render_ticket_row(
         .child(render_ticket_subtext_row(&header_segments, colors))
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_xs()
+                .line_height(px(TICKET_TITLE_LINE_HEIGHT_PX))
                 .text_color(rgb(colors.text_primary))
                 .child(record.display_title()),
         );
@@ -2414,6 +2479,8 @@ fn render_ticket_row(
         let focus_ticket_id = ticket_id.clone();
         row = row.child(
             div()
+                .w_full()
+                .min_w_0()
                 .pt_0p5()
                 .flex()
                 .items_center()
@@ -2424,7 +2491,8 @@ fn render_ticket_row(
                             "drawer-focus-ticket-{}",
                             ticket_id.as_str()
                         )))
-                        .min_w_0()
+                        .max_w_full()
+                        .overflow_hidden()
                         .px_1p5()
                         .py_0p5()
                         .rounded_sm()
@@ -2456,6 +2524,7 @@ fn render_ticket_row(
                         )
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
                                 .text_xs()
                                 .text_color(rgb(colors.text_secondary))
@@ -2489,6 +2558,10 @@ fn render_selector_pill(
 ) -> impl IntoElement {
     let mut pill = div()
         .id(SharedString::from(id))
+        .flex_shrink_0()
+        .max_w_full()
+        .overflow_hidden()
+        .whitespace_nowrap()
         .px_2()
         .py_0p5()
         .rounded_sm()
@@ -2517,6 +2590,7 @@ fn render_selector_pill(
     if let Some(dot) = dot_color {
         pill = pill.child(
             div()
+                .flex_shrink_0()
                 .w(px(TICKET_STATUS_DOT_PX))
                 .h(px(TICKET_STATUS_DOT_PX))
                 .rounded_full()
@@ -2536,7 +2610,13 @@ fn render_dispatch_launcher(
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let mut host_row = div().flex().items_center().flex_wrap().gap_1();
+    let mut host_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1();
     for host in controller.hosts() {
         let host_id = host.id.clone();
         let label = host.id.as_str().to_string();
@@ -2558,7 +2638,13 @@ fn render_dispatch_launcher(
     let agent_entries =
         dispatch_agent_pill_entries(registry, installed_agents, &launcher.selected_agent);
 
-    let mut agent_row = div().flex().items_center().flex_wrap().gap_1();
+    let mut agent_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1();
     for entry in agent_entries {
         let dot_color = if entry.installed {
             Some(colors.status_running)
@@ -2587,6 +2673,9 @@ fn render_dispatch_launcher(
         .id(SharedString::from(format!(
             "{id_prefix}-tickets-dispatch-launcher"
         )))
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
         .p_2p5()
         .rounded_md()
         .bg(rgb(colors.bg_surface_active))
@@ -2597,11 +2686,14 @@ fn render_dispatch_launcher(
         .gap_2()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
@@ -2609,6 +2701,8 @@ fn render_dispatch_launcher(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_xs()
                         .text_color(rgb(colors.text_muted))
                         .child("↵ Go · Esc"),
@@ -2616,7 +2710,10 @@ fn render_dispatch_launcher(
         )
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_xs()
+                .line_height(px(TICKET_TITLE_LINE_HEIGHT_PX))
                 .text_color(rgb(colors.text_secondary))
                 .child(launcher.ticket.display_title()),
         )
@@ -2651,6 +2748,8 @@ fn render_dispatch_launcher(
         Ok(plan) => {
             panel = panel.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .p_1p5()
                     .rounded_sm()
                     .bg(rgb(colors.bg_panel))
@@ -2659,6 +2758,8 @@ fn render_dispatch_launcher(
                     .gap_0p5()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
                             .text_color(rgb(colors.text_secondary))
                             .overflow_hidden()
@@ -2667,6 +2768,8 @@ fn render_dispatch_launcher(
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
                             .text_color(rgb(colors.text_muted))
                             .overflow_hidden()
@@ -2704,6 +2807,8 @@ fn render_dispatch_launcher(
                     .id(SharedString::from(format!(
                         "{id_prefix}-dispatch-cancel-button"
                     )))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px_2()
                     .py_1()
                     .rounded_sm()
@@ -2726,6 +2831,8 @@ fn render_dispatch_launcher(
                     .id(SharedString::from(format!(
                         "{id_prefix}-dispatch-confirm-button"
                     )))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px_2p5()
                     .py_1()
                     .rounded_sm()
@@ -2908,15 +3015,15 @@ pub(crate) fn render_tickets_kanban_modal(
                     row.child(
                         div()
                             .id("kanban-header-repo-name")
-                            .min_w_0()
+                            .max_w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .px_2()
                             .py_0p5()
                             .rounded_md()
                             .bg(rgb(colors.bg_surface))
                             .border_1()
                             .border_color(rgb(colors.border_subtle))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(colors.text_secondary))
@@ -2939,13 +3046,13 @@ pub(crate) fn render_tickets_kanban_modal(
         )
         .child(
             div()
-                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap_2()
                 .child(
                     div()
-                        .min_w_0()
+                        .max_w_full()
                         .overflow_hidden()
                         .flex()
                         .items_center()
@@ -3175,6 +3282,8 @@ fn render_kanban_column(
     let mut body = div()
         .id(display.scroll_id)
         .flex_1()
+        .w_full()
+        .min_w_0()
         .min_h_0()
         .overflow_y_scroll()
         .p_2()
@@ -3185,6 +3294,9 @@ fn render_kanban_column(
     if tickets.is_empty() {
         body = body.child(
             div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .px_2()
                 .py_3()
                 .rounded_md()
@@ -3244,12 +3356,14 @@ fn render_kanban_column(
                         .gap_1p5()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .size(px(TICKET_STATUS_DOT_PX))
                                 .rounded_full()
                                 .bg(rgb(display.accent_color)),
                         )
                         .child(
                             div()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(colors.text_secondary))
@@ -3258,6 +3372,8 @@ fn render_kanban_column(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px_1p5()
                         .py_0p5()
                         .rounded_sm()
@@ -3279,19 +3395,33 @@ fn render_linked_session_summary(
     colors: ThemeColors,
 ) -> Div {
     let session_dot_color = status_color(session.status, colors);
-    let mut telemetry_row = div().flex().items_center().flex_wrap().gap_1p5().child(
-        div()
-            .px_1p5()
-            .rounded_sm()
-            .bg(rgb(colors.bg_panel))
-            .text_xs()
-            .text_color(rgb(colors.text_muted))
-            .child(session.host_id.as_str().to_string()),
-    );
+    let mut telemetry_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_x_1p5()
+        .gap_y_0p5()
+        .child(
+            div()
+                .flex_shrink_0()
+                .max_w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .px_1p5()
+                .rounded_sm()
+                .bg(rgb(colors.bg_panel))
+                .text_xs()
+                .text_color(rgb(colors.text_muted))
+                .child(session.host_id.as_str().to_string()),
+        );
 
     if let Some(percent) = session.telemetry.context_used_percent {
         telemetry_row = telemetry_row.child(
             div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_xs()
                 .text_color(rgb(context_usage_color(
                     ContextUsageLevel::from_percent(percent),
@@ -3308,6 +3438,8 @@ fn render_linked_session_summary(
     {
         telemetry_row = telemetry_row.child(
             div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_xs()
                 .text_color(rgb(colors.border_accent))
                 .child(format!("⚡{subagents}")),
@@ -3315,6 +3447,7 @@ fn render_linked_session_summary(
     }
 
     let title_div = div()
+        .flex_1()
         .min_w_0()
         .overflow_hidden()
         .whitespace_nowrap()
@@ -3350,10 +3483,11 @@ fn render_linked_session_summary(
                 .gap_0p5()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .min_w_0()
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -3410,6 +3544,9 @@ fn render_kanban_ticket(
             "kanban-ticket-{}",
             ticket_id.as_str()
         )))
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
         .p_2p5()
         .rounded_md()
         .bg(rgb(colors.bg_surface))
@@ -3436,7 +3573,10 @@ fn render_kanban_ticket(
         .child(render_ticket_subtext_row(&header_segments, colors))
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_xs()
+                .line_height(px(TICKET_TITLE_LINE_HEIGHT_PX))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(colors.text_primary))
                 .child(record.display_title()),
@@ -3449,6 +3589,8 @@ fn render_kanban_ticket(
     if let Some(session) = linked_session {
         ticket_element = ticket_element.child(
             div()
+                .w_full()
+                .min_w_0()
                 .p_1p5()
                 .rounded_sm()
                 .bg(rgb(colors.bg_window))
@@ -3501,6 +3643,8 @@ fn render_kanban_ticket(
     );
     if tile_actions.has_any() {
         let mut actions_row = div()
+            .w_full()
+            .min_w_0()
             .pt_1()
             .flex()
             .items_center()
@@ -3516,6 +3660,8 @@ fn render_kanban_ticket(
                         "kanban-github-{}",
                         ticket_id.as_str()
                     )))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px_1p5()
                     .py_0p5()
                     .rounded_sm()
@@ -3550,6 +3696,8 @@ fn render_kanban_ticket(
                         "kanban-focus-{}",
                         ticket_id.as_str()
                     )))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px_2()
                     .py_0p5()
                     .rounded_sm()
@@ -3648,10 +3796,20 @@ pub(crate) fn render_ticket_detail_modal(
     let stage_color = ticket_stage_tone_color(status_bar.stage_tone, colors);
     let ticket_id = record.id.clone();
 
-    let mut meta_details = div().flex().items_center().flex_wrap().gap_2();
+    let mut meta_details = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_2();
     if let Some(author) = &record.author {
         meta_details = meta_details.child(
             div()
+                .flex_shrink_0()
+                .max_w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_xs()
                 .text_color(rgb(colors.text_secondary))
                 .child(format!("@{author}")),
@@ -3660,6 +3818,10 @@ pub(crate) fn render_ticket_detail_modal(
     if let Some(updated_summary) = &status_bar.updated_summary {
         meta_details = meta_details.child(
             div()
+                .flex_shrink_0()
+                .max_w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_xs()
                 .text_color(rgb(colors.text_muted))
                 .child(updated_summary.clone()),
@@ -3672,6 +3834,8 @@ pub(crate) fn render_ticket_detail_modal(
     };
     meta_details = meta_details.child(
         div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
             .text_xs()
             .text_color(rgb(colors.text_muted))
             .child(comments_label),
@@ -3689,12 +3853,15 @@ pub(crate) fn render_ticket_detail_modal(
         .gap_1p5()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .flex()
                         .items_center()
@@ -3702,6 +3869,8 @@ pub(crate) fn render_ticket_detail_modal(
                         .gap_1p5()
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(colors.border_accent))
@@ -3709,6 +3878,10 @@ pub(crate) fn render_ticket_detail_modal(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .max_w_full()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
@@ -3722,6 +3895,8 @@ pub(crate) fn render_ticket_detail_modal(
                         .when_some(record.parent_number, |row, parent| {
                             row.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .text_color(rgb(colors.text_muted))
                                     .child(format!("↳ #{parent}")),
@@ -3768,6 +3943,8 @@ pub(crate) fn render_ticket_detail_modal(
         )
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(colors.text_primary))
@@ -3787,6 +3964,8 @@ pub(crate) fn render_ticket_detail_modal(
         .gap_2()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -3794,6 +3973,7 @@ pub(crate) fn render_ticket_detail_modal(
                 .gap_2()
                 .child(
                     div()
+                        .flex_shrink_0()
                         .px_2()
                         .py_0p5()
                         .rounded_sm()
@@ -3805,12 +3985,14 @@ pub(crate) fn render_ticket_detail_modal(
                         .gap_1p5()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .size(px(TICKET_STATUS_DOT_PX))
                                 .rounded_full()
                                 .bg(rgb(stage_color)),
                         )
                         .child(
                             div()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(stage_color))
@@ -3820,6 +4002,8 @@ pub(crate) fn render_ticket_detail_modal(
                 .when_some(status_bar.sub_issues.as_ref(), |row, sub| {
                     row.child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_2()
                             .py_0p5()
                             .rounded_sm()
@@ -3847,6 +4031,8 @@ pub(crate) fn render_ticket_detail_modal(
                 .gap_1()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -3862,6 +4048,8 @@ pub(crate) fn render_ticket_detail_modal(
                         .when_some(progress_fraction, |row, fraction| {
                             row.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .text_color(rgb(colors.text_muted))
                                     .child(format!("{}%", (fraction * 100.0).round() as u32)),
@@ -3891,6 +4079,8 @@ pub(crate) fn render_ticket_detail_modal(
     let mut body_scroll = div()
         .id("ticket-detail-body-scroll")
         .flex_1()
+        .w_full()
+        .min_w_0()
         .min_h_0()
         .overflow_y_scroll()
         .p_4()
@@ -3907,7 +4097,14 @@ pub(crate) fn render_ticket_detail_modal(
         || !status_bar.open_blocker_numbers.is_empty()
         || extra_blocker_count > 0
     {
-        let mut chips_row = div().flex().items_center().flex_wrap().gap_1p5();
+        let mut chips_row = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1p5();
         for label in &record.labels {
             let label_color = if label.eq_ignore_ascii_case(READY_FOR_AGENT_LABEL) {
                 colors.status_running
@@ -3923,6 +4120,10 @@ pub(crate) fn render_ticket_detail_modal(
             };
             chips_row = chips_row.child(
                 div()
+                    .flex_shrink_0()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .px_2()
                     .py_0p5()
                     .rounded_sm()
@@ -3937,6 +4138,10 @@ pub(crate) fn render_ticket_detail_modal(
         for blocker_number in &status_bar.open_blocker_numbers {
             chips_row = chips_row.child(
                 div()
+                    .flex_shrink_0()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .px_2()
                     .py_0p5()
                     .rounded_sm()
@@ -3956,6 +4161,10 @@ pub(crate) fn render_ticket_detail_modal(
             };
             chips_row = chips_row.child(
                 div()
+                    .flex_shrink_0()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .px_2()
                     .py_0p5()
                     .rounded_sm()
@@ -3975,6 +4184,9 @@ pub(crate) fn render_ticket_detail_modal(
 
         body_scroll = body_scroll.child(
             div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .p_2p5()
                 .rounded_md()
                 .bg(rgb(colors.bg_window))
@@ -4051,17 +4263,24 @@ pub(crate) fn render_ticket_detail_modal(
         );
         body_scroll = body_scroll.child(
             div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap_1p5()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap_2()
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(colors.text_muted))
@@ -4069,6 +4288,8 @@ pub(crate) fn render_ticket_detail_modal(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .text_color(rgb(colors.text_muted))
                                 .child(step_summary),
@@ -4090,6 +4311,9 @@ pub(crate) fn render_ticket_detail_modal(
     };
     body_scroll = body_scroll.child(
         div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap_1p5()
@@ -4102,6 +4326,8 @@ pub(crate) fn render_ticket_detail_modal(
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .p_3()
                     .rounded_md()
                     .bg(rgb(colors.bg_window))
@@ -4318,6 +4544,8 @@ pub(crate) fn render_runbook_step_popover(
         div()
             .id("runbook-popover-steps-scroll")
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
             .p_2()
@@ -4436,6 +4664,8 @@ pub(crate) fn render_runbook_step_popover(
                         .when_some(progress_fraction, |row, fraction| {
                             row.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .text_color(rgb(colors.text_muted))
                                     .child(format!("{}%", (fraction * 100.0).round() as u32)),
@@ -5580,5 +5810,145 @@ prompt_args = ["--work", "{prompt}"]
             !tickets_prod.contains("fn render_runbook_step_pill"),
             "tickets.rs must replace `render_runbook_step_pill` with inline clickable subtext"
         );
+    }
+
+    /// Slices the production body of `fn_signature` up to the next top-level `fn ` or doc comment block.
+    fn extract_prod_function_body<'a>(
+        prod_source: &'a str,
+        fn_signature: &str,
+    ) -> Result<&'a str, CoreError> {
+        let start = prod_source.find(fn_signature).ok_or_else(|| {
+            CoreError::backend(
+                "test",
+                format!("missing expected function `{fn_signature}` in tickets.rs"),
+            )
+        })?;
+        let rest = &prod_source[start..];
+        let end = rest[fn_signature.len()..]
+            .find("\n/// ")
+            .or_else(|| rest[fn_signature.len()..].find("\nfn "))
+            .or_else(|| rest[fn_signature.len()..].find("\npub(crate) fn "))
+            .map_or(rest.len(), |offset| fn_signature.len() + offset);
+        Ok(&rest[..end])
+    }
+
+    #[test]
+    fn ticket_subtext_row_uses_w_full_flex_shrink_0_and_whitespace_nowrap_without_bare_min_w_0()
+    -> Result<(), CoreError> {
+        use super::{TicketSubtextSegment, TicketSubtextTone, render_ticket_subtext_row};
+
+        let tickets_prod = include_str!("tickets.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or("");
+        let subtext_fn = extract_prod_function_body(tickets_prod, "fn render_ticket_subtext_row(")?;
+
+        assert!(
+            subtext_fn.contains(".w_full()")
+                && subtext_fn.contains(".min_w_0()")
+                && subtext_fn.contains(".flex_wrap()")
+                && subtext_fn.contains(".gap_x_1()")
+                && subtext_fn.contains(".gap_y_0p5()"),
+            "render_ticket_subtext_row outer row must set .w_full().min_w_0().flex_wrap().gap_x_1().gap_y_0p5()"
+        );
+        assert!(
+            subtext_fn.matches(".flex_shrink_0()").count() >= 2,
+            "both separator and segment divs in render_ticket_subtext_row must set .flex_shrink_0()"
+        );
+        assert!(
+            subtext_fn.matches(".whitespace_nowrap()").count() >= 2,
+            "both separator and segment divs in render_ticket_subtext_row must set .whitespace_nowrap()"
+        );
+        assert!(
+            subtext_fn.matches(".line_height(px(").count() >= 2,
+            "both separator and segment divs in render_ticket_subtext_row must set explicit line_height"
+        );
+        assert!(
+            subtext_fn.contains(".max_w_full()") && subtext_fn.contains(".overflow_hidden()"),
+            "segment divs in render_ticket_subtext_row must bound long custom labels with .max_w_full().overflow_hidden()"
+        );
+        assert_eq!(
+            subtext_fn.matches(".min_w_0()").count(),
+            1,
+            "only the outer row container in render_ticket_subtext_row may call .min_w_0(); never bare .min_w_0() on inline segments inside flex_wrap"
+        );
+
+        let segments = vec![
+            TicketSubtextSegment {
+                text: "#222".into(),
+                tone: TicketSubtextTone::Muted,
+                emphasized: true,
+            },
+            TicketSubtextSegment {
+                text: "Step 8/13 · Sign-off".into(),
+                tone: TicketSubtextTone::Accent,
+                emphasized: true,
+            },
+            TicketSubtextSegment {
+                text: "Deploy: staging".into(),
+                tone: TicketSubtextTone::Accent,
+                emphasized: false,
+            },
+        ];
+        let _rendered = render_ticket_subtext_row(&segments, owo_mux_core::ThemeColors::default());
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_rows_kanban_cards_and_board_tooltip_enforce_non_collapsing_layout_invariants()
+    -> Result<(), CoreError> {
+        let tickets_prod = include_str!("tickets.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or("");
+
+        let drawer_row_fn = extract_prod_function_body(tickets_prod, "fn render_ticket_row(")?;
+        assert!(
+            drawer_row_fn.contains(".w_full()")
+                && drawer_row_fn.contains(".flex_shrink_0()")
+                && drawer_row_fn.contains(".line_height(px("),
+            "render_ticket_row must set .w_full().flex_shrink_0() on the card and explicit line_height on the title"
+        );
+
+        let kanban_card_fn = extract_prod_function_body(tickets_prod, "fn render_kanban_ticket(")?;
+        assert!(
+            kanban_card_fn.contains(".w_full()")
+                && kanban_card_fn.contains(".flex_shrink_0()")
+                && kanban_card_fn.contains(".line_height(px("),
+            "render_kanban_ticket must set .w_full().flex_shrink_0() on the card and explicit line_height on the title"
+        );
+
+        assert!(
+            tickets_prod.contains("Open Tickets Kanban Board (⌘M)"),
+            "Tickets drawer Board button tooltip must advertise (⌘M)"
+        );
+        assert!(
+            !tickets_prod.contains("(⌘B)"),
+            "Tickets drawer must not leave stale (⌘B) tooltip references"
+        );
+
+        let lines: Vec<&str> = tickets_prod.lines().collect();
+        let mut bare_min_w_0_violations = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if !line.contains(".min_w_0()") {
+                continue;
+            }
+            let start = index.saturating_sub(4);
+            let end = (index + 6).min(lines.len());
+            let window = lines[start..end].join("\n");
+            let safe = window.contains(".flex_1()")
+                || window.contains(".w_full()")
+                || (window.contains(".overflow_hidden()")
+                    && window.contains(".whitespace_nowrap()"));
+            if !safe {
+                bare_min_w_0_violations.push(format!("tickets.rs:{}: {}", index + 1, line.trim()));
+            }
+        }
+        assert!(
+            bare_min_w_0_violations.is_empty(),
+            "Found bare .min_w_0() without .flex_1(), .w_full(), or .overflow_hidden()+.whitespace_nowrap():\n{}",
+            bare_min_w_0_violations.join("\n")
+        );
+        Ok(())
     }
 }
