@@ -14,8 +14,7 @@ use owo_mux_core::{
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::buddies_sliver::{
-    render_condensed_sidebar_footer_controls, render_sidebar_footer_controls,
-    resolve_buddy_sprite_source,
+    render_condensed_sidebar_footer_controls, resolve_buddy_sprite_source,
 };
 use crate::panels::{
     BuddiesSliverState, context_usage_color, simple_tooltip_builder, status_color,
@@ -862,6 +861,11 @@ fn format_condensed_folder_tooltip(name: &str, child_count: usize, collapsed: bo
     format!("{name}\n{child_count} {session_word} {SIDEBAR_META_SEPARATOR} {action_hint}")
 }
 
+/// Font size in logical pixels for the single-line Expanded Sidebar shortcut chips (10.5 px fits all 7 chips inside 243 px without wrapping).
+const SHORTCUT_STRIP_FONT_PX: f32 = 10.5;
+/// Line height in logical pixels for the single-line Expanded Sidebar shortcut chips (14 px gives crisp vertical centering).
+const SHORTCUT_STRIP_LINE_HEIGHT_PX: f32 = 14.0;
+
 /// Action triggered when clicking a single-action button in the bottom-left Sidebar shortcut strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShortcutStripAction {
@@ -869,45 +873,81 @@ enum ShortcutStripAction {
     NewSession,
     /// Toggles the Cmd+K fuzzy search & command palette (`Cmd+K`).
     ToggleCommandPalette,
+    /// Toggles the multi-Host System Monitor modal (`Cmd+S`).
+    ToggleSystemMonitor,
+    /// Cycles Left Sidebar and Right Drawer across all 4 panel layout states (`Cmd+B`).
+    CyclePanelLayout,
+    /// Toggles the 4-column Tickets Kanban Board modal (`Cmd+M`).
+    ToggleTicketsKanban,
+    /// Refreshes all Sessions, Tickets, and forces a terminal redraw (`Cmd+R`).
+    ReloadAll,
 }
 
-/// Data-driven definition for one interactive hover-tooltip button in the bottom-left Sidebar shortcut strip (`RULE-027`).
+/// Data-driven definition for one interactive hover-tooltip chip in the single-line Expanded Sidebar shortcut footer (`RULE-027`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShortcutStripItem {
     /// Stable GPUI element identifier used for hover and tooltip state tracking.
     id: &'static str,
-    /// Compact macOS shortcut glyph label displayed inside the button.
+    /// Compact macOS shortcut glyph label displayed inside the chip.
     key_label: &'static str,
     /// Plain-English tooltip description shown on hover.
     tooltip: &'static str,
     /// Highlights the primary Session navigation hint (`⌘↑↓`) above secondary buttons.
     highlighted: bool,
-    /// Click action for single-action shortcuts (`⌘N`, `⌘K`); `None` for directional pairs (`⌘↑↓`).
+    /// Click action for single-action shortcuts; `None` for directional pairs (`⌘↑↓`).
     action: Option<ShortcutStripAction>,
 }
 
-/// Single source of truth for the bottom-left Sidebar shortcut strip buttons and hover tooltips.
-const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 3] = [
+/// Single source of truth for the single-line Expanded Sidebar shortcut footer chips and hover tooltips.
+const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 7] = [
     ShortcutStripItem {
         id: "sidebar-shortcut-switch-sessions",
         key_label: "⌘↑↓",
-        tooltip: "Switch between Sessions",
+        tooltip: "Switch Sessions (⌘↑↓)",
         highlighted: true,
         action: None,
     },
     ShortcutStripItem {
         id: "sidebar-shortcut-new-session",
         key_label: "⌘N",
-        tooltip: "New Session",
+        tooltip: "New Session (⌘N)",
         highlighted: false,
         action: Some(ShortcutStripAction::NewSession),
     },
     ShortcutStripItem {
         id: "sidebar-shortcut-command-palette",
         key_label: "⌘K",
-        tooltip: "Command Palette (Sessions, Files, Tickets, Actions)",
+        tooltip: "Search & Commands (⌘K)",
         highlighted: false,
         action: Some(ShortcutStripAction::ToggleCommandPalette),
+    },
+    ShortcutStripItem {
+        id: "sidebar-shortcut-system-monitor",
+        key_label: "⌘S",
+        tooltip: "System Monitor (⌘S)",
+        highlighted: false,
+        action: Some(ShortcutStripAction::ToggleSystemMonitor),
+    },
+    ShortcutStripItem {
+        id: "sidebar-shortcut-cycle-panels",
+        key_label: "⌘B",
+        tooltip: "Cycle Panels (⌘B)",
+        highlighted: false,
+        action: Some(ShortcutStripAction::CyclePanelLayout),
+    },
+    ShortcutStripItem {
+        id: "sidebar-shortcut-kanban-board",
+        key_label: "⌘M",
+        tooltip: "Kanban Board (⌘M)",
+        highlighted: false,
+        action: Some(ShortcutStripAction::ToggleTicketsKanban),
+    },
+    ShortcutStripItem {
+        id: "sidebar-shortcut-reload-all",
+        key_label: "⌘R",
+        tooltip: "Reload All (⌘R)",
+        highlighted: false,
+        action: Some(ShortcutStripAction::ReloadAll),
     },
 ];
 
@@ -1401,39 +1441,46 @@ fn render_sidebar_row_subtitle(subtitle: SidebarRowSubtitle, colors: ThemeColors
     container.into_any_element()
 }
 
-/// Renders the bottom-left Sidebar shortcut strip from `SHORTCUT_STRIP_ITEMS` with themed hover tooltips and clickable single-action pills (`RULE-027`).
+/// Renders the single-line Expanded Sidebar shortcut footer from `SHORTCUT_STRIP_ITEMS` with compact rounded-rectangle chips and themed hover tooltips (`RULE-027`).
 fn render_shortcut_strip(
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
     let mut strip = div()
         .flex_shrink_0()
-        .px_2p5()
+        .w_full()
+        .px_2()
         .py_1p5()
         .border_t_1()
         .border_color(rgb(colors.border_subtle))
         .flex()
+        .flex_row()
+        .flex_nowrap()
         .items_center()
-        .gap_1p5();
+        .justify_between()
+        .gap_0p5();
 
     for item in SHORTCUT_STRIP_ITEMS {
-        let mut pill = div()
+        let mut chip = div()
             .id(item.id)
-            .px_1p5()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px_1()
             .py_0p5()
             .rounded_sm()
             .border_1()
-            .text_xs()
+            .text_size(px(SHORTCUT_STRIP_FONT_PX))
+            .line_height(px(SHORTCUT_STRIP_LINE_HEIGHT_PX))
             .tooltip(simple_tooltip_builder(item.tooltip, colors));
 
-        pill = if item.highlighted {
-            pill.bg(rgb(colors.bg_surface_active))
+        chip = if item.highlighted {
+            chip.bg(rgb(colors.bg_surface_active))
                 .border_color(rgb(colors.border_accent))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(colors.text_primary))
                 .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
         } else {
-            pill.bg(rgb(colors.bg_surface))
+            chip.bg(rgb(colors.bg_surface))
                 .border_color(rgb(colors.border_subtle))
                 .text_color(rgb(colors.text_secondary))
                 .hover(|style| {
@@ -1445,7 +1492,7 @@ fn render_shortcut_strip(
         };
 
         if let Some(action) = item.action {
-            pill = pill.cursor_pointer().on_mouse_down(
+            chip = chip.cursor_pointer().on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| {
                     cx.stop_propagation();
@@ -1454,19 +1501,31 @@ fn render_shortcut_strip(
                         ShortcutStripAction::ToggleCommandPalette => {
                             shell.toggle_command_palette(window, cx);
                         }
+                        ShortcutStripAction::ToggleSystemMonitor => {
+                            shell.toggle_system_monitor(window, cx);
+                        }
+                        ShortcutStripAction::CyclePanelLayout => {
+                            shell.cycle_panel_layout_panels(window, cx);
+                        }
+                        ShortcutStripAction::ToggleTicketsKanban => {
+                            shell.toggle_tickets_kanban(window, cx);
+                        }
+                        ShortcutStripAction::ReloadAll => {
+                            shell.refresh_all_and_redraw_terminal(cx);
+                        }
                     }
                 }),
             );
         }
 
-        strip = strip.child(pill.child(item.key_label));
+        strip = strip.child(chip.child(item.key_label));
     }
 
     strip
 }
 
 /// Renders the compact 60 px Condensed icon-only Sessions rail with a clean header expand toggle,
-/// dedicated blue `+` launch strip, collapsible folder tiles, centered 44×44 Buddy tiles with rich hover tooltips, and Reload footer.
+/// dedicated blue `+` launch strip, collapsible folder tiles, centered 44×44 Buddy tiles with rich hover tooltips, and stacked icon footer.
 #[allow(clippy::too_many_arguments)]
 fn render_condensed_sidebar_panel(
     controller: &CockpitController,
@@ -2582,8 +2641,6 @@ pub(crate) fn render_sidebar_panel(
         );
     }
 
-    let footer_controls = render_sidebar_footer_controls(colors, cx);
-
     let mut host_carousel_row = div()
         .id("sidebar-host-carousel")
         .flex_1()
@@ -2775,8 +2832,7 @@ pub(crate) fn render_sidebar_panel(
                 ),
         )
         .child(session_list)
-        .child(render_shortcut_strip(colors, cx))
-        .child(footer_controls);
+        .child(render_shortcut_strip(colors, cx));
 
     div()
         .flex_shrink_0()
@@ -3006,42 +3062,84 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_strip_items_highlight_arrows_and_wire_clickable_actions() {
+    fn shortcut_strip_items_consolidate_all_seven_shortcuts_onto_one_single_line()
+    -> Result<(), owo_mux_core::CoreError> {
         let keys: Vec<&str> = SHORTCUT_STRIP_ITEMS
             .iter()
             .map(|item| item.key_label)
             .collect();
-        assert_eq!(keys, vec!["⌘↑↓", "⌘N", "⌘K"]);
+        assert_eq!(keys, vec!["⌘↑↓", "⌘N", "⌘K", "⌘S", "⌘B", "⌘M", "⌘R"]);
         for key in &keys {
             assert!(!key.contains("1..9"));
             assert!(!key.contains("⇧U"));
-            assert_ne!(*key, "⌘B");
         }
 
+        let actions: Vec<Option<ShortcutStripAction>> = SHORTCUT_STRIP_ITEMS
+            .iter()
+            .map(|item| item.action)
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                None,
+                Some(ShortcutStripAction::NewSession),
+                Some(ShortcutStripAction::ToggleCommandPalette),
+                Some(ShortcutStripAction::ToggleSystemMonitor),
+                Some(ShortcutStripAction::CyclePanelLayout),
+                Some(ShortcutStripAction::ToggleTicketsKanban),
+                Some(ShortcutStripAction::ReloadAll),
+            ]
+        );
+
+        let tooltips: Vec<&str> = SHORTCUT_STRIP_ITEMS
+            .iter()
+            .map(|item| item.tooltip)
+            .collect();
+        assert_eq!(
+            tooltips,
+            vec![
+                "Switch Sessions (⌘↑↓)",
+                "New Session (⌘N)",
+                "Search & Commands (⌘K)",
+                "System Monitor (⌘S)",
+                "Cycle Panels (⌘B)",
+                "Kanban Board (⌘M)",
+                "Reload All (⌘R)",
+            ]
+        );
+
         assert!(SHORTCUT_STRIP_ITEMS[0].highlighted);
-        assert_eq!(SHORTCUT_STRIP_ITEMS[0].action, None);
-        assert_eq!(SHORTCUT_STRIP_ITEMS[0].tooltip, "Switch between Sessions");
-
-        assert!(!SHORTCUT_STRIP_ITEMS[1].highlighted);
-        assert_eq!(
-            SHORTCUT_STRIP_ITEMS[1].action,
-            Some(ShortcutStripAction::NewSession)
-        );
-        assert_eq!(SHORTCUT_STRIP_ITEMS[1].tooltip, "New Session");
-
-        assert!(!SHORTCUT_STRIP_ITEMS[2].highlighted);
-        assert_eq!(
-            SHORTCUT_STRIP_ITEMS[2].action,
-            Some(ShortcutStripAction::ToggleCommandPalette)
-        );
-        assert_eq!(
-            SHORTCUT_STRIP_ITEMS[2].tooltip,
-            "Command Palette (Sessions, Files, Tickets, Actions)"
-        );
+        for item in &SHORTCUT_STRIP_ITEMS[1..] {
+            assert!(!item.highlighted);
+        }
 
         let unique_ids: HashSet<&str> = SHORTCUT_STRIP_ITEMS.iter().map(|item| item.id).collect();
         assert_eq!(unique_ids.len(), SHORTCUT_STRIP_ITEMS.len());
         assert!(unique_ids.iter().all(|id| !id.is_empty()));
+
+        let sidebar_prod = include_str!("sidebar.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
+        let strip_start = sidebar_prod
+            .find("fn render_shortcut_strip(")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing render_shortcut_strip")
+            })?;
+        let strip_end = sidebar_prod[strip_start..]
+            .find("\n/// Renders the compact 60 px")
+            .map(|offset| strip_start + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing end of render_shortcut_strip")
+            })?;
+        let strip_body = &sidebar_prod[strip_start..strip_end];
+        assert!(strip_body.contains(".rounded_sm()"));
+        assert!(strip_body.contains(".whitespace_nowrap()"));
+        assert!(strip_body.contains(".flex_shrink_0()"));
+        assert!(!strip_body.contains(".rounded_full()"));
+        assert!(!strip_body.contains(".truncate()"));
+        assert!(!sidebar_prod.contains("render_sidebar_footer_controls("));
+        Ok(())
     }
 
     #[test]
