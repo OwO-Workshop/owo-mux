@@ -1321,13 +1321,19 @@ impl SettingsWindow {
             "Reset All Session Overrides".to_string()
         };
 
-        let mut cards = div().flex().flex_col().gap_2();
+        let mut cards = div().w_full().min_w_0().flex().flex_col().gap_2();
         for pack in IconPackId::ALL {
             let is_active = pack == snapshot.icon_pack && snapshot.active_local_pack_id.is_none();
             let strip = pack_preview_strip(pack);
             let total_icons = pack.icons().len();
 
-            let mut sprite_row = div().flex().items_center().gap_1p5();
+            let mut sprite_row = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5();
             for &icon in strip.icons {
                 let frame_index = frame_index_for_icon_at(icon, BuddyPose::Typing, now_ms);
                 let sprite_element = match resolve_icon_sprite_source(
@@ -1366,6 +1372,9 @@ impl SettingsWindow {
                         "settings-icon-pack-{}",
                         pack.slug()
                     )))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2p5()
                     .rounded_lg()
@@ -1398,17 +1407,22 @@ impl SettingsWindow {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap_2()
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(colors.text_primary))
@@ -1416,6 +1430,7 @@ impl SettingsWindow {
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_xs()
                                             .text_color(if is_active {
                                                 rgb(colors.text_secondary)
@@ -1428,6 +1443,7 @@ impl SettingsWindow {
                             .when(is_active, |el| {
                                 el.child(
                                     div()
+                                        .flex_shrink_0()
                                         .px_2()
                                         .py_0p5()
                                         .rounded_sm()
@@ -1454,7 +1470,13 @@ impl SettingsWindow {
             let visible_count = total_icons.min(SETTINGS_PREVIEW_MAX_ICONS);
             let overflow_count = total_icons.saturating_sub(visible_count);
 
-            let mut sprite_row = div().flex().items_center().gap_1p5();
+            let mut sprite_row = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5();
             for character in &characters[..visible_count] {
                 let sprite_element = match character
                     .preview_frame_at(BuddyPose::Typing, now_ms)
@@ -1488,6 +1510,9 @@ impl SettingsWindow {
             cards = cards.child(
                 div()
                     .id(SharedString::from(format!("settings-local-pack-{pack_id}")))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2p5()
                     .rounded_lg()
@@ -1520,20 +1545,22 @@ impl SettingsWindow {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
                                     .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap_2()
                                     .child(
                                         div()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
+                                            .min_w_0()
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(colors.text_primary))
@@ -1571,8 +1598,8 @@ impl SettingsWindow {
                     .when_some(local_pack.description(), |el, desc| {
                         el.child(
                             div()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(rgb(colors.text_muted))
                                 .child(desc.to_string()),
@@ -1583,11 +1610,15 @@ impl SettingsWindow {
         }
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1595,6 +1626,8 @@ impl SettingsWindow {
                     .child(
                         div()
                             .id("settings-icon-pack-heading")
+                            .flex_1()
+                            .min_w_0()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, _, _window, cx| {
@@ -1611,6 +1644,8 @@ impl SettingsWindow {
                     .child(
                         div()
                             .id("settings-reset-all-overrides")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_2()
                             .py_0p5()
                             .rounded_md()
@@ -1678,7 +1713,7 @@ impl SettingsWindow {
                     .map(|(_, label, _)| label.as_str())
             })
             .unwrap_or_else(|| snapshot.theme_preset.label());
-        let mut swatches = div().w_full().flex().flex_wrap().gap_2();
+        let mut swatches = div().w_full().min_w_0().flex().flex_wrap().gap_2();
 
         for preset in ThemePreset::ALL {
             let is_active = snapshot.custom_palette_id.is_none() && preset == snapshot.theme_preset;
@@ -1690,6 +1725,8 @@ impl SettingsWindow {
                         preset.as_str()
                     )))
                     .w(px(SETTINGS_THEME_CARD_WIDTH_PX))
+                    .flex_shrink_0()
+                    .overflow_hidden()
                     .px_1p5()
                     .py_2()
                     .rounded_lg()
@@ -1756,9 +1793,9 @@ impl SettingsWindow {
                     )
                     .child(
                         div()
-                            .max_w_full()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .w_full()
+                            .min_w_0()
+                            .text_center()
                             .text_xs()
                             .font_weight(if is_active {
                                 FontWeight::SEMIBOLD
@@ -1785,6 +1822,8 @@ impl SettingsWindow {
                         "settings-theme-custom-{custom_id}"
                     )))
                     .w(px(SETTINGS_THEME_CARD_WIDTH_PX))
+                    .flex_shrink_0()
+                    .overflow_hidden()
                     .px_1p5()
                     .py_2()
                     .rounded_lg()
@@ -1851,9 +1890,9 @@ impl SettingsWindow {
                     )
                     .child(
                         div()
-                            .max_w_full()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .w_full()
+                            .min_w_0()
+                            .text_center()
                             .text_xs()
                             .font_weight(if is_active {
                                 FontWeight::SEMIBOLD
@@ -1870,7 +1909,13 @@ impl SettingsWindow {
             );
         }
 
-        let mut attention_row = div().flex().flex_wrap().items_center().gap_1p5();
+        let mut attention_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5();
         for swatch in ATTENTION_COLOR_SWATCHES {
             let is_selected = snapshot.attention_color == swatch.color;
             let fill_color = swatch.color.unwrap_or(palette_default_attention);
@@ -1928,42 +1973,27 @@ impl SettingsWindow {
             );
         }
 
-        let attention_card = div()
+        let attention_card = settings_card(colors)
             .px_3()
             .py_2p5()
-            .rounded_lg()
-            .bg(rgb(colors.bg_surface))
-            .border_1()
-            .border_color(rgb(colors.border_subtle))
-            .flex()
-            .flex_col()
             .gap_2()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .child(settings_row_label_column(
+                        "Attention Color",
+                        "Border cue when a Session waits for you",
+                        colors.text_primary,
+                        colors,
+                    ))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(colors.text_primary))
-                                    .child("Attention Color"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(colors.text_muted))
-                                    .child("Border cue when a Session waits for you"),
-                            ),
-                    )
-                    .child(
-                        div()
+                            .flex_shrink_0()
                             .px_2()
                             .py_1()
                             .rounded_md()
@@ -1986,12 +2016,16 @@ impl SettingsWindow {
             .child(attention_row)
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .child(swatch_dot(colors.status_error))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(rgb(colors.text_muted))
                             .child("Errors always highlight red"),
@@ -1999,6 +2033,8 @@ impl SettingsWindow {
             );
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
@@ -2018,6 +2054,7 @@ impl SettingsWindow {
         let confirm_close_enabled = snapshot.confirm_close_session;
 
         let mut sidebar_mode_buttons = div()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .p_0p5()
@@ -2034,6 +2071,8 @@ impl SettingsWindow {
                         "settings-sidebar-mode-{}",
                         mode.slug()
                     )))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px_2p5()
                     .py_1()
                     .rounded_sm()
@@ -2073,87 +2112,46 @@ impl SettingsWindow {
         }
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
             .child(section_heading("INTERFACE", colors))
             .child(
-                div()
-                    .rounded_lg()
-                    .bg(rgb(colors.bg_surface))
-                    .border_1()
-                    .border_color(rgb(colors.border_subtle))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2p5()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(colors.text_primary))
-                                            .child("Inline Sidebar Buddies"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(colors.text_muted))
-                                            .child("Show animated characters beside Sessions"),
-                                    ),
-                            )
-                            .child(render_toggle_switch(
-                                "settings-toggle-inline-buddies",
-                                inline_enabled,
-                                colors.border_accent,
-                                colors.accent_primary,
-                                colors,
-                                cx.listener(|view, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(cockpit) = view.cockpit.upgrade() {
-                                        cockpit.update(cx, |shell, cx| {
-                                            shell.toggle_show_inline_buddies(cx);
-                                        });
-                                    }
-                                }),
-                            )),
-                    )
+                settings_card(colors)
+                    .child(render_notification_toggle_row(
+                        "settings-toggle-inline-buddies",
+                        "Inline Sidebar Buddies",
+                        "Show animated characters beside Sessions",
+                        inline_enabled,
+                        colors,
+                        cx.listener(|view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.toggle_show_inline_buddies(cx);
+                                });
+                            }
+                        }),
+                    ))
                     .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .px_3()
                             .py_2p5()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(colors.text_primary))
-                                            .child("Default Sidebar Mode"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(colors.text_muted))
-                                            .child("Left Sessions rail layout on launch"),
-                                    ),
-                            )
+                            .child(settings_row_label_column(
+                                "Default Sidebar Mode",
+                                "Left Sessions rail layout on launch",
+                                colors.text_primary,
+                                colors,
+                            ))
                             .child(sidebar_mode_buttons),
                     )
                     .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
@@ -2163,48 +2161,21 @@ impl SettingsWindow {
                         cx,
                     ))
                     .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2p5()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(colors.text_primary))
-                                            .child("Confirm before closing a Session"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(colors.text_muted))
-                                            .child("Ask before closing via ×, ⌘W, or Close menu"),
-                                    ),
-                            )
-                            .child(render_toggle_switch(
-                                "settings-toggle-confirm-close-session",
-                                confirm_close_enabled,
-                                colors.border_accent,
-                                colors.accent_primary,
-                                colors,
-                                cx.listener(|view, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(cockpit) = view.cockpit.upgrade() {
-                                        cockpit.update(cx, |shell, cx| {
-                                            shell.toggle_confirm_close_session(cx);
-                                        });
-                                    }
-                                }),
-                            )),
-                    ),
+                    .child(render_notification_toggle_row(
+                        "settings-toggle-confirm-close-session",
+                        "Confirm before closing a Session",
+                        "Ask before closing via ×, ⌘W, or Close menu",
+                        confirm_close_enabled,
+                        colors,
+                        cx.listener(|view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.toggle_confirm_close_session(cx);
+                                });
+                            }
+                        }),
+                    )),
             )
     }
 
@@ -2231,6 +2202,7 @@ impl SettingsWindow {
             .id("settings-ambient-preview-banner")
             .relative()
             .w_full()
+            .min_w_0()
             .h(px(SETTINGS_AMBIENT_PREVIEW_HEIGHT_PX))
             .rounded_md()
             .overflow_hidden()
@@ -2253,6 +2225,8 @@ impl SettingsWindow {
                     .absolute()
                     .bottom_1()
                     .right_1p5()
+                    .max_w_full()
+                    .overflow_hidden()
                     .px_2()
                     .py_0p5()
                     .rounded_sm()
@@ -2263,7 +2237,7 @@ impl SettingsWindow {
                     .child(preview_caption),
             );
 
-        let mut preset_pills = div().w_full().flex().flex_wrap().gap_1p5();
+        let mut preset_pills = div().w_full().min_w_0().flex().flex_wrap().gap_1p5();
         for preset in AmbientPreset::ALL {
             let is_selected = active_custom_ambient_id.is_none() && preset == active_preset;
             preset_pills = preset_pills.child(
@@ -2422,62 +2396,34 @@ impl SettingsWindow {
         }
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
             .child(section_heading("AMBIENT BAR", colors))
             .child(
-                div()
-                    .rounded_lg()
-                    .bg(rgb(colors.bg_surface))
-                    .border_1()
-                    .border_color(rgb(colors.border_subtle))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2p5()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(colors.text_primary))
-                                            .child("Show Ambient Bar"),
-                                    )
-                                    .child(
-                                        div().text_xs().text_color(rgb(colors.text_muted)).child(
-                                            "Display the animated bar above the Terminal (⌘⇧V)",
-                                        ),
-                                    ),
-                            )
-                            .child(render_toggle_switch(
-                                "settings-toggle-ambient-bar",
-                                ambient_visible,
-                                colors.border_accent,
-                                colors.accent_primary,
-                                colors,
-                                cx.listener(|view, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(cockpit) = view.cockpit.upgrade() {
-                                        cockpit.update(cx, |shell, cx| {
-                                            shell.toggle_ambient_visible(cx);
-                                        });
-                                    }
-                                }),
-                            )),
-                    )
+                settings_card(colors)
+                    .child(render_notification_toggle_row(
+                        "settings-toggle-ambient-bar",
+                        "Show Ambient Bar",
+                        "Display the animated bar above the Terminal (⌘⇧V)",
+                        ambient_visible,
+                        colors,
+                        cx.listener(|view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.toggle_ambient_visible(cx);
+                                });
+                            }
+                        }),
+                    ))
                     .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .px_3()
                             .py_2p5()
                             .flex()
@@ -2485,6 +2431,8 @@ impl SettingsWindow {
                             .gap_2()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -2517,6 +2465,8 @@ impl SettingsWindow {
         let speak_enabled = snapshot.speak_transcripts_tab;
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
@@ -2528,13 +2478,7 @@ impl SettingsWindow {
                     .child("ADD-ONS & BRIDGES"),
             )
             .child(
-                div()
-                    .rounded_lg()
-                    .bg(rgb(colors.bg_surface))
-                    .border_1()
-                    .border_color(rgb(colors.border_subtle))
-                    .flex()
-                    .flex_col()
+                settings_card(colors)
                     .child(render_notification_toggle_row(
                         "settings-hide-uninstalled-addons",
                         "Hide Uninstalled Add-ons (+)",
@@ -2579,6 +2523,8 @@ impl SettingsWindow {
         let sb = snapshot.status_bar;
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
@@ -2590,13 +2536,7 @@ impl SettingsWindow {
                     .child("STATUS BAR"),
             )
             .child(
-                div()
-                    .rounded_lg()
-                    .bg(rgb(colors.bg_surface))
-                    .border_1()
-                    .border_color(rgb(colors.border_subtle))
-                    .flex()
-                    .flex_col()
+                settings_card(colors)
                     .child(render_notification_toggle_row(
                         "settings-status-bar-visible",
                         "Show Bottom Status Bar",
@@ -2764,6 +2704,7 @@ impl SettingsWindow {
         let base_theme = snapshot.theme_colors;
 
         let dismiss_mode_buttons = div()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .p_0p5()
@@ -2797,6 +2738,7 @@ impl SettingsWindow {
             notif.auto_dismiss && notif.auto_dismiss_secs != DEFAULT_TOAST_AUTO_DISMISS_SECS;
 
         let duration_stepper = div()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap_1()
@@ -2928,13 +2870,7 @@ impl SettingsWindow {
                     .child("Reset"),
             );
 
-        let mut color_rows = div()
-            .rounded_lg()
-            .bg(rgb(colors.bg_surface))
-            .border_1()
-            .border_color(rgb(colors.border_subtle))
-            .flex()
-            .flex_col();
+        let mut color_rows = settings_card(colors);
 
         for (index, kind) in ToastKind::ALL.into_iter().enumerate() {
             if index > 0 {
@@ -2966,7 +2902,13 @@ impl SettingsWindow {
                     .unwrap_or_else(|| "Theme".to_string())
             };
 
-            let mut swatch_strip = div().flex().items_center().gap_1();
+            let mut swatch_strip = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1();
             for swatch in ATTENTION_COLOR_SWATCHES {
                 let is_selected = current_override == swatch.color;
                 let fill_color = swatch.color.unwrap_or(theme_default);
@@ -3019,6 +2961,8 @@ impl SettingsWindow {
             let editor_error = active_editor.and_then(|editor| editor.error.clone());
             color_rows = color_rows.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .px_3()
                     .py_2()
                     .flex()
@@ -3026,18 +2970,23 @@ impl SettingsWindow {
                     .gap_1p5()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
                                     .child(swatch_dot(effective_color))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(colors.text_primary))
@@ -3046,6 +2995,7 @@ impl SettingsWindow {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
@@ -3142,6 +3092,8 @@ impl SettingsWindow {
                     .when_some(editor_error, |el, err_msg| {
                         el.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(rgb(colors.status_error))
                                 .child(err_msg),
@@ -3151,11 +3103,15 @@ impl SettingsWindow {
         }
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -3164,6 +3120,8 @@ impl SettingsWindow {
                     .child(
                         div()
                             .id("settings-send-test-toast")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_2()
                             .py_0p5()
                             .rounded_md()
@@ -3190,13 +3148,7 @@ impl SettingsWindow {
                     ),
             )
             .child(
-                div()
-                    .rounded_lg()
-                    .bg(rgb(colors.bg_surface))
-                    .border_1()
-                    .border_color(rgb(colors.border_subtle))
-                    .flex()
-                    .flex_col()
+                settings_card(colors)
                     .child(render_notification_toggle_row(
                         "settings-toggle-toast-enabled",
                         "Toast Notifications",
@@ -3231,74 +3183,48 @@ impl SettingsWindow {
                     .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .px_3()
                             .py_2p5()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(colors.text_primary))
-                                            .child("Dismiss Mode"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(colors.text_muted))
-                                            .child("Auto-expire toasts or keep until clicked"),
-                                    ),
-                            )
+                            .child(settings_row_label_column(
+                                "Dismiss Mode",
+                                "Auto-expire toasts or keep until clicked",
+                                colors.text_primary,
+                                colors,
+                            ))
                             .child(dismiss_mode_buttons),
                     )
                     .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .px_3()
                             .py_2p5()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if notif.auto_dismiss {
-                                                rgb(colors.text_primary)
-                                            } else {
-                                                rgb(colors.text_muted)
-                                            })
-                                            .child("Auto-dismiss Duration"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(colors.text_muted))
-                                            .child("Seconds before toasts expire (2–60 s)"),
-                                    ),
-                            )
+                            .child(settings_row_label_column(
+                                "Auto-dismiss Duration",
+                                "Seconds before toasts expire (2–60 s)",
+                                if notif.auto_dismiss {
+                                    colors.text_primary
+                                } else {
+                                    colors.text_muted
+                                },
+                                colors,
+                            ))
                             .child(duration_stepper),
                     ),
             )
             .child(
-                div()
-                    .rounded_lg()
-                    .bg(rgb(colors.bg_surface))
-                    .border_1()
-                    .border_color(rgb(colors.border_subtle))
-                    .flex()
-                    .flex_col()
+                settings_card(colors)
                     .child(render_notification_toggle_row(
                         "settings-toggle-notify-attention",
                         "Notify on Needs Attention",
@@ -3360,12 +3286,17 @@ impl SettingsWindow {
         let enabled = snapshot.dangerously_skip_permissions;
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
             .child(section_heading("AGENTS", colors))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2p5()
                     .rounded_lg()
@@ -3389,7 +3320,10 @@ impl SettingsWindow {
                             .gap_0p5()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(
@@ -3402,6 +3336,7 @@ impl SettingsWindow {
                                     .when(enabled, |el| {
                                         el.child(
                                             div()
+                                                .flex_shrink_0()
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded_sm()
@@ -3456,12 +3391,17 @@ impl SettingsWindow {
         let enabled = snapshot.keep_alive_enabled;
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
             .child(section_heading("KEEP ALIVE", colors))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2p5()
                     .rounded_lg()
@@ -3481,7 +3421,10 @@ impl SettingsWindow {
                             .gap_0p5()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(
@@ -3494,6 +3437,7 @@ impl SettingsWindow {
                                     .child(
                                         div()
                                             .id("settings-open-system-monitor")
+                                            .flex_shrink_0()
                                             .px_1p5()
                                             .py_0p5()
                                             .rounded_sm()
@@ -3556,13 +3500,7 @@ impl SettingsWindow {
         let colors = snapshot.theme_colors;
         let form_open = self.add_host_form.is_some();
 
-        let mut host_rows = div()
-            .rounded_lg()
-            .bg(rgb(colors.bg_surface))
-            .border_1()
-            .border_color(rgb(colors.border_subtle))
-            .flex()
-            .flex_col();
+        let mut host_rows = settings_card(colors);
 
         for (index, host) in snapshot.hosts.iter().enumerate() {
             if index > 0 {
@@ -3601,6 +3539,8 @@ impl SettingsWindow {
 
             host_rows = host_rows.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .px_3()
                     .py_2()
                     .flex()
@@ -3616,20 +3556,23 @@ impl SettingsWindow {
                             .gap_0p5()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(colors.text_primary))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
                                             .child(host.label.clone()),
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .px_1p5()
                                             .py_0p5()
                                             .rounded_sm()
@@ -3643,10 +3586,10 @@ impl SettingsWindow {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(rgb(colors.text_muted))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
                                     .child(detail_line),
                             ),
                     )
@@ -3687,11 +3630,15 @@ impl SettingsWindow {
         }
 
         let mut section = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -3700,6 +3647,8 @@ impl SettingsWindow {
                     .child(
                         div()
                             .id("settings-add-remote-host-toggle")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_2()
                             .py_0p5()
                             .rounded_md()
@@ -3738,6 +3687,9 @@ impl SettingsWindow {
         if let Some(error) = &self.host_action_error {
             section = section.child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2()
                     .rounded_md()
@@ -3751,7 +3703,7 @@ impl SettingsWindow {
         }
 
         if let Some(form) = &self.add_host_form {
-            let mut form_fields = div().flex().flex_col().gap_2();
+            let mut form_fields = div().w_full().min_w_0().flex().flex_col().gap_2();
             for field in AddRemoteHostField::ALL {
                 let is_focused = form.active_field() == field;
                 let value = form.field_value(field);
@@ -3762,6 +3714,8 @@ impl SettingsWindow {
                 };
                 form_fields = form_fields.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -3778,6 +3732,9 @@ impl SettingsWindow {
                                     "settings-host-field-{}",
                                     field.slug()
                                 )))
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded_md()
@@ -3805,6 +3762,7 @@ impl SettingsWindow {
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(if value.is_empty() {
                                             rgb(colors.text_muted)
@@ -3818,6 +3776,7 @@ impl SettingsWindow {
                                 .when(is_focused, |el| {
                                     el.child(
                                         div()
+                                            .flex_shrink_0()
                                             .ml_0p5()
                                             .w(px(1.5))
                                             .h(px(12.0))
@@ -3830,6 +3789,9 @@ impl SettingsWindow {
 
             section = section.child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2p5()
                     .rounded_lg()
@@ -3842,23 +3804,32 @@ impl SettingsWindow {
                     .child(form_fields)
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
-                                div().text_xs().text_color(rgb(colors.text_muted)).child(
-                                    "Saved to ~/.config/owo/mux.toml · Tab to switch fields",
-                                ),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(rgb(colors.text_muted))
+                                    .child(
+                                        "Saved to ~/.config/owo/mux.toml · Tab to switch fields",
+                                    ),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
                                     .child(
                                         div()
                                             .id("settings-host-form-cancel")
+                                            .whitespace_nowrap()
                                             .px_2p5()
                                             .py_1()
                                             .rounded_md()
@@ -3883,6 +3854,7 @@ impl SettingsWindow {
                                     .child(
                                         div()
                                             .id("settings-host-form-submit")
+                                            .whitespace_nowrap()
                                             .px_2p5()
                                             .py_1()
                                             .rounded_md()
@@ -3923,6 +3895,7 @@ fn render_terminal_font_size_row(
     let can_reset = font_size_px != DEFAULT_TERMINAL_FONT_SIZE_PX;
 
     let stepper = div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap_1()
@@ -4057,30 +4030,20 @@ fn render_terminal_font_size_row(
         );
 
     div()
+        .w_full()
+        .min_w_0()
         .px_3()
         .py_2p5()
         .flex()
         .items_center()
         .justify_between()
         .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_primary))
-                        .child("Terminal Font Size"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .child("Scale terminal text with ⌘+, ⌘−, and ⌘0"),
-                ),
-        )
+        .child(settings_row_label_column(
+            "Terminal Font Size",
+            "Scale terminal text with ⌘+, ⌘−, and ⌘0",
+            colors.text_primary,
+            colors,
+        ))
         .child(stepper)
 }
 
@@ -4132,6 +4095,7 @@ impl Render for SettingsWindow {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .bg(rgb(colors.bg_window))
@@ -4140,6 +4104,8 @@ impl Render for SettingsWindow {
                 div()
                     .id("owo-mux-settings-body")
                     .flex_1()
+                    .w_full()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_4()
@@ -4166,6 +4132,8 @@ impl Render for SettingsWindow {
             .child(
                 div()
                     .flex_shrink_0()
+                    .w_full()
+                    .min_w_0()
                     .px_4()
                     .py_2()
                     .border_t_1()
@@ -4174,6 +4142,7 @@ impl Render for SettingsWindow {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .text_xs()
                     .text_color(rgb(colors.text_muted))
                     .child("Saved automatically")
@@ -4183,7 +4152,48 @@ impl Render for SettingsWindow {
     }
 }
 
-/// Renders a consistent notification toggle row inside the `NOTIFICATIONS` section (`RULE-027`).
+/// Renders a bounded Settings surface card container that prevents child text or controls from overflowing card borders.
+fn settings_card(colors: ThemeColors) -> gpui::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .rounded_lg()
+        .bg(rgb(colors.bg_surface))
+        .border_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .flex_col()
+}
+
+/// Renders a wrapping left-hand title and subtitle column (`flex_1().min_w_0()`) inside a horizontal Settings row.
+fn settings_row_label_column(
+    title: &'static str,
+    subtitle: &'static str,
+    title_color: u32,
+    colors: ThemeColors,
+) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(title_color))
+                .child(title),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(colors.text_muted))
+                .child(subtitle),
+        )
+}
+
+/// Renders a consistent horizontal toggle row inside Settings cards (`RULE-027`).
 fn render_notification_toggle_row(
     id: &'static str,
     title: &'static str,
@@ -4191,32 +4201,22 @@ fn render_notification_toggle_row(
     enabled: bool,
     colors: ThemeColors,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> gpui::Div {
     div()
+        .w_full()
+        .min_w_0()
         .px_3()
         .py_2p5()
         .flex()
         .items_center()
         .justify_between()
         .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_primary))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .child(subtitle),
-                ),
-        )
+        .child(settings_row_label_column(
+            title,
+            subtitle,
+            colors.text_primary,
+            colors,
+        ))
         .child(render_toggle_switch(
             id,
             enabled,
@@ -4238,6 +4238,8 @@ fn render_dismiss_mode_pill(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px_2p5()
         .py_1()
         .rounded_sm()
@@ -4283,7 +4285,7 @@ fn render_toggle_switch(
     active_bg: u32,
     colors: ThemeColors,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_shrink_0()
@@ -4328,7 +4330,64 @@ fn section_heading(title: &'static str, colors: ThemeColors) -> impl IntoElement
 /// Renders one miniature accent dot inside a Theme preset preview swatch (`RULE-027`).
 fn swatch_dot(color_rgb: u32) -> impl IntoElement {
     div()
+        .flex_shrink_0()
         .size(px(SETTINGS_THEME_SWATCH_DOT_PX))
         .rounded_full()
         .bg(rgb(color_rgb))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Overflow, Styled, px, relative};
+    use owo_mux_core::{ThemeColors, ThemePreset};
+
+    use super::{
+        render_notification_toggle_row, render_toggle_switch, settings_card,
+        settings_row_label_column,
+    };
+
+    #[test]
+    fn settings_card_row_label_column_and_toggle_switch_enforce_wrapping_and_bounds_styles() {
+        let colors = ThemeColors::from_preset(ThemePreset::Midnight);
+
+        let mut card = settings_card(colors);
+        let card_style = card.style();
+        assert_eq!(card_style.size.width, Some(relative(1.0).into()));
+        assert_eq!(card_style.min_size.width, Some(px(0.0).into()));
+        assert_eq!(card_style.overflow.x, Some(Overflow::Hidden));
+        assert_eq!(card_style.overflow.y, Some(Overflow::Hidden));
+
+        let mut label_col = settings_row_label_column(
+            "Show Bottom Status Bar",
+            "Compact 22 px terminal bar for context fill, plan quota, pace, and Keep Alive",
+            colors.text_primary,
+            colors,
+        );
+        let label_style = label_col.style();
+        assert_eq!(label_style.flex_grow, Some(1.0));
+        assert_eq!(label_style.flex_shrink, Some(1.0));
+        assert_eq!(label_style.min_size.width, Some(px(0.0).into()));
+
+        let mut row = render_notification_toggle_row(
+            "settings-status-bar-visible",
+            "Show Bottom Status Bar",
+            "Compact 22 px terminal bar for context fill, plan quota, pace, and Keep Alive",
+            true,
+            colors,
+            |_, _, _| {},
+        );
+        let row_style = row.style();
+        assert_eq!(row_style.size.width, Some(relative(1.0).into()));
+        assert_eq!(row_style.min_size.width, Some(px(0.0).into()));
+
+        let mut switch = render_toggle_switch(
+            "settings-status-bar-visible",
+            true,
+            colors.border_accent,
+            colors.accent_primary,
+            colors,
+            |_, _, _| {},
+        );
+        assert_eq!(switch.style().flex_shrink, Some(0.0));
+    }
 }
