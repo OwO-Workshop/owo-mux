@@ -1120,49 +1120,49 @@ fn strip_ansi_escape_sequences(raw: &str) -> String {
 
 /// Normalizes one raw terminal line into a bounded Command Palette snippet, returning `None` for noise lines.
 fn normalize_terminal_snapshot_line(raw: &str) -> Option<String> {
-    let stripped = if raw.bytes().any(|b| b == 0x1B || (b < 0x20 && b != b' ')) {
-        strip_ansi_escape_sequences(raw)
+    let stripped_owned;
+    let stripped: &str = if raw.bytes().any(|b| b == 0x1B || (b < 0x20 && b != b' ')) {
+        stripped_owned = strip_ansi_escape_sequences(raw);
+        &stripped_owned
     } else {
-        raw.to_string()
+        raw
     };
 
     let mut normalized = String::new();
+    let mut total_chars = 0usize;
     let mut non_ws_chars = 0usize;
     let mut has_alnum = false;
-    for word in stripped.split_whitespace() {
+
+    'words: for word in stripped.split_whitespace() {
         if !normalized.is_empty() {
+            if total_chars >= MAX_TERMINAL_SNAPSHOT_LINE_CHARS {
+                break;
+            }
             normalized.push(' ');
+            total_chars = total_chars.saturating_add(1);
         }
         for ch in word.chars() {
-            if !ch.is_control() {
-                normalized.push(ch);
-                non_ws_chars = non_ws_chars.saturating_add(1);
-                if ch.is_alphanumeric() {
-                    has_alnum = true;
-                }
+            if ch.is_control() {
+                continue;
+            }
+            if total_chars >= MAX_TERMINAL_SNAPSHOT_LINE_CHARS {
+                break 'words;
+            }
+            normalized.push(ch);
+            total_chars = total_chars.saturating_add(1);
+            non_ws_chars = non_ws_chars.saturating_add(1);
+            if ch.is_alphanumeric() {
+                has_alnum = true;
             }
         }
     }
 
-    if non_ws_chars < MIN_TERMINAL_SNAPSHOT_LINE_CHARS || !has_alnum {
-        return None;
+    while normalized.ends_with(' ') {
+        let _ = normalized.pop();
     }
 
-    if normalized.chars().count() > MAX_TERMINAL_SNAPSHOT_LINE_CHARS {
-        let bounded: String = normalized
-            .chars()
-            .take(MAX_TERMINAL_SNAPSHOT_LINE_CHARS)
-            .collect();
-        let trimmed = bounded.trim_end().to_string();
-        if trimmed
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .count()
-            < MIN_TERMINAL_SNAPSHOT_LINE_CHARS
-        {
-            return None;
-        }
-        return Some(trimmed);
+    if non_ws_chars < MIN_TERMINAL_SNAPSHOT_LINE_CHARS || !has_alnum {
+        return None;
     }
 
     Some(normalized)
@@ -1200,21 +1200,7 @@ pub fn extract_terminal_snapshot_palette_lines(
     if max_lines_per_session == 0 || snapshot.row_count() == 0 {
         return Vec::new();
     }
-    let mut logical_lines: Vec<String> = Vec::with_capacity(snapshot.row_count());
-    let mut row_idx = 0usize;
-    while row_idx < snapshot.row_count() {
-        let mut line = snapshot.row_text_trimmed(row_idx);
-        while snapshot
-            .row_meta(row_idx)
-            .is_some_and(|meta| meta.wrapped)
-            && row_idx + 1 < snapshot.row_count()
-        {
-            row_idx += 1;
-            line.push_str(&snapshot.row_text_trimmed(row_idx));
-        }
-        logical_lines.push(line);
-        row_idx += 1;
-    }
+    let logical_lines = snapshot.logical_lines();
     extract_terminal_snapshot_lines_from_raw(&logical_lines, max_lines_per_session)
 }
 
@@ -1457,7 +1443,7 @@ fn score_palette_item_score_only(
 /// Filters, scores, sorts, and caps `items` for `raw_query`.
 ///
 /// With an empty query and no prefix filter, surfaces open Sessions followed by top Quick Actions.
-/// With an explicit prefix filter and empty terms (`>`, `#`, `@`, `/`), lists that category in default order.
+/// With an explicit prefix filter and empty terms (`>`, `#`, `@`, `/`, `$`), lists that category in default order.
 pub fn rank_palette_items(
     raw_query: &str,
     items: &[PaletteItem],

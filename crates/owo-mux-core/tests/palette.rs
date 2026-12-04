@@ -1175,6 +1175,7 @@ fn terminal_snapshot_extraction_normalizes_skips_noise_dedups_most_recent_and_ca
         "+-----+-----+-----+".to_string(),
         "⠋⠙⠹⠸⠼".to_string(),
         "$ > %".to_string(),
+        format!("{}abc", "─".repeat(MAX_TERMINAL_SNAPSHOT_LINE_CHARS + 5)),
         "\x1b[31merror[E0308]:\x1b[0m   mismatched   types".to_string(),
         "older unique line".to_string(),
         "error[E0308]: mismatched types".to_string(),
@@ -1253,6 +1254,7 @@ fn build_terminal_text_palette_items_caps_fairly_and_ranks_with_empty_query_gati
             session_title: "devbox worker".into(),
             host_label: "devbox".into(),
             raw_lines: vec![
+                "New Session".into(),
                 "dial tcp 10.0.0.5:5432: connection refused".into(),
                 "PR #220 ready for review".into(),
             ],
@@ -1264,7 +1266,7 @@ fn build_terminal_text_palette_items_caps_fairly_and_ranks_with_empty_query_gati
         MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION,
         MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS,
     );
-    assert_eq!(text_items.len(), 5);
+    assert_eq!(text_items.len(), 6);
     assert!(
         text_items
             .iter()
@@ -1290,12 +1292,21 @@ fn build_terminal_text_palette_items_caps_fairly_and_ranks_with_empty_query_gati
     );
 
     let empty_text_filter = rank_palette_items("$", &items, DEFAULT_MAX_PALETTE_RESULTS);
-    assert_eq!(empty_text_filter.len(), 5);
+    assert_eq!(empty_text_filter.len(), 6);
     assert!(
         empty_text_filter
             .iter()
             .all(|entry| entry.item.category == PaletteCategory::TerminalText),
         "$ filter with empty terms must list only TerminalText snapshots"
+    );
+
+    let exact_action_beats_text =
+        rank_palette_items("New Session", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(!exact_action_beats_text.is_empty());
+    assert_eq!(
+        exact_action_beats_text[0].item.category,
+        PaletteCategory::Action,
+        "exact Action title must outrank an identical TerminalText line"
     );
 
     let error_hits = rank_palette_items("connection refused", &items, DEFAULT_MAX_PALETTE_RESULTS);

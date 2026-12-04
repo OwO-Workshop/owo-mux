@@ -505,6 +505,24 @@ impl TerminalSnapshot {
         }
         line.trim_end_matches(' ').to_string()
     }
+
+    /// Renders all rows in this snapshot into logical lines by joining contiguous soft-wrapped rows (`RULE-027`).
+    pub fn logical_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(self.row_count());
+        let mut row_idx = 0usize;
+        while row_idx < self.row_count() {
+            let mut line = self.row_text_trimmed(row_idx);
+            while self.row_meta(row_idx).is_some_and(|meta| meta.wrapped)
+                && row_idx + 1 < self.row_count()
+            {
+                row_idx += 1;
+                line.push_str(&self.row_text_trimmed(row_idx));
+            }
+            lines.push(line);
+            row_idx += 1;
+        }
+        lines
+    }
 }
 
 /// Viewport scroll command applied to a terminal engine.
@@ -1414,20 +1432,7 @@ impl TerminalBackend for SimTerminalBackend {
                 .saturating_add(snapshot.row_count()),
         );
         combined.extend(self.scrollback_lines.iter().cloned());
-        let mut row_idx = 0usize;
-        while row_idx < snapshot.row_count() {
-            let mut line = snapshot.row_text_trimmed(row_idx);
-            while snapshot
-                .row_meta(row_idx)
-                .is_some_and(|meta| meta.wrapped)
-                && row_idx + 1 < snapshot.row_count()
-            {
-                row_idx += 1;
-                line.push_str(&snapshot.row_text_trimmed(row_idx));
-            }
-            combined.push(line);
-            row_idx += 1;
-        }
+        combined.extend(snapshot.logical_lines());
         let Some(last_non_empty) = combined.iter().rposition(|line| !line.is_empty()) else {
             return Ok(Vec::new());
         };

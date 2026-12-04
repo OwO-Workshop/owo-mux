@@ -10914,32 +10914,18 @@ impl CockpitShell {
 
     /// Builds static Command Palette candidates across Sessions, live terminal text snapshots, synced Tickets, Artifacts/WASM panels, and Quick Actions.
     fn build_command_palette_static_items(&mut self) -> Vec<PaletteItem> {
-        let session_text_meta: Vec<(SessionId, String, String)> = self
-            .runtime
-            .controller()
-            .sessions()
-            .iter()
-            .map(|session| {
-                (
-                    session.id,
-                    session.title.clone(),
-                    session.host_id.as_str().to_string(),
-                )
-            })
-            .collect();
         let raw_session_lines = self
             .runtime
             .snapshot_all_session_recent_lines(RAW_TERMINAL_SNAPSHOT_LINES_PER_SESSION);
+        let controller = self.runtime.controller();
         let terminal_snapshots: Vec<SessionTerminalTextSnapshot> = raw_session_lines
             .into_iter()
             .filter_map(|(session_id, raw_lines)| {
-                let (_, title, host_label) = session_text_meta
-                    .iter()
-                    .find(|(id, _, _)| *id == session_id)?;
+                let session = controller.session(session_id)?;
                 Some(SessionTerminalTextSnapshot {
                     session_id,
-                    session_title: title.clone(),
-                    host_label: host_label.clone(),
+                    session_title: session.title.clone(),
+                    host_label: session.host_id.as_str().to_string(),
                     raw_lines,
                 })
             })
@@ -10950,7 +10936,6 @@ impl CockpitShell {
             MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS,
         );
 
-        let controller = self.runtime.controller();
         let active_session_id = controller.active_session_id();
         let linked_by_ticket = controller.linked_sessions_by_ticket();
         let mut items = Vec::new();

@@ -1197,7 +1197,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
             .terminal
             .total_rows()
             .map_err(|err| CoreError::backend("ghostty total rows", err.to_string()))?;
-        if total_rows == 0 || total_rows <= rows_usize || self.active_screen_is_alternate()? {
+        if total_rows == 0 || self.active_screen_is_alternate()? {
             return self.tail_visible_lines(max_lines);
         }
 
@@ -2834,6 +2834,16 @@ mod tests {
         let size = TerminalSize::new(20, 6, 8, 16)?;
         let mut backend = GhosttyTerminalBackend::new(size)?;
         assert!(backend.recent_text_lines(0)?.is_empty());
+
+        backend.feed_bytes(b"zero-scroll-wrapped-0123456789")?;
+        let zero_scroll_lines = backend.recent_text_lines(10)?;
+        assert!(
+            zero_scroll_lines
+                .iter()
+                .any(|line| line.contains("zero-scroll-wrapped-0123456789")),
+            "primary screen with zero scrollback must still unwrap soft-wrapped lines: {zero_scroll_lines:?}"
+        );
+        backend.feed_bytes(b"\r\n")?;
 
         let mut payload = String::new();
         for idx in 0..40 {
