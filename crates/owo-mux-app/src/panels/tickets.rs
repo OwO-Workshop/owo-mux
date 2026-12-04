@@ -3453,6 +3453,13 @@ fn render_kanban_column(
         .child(body)
 }
 
+/// Formats the compact linked-Session active-subagent label (`"🤖 <N>"`), returning `None` when no subagents are active (`RULE-027`).
+fn format_ticket_subagent_badge(active_subagents: Option<u16>) -> Option<String> {
+    active_subagents
+        .filter(|&count| count > 0)
+        .map(|count| format!("\u{1f916} {count}"))
+}
+
 /// Renders the shared linked-Session buddy sprite, status dot, title, and telemetry row (`host`, context %, active sub-agents) reused across Kanban cards and Ticket Detail (`RULE-027`).
 fn render_linked_session_summary(
     session: &Session,
@@ -3498,18 +3505,14 @@ fn render_linked_session_summary(
         );
     }
 
-    if let Some(subagents) = session
-        .telemetry
-        .active_subagents
-        .filter(|&count| count > 0)
-    {
+    if let Some(subagent_badge) = format_ticket_subagent_badge(session.telemetry.active_subagents) {
         telemetry_row = telemetry_row.child(
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .text_xs()
                 .text_color(rgb(colors.border_accent))
-                .child(format!("⚡{subagents}")),
+                .child(subagent_badge),
         );
     }
 
@@ -6159,6 +6162,30 @@ prompt_args = ["--work", "{prompt}"]
         let all_status = super::project_panel_tickets_status_bar(&state, 2, 25_000);
         assert_eq!(all_status.tone, owo_mux_core::TicketsStatusTone::Healthy);
         assert!(all_status.label.contains("2 repos"));
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_subagent_badge_uses_robot_icon_and_omits_zero_or_none()
+    -> Result<(), owo_mux_core::CoreError> {
+        assert_eq!(super::format_ticket_subagent_badge(None), None);
+        assert_eq!(super::format_ticket_subagent_badge(Some(0)), None);
+        assert_eq!(
+            super::format_ticket_subagent_badge(Some(1)),
+            Some("🤖 1".to_string())
+        );
+        assert_eq!(
+            super::format_ticket_subagent_badge(Some(3)),
+            Some("🤖 3".to_string())
+        );
+        let tickets_prod = include_str!("tickets.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing tickets source"))?;
+        assert!(
+            !tickets_prod.contains('⚡') && !tickets_prod.contains("\\u{26a1}"),
+            "tickets panel must use robot icon rather than lightning bolt for subagents"
+        );
         Ok(())
     }
 }
