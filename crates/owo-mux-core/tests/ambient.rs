@@ -58,6 +58,7 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
             AmbientPreset::Aquarium,
             AmbientPreset::Space,
             AmbientPreset::AssemblyLine,
+            AmbientPreset::CorridorCrawl,
         ]
     );
 
@@ -89,6 +90,12 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
             "assembly_line",
             "Assembly Line",
         ),
+        (
+            AmbientPreset::CorridorCrawl,
+            7u32,
+            "corridor_crawl",
+            "Corridor Crawl",
+        ),
     ];
 
     for (index, &(preset, id, slug, label)) in expected.iter().enumerate() {
@@ -104,7 +111,7 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
         assert_eq!(preset.prev(), prev_expected);
     }
 
-    assert_eq!(AmbientPreset::from_id(7), None);
+    assert_eq!(AmbientPreset::from_id(8), None);
     assert_eq!(AmbientPreset::from_id(u32::MAX), None);
     assert_eq!(AmbientPreset::from_slug("unknown"), None);
     assert_eq!(AmbientPreset::from_slug(""), None);
@@ -129,8 +136,10 @@ fn ambient_state_defaults_hidden_and_tracks_visibility_preset_and_animation_gati
     assert_eq!(state.next_preset(), AmbientPreset::Aquarium);
     assert_eq!(state.next_preset(), AmbientPreset::Space);
     assert_eq!(state.next_preset(), AmbientPreset::AssemblyLine);
+    assert_eq!(state.next_preset(), AmbientPreset::CorridorCrawl);
     assert_eq!(state.next_preset(), AmbientPreset::AuroraDrift);
 
+    assert_eq!(state.prev_preset(), AmbientPreset::CorridorCrawl);
     assert_eq!(state.prev_preset(), AmbientPreset::AssemblyLine);
     assert_eq!(state.prev_preset(), AmbientPreset::Space);
     assert_eq!(state.prev_preset(), AmbientPreset::Aquarium);
@@ -206,7 +215,7 @@ fn fast_sin_matches_std_sin_within_tolerance_across_wide_range() {
 }
 
 #[test]
-fn ambient_shader_renders_distinct_smooth_calm_frames_for_all_seven_presets() -> TestResult {
+fn ambient_shader_renders_distinct_smooth_calm_frames_for_all_eight_presets() -> TestResult {
     assert!((20..=30).contains(&AMBIENT_TARGET_FPS));
     assert_eq!(AMBIENT_FRAME_INTERVAL_MS, 1_000 / AMBIENT_TARGET_FPS);
 
@@ -486,6 +495,130 @@ fn aquarium_space_and_assembly_line_render_deterministic_non_blank_frames_across
         weld_zone_sparks > weld_zone_idle.saturating_add(160),
         "Assembly Line robotic arc welder should sharply brighten the welding zone during spark bursts (idle={weld_zone_idle}, sparks={weld_zone_sparks})"
     );
+
+    Ok(())
+}
+
+#[test]
+fn corridor_crawl_renders_deterministic_varied_raycast_frames_without_panics_across_aspects_and_wraparound()
+-> TestResult {
+    let width = AMBIENT_FRAME_WIDTH;
+    let height = AMBIENT_FRAME_HEIGHT;
+    let expected_bytes = width * height * 4;
+
+    let mut phase_zero = vec![0u8; expected_bytes];
+    let mut phase_zero_repeat = vec![0u8; expected_bytes];
+    let mut phase_loop_wrap = vec![0u8; expected_bytes];
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::CorridorCrawl,
+            width,
+            height,
+            0,
+            &mut phase_zero
+        ),
+        Some(expected_bytes)
+    );
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::CorridorCrawl,
+            width,
+            height,
+            0,
+            &mut phase_zero_repeat
+        ),
+        Some(expected_bytes)
+    );
+    assert_eq!(
+        phase_zero, phase_zero_repeat,
+        "CorridorCrawl must render deterministically for identical phase_ms"
+    );
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::CorridorCrawl,
+            width,
+            height,
+            24_000,
+            &mut phase_loop_wrap
+        ),
+        Some(expected_bytes)
+    );
+    assert_eq!(
+        phase_zero, phase_loop_wrap,
+        "CorridorCrawl must wrap seamlessly at its 24_000 ms patrol period"
+    );
+
+    let patrol_phases = [0u64, 4_200, 9_600, 16_800];
+    let mut patrol_frames: Vec<Vec<u8>> = Vec::new();
+    for &phase_ms in &patrol_phases {
+        let mut buf = vec![0u8; expected_bytes];
+        assert_eq!(
+            render_ambient_frame(
+                AmbientPreset::CorridorCrawl,
+                width,
+                height,
+                phase_ms,
+                &mut buf
+            ),
+            Some(expected_bytes)
+        );
+        let mut unique_pixels = std::collections::HashSet::new();
+        let mut min_luma = u16::MAX;
+        let mut max_luma = 0u16;
+        for pixel in buf.as_chunks::<4>().0 {
+            assert_eq!(pixel[3], 255);
+            unique_pixels.insert(*pixel);
+            let luma = u16::from(pixel[0]) + u16::from(pixel[1]) + u16::from(pixel[2]);
+            min_luma = min_luma.min(luma);
+            max_luma = max_luma.max(luma);
+        }
+        assert!(
+            unique_pixels.len() > 48,
+            "CorridorCrawl phase {phase_ms} should have rich pixel variance, got only {} unique colors",
+            unique_pixels.len()
+        );
+        assert!(
+            max_luma.saturating_sub(min_luma) > 120,
+            "CorridorCrawl phase {phase_ms} should span dark corridor fog and lit panels (min={min_luma}, max={max_luma})"
+        );
+        patrol_frames.push(buf);
+    }
+
+    for i in 0..patrol_frames.len() {
+        for j in (i + 1)..patrol_frames.len() {
+            assert_ne!(
+                patrol_frames[i], patrol_frames[j],
+                "CorridorCrawl patrol phases {} and {} should render distinct corridor viewpoints",
+                patrol_phases[i], patrol_phases[j]
+            );
+        }
+    }
+
+    let edge_dims = [
+        (1, 1),
+        (2, 2),
+        (4, 32),
+        (32, 32),
+        (160, 18),
+        (MAX_AMBIENT_WIDTH, 1),
+        (MAX_AMBIENT_WIDTH, MAX_AMBIENT_HEIGHT),
+    ];
+    let wrap_phases = [0u64, 3_599_999, 3_600_000, u64::MAX - 17, u64::MAX];
+    for &(w, h) in &edge_dims {
+        let bytes = w * h * 4;
+        let mut buf = vec![0u8; bytes];
+        for &phase_ms in &wrap_phases {
+            assert_eq!(
+                render_ambient_frame(AmbientPreset::CorridorCrawl, w, h, phase_ms, &mut buf),
+                Some(bytes)
+            );
+            let center_px =
+                render_ambient_pixel(AmbientPreset::CorridorCrawl, w / 2, h / 2, w, h, phase_ms);
+            let off = ((h / 2) * w + (w / 2)) * 4;
+            assert_eq!(&buf[off..off + 4], &center_px);
+            assert_eq!(center_px[3], 255);
+        }
+    }
 
     Ok(())
 }

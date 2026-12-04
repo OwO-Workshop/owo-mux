@@ -2991,6 +2991,43 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
             "ctl".into(),
             "settings".into(),
             "set".into(),
+            "--ambient-visible".into(),
+            "true".into(),
+            "--ambient-preset".into(),
+            "corridor_crawl".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                custom_palette_id: None,
+                attention_color: None,
+                icon_pack: None,
+                custom_buddy_id: None,
+                apply_to_all: false,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: None,
+                ambient_visible: Some(true),
+                ambient_preset: Some(AmbientPreset::CorridorCrawl),
+                custom_ambient_id: None,
+                dangerously_skip_permissions: None,
+                confirm_close_session: None,
+                keep_alive_enabled: None,
+                notifications: owo_mux_core::NotificationSettingsUpdate::default(),
+                status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
             "--keep-alive".into(),
             "false".into(),
         ])?,

@@ -382,6 +382,10 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
         settings_ambient_preset_button_id(AmbientPreset::AssemblyLine),
         "settings-ambient-preset-assembly-line"
     );
+    assert_eq!(
+        settings_ambient_preset_button_id(AmbientPreset::CorridorCrawl),
+        "settings-ambient-preset-corridor-crawl"
+    );
 
     let hidden_aquarium = SettingsSnapshot {
         icon_pack: IconPackId::OwOStandard,

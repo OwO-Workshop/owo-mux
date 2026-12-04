@@ -75,11 +75,13 @@ pub enum AmbientPreset {
     Space,
     /// Miniature industrial factory assembly line with scrolling conveyor, transforming workpieces, hydraulic press, robotic arc welder sparks, and QC laser scanner.
     AssemblyLine,
+    /// Retro 2.5D first-person raycaster patrolling a looping sci-fi tech-base corridor with bolted steel, masonry, hazard bulkheads, glowing terminals, and depth-sorted pixel billboards.
+    CorridorCrawl,
 }
 
 impl AmbientPreset {
     /// Canonical ordered list of all built-in ambient presets.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::AuroraDrift,
         Self::LiquidPlasma,
         Self::BreathingMoire,
@@ -87,9 +89,10 @@ impl AmbientPreset {
         Self::Aquarium,
         Self::Space,
         Self::AssemblyLine,
+        Self::CorridorCrawl,
     ];
 
-    /// Stable numeric preset identifier (`0..=6`, with `0..=3` matching the legacy WASM bundle).
+    /// Stable numeric preset identifier (`0..=7`, with `0..=3` matching the legacy WASM bundle).
     pub const fn id(self) -> u32 {
         match self {
             Self::AuroraDrift => 0,
@@ -99,10 +102,11 @@ impl AmbientPreset {
             Self::Aquarium => 4,
             Self::Space => 5,
             Self::AssemblyLine => 6,
+            Self::CorridorCrawl => 7,
         }
     }
 
-    /// Resolves a numeric preset identifier (`0..=6`) back to an `AmbientPreset`.
+    /// Resolves a numeric preset identifier (`0..=7`) back to an `AmbientPreset`.
     pub const fn from_id(id: u32) -> Option<Self> {
         match id {
             0 => Some(Self::AuroraDrift),
@@ -112,6 +116,7 @@ impl AmbientPreset {
             4 => Some(Self::Aquarium),
             5 => Some(Self::Space),
             6 => Some(Self::AssemblyLine),
+            7 => Some(Self::CorridorCrawl),
             _ => None,
         }
     }
@@ -126,6 +131,7 @@ impl AmbientPreset {
             Self::Aquarium => "aquarium",
             Self::Space => "space",
             Self::AssemblyLine => "assembly_line",
+            Self::CorridorCrawl => "corridor_crawl",
         }
     }
 
@@ -139,6 +145,7 @@ impl AmbientPreset {
             "aquarium" => Some(Self::Aquarium),
             "space" => Some(Self::Space),
             "assembly_line" => Some(Self::AssemblyLine),
+            "corridor_crawl" => Some(Self::CorridorCrawl),
             _ => None,
         }
     }
@@ -153,10 +160,11 @@ impl AmbientPreset {
             Self::Aquarium => "Aquarium",
             Self::Space => "Space",
             Self::AssemblyLine => "Assembly Line",
+            Self::CorridorCrawl => "Corridor Crawl",
         }
     }
 
-    /// Returns the next preset in canonical order, wrapping from `AssemblyLine` to `AuroraDrift`.
+    /// Returns the next preset in canonical order, wrapping from `CorridorCrawl` to `AuroraDrift`.
     pub const fn next(self) -> Self {
         match self {
             Self::AuroraDrift => Self::LiquidPlasma,
@@ -165,20 +173,22 @@ impl AmbientPreset {
             Self::LavaFlow => Self::Aquarium,
             Self::Aquarium => Self::Space,
             Self::Space => Self::AssemblyLine,
-            Self::AssemblyLine => Self::AuroraDrift,
+            Self::AssemblyLine => Self::CorridorCrawl,
+            Self::CorridorCrawl => Self::AuroraDrift,
         }
     }
 
-    /// Returns the previous preset in canonical order, wrapping from `AuroraDrift` to `AssemblyLine`.
+    /// Returns the previous preset in canonical order, wrapping from `AuroraDrift` to `CorridorCrawl`.
     pub const fn prev(self) -> Self {
         match self {
-            Self::AuroraDrift => Self::AssemblyLine,
+            Self::AuroraDrift => Self::CorridorCrawl,
             Self::LiquidPlasma => Self::AuroraDrift,
             Self::BreathingMoire => Self::LiquidPlasma,
             Self::LavaFlow => Self::BreathingMoire,
             Self::Aquarium => Self::LavaFlow,
             Self::Space => Self::Aquarium,
             Self::AssemblyLine => Self::Space,
+            Self::CorridorCrawl => Self::AssemblyLine,
         }
     }
 }
@@ -577,6 +587,8 @@ enum PreparedPresetFrame {
     Space(SpaceFrame),
     /// Precomputed Assembly Line factory stations, workpieces, crane, and welding sparks for this frame.
     AssemblyLine(AssemblyLineFrame),
+    /// Precomputed Corridor Crawl patrol camera pose and depth-sorted pixel billboards for this frame.
+    CorridorCrawl(CorridorCrawlFrame),
 }
 
 impl PreparedPresetFrame {
@@ -595,6 +607,9 @@ impl PreparedPresetFrame {
             AmbientPreset::AssemblyLine => {
                 Self::AssemblyLine(AssemblyLineFrame::new(phase_ms, aspect))
             }
+            AmbientPreset::CorridorCrawl => {
+                Self::CorridorCrawl(CorridorCrawlFrame::new(phase_ms, aspect))
+            }
         }
     }
 
@@ -611,6 +626,7 @@ impl PreparedPresetFrame {
             Self::Aquarium(ref frame) => render_aquarium_pixel(u * frame.aspect, v, frame),
             Self::Space(ref frame) => render_space_pixel(u * frame.aspect, v, frame),
             Self::AssemblyLine(ref frame) => render_assembly_line_pixel(u * frame.aspect, v, frame),
+            Self::CorridorCrawl(ref frame) => render_corridor_crawl_pixel(u, v, frame),
         };
         [
             channel_to_u8(r),
@@ -624,7 +640,8 @@ impl PreparedPresetFrame {
 /// Renders one RGBA pixel for `preset` at `(x, y)` inside a `width x height` frame at `phase_ms`.
 ///
 /// Mirrors the exact `f32` shader math compiled into `assets/ambient-wasm/module.wasm` for presets `0..=3`,
-/// and shares the exact stack-only frame state used by `render_ambient_frame` for `Aquarium`, `Space`, and `AssemblyLine`.
+/// and shares the exact stack-only frame state used by `render_ambient_frame` for `Aquarium`, `Space`,
+/// `AssemblyLine`, and `CorridorCrawl`.
 pub fn render_ambient_pixel(
     preset: AmbientPreset,
     x: usize,
@@ -3119,6 +3136,778 @@ fn render_assembly_line_pixel(sx: f32, v: f32, frame: &AssemblyLineFrame) -> (f3
     rgb
 }
 
+/// Width and height of the looping tech-base corridor grid in map tiles.
+const CORRIDOR_MAP_SIZE: usize = 16;
+/// Closed-loop figure-8 patrol circuit duration in milliseconds (~24 seconds per complete loop).
+const CORRIDOR_LOOP_PERIOD_MS: u64 = 24_000;
+/// Number of closed-loop Catmull-Rom patrol waypoints tracing the tech-base corridor loop.
+const CORRIDOR_WAYPOINT_COUNT: usize = 12;
+/// Maximum DDA raymarch grid steps before terminating a ray in deep corridor distance fog.
+const CORRIDOR_MAX_DDA_STEPS: usize = 24;
+/// Number of depth-sorted clean-room procedural pixel billboards placed along the patrol loop.
+const CORRIDOR_SPRITE_COUNT: usize = 3;
+/// Half-width of the raycaster projection plane controlling horizontal field of view (~92 degrees).
+const CORRIDOR_CAMERA_PLANE_LEN: f32 = 1.04;
+/// Vertical projection scale mapping perpendicular wall distance into normalized bar half-height.
+const CORRIDOR_WALL_HEIGHT_SCALE: f32 = 0.48;
+/// Distance fog attenuation rate blending distant walls, ceiling, and floor into warm charcoal shadow.
+const CORRIDOR_FOG_DENSITY: f32 = 0.24;
+/// Deep charcoal-ember corridor fog color approached at long ray distances.
+const CORRIDOR_FOG_RGB: (f32, f32, f32) = (0.032, 0.030, 0.040);
+
+/// 16x16 closed-loop sci-fi tech-base corridor grid (`0` = open, `1` = bolted steel, `2` = stone bricks, `3` = hazard bulkhead, `4` = glowing terminal bank).
+const CORRIDOR_MAP: [[u8; CORRIDOR_MAP_SIZE]; CORRIDOR_MAP_SIZE] = [
+    [1, 1, 1, 1, 4, 1, 1, 3, 3, 1, 1, 4, 1, 1, 1, 1],
+    [1, 2, 2, 1, 0, 0, 3, 0, 0, 3, 0, 0, 1, 2, 2, 1],
+    [1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 2, 1],
+    [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1],
+    [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4],
+    [1, 0, 0, 0, 0, 3, 4, 2, 2, 4, 3, 0, 0, 0, 0, 1],
+    [1, 3, 0, 0, 0, 4, 1, 1, 1, 1, 4, 0, 0, 0, 3, 1],
+    [3, 0, 0, 0, 0, 2, 1, 0, 0, 1, 2, 0, 0, 0, 0, 3],
+    [3, 0, 0, 0, 0, 2, 1, 0, 0, 1, 2, 0, 0, 0, 0, 3],
+    [1, 3, 0, 0, 0, 4, 1, 1, 1, 1, 4, 0, 0, 0, 3, 1],
+    [1, 0, 0, 0, 0, 3, 4, 2, 2, 4, 3, 0, 0, 0, 0, 1],
+    [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4],
+    [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1],
+    [1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 2, 1],
+    [1, 2, 2, 1, 0, 0, 3, 0, 0, 3, 0, 0, 1, 2, 2, 1],
+    [1, 1, 1, 1, 4, 1, 1, 3, 3, 1, 1, 4, 1, 1, 1, 1],
+];
+
+/// Closed-loop beveled-corner patrol waypoints circling the central tech-base reactor in `CORRIDOR_MAP`.
+const CORRIDOR_WAYPOINTS: [(f32, f32); CORRIDOR_WAYPOINT_COUNT] = [
+    (5.0, 3.5),
+    (8.0, 3.5),
+    (11.0, 3.5),
+    (12.5, 5.0),
+    (12.5, 8.0),
+    (12.5, 11.0),
+    (11.0, 12.5),
+    (8.0, 12.5),
+    (5.0, 12.5),
+    (3.5, 11.0),
+    (3.5, 8.0),
+    (3.5, 5.0),
+];
+
+/// Clean-room procedural pixel billboard archetypes placed along the corridor circuit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CorridorSpriteKind {
+    /// Hovering security drone orb with glowing emerald/amber visor eye.
+    SecurityDrone,
+    /// Glowing cyan-blue crystalline energy core beacon on an industrial pedestal.
+    EnergyBeacon,
+    /// Friendly pixel Pincer crab cameo peeking down a side corridor.
+    PincerCrab,
+}
+
+/// Static world placement and scale specification for one corridor pixel billboard.
+#[derive(Clone, Copy)]
+struct CorridorSpriteSpec {
+    /// World X coordinate in map tile units.
+    x: f32,
+    /// World Y coordinate in map tile units.
+    y: f32,
+    /// Billboard visual height scale relative to full wall height.
+    scale: f32,
+    /// Baseline vertical offset relative to the corridor horizon (`+` lowers toward floor).
+    vertical_offset: f32,
+    /// Clean-room procedural sprite archetype.
+    kind: CorridorSpriteKind,
+}
+
+/// Three clean-room procedural pixel billboards positioned along the corridor loop.
+const CORRIDOR_SPRITE_SPECS: [CorridorSpriteSpec; CORRIDOR_SPRITE_COUNT] = [
+    CorridorSpriteSpec {
+        x: 13.25,
+        y: 7.75,
+        scale: 0.72,
+        vertical_offset: -0.02,
+        kind: CorridorSpriteKind::SecurityDrone,
+    },
+    CorridorSpriteSpec {
+        x: 8.00,
+        y: 13.85,
+        scale: 0.80,
+        vertical_offset: 0.08,
+        kind: CorridorSpriteKind::EnergyBeacon,
+    },
+    CorridorSpriteSpec {
+        x: 1.85,
+        y: 7.80,
+        scale: 0.70,
+        vertical_offset: 0.12,
+        kind: CorridorSpriteKind::PincerCrab,
+    },
+];
+
+/// Precomputed screen-space projection and depth-sorted metadata for one corridor billboard.
+#[derive(Clone, Copy)]
+struct CorridorBillboard {
+    /// Whether this billboard lies in front of the camera and within fog range.
+    visible: bool,
+    /// Camera-space forward depth used for back-to-front sorting and per-column z-buffer clipping.
+    depth: f32,
+    /// Left edge in normalized `[0, 1]` screen X coordinates.
+    u_min: f32,
+    /// Right edge in normalized `[0, 1]` screen X coordinates.
+    u_max: f32,
+    /// Reciprocal horizontal screen span `1 / (u_max - u_min)`.
+    inv_u_span: f32,
+    /// Top edge in normalized `[0, 1]` screen Y coordinates.
+    v_min: f32,
+    /// Bottom edge in normalized `[0, 1]` screen Y coordinates.
+    v_max: f32,
+    /// Reciprocal vertical screen span `1 / (v_max - v_min)`.
+    inv_v_span: f32,
+    /// Precomputed distance fog factor for this billboard's depth.
+    fog: f32,
+    /// Procedural sprite archetype.
+    kind: CorridorSpriteKind,
+}
+
+impl CorridorBillboard {
+    /// Returns an off-screen inactive billboard slot for stack array initialization.
+    const fn hidden() -> Self {
+        Self {
+            visible: false,
+            depth: 100.0,
+            u_min: 0.0,
+            u_max: 0.0,
+            inv_u_span: 1.0,
+            v_min: 0.0,
+            v_max: 0.0,
+            inv_v_span: 1.0,
+            fog: 0.0,
+            kind: CorridorSpriteKind::SecurityDrone,
+        }
+    }
+}
+
+/// Precomputed stack-only camera pose and depth-sorted billboards for one Corridor Crawl frame.
+#[derive(Clone, Copy)]
+struct CorridorCrawlFrame {
+    /// Normalized patrol loop progress in `[0.0, 1.0)`.
+    loop_t: f32,
+    /// Camera world X position in map tile coordinates.
+    cam_x: f32,
+    /// Camera world Y position in map tile coordinates.
+    cam_y: f32,
+    /// Unit camera forward vector X component.
+    dir_x: f32,
+    /// Unit camera forward vector Y component.
+    dir_y: f32,
+    /// Right-pointing camera projection plane X component.
+    plane_x: f32,
+    /// Right-pointing camera projection plane Y component.
+    plane_y: f32,
+    /// Vertical horizon coordinate shifted subtly by walking head-bob.
+    horizon_v: f32,
+    /// Depth-sorted (back-to-front) pixel billboards projected once per frame.
+    sprites: [CorridorBillboard; CORRIDOR_SPRITE_COUNT],
+}
+
+/// Precomputed per-column DDA raycast result hoisted once per frame in `CorridorCrawlTables`.
+#[derive(Clone, Copy)]
+struct CorridorColumnHit {
+    /// Column ray direction X component used for perspective floor/ceiling texturing.
+    ray_dir_x: f32,
+    /// Column ray direction Y component used for perspective floor/ceiling texturing.
+    ray_dir_y: f32,
+    /// Perpendicular wall distance serving as both projection scale and per-column z-buffer.
+    perp_dist: f32,
+    /// Normalized top screen coordinate of the wall slice.
+    wall_top: f32,
+    /// Normalized bottom screen coordinate of the wall slice.
+    wall_bottom: f32,
+    /// Reciprocal projected wall height `1 / (wall_bottom - wall_top)`.
+    inv_wall_h: f32,
+    /// Horizontal wall texture coordinate in `[0.0, 1.0)`.
+    tex_u: f32,
+    /// Side-face directional light scalar (`1.0` for E/W hits, `0.78` for N/S hits).
+    side_shade: f32,
+    /// Precomputed distance fog factor at `perp_dist`.
+    wall_fog: f32,
+    /// Procedural wall material ID (`1..=4`).
+    material: u8,
+}
+
+impl CorridorColumnHit {
+    /// Returns a default distant column hit for stack array initialization.
+    const fn empty() -> Self {
+        Self {
+            ray_dir_x: 1.0,
+            ray_dir_y: 0.0,
+            perp_dist: 16.0,
+            wall_top: 0.5,
+            wall_bottom: 0.5,
+            inv_wall_h: 1.0,
+            tex_u: 0.0,
+            side_shade: 1.0,
+            wall_fog: 0.0,
+            material: 1,
+        }
+    }
+}
+
+/// Safely reads one tile from `CORRIDOR_MAP`, treating out-of-bounds cells as solid steel walls.
+#[inline]
+fn corridor_map_cell(map_x: i32, map_y: i32) -> u8 {
+    let Ok(ux) = usize::try_from(map_x) else {
+        return 1;
+    };
+    let Ok(uy) = usize::try_from(map_y) else {
+        return 1;
+    };
+    if ux < CORRIDOR_MAP_SIZE && uy < CORRIDOR_MAP_SIZE {
+        CORRIDOR_MAP[uy][ux]
+    } else {
+        1
+    }
+}
+
+/// Evaluates one scalar uniform Catmull-Rom spline coordinate over control points `(p0, p1, p2, p3)` at `t`.
+#[inline]
+fn catmull_rom_1d(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+/// Samples a smooth closed-loop world `(x, y)` coordinate along `CORRIDOR_WAYPOINTS` at normalized `loop_t`.
+fn sample_corridor_path(loop_t: f32) -> (f32, f32) {
+    let wrapped = wrap_positive(loop_t, 1.0);
+    let scaled = wrapped * (CORRIDOR_WAYPOINT_COUNT as f32);
+    let idx = (scaled.floor() as usize) % CORRIDOR_WAYPOINT_COUNT;
+    let local_t = scaled - scaled.floor();
+    let i0 = (idx + CORRIDOR_WAYPOINT_COUNT - 1) % CORRIDOR_WAYPOINT_COUNT;
+    let i1 = idx;
+    let i2 = (idx + 1) % CORRIDOR_WAYPOINT_COUNT;
+    let i3 = (idx + 2) % CORRIDOR_WAYPOINT_COUNT;
+    let p0 = CORRIDOR_WAYPOINTS[i0];
+    let p1 = CORRIDOR_WAYPOINTS[i1];
+    let p2 = CORRIDOR_WAYPOINTS[i2];
+    let p3 = CORRIDOR_WAYPOINTS[i3];
+    (
+        catmull_rom_1d(p0.0, p1.0, p2.0, p3.0, local_t),
+        catmull_rom_1d(p0.1, p1.1, p2.1, p3.1, local_t),
+    )
+}
+
+/// Computes smooth non-exponential corridor distance fog visibility in `(0.0, 1.0]` for `dist`.
+#[inline]
+fn corridor_fog(dist: f32) -> f32 {
+    let d = dist.max(0.0);
+    1.0 / (1.0 + d * CORRIDOR_FOG_DENSITY + d * d * (CORRIDOR_FOG_DENSITY * 0.42))
+}
+
+impl CorridorCrawlFrame {
+    /// Precomputes the closed-loop patrol camera pose, head-bob, and depth-sorted billboards for `phase_ms`.
+    fn new(phase_ms: u64, aspect: f32) -> Self {
+        let loop_ms = phase_ms % CORRIDOR_LOOP_PERIOD_MS;
+        let loop_t = (loop_ms as f32) / (CORRIDOR_LOOP_PERIOD_MS as f32);
+
+        let (cam_x, cam_y) = sample_corridor_path(loop_t);
+        let (ahead_x, ahead_y) = sample_corridor_path(wrap_positive(loop_t + 0.032, 1.0));
+        let raw_dx = ahead_x - cam_x;
+        let raw_dy = ahead_y - cam_y;
+        let len = (raw_dx * raw_dx + raw_dy * raw_dy).sqrt();
+        let (dir_x, dir_y) = if len > 1e-6 {
+            (raw_dx / len, raw_dy / len)
+        } else {
+            (1.0, 0.0)
+        };
+        let plane_x = -dir_y * CORRIDOR_CAMERA_PLANE_LEN;
+        let plane_y = dir_x * CORRIDOR_CAMERA_PLANE_LEN;
+        let head_bob = 0.018 * fast_sin(loop_t * TAU * 8.0);
+        let horizon_v = 0.50 + head_bob;
+
+        let det = plane_x * dir_y - dir_x * plane_y;
+        let inv_det = if det.abs() > 1e-6 { 1.0 / det } else { 1.0 };
+        let sprite_aspect = aspect.clamp(1.0, 10.0);
+
+        let mut sprites = [CorridorBillboard::hidden(); CORRIDOR_SPRITE_COUNT];
+        for (slot, spec) in sprites.iter_mut().zip(CORRIDOR_SPRITE_SPECS.iter()) {
+            let rel_x = spec.x - cam_x;
+            let rel_y = spec.y - cam_y;
+            let transform_x = inv_det * (dir_y * rel_x - dir_x * rel_y);
+            let transform_y = inv_det * (-plane_y * rel_x + plane_x * rel_y);
+            if transform_y > 0.28 && transform_y < 11.5 {
+                let center_u = 0.5 * (1.0 + transform_x / transform_y);
+                let half_v = (CORRIDOR_WALL_HEIGHT_SCALE * spec.scale / transform_y).min(0.95);
+                let bob = match spec.kind {
+                    CorridorSpriteKind::SecurityDrone => 0.048 * fast_sin(loop_t * TAU * 8.0),
+                    CorridorSpriteKind::EnergyBeacon => 0.022 * fast_sin(loop_t * TAU * 10.0 + 1.2),
+                    CorridorSpriteKind::PincerCrab => 0.018 * fast_sin(loop_t * TAU * 6.0 + 2.4).abs(),
+                };
+                let center_v = horizon_v + (spec.vertical_offset + bob) / transform_y;
+                let half_u = half_v / sprite_aspect;
+                let u_min = center_u - half_u;
+                let u_max = center_u + half_u;
+                let v_min = center_v - half_v;
+                let v_max = center_v + half_v;
+                if u_max > 0.0 && u_min < 1.0 && v_max > 0.0 && v_min < 1.0 {
+                    *slot = CorridorBillboard {
+                        visible: true,
+                        depth: transform_y,
+                        u_min,
+                        u_max,
+                        inv_u_span: 1.0 / (u_max - u_min).max(1e-5),
+                        v_min,
+                        v_max,
+                        inv_v_span: 1.0 / (v_max - v_min).max(1e-5),
+                        fog: corridor_fog(transform_y),
+                        kind: spec.kind,
+                    };
+                }
+            }
+        }
+
+        if sprites[0].depth < sprites[1].depth {
+            sprites.swap(0, 1);
+        }
+        if sprites[1].depth < sprites[2].depth {
+            sprites.swap(1, 2);
+        }
+        if sprites[0].depth < sprites[1].depth {
+            sprites.swap(0, 1);
+        }
+
+        Self {
+            loop_t,
+            cam_x,
+            cam_y,
+            dir_x,
+            dir_y,
+            plane_x,
+            plane_y,
+            horizon_v,
+            sprites,
+        }
+    }
+}
+
+/// Casts a single DDA ray through `CORRIDOR_MAP` for horizontal screen coordinate `u`.
+fn cast_corridor_column(u: f32, frame: &CorridorCrawlFrame) -> CorridorColumnHit {
+    let camera_x = 2.0 * u - 1.0;
+    let ray_dir_x = frame.dir_x + frame.plane_x * camera_x;
+    let ray_dir_y = frame.dir_y + frame.plane_y * camera_x;
+
+    let delta_dist_x = if ray_dir_x.abs() < 1e-6 {
+        1e6
+    } else {
+        (1.0 / ray_dir_x).abs()
+    };
+    let delta_dist_y = if ray_dir_y.abs() < 1e-6 {
+        1e6
+    } else {
+        (1.0 / ray_dir_y).abs()
+    };
+
+    let mut map_x = frame.cam_x.floor() as i32;
+    let mut map_y = frame.cam_y.floor() as i32;
+
+    let (step_x, mut side_dist_x) = if ray_dir_x < 0.0 {
+        (-1, (frame.cam_x - map_x as f32) * delta_dist_x)
+    } else {
+        (1, (map_x as f32 + 1.0 - frame.cam_x) * delta_dist_x)
+    };
+    let (step_y, mut side_dist_y) = if ray_dir_y < 0.0 {
+        (-1, (frame.cam_y - map_y as f32) * delta_dist_y)
+    } else {
+        (1, (map_y as f32 + 1.0 - frame.cam_y) * delta_dist_y)
+    };
+
+    let mut hit_side = false;
+    let mut material = 1u8;
+    for _ in 0..CORRIDOR_MAX_DDA_STEPS {
+        if side_dist_x < side_dist_y {
+            side_dist_x += delta_dist_x;
+            map_x += step_x;
+            hit_side = false;
+        } else {
+            side_dist_y += delta_dist_y;
+            map_y += step_y;
+            hit_side = true;
+        }
+        let cell = corridor_map_cell(map_x, map_y);
+        if cell != 0 {
+            material = cell;
+            break;
+        }
+    }
+
+    let raw_dist = if hit_side {
+        side_dist_y - delta_dist_y
+    } else {
+        side_dist_x - delta_dist_x
+    };
+    let perp_dist = raw_dist.clamp(0.08, 16.0);
+    let wall_x = if hit_side {
+        frame.cam_x + perp_dist * ray_dir_x
+    } else {
+        frame.cam_y + perp_dist * ray_dir_y
+    };
+    let tex_u = (wall_x - wall_x.floor()).clamp(0.0, 0.999);
+    let half_h = (CORRIDOR_WALL_HEIGHT_SCALE / perp_dist).min(3.5);
+    let wall_top = frame.horizon_v - half_h;
+    let wall_bottom = frame.horizon_v + half_h;
+    let inv_wall_h = 1.0 / (2.0 * half_h).max(1e-4);
+    let side_shade = if hit_side { 0.76 } else { 1.0 };
+    let wall_fog = corridor_fog(perp_dist);
+
+    CorridorColumnHit {
+        ray_dir_x,
+        ray_dir_y,
+        perp_dist,
+        wall_top,
+        wall_bottom,
+        inv_wall_h,
+        tex_u,
+        side_shade,
+        wall_fog,
+        material,
+    }
+}
+
+/// Evaluates one of the 4 clean-room procedural retro wall textures with anti-aliased seams, directional shading, and distance fog.
+#[inline]
+fn sample_corridor_wall(
+    material: u8,
+    tex_u: f32,
+    tex_v: f32,
+    side_shade: f32,
+    wall_fog: f32,
+    loop_t: f32,
+) -> (f32, f32, f32) {
+    let mut emissive = (0.0f32, 0.0f32, 0.0f32);
+
+    let base = match material {
+        1 => {
+            let plate_grad = 0.86 + 0.24 * (1.0 - (tex_v - 0.50).abs() * 1.4);
+            let mut rgb = (0.25 * plate_grad, 0.28 * plate_grad, 0.34 * plate_grad);
+            let trim_mask = (1.0 - smoothstep(0.06, 0.13, tex_v))
+                .max(smoothstep(0.87, 0.94, tex_v));
+            let seam_h = (1.0 - smoothstep(0.015, 0.055, (tex_v - 0.50).abs()))
+                .max(1.0 - smoothstep(0.012, 0.045, (tex_v - 0.15).abs()))
+                .max(1.0 - smoothstep(0.012, 0.045, (tex_v - 0.85).abs()));
+            let seam_v = (1.0 - smoothstep(0.03, 0.09, tex_u))
+                .max(smoothstep(0.91, 0.97, tex_u));
+            rgb = lerp_rgb(rgb, (0.12, 0.14, 0.18), seam_h.max(seam_v) * 0.85);
+            rgb = lerp_rgb(rgb, (0.14, 0.16, 0.20), trim_mask);
+            let rivet_x = (1.0 - smoothstep(0.02, 0.07, (tex_u - 0.16).abs()))
+                .max(1.0 - smoothstep(0.02, 0.07, (tex_u - 0.84).abs()));
+            let rivet_y = (1.0 - smoothstep(0.02, 0.07, (tex_v - 0.24).abs()))
+                .max(1.0 - smoothstep(0.02, 0.07, (tex_v - 0.76).abs()));
+            rgb = lerp_rgb(rgb, (0.44, 0.48, 0.54), rivet_x * rivet_y * 0.75);
+            rgb
+        }
+        2 => {
+            let row = (tex_v * 4.0).floor();
+            let row_frac = tex_v * 4.0 - row;
+            let offset_u = wrap_positive(tex_u + ((row as i32) & 1) as f32 * 0.25, 1.0);
+            let col = (offset_u * 2.0).floor();
+            let col_frac = offset_u * 2.0 - col;
+            let mortar_v = (1.0 - smoothstep(0.08, 0.22, row_frac))
+                .max(smoothstep(0.86, 0.98, row_frac));
+            let mortar_u = (1.0 - smoothstep(0.05, 0.15, col_frac))
+                .max(smoothstep(0.90, 0.99, col_frac));
+            let mortar = mortar_v.max(mortar_u);
+            let hash = (((row as i32) * 13 + (col as i32) * 7).rem_euclid(5)) as f32;
+            let tone = 0.86 + hash * 0.06;
+            let bevel = 0.94 + 0.14 * (1.0 - smoothstep(0.15, 0.55, row_frac));
+            let brick = (
+                0.30 * tone * bevel,
+                0.23 * tone * bevel,
+                0.19 * tone * bevel,
+            );
+            lerp_rgb(brick, (0.09, 0.08, 0.08), mortar * 0.88)
+        }
+        3 => {
+            let band_top = smoothstep(0.11, 0.17, tex_v) * (1.0 - smoothstep(0.30, 0.36, tex_v));
+            let band_bot = smoothstep(0.64, 0.70, tex_v) * (1.0 - smoothstep(0.83, 0.89, tex_v));
+            let hazard_band = band_top.max(band_bot);
+            let stripe_wave = 0.5 + 0.5 * fast_sin((tex_u * 2.5 + tex_v * 2.5) * TAU);
+            let stripe_amber = smoothstep(0.32, 0.68, stripe_wave);
+            let hazard_col = lerp_rgb((0.10, 0.10, 0.12), (0.86, 0.54, 0.10), stripe_amber);
+            let rib = 1.0 - smoothstep(0.03, 0.10, (tex_v - 0.50).abs());
+            let frame_col = lerp_rgb((0.19, 0.21, 0.25), (0.31, 0.34, 0.38), rib);
+            let edge_frame = (1.0 - smoothstep(0.04, 0.11, tex_u))
+                .max(smoothstep(0.89, 0.96, tex_u));
+            let base_col = lerp_rgb(frame_col, hazard_col, hazard_band);
+            emissive = (
+                0.13 * hazard_band * stripe_amber,
+                0.07 * hazard_band * stripe_amber,
+                0.01 * hazard_band * stripe_amber,
+            );
+            lerp_rgb(base_col, (0.14, 0.16, 0.20), edge_frame * 0.75)
+        }
+        _ => {
+            let screen_u = smoothstep(0.12, 0.20, tex_u) * (1.0 - smoothstep(0.80, 0.88, tex_u));
+            let screen_v = smoothstep(0.15, 0.22, tex_v) * (1.0 - smoothstep(0.58, 0.65, tex_v));
+            let screen_mask = screen_u * screen_v;
+            let led_u = smoothstep(0.14, 0.22, tex_u) * (1.0 - smoothstep(0.78, 0.86, tex_u));
+            let led_v = smoothstep(0.70, 0.75, tex_v) * (1.0 - smoothstep(0.82, 0.87, tex_v));
+            let led_mask = led_u * led_v;
+
+            let mut rgb = (0.14, 0.17, 0.21);
+            if screen_mask > 0.01 {
+                let scanline = 0.82 + 0.18 * fast_sin(tex_v * 38.0);
+                let trace = 0.5 + 0.5 * fast_sin(tex_u * 9.0 - loop_t * TAU * 3.0 + tex_v * 6.0);
+                let screen_col = lerp_rgb((0.04, 0.12, 0.16), (0.10, 0.38, 0.46), trace);
+                rgb = lerp_rgb(rgb, screen_col, screen_mask);
+                emissive = add_rgb(
+                    emissive,
+                    (0.06 * scanline, 0.56 * scanline, 0.66 * scanline),
+                    screen_mask * (0.28 + 0.72 * trace),
+                );
+            }
+            if led_mask > 0.01 {
+                let led_wave = 0.5 + 0.5 * fast_sin(tex_u * 22.0);
+                let pulse = 0.55 + 0.45 * fast_sin(loop_t * TAU * 4.0 + tex_u * 8.0);
+                let led_col = lerp_rgb((0.12, 0.66, 0.38), (0.74, 0.44, 0.08), led_wave);
+                emissive = add_rgb(emissive, led_col, led_mask * pulse * 0.85);
+            }
+            rgb
+        }
+    };
+
+    let lit = (
+        base.0 * side_shade,
+        base.1 * side_shade,
+        base.2 * side_shade,
+    );
+    let fogged = lerp_rgb(CORRIDOR_FOG_RGB, lit, wall_fog);
+    add_rgb(fogged, emissive, 0.25 + 0.75 * wall_fog)
+}
+
+/// Evaluates the recessed tech-base ceiling panels with gentle non-strobe warm overhead strip lights.
+#[inline]
+fn sample_corridor_ceiling(world_x: f32, world_y: f32, fog: f32, loop_t: f32) -> (f32, f32, f32) {
+    let tile_x = world_x.floor() as i32;
+    let tile_y = world_y.floor() as i32;
+    let fx = world_x - world_x.floor();
+    let fy = world_y - world_y.floor();
+    let seam = (1.0 - smoothstep(0.03, 0.10, fx))
+        .max(smoothstep(0.90, 0.97, fx))
+        .max(1.0 - smoothstep(0.03, 0.10, fy))
+        .max(smoothstep(0.90, 0.97, fy));
+    let base = lerp_rgb((0.10, 0.11, 0.14), (0.05, 0.06, 0.08), seam * 0.85);
+    let is_light_tile = ((tile_x + tile_y) & 1) == 0;
+    let strip_mask = if is_light_tile {
+        (1.0 - smoothstep(0.10, 0.22, (fx - 0.50).abs()))
+            * (1.0 - smoothstep(0.24, 0.38, (fy - 0.50).abs()))
+    } else {
+        0.0
+    };
+    let fogged = lerp_rgb(CORRIDOR_FOG_RGB, base, fog);
+    if strip_mask > 0.01 {
+        let tile_phase = ((tile_x * 7 + tile_y * 11).rem_euclid(12)) as f32 * 0.52;
+        let gentle_hum = 0.88
+            + 0.12
+                * fast_sin(loop_t * TAU * 4.0 + tile_phase)
+                * fast_cos(loop_t * TAU * 3.0 + tile_phase * 0.7);
+        let lamp = (0.88 * gentle_hum, 0.72 * gentle_hum, 0.42 * gentle_hum);
+        return add_rgb(fogged, lamp, strip_mask * (0.28 + 0.72 * fog));
+    }
+    fogged
+}
+
+/// Evaluates the gunmetal tiled corridor floor with subtle warm ember grate shimmer in side/atrium channels.
+#[inline]
+fn sample_corridor_floor(world_x: f32, world_y: f32, fog: f32, loop_t: f32) -> (f32, f32, f32) {
+    let tile_x = world_x.floor() as i32;
+    let tile_y = world_y.floor() as i32;
+    let fx = world_x - world_x.floor();
+    let fy = world_y - world_y.floor();
+    let seam = (1.0 - smoothstep(0.03, 0.10, fx))
+        .max(smoothstep(0.90, 0.97, fx))
+        .max(1.0 - smoothstep(0.03, 0.10, fy))
+        .max(smoothstep(0.90, 0.97, fy));
+    let checker = if ((tile_x + tile_y) & 1) == 0 {
+        1.0
+    } else {
+        0.86
+    };
+    let base = lerp_rgb(
+        (0.15 * checker, 0.16 * checker, 0.19 * checker),
+        (0.07, 0.08, 0.10),
+        seam * 0.80,
+    );
+    let mut fogged = lerp_rgb(CORRIDOR_FOG_RGB, base, fog);
+
+    let alcove_grate = if tile_x == 1 || tile_x == 14 || tile_y == 1 || tile_y == 14 {
+        (1.0 - smoothstep(0.18, 0.34, (fx - 0.50).abs()))
+            * (1.0 - smoothstep(0.18, 0.34, (fy - 0.50).abs()))
+    } else {
+        0.0
+    };
+    let reactor_channel = if ((tile_x == 4 || tile_x == 11) && (5..=10).contains(&tile_y))
+        || ((tile_y == 4 || tile_y == 11) && (5..=10).contains(&tile_x))
+    {
+        (1.0 - smoothstep(0.08, 0.18, (fx - 0.50).abs()))
+            .max(1.0 - smoothstep(0.08, 0.18, (fy - 0.50).abs()))
+    } else {
+        0.0
+    };
+    let grate_mask = alcove_grate.max(reactor_channel);
+    if grate_mask > 0.01 {
+        let bar = 0.5 + 0.5 * fast_sin(fx * TAU * 4.0);
+        let shimmer = 0.80 + 0.20 * fast_sin(loop_t * TAU * 4.0 + world_x * 1.5 + world_y * 1.2);
+        let ember = (0.82 * shimmer, 0.32 * shimmer, 0.08 * shimmer);
+        fogged = add_rgb(fogged, ember, grate_mask * bar * (0.25 + 0.75 * fog));
+    }
+
+    fogged
+}
+
+/// Evaluates one clean-room procedural pixel billboard at local sprite coordinates `(su, sv)` in `[0, 1)`.
+#[inline]
+fn sample_corridor_sprite(
+    kind: CorridorSpriteKind,
+    su: f32,
+    sv: f32,
+    fog: f32,
+    loop_t: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let px = (su * 12.0).floor() as i32;
+    let py = (sv * 12.0).floor() as i32;
+    let dx = (su - 0.5) * 2.0;
+    let dy = (sv - 0.5) * 2.0;
+
+    match kind {
+        CorridorSpriteKind::SecurityDrone => {
+            let r2 = dx * dx + dy * dy;
+            if r2 < 0.62 {
+                let in_visor = (py == 5 || py == 6) && (3..=8).contains(&px);
+                if in_visor {
+                    let scan = 0.5 + 0.5 * fast_sin(loop_t * TAU * 6.0);
+                    let eye_col = lerp_rgb((0.18, 0.96, 0.52), (0.98, 0.66, 0.14), scan);
+                    let lit = lerp_rgb(CORRIDOR_FOG_RGB, eye_col, 0.35 + 0.65 * fog);
+                    return Some((lit.0, lit.1, lit.2, 1.0));
+                }
+                let shade = (1.0 - r2 * 0.65).clamp(0.35, 1.0);
+                let shell = lerp_rgb(
+                    CORRIDOR_FOG_RGB,
+                    (0.36 * shade, 0.42 * shade, 0.48 * shade),
+                    fog,
+                );
+                Some((shell.0, shell.1, shell.2, 1.0))
+            } else if (py == 5 || py == 6) && (px == 0 || px == 1 || px == 10 || px == 11) {
+                let pod = lerp_rgb(CORRIDOR_FOG_RGB, (0.24, 0.28, 0.34), fog);
+                Some((pod.0, pod.1, pod.2, 0.95))
+            } else {
+                None
+            }
+        }
+        CorridorSpriteKind::EnergyBeacon => {
+            let diamond = dx.abs() + (dy + 0.12).abs();
+            if diamond < 0.58 {
+                let pulse = 0.72 + 0.28 * fast_sin(loop_t * TAU * 10.0);
+                let core = if diamond < 0.26 {
+                    (0.76 * pulse, 0.98 * pulse, 1.00 * pulse)
+                } else {
+                    (0.14 * pulse, 0.74 * pulse, 0.98 * pulse)
+                };
+                let lit = lerp_rgb(CORRIDOR_FOG_RGB, core, 0.40 + 0.60 * fog);
+                Some((lit.0, lit.1, lit.2, 0.96))
+            } else if (9..=11).contains(&py) && (3..=8).contains(&px) {
+                let base = lerp_rgb(CORRIDOR_FOG_RGB, (0.24, 0.27, 0.32), fog);
+                Some((base.0, base.1, base.2, 1.0))
+            } else {
+                None
+            }
+        }
+        CorridorSpriteKind::PincerCrab => {
+            let claw_lift = if fast_sin(loop_t * TAU * 6.0) > 0.0 { 0 } else { 1 };
+            let in_left_claw = (px == 1 || px == 2) && (py == 2 + claw_lift || py == 3 + claw_lift || py == 4 + claw_lift);
+            let in_right_claw = (px == 9 || px == 10) && (py == 2 + claw_lift || py == 3 + claw_lift || py == 4 + claw_lift);
+            let in_shell = (4..=8).contains(&py) && (3..=8).contains(&px);
+            let in_legs = (py == 9 || py == 10) && (px == 2 || px == 4 || px == 7 || px == 9);
+            let in_eyes = py == 5 && (px == 4 || px == 7);
+
+            if in_eyes {
+                let eye = lerp_rgb(CORRIDOR_FOG_RGB, (0.98, 0.96, 0.88), 0.35 + 0.65 * fog);
+                Some((eye.0, eye.1, eye.2, 1.0))
+            } else if in_shell || in_left_claw || in_right_claw || in_legs {
+                let coral = if in_left_claw || in_right_claw {
+                    (0.96, 0.46, 0.26)
+                } else {
+                    (0.88, 0.34, 0.22)
+                };
+                let lit = lerp_rgb(CORRIDOR_FOG_RGB, coral, 0.30 + 0.70 * fog);
+                Some((lit.0, lit.1, lit.2, 1.0))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Shades one Corridor Crawl pixel using a precomputed per-column DDA hit and hoisted row distance.
+#[inline]
+fn shade_corridor_pixel(
+    u: f32,
+    v: f32,
+    row_dist: f32,
+    row_fog: f32,
+    hit: &CorridorColumnHit,
+    frame: &CorridorCrawlFrame,
+) -> (f32, f32, f32) {
+    let mut rgb = if v >= hit.wall_top && v <= hit.wall_bottom {
+        let tex_v = ((v - hit.wall_top) * hit.inv_wall_h).clamp(0.0, 0.999);
+        sample_corridor_wall(
+            hit.material,
+            hit.tex_u,
+            tex_v,
+            hit.side_shade,
+            hit.wall_fog,
+            frame.loop_t,
+        )
+    } else {
+        let world_x = frame.cam_x + hit.ray_dir_x * row_dist;
+        let world_y = frame.cam_y + hit.ray_dir_y * row_dist;
+        if v < hit.wall_top {
+            sample_corridor_ceiling(world_x, world_y, row_fog, frame.loop_t)
+        } else {
+            sample_corridor_floor(world_x, world_y, row_fog, frame.loop_t)
+        }
+    };
+
+    for sprite in &frame.sprites {
+        if sprite.visible
+            && sprite.depth < hit.perp_dist
+            && u >= sprite.u_min
+            && u <= sprite.u_max
+            && v >= sprite.v_min
+            && v <= sprite.v_max
+        {
+            let su = ((u - sprite.u_min) * sprite.inv_u_span).clamp(0.0, 0.999);
+            let sv = ((v - sprite.v_min) * sprite.inv_v_span).clamp(0.0, 0.999);
+            if let Some((sr, sg, sb, sa)) =
+                sample_corridor_sprite(sprite.kind, su, sv, sprite.fog, frame.loop_t)
+            {
+                rgb = lerp_rgb(rgb, (sr, sg, sb), sa);
+            }
+        }
+    }
+
+    rgb
+}
+
+/// Corridor Crawl: retro 2.5D first-person raycaster patrolling a looping tech-base corridor with depth-sorted pixel billboards.
+fn render_corridor_crawl_pixel(u: f32, v: f32, frame: &CorridorCrawlFrame) -> (f32, f32, f32) {
+    let hit = cast_corridor_column(u, frame);
+    let dy = (v - frame.horizon_v).abs().max(0.015);
+    let row_dist = (CORRIDOR_WALL_HEIGHT_SCALE / dy).min(14.0);
+    let row_fog = corridor_fog(row_dist);
+    shade_corridor_pixel(u, v, row_dist, row_fog, &hit, frame)
+}
+
 /// Stack-allocated column tables for Aurora Drift hoisting all `(u, t)` waves out of the row loop.
 struct AuroraTables {
     /// Primary ribbon centerline per column.
@@ -3231,7 +4020,17 @@ struct AssemblyLineTables {
     sx: [f32; MAX_AMBIENT_WIDTH],
 }
 
-/// Stack-only hoisted frame and column tables covering all 7 built-in presets with zero heap allocations.
+/// Stack-allocated per-column DDA raycast tables for Corridor Crawl (`0` heap allocations).
+struct CorridorCrawlTables {
+    /// Precomputed patrol camera pose and depth-sorted billboards for this frame.
+    frame: CorridorCrawlFrame,
+    /// Normalized horizontal pixel centers `u` across `0..width`.
+    u: [f32; MAX_AMBIENT_WIDTH],
+    /// Single DDA raycast result and z-buffer entry per horizontal column.
+    columns: [CorridorColumnHit; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-only hoisted frame and column tables covering all 8 built-in presets with zero heap allocations.
 ///
 /// Kept unboxed intentionally so every ambient frame executes with strictly zero heap allocations.
 #[allow(clippy::large_enum_variant)]
@@ -3250,6 +4049,8 @@ enum PreparedFrameTables {
     Space(SpaceTables),
     /// Hoisted tables for `AmbientPreset::AssemblyLine`.
     AssemblyLine(AssemblyLineTables),
+    /// Hoisted per-column DDA tables for `AmbientPreset::CorridorCrawl`.
+    CorridorCrawl(CorridorCrawlTables),
 }
 
 impl PreparedFrameTables {
@@ -3405,6 +4206,20 @@ impl PreparedFrameTables {
                 }
                 Self::AssemblyLine(tables)
             }
+            AmbientPreset::CorridorCrawl => {
+                let frame = CorridorCrawlFrame::new(phase_ms, aspect);
+                let mut tables = CorridorCrawlTables {
+                    frame,
+                    u: [0.0; MAX_AMBIENT_WIDTH],
+                    columns: [CorridorColumnHit::empty(); MAX_AMBIENT_WIDTH],
+                };
+                for x in 0..width {
+                    let u = (x as f32 + 0.5) / width_f32;
+                    tables.u[x] = u;
+                    tables.columns[x] = cast_corridor_column(u, &tables.frame);
+                }
+                Self::CorridorCrawl(tables)
+            }
         }
     }
 
@@ -3418,6 +4233,7 @@ impl PreparedFrameTables {
             Self::Aquarium(tables) => synthesize_aquarium_row(tables, v, width, row, use_neon),
             Self::Space(tables) => synthesize_space_row(tables, v, width, row, use_neon),
             Self::AssemblyLine(tables) => synthesize_assembly_line_row(tables, v, width, row),
+            Self::CorridorCrawl(tables) => synthesize_corridor_crawl_row(tables, v, width, row),
         }
     }
 }
@@ -4311,6 +5127,32 @@ fn synthesize_assembly_line_row(
                 row.b[x] = rgb.2;
             }
         }
+    }
+}
+
+/// Synthesizes one Corridor Crawl scanline in O(width) using hoisted per-column DDA hits and row-constant floor/ceiling depth.
+fn synthesize_corridor_crawl_row(
+    tables: &CorridorCrawlTables,
+    v: f32,
+    width: usize,
+    row: &mut RgbRow,
+) {
+    let frame = &tables.frame;
+    let dy = (v - frame.horizon_v).abs().max(0.015);
+    let row_dist = (CORRIDOR_WALL_HEIGHT_SCALE / dy).min(14.0);
+    let row_fog = corridor_fog(row_dist);
+    for x in 0..width {
+        let rgb = shade_corridor_pixel(
+            tables.u[x],
+            v,
+            row_dist,
+            row_fog,
+            &tables.columns[x],
+            frame,
+        );
+        row.r[x] = rgb.0;
+        row.g[x] = rgb.1;
+        row.b[x] = rgb.2;
     }
 }
 
@@ -5703,8 +6545,26 @@ mod neon {
 mod parity_tests {
     use super::{
         AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_WIDTH, AmbientPreset, MAX_AMBIENT_WIDTH,
-        render_ambient_frame_packed_impl, render_ambient_nv12_planes_impl,
+        corridor_map_cell, render_ambient_frame_packed_impl, render_ambient_nv12_planes_impl,
+        sample_corridor_path,
     };
+
+    #[test]
+    fn corridor_crawl_patrol_spline_stays_strictly_inside_open_corridor_tiles() {
+        for step in 0..1_000 {
+            let loop_t = (step as f32) / 1_000.0;
+            let (x, y) = sample_corridor_path(loop_t);
+            assert!(
+                (1.15..=14.85).contains(&x) && (1.15..=14.85).contains(&y),
+                "patrol path exited interior corridor bounds at step {step}: ({x}, {y})"
+            );
+            let cell = corridor_map_cell(x.floor() as i32, y.floor() as i32);
+            assert_eq!(
+                cell, 0,
+                "patrol path entered solid wall cell {cell} at step {step}: ({x}, {y})"
+            );
+        }
+    }
 
     #[test]
     fn neon_and_portable_scalar_paths_match_byte_for_byte_across_all_presets_and_widths() {
