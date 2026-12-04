@@ -57,6 +57,7 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
             AmbientPreset::LavaFlow,
             AmbientPreset::Aquarium,
             AmbientPreset::Space,
+            AmbientPreset::AssemblyLine,
         ]
     );
 
@@ -82,6 +83,12 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
         (AmbientPreset::LavaFlow, 3u32, "lava_flow", "Lava Flow"),
         (AmbientPreset::Aquarium, 4u32, "aquarium", "Aquarium"),
         (AmbientPreset::Space, 5u32, "space", "Space"),
+        (
+            AmbientPreset::AssemblyLine,
+            6u32,
+            "assembly_line",
+            "Assembly Line",
+        ),
     ];
 
     for (index, &(preset, id, slug, label)) in expected.iter().enumerate() {
@@ -97,7 +104,7 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
         assert_eq!(preset.prev(), prev_expected);
     }
 
-    assert_eq!(AmbientPreset::from_id(6), None);
+    assert_eq!(AmbientPreset::from_id(7), None);
     assert_eq!(AmbientPreset::from_id(u32::MAX), None);
     assert_eq!(AmbientPreset::from_slug("unknown"), None);
     assert_eq!(AmbientPreset::from_slug(""), None);
@@ -121,8 +128,10 @@ fn ambient_state_defaults_hidden_and_tracks_visibility_preset_and_animation_gati
     assert_eq!(state.next_preset(), AmbientPreset::LavaFlow);
     assert_eq!(state.next_preset(), AmbientPreset::Aquarium);
     assert_eq!(state.next_preset(), AmbientPreset::Space);
+    assert_eq!(state.next_preset(), AmbientPreset::AssemblyLine);
     assert_eq!(state.next_preset(), AmbientPreset::AuroraDrift);
 
+    assert_eq!(state.prev_preset(), AmbientPreset::AssemblyLine);
     assert_eq!(state.prev_preset(), AmbientPreset::Space);
     assert_eq!(state.prev_preset(), AmbientPreset::Aquarium);
     state.set_preset(AmbientPreset::BreathingMoire);
@@ -197,7 +206,7 @@ fn fast_sin_matches_std_sin_within_tolerance_across_wide_range() {
 }
 
 #[test]
-fn ambient_shader_renders_distinct_smooth_calm_frames_for_all_six_presets() -> TestResult {
+fn ambient_shader_renders_distinct_smooth_calm_frames_for_all_seven_presets() -> TestResult {
     assert!((20..=30).contains(&AMBIENT_TARGET_FPS));
     assert_eq!(AMBIENT_FRAME_INTERVAL_MS, 1_000 / AMBIENT_TARGET_FPS);
 
@@ -307,12 +316,17 @@ fn ambient_shader_renders_distinct_smooth_calm_frames_for_all_six_presets() -> T
 }
 
 #[test]
-fn aquarium_and_space_render_deterministic_non_blank_frames_across_event_phases() -> TestResult {
+fn aquarium_space_and_assembly_line_render_deterministic_non_blank_frames_across_event_phases()
+-> TestResult {
     let width = AMBIENT_FRAME_WIDTH;
     let height = AMBIENT_FRAME_HEIGHT;
     let expected_bytes = width * height * 4;
 
-    for preset in [AmbientPreset::Aquarium, AmbientPreset::Space] {
+    for preset in [
+        AmbientPreset::Aquarium,
+        AmbientPreset::Space,
+        AmbientPreset::AssemblyLine,
+    ] {
         let mut frame_a = vec![0u8; expected_bytes];
         let mut frame_a_repeat = vec![0u8; expected_bytes];
         assert_eq!(
@@ -441,6 +455,36 @@ fn aquarium_and_space_render_deterministic_non_blank_frames_across_event_phases(
     assert!(
         comet_region_during > comet_region_before.saturating_add(180),
         "Space shooting-star streak should sharply brighten its trajectory window (before={comet_region_before}, during={comet_region_during})"
+    );
+
+    let mut factory_weld_idle = vec![0u8; expected_bytes];
+    let mut factory_weld_sparks = vec![0u8; expected_bytes];
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::AssemblyLine,
+            width,
+            height,
+            2_200,
+            &mut factory_weld_idle
+        ),
+        Some(expected_bytes)
+    );
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::AssemblyLine,
+            width,
+            height,
+            4_200,
+            &mut factory_weld_sparks
+        ),
+        Some(expected_bytes)
+    );
+    assert_ne!(factory_weld_idle, factory_weld_sparks);
+    let weld_zone_idle = region_max_luma(&factory_weld_idle, 74..92, 5..12);
+    let weld_zone_sparks = region_max_luma(&factory_weld_sparks, 74..92, 5..12);
+    assert!(
+        weld_zone_sparks > weld_zone_idle.saturating_add(160),
+        "Assembly Line robotic arc welder should sharply brighten the welding zone during spark bursts (idle={weld_zone_idle}, sparks={weld_zone_sparks})"
     );
 
     Ok(())

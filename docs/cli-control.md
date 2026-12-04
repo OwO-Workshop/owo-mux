@@ -433,7 +433,7 @@ owo-mux ctl settings set \
   [--default-sidebar-mode <expanded|condensed>] \
   [--terminal-font-size <9..=28>] \
   [--ambient-visible <true|false>] \
-  [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|custom_id>] \
+  [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|custom_id>] \
   [--dangerously-skip-permissions <true|false>] \
   [--confirm-close-session <true|false>] \
   [--keep-alive <true|false>] \
