@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::bridges::SpeakTabMode;
 use crate::host_config::{default_owo_config_dir, load_theme_preset_from_config_dir};
@@ -926,11 +926,11 @@ pub fn load_app_settings(path: &Path) -> Result<Option<AppSettings>, SettingsPer
 
 /// Infers the OwO config directory paired with `settings_path`, honoring `$OWO_CONFIG_DIR` / `$XDG_CONFIG_HOME` for the active `$HOME` while keeping arbitrary test paths isolated.
 fn infer_owo_config_dir_for_settings_path(settings_path: &Path) -> Option<PathBuf> {
-    if let Ok(env_home) = std::env::var("HOME")
-        && !env_home.trim().is_empty()
-        && default_settings_path(Path::new(&env_home)) == settings_path
-    {
-        return default_owo_config_dir();
+    if let Ok(env_home) = std::env::var("HOME") {
+        let trimmed = env_home.trim();
+        if !trimmed.is_empty() && default_settings_path(Path::new(trimmed)) == settings_path {
+            return default_owo_config_dir();
+        }
     }
     let rel_components = Path::new(DEFAULT_SETTINGS_RELATIVE_PATH)
         .components()
@@ -940,7 +940,12 @@ fn infer_owo_config_dir_for_settings_path(settings_path: &Path) -> Option<PathBu
         for _ in 0..rel_components {
             base = base.parent()?;
         }
-        if !base.as_os_str().is_empty() {
+        if base.is_absolute()
+            && base != Path::new("/")
+            && !base
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
             return Some(base.join(".config").join("owo"));
         }
     }
@@ -958,7 +963,13 @@ pub fn load_app_settings_or_default_with_config_dir(
         Err(err) => (AppSettings::default(), Some(err)),
     };
     if let Some(config_dir) = owo_config_dir {
-        let (shared_preset, _shared_err) = load_theme_preset_from_config_dir(config_dir);
+        let (shared_preset, shared_err) = load_theme_preset_from_config_dir(config_dir);
+        if let Some(shared_err) = shared_err {
+            eprintln!(
+                "owo-mux: failed to load shared theme preset from {}: {shared_err}; falling back",
+                config_dir.display()
+            );
+        }
         if let Some(preset) = shared_preset {
             settings.theme_preset = preset;
         }

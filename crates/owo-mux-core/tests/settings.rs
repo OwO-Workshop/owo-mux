@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_mux_core::{
     AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR,
-    DEFAULT_TERMINAL_FG, DEFAULT_TERMINAL_FONT_SIZE_PX, DefaultSidebarMode,
-    EMBEDDED_SHARED_THEMES_JSON, IconPackId, MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX,
-    SETTINGS_SCHEMA_VERSION, SettingsPersistenceError, TERMINAL_FONT_SIZE_STEP_PX, ThemeColors,
-    ThemePreset, clamp_terminal_font_size_px, default_config_path, default_settings_path,
-    load_app_settings, load_app_settings_or_default, load_app_settings_or_default_with_config_dir,
+    DEFAULT_TERMINAL_FG, DEFAULT_TERMINAL_FONT_SIZE_PX, DefaultSidebarMode, IconPackId,
+    MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX, SETTINGS_SCHEMA_VERSION,
+    SettingsPersistenceError, TERMINAL_FONT_SIZE_STEP_PX, ThemeColors, ThemePreset,
+    clamp_terminal_font_size_px, default_config_path, default_settings_path, load_app_settings,
+    load_app_settings_or_default, load_app_settings_or_default_with_config_dir,
     load_embedded_shared_themes, parse_app_settings, parse_shared_themes_json,
     save_app_settings_atomic, serialize_app_settings, step_terminal_font_size_px,
     terminal_line_height_for_font_size,
@@ -822,10 +822,6 @@ fn embedded_shared_themes_json_parses_all_nine_presets_with_exact_surface_brass_
 -> TestResult {
     let palettes = load_embedded_shared_themes()?;
     assert_eq!(palettes.len(), ThemePreset::ALL.len());
-    assert_eq!(
-        parse_shared_themes_json(EMBEDDED_SHARED_THEMES_JSON)?,
-        palettes
-    );
 
     struct ExpectedPresetSnapshot {
         preset: ThemePreset,
@@ -956,11 +952,25 @@ fn embedded_shared_themes_json_parses_all_nine_presets_with_exact_surface_brass_
 
     assert!(parse_shared_themes_json("{not valid json").is_err());
     assert!(parse_shared_themes_json(r#"{"presets": []}"#).is_err());
+    let bad_hex_err = parse_shared_themes_json(
+        r#"{"presets": [{"id": "owo_brass", "colors": {"bg_window": "bad"}}]}"#,
+    )
+    .err()
+    .map(|err| err.to_string())
+    .unwrap_or_default();
     assert!(
-        parse_shared_themes_json(
-            r#"{"presets": [{"id": "owo_brass", "colors": {"bg_window": "bad"}}]}"#
-        )
-        .is_err()
+        bad_hex_err.contains("bg_window"),
+        "expected invalid hex error mentioning bg_window, got: {bad_hex_err}"
+    );
+    let missing_hash_err = parse_shared_themes_json(
+        r#"{"presets": [{"id": "owo_brass", "colors": {"bg_window": "101113"}}]}"#,
+    )
+    .err()
+    .map(|err| err.to_string())
+    .unwrap_or_default();
+    assert!(
+        missing_hash_err.contains("bg_window"),
+        "expected missing-# hex error mentioning bg_window, got: {missing_hash_err}"
     );
     Ok(())
 }
@@ -1010,9 +1020,25 @@ fn settings_loader_applies_owo_toml_theme_precedence_and_degrades_safely() -> Te
     assert_eq!(err, None);
     assert_eq!(via_home_inference.theme_preset, ThemePreset::Nord);
 
-    fs::remove_file(&mux_toml)?;
-    fs::remove_file(&settings_path)?;
     fs::write(&owo_toml, "[theme]\npreset = \"unknown_theme\"\n")?;
+    let (invalid_owo_falls_back_to_mux, err) =
+        load_app_settings_or_default_with_config_dir(&settings_path, Some(&config_dir));
+    assert_eq!(err, None);
+    assert_eq!(
+        invalid_owo_falls_back_to_mux.theme_preset,
+        ThemePreset::Gruvbox
+    );
+
+    fs::remove_file(&mux_toml)?;
+    let (invalid_owo_falls_back_to_settings, err) =
+        load_app_settings_or_default_with_config_dir(&settings_path, Some(&config_dir));
+    assert_eq!(err, None);
+    assert_eq!(
+        invalid_owo_falls_back_to_settings.theme_preset,
+        ThemePreset::Catppuccin
+    );
+
+    fs::remove_file(&settings_path)?;
     let (invalid_preset_fallback, err) =
         load_app_settings_or_default_with_config_dir(&settings_path, Some(&config_dir));
     assert_eq!(err, None);

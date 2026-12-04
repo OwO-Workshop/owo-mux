@@ -15,11 +15,10 @@ use owo_mux_core::{
     add_remote_host_to_toml, build_remote_tmux_command, build_ssh_control_args,
     default_control_socket_path, default_control_socket_path_checked,
     default_owo_shared_config_path, load_shared_theme_preset_from_path,
-    load_theme_preset_from_config_dir, owo_shared_config_path_for_home, parse_mcp_config,
-    parse_shared_theme_preset_toml, parse_tickets_config, prepare_ssh_control_socket_dir,
-    read_default_config_with_fallback, remove_remote_host_from_config_path,
-    remove_remote_host_from_config_path_with_legacy, remove_remote_host_from_toml,
-    resolve_control_socket_path, resolve_legacy_config_path_from_env,
+    load_theme_preset_from_config_dir, parse_mcp_config, parse_shared_theme_preset_toml,
+    parse_tickets_config, prepare_ssh_control_socket_dir, read_default_config_with_fallback,
+    remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
+    remove_remote_host_from_toml, resolve_control_socket_path, resolve_legacy_config_path_from_env,
     resolve_owo_config_dir_from_env, resolve_owo_shared_config_path_from_env,
 };
 
@@ -1108,10 +1107,6 @@ fn resolves_shared_owo_toml_path_honoring_env_precedence_and_rejecting_unsafe_va
         Some(PathBuf::from("/home/demo/.config/owo/owo.toml"))
     );
     assert_eq!(
-        owo_shared_config_path_for_home(Path::new("/home/demo")),
-        PathBuf::from("/home/demo/.config/owo/owo.toml")
-    );
-    assert_eq!(
         resolve_owo_shared_config_path_from_env(None, None, None),
         None
     );
@@ -1146,6 +1141,10 @@ fn parses_shared_owo_toml_theme_preset_for_all_presets_and_rejects_invalid()
         Some(ThemePreset::TokyoNight)
     );
 
+    let multiline_spoof =
+        "[profiles.focus]\ndescription = \"\"\"\n[theme]\npreset = \"nord\"\n\"\"\"\n";
+    assert_eq!(parse_shared_theme_preset_toml(multiline_spoof)?, None);
+
     let mux_with_theme =
         "[theme]\npreset = \"nord\"\n\n[local]\nid = \"local\"\nlabel = \"Local\"\n";
     let parsed_mux = OwoMuxConfig::parse_toml(mux_with_theme)?;
@@ -1170,29 +1169,45 @@ fn parses_shared_owo_toml_theme_preset_for_all_presets_and_rejects_invalid()
         parse_shared_theme_preset_toml("[theme]\npreset = 42\n"),
         Err(HostConfigError::Parse { .. })
     ));
+    assert!(matches!(
+        parse_shared_theme_preset_toml("[theme] trailing_garbage\npreset = \"nord\"\n"),
+        Err(HostConfigError::Parse { .. })
+    ));
     Ok(())
 }
 
 #[test]
 fn loads_shared_owo_toml_with_non_symlink_bounded_reads_and_mux_fallback()
 -> Result<(), Box<dyn std::error::Error>> {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let unique = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
+    let root_guard = TempDirGuard(std::env::temp_dir().join(format!(
         "owo-mux-shared-theme-test-{}-{unique}",
         std::process::id()
-    ));
-    fs::create_dir_all(&root)?;
+    )));
+    let root = &root_guard.0;
+    fs::create_dir_all(root)?;
 
     let owo_path = root.join("owo.toml");
     let mux_path = root.join("mux.toml");
 
     assert_eq!(load_shared_theme_preset_from_path(&owo_path)?, None);
-    assert_eq!(load_theme_preset_from_config_dir(&root), (None, None));
+    assert_eq!(load_theme_preset_from_config_dir(root), (None, None));
+    assert!(matches!(
+        load_theme_preset_from_config_dir(Path::new("")),
+        (None, Some(HostConfigError::Io { .. }))
+    ));
 
     fs::write(&mux_path, "[theme]\npreset = \"slate_light\"\n")?;
     assert_eq!(
-        load_theme_preset_from_config_dir(&root),
+        load_theme_preset_from_config_dir(root),
         (Some(ThemePreset::SlateLight), None)
     );
 
@@ -1205,7 +1220,7 @@ fn loads_shared_owo_toml_with_non_symlink_bounded_reads_and_mux_fallback()
         Some(ThemePreset::TokyoNight)
     );
     assert_eq!(
-        load_theme_preset_from_config_dir(&root),
+        load_theme_preset_from_config_dir(root),
         (Some(ThemePreset::TokyoNight), None)
     );
 
@@ -1218,12 +1233,12 @@ fn loads_shared_owo_toml_with_non_symlink_bounded_reads_and_mux_fallback()
         load_shared_theme_preset_from_path(&owo_path),
         Err(HostConfigError::Io { .. })
     ));
-    let (fallback_preset, fallback_err) = load_theme_preset_from_config_dir(&root);
+    let (fallback_preset, fallback_err) = load_theme_preset_from_config_dir(root);
     assert_eq!(fallback_preset, Some(ThemePreset::SlateLight));
     assert!(matches!(fallback_err, Some(HostConfigError::Io { .. })));
 
     assert!(matches!(
-        load_shared_theme_preset_from_path(&root),
+        load_shared_theme_preset_from_path(root),
         Err(HostConfigError::Io { .. })
     ));
 
@@ -1237,8 +1252,14 @@ fn loads_shared_owo_toml_with_non_symlink_bounded_reads_and_mux_fallback()
             load_shared_theme_preset_from_path(&link_path),
             Err(HostConfigError::Io { .. })
         ));
+
+        let linked_dir = root.join("linked-config-dir");
+        symlink(root, &linked_dir)?;
+        assert!(matches!(
+            load_theme_preset_from_config_dir(&linked_dir),
+            (None, Some(HostConfigError::Io { .. }))
+        ));
     }
 
-    let _ = fs::remove_dir_all(&root);
     Ok(())
 }

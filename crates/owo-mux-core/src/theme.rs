@@ -5,11 +5,7 @@ use crate::control::ControlError;
 use crate::json::{JsonValue, parse_json};
 
 /// Canonical shared OwO Line themes catalog embedded directly from `.owo-spec/themes/themes.json`.
-pub const EMBEDDED_SHARED_THEMES_JSON: &str = include_str!("../../../.owo-spec/themes/themes.json");
-
-/// Required state-token keys validated for every preset in `.owo-spec/themes/themes.json`.
-const REQUIRED_STATE_KEYS: [&str; 6] =
-    ["idle", "thinking", "working", "happy", "alert", "sleeping"];
+const EMBEDDED_SHARED_THEMES_JSON: &str = include_str!("../../../.owo-spec/themes/themes.json");
 
 /// Emergency all-zero fallback palette used only if embedded `themes.json` fails to parse (prevented by unit tests).
 const FALLBACK_EMPTY_PALETTE: ThemeColors = ThemeColors {
@@ -136,33 +132,12 @@ impl ThemePreset {
 
     /// Parses a strict canonical snake_case preset ID from `.owo-spec/themes/themes.json`.
     fn from_spec_id(id: &str) -> Option<Self> {
-        match id {
-            "owo_brass" => Some(Self::OwoBrass),
-            "midnight" => Some(Self::Midnight),
-            "nord" => Some(Self::Nord),
-            "gruvbox" => Some(Self::Gruvbox),
-            "catppuccin" => Some(Self::Catppuccin),
-            "tokyo_night" => Some(Self::TokyoNight),
-            "monochrome_dark" => Some(Self::MonochromeDark),
-            "slate_light" => Some(Self::SlateLight),
-            "monochrome_light" => Some(Self::MonochromeLight),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|preset| preset.spec_id() == id)
     }
 
     /// Stable array index into `ThemePreset::ALL` and the cached palette table.
     const fn index(self) -> usize {
-        match self {
-            Self::OwoBrass => 0,
-            Self::Midnight => 1,
-            Self::Nord => 2,
-            Self::Gruvbox => 3,
-            Self::Catppuccin => 4,
-            Self::TokyoNight => 5,
-            Self::MonochromeDark => 6,
-            Self::SlateLight => 7,
-            Self::MonochromeLight => 8,
-        }
+        self as usize
     }
 }
 
@@ -403,12 +378,6 @@ pub fn parse_shared_themes_json(
                 "preset `{id}` is missing a `colors` object in themes.json"
             )));
         };
-        let Some(states_obj) = entry_obj.get("states").and_then(JsonValue::as_object) else {
-            return Err(ControlError::ParseError(format!(
-                "preset `{id}` is missing a `states` object in themes.json"
-            )));
-        };
-        validate_preset_states(id, states_obj)?;
 
         slots[slot_idx] = Some(ThemeColors {
             bg_window: parse_required_hex_token(colors_obj, id, "bg_window")?,
@@ -453,7 +422,7 @@ pub fn load_embedded_shared_themes() -> Result<[ThemeColors; ThemePreset::ALL.le
     parse_shared_themes_json(EMBEDDED_SHARED_THEMES_JSON)
 }
 
-/// Extracts and validates one required `#RRGGBB` color token from a preset's `colors` object.
+/// Extracts and validates one strict `#RRGGBB` color token from a preset's `colors` object.
 fn parse_required_hex_token(
     colors: &BTreeMap<String, JsonValue>,
     preset_id: &str,
@@ -464,35 +433,16 @@ fn parse_required_hex_token(
             "preset `{preset_id}` is missing string token `colors.{token}` in themes.json"
         )));
     };
+    if !raw.starts_with('#') || raw.len() != 7 {
+        return Err(ControlError::ParseError(format!(
+            "preset `{preset_id}` has invalid hex color `{raw}` for `colors.{token}` (expected #RRGGBB)"
+        )));
+    }
     parse_hex_rgb_color(raw).ok_or_else(|| {
         ControlError::ParseError(format!(
-            "preset `{preset_id}` has invalid hex color `{raw}` for `colors.{token}`"
+            "preset `{preset_id}` has invalid hex color `{raw}` for `colors.{token}` (expected #RRGGBB)"
         ))
     })
-}
-
-/// Validates that all 6 canonical state colors (`idle`..`sleeping`) carry valid `#RRGGBB` `hex` fields.
-fn validate_preset_states(
-    preset_id: &str,
-    states: &BTreeMap<String, JsonValue>,
-) -> Result<(), ControlError> {
-    for key in REQUIRED_STATE_KEYS {
-        let Some(hex) = states
-            .get(key)
-            .and_then(|value| value.get("hex"))
-            .and_then(JsonValue::as_str)
-        else {
-            return Err(ControlError::ParseError(format!(
-                "preset `{preset_id}` is missing `states.{key}.hex` in themes.json"
-            )));
-        };
-        if parse_hex_rgb_color(hex).is_none() {
-            return Err(ControlError::ParseError(format!(
-                "preset `{preset_id}` has invalid hex color `{hex}` for `states.{key}.hex`"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Returns the lazily initialized palette table parsed from `EMBEDDED_SHARED_THEMES_JSON`.

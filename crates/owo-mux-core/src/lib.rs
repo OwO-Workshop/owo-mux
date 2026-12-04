@@ -196,9 +196,8 @@ pub use host_config::{
     add_remote_host_to_config_path_with_legacy, add_remote_host_to_toml, build_remote_tmux_command,
     build_ssh_control_args, build_ssh_multiplexed_command_args, default_control_socket_path,
     default_control_socket_path_checked, default_owo_config_dir, default_owo_shared_config_path,
-    is_valid_absolute_remote_dir, load_default_shared_theme_preset,
-    load_shared_theme_preset_from_path, load_theme_preset_from_config_dir,
-    mux_config_path_for_home, owo_shared_config_path_for_home, parse_shared_theme_preset_toml,
+    is_valid_absolute_remote_dir, load_shared_theme_preset_from_path,
+    load_theme_preset_from_config_dir, mux_config_path_for_home, parse_shared_theme_preset_toml,
     prepare_ssh_control_socket_dir, read_default_config_with_fallback,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
     remove_remote_host_from_toml, resolve_control_socket_path, resolve_legacy_config_path_from_env,
@@ -389,8 +388,8 @@ pub use terminal_settings::{
     terminal_palette_preset_to_json, terminal_settings_to_json_map, validate_font_family,
 };
 pub use theme::{
-    EMBEDDED_SHARED_THEMES_JSON, ThemeColors, ThemeOverrides, ThemePreset, format_hex_rgb_color,
-    load_embedded_shared_themes, parse_hex_rgb_color, parse_shared_themes_json,
+    ThemeColors, ThemeOverrides, ThemePreset, format_hex_rgb_color, load_embedded_shared_themes,
+    parse_hex_rgb_color, parse_shared_themes_json,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use tickets::SimTicketSource;
