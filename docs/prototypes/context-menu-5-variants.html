@@ -1,0 +1,1771 @@
+<!DOCTYPE html>
+<!--
+  PROTOTYPE (THROWAWAY — NOT PRODUCTION CODE)
+  Matt Pocock UI Prototype Pattern (?variant=A|B|C|D|E + floating bottom switcher)
+  Question: "Five radically different structural layouts for OwO Mux's right-hand Context Menu
+  (paired against the left-hand Agent Menu), removing the CONTEXT·Tickets header and collapse
+  button so plugin tiles start flush at the top (or side rail)."
+-->
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OwO Mux — Context Menu Prototypes (5 Variants)</title>
+<style>
+  :root {
+    --bg-window: #0B0E14;
+    --bg-panel: #11151F;
+    --bg-surface: #181E2C;
+    --bg-surface-active: #222C42;
+    --bg-surface-hover: #1D2537;
+    --border-subtle: #242D40;
+    --border-accent: #4C8DFF;
+    --accent-primary: #3B82F6;
+    --accent-hover: #2563EB;
+    --text-primary: #E6EBF5;
+    --text-secondary: #94A3B8;
+    --text-muted: #64748B;
+    --status-running: #34D399;
+    --status-attention: #FBBF24;
+    --status-error: #F87171;
+    --status-stopped: #64748B;
+    --context-warn: #FB923C;
+    --terminal-bg: #10131A;
+    --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    --font-mono: "SF Mono", Menlo, Monaco, "Cascadia Code", monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background: var(--bg-window);
+    color: var(--text-primary);
+    font-family: var(--font-ui);
+    font-size: 12px;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  /* Main 3-column OwO Mux Cockpit */
+  .cockpit {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    background: var(--bg-window);
+  }
+  .cockpit-main {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  /* LEFT: Agent Menu (faithful OwO Mux sidebar) */
+  .agent-menu {
+    width: 238px;
+    flex-shrink: 0;
+    background: var(--bg-panel);
+    border-right: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .agent-menu-top {
+    height: 36px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--border-subtle);
+    font-weight: 600;
+    font-size: 13px;
+    letter-spacing: -0.01em;
+  }
+  .agent-menu-tag {
+    font-size: 10px;
+    color: var(--text-muted);
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  .agent-menu-actions {
+    padding: 8px 10px 6px;
+    display: flex;
+    gap: 6px;
+  }
+  .btn-chip {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .btn-chip.primary {
+    background: var(--accent-primary);
+    border-color: var(--accent-primary);
+    color: #fff;
+    font-weight: 600;
+    padding: 4px 10px;
+  }
+  .sessions-bar {
+    padding: 6px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10px;
+    color: var(--text-muted);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+  }
+  .badge-attn {
+    background: var(--status-attention);
+    color: #0B0E14;
+    padding: 2px 6px;
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 700;
+  }
+  .sessions-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 4px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .folder-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .session-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 8px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    cursor: pointer;
+    transition: background 100ms, border-color 100ms;
+  }
+  .session-row:hover { background: var(--bg-surface-hover); }
+  .session-row.active {
+    background: var(--bg-surface-active);
+    border-color: var(--border-accent);
+  }
+  .session-row.attention { border-color: var(--status-attention); background: rgba(251, 191, 36, 0.06); }
+  .session-row.error { border-color: var(--status-error); background: rgba(248, 113, 113, 0.06); }
+  .buddy-box {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    flex-shrink: 0;
+    position: relative;
+  }
+  .buddy-dot {
+    position: absolute;
+    bottom: -1px;
+    right: -1px;
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    border: 1.5px solid var(--bg-panel);
+  }
+  .session-meta { flex: 1; min-width: 0; }
+  .session-name { font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; }
+  .session-sub { font-size: 10.5px; color: var(--text-muted); margin-top: 1px; }
+  .session-bolts { font-size: 11px; font-weight: 600; color: var(--border-accent); flex-shrink: 0; }
+  .agent-footer-keys {
+    padding: 6px 8px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    gap: 4px;
+    justify-content: space-between;
+  }
+  .keycap {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-muted);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    padding: 2px 5px;
+  }
+
+  /* CENTER: Ambient Bar + Terminal Canvas */
+  .center-stage {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--terminal-bg);
+  }
+  .ambient-bar {
+    height: 36px;
+    flex-shrink: 0;
+    background: linear-gradient(90deg, #0c1424 0%, #152b4f 28%, #2a597a 52%, #172742 78%, #0d1320 100%);
+    border-bottom: 1px solid var(--border-subtle);
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    padding: 0 14px;
+  }
+  .ambient-glow {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(60% 140% at 48% 35%, rgba(122, 184, 255, 0.35), transparent 70%);
+    pointer-events: none;
+  }
+  .terminal-body {
+    flex: 1;
+    min-height: 0;
+    padding: 16px 20px;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--text-primary);
+    overflow-y: auto;
+    user-select: text;
+  }
+  .term-dim { color: var(--text-secondary); }
+  .term-green { color: var(--status-running); }
+  .term-amber { color: var(--status-attention); }
+  .term-blue { color: var(--border-accent); }
+  .term-cursor {
+    display: inline-block;
+    width: 7px;
+    height: 14px;
+    background: #7AB8FF;
+    vertical-align: middle;
+    margin-left: 2px;
+    animation: blink 1.1s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0.25; } }
+
+  /* Bottom Status Bar */
+  .status-bar {
+    height: 24px;
+    flex-shrink: 0;
+    background: var(--bg-panel);
+    border-top: 1px solid var(--border-subtle);
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+  .status-bar-group { display: flex; align-items: center; gap: 10px; }
+  .stat-chip {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    padding: 1px 6px;
+    color: var(--text-secondary);
+  }
+
+  /* RIGHT: Context Menu Host */
+  .context-drawer-wrap {
+    display: flex;
+    flex-shrink: 0;
+    height: 100%;
+    min-height: 0;
+    background: var(--bg-panel);
+    position: relative;
+  }
+  .resize-edge {
+    width: 4px;
+    cursor: col-resize;
+    background: transparent;
+    border-left: 1px solid var(--border-subtle);
+    transition: background 120ms, border-color 120ms;
+    flex-shrink: 0;
+  }
+  .resize-edge:hover, .resize-edge.dragging {
+    border-left-color: var(--border-accent);
+    background: rgba(76, 141, 255, 0.16);
+  }
+  .context-drawer {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* Common Context Plugin Content Styles */
+  .plugin-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .plugin-subbar {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .plugin-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .section-label {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 2px;
+  }
+  .dot-sm {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    flex-shrink: 0;
+    display: inline-block;
+  }
+  .card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    cursor: pointer;
+    transition: background 100ms, border-color 100ms;
+  }
+  .card:hover { background: var(--bg-surface-hover); border-color: var(--border-accent); }
+  .card.accent { border-color: rgba(76, 141, 255, 0.55); }
+  .card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .card-title { font-size: 12px; font-weight: 500; color: var(--text-primary); }
+  .card-meta { font-size: 11px; color: var(--text-muted); }
+  .mini-tag {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--bg-window);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+  .mini-tag.accent { border-color: var(--accent-primary); color: var(--text-primary); background: var(--bg-surface-active); }
+  .btn-xs {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 3px 8px;
+    border-radius: 5px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .btn-xs:hover { background: var(--bg-surface-hover); border-color: var(--border-accent); color: var(--text-primary); }
+  .btn-xs.active { background: var(--bg-surface-active); border-color: var(--accent-primary); color: var(--text-primary); }
+  .filter-row {
+    display: flex;
+    gap: 4px;
+    padding: 8px 10px 0;
+    flex-wrap: nowrap;
+  }
+  .filter-chip {
+    flex: 1;
+    text-align: center;
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 4px 4px;
+    border-radius: 5px;
+    background: var(--bg-window);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .filter-chip.active {
+    background: var(--bg-surface-active);
+    border-color: var(--accent-primary);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  /* =========================================================
+     VARIANT A: Flush Top Tile Grid (Zero Header, Zero Collapse)
+     ========================================================= */
+  .va-grid-wrap {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: grid;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .va-tile {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    padding: 7px 9px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    transition: background 100ms, border-color 100ms;
+    min-width: 0;
+  }
+  .va-tile:hover { background: var(--bg-surface-hover); border-color: var(--border-accent); }
+  .va-tile.active { background: var(--bg-surface-active); border-color: var(--accent-primary); }
+  .va-tile.add-tile { background: var(--bg-window); border-style: dashed; }
+  .va-tile-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .va-tile-left { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
+  .va-tile-title { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; }
+  .va-tile-count { font-size: 11px; font-weight: 600; color: var(--text-secondary); }
+  .va-tile.active .va-tile-count { color: var(--text-primary); }
+  .va-tile-sub { font-size: 10.5px; color: var(--text-muted); white-space: nowrap; overflow: hidden; }
+
+  /* =========================================================
+     VARIANT B: Single-Row Horizontal Tile Carousel
+     ========================================================= */
+  .vb-carousel-shell {
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 8px 0 6px;
+    position: relative;
+    flex-shrink: 0;
+    background: linear-gradient(180deg, rgba(24, 30, 44, 0.5), transparent);
+  }
+  .vb-track {
+    display: flex;
+    gap: 7px;
+    overflow-x: auto;
+    scroll-behavior: smooth;
+    padding: 0 10px;
+    scrollbar-width: none;
+  }
+  .vb-track::-webkit-scrollbar { display: none; }
+  .vb-card {
+    flex: 0 0 96px;
+    height: 68px;
+    border-radius: 9px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    padding: 8px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    transition: transform 120ms, background 120ms, border-color 120ms;
+    position: relative;
+  }
+  .vb-card:hover { background: var(--bg-surface-hover); border-color: var(--border-accent); transform: translateY(-1px); }
+  .vb-card.active {
+    background: var(--bg-surface-active);
+    border-color: var(--accent-primary);
+    box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.35), 0 4px 12px rgba(0, 0, 0, 0.25);
+  }
+  .vb-card.add-tile { background: var(--bg-window); border-style: dashed; }
+  .vb-card-head { display: flex; align-items: center; justify-content: space-between; }
+  .vb-glyph {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: var(--bg-window);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+  }
+  .vb-card.active .vb-glyph { border-color: var(--accent-primary); color: #93C5FD; }
+  .vb-count { font-size: 12px; font-weight: 700; color: var(--text-secondary); }
+  .vb-card.active .vb-count { color: var(--text-primary); }
+  .vb-name { font-size: 11.5px; font-weight: 600; white-space: nowrap; overflow: hidden; }
+  .vb-nav-btn {
+    position: absolute;
+    top: 28px;
+    width: 22px;
+    height: 28px;
+    border-radius: 6px;
+    background: rgba(11, 14, 20, 0.88);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    z-index: 5;
+  }
+  .vb-nav-btn:hover { border-color: var(--border-accent); background: var(--bg-surface-active); }
+  .vb-nav-left { left: 4px; }
+  .vb-nav-right { right: 4px; }
+  .vb-dots {
+    display: flex;
+    justify-content: center;
+    gap: 5px;
+    margin-top: 6px;
+  }
+  .vb-dot {
+    width: 14px;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--border-subtle);
+    cursor: pointer;
+    transition: width 120ms, background 120ms;
+  }
+  .vb-dot.active { width: 24px; background: var(--accent-primary); }
+
+  /* =========================================================
+     VARIANT C: Far-Right Vertical Tile Rail + Full-Height Stage
+     ========================================================= */
+  .vc-layout {
+    display: flex;
+    flex-direction: row;
+    flex: 1;
+    min-height: 0;
+    height: 100%;
+  }
+  .vc-stage {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .vc-rail {
+    width: 58px;
+    flex-shrink: 0;
+    background: #0D1119;
+    border-left: 1px solid var(--border-subtle);
+    padding: 8px 6px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  .vc-rail-tile {
+    width: 46px;
+    height: 52px;
+    border-radius: 8px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    position: relative;
+    transition: background 100ms, border-color 100ms;
+  }
+  .vc-rail-tile:hover { background: var(--bg-surface-hover); border-color: var(--border-accent); }
+  .vc-rail-tile.active {
+    background: var(--bg-surface-active);
+    border-color: var(--accent-primary);
+  }
+  .vc-rail-tile.active::before {
+    content: "";
+    position: absolute;
+    left: -7px;
+    top: 10px;
+    bottom: 10px;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--accent-primary);
+  }
+  .vc-rail-glyph { font-size: 14px; line-height: 1; }
+  .vc-rail-label { font-size: 9px; color: var(--text-muted); font-weight: 600; max-width: 42px; overflow: hidden; white-space: nowrap; }
+  .vc-rail-tile.active .vc-rail-label { color: var(--text-primary); }
+  .vc-rail-count {
+    position: absolute;
+    top: 3px;
+    right: 4px;
+    font-size: 9px;
+    font-weight: 700;
+    color: var(--border-accent);
+  }
+  .vc-rail-spacer { flex: 1; }
+  .vc-rail-add {
+    width: 46px;
+    height: 36px;
+    border-radius: 8px;
+    background: var(--bg-window);
+    border: 1px dashed var(--border-subtle);
+    color: var(--text-secondary);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+  }
+  .vc-rail-add:hover { border-color: var(--border-accent); color: var(--text-primary); }
+
+  /* =========================================================
+     VARIANT D: Vertical Accordion / Split-Pin Context Stack
+     ========================================================= */
+  .vd-stack {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    height: 100%;
+    padding: 8px;
+    gap: 6px;
+    overflow: hidden;
+  }
+  .vd-section {
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    flex-shrink: 0;
+    transition: border-color 120ms;
+  }
+  .vd-section.open {
+    flex: 1;
+    min-height: 120px;
+    border-color: rgba(76, 141, 255, 0.55);
+    background: var(--bg-panel);
+  }
+  .vd-tile-bar {
+    padding: 9px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    background: var(--bg-surface);
+    flex-shrink: 0;
+  }
+  .vd-section.open .vd-tile-bar {
+    background: var(--bg-surface-active);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .vd-tile-bar:hover { background: var(--bg-surface-hover); }
+  .vd-tile-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .vd-tile-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .vd-pin-btn {
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-window);
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .vd-pin-btn.pinned {
+    border-color: var(--accent-primary);
+    color: #93C5FD;
+    background: rgba(59, 130, 246, 0.16);
+  }
+  .vd-add-row {
+    padding: 7px 10px;
+    border-radius: 7px;
+    border: 1px dashed var(--border-subtle);
+    background: var(--bg-window);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .vd-add-row:hover { border-color: var(--border-accent); color: var(--text-primary); }
+
+  /* =========================================================
+     VARIANT E: Hero Active Tile + Micro-Tile Dock
+     ========================================================= */
+  .ve-top {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+  .ve-hero {
+    background: linear-gradient(135deg, var(--bg-surface-active) 0%, #192236 100%);
+    border: 1px solid var(--accent-primary);
+    border-radius: 9px;
+    padding: 10px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ve-hero-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .ve-hero-id { display: flex; align-items: center; gap: 8px; }
+  .ve-hero-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    background: rgba(59, 130, 246, 0.18);
+    border: 1px solid rgba(76, 141, 255, 0.5);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    color: #93C5FD;
+  }
+  .ve-hero-title { font-size: 13px; font-weight: 700; }
+  .ve-hero-sub { font-size: 10.5px; color: var(--text-secondary); }
+  .ve-hero-actions { display: flex; gap: 5px; }
+  .ve-micro-dock {
+    display: flex;
+    gap: 5px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .ve-micro-dock::-webkit-scrollbar { display: none; }
+  .ve-micro {
+    flex: 1 0 auto;
+    min-width: 72px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 6px 8px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    transition: background 100ms, border-color 100ms;
+  }
+  .ve-micro:hover { background: var(--bg-surface-hover); border-color: var(--border-accent); }
+  .ve-micro.add { flex: 0 0 auto; min-width: 34px; justify-content: center; background: var(--bg-window); border-style: dashed; }
+  .ve-micro-left { display: flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 500; color: var(--text-secondary); }
+  .ve-micro-count { font-size: 10.5px; font-weight: 700; color: var(--text-muted); }
+
+  /* Add-ons Popover Overlay */
+  .addons-popover {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    width: 324px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-accent);
+    border-radius: 10px;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+    padding: 12px;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .btn-xs.danger { color: var(--status-error); border-color: rgba(248, 113, 113, 0.35); }
+  .btn-xs.danger:hover { border-color: var(--status-error); background: rgba(248, 113, 113, 0.12); }
+  .learn-link {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .learn-link:hover { color: var(--text-primary); }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: var(--bg-surface-active);
+    border: 1px solid var(--status-running);
+    color: var(--text-primary);
+    padding: 7px 14px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.5);
+    z-index: 200;
+    display: none;
+  }
+  .toast.show { display: block; }
+
+  /* =========================================================
+     MATT POCOCK PROTOTYPE FLOATING BOTTOM SWITCHER BAR
+     ========================================================= */
+  .proto-bar {
+    position: fixed;
+    bottom: 34px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 9999;
+    background: #F8FAFC;
+    color: #0F172A;
+    border: 2px solid #3B82F6;
+    border-radius: 12px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
+    padding: 6px 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    max-width: calc(100vw - 24px);
+  }
+  .proto-badge {
+    background: #1E293B;
+    color: #93C5FD;
+    font-weight: 800;
+    font-size: 9.5px;
+    letter-spacing: 0.08em;
+    padding: 3px 6px;
+    border-radius: 5px;
+    text-transform: uppercase;
+  }
+  .proto-arrow {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    border: 1px solid #CBD5E1;
+    background: #FFFFFF;
+    color: #0F172A;
+    font-weight: 700;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .proto-arrow:hover { background: #EFF6FF; border-color: #3B82F6; }
+  .proto-label {
+    font-weight: 700;
+    min-width: 215px;
+    text-align: center;
+    white-space: nowrap;
+  }
+  .proto-keys {
+    display: flex;
+    gap: 3px;
+    border-left: 1px solid #CBD5E1;
+    padding-left: 8px;
+  }
+  .proto-key {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: 1px solid #CBD5E1;
+    background: #FFFFFF;
+    color: #334155;
+    font-weight: 700;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .proto-key.active {
+    background: #2563EB;
+    border-color: #2563EB;
+    color: #FFFFFF;
+  }
+  .proto-sim {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    border-left: 1px solid #CBD5E1;
+    padding-left: 8px;
+    font-size: 11px;
+    color: #475569;
+  }
+  .proto-sim button {
+    padding: 3px 7px;
+    border-radius: 5px;
+    border: 1px solid #CBD5E1;
+    background: #FFFFFF;
+    color: #0F172A;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .proto-sim button.active { background: #0F172A; color: #FFFFFF; border-color: #0F172A; }
+  .proto-state {
+    border-left: 1px solid #CBD5E1;
+    padding-left: 8px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: #475569;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+
+<div class="cockpit">
+  <div class="cockpit-main">
+    <!-- LEFT: Real OwO Mux Agent Menu -->
+    <aside class="agent-menu">
+      <div class="agent-menu-top">
+        <span>OwO Mux</span>
+        <span class="agent-menu-tag">Agent Menu</span>
+      </div>
+      <div class="agent-menu-actions">
+        <button class="btn-chip primary">+</button>
+        <button class="btn-chip">+ mini</button>
+        <button class="btn-chip">+ local</button>
+      </div>
+      <div class="sessions-bar">
+        <span>SESSIONS (6)</span>
+        <span style="display:flex;gap:5px;align-items:center;">
+          <span class="badge-attn">1 waiting</span>
+          <span class="btn-xs" style="padding:1px 6px;font-size:10px;">History</span>
+        </span>
+      </div>
+      <div class="sessions-list">
+        <div class="folder-row"><span>▾ OwO Ecosystem</span><span class="mini-tag">4</span></div>
+        <div class="session-row active">
+          <div class="buddy-box" style="background:rgba(255,106,92,0.18);color:#FF6A5C;">🦀<span class="buddy-dot" style="background:var(--status-running);"></span></div>
+          <div class="session-meta">
+            <div class="session-name">OwO Mux</div>
+            <div class="session-sub">working · 42%</div>
+          </div>
+          <div class="session-bolts">⚡ 3</div>
+        </div>
+        <div class="session-row attention">
+          <div class="buddy-box" style="background:rgba(141,180,255,0.18);color:#8DB4FF;">🤖<span class="buddy-dot" style="background:var(--status-attention);"></span></div>
+          <div class="session-meta">
+            <div class="session-name">OwO Speak</div>
+            <div class="session-sub" style="color:var(--status-attention);">needs input · 68%</div>
+          </div>
+        </div>
+        <div class="session-row">
+          <div class="buddy-box" style="background:rgba(124,92,255,0.18);color:#A78BFA;">🐱<span class="buddy-dot" style="background:var(--status-stopped);"></span></div>
+          <div class="session-meta">
+            <div class="session-name">OwO Harness</div>
+            <div class="session-sub">idle · 15%</div>
+          </div>
+        </div>
+        <div class="session-row error">
+          <div class="buddy-box" style="background:rgba(200,168,107,0.18);color:#E3B341;">🦉<span class="buddy-dot" style="background:var(--status-error);"></span></div>
+          <div class="session-meta">
+            <div class="session-name">Fitness Frenzy</div>
+            <div class="session-sub" style="color:var(--status-error);">error · 88%</div>
+          </div>
+        </div>
+        <div class="session-row">
+          <div class="buddy-box" style="background:rgba(86,211,100,0.18);color:#56D364;">🌱<span class="buddy-dot" style="background:var(--status-running);"></span></div>
+          <div class="session-meta">
+            <div class="session-name">Lego Legacy</div>
+            <div class="session-sub">working · 31%</div>
+          </div>
+          <div class="session-bolts">⚡ 1</div>
+        </div>
+        <div class="session-row">
+          <div class="buddy-box" style="background:rgba(57,197,207,0.18);color:#39C5CF;">🦑<span class="buddy-dot" style="background:var(--status-stopped);"></span></div>
+          <div class="session-meta">
+            <div class="session-name">local #10</div>
+            <div class="session-sub">idle</div>
+          </div>
+        </div>
+      </div>
+      <div class="agent-footer-keys">
+        <span class="keycap">⌘↑↓</span><span class="keycap">⌘N</span><span class="keycap">⌘K</span><span class="keycap">⌘S</span><span class="keycap">⌘B</span><span class="keycap">⌘M</span><span class="keycap">⌘R</span>
+      </div>
+    </aside>
+
+    <!-- CENTER: Ambient Bar + Terminal -->
+    <main class="center-stage">
+      <div class="ambient-bar">
+        <div class="ambient-glow"></div>
+      </div>
+      <div class="terminal-body" id="terminal-body">
+        <div><span class="term-dim">owo-mux (main) $</span> claude</div>
+        <div>● Exploring 5 Context Menu prototypes side-by-side against the Agent Menu...</div>
+        <div class="term-dim">&nbsp;&nbsp;├─ <span class="term-green">Variant A</span>: Flush Top Tile Grid (zero header, zero collapse button)</div>
+        <div class="term-dim">&nbsp;&nbsp;├─ <span class="term-blue">Variant B</span>: Single-Row Horizontal Tile Carousel (scales to N plugins)</div>
+        <div class="term-dim">&nbsp;&nbsp;├─ <span class="term-amber">Variant C</span>: Far-Right Vertical Tile Rail + Full-Height Stage (self-collapsing)</div>
+        <div class="term-dim">&nbsp;&nbsp;├─ <span class="term-green">Variant D</span>: Stacked Accordion / Split-Pin Context Tiles (view 2 at once)</div>
+        <div class="term-dim">&nbsp;&nbsp;└─ <span class="term-blue">Variant E</span>: Hero Active Tile + Micro-Tile Dock (zero double headers)</div>
+        <br/>
+        <div class="term-dim">Tip: Use ← / → arrow keys or the bottom bar to flip variants. Toggle 3 / 4 / 6 plugins to stress-test overflow. Click "Insert" in Dictation to test inserting straight here!</div>
+        <br/>
+        <div><span class="term-dim">owo-mux (main) $</span> <span id="terminal-typed"></span><span class="term-cursor"></span></div>
+      </div>
+    </main>
+
+    <!-- RIGHT: Context Menu (5 Radically Different Variants) -->
+    <div class="context-drawer-wrap" id="context-drawer-wrap" style="width: 348px;">
+      <div class="resize-edge" id="resize-edge" title="Drag to resize · Double-click to collapse/expand"></div>
+      <aside class="context-drawer" id="context-drawer-root"></aside>
+    </div>
+  </div>
+
+  <!-- BOTTOM: Status Bar -->
+  <footer class="status-bar">
+    <div class="status-bar-group">
+      <span>ctx <b style="color:var(--status-running)">42%</b></span>
+      <span>· <span style="color:var(--border-accent)">⚡ 3</span></span>
+      <span>· 5h <b style="color:var(--status-running)">38%</b> (2h)</span>
+      <span>· 7d <b style="color:var(--context-warn)">54%</b> (4d)</span>
+      <span class="stat-chip" style="color:var(--status-running)">pace +6%</span>
+    </div>
+    <div class="status-bar-group">
+      <span class="stat-chip">CPU <b style="color:var(--status-running)">34%</b> · RAM <b style="color:var(--status-running)">44%</b> · Disk <b style="color:var(--status-running)">50%</b></span>
+    </div>
+  </footer>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<!-- MATT POCOCK FLOATING BOTTOM PROTOTYPE SWITCHER -->
+<div class="proto-bar" id="proto-bar">
+  <span class="proto-badge">Prototype</span>
+  <button class="proto-arrow" id="proto-prev" title="Previous variant (←)">←</button>
+  <span class="proto-label" id="proto-label">A · Flush Top Tile Grid</span>
+  <button class="proto-arrow" id="proto-next" title="Next variant (→)">→</button>
+  <div class="proto-keys" id="proto-keys"></div>
+  <div class="proto-sim">
+    <span>Plugins:</span>
+    <button data-preset="3">3</button>
+    <button data-preset="4" class="active">4</button>
+    <button data-preset="6">6</button>
+  </div>
+  <span class="proto-state" id="proto-state"></span>
+</div>
+
+<script>
+// ============================================================
+// IN-MEMORY PROTOTYPE STATE & SAMPLE DATA (NO PERSISTENCE)
+// ============================================================
+const VARIANTS = [
+  { key: "A", name: "Flush Top Tile Grid", desc: "Zero header, balanced 2×2 / 3-up tiles at y=0" },
+  { key: "B", name: "Horizontal Tile Carousel", desc: "Single scrollable tile row at y=0, max content height" },
+  { key: "C", name: "Vertical Tile Rail + Stage", desc: "Far-right 58px tile dock, full-height stage from y=0" },
+  { key: "D", name: "Split-Pin Accordion Stack", desc: "Expand 1 or pin 2 context plugins stacked vertically" },
+  { key: "E", name: "Hero Tile + Micro Dock", desc: "Active tile merges toolbar, inactive tiles in mini dock" },
+];
+
+const ALL_PLUGINS = [
+  { id: "tickets", title: "Tickets", short: "Tix", sub: "owo-mux", glyph: "☰", count: 3, dot: "green", kind: "built-in", shortcut: "⌘⇧T" },
+  { id: "artifacts", title: "Artifacts", short: "Art", sub: "This session", glyph: "◧", count: 4, dot: null, kind: "built-in", shortcut: "⌘⇧A" },
+  { id: "dictation", title: "Dictation", short: "Speak", sub: "OwO Speak", glyph: "◎", count: 3, dot: "green", kind: "sibling", shortcut: null },
+  { id: "git", title: "Git Diff", short: "Diff", sub: "5 files", glyph: "⎇", count: 5, dot: "blue", kind: "wasm", shortcut: null },
+  { id: "checks", title: "CI Checks", short: "CI", sub: "PR #290", glyph: "◈", count: 6, dot: "green", kind: "wasm", shortcut: null },
+];
+
+const SAMPLE_TICKETS = [
+  { id: "#291", state: "FRONTIER", color: "var(--status-running)", title: "Support custom tile order in Context Menu", meta: "needs-triage" },
+  { id: "#292", state: "ACTIVE", color: "var(--border-accent)", title: "Wire OwO Speak live dictation push stream", meta: "Step 6/13 · Implement · 2/3 sub", accent: true },
+  { id: "#287", state: "BLOCKED", color: "var(--status-attention)", title: "Notarize universal arm64 play-kit bundle", meta: "ready-for-human · 1 blocked" },
+];
+
+const SAMPLE_ARTIFACTS = [
+  { title: "Context Menu Prototypes (5 Variants)", meta: "local · latest.html", active: true },
+  { title: "Wispr Flow Formatting Blueprint", meta: "mini · owospeak-blueprint.html" },
+  { title: "GPUI 120Hz Frame Budget Trace", meta: "local · metal-trace.html" },
+  { title: "Architecture Overview", meta: "mini · arch-overview.html" },
+];
+
+const SAMPLE_DICTATIONS = [
+  { id: "d1", mode: "Dictation", title: "Ship passive local auto-detection for OwO Speak", preview: "Make sure we never show the Dictation tile if OwO Speak isn't installed.", meta: "6s · 1 seg · OwO Mux", text: "Make sure we never show the Dictation tile if OwO Speak isn't installed." },
+  { id: "m1", mode: "Meeting", title: "Architecture Sync", preview: "Me: Keep control.sock strictly 0600 and read-only.", meta: "7m 00s · 6 segs · Meet", text: "[00:04] Me: Keep control.sock strictly 0600 and read-only.\n[00:18] Others: Agreed, zero plaintext files on disk." },
+  { id: "d2", mode: "Dictation", title: "Context drawer tile exploration", preview: "Left side is the agent menu, right side is the context menu.", meta: "8s · 1 seg · Terminal", text: "Left side is the agent menu, right side is the context menu." },
+];
+
+const SAMPLE_SNIPPETS = [
+  { trigger: "ship checklist", payload: "Run check-comments, clippy, workspace tests, and smoke PNGs before merging." },
+  { trigger: "branch naming", payload: "Use cde/<issue>-<slug> in an isolated worktree." },
+];
+
+const SAMPLE_DIFFS = [
+  { file: "crates/owo-mux-core/src/context_drawer.rs", stat: "+142 -12" },
+  { file: "crates/owo-mux-app/src/panels/mod.rs", stat: "+284 -96" },
+  { file: "crates/owo-mux-app/src/panels/transcripts.rs", stat: "+54 -8" },
+  { file: "crates/owo-mux-app/src/cockpit_shell.rs", stat: "+39 -4" },
+  { file: "crates/owo-mux-core/tests/context_drawer.rs", stat: "+118 -0" },
+];
+
+const SAMPLE_CHECKS = [
+  { name: "cargo clippy --all-targets", status: "PASS", time: "14s" },
+  { name: "cargo test --workspace", status: "PASS", time: "28s" },
+  { name: "owo-mux-smoke (15 shots)", status: "PASS", time: "10s" },
+  { name: "check-comments.py (201/203)", status: "PASS", time: "1s" },
+  { name: "Zero-network & privacy gate", status: "PASS", time: "2s" },
+  { name: "GPUI #217/#219 static guards", status: "PASS", time: "1s" },
+];
+
+const state = {
+  variant: parseVariantFromUrl(),
+  pluginCountPreset: 4, // 3 (Tickets+Artifacts+Add), 4 (+Dictation), 6 (+Git+CI)
+  activePlugin: "tickets",
+  dictationFilter: "all",
+  selectedDictationId: null,
+  addonsOpen: false,
+  learnMoreAddon: null,
+  addons: [
+    { id: "speak", name: "OwO Speak", desc: "Local voice dictation, meetings & snippets", installed: true, enabled: true, busy: null, trust: "Zero-network · 0600 AF_UNIX · AES-256-GCM .owoe vault" },
+    { id: "control", name: "OwO Control", desc: "Unified settings hub & standalone owo mcp", installed: false, enabled: false, busy: null, trust: "Zero-network Zone B1 · Verified installer" },
+    { id: "hardware", name: "OwO Hardware", desc: "Desk avatar bridge & F13 session hop", installed: false, enabled: false, busy: null, trust: "Zero-network · Local USB CDC/HID" },
+    { id: "harness", name: "OwO Harness", desc: "Ticket runbook workflows & usage pace", installed: true, enabled: true, busy: null, trust: "Zone A pull-only workspace" },
+  ],
+  drawerWidth: 348,
+  railCollapsed: false, // used in Variant C
+  pinnedStack: ["tickets", "dictation"], // used in Variant D (multi-open!)
+};
+
+function runAddonAction(addonId, action) {
+  const addon = state.addons.find(a => a.id === addonId);
+  if (!addon || addon.busy) return;
+  if (action === "disable" || action === "enable") {
+    addon.enabled = (action === "enable");
+    if (addonId === "speak") {
+      state.pluginCountPreset = addon.enabled ? Math.max(4, state.pluginCountPreset) : 3;
+    }
+    showToast(`${addon.name} ${addon.enabled ? "enabled" : "disabled"}`);
+    render();
+    return;
+  }
+  addon.busy = action === "install" ? "Installing…" : "Uninstalling…";
+  render();
+  setTimeout(() => {
+    addon.busy = null;
+    if (action === "install") {
+      addon.installed = true;
+      addon.enabled = true;
+      if (addonId === "speak") state.pluginCountPreset = Math.max(4, state.pluginCountPreset);
+      showToast(`Installed ${addon.name} automatically`);
+    } else {
+      addon.installed = false;
+      addon.enabled = false;
+      if (addonId === "speak") state.pluginCountPreset = 3;
+      showToast(`Uninstalled ${addon.name}`);
+    }
+    render();
+  }, 650);
+}
+
+function parseVariantFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const v = (params.get("variant") || "A").toUpperCase();
+  return VARIANTS.some(x => x.key === v) ? v : "A";
+}
+
+function visiblePlugins() {
+  if (state.pluginCountPreset === 3) return ALL_PLUGINS.slice(0, 2);
+  if (state.pluginCountPreset === 4) return ALL_PLUGINS.slice(0, 3);
+  return ALL_PLUGINS.slice(0, 5);
+}
+
+function ensureValidActive() {
+  const plugins = visiblePlugins();
+  if (!plugins.some(p => p.id === state.activePlugin)) {
+    state.activePlugin = plugins[0].id;
+  }
+  state.pinnedStack = state.pinnedStack.filter(id => plugins.some(p => p.id === id));
+  if (state.pinnedStack.length === 0) state.pinnedStack = [plugins[0].id];
+}
+
+function setVariant(key) {
+  state.variant = key;
+  state.addonsOpen = false;
+  state.railCollapsed = false;
+  const url = new URL(window.location.href);
+  url.searchParams.set("variant", key);
+  window.history.replaceState({}, "", url.toString());
+  render();
+}
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove("show"), 2000);
+}
+
+function insertIntoTerminal(text) {
+  document.getElementById("terminal-typed").textContent = text;
+  showToast("Inserted into active terminal (pre-typed, not executed)");
+}
+
+function dotColor(dot) {
+  if (dot === "green") return "var(--status-running)";
+  if (dot === "blue") return "var(--border-accent)";
+  if (dot === "amber") return "var(--status-attention)";
+  if (dot === "red") return "var(--status-error)";
+  return "var(--text-muted)";
+}
+
+// ============================================================
+// SHARED CONTEXT PLUGIN BODY RENDERER
+// ============================================================
+function renderPluginBody(pluginId, opts = {}) {
+  const hideSubbar = !!opts.hideSubbar;
+
+  if (pluginId === "tickets") {
+    return `
+      ${hideSubbar ? "" : `
+        <div class="plugin-subbar">
+          <span style="font-weight:600;color:var(--text-primary)">owo-mux</span>
+          <div style="display:flex;gap:5px;">
+            <button class="btn-xs" onclick="showToast('Opened Kanban Board')">Board</button>
+            <button class="btn-xs" onclick="showToast('Synced GitHub Issues')">↻ Sync</button>
+          </div>
+        </div>
+      `}
+      <div class="plugin-scroll">
+        ${SAMPLE_TICKETS.map(t => `
+          <div class="section-label" style="color:${t.color}">
+            <span class="dot-sm" style="background:${t.color}"></span>${t.state} (1)
+          </div>
+          <div class="card ${t.accent ? "accent" : ""}" onclick="showToast('Opened ${t.id}')">
+            <div class="card-meta">${t.id}</div>
+            <div class="card-title">${t.title}</div>
+            <div class="card-meta" style="color:${t.color}">${t.meta}</div>
+          </div>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  if (pluginId === "artifacts") {
+    return `
+      <div class="plugin-scroll">
+        ${SAMPLE_ARTIFACTS.map(a => `
+          <div class="card ${a.active ? "accent" : ""}" onclick="showToast('Opened ${a.title}')">
+            <div class="card-top">
+              <div class="card-title">${a.title}</div>
+              <span class="mini-tag">↗</span>
+            </div>
+            <div class="card-meta">${a.meta}</div>
+          </div>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  if (pluginId === "dictation") {
+    if (state.selectedDictationId) {
+      const item = SAMPLE_DICTATIONS.find(d => d.id === state.selectedDictationId);
+      if (item) {
+        return `
+          <div class="plugin-subbar">
+            <button class="btn-xs" onclick="state.selectedDictationId=null;render();">← Back</button>
+            <div style="display:flex;gap:5px;">
+              <button class="btn-xs" onclick="showToast('Copied to clipboard')">Copy</button>
+              <button class="btn-xs active" onclick='insertIntoTerminal(${JSON.stringify(item.text)})'>Insert</button>
+            </div>
+          </div>
+          <div class="plugin-scroll">
+            <div class="card accent">
+              <div class="card-top">
+                <div class="card-title">${item.title}</div>
+                <span class="mini-tag accent">${item.mode}</span>
+              </div>
+              <div class="card-meta">${item.meta}</div>
+              <div style="margin-top:6px;font-size:12px;line-height:1.5;white-space:pre-wrap;color:var(--text-primary)">${item.text}</div>
+            </div>
+          </div>
+        `;
+      }
+    }
+
+    const filtered = SAMPLE_DICTATIONS.filter(d => {
+      if (state.dictationFilter === "dictations") return d.mode === "Dictation";
+      if (state.dictationFilter === "meetings") return d.mode === "Meeting";
+      return true;
+    });
+
+    return `
+      ${hideSubbar ? "" : `
+        <div class="plugin-subbar">
+          <span style="display:flex;align-items:center;gap:6px;color:var(--text-secondary);">
+            <span class="dot-sm" style="background:var(--status-running)"></span>Encrypted · 3 items · 2 snippets
+          </span>
+          <button class="btn-xs" onclick="showToast('Refreshed OwO Speak')">Refresh</button>
+        </div>
+      `}
+      <div class="filter-row">
+        ${[
+          ["all", "All 3"],
+          ["dictations", "Dictations 2"],
+          ["meetings", "Meetings 1"],
+          ["snippets", "Snippets 2"],
+        ].map(([k, lbl]) => `
+          <div class="filter-chip ${state.dictationFilter === k ? "active" : ""}"
+               onclick="state.dictationFilter='${k}';render();">${lbl}</div>
+        `).join("")}
+      </div>
+      <div class="plugin-scroll">
+        ${state.dictationFilter === "snippets"
+          ? SAMPLE_SNIPPETS.map(s => `
+              <div class="card">
+                <div class="card-top">
+                  <div class="card-title">“${s.trigger}”</div>
+                  <div style="display:flex;gap:4px;">
+                    <button class="btn-xs" onclick="event.stopPropagation();showToast('Copied snippet')">Copy</button>
+                    <button class="btn-xs active" onclick='event.stopPropagation();insertIntoTerminal(${JSON.stringify(s.payload)})'>Insert</button>
+                  </div>
+                </div>
+                <div class="card-meta">${s.payload}</div>
+              </div>
+            `).join("")
+          : filtered.map(d => `
+              <div class="card ${d.mode === "Meeting" ? "accent" : ""}" onclick="state.selectedDictationId='${d.id}';render();">
+                <div class="card-top">
+                  <div class="card-title">${d.title}</div>
+                  <span class="mini-tag ${d.mode === "Meeting" ? "accent" : ""}">${d.mode}</span>
+                </div>
+                <div class="card-meta" style="color:var(--text-secondary)">${d.preview}</div>
+                <div class="card-meta">${d.meta}</div>
+              </div>
+            `).join("")
+        }
+      </div>
+    `;
+  }
+
+  if (pluginId === "git") {
+    return `
+      ${hideSubbar ? "" : `
+        <div class="plugin-subbar">
+          <span style="font-weight:600;">Working Tree · 5 files</span>
+          <span class="mini-tag accent">WASM</span>
+        </div>
+      `}
+      <div class="plugin-scroll">
+        ${SAMPLE_DIFFS.map(d => `
+          <div class="card" onclick="showToast('Inspecting ${d.file}')">
+            <div class="card-top">
+              <div class="card-title" style="font-family:var(--font-mono);font-size:11px;">${d.file.split("/").pop()}</div>
+              <span class="mini-tag" style="color:var(--status-running)">${d.stat}</span>
+            </div>
+            <div class="card-meta" style="font-family:var(--font-mono);font-size:10px;">${d.file}</div>
+          </div>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  return `
+    ${hideSubbar ? "" : `
+      <div class="plugin-subbar">
+        <span style="font-weight:600;">PR #290 · 6/6 green</span>
+        <span class="mini-tag accent">WASM</span>
+      </div>
+    `}
+    <div class="plugin-scroll">
+      ${SAMPLE_CHECKS.map(c => `
+        <div class="card">
+          <div class="card-top">
+            <div class="card-title">${c.name}</div>
+            <span class="mini-tag" style="color:var(--status-running);border-color:var(--status-running)">${c.status}</span>
+          </div>
+          <div class="card-meta">Completed in ${c.time}</div>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
+// ============================================================
+// 5 RADICALLY DIFFERENT VARIANT RENDERERS
+// ============================================================
+
+// VARIANT A: Flush Top Tile Grid (zero header, zero collapse button)
+function renderVariantA(plugins) {
+  const totalSlots = plugins.length + 1;
+  const cols = totalSlots === 3 ? 3 : (totalSlots === 4 ? 2 : 3);
+  return `
+    <div class="va-grid-wrap" style="grid-template-columns: repeat(${cols}, minmax(0, 1fr));">
+      ${plugins.map(p => `
+        <div class="va-tile ${state.activePlugin === p.id ? "active" : ""}"
+             onclick="state.activePlugin='${p.id}';state.selectedDictationId=null;render();">
+          <div class="va-tile-top">
+            <div class="va-tile-left">
+              ${p.dot ? `<span class="dot-sm" style="background:${dotColor(p.dot)}"></span>` : ""}
+              <span style="color:${state.activePlugin === p.id ? "var(--border-accent)" : "var(--text-muted)"}">${p.glyph}</span>
+              <span class="va-tile-title">${p.title}</span>
+            </div>
+            <span class="va-tile-count">${p.count}</span>
+          </div>
+          <div class="va-tile-sub">${p.sub}</div>
+        </div>
+      `).join("")}
+      <div class="va-tile add-tile ${state.addonsOpen ? "active" : ""}" onclick="state.addonsOpen=!state.addonsOpen;render();">
+        <div class="va-tile-top">
+          <div class="va-tile-left">
+            <span style="color:var(--border-accent);font-weight:700">+</span>
+            <span class="va-tile-title" style="color:var(--text-secondary)">Plugins</span>
+          </div>
+        </div>
+        <div class="va-tile-sub">Add-ons</div>
+      </div>
+    </div>
+    <div class="plugin-body">${renderPluginBody(state.activePlugin)}</div>
+  `;
+}
+
+// VARIANT B: Single-Row Horizontal Tile Carousel
+function renderVariantB(plugins) {
+  return `
+    <div class="vb-carousel-shell">
+      <button class="vb-nav-btn vb-nav-left" onclick="document.getElementById('vb-track').scrollBy({left:-180,behavior:'smooth'})">‹</button>
+      <div class="vb-track" id="vb-track">
+        ${plugins.map(p => `
+          <div class="vb-card ${state.activePlugin === p.id ? "active" : ""}"
+               onclick="state.activePlugin='${p.id}';state.selectedDictationId=null;render();">
+            <div class="vb-card-head">
+              <div class="vb-glyph">${p.glyph}</div>
+              <div style="display:flex;align-items:center;gap:4px;">
+                ${p.dot ? `<span class="dot-sm" style="background:${dotColor(p.dot)}"></span>` : ""}
+                <span class="vb-count">${p.count}</span>
+              </div>
+            </div>
+            <div>
+              <div class="vb-name">${p.title}</div>
+              <div style="font-size:10px;color:var(--text-muted);white-space:nowrap;overflow:hidden;">${p.sub}</div>
+            </div>
+          </div>
+        `).join("")}
+        <div class="vb-card add-tile ${state.addonsOpen ? "active" : ""}" onclick="state.addonsOpen=!state.addonsOpen;render();">
+          <div class="vb-card-head">
+            <div class="vb-glyph" style="color:var(--border-accent);font-weight:700">+</div>
+          </div>
+          <div>
+            <div class="vb-name" style="color:var(--text-secondary)">Plugins</div>
+            <div style="font-size:10px;color:var(--text-muted)">Add-ons</div>
+          </div>
+        </div>
+      </div>
+      <button class="vb-nav-btn vb-nav-right" onclick="document.getElementById('vb-track').scrollBy({left:180,behavior:'smooth'})">›</button>
+      <div class="vb-dots">
+        ${plugins.map(p => `
+          <div class="vb-dot ${state.activePlugin === p.id ? "active" : ""}"
+               onclick="state.activePlugin='${p.id}';render();" title="${p.title}"></div>
+        `).join("")}
+      </div>
+    </div>
+    <div class="plugin-body">${renderPluginBody(state.activePlugin)}</div>
+  `;
+}
+
+// VARIANT C: Far-Right Vertical Tile Rail + Full-Height Context Stage (Self-Collapsing!)
+function renderVariantC(plugins) {
+  return `
+    <div class="vc-layout">
+      ${state.railCollapsed ? "" : `
+        <div class="vc-stage">
+          <div class="plugin-body">${renderPluginBody(state.activePlugin)}</div>
+        </div>
+      `}
+      <div class="vc-rail" title="Click active tile again to collapse/expand stage">
+        ${plugins.map(p => {
+          const isActive = !state.railCollapsed && state.activePlugin === p.id;
+          return `
+            <div class="vc-rail-tile ${isActive ? "active" : ""}"
+                 title="${p.title} (${p.sub}) — click active tile to collapse"
+                 onclick="
+                   if (!state.railCollapsed && state.activePlugin === '${p.id}') {
+                     state.railCollapsed = true;
+                   } else {
+                     state.railCollapsed = false;
+                     state.activePlugin = '${p.id}';
+                     state.selectedDictationId = null;
+                   }
+                   render();
+                 ">
+              <span class="vc-rail-count">${p.count}</span>
+              <span class="vc-rail-glyph" style="color:${isActive ? "#93C5FD" : "var(--text-secondary)"}">${p.glyph}</span>
+              <span class="vc-rail-label">${p.short}</span>
+            </div>
+          `;
+        }).join("")}
+        <div class="vc-rail-spacer"></div>
+        <div class="vc-rail-add" title="Add Plugins / OwO Add-ons" onclick="state.addonsOpen=!state.addonsOpen;render();">+</div>
+      </div>
+    </div>
+  `;
+}
+
+// VARIANT D: Stacked Accordion / Split-Pin Context Tiles (view 1 or 2 plugins at once!)
+function renderVariantD(plugins) {
+  return `
+    <div class="vd-stack">
+      ${plugins.map(p => {
+        const isOpen = state.pinnedStack.includes(p.id);
+        return `
+          <div class="vd-section ${isOpen ? "open" : ""}">
+            <div class="vd-tile-bar" onclick="
+              state.activePlugin='${p.id}';
+              state.pinnedStack=['${p.id}'];
+              render();
+            ">
+              <div class="vd-tile-left">
+                ${p.dot ? `<span class="dot-sm" style="background:${dotColor(p.dot)}"></span>` : ""}
+                <span style="color:${isOpen ? "var(--border-accent)" : "var(--text-muted)"}">${p.glyph}</span>
+                <span style="font-weight:600;color:${isOpen ? "var(--text-primary)" : "var(--text-secondary)"}">${p.title}</span>
+                <span style="font-size:10.5px;color:var(--text-muted)">${p.sub}</span>
+              </div>
+              <div class="vd-tile-right">
+                <span class="mini-tag ${isOpen ? "accent" : ""}">${p.count}</span>
+                <button class="vd-pin-btn ${isOpen && state.pinnedStack.length > 1 ? "pinned" : ""}"
+                        title="Split-pin to view alongside another plugin"
+                        onclick="
+                          event.stopPropagation();
+                          if (state.pinnedStack.includes('${p.id}')) {
+                            if (state.pinnedStack.length > 1) {
+                              state.pinnedStack = state.pinnedStack.filter(x => x !== '${p.id}');
+                            }
+                          } else {
+                            if (state.pinnedStack.length >= 2) state.pinnedStack.shift();
+                            state.pinnedStack.push('${p.id}');
+                          }
+                          render();
+                        ">${isOpen && state.pinnedStack.length > 1 ? "Pinned" : "Split"}</button>
+              </div>
+            </div>
+            ${isOpen ? `<div class="plugin-body">${renderPluginBody(p.id, { hideSubbar: true })}</div>` : ""}
+          </div>
+        `;
+      }).join("")}
+      <div class="vd-add-row" onclick="state.addonsOpen=!state.addonsOpen;render();">
+        <span>+ Plugins & OwO Add-ons</span>
+        <span style="color:var(--text-muted)">Manage</span>
+      </div>
+    </div>
+  `;
+}
+
+// VARIANT E: Hero Active Tile (merges toolbar!) + Micro-Tile Dock
+function renderVariantE(plugins) {
+  const active = plugins.find(p => p.id === state.activePlugin) || plugins[0];
+  const others = plugins.filter(p => p.id !== active.id);
+
+  let heroActions = "";
+  if (active.id === "tickets") {
+    heroActions = `
+      <button class="btn-xs" onclick="showToast('Opened Kanban Board')">Board</button>
+      <button class="btn-xs" onclick="showToast('Synced Issues')">↻ Sync</button>
+    `;
+  } else if (active.id === "dictation") {
+    heroActions = `<button class="btn-xs" onclick="showToast('Refreshed OwO Speak')">↻ Refresh</button>`;
+  } else if (active.id === "artifacts") {
+    heroActions = `<button class="btn-xs" onclick="showToast('Opened latest artifact')">Open Latest ↗</button>`;
+  } else {
+    heroActions = `<span class="mini-tag accent">WASM</span>`;
+  }
+
+  return `
+    <div class="ve-top">
+      <div class="ve-hero">
+        <div class="ve-hero-row">
+          <div class="ve-hero-id">
+            <div class="ve-hero-icon">${active.glyph}</div>
+            <div>
+              <div class="ve-hero-title" style="display:flex;align-items:center;gap:6px;">
+                <span>${active.title}</span>
+                <span class="mini-tag accent">${active.count}</span>
+              </div>
+              <div class="ve-hero-sub">${active.sub}${active.dot === "green" ? " · Live" : ""}</div>
+            </div>
+          </div>
+          <div class="ve-hero-actions">${heroActions}</div>
+        </div>
+      </div>
+      <div class="ve-micro-dock">
+        ${others.map(p => `
+          <div class="ve-micro" onclick="state.activePlugin='${p.id}';state.selectedDictationId=null;render();">
+            <div class="ve-micro-left">
+              ${p.dot ? `<span class="dot-sm" style="background:${dotColor(p.dot)}"></span>` : ""}
+              <span>${p.glyph}</span>
+              <span>${p.title}</span>
+            </div>
+            <span class="ve-micro-count">${p.count}</span>
+          </div>
+        `).join("")}
+        <div class="ve-micro add" title="Plugins & Add-ons" onclick="state.addonsOpen=!state.addonsOpen;render();">+</div>
+      </div>
+    </div>
+    <div class="plugin-body">${renderPluginBody(active.id, { hideSubbar: true })}</div>
+  `;
+}
+
+function renderAddonsPopover() {
+  if (!state.addonsOpen) return "";
+  if (state.learnMoreAddon) {
+    const a = state.addons.find(x => x.id === state.learnMoreAddon);
+    if (a) {
+      return `
+        <div class="addons-popover">
+          <div class="card-top">
+            <button class="btn-xs" onclick="state.learnMoreAddon=null;render();">← Back</button>
+            <span style="font-weight:700;font-size:12px;">${a.name}</span>
+            <button class="btn-xs" onclick="state.learnMoreAddon=null;state.addonsOpen=false;render();">×</button>
+          </div>
+          <div class="card" style="cursor:default;">
+            <div class="card-title">${a.desc}</div>
+            <div class="card-meta" style="margin-top:4px;">${a.trust}</div>
+            <div class="card-meta" style="margin-top:6px;">Installs and uninstalls automatically in the background (via owo / Homebrew — no terminal or copy-paste).</div>
+          </div>
+        </div>
+      `;
+    }
+  }
+  return `
+    <div class="addons-popover">
+      <div class="card-top">
+        <span style="font-weight:700;font-size:12px;">Plugins</span>
+        <button class="btn-xs" onclick="state.addonsOpen=false;render();">×</button>
+      </div>
+      ${state.addons.map(a => `
+        <div class="card" style="cursor:default;">
+          <div class="card-top">
+            <span class="card-title">${a.name}</span>
+            <div style="display:flex;gap:4px;align-items:center;">
+              ${a.busy
+                ? `<span class="mini-tag accent">${a.busy}</span>`
+                : (!a.installed
+                    ? `<button class="btn-xs active" onclick="runAddonAction('${a.id}','install')">Install</button>`
+                    : `
+                      <button class="btn-xs" onclick="runAddonAction('${a.id}','${a.enabled ? "disable" : "enable"}')">${a.enabled ? "Disable" : "Enable"}</button>
+                      <button class="btn-xs danger" onclick="runAddonAction('${a.id}','uninstall')">Uninstall</button>
+                    `)
+              }
+            </div>
+          </div>
+          <div class="card-top">
+            <span class="card-meta">${a.desc}</span>
+            <button class="learn-link" onclick="state.learnMoreAddon='${a.id}';render();">Learn more</button>
+          </div>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
+// ============================================================
+// MAIN RENDER & SWITCHER WIRING
+// ============================================================
+function render() {
+  ensureValidActive();
+  const plugins = visiblePlugins();
+  const wrap = document.getElementById("context-drawer-wrap");
+  const root = document.getElementById("context-drawer-root");
+
+  if (state.variant === "C" && state.railCollapsed) {
+    wrap.style.width = "62px";
+  } else {
+    wrap.style.width = state.drawerWidth + "px";
+  }
+
+  let html = "";
+  if (state.variant === "A") html = renderVariantA(plugins);
+  else if (state.variant === "B") html = renderVariantB(plugins);
+  else if (state.variant === "C") html = renderVariantC(plugins);
+  else if (state.variant === "D") html = renderVariantD(plugins);
+  else if (state.variant === "E") html = renderVariantE(plugins);
+
+  root.innerHTML = html + renderAddonsPopover();
+
+  // Update floating prototype switcher
+  const meta = VARIANTS.find(v => v.key === state.variant);
+  document.getElementById("proto-label").textContent = `${meta.key} · ${meta.name}`;
+  document.getElementById("proto-keys").innerHTML = VARIANTS.map(v => `
+    <button class="proto-key ${v.key === state.variant ? "active" : ""}"
+            title="${v.key}: ${v.name} — ${v.desc}"
+            onclick="setVariant('${v.key}')">${v.key}</button>
+  `).join("");
+
+  document.querySelectorAll(".proto-sim button").forEach(btn => {
+    btn.classList.toggle("active", Number(btn.dataset.preset) === state.pluginCountPreset);
+  });
+
+  const extraState = state.variant === "D"
+    ? `open=[${state.pinnedStack.join("+")}]`
+    : (state.variant === "C" && state.railCollapsed ? "collapsed" : `active=${state.activePlugin}`);
+  document.getElementById("proto-state").textContent = `${extraState} · tiles=${plugins.length + 1}`;
+}
+
+function stepVariant(delta) {
+  const idx = VARIANTS.findIndex(v => v.key === state.variant);
+  const next = VARIANTS[(idx + delta + VARIANTS.length) % VARIANTS.length];
+  setVariant(next.key);
+}
+
+document.getElementById("proto-prev").addEventListener("click", () => stepVariant(-1));
+document.getElementById("proto-next").addEventListener("click", () => stepVariant(1));
+document.querySelectorAll(".proto-sim button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    state.pluginCountPreset = Number(btn.dataset.preset);
+    render();
+  });
+});
+
+window.addEventListener("keydown", (e) => {
+  const tag = (document.activeElement && document.activeElement.tagName) || "";
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
+  if (e.key === "ArrowLeft") { e.preventDefault(); stepVariant(-1); }
+  if (e.key === "ArrowRight") { e.preventDefault(); stepVariant(1); }
+});
+
+// Interactive resize edge (double-click collapses in Variant C or resets width)
+const resizeEdge = document.getElementById("resize-edge");
+let dragging = false;
+resizeEdge.addEventListener("mousedown", () => { dragging = true; resizeEdge.classList.add("dragging"); });
+window.addEventListener("mousemove", (e) => {
+  if (!dragging) return;
+  const w = Math.max(260, Math.min(520, window.innerWidth - e.clientX));
+  state.drawerWidth = Math.round(w);
+  state.railCollapsed = false;
+  render();
+});
+window.addEventListener("mouseup", () => { dragging = false; resizeEdge.classList.remove("dragging"); });
+resizeEdge.addEventListener("dblclick", () => {
+  if (state.variant === "C") {
+    state.railCollapsed = !state.railCollapsed;
+  } else {
+    state.drawerWidth = state.drawerWidth === 348 ? 440 : 348;
+  }
+  render();
+});
+
+render();
+</script>
+</body>
+</html>
