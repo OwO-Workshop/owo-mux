@@ -10,11 +10,10 @@ use gpui::{
 };
 use owo_mux_core::{
     AmbientPreset, AppSettings, BuddyIconId, BuddyPose, BuddyStateController, CockpitRuntime,
-    CoreError, CustomAmbientSpec, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TMUX_SESSION_NAME,
-    DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode, HostConfigError, HostConnectionStatus,
-    HostId, IconPackId, KeyModifiers, LocalBuddyPack, MAX_TERMINAL_FONT_SIZE_PX,
-    MAX_TOAST_AUTO_DISMISS_SECS, MIN_TERMINAL_FONT_SIZE_PX, MIN_TOAST_AUTO_DISMISS_SECS,
-    NotificationSettings, PanelSlot, RemoteHostConfig, SessionBackend, StatusBarSettings,
+    CoreError, CustomAmbientSpec, DEFAULT_TMUX_SESSION_NAME, DEFAULT_TOAST_AUTO_DISMISS_SECS,
+    DefaultSidebarMode, HostConfigError, HostConnectionStatus, HostId, IconPackId, KeyModifiers,
+    LocalBuddyPack, MAX_TOAST_AUTO_DISMISS_SECS, MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings,
+    PanelSlot, RemoteHostConfig, SessionBackend, SettingsTab, StatusBarSettings,
     StatusBarSettingsUpdate, TYPING_FRAME_DURATION_MS, TerminalBackend, TerminalSettings,
     ThemeColors, ThemePreset, ToastKind, format_hex_rgb_color, frame_index_for_icon_at,
     parse_hex_rgb_color, resolve_toast_accent_color,
@@ -26,17 +25,18 @@ use crate::macos_window;
 use crate::panels::{
     build_ambient_frame_image, resolve_icon_sprite_source, simple_tooltip_builder,
 };
+use crate::settings_terminal_tab::TerminalTabState;
 
-/// Default width in logical pixels of the native macOS Settings window (520 px fits 8 preview sprites and 4 wrapping theme swatches per row cleanly).
-pub const SETTINGS_WINDOW_WIDTH_PX: f32 = 520.0;
-/// Default height in logical pixels of the native macOS Settings window (480 px opens comfortably with vertical scrolling across all preference sections).
-pub const SETTINGS_WINDOW_HEIGHT_PX: f32 = 480.0;
-/// Maximum number of animated character sprites shown per Icon Pack preview strip (8 matches `StandardBuddy::ALL` on a single 464 px card row).
+/// Default width in logical pixels of the native macOS Settings window (580 px gives all 5 tabs, live terminal preview, and controls comfortable breathing room).
+pub const SETTINGS_WINDOW_WIDTH_PX: f32 = 580.0;
+/// Default height in logical pixels of the native macOS Settings window (600 px fits the pinned Terminal preview plus scrollable cards comfortably).
+pub const SETTINGS_WINDOW_HEIGHT_PX: f32 = 600.0;
+/// Maximum number of animated character sprites shown per Icon Pack preview strip (8 matches `StandardBuddy::ALL` on a single card row).
 pub const SETTINGS_PREVIEW_MAX_ICONS: usize = 8;
 /// Logical width and height in pixels of each animated Buddy preview sprite (28 px keeps 8 sprites plus an overflow badge on one row with comfortable gaps).
 pub const SETTINGS_PREVIEW_SPRITE_PX: f32 = 28.0;
-/// Logical width in pixels of each wrapping Theme preset swatch card inside the 520 px Settings window (116 px fits 4 cards per row cleanly with 8 px gaps inside the 488 px inner body).
-const SETTINGS_THEME_CARD_WIDTH_PX: f32 = 116.0;
+/// Logical width in pixels of each wrapping Theme preset swatch card inside the 580 px Settings window (128 px fits 4 cards per row cleanly with 8 px gaps inside the 548 px inner body).
+const SETTINGS_THEME_CARD_WIDTH_PX: f32 = 128.0;
 /// Logical height in pixels of each Theme preset miniature preview swatch (28 px gives clear 16:9-like window proportions inside 116 px cards).
 const SETTINGS_THEME_SWATCH_HEIGHT_PX: f32 = 28.0;
 /// Logical width in pixels of the miniature sidebar bar inside each Theme preset preview swatch (14 px matches ~18% sidebar-to-window ratio).
@@ -106,10 +106,10 @@ const SETTINGS_TOGGLE_TRACK_WIDTH_PX: f32 = 38.0;
 const SETTINGS_TOGGLE_TRACK_HEIGHT_PX: f32 = 20.0;
 /// Diameter in logical pixels of the circular knob inside the toggle switch (14 px leaves a 3 px inset inside the 20 px track).
 const SETTINGS_TOGGLE_KNOB_PX: f32 = 14.0;
-/// Width in logical pixels of the terminal font-size readout box inside the Settings `INTERFACE` row (`46 px` holds `28 px` cleanly without layout jitter).
-const SETTINGS_FONT_SIZE_READOUT_WIDTH_PX: f32 = 46.0;
-/// Width and height in logical pixels of the compact `-` / `+` font-size stepper buttons.
-const SETTINGS_STEPPER_BUTTON_SIZE_PX: f32 = 22.0;
+/// Width in logical pixels of numeric stepper readout boxes inside Settings (`46 px` holds `28 px` or `146%` cleanly without layout jitter).
+pub(crate) const SETTINGS_FONT_SIZE_READOUT_WIDTH_PX: f32 = 46.0;
+/// Width and height in logical pixels of the compact `-` / `+` stepper buttons.
+pub(crate) const SETTINGS_STEPPER_BUTTON_SIZE_PX: f32 = 22.0;
 /// Animation tick interval for live Settings character strip previews (matches 8 FPS `TYPING_FRAME_DURATION_MS`).
 const SETTINGS_ANIMATION_INTERVAL: Duration = Duration::from_millis(TYPING_FRAME_DURATION_MS);
 /// Maximum character count accepted per inline Add Remote Host text input field so form fields stay bounded.
@@ -118,8 +118,8 @@ const MAX_HOST_FORM_FIELD_CHARS: usize = 256;
 const MAX_TOAST_HEX_INPUT_CHARS: usize = 7;
 /// Size in logical pixels of each rounded-square toast accent color swatch in Settings.
 const SETTINGS_TOAST_SWATCH_PX: f32 = 16.0;
-/// Logical width in pixels of the inline `#RRGGBB` hex input box per toast category.
-const SETTINGS_TOAST_HEX_INPUT_WIDTH_PX: f32 = 84.0;
+/// Logical width in pixels of inline `#RRGGBB` hex input boxes across Settings.
+pub(crate) const SETTINGS_TOAST_HEX_INPUT_WIDTH_PX: f32 = 84.0;
 /// Logical height in pixels of the inline visual Ambient preview banner inside Settings' `AMBIENT BAR` card.
 pub const SETTINGS_AMBIENT_PREVIEW_HEIGHT_PX: f32 = 42.0;
 /// Representative animation phase in milliseconds rendered in Settings' static Ambient preview banner so motion features are clearly visible.
@@ -459,6 +459,32 @@ pub fn resolve_settings_window_key(key: &str, modifiers: KeyModifiers) -> Settin
         SettingsWindowKeyAction::Close
     } else {
         SettingsWindowKeyAction::Ignore
+    }
+}
+
+/// Resolves macOS `Cmd+1`..`Cmd+5` tab-switching shortcuts inside the focused Settings window.
+pub fn resolve_settings_tab_shortcut(key: &str, modifiers: KeyModifiers) -> Option<SettingsTab> {
+    if !modifiers.platform || modifiers.control || modifiers.alt || modifiers.shift {
+        return None;
+    }
+    match key {
+        "1" => Some(SettingsTab::Appearance),
+        "2" => Some(SettingsTab::Terminal),
+        "3" => Some(SettingsTab::Workspace),
+        "4" => Some(SettingsTab::Alerts),
+        "5" => Some(SettingsTab::Hosts),
+        _ => None,
+    }
+}
+
+/// Returns the stable GPUI element identifier for a top-level segmented tab button in `SettingsWindow`.
+pub const fn settings_tab_button_id(tab: SettingsTab) -> &'static str {
+    match tab {
+        SettingsTab::Appearance => "settings-tab-appearance",
+        SettingsTab::Terminal => "settings-tab-terminal",
+        SettingsTab::Workspace => "settings-tab-workspace",
+        SettingsTab::Alerts => "settings-tab-alerts",
+        SettingsTab::Hosts => "settings-tab-hosts",
     }
 }
 
@@ -823,7 +849,7 @@ where
     Ok((settings.theme_preset, theme_colors))
 }
 
-/// Builds centered `520×480` native macOS `WindowOptions` for the single-instance Settings window.
+/// Builds centered `580×600` native macOS `WindowOptions` for the single-instance Settings window.
 pub(crate) fn settings_window_options(cx: &App) -> WindowOptions {
     let bounds = Bounds::centered(
         None,
@@ -858,45 +884,7 @@ pub(crate) fn open_or_focus_settings_window(
     settings_window_id: &Rc<Cell<Option<u32>>>,
     cx: &mut App,
 ) {
-    if let Some(handle) = slot.get() {
-        let activated = handle.update(cx, |view, window, _cx| {
-            if let Some(id) = macos_window::cg_window_id_from_window(window) {
-                view.own_window_id = Some(id);
-                view.settings_window_id.set(Some(id));
-            }
-            view.focus_handle.focus(window);
-            window.activate_window();
-            window.refresh();
-        });
-        if activated.is_ok() {
-            cx.spawn(async move |cx| {
-                let _ = cx.update(|cx| cx.activate(true));
-            })
-            .detach();
-            return;
-        }
-        slot.set(None);
-        settings_window_id.set(None);
-    }
-
-    let cockpit_entity = cockpit.clone();
-    let shared_window_id = Rc::clone(settings_window_id);
-    let options = settings_window_options(cx);
-    match cx.open_window(options, move |window, cx| {
-        cx.new(|cx| SettingsWindow::new(cockpit_entity, shared_window_id, window, cx))
-    }) {
-        Ok(handle) => {
-            slot.set(Some(handle));
-            cx.spawn(async move |cx| {
-                let _ = cx.update(|cx| cx.activate(true));
-            })
-            .detach();
-        }
-        Err(err) => {
-            settings_window_id.set(None);
-            eprintln!("owo-mux failed to open Settings window: {err}");
-        }
-    }
+    SettingsWindow::open_for_tab(cockpit, slot, settings_window_id, None, cx);
 }
 
 /// Closes the Settings window if one is currently open (called when the main cockpit window closes or via `ctl ui settings close`).
@@ -917,13 +905,15 @@ pub(crate) fn close_settings_window_if_open(
 /// Dedicated native macOS GPUI Settings window synchronized live with `CockpitShell`.
 pub struct SettingsWindow {
     /// Weak handle to the main `CockpitShell` entity so Settings never prevents cockpit teardown.
-    cockpit: WeakEntity<CockpitShell>,
+    pub(crate) cockpit: WeakEntity<CockpitShell>,
     /// Shared cell publishing this Settings window's live macOS `CGWindowID` to `CockpitShell`.
     settings_window_id: Rc<Cell<Option<u32>>>,
     /// Last `CGWindowID` captured for this window instance so `Drop` only clears its own ID.
     own_window_id: Option<u32>,
-    /// Focus handle keeping `Esc` and `Cmd+W` key handling active inside the Settings window.
-    focus_handle: FocusHandle,
+    /// Focus handle keeping `Esc`, `Cmd+W`, tab shortcuts, and inline text editors active inside Settings.
+    pub(crate) focus_handle: FocusHandle,
+    /// Currently active top-level Settings navigation tab.
+    active_tab: SettingsTab,
     /// Lazy built-in BGRA8 `RenderImage` cache backing live animated Icon Pack preview strips.
     sprites: BuddySpriteAtlas,
     /// Last rendered `SettingsSnapshot` used to skip unfocused repaints during streaming PTY updates.
@@ -936,14 +926,16 @@ pub struct SettingsWindow {
     _cockpit_subscription: Subscription,
     /// Subscription pausing/resuming the preview animation timer on window focus changes.
     _activation_subscription: Subscription,
-    /// Lightweight 8 FPS animation task active only while the Settings window is focused.
+    /// Lightweight 8 FPS animation task active only while focused on the `Appearance` tab.
     animation_task: Option<Task<()>>,
     /// Active inline Add Remote Host form state when the user opens the Hosts add panel.
-    add_host_form: Option<AddRemoteHostFormState>,
+    pub(crate) add_host_form: Option<AddRemoteHostFormState>,
     /// Inline validation or persistence error shown beneath the Hosts list/form.
     host_action_error: Option<String>,
     /// Active inline `#RRGGBB` hex color editor for one toast category, if focused.
-    toast_color_editor: Option<ToastColorHexEditor>,
+    pub(crate) toast_color_editor: Option<ToastColorHexEditor>,
+    /// Terminal tab local UI state (installed font cache, inline font/color editors, Ghostty import banner).
+    pub(crate) terminal_tab: TerminalTabState,
     /// Transient hovered ambient preset pill inside Settings driving live top-bar and inline preview.
     hovered_ambient_preview: Option<SettingsAmbientPreviewSelection>,
     /// Cached BGRA8 `RenderImage` for Settings' inline Ambient preview banner.
@@ -959,10 +951,88 @@ impl Drop for SettingsWindow {
 }
 
 impl SettingsWindow {
-    /// Creates a new `SettingsWindow` bound live to `cockpit`, records its macOS `CGWindowID`, and focuses its root keyboard handler.
+    /// Opens or focuses the single-instance Settings window, optionally switching directly to `tab`.
+    pub fn open_for_tab(
+        cockpit: &Entity<CockpitShell>,
+        slot: &Rc<Cell<Option<WindowHandle<SettingsWindow>>>>,
+        settings_window_id: &Rc<Cell<Option<u32>>>,
+        tab: Option<SettingsTab>,
+        cx: &mut App,
+    ) {
+        if let Some(handle) = slot.get() {
+            let activated = handle.update(cx, |view, window, cx| {
+                if let Some(id) = macos_window::cg_window_id_from_window(window) {
+                    view.own_window_id = Some(id);
+                    view.settings_window_id.set(Some(id));
+                }
+                if let Some(target_tab) = tab {
+                    view.set_active_tab(target_tab, cx);
+                }
+                view.focus_handle.focus(window);
+                window.activate_window();
+                window.refresh();
+            });
+            if activated.is_ok() {
+                cx.spawn(async move |cx| {
+                    let _ = cx.update(|cx| cx.activate(true));
+                })
+                .detach();
+                return;
+            }
+            slot.set(None);
+            settings_window_id.set(None);
+        }
+
+        let cockpit_entity = cockpit.clone();
+        let shared_window_id = Rc::clone(settings_window_id);
+        let initial_tab = tab.unwrap_or(SettingsTab::Appearance);
+        let options = settings_window_options(cx);
+        match cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                SettingsWindow::new_on_tab(
+                    cockpit_entity,
+                    shared_window_id,
+                    initial_tab,
+                    window,
+                    cx,
+                )
+            })
+        }) {
+            Ok(handle) => {
+                slot.set(Some(handle));
+                cx.spawn(async move |cx| {
+                    let _ = cx.update(|cx| cx.activate(true));
+                })
+                .detach();
+            }
+            Err(err) => {
+                settings_window_id.set(None);
+                eprintln!("owo-mux failed to open Settings window: {err}");
+            }
+        }
+    }
+
+    /// Creates a new `SettingsWindow` on the default `Appearance` tab bound live to `cockpit`.
     pub fn new(
         cockpit: Entity<CockpitShell>,
         settings_window_id: Rc<Cell<Option<u32>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_on_tab(
+            cockpit,
+            settings_window_id,
+            SettingsTab::Appearance,
+            window,
+            cx,
+        )
+    }
+
+    /// Creates a new `SettingsWindow` opened directly on `initial_tab`, records its macOS `CGWindowID`, and focuses its root keyboard handler.
+    pub fn new_on_tab(
+        cockpit: Entity<CockpitShell>,
+        settings_window_id: Rc<Cell<Option<u32>>>,
+        initial_tab: SettingsTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1005,6 +1075,7 @@ impl SettingsWindow {
             settings_window_id,
             own_window_id,
             focus_handle,
+            active_tab: initial_tab,
             sprites: BuddySpriteAtlas::new(),
             last_snapshot: initial_snapshot,
             window_is_active,
@@ -1015,6 +1086,7 @@ impl SettingsWindow {
             add_host_form: None,
             host_action_error: None,
             toast_color_editor: None,
+            terminal_tab: TerminalTabState::default(),
             hovered_ambient_preview: None,
             ambient_preview_cache: SettingsAmbientPreviewCache::new(),
         };
@@ -1022,9 +1094,35 @@ impl SettingsWindow {
         view
     }
 
-    /// Starts or stops the 8 FPS preview animation timer based on window focus state.
+    /// Returns the currently active top-level Settings navigation tab.
+    pub const fn active_tab(&self) -> SettingsTab {
+        self.active_tab
+    }
+
+    /// Switches the active Settings tab programmatically, clearing transient inline editors and hover previews.
+    pub fn set_active_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            return;
+        }
+        if self.active_tab == SettingsTab::Appearance {
+            self.clear_ambient_preview_on_cockpit(cx);
+        }
+        self.clear_all_inline_editors();
+        self.active_tab = tab;
+        self.sync_animation_task(cx);
+        cx.notify();
+    }
+
+    /// Closes every active inline text editor across all Settings tabs so keyboard focus stays unambiguous.
+    pub(crate) fn clear_all_inline_editors(&mut self) {
+        self.toast_color_editor = None;
+        self.add_host_form = None;
+        self.terminal_tab.clear_editors();
+    }
+
+    /// Starts or stops the 8 FPS Buddy preview animation timer based on window focus and active tab.
     fn sync_animation_task(&mut self, cx: &mut Context<Self>) {
-        if !self.window_is_active {
+        if !self.window_is_active || self.active_tab != SettingsTab::Appearance {
             self.animation_task = None;
             return;
         }
@@ -1037,7 +1135,7 @@ impl SettingsWindow {
                     .timer(SETTINGS_ANIMATION_INTERVAL)
                     .await;
                 let keep_running = this.update(cx, |view, cx| {
-                    if !view.window_is_active {
+                    if !view.window_is_active || view.active_tab != SettingsTab::Appearance {
                         view.animation_task = None;
                         return false;
                     }
@@ -1080,6 +1178,10 @@ impl SettingsWindow {
             cx.stop_propagation();
             self.clear_ambient_preview_on_cockpit(cx);
             window.remove_window();
+            return;
+        }
+
+        if self.handle_terminal_tab_key_down(event, modifiers, key, cx) {
             return;
         }
 
@@ -1228,6 +1330,12 @@ impl SettingsWindow {
                     return;
                 }
             }
+            return;
+        }
+
+        if let Some(tab) = resolve_settings_tab_shortcut(key, modifiers) {
+            cx.stop_propagation();
+            self.set_active_tab(tab, cx);
             return;
         }
 
@@ -2158,12 +2266,6 @@ impl SettingsWindow {
                             .child(sidebar_mode_buttons),
                     )
                     .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
-                    .child(render_terminal_font_size_row(
-                        snapshot.terminal_font_size_px,
-                        colors,
-                        cx,
-                    ))
-                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
                     .child(render_notification_toggle_row(
                         "settings-toggle-confirm-close-session",
                         "Confirm before closing a Session",
@@ -3034,7 +3136,7 @@ impl SettingsWindow {
                                                 MouseButton::Left,
                                                 cx.listener(move |view, _, window, cx| {
                                                     cx.stop_propagation();
-                                                    view.add_host_form = None;
+                                                    view.clear_all_inline_editors();
                                                     view.toast_color_editor = Some(
                                                         ToastColorHexEditor::new(
                                                             kind,
@@ -3670,7 +3772,7 @@ impl SettingsWindow {
                                     if view.add_host_form.is_some() {
                                         view.add_host_form = None;
                                     } else {
-                                        view.toast_color_editor = None;
+                                        view.clear_all_inline_editors();
                                         view.add_host_form = Some(AddRemoteHostFormState::new());
                                         view.focus_handle.focus(window);
                                     }
@@ -3756,6 +3858,7 @@ impl SettingsWindow {
                                     cx.listener(move |view, _, window, cx| {
                                         cx.stop_propagation();
                                         view.toast_color_editor = None;
+                                        view.terminal_tab.clear_editors();
                                         if let Some(active_form) = view.add_host_form.as_mut() {
                                             active_form.set_active_field(field);
                                         }
@@ -3885,169 +3988,87 @@ impl SettingsWindow {
 
         section
     }
-}
 
-/// Renders the compact Terminal Font Size stepper (`-` / `{size} px` / `+` / `Reset`) inside Settings `INTERFACE`.
-fn render_terminal_font_size_row(
-    font_size_px: u8,
-    colors: ThemeColors,
-    cx: &mut Context<SettingsWindow>,
-) -> impl IntoElement {
-    let can_decrease = font_size_px > MIN_TERMINAL_FONT_SIZE_PX;
-    let can_increase = font_size_px < MAX_TERMINAL_FONT_SIZE_PX;
-    let can_reset = font_size_px != DEFAULT_TERMINAL_FONT_SIZE_PX;
+    /// Renders the fixed top 5-tab segmented bar (`Appearance | Terminal | Workspace | Alerts & Power | Agents & Hosts`).
+    fn render_tab_bar(&self, colors: ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut strip = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .p_0p5()
+            .gap_0p5()
+            .rounded_md()
+            .bg(rgb(colors.bg_window))
+            .border_1()
+            .border_color(rgb(colors.border_subtle));
 
-    let stepper = div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .p_0p5()
-                .gap_0p5()
-                .rounded_md()
-                .bg(rgb(colors.bg_window))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .child(
-                    div()
-                        .id("settings-terminal-font-decrease")
-                        .size(px(SETTINGS_STEPPER_BUTTON_SIZE_PX))
-                        .rounded_sm()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if can_decrease {
-                            rgb(colors.text_primary)
-                        } else {
-                            rgb(colors.text_muted)
+        for tab in SettingsTab::ALL {
+            let is_active = self.active_tab == tab;
+            strip = strip.child(
+                div()
+                    .id(settings_tab_button_id(tab))
+                    .flex_auto()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .whitespace_nowrap()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if is_active {
+                        rgb(colors.border_accent)
+                    } else {
+                        rgb(colors.bg_window)
+                    })
+                    .bg(if is_active {
+                        rgb(colors.bg_surface_active)
+                    } else {
+                        rgb(colors.bg_window)
+                    })
+                    .when(!is_active, |el| {
+                        el.hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .text_color(rgb(colors.text_primary))
                         })
-                        .when(can_decrease, |el| {
-                            el.cursor_pointer()
-                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                                .tooltip(simple_tooltip_builder("Zoom Out Terminal (⌘−)", colors))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|view, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(cockpit) = view.cockpit.upgrade() {
-                                            cockpit.update(cx, |shell, cx| {
-                                                shell.zoom_out_terminal_font(None, cx);
-                                            });
-                                        }
-                                    }),
-                                )
-                        })
-                        .child("−"),
-                )
-                .child(
-                    div()
-                        .w(px(SETTINGS_FONT_SIZE_READOUT_WIDTH_PX))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.text_primary))
-                        .child(format!("{font_size_px} px")),
-                )
-                .child(
-                    div()
-                        .id("settings-terminal-font-increase")
-                        .size(px(SETTINGS_STEPPER_BUTTON_SIZE_PX))
-                        .rounded_sm()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if can_increase {
-                            rgb(colors.text_primary)
-                        } else {
-                            rgb(colors.text_muted)
-                        })
-                        .when(can_increase, |el| {
-                            el.cursor_pointer()
-                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                                .tooltip(simple_tooltip_builder("Zoom In Terminal (⌘+)", colors))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|view, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(cockpit) = view.cockpit.upgrade() {
-                                            cockpit.update(cx, |shell, cx| {
-                                                shell.zoom_in_terminal_font(None, cx);
-                                            });
-                                        }
-                                    }),
-                                )
-                        })
-                        .child("+"),
-                ),
-        )
-        .child(
-            div()
-                .id("settings-terminal-font-reset")
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .border_1()
-                .border_color(if can_reset {
-                    rgb(colors.border_accent)
-                } else {
-                    rgb(colors.border_subtle)
-                })
-                .bg(rgb(colors.bg_window))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if can_reset {
-                    rgb(colors.text_primary)
-                } else {
-                    rgb(colors.text_muted)
-                })
-                .when(can_reset, |el| {
-                    el.cursor_pointer()
-                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                        .tooltip(simple_tooltip_builder(
-                            "Reset Terminal Font Size (⌘0)",
-                            colors,
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|view, _, _window, cx| {
-                                cx.stop_propagation();
-                                if let Some(cockpit) = view.cockpit.upgrade() {
-                                    cockpit.update(cx, |shell, cx| {
-                                        shell.reset_terminal_font_size(None, cx);
-                                    });
-                                }
-                            }),
-                        )
-                })
-                .child("Reset"),
-        );
+                    })
+                    .text_xs()
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_active {
+                        rgb(colors.text_primary)
+                    } else {
+                        rgb(colors.text_secondary)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            view.set_active_tab(tab, cx);
+                        }),
+                    )
+                    .child(tab.label()),
+            );
+        }
 
-    div()
-        .w_full()
-        .min_w_0()
-        .px_3()
-        .py_2p5()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(settings_row_label_column(
-            "Terminal Font Size",
-            "Scale terminal text with ⌘+, ⌘−, and ⌘0",
-            colors.text_primary,
-            colors,
-        ))
-        .child(stepper)
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(colors.border_subtle))
+            .bg(rgb(colors.bg_panel))
+            .child(strip)
+    }
 }
 
 impl Render for SettingsWindow {
@@ -4061,11 +4082,14 @@ impl Render for SettingsWindow {
         let Some(cockpit) = self.cockpit.upgrade() else {
             return div().size_full().into_any_element();
         };
+        if self.active_tab == SettingsTab::Terminal {
+            self.ensure_installed_fonts_loaded(window);
+        }
         let snapshot = cockpit.read(cx).settings_snapshot();
         self.last_snapshot = snapshot.clone();
         let colors = snapshot.theme_colors;
         let now_ms = self.elapsed_ms();
-        let (ambient_preview_label, ambient_preview_active, ambient_preview_frame) = {
+        let ambient_preview = if self.active_tab == SettingsTab::Appearance {
             let display = resolve_settings_ambient_preview_display(
                 snapshot.ambient_preset,
                 snapshot.custom_ambient_id.as_deref(),
@@ -4081,16 +4105,70 @@ impl Render for SettingsWindow {
             let frame = self
                 .ambient_preview_cache
                 .resolve_frame(display.effective_preset, custom_spec);
-            (label, is_previewing, frame)
+            if frame.is_some() {
+                self.ambient_preview_cache.mark_presented();
+            }
+            Some((label, is_previewing, frame))
+        } else {
+            None
         };
-        if ambient_preview_frame.is_some() {
-            self.ambient_preview_cache.mark_presented();
-        }
         for retired in self.ambient_preview_cache.drain_droppable() {
             cx.drop_image(retired, Some(window));
         }
         for evicted in self.sprites.drain_droppable_custom_images() {
             cx.drop_image(evicted, Some(window));
+        }
+
+        let active_tab = self.active_tab;
+        let mut body = div()
+            .id(SharedString::from(format!(
+                "owo-mux-settings-body-{}",
+                active_tab.slug()
+            )))
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_4();
+
+        match active_tab {
+            SettingsTab::Appearance => {
+                body = body
+                    .child(self.render_theme_section(&snapshot, cx))
+                    .child(self.render_icon_pack_section(&snapshot, now_ms, cx));
+                if let Some((label, is_previewing, frame)) = ambient_preview {
+                    body = body.child(self.render_ambient_bar_section(
+                        &snapshot,
+                        &label,
+                        is_previewing,
+                        frame,
+                        cx,
+                    ));
+                }
+            }
+            SettingsTab::Terminal => {
+                body = body.child(self.render_terminal_tab_cards(&snapshot, cx));
+            }
+            SettingsTab::Workspace => {
+                body = body
+                    .child(self.render_interface_section(&snapshot, cx))
+                    .child(self.render_status_bar_section(&snapshot, cx))
+                    .child(self.render_addons_and_bridges_section(&snapshot, cx));
+            }
+            SettingsTab::Alerts => {
+                body = body
+                    .child(self.render_notifications_section(&snapshot, cx))
+                    .child(self.render_keep_alive_section(&snapshot, cx));
+            }
+            SettingsTab::Hosts => {
+                body = body
+                    .child(self.render_agents_section(&snapshot, cx))
+                    .child(self.render_hosts_section(&snapshot, cx));
+            }
         }
 
         div()
@@ -4103,35 +4181,11 @@ impl Render for SettingsWindow {
             .flex_col()
             .bg(rgb(colors.bg_window))
             .text_color(rgb(colors.text_primary))
-            .child(
-                div()
-                    .id("owo-mux-settings-body")
-                    .flex_1()
-                    .w_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(self.render_icon_pack_section(&snapshot, now_ms, cx))
-                    .child(self.render_theme_section(&snapshot, cx))
-                    .child(self.render_interface_section(&snapshot, cx))
-                    .child(self.render_status_bar_section(&snapshot, cx))
-                    .child(self.render_addons_and_bridges_section(&snapshot, cx))
-                    .child(self.render_notifications_section(&snapshot, cx))
-                    .child(self.render_ambient_bar_section(
-                        &snapshot,
-                        &ambient_preview_label,
-                        ambient_preview_active,
-                        ambient_preview_frame,
-                        cx,
-                    ))
-                    .child(self.render_agents_section(&snapshot, cx))
-                    .child(self.render_keep_alive_section(&snapshot, cx))
-                    .child(self.render_hosts_section(&snapshot, cx)),
-            )
+            .child(self.render_tab_bar(colors, cx))
+            .when(active_tab == SettingsTab::Terminal, |el| {
+                el.child(self.render_terminal_tab_pinned_header(&snapshot, cx))
+            })
+            .child(body)
             .child(
                 div()
                     .flex_shrink_0()
@@ -4149,14 +4203,14 @@ impl Render for SettingsWindow {
                     .text_xs()
                     .text_color(rgb(colors.text_muted))
                     .child("Saved automatically")
-                    .child("Esc or ⌘W to close"),
+                    .child("⌘1–5 switch tabs · Esc or ⌘W to close"),
             )
             .into_any_element()
     }
 }
 
 /// Renders a bounded Settings surface card container that prevents child text or controls from overflowing card borders.
-fn settings_card(colors: ThemeColors) -> gpui::Div {
+pub(crate) fn settings_card(colors: ThemeColors) -> gpui::Div {
     div()
         .w_full()
         .min_w_0()
@@ -4170,7 +4224,7 @@ fn settings_card(colors: ThemeColors) -> gpui::Div {
 }
 
 /// Renders a wrapping left-hand title and subtitle column (`flex_1().min_w_0()`) inside a horizontal Settings row.
-fn settings_row_label_column(
+pub(crate) fn settings_row_label_column(
     title: &'static str,
     subtitle: &'static str,
     title_color: u32,
@@ -4197,7 +4251,7 @@ fn settings_row_label_column(
 }
 
 /// Renders a consistent horizontal toggle row inside Settings cards (`RULE-027`).
-fn render_notification_toggle_row(
+pub(crate) fn render_notification_toggle_row(
     id: &'static str,
     title: &'static str,
     subtitle: &'static str,
@@ -4322,7 +4376,7 @@ fn render_toggle_switch(
 }
 
 /// Renders a consistent uppercase muted section heading inside the Settings window (`RULE-027`).
-fn section_heading(title: &'static str, colors: ThemeColors) -> impl IntoElement {
+pub(crate) fn section_heading(title: &'static str, colors: ThemeColors) -> impl IntoElement {
     div()
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
