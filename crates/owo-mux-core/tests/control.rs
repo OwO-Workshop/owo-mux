@@ -3660,6 +3660,58 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
     assert!(bad_ambient_msg.contains("aquarium"));
     assert!(bad_ambient_msg.contains("space"));
     assert!(bad_ambient_msg.contains("assembly_line"));
+    assert!(bad_ambient_msg.contains("corridor_crawl"));
+    assert!(bad_ambient_msg.contains("torchlit_dungeon"));
+
+    let mut dungeon_args = BTreeMap::new();
+    dungeon_args.insert(
+        "ambient_preset".into(),
+        JsonValue::String("torchlit-dungeon".into()),
+    );
+    let dungeon_updated = extract_tool_payload(&call_tool(
+        &mut server,
+        1141,
+        "update_settings",
+        JsonValue::Object(dungeon_args),
+    )?)?;
+    assert_eq!(
+        dungeon_updated
+            .get("ambient_preset")
+            .and_then(JsonValue::as_str),
+        Some("torchlit_dungeon")
+    );
+    let dungeon_ambients = extract_tool_payload(&call_tool(
+        &mut server,
+        1142,
+        "list_ambients",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    let has_torchlit = dungeon_ambients
+        .get("built_in")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|item| {
+                item.get("id").and_then(JsonValue::as_str) == Some("torchlit_dungeon")
+                    && item.get("label").and_then(JsonValue::as_str) == Some("Torchlit Dungeon")
+                    && item.get("active").and_then(JsonValue::as_bool) == Some(true)
+            })
+        });
+    assert!(
+        has_torchlit,
+        "list_ambients should expose active Torchlit Dungeon built-in preset"
+    );
+
+    let mut restore_assembly_args = BTreeMap::new();
+    restore_assembly_args.insert(
+        "ambient_preset".into(),
+        JsonValue::String("assembly_line".into()),
+    );
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        1143,
+        "update_settings",
+        JsonValue::Object(restore_assembly_args),
+    )?)?;
 
     let unchanged_ambient = extract_tool_payload(&call_tool(
         &mut server,

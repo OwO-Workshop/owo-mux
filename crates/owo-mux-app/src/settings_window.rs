@@ -519,6 +519,7 @@ pub const fn settings_ambient_preset_button_id(preset: AmbientPreset) -> &'stati
         AmbientPreset::Space => "settings-ambient-preset-space",
         AmbientPreset::AssemblyLine => "settings-ambient-preset-assembly-line",
         AmbientPreset::CorridorCrawl => "settings-ambient-preset-corridor-crawl",
+        AmbientPreset::TorchlitDungeon => "settings-ambient-preset-torchlit-dungeon",
     }
 }
 

@@ -392,6 +392,10 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
         settings_ambient_preset_button_id(AmbientPreset::CorridorCrawl),
         "settings-ambient-preset-corridor-crawl"
     );
+    assert_eq!(
+        settings_ambient_preset_button_id(AmbientPreset::TorchlitDungeon),
+        "settings-ambient-preset-torchlit-dungeon"
+    );
 
     let hidden_aquarium = SettingsSnapshot {
         icon_pack: IconPackId::OwOStandard,

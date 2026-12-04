@@ -1065,6 +1065,7 @@ const fn ambient_preset_row_id(preset: AmbientPreset) -> &'static str {
         AmbientPreset::Space => "ambient-popover-preset-space",
         AmbientPreset::AssemblyLine => "ambient-popover-preset-assembly-line",
         AmbientPreset::CorridorCrawl => "ambient-popover-preset-corridor-crawl",
+        AmbientPreset::TorchlitDungeon => "ambient-popover-preset-torchlit-dungeon",
     }
 }
 
@@ -1644,6 +1645,8 @@ mod tests {
         assert_eq!(host.preset(), AmbientPreset::LiquidPlasma);
         host.set_preset(host.preset().prev());
         assert_eq!(host.preset(), AmbientPreset::AuroraDrift);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::TorchlitDungeon);
         host.set_preset(host.preset().prev());
         assert_eq!(host.preset(), AmbientPreset::CorridorCrawl);
         host.set_preset(host.preset().prev());

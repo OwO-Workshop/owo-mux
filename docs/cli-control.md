@@ -458,7 +458,7 @@ owo-mux ctl settings set \
   [--terminal-json <json>] \
   [--reset-terminal] \
   [--ambient-visible <true|false>] \
-  [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|custom_id>] \
+  [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|corridor_crawl|torchlit_dungeon|custom_id>] \
   [--dangerously-skip-permissions <true|false>] \
   [--confirm-close-session <true|false>] \
   [--keep-alive <true|false>] \

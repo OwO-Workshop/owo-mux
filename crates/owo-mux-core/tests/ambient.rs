@@ -59,6 +59,7 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
             AmbientPreset::Space,
             AmbientPreset::AssemblyLine,
             AmbientPreset::CorridorCrawl,
+            AmbientPreset::TorchlitDungeon,
         ]
     );
 
@@ -96,6 +97,12 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
             "corridor_crawl",
             "Corridor Crawl",
         ),
+        (
+            AmbientPreset::TorchlitDungeon,
+            8u32,
+            "torchlit_dungeon",
+            "Torchlit Dungeon",
+        ),
     ];
 
     for (index, &(preset, id, slug, label)) in expected.iter().enumerate() {
@@ -111,7 +118,7 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
         assert_eq!(preset.prev(), prev_expected);
     }
 
-    assert_eq!(AmbientPreset::from_id(8), None);
+    assert_eq!(AmbientPreset::from_id(9), None);
     assert_eq!(AmbientPreset::from_id(u32::MAX), None);
     assert_eq!(AmbientPreset::from_slug("unknown"), None);
     assert_eq!(AmbientPreset::from_slug(""), None);
@@ -137,8 +144,10 @@ fn ambient_state_defaults_hidden_and_tracks_visibility_preset_and_animation_gati
     assert_eq!(state.next_preset(), AmbientPreset::Space);
     assert_eq!(state.next_preset(), AmbientPreset::AssemblyLine);
     assert_eq!(state.next_preset(), AmbientPreset::CorridorCrawl);
+    assert_eq!(state.next_preset(), AmbientPreset::TorchlitDungeon);
     assert_eq!(state.next_preset(), AmbientPreset::AuroraDrift);
 
+    assert_eq!(state.prev_preset(), AmbientPreset::TorchlitDungeon);
     assert_eq!(state.prev_preset(), AmbientPreset::CorridorCrawl);
     assert_eq!(state.prev_preset(), AmbientPreset::AssemblyLine);
     assert_eq!(state.prev_preset(), AmbientPreset::Space);
@@ -215,7 +224,7 @@ fn fast_sin_matches_std_sin_within_tolerance_across_wide_range() {
 }
 
 #[test]
-fn ambient_shader_renders_distinct_smooth_calm_frames_for_all_eight_presets() -> TestResult {
+fn ambient_shader_renders_distinct_smooth_calm_frames_for_all_nine_presets() -> TestResult {
     assert!((20..=30).contains(&AMBIENT_TARGET_FPS));
     assert_eq!(AMBIENT_FRAME_INTERVAL_MS, 1_000 / AMBIENT_TARGET_FPS);
 
@@ -614,6 +623,166 @@ fn corridor_crawl_renders_deterministic_varied_raycast_frames_without_panics_acr
             );
             let center_px =
                 render_ambient_pixel(AmbientPreset::CorridorCrawl, w / 2, h / 2, w, h, phase_ms);
+            let off = ((h / 2) * w + (w / 2)) * 4;
+            assert_eq!(&buf[off..off + 4], &center_px);
+            assert_eq!(center_px[3], 255);
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn torchlit_dungeon_renders_deterministic_firelight_archway_and_flickering_torches() -> TestResult {
+    let width = AMBIENT_FRAME_WIDTH;
+    let height = AMBIENT_FRAME_HEIGHT;
+    let expected_bytes = width * height * 4;
+
+    let mut frame_zero = vec![0u8; expected_bytes];
+    let mut frame_zero_repeat = vec![0u8; expected_bytes];
+    let mut frame_wrap = vec![0u8; expected_bytes];
+    let mut frame_350 = vec![0u8; expected_bytes];
+
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::TorchlitDungeon,
+            width,
+            height,
+            0,
+            &mut frame_zero
+        ),
+        Some(expected_bytes)
+    );
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::TorchlitDungeon,
+            width,
+            height,
+            0,
+            &mut frame_zero_repeat
+        ),
+        Some(expected_bytes)
+    );
+    assert_eq!(
+        frame_zero, frame_zero_repeat,
+        "TorchlitDungeon must render deterministically for identical phase_ms"
+    );
+
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::TorchlitDungeon,
+            width,
+            height,
+            24_000,
+            &mut frame_wrap
+        ),
+        Some(expected_bytes)
+    );
+    assert_eq!(
+        frame_zero, frame_wrap,
+        "TorchlitDungeon must wrap seamlessly at its 24_000 ms flicker period"
+    );
+
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::TorchlitDungeon,
+            width,
+            height,
+            350,
+            &mut frame_350
+        ),
+        Some(expected_bytes)
+    );
+    assert_ne!(
+        frame_zero, frame_350,
+        "TorchlitDungeon flickering flames and embers must animate between t=0 and t=350ms"
+    );
+
+    let zone_stats = |buf: &[u8], x0: usize, x1: usize, y0: usize, y1: usize| -> (f64, f64, f64) {
+        let mut r_sum = 0.0;
+        let mut g_sum = 0.0;
+        let mut b_sum = 0.0;
+        let mut count = 0.0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let off = (y * width + x) * 4;
+                r_sum += f64::from(buf[off]);
+                g_sum += f64::from(buf[off + 1]);
+                b_sum += f64::from(buf[off + 2]);
+                count += 1.0;
+            }
+        }
+        (r_sum / count, g_sum / count, b_sum / count)
+    };
+
+    let (lt_r, lt_g, lt_b) = zone_stats(&frame_zero, 41, 49, 4, 11);
+    let (rt_r, rt_g, rt_b) = zone_stats(&frame_zero, 111, 119, 4, 11);
+    let (edge_r, edge_g, edge_b) = zone_stats(&frame_zero, 0, 8, 2, 14);
+    let (arch_r, arch_g, arch_b) = zone_stats(&frame_zero, 76, 84, 6, 13);
+
+    assert!(
+        lt_r > 130.0 && lt_r > lt_g && lt_g > lt_b,
+        "left torch zone should glow with warm amber firelight (rgb=({lt_r:.1},{lt_g:.1},{lt_b:.1}))"
+    );
+    assert!(
+        rt_r > 130.0 && rt_r > rt_g && rt_g > rt_b,
+        "right torch zone should glow with warm amber firelight (rgb=({rt_r:.1},{rt_g:.1},{rt_b:.1}))"
+    );
+    assert!(
+        (lt_r + lt_g + lt_b) > (edge_r + edge_g + edge_b) * 2.5,
+        "outer stone edges should sit in deep cool shadow relative to torchlight (edge=({edge_r:.1},{edge_g:.1},{edge_b:.1}))"
+    );
+    assert!(
+        (lt_r + lt_g + lt_b) > (arch_r + arch_g + arch_b) * 2.5,
+        "recessed central archway doorway should be deeply shadowed (arch=({arch_r:.1},{arch_g:.1},{arch_b:.1}))"
+    );
+
+    let mut unique_pixels = std::collections::HashSet::new();
+    let mut min_luma = u16::MAX;
+    let mut max_luma = 0u16;
+    for pixel in frame_zero.as_chunks::<4>().0 {
+        assert_eq!(pixel[3], 255);
+        unique_pixels.insert(*pixel);
+        let luma = u16::from(pixel[0]) + u16::from(pixel[1]) + u16::from(pixel[2]);
+        min_luma = min_luma.min(luma);
+        max_luma = max_luma.max(luma);
+    }
+    assert!(
+        unique_pixels.len() > 64,
+        "TorchlitDungeon should have rich masonry and firelight color depth, got {} unique colors",
+        unique_pixels.len()
+    );
+    assert!(
+        max_luma.saturating_sub(min_luma) > 180,
+        "TorchlitDungeon should span deep dungeon shadows and hot flame cores (min={min_luma}, max={max_luma})"
+    );
+
+    let edge_dims = [
+        (1, 1),
+        (2, 2),
+        (4, 32),
+        (32, 32),
+        (160, 18),
+        (MAX_AMBIENT_WIDTH, 1),
+        (MAX_AMBIENT_WIDTH, MAX_AMBIENT_HEIGHT),
+    ];
+    let wrap_phases = [0u64, 350, 3_599_999, 3_600_000, u64::MAX - 17, u64::MAX];
+    for &(w, h) in &edge_dims {
+        let bytes = w * h * 4;
+        let mut buf = vec![0u8; bytes];
+        for &phase_ms in &wrap_phases {
+            assert_eq!(
+                render_ambient_frame(AmbientPreset::TorchlitDungeon, w, h, phase_ms, &mut buf),
+                Some(bytes)
+            );
+            let center_px = render_ambient_pixel(
+                AmbientPreset::TorchlitDungeon,
+                w / 2,
+                h / 2,
+                w,
+                h,
+                phase_ms,
+            );
             let off = ((h / 2) * w + (w / 2)) * 4;
             assert_eq!(&buf[off..off + 4], &center_px);
             assert_eq!(center_px[3], 255);
