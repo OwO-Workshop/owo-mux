@@ -56,7 +56,7 @@ fn make_custom_rgba(width: u32, height: u32, seed: u8) -> Vec<u8> {
     rgba
 }
 
-/// Warms all 8 `StandardBuddy::ALL` x 4 `BuddyPose::ALL` on a fresh `BuddySpriteAtlas`.
+/// Warms all 16 `StandardBuddy::ALL` x 4 `BuddyPose::ALL` on a fresh `BuddySpriteAtlas`.
 fn warm_full_atlas() -> Result<(f64, usize), Box<dyn Error>> {
     let mut atlas = BuddySpriteAtlas::new();
     let mut total_frames = 0usize;
@@ -74,7 +74,7 @@ fn warm_full_atlas() -> Result<(f64, usize), Box<dyn Error>> {
     Ok((elapsed_ms, total_frames))
 }
 
-/// Slices and R↔B swizzles all 8 `StandardBuddy::ALL` x 4 `BuddyPose::ALL` x 8 frames from `owo-buddies-sheet.png`.
+/// Slices and R↔B swizzles all 16 `StandardBuddy::ALL` x 4 `BuddyPose::ALL` x 8 frames from `owo-buddies-sheet.png`.
 fn bench_owo_standard_pack() -> Result<(f64, usize), Box<dyn Error>> {
     let mut total_frames = 0usize;
     let start = Instant::now();
@@ -136,7 +136,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let warm_median_ms = percentile_f64(&warm_samples_ms, P50);
     println!(
         "{:<34} first_cold={:>7.2} ms  median_rebuild={:>7.2} ms  ({pose_count} poses, {frame_count} frames, {:.1} us/frame)",
-        "atlas_warm_8x4_owo_standard",
+        "atlas_warm_16x4_owo_standard",
         first_cold_ms,
         warm_median_ms,
         (warm_median_ms * US_PER_MS) / (frame_count.max(1) as f64),
@@ -152,7 +152,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let standard_median_ms = percentile_f64(&standard_samples_ms, P50);
     println!(
         "{:<34} median_all={:>7.2} ms  ({standard_frame_count} frames, {:.1} us/frame)",
-        "owo_standard_pack_8x4x8",
+        "owo_standard_pack_16x4x8",
         standard_median_ms,
         (standard_median_ms * US_PER_MS) / (standard_frame_count.max(1) as f64),
     );

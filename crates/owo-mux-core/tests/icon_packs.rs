@@ -68,7 +68,7 @@ fn icon_pack_registry_covers_both_packs_unique_dense_indices_and_wire_id_round_t
     );
 
     assert_eq!(STANDARD_BUDDY_FRAME_COUNT, 8);
-    assert_eq!(StandardBuddy::ALL.len(), 8);
+    assert_eq!(StandardBuddy::ALL.len(), 16);
     let expected_standard = [
         (
             StandardBuddy::Pincer,
@@ -83,12 +83,25 @@ fn icon_pack_registry_covers_both_packs_unique_dense_indices_and_wire_id_round_t
         (StandardBuddy::Hex, "hex", "Hex", [0x39, 0xC5, 0xCF]),
         (StandardBuddy::Spark, "spark", "Spark", [0xE3, 0xB3, 0x41]),
         (StandardBuddy::Wisp, "wisp", "Wisp", [0x94, 0x94, 0x94]),
+        (StandardBuddy::Hoot, "hoot", "Hoot", [0xC8, 0xA8, 0x6B]),
+        (StandardBuddy::Squid, "squid", "Squid", [0x39, 0xC5, 0xCF]),
+        (
+            StandardBuddy::Sprout,
+            "sprout",
+            "Sprout",
+            [0x56, 0xD3, 0x64],
+        ),
+        (StandardBuddy::Byte, "byte", "Byte", [0xFF, 0x6A, 0x5C]),
+        (StandardBuddy::Moth, "moth", "Moth", [0x7C, 0x5C, 0xFF]),
+        (StandardBuddy::Bolt, "bolt", "Bolt", [0xE3, 0xB3, 0x41]),
+        (StandardBuddy::Shell, "shell", "Shell", [0x8D, 0xB4, 0xFF]),
+        (StandardBuddy::Cloud, "cloud", "Cloud", [0x94, 0x94, 0x94]),
     ];
     for (idx, (buddy, slug, label, rgb)) in expected_standard.iter().enumerate() {
         assert_eq!(StandardBuddy::ALL[idx], *buddy);
         assert_eq!(buddy.index(), idx);
         assert_eq!(StandardBuddy::from_sequence(idx), *buddy);
-        assert_eq!(StandardBuddy::from_sequence(idx + 8), *buddy);
+        assert_eq!(StandardBuddy::from_sequence(idx + 16), *buddy);
         assert_eq!(buddy.slug(), *slug);
         assert_eq!(buddy.label(), *label);
         assert_eq!(buddy.signature_rgb(), *rgb);
@@ -166,6 +179,14 @@ fn resolve_default_icon_uses_slot_index_and_session_context_seam() {
     );
     assert_eq!(
         IconPackId::OwOStandard.resolve_default_icon(8, &ctx),
+        BuddyIconId::OwOStandard(StandardBuddy::Hoot)
+    );
+    assert_eq!(
+        IconPackId::OwOStandard.resolve_default_icon(15, &ctx),
+        BuddyIconId::OwOStandard(StandardBuddy::Cloud)
+    );
+    assert_eq!(
+        IconPackId::OwOStandard.resolve_default_icon(16, &ctx),
         BuddyIconId::OwOStandard(StandardBuddy::Pincer)
     );
     assert_eq!(
@@ -533,6 +554,39 @@ fn mcp_set_buddy_sprite_supports_cross_pack_icon_validates_conflicts_and_preserv
         .ok_or("expected tools/list response")?;
     assert!(tools_line.contains("\"icon\""));
     assert!(tools_line.contains("owo_standard"));
+    for buddy in StandardBuddy::ALL {
+        assert!(
+            tools_line.contains(buddy.slug()),
+            "tools/list schema must document OwO Standard slug {}",
+            buddy.slug()
+        );
+        let wire_icon = BuddyIconId::OwOStandard(buddy).wire_id();
+        let mut icon_args = BTreeMap::new();
+        icon_args.insert("session_id".into(), JsonValue::Integer(1));
+        icon_args.insert("icon".into(), JsonValue::String(wire_icon));
+        let icon_cmd =
+            ControlCommand::from_tool_call("set_buddy_sprite", &JsonValue::Object(icon_args))?;
+        assert_eq!(
+            icon_cmd,
+            ControlCommand::SetBuddySprite {
+                session_id: s1,
+                sprite: BuddySpriteCommand::Icon(BuddyIconId::OwOStandard(buddy)),
+            }
+        );
+
+        let mut species_args = BTreeMap::new();
+        species_args.insert("session_id".into(), JsonValue::Integer(1));
+        species_args.insert("species".into(), JsonValue::String(buddy.slug().into()));
+        let species_cmd =
+            ControlCommand::from_tool_call("set_buddy_sprite", &JsonValue::Object(species_args))?;
+        assert_eq!(
+            species_cmd,
+            ControlCommand::SetBuddySprite {
+                session_id: s1,
+                sprite: BuddySpriteCommand::Species(buddy),
+            }
+        );
+    }
 
     apply_buddy_sprite_command(&controller, &mut buddies, s1, BuddySpriteCommand::Clear)?;
     assert!(!buddies.has_sprite_override(s1));

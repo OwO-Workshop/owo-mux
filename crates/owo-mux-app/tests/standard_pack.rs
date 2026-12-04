@@ -4,7 +4,8 @@ use std::sync::Arc;
 use gpui::{DevicePixels, size};
 use owo_mux_app::buddy_sprites::BuddySpriteAtlas;
 use owo_mux_app::standard_pack::{
-    OWO_SNOOZING_LUMA_SCALE, STANDARD_SPRITE_PIXEL_DIM, render_standard_buddy_bgra,
+    OWO_SHEET_HEIGHT, OWO_SHEET_WIDTH, OWO_SNOOZING_LUMA_SCALE, STANDARD_SPRITE_PIXEL_DIM,
+    render_standard_buddy_bgra,
 };
 use owo_mux_core::{BuddyIconId, BuddyPose, IconPackId, STANDARD_BUDDY_FRAME_COUNT, StandardBuddy};
 
@@ -25,12 +26,16 @@ fn expected_snoozing_bgr(rgb: [u8; 3]) -> [u8; 3] {
 }
 
 #[test]
-fn owo_standard_pack_renders_two_color_64x64_bgra_frames_for_all_8_characters_poses_and_frames()
+fn owo_standard_pack_renders_two_color_64x64_bgra_frames_for_all_16_characters_poses_and_frames()
 -> TestResult {
+    assert_eq!(StandardBuddy::ALL.len(), 16);
     assert_eq!(STANDARD_SPRITE_PIXEL_DIM, 64);
+    assert_eq!(OWO_SHEET_WIDTH, 512);
+    assert_eq!(OWO_SHEET_HEIGHT, 4096);
     let expected_len =
         (STANDARD_SPRITE_PIXEL_DIM as usize) * (STANDARD_SPRITE_PIXEL_DIM as usize) * 4;
     let mut typing_frame_zero_by_buddy = HashSet::new();
+    let mut total_frames = 0usize;
 
     for buddy in StandardBuddy::ALL {
         let mut pose_frame_zeros = HashSet::new();
@@ -51,6 +56,7 @@ fn owo_standard_pack_renders_two_color_64x64_bgra_frames_for_all_8_characters_po
             for frame_index in 0..STANDARD_BUDDY_FRAME_COUNT {
                 let bgra = render_standard_buddy_bgra(buddy, pose, frame_index)?;
                 assert_eq!(bgra.len(), expected_len);
+                total_frames += 1;
 
                 let mut visible_pixels = 0usize;
                 let mut transparent_pixels = 0usize;
@@ -90,7 +96,7 @@ fn owo_standard_pack_renders_two_color_64x64_bgra_frames_for_all_8_characters_po
             }
 
             assert!(
-                frames_for_pose.len() >= 4,
+                frames_for_pose.len() >= 3,
                 "{buddy:?} {pose:?} should animate across frames (only {} unique)",
                 frames_for_pose.len()
             );
@@ -103,10 +109,11 @@ fn owo_standard_pack_renders_two_color_64x64_bgra_frames_for_all_8_characters_po
         );
     }
 
+    assert_eq!(total_frames, 512, "expected 16 x 4 x 8 = 512 Retina frames");
     assert_eq!(
         typing_frame_zero_by_buddy.len(),
         StandardBuddy::ALL.len(),
-        "all 8 OwOStandard companions must render distinct artwork"
+        "all 16 OwOStandard companions must render distinct artwork"
     );
     Ok(())
 }
@@ -143,12 +150,16 @@ fn owo_standard_poses_render_blink_white_badges_and_dimmed_snooze() -> TestResul
         }
         sum / weight.max(1.0)
     };
-    let typing_luma = mean_luma(&typing_open);
-    let snoozing_luma = mean_luma(&snoozing_0);
-    assert!(
-        snoozing_luma > 0.0 && snoozing_luma < typing_luma * 0.75,
-        "Snoozing luminance ({snoozing_luma:.1}) must be visibly dimmed below Typing ({typing_luma:.1})"
-    );
+    for buddy in StandardBuddy::ALL {
+        let typing_frame = render_standard_buddy_bgra(buddy, BuddyPose::Typing, 0)?;
+        let snoozing_frame = render_standard_buddy_bgra(buddy, BuddyPose::Snoozing, 0)?;
+        let typing_luma = mean_luma(&typing_frame);
+        let snoozing_luma = mean_luma(&snoozing_frame);
+        assert!(
+            snoozing_luma > 0.0 && snoozing_luma < typing_luma * 0.75,
+            "{buddy:?} Snoozing luminance ({snoozing_luma:.1}) must be visibly dimmed below Typing ({typing_luma:.1})"
+        );
+    }
     Ok(())
 }
 

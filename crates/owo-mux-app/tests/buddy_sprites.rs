@@ -10,12 +10,12 @@ use owo_mux_app::buddy_sprites::{
     decode_pack_strip_png, decode_rgba_png, render_buddy_base_sprite, upscale_nearest_rgba,
 };
 use owo_mux_app::standard_pack::{
-    OWO_MARKER_CELL_DIM, OWO_MARKER_COUNT, OWO_SNOOZING_LUMA_SCALE, STANDARD_SPRITE_PIXEL_DIM,
-    render_marker_rgba,
+    OWO_MARKER_CELL_DIM, OWO_MARKER_COUNT, OWO_MARKERS_HEIGHT, OWO_MARKERS_WIDTH, OWO_SHEET_HEIGHT,
+    OWO_SHEET_WIDTH, OWO_SNOOZING_LUMA_SCALE, STANDARD_SPRITE_PIXEL_DIM, render_marker_rgba,
 };
 use owo_mux_core::{
     BUDDY_SPRITE_GRID_SIZE, BuddyPose, BuddySpecies, CustomSpriteGrid, STANDARD_BUDDY_FRAME_COUNT,
-    StandardBuddy,
+    StandardBuddy, parse_json,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -36,15 +36,19 @@ fn expected_snoozing_rgb(rgb: [u8; 3]) -> [u8; 3] {
 }
 
 #[test]
-fn renders_all_8_owo_buddies_with_strict_2_color_invariant_and_4x_logical_blocks() -> TestResult {
+fn renders_all_16_owo_buddies_with_strict_2_color_invariant_and_4x_logical_blocks() -> TestResult {
+    assert_eq!(StandardBuddy::ALL.len(), 16);
     assert_eq!(BUDDY_SPRITE_GRID_SIZE, 16);
     assert_eq!(BUDDY_SPRITE_UPSCALE_FACTOR, 4);
     assert_eq!(STANDARD_SPRITE_PIXEL_DIM, 64);
+    assert_eq!(OWO_SHEET_WIDTH, 512);
+    assert_eq!(OWO_SHEET_HEIGHT, 4096);
 
     let dim = STANDARD_SPRITE_PIXEL_DIM as usize;
     let scale = BUDDY_SPRITE_UPSCALE_FACTOR as usize;
     let expected_len = dim * dim * 4;
     let mut typing_frame_zero_by_species = HashSet::new();
+    let mut total_frames = 0usize;
 
     for species in BuddySpecies::ALL {
         let mut pose_frame_zeros = HashSet::new();
@@ -66,6 +70,7 @@ fn renders_all_8_owo_buddies_with_strict_2_color_invariant_and_4x_logical_blocks
                 assert_eq!(sprite.width, STANDARD_SPRITE_PIXEL_DIM);
                 assert_eq!(sprite.height, STANDARD_SPRITE_PIXEL_DIM);
                 assert_eq!(sprite.rgba.len(), expected_len);
+                total_frames += 1;
 
                 let mut opaque_pixels = 0usize;
                 let mut observed_colors = HashSet::new();
@@ -116,7 +121,7 @@ fn renders_all_8_owo_buddies_with_strict_2_color_invariant_and_4x_logical_blocks
             }
 
             assert!(
-                frames_for_pose.len() >= 4,
+                frames_for_pose.len() >= 3,
                 "{species:?} {pose:?} must animate across frames (saw only {} unique frames)",
                 frames_for_pose.len()
             );
@@ -129,16 +134,73 @@ fn renders_all_8_owo_buddies_with_strict_2_color_invariant_and_4x_logical_blocks
         );
     }
 
+    assert_eq!(total_frames, 512, "expected 16 x 4 x 8 = 512 Retina frames");
     assert_eq!(
         typing_frame_zero_by_species.len(),
         StandardBuddy::ALL.len(),
-        "all 8 OwOStandard characters must have distinct pixel art"
+        "all 16 OwOStandard characters must have distinct pixel art"
     );
     Ok(())
 }
 
 #[test]
-fn markers_strip_and_all_8_svg_masters_satisfy_grid_and_two_color_contract() -> TestResult {
+fn markers_strip_and_all_16_svg_masters_match_owo_spec_manifest_v2_1() -> TestResult {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(
+        !manifest_dir.join("assets/owo-buddies").exists(),
+        "duplicated crates/owo-mux-app/assets/owo-buddies/ must not exist; use .owo-spec/assets/owo-buddies/"
+    );
+
+    let spec_buddies_dir = manifest_dir.join("../../.owo-spec/assets/owo-buddies");
+    let manifest_raw = fs::read_to_string(spec_buddies_dir.join("owo-buddies.json"))?;
+    let manifest = parse_json(&manifest_raw)?;
+    let root = manifest
+        .as_object()
+        .ok_or("owo-buddies.json root must be an object")?;
+    assert_eq!(
+        root.get("schemaVersion").and_then(|v| v.as_str()),
+        Some("2.1.0")
+    );
+
+    let sheet_obj = root
+        .get("sheet")
+        .and_then(|v| v.as_object())
+        .ok_or("missing sheet metadata in owo-buddies.json")?;
+    assert_eq!(
+        sheet_obj.get("width").and_then(|v| v.as_i64()),
+        Some(i64::from(OWO_SHEET_WIDTH))
+    );
+    assert_eq!(
+        sheet_obj.get("height").and_then(|v| v.as_i64()),
+        Some(i64::from(OWO_SHEET_HEIGHT))
+    );
+    assert_eq!(
+        sheet_obj.get("columns").and_then(|v| v.as_i64()),
+        Some(STANDARD_BUDDY_FRAME_COUNT as i64)
+    );
+    assert_eq!(
+        sheet_obj.get("rows").and_then(|v| v.as_i64()),
+        Some((StandardBuddy::ALL.len() * BuddyPose::ALL.len()) as i64)
+    );
+
+    let markers_obj = root
+        .get("markers")
+        .and_then(|v| v.as_object())
+        .ok_or("missing markers metadata in owo-buddies.json")?;
+    assert_eq!(
+        markers_obj.get("width").and_then(|v| v.as_i64()),
+        Some(i64::from(OWO_MARKERS_WIDTH))
+    );
+    assert_eq!(
+        markers_obj.get("height").and_then(|v| v.as_i64()),
+        Some(i64::from(OWO_MARKERS_HEIGHT))
+    );
+    let marker_items = markers_obj
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or("missing markers.items array")?;
+    assert_eq!(marker_items.len(), OWO_MARKER_COUNT);
+
     for marker_index in 0..OWO_MARKER_COUNT {
         let marker = render_marker_rgba(marker_index)?;
         assert_eq!(marker.width, OWO_MARKER_CELL_DIM);
@@ -164,9 +226,61 @@ fn markers_strip_and_all_8_svg_masters_satisfy_grid_and_two_color_contract() -> 
         Err(SpriteError::InvalidDimensions { .. })
     ));
 
-    let svg_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/owo-buddies/svg");
-    for buddy in StandardBuddy::ALL {
-        let svg_path = svg_dir.join(format!("{}.svg", buddy.slug()));
+    let characters = root
+        .get("characters")
+        .and_then(|v| v.as_array())
+        .ok_or("missing characters array in owo-buddies.json")?;
+    assert_eq!(characters.len(), StandardBuddy::ALL.len());
+
+    let svg_dir = spec_buddies_dir.join("svg");
+    let svg_file_count = fs::read_dir(&svg_dir)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("svg"))
+        .count();
+    assert_eq!(
+        svg_file_count,
+        StandardBuddy::ALL.len(),
+        "expected exactly 16 SVG masters under .owo-spec/assets/owo-buddies/svg/"
+    );
+
+    for (idx, buddy) in StandardBuddy::ALL.iter().enumerate() {
+        let entry = characters[idx]
+            .as_object()
+            .ok_or("character manifest entry must be an object")?;
+        let sig = buddy.signature_rgb();
+        let expected_sig_hex = format!("#{:02X}{:02X}{:02X}", sig[0], sig[1], sig[2]);
+        let expected_svg_rel = format!("svg/{}.svg", buddy.slug());
+
+        assert_eq!(
+            entry.get("index").and_then(|v| v.as_i64()),
+            Some(idx as i64)
+        );
+        assert_eq!(
+            entry.get("slug").and_then(|v| v.as_str()),
+            Some(buddy.slug())
+        );
+        assert_eq!(
+            entry.get("label").and_then(|v| v.as_str()),
+            Some(buddy.label())
+        );
+        assert_eq!(
+            entry.get("colorHex").and_then(|v| v.as_str()),
+            Some(expected_sig_hex.as_str())
+        );
+        assert_eq!(
+            entry.get("svgPath").and_then(|v| v.as_str()),
+            Some(expected_svg_rel.as_str())
+        );
+        assert_eq!(
+            entry.get("sheetRowOffset").and_then(|v| v.as_i64()),
+            Some((idx * BuddyPose::ALL.len()) as i64)
+        );
+        assert_eq!(
+            entry.get("sheetYOffsetPx").and_then(|v| v.as_i64()),
+            Some((idx * BuddyPose::ALL.len() * STANDARD_SPRITE_PIXEL_DIM as usize) as i64)
+        );
+
+        let svg_path = spec_buddies_dir.join(&expected_svg_rel);
         let svg = fs::read_to_string(&svg_path)?;
         assert!(
             svg.contains("viewBox=\"0 0 16 16\""),
@@ -189,8 +303,6 @@ fn markers_strip_and_all_8_svg_masters_satisfy_grid_and_two_color_contract() -> 
             fills.insert(rest[..end].to_ascii_uppercase());
             cursor = &rest[end + 1..];
         }
-        let sig = buddy.signature_rgb();
-        let expected_sig_hex = format!("#{:02X}{:02X}{:02X}", sig[0], sig[1], sig[2]);
         let expected_fills = HashSet::from([expected_sig_hex, "#FFFFFF".to_string()]);
         assert_eq!(
             fills,

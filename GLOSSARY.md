@@ -17,7 +17,7 @@ A modular, dockable UI region inside the OwO Mux window (such as the Sidebar, Te
 _Avoid_: Widget, view, window, plugin
 
 **Buddy**:
-The animated character representing a single Session inline on its Left Sidebar row (`IconPackId::OwOStandard` 8-character minimal 2-color Pincer-family roster: `Pincer`, `Owo`, `Neko`, `Clack`, `Pip`, `Hex`, `Spark`, `Wisp`; or auto-detected `IconPackId::Agent` icons), visually reflecting that Session's live state and linked Ticket.
+The animated character representing a single Session inline on its Left Sidebar row (`IconPackId::OwOStandard` 16-character minimal 2-color Pincer-family roster: `Pincer`, `Owo`, `Neko`, `Clack`, `Pip`, `Hex`, `Spark`, `Wisp`, `Hoot`, `Squid`, `Sprout`, `Byte`, `Moth`, `Bolt`, `Shell`, `Cloud`; or auto-detected `IconPackId::Agent` icons), visually reflecting that Session's live state and linked Ticket.
 _Avoid_: Avatar, mascot, sprite, pet
 
 **Ticket**:
