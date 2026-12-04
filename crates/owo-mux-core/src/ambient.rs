@@ -77,11 +77,13 @@ pub enum AmbientPreset {
     AssemblyLine,
     /// Retro 2.5D first-person raycaster patrolling a looping sci-fi tech-base corridor with bolted steel, masonry, hazard bulkheads, glowing terminals, and depth-sorted pixel billboards.
     CorridorCrawl,
+    /// Weathered medieval stone dungeon archway flanked by iron-bracketed flickering wall torches, drifting embers, and dynamic warm firelight.
+    TorchlitDungeon,
 }
 
 impl AmbientPreset {
     /// Canonical ordered list of all built-in ambient presets.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::AuroraDrift,
         Self::LiquidPlasma,
         Self::BreathingMoire,
@@ -90,9 +92,10 @@ impl AmbientPreset {
         Self::Space,
         Self::AssemblyLine,
         Self::CorridorCrawl,
+        Self::TorchlitDungeon,
     ];
 
-    /// Stable numeric preset identifier (`0..=7`, with `0..=3` matching the legacy WASM bundle).
+    /// Stable numeric preset identifier (`0..=8`, with `0..=3` matching the legacy WASM bundle).
     pub const fn id(self) -> u32 {
         match self {
             Self::AuroraDrift => 0,
@@ -103,10 +106,11 @@ impl AmbientPreset {
             Self::Space => 5,
             Self::AssemblyLine => 6,
             Self::CorridorCrawl => 7,
+            Self::TorchlitDungeon => 8,
         }
     }
 
-    /// Resolves a numeric preset identifier (`0..=7`) back to an `AmbientPreset`.
+    /// Resolves a numeric preset identifier (`0..=8`) back to an `AmbientPreset`.
     pub const fn from_id(id: u32) -> Option<Self> {
         match id {
             0 => Some(Self::AuroraDrift),
@@ -117,6 +121,7 @@ impl AmbientPreset {
             5 => Some(Self::Space),
             6 => Some(Self::AssemblyLine),
             7 => Some(Self::CorridorCrawl),
+            8 => Some(Self::TorchlitDungeon),
             _ => None,
         }
     }
@@ -132,6 +137,7 @@ impl AmbientPreset {
             Self::Space => "space",
             Self::AssemblyLine => "assembly_line",
             Self::CorridorCrawl => "corridor_crawl",
+            Self::TorchlitDungeon => "torchlit_dungeon",
         }
     }
 
@@ -146,6 +152,7 @@ impl AmbientPreset {
             "space" => Some(Self::Space),
             "assembly_line" => Some(Self::AssemblyLine),
             "corridor_crawl" => Some(Self::CorridorCrawl),
+            "torchlit_dungeon" => Some(Self::TorchlitDungeon),
             _ => None,
         }
     }
@@ -161,10 +168,11 @@ impl AmbientPreset {
             Self::Space => "Space",
             Self::AssemblyLine => "Assembly Line",
             Self::CorridorCrawl => "Corridor Crawl",
+            Self::TorchlitDungeon => "Torchlit Dungeon",
         }
     }
 
-    /// Returns the next preset in canonical order, wrapping from `CorridorCrawl` to `AuroraDrift`.
+    /// Returns the next preset in canonical order, wrapping from `TorchlitDungeon` to `AuroraDrift`.
     pub const fn next(self) -> Self {
         match self {
             Self::AuroraDrift => Self::LiquidPlasma,
@@ -174,14 +182,15 @@ impl AmbientPreset {
             Self::Aquarium => Self::Space,
             Self::Space => Self::AssemblyLine,
             Self::AssemblyLine => Self::CorridorCrawl,
-            Self::CorridorCrawl => Self::AuroraDrift,
+            Self::CorridorCrawl => Self::TorchlitDungeon,
+            Self::TorchlitDungeon => Self::AuroraDrift,
         }
     }
 
-    /// Returns the previous preset in canonical order, wrapping from `AuroraDrift` to `CorridorCrawl`.
+    /// Returns the previous preset in canonical order, wrapping from `AuroraDrift` to `TorchlitDungeon`.
     pub const fn prev(self) -> Self {
         match self {
-            Self::AuroraDrift => Self::CorridorCrawl,
+            Self::AuroraDrift => Self::TorchlitDungeon,
             Self::LiquidPlasma => Self::AuroraDrift,
             Self::BreathingMoire => Self::LiquidPlasma,
             Self::LavaFlow => Self::BreathingMoire,
@@ -189,6 +198,7 @@ impl AmbientPreset {
             Self::Space => Self::Aquarium,
             Self::AssemblyLine => Self::Space,
             Self::CorridorCrawl => Self::AssemblyLine,
+            Self::TorchlitDungeon => Self::CorridorCrawl,
         }
     }
 }
@@ -589,6 +599,8 @@ enum PreparedPresetFrame {
     AssemblyLine(AssemblyLineFrame),
     /// Precomputed Corridor Crawl patrol camera pose and depth-sorted pixel billboards for this frame.
     CorridorCrawl(CorridorCrawlFrame),
+    /// Precomputed Torchlit Dungeon twin wall torches, corridor sconces, and rising embers for this frame.
+    TorchlitDungeon(TorchlitDungeonFrame),
 }
 
 impl PreparedPresetFrame {
@@ -610,6 +622,9 @@ impl PreparedPresetFrame {
             AmbientPreset::CorridorCrawl => {
                 Self::CorridorCrawl(CorridorCrawlFrame::new(phase_ms, aspect))
             }
+            AmbientPreset::TorchlitDungeon => {
+                Self::TorchlitDungeon(TorchlitDungeonFrame::new(phase_ms, aspect))
+            }
         }
     }
 
@@ -627,6 +642,7 @@ impl PreparedPresetFrame {
             Self::Space(ref frame) => render_space_pixel(u * frame.aspect, v, frame),
             Self::AssemblyLine(ref frame) => render_assembly_line_pixel(u * frame.aspect, v, frame),
             Self::CorridorCrawl(ref frame) => render_corridor_crawl_pixel(u, v, frame),
+            Self::TorchlitDungeon(ref frame) => render_torchlit_dungeon_pixel(u, v, frame),
         };
         [
             channel_to_u8(r),
@@ -641,7 +657,7 @@ impl PreparedPresetFrame {
 ///
 /// Mirrors the exact `f32` shader math compiled into `assets/ambient-wasm/module.wasm` for presets `0..=3`,
 /// and shares the exact stack-only frame state used by `render_ambient_frame` for `Aquarium`, `Space`,
-/// `AssemblyLine`, and `CorridorCrawl`.
+/// `AssemblyLine`, `CorridorCrawl`, and `TorchlitDungeon`.
 pub fn render_ambient_pixel(
     preset: AmbientPreset,
     x: usize,
@@ -3908,6 +3924,587 @@ fn render_corridor_crawl_pixel(u: f32, v: f32, frame: &CorridorCrawlFrame) -> (f
     shade_corridor_pixel(u, v, row_dist, row_fog, &hit, frame)
 }
 
+/// Seamless loop period in milliseconds for Torchlit Dungeon torch flicker and rising embers (24 seconds).
+const DUNGEON_LOOP_PERIOD_MS: u64 = 24_000;
+/// Seamless loop duration in seconds matching `DUNGEON_LOOP_PERIOD_MS`.
+const DUNGEON_LOOP_PERIOD_SECS: f32 = 24.0;
+/// Base angular frequency `2 * pi / 24.0` so integer harmonics wrap identically across `DUNGEON_LOOP_PERIOD_MS`.
+const DUNGEON_BASE_OMEGA: f32 = TAU / DUNGEON_LOOP_PERIOD_SECS;
+/// Number of twin symmetrical foreground iron-bracketed wall torches flanking the central stone archway.
+const DUNGEON_TORCH_COUNT: usize = 2;
+/// Number of dim distant corridor torches recessed deeper inside the stone archway for depth.
+const DUNGEON_CORRIDOR_TORCH_COUNT: usize = 2;
+/// Total rising ember/spark particles emitted deterministically across both foreground wall torches.
+const DUNGEON_EMBER_COUNT: usize = 12;
+/// Normalized horizontal anchors of the twin foreground wall torches (~28% and ~72% width).
+const DUNGEON_TORCH_U: [f32; DUNGEON_TORCH_COUNT] = [0.28, 0.72];
+/// Normalized horizontal anchors of the two distant corridor torches recessed inside the archway.
+const DUNGEON_CORRIDOR_TORCH_U: [f32; DUNGEON_CORRIDOR_TORCH_COUNT] = [0.435, 0.565];
+/// Vertical center of the foreground iron brazier fire-bowl lip where flames rise upward.
+const DUNGEON_TORCH_CUP_V: f32 = 0.56;
+/// Vertical center of the recessed corridor torch flames deeper inside the doorway.
+const DUNGEON_CORRIDOR_TORCH_CUP_V: f32 = 0.62;
+/// Inner half-width of the recessed central stone archway opening in normalized horizontal coordinates.
+const DUNGEON_ARCH_INNER_HALF_U: f32 = 0.118;
+/// Outer half-width of the beveled voussoir stone arch ring framing the doorway.
+const DUNGEON_ARCH_OUTER_HALF_U: f32 = 0.165;
+/// Vertical top coordinate of the weathered flagstone floor threshold along the bottom of the banner.
+const DUNGEON_FLOOR_V: f32 = 0.87;
+
+/// Precomputed per-frame flicker, sway, and light pose for one foreground wall torch in Torchlit Dungeon.
+#[derive(Clone, Copy)]
+struct DungeonTorchState {
+    /// Aspect-scaled horizontal center of the torch bracket and flame base.
+    sx: f32,
+    /// Dynamic firelight intensity multiplier modulated smoothly by layered harmonics.
+    flicker: f32,
+    /// Subtle flickering light source horizontal position in aspect-scaled units.
+    light_sx: f32,
+    /// Subtle flickering light source vertical position in normalized bar height.
+    light_v: f32,
+    /// Primary horizontal flame tip sway amplitude in aspect-scaled units.
+    sway_primary: f32,
+    /// Secondary flame tongue sway amplitude in aspect-scaled units.
+    sway_secondary: f32,
+    /// Active vertical flame height from brazier lip upward toward the top edge.
+    flame_height: f32,
+    /// Animated vertical reach of the left dancing flame lick.
+    lick_left: f32,
+    /// Animated vertical reach of the right dancing flame lick.
+    lick_right: f32,
+    /// Per-torch static harmonic phase offset separating left and right flicker rhythms.
+    phase: f32,
+}
+
+/// Precomputed per-frame flicker and sway for one distant corridor torch inside the recessed archway.
+#[derive(Clone, Copy)]
+struct DungeonCorridorTorchState {
+    /// Aspect-scaled horizontal center of the recessed corridor torch.
+    sx: f32,
+    /// Dimmer flickering intensity inside the shadowed doorway passage.
+    flicker: f32,
+    /// Horizontal tip sway of the miniature distant flame.
+    sway: f32,
+}
+
+/// Precomputed per-frame position, radius, and ember glow color for one rising spark particle.
+#[derive(Clone, Copy)]
+struct DungeonEmberState {
+    /// Aspect-scaled horizontal position of the drifting ember.
+    sx: f32,
+    /// Normalized vertical position of the rising ember (`0.0` top .. `1.0` bottom).
+    v: f32,
+    /// Aspect-scaled glow radius of the ember core.
+    radius: f32,
+    /// Additive RGB ember color pre-multiplied by lifecycle fade.
+    rgb: (f32, f32, f32),
+}
+
+/// Stack-only precomputed scene snapshot for one Torchlit Dungeon frame (`0` heap allocations).
+#[derive(Clone, Copy)]
+struct TorchlitDungeonFrame {
+    /// Frame aspect ratio (`width / height`) keeping bricks, flames, and firelight proportional.
+    aspect: f32,
+    /// Seamless wrapped loop time in seconds (`[0.0, 24.0)`).
+    secs: f32,
+    /// Base harmonic phase in `[0.0, TAU)` derived from `secs`.
+    omega_t: f32,
+    /// Effective horizontal brick pitch scale clamped for very narrow test dimensions.
+    stone_scale: f32,
+    /// Twin foreground iron-bracketed wall torches flanking the stone archway.
+    torches: [DungeonTorchState; DUNGEON_TORCH_COUNT],
+    /// Distant dim corridor torches deeper inside the central archway.
+    corridor_torches: [DungeonCorridorTorchState; DUNGEON_CORRIDOR_TORCH_COUNT],
+    /// Rising glowing ember sparks drifting upward from both foreground torches.
+    embers: [DungeonEmberState; DUNGEON_EMBER_COUNT],
+}
+
+impl TorchlitDungeonFrame {
+    /// Precomputes torch flicker harmonics, light positions, and rising ember states once per frame.
+    fn new(phase_ms: u64, aspect: f32) -> Self {
+        let wrapped_ms = phase_ms % DUNGEON_LOOP_PERIOD_MS;
+        let secs = (wrapped_ms as f32) * 0.001;
+        let omega_t = secs * DUNGEON_BASE_OMEGA;
+        let safe_aspect = aspect.max(0.25);
+        let stone_scale = safe_aspect.clamp(2.4, 12.0);
+
+        let mut torches = [DungeonTorchState {
+            sx: 0.0,
+            flicker: 1.0,
+            light_sx: 0.0,
+            light_v: 0.42,
+            sway_primary: 0.0,
+            sway_secondary: 0.0,
+            flame_height: 0.44,
+            lick_left: 0.28,
+            lick_right: 0.28,
+            phase: 0.0,
+        }; DUNGEON_TORCH_COUNT];
+
+        let torch_phases = [0.35_f32, 2.71_f32];
+        for i in 0..DUNGEON_TORCH_COUNT {
+            let phase = torch_phases[i];
+            let sx = DUNGEON_TORCH_U[i] * safe_aspect;
+            let wave_slow = fast_sin(omega_t * 5.0 + phase);
+            let wave_mid = fast_sin(omega_t * 11.0 + phase * 1.7 + 0.6);
+            let wave_brisk = fast_sin(omega_t * 19.0 + phase * 2.3 + 1.4);
+            let wave_tip = fast_sin(omega_t * 29.0 + phase * 3.1 + 2.2);
+            let wave_dance = fast_sin(omega_t * 43.0 + phase * 1.9 + 0.4);
+
+            let flicker =
+                (1.00 + 0.075 * wave_slow + 0.055 * wave_mid + 0.045 * wave_brisk + 0.025 * wave_tip)
+                    .clamp(0.78, 1.22);
+            let light_sx = sx + 0.028 * wave_mid + 0.018 * wave_tip;
+            let light_v = 0.40 - 0.025 * wave_slow - 0.016 * wave_brisk;
+            let sway_primary = 0.055 * wave_mid + 0.042 * wave_tip;
+            let sway_secondary = 0.048 * wave_dance + 0.032 * wave_brisk;
+            let flame_height = (0.43 + 0.038 * wave_slow + 0.030 * wave_brisk + 0.018 * wave_dance)
+                .clamp(0.34, 0.52);
+            let lick_left = (0.28 + 0.065 * wave_tip + 0.040 * wave_mid).clamp(0.16, 0.40);
+            let lick_right = (0.27 - 0.055 * wave_dance + 0.045 * wave_brisk).clamp(0.16, 0.40);
+
+            torches[i] = DungeonTorchState {
+                sx,
+                flicker,
+                light_sx,
+                light_v,
+                sway_primary,
+                sway_secondary,
+                flame_height,
+                lick_left,
+                lick_right,
+                phase,
+            };
+        }
+
+        let mut corridor_torches = [DungeonCorridorTorchState {
+            sx: 0.0,
+            flicker: 0.5,
+            sway: 0.0,
+        }; DUNGEON_CORRIDOR_TORCH_COUNT];
+        let corridor_phases = [1.25_f32, 4.10_f32];
+        for i in 0..DUNGEON_CORRIDOR_TORCH_COUNT {
+            let phase = corridor_phases[i];
+            let sx = DUNGEON_CORRIDOR_TORCH_U[i] * safe_aspect;
+            let w1 = fast_sin(omega_t * 7.0 + phase);
+            let w2 = fast_sin(omega_t * 17.0 + phase * 2.1);
+            let flicker = (0.46 + 0.06 * w1 + 0.04 * w2).clamp(0.32, 0.62);
+            let sway = 0.020 * w2 + 0.012 * w1;
+            corridor_torches[i] = DungeonCorridorTorchState { sx, flicker, sway };
+        }
+
+        let ember_periods: [f32; 6] = [2.4, 3.0, 4.0, 2.4, 3.0, 4.8];
+        let ember_offsets: [f32; 6] = [0.08, 0.27, 0.46, 0.63, 0.79, 0.92];
+        let ember_drifts: [f32; 6] = [-0.20, 0.14, -0.11, 0.24, -0.16, 0.09];
+        let ember_curls: [f32; 6] = [0.065, -0.055, 0.075, -0.060, 0.050, -0.070];
+
+        let mut embers = [DungeonEmberState {
+            sx: 0.0,
+            v: 0.5,
+            radius: 0.02,
+            rgb: (0.0, 0.0, 0.0),
+        }; DUNGEON_EMBER_COUNT];
+
+        for (i, ember) in embers.iter_mut().enumerate() {
+            let torch_idx = i % DUNGEON_TORCH_COUNT;
+            let slot = i / DUNGEON_TORCH_COUNT;
+            let period = ember_periods[slot];
+            let torch_offset = if torch_idx == 0 { 0.0 } else { 0.37 };
+            let life = wrap_positive(secs / period + ember_offsets[slot] + torch_offset, 1.0);
+            let fade_in = smoothstep(0.0, 0.12, life);
+            let fade_out = 1.0 - smoothstep(0.58, 1.0, life);
+            let intensity = fade_in * fade_out;
+            let dir_sign = if torch_idx == 0 { 1.0 } else { -1.0 };
+            let curl_phase = life * TAU * 1.5 + (slot as f32) * 1.3 + torch_offset * TAU;
+            let sx = torches[torch_idx].sx
+                + (ember_drifts[slot] * dir_sign) * life
+                + ember_curls[slot] * fast_sin(curl_phase);
+            let v = 0.47 - life * 0.46;
+            let radius = (0.044 - 0.020 * life).max(0.018);
+            let cool = smoothstep(0.15, 0.85, life);
+            let base_rgb = lerp_rgb((1.00, 0.86, 0.38), (0.94, 0.26, 0.04), cool);
+            let gain = intensity * (0.72 + 0.28 * torches[torch_idx].flicker);
+            *ember = DungeonEmberState {
+                sx,
+                v,
+                radius,
+                rgb: (base_rgb.0 * gain, base_rgb.1 * gain, base_rgb.2 * gain),
+            };
+        }
+
+        Self {
+            aspect: safe_aspect,
+            secs,
+            omega_t,
+            stone_scale,
+            torches,
+            corridor_torches,
+            embers,
+        }
+    }
+}
+
+/// Deterministic unit hash in `[0.0, 1.0)` for a discrete dungeon masonry stone block `(row, col)`.
+#[inline]
+fn dungeon_stone_hash(row: i32, col: i32) -> f32 {
+    let mut n = (row.wrapping_mul(374_761_393) ^ col.wrapping_mul(668_265_263)) as u32;
+    n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+    n ^= n >> 16;
+    ((n & 0x00FF_FFFF) as f32) * (1.0 / 16_777_216.0)
+}
+
+/// Smooth deterministic value noise in `[-1.0, 1.0]` used for organic dungeon stone weathering and flame edge curl.
+#[inline]
+fn dungeon_value_noise(x: f32, y: f32) -> f32 {
+    let xi = x.floor();
+    let yi = y.floor();
+    let xf = x - xi;
+    let yf = y - yi;
+    let sx = xf * xf * (3.0 - 2.0 * xf);
+    let sy = yf * yf * (3.0 - 2.0 * yf);
+    let ix = xi as i32;
+    let iy = yi as i32;
+    let n00 = dungeon_stone_hash(iy, ix);
+    let n10 = dungeon_stone_hash(iy, ix.wrapping_add(1));
+    let n01 = dungeon_stone_hash(iy.wrapping_add(1), ix);
+    let n11 = dungeon_stone_hash(iy.wrapping_add(1), ix.wrapping_add(1));
+    let nx0 = n00 + (n10 - n00) * sx;
+    let nx1 = n01 + (n11 - n01) * sx;
+    (nx0 + (nx1 - nx0) * sy) * 2.0 - 1.0
+}
+
+/// Maps normalized flame heat `[0.0, 1.0]` through white-hot core, bright gold, vivid orange, and deep crimson-orange tips.
+#[inline]
+fn dungeon_flame_ramp(heat: f32) -> (f32, f32, f32) {
+    let h = heat.clamp(0.0, 1.0);
+    if h > 0.78 {
+        let t = smoothstep(0.78, 0.97, h);
+        lerp_rgb((1.00, 0.84, 0.28), (1.00, 0.99, 0.92), t)
+    } else if h > 0.48 {
+        let t = smoothstep(0.48, 0.78, h);
+        lerp_rgb((0.99, 0.45, 0.08), (1.00, 0.84, 0.28), t)
+    } else {
+        let t = smoothstep(0.06, 0.48, h);
+        lerp_rgb((0.58, 0.10, 0.02), (0.99, 0.45, 0.08), t)
+    }
+}
+
+/// Evaluates weathered staggered stone masonry albedo and bevel normal bias at `(sx, v)`.
+#[inline]
+fn sample_dungeon_wall_masonry(sx: f32, v: f32, stone_scale: f32) -> ((f32, f32, f32), f32) {
+    let courses = 4.6_f32;
+    let brick_y = v * courses;
+    let row_i = brick_y.floor() as i32;
+    let row_f = brick_y - brick_y.floor();
+    let stagger = if (row_i & 1) != 0 { 0.5 } else { 0.0 };
+    let brick_pitch = (0.44 * (stone_scale / 8.888)).clamp(0.24, 0.52);
+    let brick_x = sx / brick_pitch + stagger;
+    let col_i = brick_x.floor() as i32;
+    let col_f = brick_x - brick_x.floor();
+
+    let h_edge = smoothstep(0.0, 0.12, row_f) * smoothstep(0.0, 0.12, 1.0 - row_f);
+    let v_edge = smoothstep(0.0, 0.065, col_f) * smoothstep(0.0, 0.065, 1.0 - col_f);
+    let stone_mask = h_edge * v_edge;
+
+    let hash_a = dungeon_stone_hash(row_i, col_i);
+    let hash_b = dungeon_stone_hash(row_i.wrapping_add(19), col_i.wrapping_add(37));
+    let grain = dungeon_value_noise(sx * 4.2, v * 15.0) * 0.055;
+    let bevel = smoothstep(0.26, 0.09, row_f) * 0.12 - smoothstep(0.76, 0.93, row_f) * 0.11;
+
+    let base_luma = 0.25 + hash_a * 0.15 + grain + bevel;
+    let warm_tint = (hash_b - 0.5) * 0.05;
+    let moss_patch = smoothstep(0.62, 0.94, hash_b) * smoothstep(0.45, 0.86, v) * 0.18;
+    let stone_rgb = (
+        (base_luma + warm_tint - moss_patch * 0.18).clamp(0.10, 0.52),
+        (base_luma + moss_patch * 0.14).clamp(0.11, 0.50),
+        (base_luma + 0.03 - warm_tint - moss_patch * 0.14).clamp(0.12, 0.54),
+    );
+    let mortar_rgb = (0.075, 0.078, 0.095);
+    let albedo = lerp_rgb(mortar_rgb, stone_rgb, stone_mask);
+    (albedo, stone_mask * (0.85 + bevel * 1.4))
+}
+
+/// Shades one Torchlit Dungeon pixel `(u, sx, v)` with weathered stone masonry, central archway, flickering torches, embers, and warm radial firelight.
+fn shade_torchlit_dungeon_pixel(
+    u: f32,
+    sx: f32,
+    v: f32,
+    frame: &TorchlitDungeonFrame,
+) -> (f32, f32, f32) {
+    let du_center = u - 0.5;
+    let abs_du = du_center.abs();
+    let inner_dx = du_center / DUNGEON_ARCH_INNER_HALF_U;
+    let outer_dx = du_center / DUNGEON_ARCH_OUTER_HALF_U;
+    let inner_arch_top = 0.16 + 0.28 * (inner_dx * inner_dx);
+    let outer_arch_top = 0.03 + 0.35 * (outer_dx * outer_dx);
+
+    let is_floor = v >= DUNGEON_FLOOR_V;
+    let in_arch_opening = !is_floor && abs_du < DUNGEON_ARCH_INNER_HALF_U && v >= inner_arch_top;
+    let in_arch_voussoir =
+        !is_floor && !in_arch_opening && abs_du < DUNGEON_ARCH_OUTER_HALF_U && v >= outer_arch_top;
+
+    let mut light_warm = 0.0_f32;
+    let mut light_hot = 0.0_f32;
+    let mut light_dir_bias = 0.0_f32;
+    for torch in &frame.torches {
+        let dx = sx - torch.light_sx;
+        let dv = v - torch.light_v;
+        let dist_sq = (dx * 0.56) * (dx * 0.56) + (dv * 0.92) * (dv * 0.92);
+        let contrib = torch.flicker / (1.0 + dist_sq * 2.05);
+        light_warm += contrib;
+        light_hot += torch.flicker / (1.0 + dist_sq * 8.5);
+        if abs_du > 0.001 {
+            let facing = if (du_center < 0.0) == (dx > 0.0) {
+                1.0
+            } else {
+                0.35
+            };
+            light_dir_bias += contrib * facing;
+        }
+    }
+
+    let edge_vignette = 1.0 - smoothstep(0.32, 0.50, abs_du) * 0.52;
+    light_warm *= edge_vignette;
+    light_hot *= edge_vignette;
+
+    let cool_ambient = (0.042, 0.052, 0.092);
+    let fire_mid = (1.05, 0.52, 0.15);
+    let fire_near = (1.15, 0.72, 0.28);
+
+    let mut rgb = if in_arch_opening {
+        let depth_t = (1.0 - (abs_du / DUNGEON_ARCH_INNER_HALF_U)).clamp(0.0, 1.0);
+        let arch_ceiling_dist = (v - inner_arch_top).max(0.0);
+        let depth_shade = (0.28 + 0.72 * (1.0 - depth_t * 0.85)).clamp(0.12, 1.0);
+        let corridor_floor = smoothstep(0.75, 0.87, v);
+
+        let mut inner_rgb = (
+            0.016 * depth_shade,
+            0.020 * depth_shade,
+            0.036 * depth_shade,
+        );
+
+        let rib_ring = smoothstep(0.82, 0.95, fast_sin(depth_t * 14.0 + 0.5).abs())
+            * (1.0 - corridor_floor)
+            * smoothstep(0.02, 0.16, arch_ceiling_dist);
+        inner_rgb = add_rgb(inner_rgb, (0.032, 0.030, 0.044), rib_ring * 0.55);
+
+        let entrance_spill = (1.0 - depth_t) * (1.0 - depth_t) * light_warm * 0.30;
+        let floor_spill = corridor_floor * (0.22 + 0.55 * (1.0 - depth_t)) * light_warm * 0.42;
+        inner_rgb = add_rgb(inner_rgb, (0.82, 0.36, 0.10), entrance_spill + floor_spill);
+
+        for ct in &frame.corridor_torches {
+            let cdx = sx - ct.sx;
+            let cdv = v - (DUNGEON_CORRIDOR_TORCH_CUP_V - 0.06);
+            let cdist_sq = (cdx * 1.15) * (cdx * 1.15) + (cdv * 1.35) * (cdv * 1.35);
+            let cglow = ct.flicker / (1.0 + cdist_sq * 26.0);
+            inner_rgb = add_rgb(inner_rgb, (0.88, 0.40, 0.10), cglow * 0.42);
+
+            if (DUNGEON_CORRIDOR_TORCH_CUP_V..=DUNGEON_CORRIDOR_TORCH_CUP_V + 0.12).contains(&v) {
+                if cdx.abs() < 0.040 {
+                    inner_rgb = lerp_rgb(inner_rgb, (0.14, 0.10, 0.08), 0.80);
+                }
+            } else if v < DUNGEON_CORRIDOR_TORCH_CUP_V && v > DUNGEON_CORRIDOR_TORCH_CUP_V - 0.22 {
+                let ch = (DUNGEON_CORRIDOR_TORCH_CUP_V - v) / 0.22;
+                let fx = cdx - ct.sway * ch * ch;
+                let half_w = 0.055 * (1.0 - ch).max(0.0).sqrt();
+                if half_w > 0.002 && fx.abs() < half_w {
+                    let core = 1.0 - (fx / half_w).abs();
+                    let cheat = (core * (1.0 - ch * 0.55) * (0.75 + 0.45 * ct.flicker)).clamp(0.0, 0.92);
+                    let fcol = dungeon_flame_ramp(cheat);
+                    inner_rgb = lerp_rgb(inner_rgb, fcol, smoothstep(0.08, 0.35, cheat) * 0.85);
+                }
+            }
+        }
+
+        let arch_shadow = smoothstep(0.0, 0.055, arch_ceiling_dist)
+            * smoothstep(0.0, 0.015, DUNGEON_ARCH_INNER_HALF_U - abs_du);
+        lerp_rgb((0.010, 0.012, 0.022), inner_rgb, 0.35 + 0.65 * arch_shadow)
+    } else if is_floor {
+        let flag_x = sx * 1.7;
+        let fcol_i = flag_x.floor() as i32;
+        let fcol_f = flag_x - flag_x.floor();
+        let fhash = dungeon_stone_hash(91, fcol_i);
+        let seam = smoothstep(0.0, 0.08, fcol_f) * smoothstep(0.0, 0.08, 1.0 - fcol_f);
+        let top_edge = smoothstep(DUNGEON_FLOOR_V, DUNGEON_FLOOR_V + 0.04, v);
+        let base_albedo = (0.16 + fhash * 0.08) * (0.45 + 0.55 * seam) * (0.70 + 0.30 * top_edge);
+        let floor_albedo = (base_albedo * 0.96, base_albedo * 0.94, base_albedo * 1.04);
+        let floor_lit = (
+            cool_ambient.0 + fire_mid.0 * light_warm * 0.82 + fire_near.0 * light_hot * 0.35,
+            cool_ambient.1 + fire_mid.1 * light_warm * 0.82 + fire_near.1 * light_hot * 0.35,
+            cool_ambient.2 + fire_mid.2 * light_warm * 0.82 + fire_near.2 * light_hot * 0.35,
+        );
+        (
+            floor_albedo.0 * floor_lit.0,
+            floor_albedo.1 * floor_lit.1,
+            floor_albedo.2 * floor_lit.2,
+        )
+    } else {
+        let (mut albedo, mut relief) = sample_dungeon_wall_masonry(sx, v, frame.stone_scale);
+
+        if in_arch_voussoir {
+            let block_idx = if v < 0.44 {
+                let angle_approx = (du_center / DUNGEON_ARCH_OUTER_HALF_U) * 4.5;
+                angle_approx.floor() as i32
+            } else {
+                (v * 7.5).floor() as i32 + 12
+            };
+            let v_seam = if v < 0.44 {
+                let frac = ((du_center / DUNGEON_ARCH_OUTER_HALF_U) * 4.5).fract().abs();
+                smoothstep(0.0, 0.11, frac) * smoothstep(0.0, 0.11, 1.0 - frac)
+            } else {
+                let frac = (v * 7.5).fract();
+                smoothstep(0.0, 0.12, frac) * smoothstep(0.0, 0.12, 1.0 - frac)
+            };
+            let vhash = dungeon_stone_hash(47, block_idx);
+            let outer_edge = smoothstep(0.0, 0.010, DUNGEON_ARCH_OUTER_HALF_U - abs_du)
+                * smoothstep(0.0, 0.035, v - outer_arch_top);
+            let inner_bevel = 1.0 - smoothstep(0.0, 0.022, abs_du - DUNGEON_ARCH_INNER_HALF_U).min(
+                if abs_du < DUNGEON_ARCH_INNER_HALF_U {
+                    smoothstep(0.0, 0.06, inner_arch_top - v)
+                } else {
+                    1.0
+                },
+            );
+            let v_luma = (0.31 + vhash * 0.13 + inner_bevel * 0.08) * (0.45 + 0.55 * v_seam * outer_edge);
+            albedo = (v_luma * 1.04, v_luma * 0.99, v_luma * 0.96);
+            relief = 0.95 + inner_bevel * 0.45 + light_dir_bias * 0.18;
+        }
+
+        let lit_r = cool_ambient.0
+            + fire_mid.0 * light_warm * (0.95 + 0.25 * relief)
+            + fire_near.0 * light_hot * 0.55;
+        let lit_g = cool_ambient.1
+            + fire_mid.1 * light_warm * (0.95 + 0.25 * relief)
+            + fire_near.1 * light_hot * 0.55;
+        let lit_b = cool_ambient.2
+            + fire_mid.2 * light_warm * (0.95 + 0.25 * relief)
+            + fire_near.2 * light_hot * 0.55;
+
+        (albedo.0 * lit_r, albedo.1 * lit_g, albedo.2 * lit_b)
+    };
+
+    for torch in &frame.torches {
+        let dx = sx - torch.sx;
+        let abs_dx = dx.abs();
+        if abs_dx > 0.75 {
+            continue;
+        }
+
+        let halo_dv = v - (DUNGEON_TORCH_CUP_V - 0.17);
+        let halo_d2 = (dx * 1.10) * (dx * 1.10) + (halo_dv * 1.35) * (halo_dv * 1.35);
+        let halo = (0.48 * torch.flicker) / (1.0 + halo_d2 * 14.0);
+        rgb = add_rgb(rgb, (1.00, 0.52, 0.12), halo * 0.58);
+
+        if (DUNGEON_TORCH_CUP_V - 0.03..=0.85).contains(&v) && abs_dx < 0.20 {
+            let cup_t = ((v - (DUNGEON_TORCH_CUP_V - 0.02)) / 0.12).clamp(0.0, 1.0);
+            let cup_half_w = 0.155 - 0.055 * cup_t;
+            let in_cup = (DUNGEON_TORCH_CUP_V - 0.02..=DUNGEON_TORCH_CUP_V + 0.10).contains(&v)
+                && abs_dx < cup_half_w;
+            let in_mount_arm = (DUNGEON_TORCH_CUP_V + 0.08..=DUNGEON_TORCH_CUP_V + 0.15)
+                .contains(&v)
+                && abs_dx < 0.12;
+            let shaft_t = ((v - (DUNGEON_TORCH_CUP_V + 0.10)) / 0.20).clamp(0.0, 1.0);
+            let shaft_half_w = 0.062 - 0.024 * shaft_t;
+            let in_shaft = v > DUNGEON_TORCH_CUP_V + 0.10 && v <= 0.84 && abs_dx < shaft_half_w;
+
+            if in_cup {
+                let rim_glow = smoothstep(0.35, 0.0, cup_t) * (0.75 + 0.25 * torch.flicker);
+                let rib = smoothstep(0.04, 0.11, abs_dx) * 0.12;
+                let iron_base = (0.11 + rib, 0.095 + rib * 0.8, 0.105 + rib * 0.7);
+                let cup_rgb = add_rgb(iron_base, (0.95, 0.44, 0.08), rim_glow * 0.72);
+                rgb = lerp_rgb(rgb, cup_rgb, 0.94);
+            } else if in_mount_arm {
+                let plate_rgb = (0.13, 0.11, 0.11);
+                rgb = lerp_rgb(rgb, add_rgb(plate_rgb, (0.45, 0.20, 0.04), 0.22 * torch.flicker), 0.88);
+            } else if in_shaft {
+                let wood_highlight = smoothstep(shaft_half_w, 0.0, abs_dx) * 0.10;
+                let shaft_rgb = (
+                    0.16 + wood_highlight * 1.1,
+                    0.10 + wood_highlight * 0.6,
+                    0.07 + wood_highlight * 0.3,
+                );
+                rgb = lerp_rgb(rgb, shaft_rgb, 0.92);
+            }
+        }
+
+        if v <= DUNGEON_TORCH_CUP_V + 0.02 && v >= DUNGEON_TORCH_CUP_V - torch.flame_height - 0.08 && abs_dx < 0.34 {
+            let h = (DUNGEON_TORCH_CUP_V + 0.01 - v) / torch.flame_height;
+            if (0.0..=1.08).contains(&h) {
+                let h_clamped = h.clamp(0.0, 1.0);
+                let rise_wave = fast_sin(h_clamped * 5.2 - frame.omega_t * 16.0 + torch.phase);
+                let sway = h_clamped * h_clamped * (torch.sway_primary + torch.sway_secondary * rise_wave);
+                let curl = dungeon_value_noise(dx * 5.5 + torch.phase, v * 8.0 + frame.secs * 2.5) * 0.028 * h_clamped;
+                let fx = dx - sway - curl;
+
+                let taper = (1.0 - h_clamped).max(0.0);
+                let main_w = (0.175 * taper.sqrt() * (0.62 + 0.38 * (1.0 - h_clamped * 0.55))).max(0.004);
+                let main_norm = (fx / main_w).abs();
+                let main_heat = (1.0 - main_norm * main_norm).max(0.0) * (1.0 - 0.36 * h_clamped);
+
+                let h_l = (DUNGEON_TORCH_CUP_V - v) / torch.lick_left;
+                let lick_l_heat = if (0.0..1.0).contains(&h_l) {
+                    let l_taper = (1.0 - h_l).sqrt();
+                    let lx = dx + 0.072 * (1.0 - h_l * 0.4) - torch.sway_secondary * h_l;
+                    let lw = (0.095 * l_taper).max(0.004);
+                    (1.0 - (lx / lw) * (lx / lw)).max(0.0) * 0.80 * (1.0 - 0.35 * h_l)
+                } else {
+                    0.0
+                };
+
+                let h_r = (DUNGEON_TORCH_CUP_V - v) / torch.lick_right;
+                let lick_r_heat = if (0.0..1.0).contains(&h_r) {
+                    let r_taper = (1.0 - h_r).sqrt();
+                    let rx = dx - 0.072 * (1.0 - h_r * 0.4) - torch.sway_primary * h_r;
+                    let rw = (0.095 * r_taper).max(0.004);
+                    (1.0 - (rx / rw) * (rx / rw)).max(0.0) * 0.80 * (1.0 - 0.35 * h_r)
+                } else {
+                    0.0
+                };
+
+                let core_boost = smoothstep(0.46, 0.05, h_clamped) * smoothstep(0.11, 0.0, fx.abs()) * 0.30;
+                let heat = (main_heat.max(lick_l_heat).max(lick_r_heat) + core_boost)
+                    * (0.86 + 0.22 * torch.flicker);
+                if heat > 0.04 {
+                    let flame_rgb = dungeon_flame_ramp(heat);
+                    let alpha = smoothstep(0.04, 0.32, heat);
+                    rgb = lerp_rgb(rgb, flame_rgb, alpha);
+                    rgb = add_rgb(rgb, flame_rgb, smoothstep(0.65, 1.0, heat) * 0.22);
+                }
+            }
+        }
+    }
+
+    for ember in &frame.embers {
+        let edx = sx - ember.sx;
+        let edv = v - ember.v;
+        if edx.abs() > ember.radius * 2.2 || edv.abs() > ember.radius * 2.2 {
+            continue;
+        }
+        let d2 = edx * edx + edv * edv;
+        let r2 = ember.radius * ember.radius;
+        if d2 < r2 * 4.5 {
+            let glow = 1.0 / (1.0 + (d2 / r2) * 3.8);
+            let falloff = smoothstep(r2 * 4.5, 0.0, d2);
+            rgb = add_rgb(rgb, ember.rgb, glow * falloff * 0.95);
+        }
+    }
+
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
+/// Torchlit Dungeon: weathered stone dungeon archway flanked by flickering wall torches, drifting embers, and dynamic warm firelight.
+fn render_torchlit_dungeon_pixel(
+    u: f32,
+    v: f32,
+    frame: &TorchlitDungeonFrame,
+) -> (f32, f32, f32) {
+    shade_torchlit_dungeon_pixel(u, u * frame.aspect, v, frame)
+}
+
 /// Stack-allocated column tables for Aurora Drift hoisting all `(u, t)` waves out of the row loop.
 struct AuroraTables {
     /// Primary ribbon centerline per column.
@@ -4030,7 +4627,17 @@ struct CorridorCrawlTables {
     columns: [CorridorColumnHit; MAX_AMBIENT_WIDTH],
 }
 
-/// Stack-only hoisted frame and column tables covering all 8 built-in presets with zero heap allocations.
+/// Stack-allocated column coordinate tables for Torchlit Dungeon (`0` heap allocations).
+struct TorchlitDungeonTables {
+    /// Precomputed wall torches, corridor sconces, and rising embers for this frame.
+    frame: TorchlitDungeonFrame,
+    /// Normalized horizontal pixel centers `u` across `0..width`.
+    u: [f32; MAX_AMBIENT_WIDTH],
+    /// Aspect-scaled horizontal pixel centers `u * frame.aspect` across `0..width`.
+    sx: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-only hoisted frame and column tables covering all 9 built-in presets with zero heap allocations.
 ///
 /// Kept unboxed intentionally so every ambient frame executes with strictly zero heap allocations.
 #[allow(clippy::large_enum_variant)]
@@ -4051,6 +4658,8 @@ enum PreparedFrameTables {
     AssemblyLine(AssemblyLineTables),
     /// Hoisted per-column DDA tables for `AmbientPreset::CorridorCrawl`.
     CorridorCrawl(CorridorCrawlTables),
+    /// Hoisted coordinate and torch tables for `AmbientPreset::TorchlitDungeon`.
+    TorchlitDungeon(TorchlitDungeonTables),
 }
 
 impl PreparedFrameTables {
@@ -4220,6 +4829,20 @@ impl PreparedFrameTables {
                 }
                 Self::CorridorCrawl(tables)
             }
+            AmbientPreset::TorchlitDungeon => {
+                let frame = TorchlitDungeonFrame::new(phase_ms, aspect);
+                let mut tables = TorchlitDungeonTables {
+                    frame,
+                    u: [0.0; MAX_AMBIENT_WIDTH],
+                    sx: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                for x in 0..width {
+                    let u = (x as f32 + 0.5) / width_f32;
+                    tables.u[x] = u;
+                    tables.sx[x] = u * tables.frame.aspect;
+                }
+                Self::TorchlitDungeon(tables)
+            }
         }
     }
 
@@ -4234,6 +4857,7 @@ impl PreparedFrameTables {
             Self::Space(tables) => synthesize_space_row(tables, v, width, row, use_neon),
             Self::AssemblyLine(tables) => synthesize_assembly_line_row(tables, v, width, row),
             Self::CorridorCrawl(tables) => synthesize_corridor_crawl_row(tables, v, width, row),
+            Self::TorchlitDungeon(tables) => synthesize_torchlit_dungeon_row(tables, v, width, row),
         }
     }
 }
@@ -5150,6 +5774,22 @@ fn synthesize_corridor_crawl_row(
             &tables.columns[x],
             frame,
         );
+        row.r[x] = rgb.0;
+        row.g[x] = rgb.1;
+        row.b[x] = rgb.2;
+    }
+}
+
+/// Synthesizes one Torchlit Dungeon scanline in O(width) using hoisted torch and ember states.
+fn synthesize_torchlit_dungeon_row(
+    tables: &TorchlitDungeonTables,
+    v: f32,
+    width: usize,
+    row: &mut RgbRow,
+) {
+    let frame = &tables.frame;
+    for x in 0..width {
+        let rgb = shade_torchlit_dungeon_pixel(tables.u[x], tables.sx[x], v, frame);
         row.r[x] = rgb.0;
         row.g[x] = rgb.1;
         row.b[x] = rgb.2;
