@@ -319,4 +319,103 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn status_bar_per_agent_layouts_map_shell_open_cli_and_agy_tones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use owo_mux_core::{AgentUsageMetrics, DetectedAgentKind, project_status_bar_for_agent};
+
+        let colors = ThemeColors::from_preset(ThemePreset::Midnight);
+        let usage = UsageCacheState::Available(AgentUsageMetrics {
+            epoch_secs: 1_000,
+            five_hour_percent: 0.0,
+            five_hour_reset: String::new(),
+            seven_day_percent: 65.0,
+            seven_day_reset: "4d".into(),
+            pace_percent: -10,
+            five_hour_disabled: true,
+        });
+
+        let shell_view = project_status_bar_for_agent(
+            &StatusBarInput {
+                settings: StatusBarSettings::default(),
+                telemetry: SessionTelemetry::default(),
+                usage: &usage,
+                now_epoch_secs: 1_010,
+                keep_alive_enabled: false,
+                active_host_label: Some("Local"),
+                system_metrics: None,
+            },
+            DetectedAgentKind::Shell,
+            None,
+            Some("Gem"),
+        )
+        .ok_or("expected quiet shell view")?;
+        assert!(shell_view.segments.is_empty());
+        assert_eq!(shell_view.plain_text(), "CPU -- · RAM -- · Disk --");
+
+        let open_cli_view = project_status_bar_for_agent(
+            &StatusBarInput {
+                settings: StatusBarSettings::default(),
+                telemetry: SessionTelemetry {
+                    model_label: Some("Opus 4.6".into()),
+                    context_used_percent: Some(32),
+                    context_tokens: Some(64_000),
+                    session_cost_microdollars: Some(1_250_000),
+                    ..SessionTelemetry::default()
+                },
+                usage: &usage,
+                now_epoch_secs: 1_010,
+                keep_alive_enabled: false,
+                active_host_label: None,
+                system_metrics: None,
+            },
+            DetectedAgentKind::OpenCli,
+            None,
+            None,
+        )
+        .ok_or("expected open cli view")?;
+        assert_eq!(
+            open_cli_view.plain_text(),
+            "Opus 4.6 · ctx 32% 64k · $1.25 · CPU -- · RAM -- · Disk --"
+        );
+        let cost = open_cli_view
+            .segments
+            .iter()
+            .find(|seg| seg.kind == StatusBarSegmentKind::SessionCost)
+            .ok_or("expected cost segment")?;
+        assert_eq!(status_bar_tone_color(cost.tone, colors), colors.text_secondary);
+
+        let agy_view = project_status_bar_for_agent(
+            &StatusBarInput {
+                settings: StatusBarSettings::default(),
+                telemetry: SessionTelemetry {
+                    model_label: Some("Gemini 4 Neon·high".into()),
+                    context_used_percent: Some(15),
+                    context_tokens: Some(150_000),
+                    ..SessionTelemetry::default()
+                },
+                usage: &usage,
+                now_epoch_secs: 1_010,
+                keep_alive_enabled: false,
+                active_host_label: None,
+                system_metrics: None,
+            },
+            DetectedAgentKind::GeminiAntigravity,
+            None,
+            Some("Gem"),
+        )
+        .ok_or("expected agy view")?;
+        assert_eq!(
+            agy_view.plain_text(),
+            "Gemini 4 Neon·high · ctx 15% 150k · Gem · 5h off · 7d 65% (4d) · pace -10% · CPU -- · RAM -- · Disk --"
+        );
+        let pool_seg = agy_view
+            .segments
+            .iter()
+            .find(|seg| seg.kind == StatusBarSegmentKind::QuotaPool)
+            .ok_or("expected pool segment")?;
+        assert_eq!(status_bar_tone_color(pool_seg.tone, colors), colors.text_muted);
+        Ok(())
+    }
 }

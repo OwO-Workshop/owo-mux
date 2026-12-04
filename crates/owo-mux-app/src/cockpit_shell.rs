@@ -18,9 +18,8 @@ use gpui::{
     Window, WindowHandle, canvas, div, prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
-    ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction, AgentRegistry,
-    AgyQuotaSnapshot, AgySessionContext, AmbientPreset, AmbientSliverState, AppSettings,
-    ArtifactError,
+    ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction, AgentContextSnapshot,
+    AgentRegistry, AgyQuotaSnapshot, AmbientPreset, AmbientSliverState, AppSettings, ArtifactError,
     ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate,
     BridgesConfig,
     BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
@@ -71,10 +70,10 @@ use owo_mux_core::{
     is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command,
     load_ambient_state, load_app_settings_or_default, load_ghostty_config_file,
     load_session_history, load_sessions_state, match_configured_repo_for_dir,
-    merge_repo_ticket_records, normalize_html_artifact_path, parse_local_pack_character_id,
-    persisted_adoption_target_index, plan_worktree_dispatch_with_registry,
-    probe_speak_store_fingerprint, project_status_bar_with_context_and_pool,
-    quota_provider_for_agent, record_dismissed_remote_pane,
+    merge_repo_ticket_records, merge_session_telemetry_with_structured, normalize_html_artifact_path,
+    parse_local_pack_character_id, persisted_adoption_target_index,
+    plan_worktree_dispatch_with_registry, probe_speak_store_fingerprint,
+    project_status_bar_for_agent, quota_provider_for_agent, record_dismissed_remote_pane,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
     resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_lifecycle_command,
     resolve_and_parse_ghostty_import,
@@ -159,12 +158,12 @@ use crate::sidebar_rename::{InlineSidebarRename, InlineSidebarRenameOutcome, Sid
 #[cfg(any(test, feature = "sim-harness"))]
 use crate::sim_fixture::{BuiltSimRuntime, SimFixture, SimTempArtifactDir};
 use crate::system_metrics::{
-    FullRefreshMetricsResult, MetricsHostTarget, ProviderQuotaResult,
+    AgentProbeTarget, FullRefreshMetricsResult, MetricsHostTarget, ProviderQuotaResult,
     collect_full_refresh_metrics_for_host, collect_metrics_for_host_with_override,
-    collect_provider_usage_and_agy_context_for_host,
-    collect_status_bar_metrics_for_host_and_provider, current_epoch_secs,
+    collect_provider_usage_and_agent_context_for_host,
+    collect_status_bar_metrics_for_host_and_agent, current_epoch_secs,
     invalidate_all_agy_usage_caches, local_usage_cache_file_present,
-    read_local_agy_session_context,
+    read_local_agent_context_and_codex_quota,
 };
 use crate::terminal_bridge::TerminalBridgeController;
 use crate::terminal_canvas::{
@@ -1001,14 +1000,16 @@ pub struct CockpitShell {
     status_bar_usage_by_host: BTreeMap<(HostId, QuotaProvider), CachedHostUsage>,
     /// Per-Host latest `SystemMetricsSnapshot` powering Bottom Status Bar CPU/RAM/Disk stats and instant `⌘S` System Monitor opens.
     last_system_metrics_by_host: BTreeMap<HostId, owo_mux_core::SystemMetricsSnapshot>,
-    /// Per-Session cached direct `agy` transcript context (`ctx%`, tokens, model label) powering fallback telemetry.
-    status_bar_agy_context_by_session: HashMap<SessionId, AgySessionContext>,
+    /// Per-Session cached structured agent context (`agy`, `codex`, `claude`, `gemini`) powering Tier-2 fallback telemetry.
+    status_bar_agent_context_by_session: HashMap<SessionId, AgentContextSnapshot>,
     /// Background 10 s Utility-QoS usage refresh task active strictly while visible, window active, and plan segments enabled (0 Hz otherwise).
     status_bar_usage_poll_task: Option<Task<()>>,
     /// Host identifier currently targeted by `status_bar_usage_poll_task`, if running.
     status_bar_usage_poll_host_id: Option<HostId>,
     /// Quota provider namespace currently targeted by `status_bar_usage_poll_task`, if running.
     status_bar_usage_poll_provider: Option<QuotaProvider>,
+    /// Active Session identifier currently targeted by `status_bar_usage_poll_task`, ensuring instant per-pane re-probes on tab switch.
+    status_bar_usage_poll_session_id: Option<SessionId>,
     /// Monotonic generation counter invalidating stale Bottom Status Bar usage refreshes on Host switch, hide, or blur.
     status_bar_usage_poll_generation: u64,
     /// Owned one-shot background Utility-QoS task running immediate `⌘R` metrics, plan usage, and `agy` transcript probes.
@@ -1728,10 +1729,11 @@ impl CockpitShell {
             system_monitor_generation: 0,
             status_bar_usage_by_host: BTreeMap::new(),
             last_system_metrics_by_host: BTreeMap::new(),
-            status_bar_agy_context_by_session: HashMap::new(),
+            status_bar_agent_context_by_session: HashMap::new(),
             status_bar_usage_poll_task: None,
             status_bar_usage_poll_host_id: None,
             status_bar_usage_poll_provider: None,
+            status_bar_usage_poll_session_id: None,
             status_bar_usage_poll_generation: 0,
             manual_refresh_task: None,
             manual_refresh_generation: 0,
@@ -2148,10 +2150,11 @@ impl CockpitShell {
             system_monitor_generation: 0,
             status_bar_usage_by_host,
             last_system_metrics_by_host: sim_system_metrics.clone(),
-            status_bar_agy_context_by_session: HashMap::new(),
+            status_bar_agent_context_by_session: HashMap::new(),
             status_bar_usage_poll_task: None,
             status_bar_usage_poll_host_id: None,
             status_bar_usage_poll_provider: None,
+            status_bar_usage_poll_session_id: None,
             status_bar_usage_poll_generation: 0,
             manual_refresh_task: None,
             manual_refresh_generation: 0,
@@ -7209,10 +7212,24 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Returns `(session_id, cwd)` for `session_id` when it is running `agy` (`GeminiAntigravity`) with a non-empty working directory.
-    fn agy_context_target_for_session(&self, session_id: SessionId) -> Option<(SessionId, String)> {
+    /// Returns `true` when `agent` has a structured local/remote store reader (`agy`, `codex`, `claude`, `gemini`).
+    const fn supports_structured_context_probe(agent: DetectedAgentKind) -> bool {
+        matches!(
+            agent,
+            DetectedAgentKind::GeminiAntigravity
+                | DetectedAgentKind::Codex
+                | DetectedAgentKind::ClaudeCode
+                | DetectedAgentKind::GeminiCli
+        )
+    }
+
+    /// Builds `(session_id, AgentProbeTarget)` for `session_id` when it runs a structured-store agent with a non-empty working directory.
+    fn agent_probe_target_for_session(
+        &self,
+        session_id: SessionId,
+    ) -> Option<(SessionId, AgentProbeTarget)> {
         let session = self.runtime.controller().session(session_id)?;
-        if session.detected_agent != DetectedAgentKind::GeminiAntigravity {
+        if !Self::supports_structured_context_probe(session.detected_agent) {
             return None;
         }
         let cwd = session
@@ -7220,46 +7237,58 @@ impl CockpitShell {
             .as_deref()
             .map(str::trim)
             .filter(|dir| !dir.is_empty())?;
-        Some((session.id, cwd.to_string()))
+        let backend = self.runtime.session_backend();
+        let pane_pid = backend
+            .session_pane_info(session_id)
+            .and_then(|(discovered, _)| discovered.pane.pane_pid);
+        let tmux_pane_id = backend.session_tmux_pane_id(session_id);
+        Some((
+            session.id,
+            AgentProbeTarget {
+                agent: session.detected_agent,
+                cwd: cwd.to_string(),
+                pane_pid,
+                tmux_pane_id,
+            },
+        ))
     }
 
-    /// Applies a polled `agy` `transcript.jsonl` context reading to `session_id` if it still matches `(GeminiAntigravity, cwd)`.
+    /// Applies a polled structured agent context reading to `session_id` if it still matches `(polled_agent, polled_cwd)`.
     ///
     /// Returns `(status_bar_context_changed, sidebar_telemetry_changed)`.
-    fn apply_polled_agy_context(
+    fn apply_polled_agent_context(
         &mut self,
         session_id: SessionId,
+        polled_agent: DetectedAgentKind,
         polled_cwd: &str,
-        next_agy_context: Option<AgySessionContext>,
+        next_context: Option<AgentContextSnapshot>,
     ) -> (bool, bool) {
         let still_matching = self
             .runtime
             .controller()
             .session(session_id)
             .is_some_and(|session| {
-                session.detected_agent == DetectedAgentKind::GeminiAntigravity
+                session.detected_agent == polled_agent
                     && session.working_directory.as_deref().map(str::trim) == Some(polled_cwd)
             });
         if !still_matching {
             return (false, false);
         }
         let mut context_changed = false;
-        let prev_ctx = self.status_bar_agy_context_by_session.get(&session_id);
-        if prev_ctx != next_agy_context.as_ref() {
+        let prev_ctx = self.status_bar_agent_context_by_session.get(&session_id);
+        if prev_ctx != next_context.as_ref() {
             context_changed = true;
-            match &next_agy_context {
+            match &next_context {
                 Some(ctx) => {
-                    self.status_bar_agy_context_by_session
+                    self.status_bar_agent_context_by_session
                         .insert(session_id, ctx.clone());
                 }
                 None => {
-                    self.status_bar_agy_context_by_session.remove(&session_id);
+                    self.status_bar_agent_context_by_session.remove(&session_id);
                 }
             }
         }
-        let fallback_pct = next_agy_context
-            .as_ref()
-            .map(|ctx| ctx.context_used_percent);
+        let fallback_pct = next_context.as_ref().map(|ctx| ctx.context_used_percent);
         let now_ms = self.elapsed_ms();
         let telemetry_changed = match self.runtime.set_session_fallback_context_percent(
             session_id,
@@ -7269,7 +7298,7 @@ impl CockpitShell {
             Ok(changed) => changed,
             Err(err) => {
                 eprintln!(
-                    "owo-mux failed to apply agy fallback context for {session_id}: {err}"
+                    "owo-mux failed to apply structured fallback context for {session_id}: {err}"
                 );
                 false
             }
@@ -7278,7 +7307,7 @@ impl CockpitShell {
     }
 
     /// Spawns an immediate one-shot `Utility`-QoS full refresh of active Host system metrics (CPU/RAM/Disk),
-    /// agent plan usage (`5h`/`7d`/`pace`), and `agy` `transcript.jsonl` context % for active and local unfocused `agy` Sessions.
+    /// agent plan usage (`5h`/`7d`/`pace`), and structured context (`agy`, `codex`, `claude`, `gemini`) for active and local unfocused Sessions.
     fn trigger_full_refresh_background_probes(&mut self, cx: &mut Context<Self>) {
         self.manual_refresh_generation = self.manual_refresh_generation.wrapping_add(1);
         let generation = self.manual_refresh_generation;
@@ -7308,10 +7337,10 @@ impl CockpitShell {
             });
 
         let active_session_id = self.runtime.controller().active_session_id();
-        let active_agy_target =
-            active_session_id.and_then(|id| self.agy_context_target_for_session(id));
+        let active_agent_target =
+            active_session_id.and_then(|id| self.agent_probe_target_for_session(id));
         let local_host_id = self.runtime.local_host_id().clone();
-        let extra_local_agy_targets: Vec<(SessionId, String)> = self
+        let extra_local_targets: Vec<(SessionId, AgentProbeTarget)> = self
             .runtime
             .controller()
             .sessions()
@@ -7319,16 +7348,9 @@ impl CockpitShell {
             .filter(|session| {
                 Some(session.id) != active_session_id
                     && session.host_id == local_host_id
-                    && session.detected_agent == DetectedAgentKind::GeminiAntigravity
+                    && Self::supports_structured_context_probe(session.detected_agent)
             })
-            .filter_map(|session| {
-                let cwd = session
-                    .working_directory
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|dir| !dir.is_empty())?;
-                Some((session.id, cwd.to_string()))
-            })
+            .filter_map(|session| self.agent_probe_target_for_session(session.id))
             .collect();
 
         let usage_override = self.bridges_config.usage_tsv_path.clone();
@@ -7336,23 +7358,28 @@ impl CockpitShell {
         let active_provider = self.active_status_bar_quota_provider();
 
         self.manual_refresh_task = Some(cx.spawn(async move |this, cx| {
-            let agy_cwd = active_agy_target.as_ref().map(|(_, cwd)| cwd.clone());
+            let active_probe_clone = active_agent_target.as_ref().map(|(_, probe)| probe.clone());
             let result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
                 let refreshed = collect_full_refresh_metrics_for_host(
                     &target,
                     prev_cpu_ticks.as_ref(),
                     collect_usage,
-                    agy_cwd.as_deref(),
+                    active_probe_clone.as_ref(),
                     usage_override.as_deref(),
                 )?;
-                let extra_contexts: Vec<(SessionId, String, Option<AgySessionContext>)> =
-                    extra_local_agy_targets
-                        .into_iter()
-                        .map(|(session_id, cwd)| {
-                            let ctx = read_local_agy_session_context(Some(cwd.as_str()));
-                            (session_id, cwd, ctx)
-                        })
-                        .collect();
+                let now_epoch = current_epoch_secs();
+                let extra_contexts: Vec<(
+                    SessionId,
+                    DetectedAgentKind,
+                    String,
+                    Option<AgentContextSnapshot>,
+                )> = extra_local_targets
+                    .into_iter()
+                    .map(|(session_id, probe)| {
+                        let (ctx, _) = read_local_agent_context_and_codex_quota(&probe, now_epoch);
+                        (session_id, probe.agent, probe.cwd, ctx)
+                    })
+                    .collect();
                 Ok::<_, CoreError>((refreshed, extra_contexts))
             })
             .await;
@@ -7373,7 +7400,7 @@ impl CockpitShell {
                 }
                 let poll_now = Instant::now();
                 shell
-                    .status_bar_agy_context_by_session
+                    .status_bar_agent_context_by_session
                     .retain(|session_id, _| {
                         shell.runtime.controller().session(*session_id).is_some()
                     });
@@ -7383,7 +7410,8 @@ impl CockpitShell {
                             snapshot,
                             claude_usage,
                             agy_quota,
-                            agy_context: active_agy_context,
+                            codex_usage,
+                            agent_context: active_agent_context,
                         },
                         extra_contexts,
                     )) => {
@@ -7420,21 +7448,35 @@ impl CockpitShell {
                                 collected_at_epoch_secs,
                                 poll_now,
                             );
+                            if let Some(codex_state) = codex_usage {
+                                usage_changed |= CachedHostUsage::record_success(
+                                    &mut shell.status_bar_usage_by_host,
+                                    (active_host_id.clone(), QuotaProvider::Codex),
+                                    codex_state,
+                                    collected_at_epoch_secs,
+                                    poll_now,
+                                );
+                            }
                         }
                         let mut context_changed = false;
                         let mut telemetry_changed = false;
-                        if let Some((session_id, polled_cwd)) = active_agy_target {
-                            let (ctx_changed, tel_changed) = shell.apply_polled_agy_context(
+                        if let Some((session_id, probe)) = active_agent_target {
+                            let (ctx_changed, tel_changed) = shell.apply_polled_agent_context(
                                 session_id,
-                                &polled_cwd,
-                                active_agy_context,
+                                probe.agent,
+                                &probe.cwd,
+                                active_agent_context,
                             );
                             context_changed |= ctx_changed;
                             telemetry_changed |= tel_changed;
                         }
-                        for (session_id, polled_cwd, next_ctx) in extra_contexts {
-                            let (ctx_changed, tel_changed) =
-                                shell.apply_polled_agy_context(session_id, &polled_cwd, next_ctx);
+                        for (session_id, polled_agent, polled_cwd, next_ctx) in extra_contexts {
+                            let (ctx_changed, tel_changed) = shell.apply_polled_agent_context(
+                                session_id,
+                                polled_agent,
+                                &polled_cwd,
+                                next_ctx,
+                            );
                             context_changed |= ctx_changed;
                             telemetry_changed |= tel_changed;
                         }
@@ -7466,7 +7508,9 @@ impl CockpitShell {
                         let changed = if shell.bridges_config.usage_pill_enabled
                             && matches!(
                                 active_provider,
-                                QuotaProvider::Claude | QuotaProvider::Antigravity
+                                QuotaProvider::Claude
+                                    | QuotaProvider::Antigravity
+                                    | QuotaProvider::Codex
                             ) {
                             let (usage_changed, log_error) = CachedHostUsage::record_failure(
                                 &mut shell.status_bar_usage_by_host,
@@ -7859,8 +7903,8 @@ impl CockpitShell {
                     true
                 }
             }
-            QuotaProvider::Antigravity => true,
-            QuotaProvider::Codex | QuotaProvider::None => false,
+            QuotaProvider::Antigravity | QuotaProvider::Codex => true,
+            QuotaProvider::None => false,
         }
     }
 
@@ -7903,7 +7947,7 @@ impl CockpitShell {
             return false;
         }
         if self.app_settings.status_bar.show_system_summary
-            || self.active_agy_context_session().is_some()
+            || self.active_structured_context_target().is_some()
         {
             return true;
         }
@@ -7922,25 +7966,16 @@ impl CockpitShell {
             .unwrap_or_else(|| self.runtime.local_host_id().clone())
     }
 
-    /// Returns `(session_id, cwd)` for the active Session when it is running `agy` (`GeminiAntigravity`)
-    /// with a known working directory, eligible for direct `transcript.jsonl` context reads.
-    fn active_agy_context_session(&self) -> Option<(SessionId, String)> {
-        if !self.app_settings.status_bar.show_context_window {
-            return None;
-        }
-        let controller = self.runtime.controller();
-        let session = controller
-            .active_session_id()
-            .and_then(|id| controller.session(id))?;
-        if session.detected_agent != DetectedAgentKind::GeminiAntigravity {
-            return None;
-        }
-        let cwd = session
-            .working_directory
-            .as_deref()
-            .map(str::trim)
-            .filter(|dir| !dir.is_empty())?;
-        Some((session.id, cwd.to_string()))
+    /// Returns `(session_id, AgentProbeTarget)` for the active Session when it runs a structured-store
+    /// coding agent (`agy`, `codex`, `claude`, `gemini`) with a known working directory.
+    fn active_structured_context_target(&self) -> Option<(SessionId, AgentProbeTarget)> {
+        let session_id = self.runtime.controller().active_session_id()?;
+        let (_, probe) = self.agent_probe_target_for_session(session_id)?;
+        let wants_probe = self.app_settings.status_bar.show_context_window
+            || (probe.agent == DetectedAgentKind::Codex
+                && self.bridges_config.usage_pill_enabled
+                && self.app_settings.status_bar.needs_usage_cache());
+        wants_probe.then_some((session_id, probe))
     }
 
     /// Starts, retargets, or stops the 10 s Utility-QoS background usage cache poller, guaranteeing 0 Hz when hidden or inactive.
@@ -7949,18 +7984,23 @@ impl CockpitShell {
             self.status_bar_usage_poll_task = None;
             self.status_bar_usage_poll_host_id = None;
             self.status_bar_usage_poll_provider = None;
+            self.status_bar_usage_poll_session_id = None;
             return;
         }
         if !self.status_bar_needs_usage_polling() {
             self.status_bar_usage_poll_task = None;
             self.status_bar_usage_poll_host_id = None;
             self.status_bar_usage_poll_provider = None;
+            self.status_bar_usage_poll_session_id = None;
             self.status_bar_usage_poll_generation =
                 self.status_bar_usage_poll_generation.wrapping_add(1);
             return;
         }
         let target_host_id = self.active_status_bar_host_id();
         let target_provider = self.active_status_bar_quota_provider();
+        let active_structured_session_id = self
+            .active_structured_context_target()
+            .map(|(session_id, _)| session_id);
         let needs_initial_metrics = self.app_settings.status_bar.show_system_summary
             && !self.last_system_metrics_by_host.contains_key(&target_host_id);
         let needs_initial_usage = self
@@ -7968,11 +8008,18 @@ impl CockpitShell {
             && !self
                 .status_bar_usage_by_host
                 .contains_key(&(target_host_id.clone(), target_provider));
+        let needs_initial_context = active_structured_session_id.is_some_and(|session_id| {
+            !self
+                .status_bar_agent_context_by_session
+                .contains_key(&session_id)
+        });
         if self.status_bar_usage_poll_task.is_some()
             && self.status_bar_usage_poll_host_id.as_ref() == Some(&target_host_id)
             && self.status_bar_usage_poll_provider == Some(target_provider)
+            && self.status_bar_usage_poll_session_id == active_structured_session_id
             && !needs_initial_metrics
             && !needs_initial_usage
+            && !needs_initial_context
         {
             return;
         }
@@ -7980,6 +8027,7 @@ impl CockpitShell {
             self.status_bar_usage_poll_task = None;
             self.status_bar_usage_poll_host_id = None;
             self.status_bar_usage_poll_provider = None;
+            self.status_bar_usage_poll_session_id = None;
             self.status_bar_usage_poll_generation =
                 self.status_bar_usage_poll_generation.wrapping_add(1);
             return;
@@ -7990,10 +8038,12 @@ impl CockpitShell {
         let generation = self.status_bar_usage_poll_generation;
         self.status_bar_usage_poll_host_id = Some(target_host_id.clone());
         self.status_bar_usage_poll_provider = Some(target_provider);
+        self.status_bar_usage_poll_session_id = active_structured_session_id;
 
         let interval = Duration::from_millis(STATUS_BAR_USAGE_REFRESH_INTERVAL_MS);
         let now = Instant::now();
-        let initial_delay = if needs_initial_metrics || needs_initial_usage {
+        let initial_delay = if needs_initial_metrics || needs_initial_usage || needs_initial_context
+        {
             None
         } else {
             self.status_bar_usage_by_host
@@ -8012,13 +8062,13 @@ impl CockpitShell {
                 let target_for_poll = target.clone();
                 let Ok((
                     poll_provider,
-                    active_agy_target,
+                    active_agent_target,
                     need_metrics,
                     need_usage,
                     prev_cpu_ticks,
                 )) = this.read_with(cx, |shell, _| {
                     let provider = shell.active_status_bar_quota_provider();
-                    let agy_target = shell.active_agy_context_session();
+                    let agent_target = shell.active_structured_context_target();
                     let want_metrics = shell.status_bar_needs_system_metrics_polling()
                         && !shell.is_system_monitor_polling_host(&target_host_id);
                     let want_usage =
@@ -8027,51 +8077,51 @@ impl CockpitShell {
                         .last_system_metrics_by_host
                         .get(&target_host_id)
                         .and_then(|snap| snap.raw_cpu_ticks.clone());
-                    (provider, agy_target, want_metrics, want_usage, prev_ticks)
+                    (provider, agent_target, want_metrics, want_usage, prev_ticks)
                 })
                 else {
                     break;
                 };
-                let agy_cwd_for_poll = active_agy_target.as_ref().map(|(_, cwd)| cwd.clone());
+                let probe_for_poll = active_agent_target.as_ref().map(|(_, probe)| probe.clone());
                 let override_for_poll = usage_override.clone();
                 struct StatusBarPollOutcome {
                     snapshot: Option<owo_mux_core::SystemMetricsSnapshot>,
                     quota: Option<(ProviderQuotaResult, i64)>,
-                    agy_context: Option<AgySessionContext>,
+                    agent_context: Option<AgentContextSnapshot>,
                 }
                 let result: Result<StatusBarPollOutcome, CoreError> = if need_metrics {
                     spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                        let (snapshot, quota, agy_context) =
-                            collect_status_bar_metrics_for_host_and_provider(
+                        let (snapshot, quota, agent_context) =
+                            collect_status_bar_metrics_for_host_and_agent(
                                 &target_for_poll,
                                 prev_cpu_ticks.as_ref(),
                                 poll_provider,
                                 need_usage,
-                                agy_cwd_for_poll.as_deref(),
+                                probe_for_poll.as_ref(),
                                 override_for_poll.as_deref(),
                             )?;
                         let epoch = snapshot.collected_at_epoch_secs;
                         Ok(StatusBarPollOutcome {
                             snapshot: Some(snapshot),
                             quota: need_usage.then_some((quota, epoch)),
-                            agy_context,
+                            agent_context,
                         })
                     })
                     .await
-                } else if need_usage || agy_cwd_for_poll.is_some() {
+                } else if need_usage || probe_for_poll.is_some() {
                     spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                        let (quota, epoch, agy_context) =
-                            collect_provider_usage_and_agy_context_for_host(
+                        let (quota, epoch, agent_context) =
+                            collect_provider_usage_and_agent_context_for_host(
                                 &target_for_poll,
                                 poll_provider,
                                 need_usage,
-                                agy_cwd_for_poll.as_deref(),
+                                probe_for_poll.as_ref(),
                                 override_for_poll.as_deref(),
                             )?;
                         Ok(StatusBarPollOutcome {
                             snapshot: None,
                             quota: need_usage.then_some((quota, epoch)),
-                            agy_context,
+                            agent_context,
                         })
                     })
                     .await
@@ -8079,7 +8129,7 @@ impl CockpitShell {
                     Ok(StatusBarPollOutcome {
                         snapshot: None,
                         quota: None,
-                        agy_context: None,
+                        agent_context: None,
                     })
                 };
 
@@ -8091,11 +8141,12 @@ impl CockpitShell {
                         shell.status_bar_usage_poll_task = None;
                         shell.status_bar_usage_poll_host_id = None;
                         shell.status_bar_usage_poll_provider = None;
+                        shell.status_bar_usage_poll_session_id = None;
                         return false;
                     }
                     let poll_now = Instant::now();
                     shell
-                        .status_bar_agy_context_by_session
+                        .status_bar_agent_context_by_session
                         .retain(|session_id, _| {
                             shell.runtime.controller().session(*session_id).is_some()
                         });
@@ -8103,7 +8154,7 @@ impl CockpitShell {
                         Ok(StatusBarPollOutcome {
                             snapshot: maybe_snapshot,
                             quota: maybe_quota,
-                            agy_context: next_agy_context,
+                            agent_context: next_agent_context,
                         }) => {
                             let mut metrics_changed = false;
                             if let Some(snapshot) = maybe_snapshot {
@@ -8135,6 +8186,15 @@ impl CockpitShell {
                                     next_epoch_secs,
                                     poll_now,
                                 ),
+                                Some((ProviderQuotaResult::Codex(next_state), next_epoch_secs)) => {
+                                    CachedHostUsage::record_success(
+                                        &mut shell.status_bar_usage_by_host,
+                                        (target_host_id.clone(), QuotaProvider::Codex),
+                                        next_state,
+                                        next_epoch_secs,
+                                        poll_now,
+                                    )
+                                }
                                 Some((ProviderQuotaResult::None, _)) => false,
                                 None if !need_usage
                                     && poll_provider == QuotaProvider::Claude
@@ -8155,56 +8215,15 @@ impl CockpitShell {
                             };
                             let mut context_changed = false;
                             let mut telemetry_changed = false;
-                            if let Some((polled_session_id, polled_cwd)) = active_agy_target {
-                                let still_matching = shell
-                                    .runtime
-                                    .controller()
-                                    .session(polled_session_id)
-                                    .is_some_and(|session| {
-                                        session.detected_agent
-                                            == DetectedAgentKind::GeminiAntigravity
-                                            && session
-                                                .working_directory
-                                                .as_deref()
-                                                .map(str::trim)
-                                                == Some(polled_cwd.as_str())
-                                    });
-                                if still_matching {
-                                    let prev_ctx = shell
-                                        .status_bar_agy_context_by_session
-                                        .get(&polled_session_id);
-                                    if prev_ctx != next_agy_context.as_ref() {
-                                        context_changed = true;
-                                        match &next_agy_context {
-                                            Some(ctx) => {
-                                                shell
-                                                    .status_bar_agy_context_by_session
-                                                    .insert(polled_session_id, ctx.clone());
-                                            }
-                                            None => {
-                                                shell
-                                                    .status_bar_agy_context_by_session
-                                                    .remove(&polled_session_id);
-                                            }
-                                        }
-                                    }
-                                    let fallback_pct = next_agy_context
-                                        .as_ref()
-                                        .map(|ctx| ctx.context_used_percent);
-                                    let now_ms = shell.elapsed_ms();
-                                    match shell.runtime.set_session_fallback_context_percent(
-                                        polled_session_id,
-                                        fallback_pct,
-                                        now_ms,
-                                    ) {
-                                        Ok(changed) => telemetry_changed = changed,
-                                        Err(err) => {
-                                            eprintln!(
-                                                "owo-mux failed to apply agy fallback context for {polled_session_id}: {err}"
-                                            );
-                                        }
-                                    }
-                                }
+                            if let Some((polled_session_id, probe)) = active_agent_target {
+                                let (ctx_changed, tel_changed) = shell.apply_polled_agent_context(
+                                    polled_session_id,
+                                    probe.agent,
+                                    &probe.cwd,
+                                    next_agent_context,
+                                );
+                                context_changed |= ctx_changed;
+                                telemetry_changed |= tel_changed;
                             }
                             if metrics_changed || usage_changed || context_changed || telemetry_changed
                             {
@@ -8221,7 +8240,9 @@ impl CockpitShell {
                         Err(err) => {
                             let (changed, log_error) = if matches!(
                                 poll_provider,
-                                QuotaProvider::Claude | QuotaProvider::Antigravity
+                                QuotaProvider::Claude
+                                    | QuotaProvider::Antigravity
+                                    | QuotaProvider::Codex
                             ) {
                                 CachedHostUsage::record_failure(
                                     &mut shell.status_bar_usage_by_host,
@@ -16800,16 +16821,25 @@ impl CockpitShell {
             .iter()
             .find(|host| host.id == active_host_id)
             .map(|host| host.label.as_str());
-        let telemetry = active_session
+        let agent_kind = active_session
+            .map(|session| session.detected_agent)
+            .unwrap_or(DetectedAgentKind::Shell);
+        let primary_telemetry = active_session
             .map(|session| session.telemetry.clone())
             .unwrap_or_default();
-        let active_provider = active_session
-            .map(|session| quota_provider_for_agent(session.detected_agent))
-            .unwrap_or(QuotaProvider::None);
-        let active_agy_model = active_session
-            .filter(|session| session.detected_agent == DetectedAgentKind::GeminiAntigravity)
-            .and_then(|session| self.status_bar_agy_context_by_session.get(&session.id))
-            .and_then(|ctx| ctx.model_label.as_deref());
+        let structured_context = active_session
+            .filter(|session| Self::supports_structured_context_probe(session.detected_agent))
+            .and_then(|session| self.status_bar_agent_context_by_session.get(&session.id));
+        let telemetry =
+            merge_session_telemetry_with_structured(primary_telemetry, structured_context);
+        let active_provider = quota_provider_for_agent(agent_kind);
+        let active_agy_model = (agent_kind == DetectedAgentKind::GeminiAntigravity)
+            .then(|| {
+                structured_context
+                    .and_then(|ctx| ctx.raw_model.as_deref().or(ctx.model_label.as_deref()))
+                    .or(telemetry.model_label.as_deref())
+            })
+            .flatten();
         let (usage_state, usage_now_epoch_secs, quota_pool_badge) = resolve_status_bar_quota(
             &self.status_bar_usage_by_host,
             &active_host_id,
@@ -16823,17 +16853,8 @@ impl CockpitShell {
             effective_status_bar.show_7d_quota = false;
             effective_status_bar.show_pace = false;
         }
-        let agy_context = active_session.and_then(|session| {
-            if session.detected_agent == DetectedAgentKind::GeminiAntigravity
-                && !self.runtime.has_primary_context_telemetry(session.id)
-            {
-                self.status_bar_agy_context_by_session.get(&session.id)
-            } else {
-                None
-            }
-        });
         let system_metrics = self.last_system_metrics_by_host.get(&active_host_id);
-        project_status_bar_with_context_and_pool(
+        project_status_bar_for_agent(
             &StatusBarInput {
                 settings: effective_status_bar,
                 telemetry,
@@ -16843,7 +16864,8 @@ impl CockpitShell {
                 active_host_label,
                 system_metrics,
             },
-            agy_context,
+            agent_kind,
+            None,
             quota_pool_badge,
         )
     }

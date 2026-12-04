@@ -1986,3 +1986,833 @@ fn maps_agents_to_quota_providers_builds_isolated_remote_scripts_and_caches_snap
     assert!(cache.try_begin_probe(&host, 5_020));
     Ok(())
 }
+
+#[test]
+fn extracts_agy_conversation_uuid_from_argv_and_ps_tree_with_strict_validation() -> TestResult {
+    use owo_mux_core::{
+        extract_agy_conversation_id_from_argv, extract_agy_conversation_id_from_ps_tree,
+    };
+
+    let uuid_a = "11111111-2222-3333-4444-555555555555";
+    let uuid_b = "abcdef01-2345-6789-abcd-ef0123456789";
+    let uuid_c = "9999aaaa-bbbb-cccc-dddd-eeeeffff0000";
+
+    assert_eq!(
+        extract_agy_conversation_id_from_argv(&format!("agy --conversation={uuid_a}")).as_deref(),
+        Some(uuid_a)
+    );
+    assert_eq!(
+        extract_agy_conversation_id_from_argv(&format!(
+            "/usr/local/bin/agy --model gemini-4-neon --conversation {uuid_b} --verbose"
+        ))
+        .as_deref(),
+        Some(uuid_b)
+    );
+    assert_eq!(
+        extract_agy_conversation_id_from_argv(&format!("agy --conversation=\"{uuid_c}\""))
+            .as_deref(),
+        Some(uuid_c)
+    );
+    assert_eq!(
+        extract_agy_conversation_id_from_argv(&format!("agy --conversation '{uuid_a}'")).as_deref(),
+        Some(uuid_a)
+    );
+
+    assert_eq!(
+        extract_agy_conversation_id_from_argv("agy --conversation=../escape"),
+        None
+    );
+    assert_eq!(
+        extract_agy_conversation_id_from_argv("agy --conversation=11111111/22222222"),
+        None
+    );
+    assert_eq!(
+        extract_agy_conversation_id_from_argv("agy --conversation=short1"),
+        None
+    );
+    assert_eq!(
+        extract_agy_conversation_id_from_argv("agy --conversation=--------"),
+        None
+    );
+    assert_eq!(
+        extract_agy_conversation_id_from_argv("agy --conversation=zzzzzzzz-1111-2222"),
+        None
+    );
+    assert_eq!(
+        extract_agy_conversation_id_from_argv(&format!("agy -c {uuid_a}")),
+        None
+    );
+    let oversized = "a".repeat(65);
+    assert_eq!(
+        extract_agy_conversation_id_from_argv(&format!("agy --conversation={oversized}")),
+        None
+    );
+
+    let ps_tree = format!(
+        "\
+  100     1 /bin/zsh
+  101   100 /bin/zsh
+  201   101 /usr/local/bin/node /opt/agy/cli.js --conversation={uuid_a}
+  102   100 /bin/zsh
+  202   102 /bin/sh -c agy
+  302   202 /usr/local/bin/agy --conversation {uuid_b}
+  103   100 /usr/local/bin/agy --conversation={uuid_c}
+  104   100 /bin/zsh
+  204   104 vim README.md
+"
+    );
+    assert_eq!(
+        extract_agy_conversation_id_from_ps_tree(&ps_tree, 101).as_deref(),
+        Some(uuid_a)
+    );
+    assert_eq!(
+        extract_agy_conversation_id_from_ps_tree(&ps_tree, 102).as_deref(),
+        Some(uuid_b)
+    );
+    assert_eq!(
+        extract_agy_conversation_id_from_ps_tree(&ps_tree, 103).as_deref(),
+        Some(uuid_c)
+    );
+    assert_eq!(extract_agy_conversation_id_from_ps_tree(&ps_tree, 104), None);
+    assert_eq!(extract_agy_conversation_id_from_ps_tree(&ps_tree, 999), None);
+    Ok(())
+}
+
+#[test]
+fn binds_parallel_agy_panes_by_uuid_and_breaks_symlink_fallback_ties_by_newest_transcript()
+-> TestResult {
+    use std::thread;
+    use std::time::Duration;
+
+    use owo_mux_core::{
+        load_agy_session_context_from_home, load_agy_session_context_from_home_with_conversation,
+        resolve_agy_conversation_ids_from_map,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "owo-mux-agy-parallel-uuid-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let real_repo = root.join("real-vol/shared-repo");
+    let alias_parent = root.join("alias-vol");
+    let alias_repo = alias_parent.join("shared-repo");
+    let cid_older = "1111aaaa-2222-3333-4444-555566667777";
+    let cid_newer = "9999ffff-8888-7777-6666-555544443333";
+    let cid_pane_3 = "deadbeef-0000-1111-2222-333344445555";
+
+    let cache_dir = root.join(".gemini/antigravity-cli/cache");
+    let logs_older = root.join(format!(
+        ".gemini/antigravity-cli/brain/{cid_older}/.system_generated/logs"
+    ));
+    let logs_newer = root.join(format!(
+        ".gemini/antigravity-cli/brain/{cid_newer}/.system_generated/logs"
+    ));
+    let logs_pane_3 = root.join(format!(
+        ".gemini/antigravity-cli/brain/{cid_pane_3}/.system_generated/logs"
+    ));
+
+    fs::create_dir_all(&real_repo)?;
+    fs::create_dir_all(&alias_parent)?;
+    fs::create_dir_all(&cache_dir)?;
+    fs::create_dir_all(&logs_older)?;
+    fs::create_dir_all(&logs_newer)?;
+    fs::create_dir_all(&logs_pane_3)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_repo, &alias_repo)?;
+    #[cfg(not(unix))]
+    fs::create_dir_all(&alias_repo)?;
+
+    fs::write(
+        logs_older.join("transcript.jsonl"),
+        "{\"model\":\"gemini-4-neon-high\",\"input_tokens\":20000,\"cache_read_tokens\":100000}\n",
+    )?;
+    thread::sleep(Duration::from_millis(25));
+    fs::write(
+        logs_newer.join("transcript.jsonl"),
+        "{\"model\":\"claude-opus-5-5-high\",\"input_tokens\":40000,\"cache_read_tokens\":400000}\n",
+    )?;
+    fs::write(
+        logs_pane_3.join("transcript.jsonl"),
+        "{\"model\":\"gemini-3-pro\",\"input_tokens\":5000,\"cache_read_tokens\":65000}\n",
+    )?;
+
+    let mut conv_map = BTreeMap::new();
+    conv_map.insert(
+        alias_repo.to_string_lossy().into_owned(),
+        JsonValue::String(cid_older.into()),
+    );
+    conv_map.insert(
+        real_repo.to_string_lossy().into_owned(),
+        JsonValue::String(cid_newer.into()),
+    );
+    let map_json = JsonValue::Object(conv_map).to_json_string();
+    fs::write(cache_dir.join("last_conversations.json"), &map_json)?;
+
+    let real_canon = fs::canonicalize(&real_repo)?
+        .to_string_lossy()
+        .into_owned();
+    let all_ids = resolve_agy_conversation_ids_from_map(
+        &map_json,
+        &alias_repo.to_string_lossy(),
+        Some(&real_canon),
+        |key| {
+            fs::canonicalize(key)
+                .ok()
+                .and_then(|p| p.to_str().map(ToString::to_string))
+        },
+    );
+    assert_eq!(all_ids.len(), 2);
+    assert!(all_ids.iter().any(|id| id == cid_older));
+    assert!(all_ids.iter().any(|id| id == cid_newer));
+
+    let fallback_ctx =
+        load_agy_session_context_from_home(&root, &alias_repo.to_string_lossy())
+            .ok_or("expected newest transcript via symlink tie-break")?;
+    assert_eq!(fallback_ctx.context_used_percent, 44);
+    assert_eq!(fallback_ctx.formatted_tokens, "440k");
+    assert_eq!(
+        fallback_ctx.model_label.as_deref(),
+        Some("Claude Opus 5.5·high")
+    );
+
+    let pane_1 = load_agy_session_context_from_home_with_conversation(
+        &root,
+        &real_repo.to_string_lossy(),
+        Some(cid_older),
+    )
+    .ok_or("expected pane 1 distinct context")?;
+    let pane_2 = load_agy_session_context_from_home_with_conversation(
+        &root,
+        &real_repo.to_string_lossy(),
+        Some(cid_newer),
+    )
+    .ok_or("expected pane 2 distinct context")?;
+    let pane_3 = load_agy_session_context_from_home_with_conversation(
+        &root,
+        &real_repo.to_string_lossy(),
+        Some(cid_pane_3),
+    )
+    .ok_or("expected pane 3 distinct context")?;
+
+    assert_eq!(pane_1.context_used_percent, 12);
+    assert_eq!(pane_1.formatted_tokens, "120k");
+    assert_eq!(pane_2.context_used_percent, 44);
+    assert_eq!(pane_2.formatted_tokens, "440k");
+    assert_eq!(pane_3.context_used_percent, 7);
+    assert_eq!(pane_3.formatted_tokens, "70k");
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn parses_codex_rollout_tail_and_loads_from_home_with_last_token_usage_and_rate_limits()
+-> TestResult {
+    use owo_mux_core::{load_codex_session_telemetry_from_home, parse_codex_rollout_tail};
+
+    let now_epoch: i64 = 1_796_350_000;
+    let rollout_jsonl = r#"truncated-head-bytes"}
+{"timestamp":"2026-12-04T09:00:00Z","type":"session_meta","payload":{"id":"sess-1","cwd":"/workspace/codex-app","model":"gpt-5.3-codex"}}
+{"timestamp":"2026-12-04T09:01:00Z","type":"turn_context","payload":{"cwd":"/workspace/codex-app","model":"gpt-5.3-codex","effort":"high"}}
+{"timestamp":"2026-12-04T09:02:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500000,"cached_input_tokens":400000,"output_tokens":12000,"total_tokens":512000},"last_token_usage":{"input_tokens":64000,"cached_input_tokens":48000,"output_tokens":1200,"total_tokens":65200},"model_context_window":258400},"rate_limits":{"primary":{"used_percent":18.4,"window_minutes":300,"resets_at":1796362600},"secondary":{"used_percent":24.6,"window_minutes":10080,"resets_at":1796868400}}}}
+{"timestamp":"2026-12-04T09:03:00Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":null}}
+"#;
+
+    let parsed = parse_codex_rollout_tail(rollout_jsonl).ok_or("expected codex telemetry")?;
+    let ctx = parsed.context.as_ref().ok_or("expected codex context")?;
+    assert_eq!(ctx.context_tokens, 65_200);
+    assert_eq!(ctx.context_window, 258_400);
+    assert_eq!(ctx.context_used_percent, 25);
+    assert_eq!(ctx.formatted_tokens, "65k");
+    assert_eq!(ctx.model_label.as_deref(), Some("GPT 5.3 Codex"));
+    assert_eq!(ctx.effort_label.as_deref(), Some("high"));
+
+    let usage = parsed
+        .to_usage_metrics(now_epoch)
+        .ok_or("expected codex quota metrics")?;
+    assert!(!usage.five_hour_disabled);
+    assert!((usage.five_hour_percent - 18.4).abs() < 0.05);
+    assert_eq!(usage.five_hour_reset, "3h30m");
+    assert!((usage.seven_day_percent - 24.6).abs() < 0.05);
+    assert_eq!(usage.seven_day_reset, "6d");
+
+    let input_plus_cached_only = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"cached_input_tokens":40000},"model_context_window":200000}}}"#;
+    let parsed_no_total = parse_codex_rollout_tail(input_plus_cached_only)
+        .ok_or("expected codex telemetry without total_tokens")?;
+    let ctx2 = parsed_no_total
+        .context
+        .as_ref()
+        .ok_or("expected context without total_tokens")?;
+    assert_eq!(ctx2.context_tokens, 50_000);
+    assert_eq!(ctx2.context_used_percent, 25);
+    assert!(parsed_no_total.to_usage_metrics(now_epoch).is_none());
+
+    assert!(parse_codex_rollout_tail("").is_none());
+    assert!(parse_codex_rollout_tail("{\"type\":\"user\",\"content\":\"hello\"}\n").is_none());
+
+    let root = std::env::temp_dir().join(format!("owo-mux-codex-home-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let repo_dir = root.join("workspace/demo");
+    let sessions_dir = root.join(".codex/sessions/2026/12/04");
+    fs::create_dir_all(&repo_dir)?;
+    fs::create_dir_all(&sessions_dir)?;
+    let rollout_path = sessions_dir.join("rollout-2026-12-04T09-00-00-abc.jsonl");
+    fs::write(
+        &rollout_path,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{},\"model\":\"gpt-5.3-codex\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":51680,\"cached_input_tokens\":40000,\"total_tokens\":51680}},\"model_context_window\":258400}},\"rate_limits\":{{\"primary\":{{\"used_percent\":12,\"resets_at\":1796362600}},\"secondary\":{{\"used_percent\":30,\"resets_at\":1796868400}}}}}}}}\n",
+            JsonValue::String(repo_dir.to_string_lossy().into_owned()).to_json_string()
+        ),
+    )?;
+
+    let loaded = load_codex_session_telemetry_from_home(&root, &repo_dir.to_string_lossy())
+        .ok_or("expected codex session loaded from home")?;
+    let loaded_ctx = loaded.context.as_ref().ok_or("expected loaded codex ctx")?;
+    assert_eq!(loaded_ctx.context_used_percent, 20);
+    assert_eq!(loaded_ctx.formatted_tokens, "52k");
+    assert!(loaded.to_usage_metrics(now_epoch).is_some());
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn parses_claude_transcript_tail_and_loads_from_home_for_200k_and_1m_models() -> TestResult {
+    use owo_mux_core::{load_claude_session_context_from_home, parse_claude_transcript_tail};
+
+    let jsonl_1m = r#"partial-head-chunk"}
+{"type":"user","message":{"role":"user","content":"ignored prose"}}
+{"type":"assistant","isSidechain":true,"message":{"model":"claude-haiku-4-5","usage":{"input_tokens":500,"cache_creation_input_tokens":0,"cache_read_input_tokens":500}}}
+{"type":"assistant","message":{"model":"claude-opus-4-6","role":"assistant","usage":{"input_tokens":2000,"cache_creation_input_tokens":18000,"cache_read_input_tokens":180000,"output_tokens":750}}}
+{"type":"assistant","isSidechain":true,"message":{"model":"claude-haiku-4-5","usage":{"input_tokens":100,"cache_creation_input_tokens":0,"cache_read_input_tokens":100}}}
+"#;
+    let parsed_1m = parse_claude_transcript_tail(jsonl_1m).ok_or("expected claude 1m context")?;
+    assert_eq!(parsed_1m.context_tokens, 200_000);
+    assert_eq!(parsed_1m.context_window, 1_000_000);
+    assert_eq!(parsed_1m.context_used_percent, 20);
+    assert_eq!(parsed_1m.formatted_tokens, "200k");
+    assert_eq!(parsed_1m.model_label.as_deref(), Some("Claude Opus 4.6"));
+
+    let jsonl_200k = r#"{"type":"assistant","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":10000,"cache_creation_input_tokens":20000,"cache_read_input_tokens":70000}}}"#;
+    let parsed_200k =
+        parse_claude_transcript_tail(jsonl_200k).ok_or("expected claude 200k context")?;
+    assert_eq!(parsed_200k.context_tokens, 100_000);
+    assert_eq!(parsed_200k.context_window, 200_000);
+    assert_eq!(parsed_200k.context_used_percent, 50);
+    assert_eq!(parsed_200k.formatted_tokens, "100k");
+    assert_eq!(parsed_200k.model_label.as_deref(), Some("Claude Sonnet 4.5"));
+
+    assert!(parse_claude_transcript_tail("").is_none());
+    assert!(
+        parse_claude_transcript_tail(
+            r#"{"type":"assistant","message":{"model":"<synthetic>","usage":{"input_tokens":0}}}"#
+        )
+        .is_none()
+    );
+
+    let root =
+        std::env::temp_dir().join(format!("owo-mux-claude-home-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let repo_dir = root.join("workspace/my_repo");
+    fs::create_dir_all(&repo_dir)?;
+    let encoded_dir = repo_dir
+        .to_string_lossy()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let project_dir = root.join(".claude/projects").join(encoded_dir);
+    fs::create_dir_all(&project_dir)?;
+    fs::write(project_dir.join("session-1.jsonl"), jsonl_1m)?;
+
+    let loaded = load_claude_session_context_from_home(&root, &repo_dir.to_string_lossy())
+        .ok_or("expected claude context from home")?;
+    assert_eq!(loaded.context_used_percent, 20);
+    assert_eq!(loaded.formatted_tokens, "200k");
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn parses_gemini_cli_chat_usage_and_loads_from_home() -> TestResult {
+    use owo_mux_core::{load_gemini_cli_session_context_from_home, parse_gemini_cli_chat_usage};
+
+    let chat_json = r#"{
+        "sessionId": "gem-1",
+        "messages": [
+            {"type": "user", "content": "ignored"},
+            {"type": "gemini", "model": "gemini-2.5-pro", "tokens": {"input": 50000, "output": 800, "cached": 30000}},
+            {"type": "user", "content": "ignored 2"},
+            {"type": "gemini", "model": "gemini-2.5-pro", "tokens": {"input": 140000, "output": 1200, "cached": 110000}}
+        ]
+    }"#;
+    let parsed = parse_gemini_cli_chat_usage(chat_json).ok_or("expected gemini cli context")?;
+    assert_eq!(parsed.context_tokens, 140_000);
+    assert_eq!(parsed.context_window, 1_000_000);
+    assert_eq!(parsed.context_used_percent, 14);
+    assert_eq!(parsed.formatted_tokens, "140k");
+    assert_eq!(parsed.model_label.as_deref(), Some("Gemini 2.5 Pro"));
+
+    let usage_metadata_json = r#"{
+        "model": "gemini-3-pro",
+        "messages": [
+            {"role": "model", "usageMetadata": {"promptTokenCount": 260000}}
+        ]
+    }"#;
+    let parsed_meta =
+        parse_gemini_cli_chat_usage(usage_metadata_json).ok_or("expected usageMetadata context")?;
+    assert_eq!(parsed_meta.context_tokens, 260_000);
+    assert_eq!(parsed_meta.context_used_percent, 26);
+    assert_eq!(parsed_meta.model_label.as_deref(), Some("Gemini 3 Pro"));
+
+    assert!(parse_gemini_cli_chat_usage("{\"messages\":[]}").is_none());
+    assert!(parse_gemini_cli_chat_usage("not json").is_none());
+
+    let root =
+        std::env::temp_dir().join(format!("owo-mux-gemini-home-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let repo_dir = root.join("workspace/gem-repo");
+    let chats_dir = root.join(".gemini/tmp/project-hash-1/chats");
+    fs::create_dir_all(&repo_dir)?;
+    fs::create_dir_all(&chats_dir)?;
+    fs::write(
+        root.join(".gemini/tmp/project-hash-1/.project_root"),
+        repo_dir.to_string_lossy().as_bytes(),
+    )?;
+    fs::write(chats_dir.join("session-2026-12-04.json"), chat_json)?;
+
+    let loaded = load_gemini_cli_session_context_from_home(&root, &repo_dir.to_string_lossy())
+        .ok_or("expected gemini cli context from home")?;
+    assert_eq!(loaded.context_used_percent, 14);
+    assert_eq!(loaded.formatted_tokens, "140k");
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn projects_tailored_per_agent_statusline_layouts_and_per_field_telemetry_merge() -> TestResult {
+    use owo_mux_core::{
+        AgentContextSnapshot, DetectedAgentKind, SessionTelemetry, StatusBarInput,
+        StatusBarSegmentKind, StatusBarSettings, StatusBarTone,
+        merge_session_telemetry_with_structured, project_status_bar_for_agent,
+    };
+
+    let fresh_usage = UsageCacheState::Available(AgentUsageMetrics {
+        epoch_secs: 1_000,
+        five_hour_percent: 22.0,
+        five_hour_reset: "3h10m".into(),
+        seven_day_percent: 45.0,
+        seven_day_reset: "5d2h".into(),
+        pace_percent: 4,
+        five_hour_disabled: false,
+    });
+    let disabled_5h_usage = UsageCacheState::Available(AgentUsageMetrics {
+        epoch_secs: 1_000,
+        five_hour_percent: 0.0,
+        five_hour_reset: String::new(),
+        seven_day_percent: 60.0,
+        seven_day_reset: "4d1h".into(),
+        pace_percent: -10,
+        five_hour_disabled: true,
+    });
+    let settings = StatusBarSettings::default();
+
+    let structured_claude = AgentContextSnapshot {
+        context_used_percent: 20,
+        context_tokens: 200_000,
+        context_window: 1_000_000,
+        formatted_tokens: "200k".into(),
+        model_label: Some("Claude Opus 4.6".into()),
+        effort_label: Some("high".into()),
+        raw_model: Some("claude-opus-4-6".into()),
+    };
+    let merged_match = merge_session_telemetry_with_structured(
+        SessionTelemetry {
+            context_used_percent: Some(20),
+            active_subagents: Some(2),
+            ..SessionTelemetry::default()
+        },
+        Some(&structured_claude),
+    );
+    assert_eq!(merged_match.context_used_percent, Some(20));
+    assert_eq!(merged_match.context_tokens, Some(200_000));
+    assert_eq!(merged_match.model_label.as_deref(), Some("Claude Opus 4.6"));
+    assert_eq!(merged_match.effort_label.as_deref(), Some("high"));
+
+    let merged_conflict = merge_session_telemetry_with_structured(
+        SessionTelemetry {
+            context_used_percent: Some(42),
+            ..SessionTelemetry::default()
+        },
+        Some(&structured_claude),
+    );
+    assert_eq!(merged_conflict.context_used_percent, Some(42));
+    assert_eq!(merged_conflict.context_tokens, None);
+    assert_eq!(
+        merged_conflict.model_label.as_deref(),
+        Some("Claude Opus 4.6")
+    );
+
+    let claude_view = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings,
+            telemetry: merged_match,
+            usage: &fresh_usage,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::ClaudeCode,
+        None,
+        None,
+    )
+    .ok_or("expected claude view")?;
+    assert_eq!(
+        claude_view.plain_text(),
+        "Claude Opus 4.6·high · ctx 20% 200k · ⚡ 2 · 5h 22% (3h) · 7d 45% (5d) · pace +4% · CPU -- · RAM -- · Disk --"
+    );
+
+    let agy_view = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings,
+            telemetry: SessionTelemetry {
+                model_label: Some("Gemini 4 Neon·high".into()),
+                context_used_percent: Some(8),
+                context_tokens: Some(82_000),
+                active_subagents: Some(1),
+                ..SessionTelemetry::default()
+            },
+            usage: &disabled_5h_usage,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::GeminiAntigravity,
+        None,
+        Some("Gem"),
+    )
+    .ok_or("expected agy view")?;
+    assert_eq!(
+        agy_view.plain_text(),
+        "Gemini 4 Neon·high · ctx 8% 82k · ⚡ 1 · Gem · 5h off · 7d 60% (4d) · pace -10% · CPU -- · RAM -- · Disk --"
+    );
+
+    let codex_view = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings,
+            telemetry: SessionTelemetry {
+                model_label: Some("GPT 5.3 Codex".into()),
+                context_used_percent: Some(25),
+                context_tokens: Some(65_200),
+                active_subagents: Some(1),
+                ..SessionTelemetry::default()
+            },
+            usage: &fresh_usage,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::Codex,
+        None,
+        None,
+    )
+    .ok_or("expected codex view")?;
+    assert_eq!(
+        codex_view.plain_text(),
+        "GPT 5.3 Codex · ctx 25% 65k · ⚡ 1 · 5h 22% (3h) · 7d 45% (5d) · pace +4% · CPU -- · RAM -- · Disk --"
+    );
+
+    let codex_api_only = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings,
+            telemetry: SessionTelemetry {
+                model_label: Some("GPT 5.3 Codex".into()),
+                context_used_percent: Some(15),
+                context_tokens: Some(30_000),
+                ..SessionTelemetry::default()
+            },
+            usage: &UsageCacheState::Missing,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::Codex,
+        None,
+        None,
+    )
+    .ok_or("expected codex api-only view")?;
+    assert_eq!(
+        codex_api_only.plain_text(),
+        "GPT 5.3 Codex · ctx 15% 30k · CPU -- · RAM -- · Disk --"
+    );
+
+    let gemini_cli_view = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings,
+            telemetry: SessionTelemetry {
+                model_label: Some("Gemini 2.5 Pro".into()),
+                context_used_percent: Some(14),
+                context_tokens: Some(140_000),
+                active_subagents: Some(2),
+                ..SessionTelemetry::default()
+            },
+            usage: &fresh_usage,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::GeminiCli,
+        None,
+        Some("Gem"),
+    )
+    .ok_or("expected gemini cli view")?;
+    assert_eq!(
+        gemini_cli_view.plain_text(),
+        "Gemini 2.5 Pro · ctx 14% 140k · ⚡ 2 · CPU -- · RAM -- · Disk --"
+    );
+
+    let open_cli_view = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings,
+            telemetry: SessionTelemetry {
+                model_label: Some("Opus 4.6".into()),
+                context_used_percent: Some(30),
+                context_tokens: Some(60_000),
+                session_cost_microdollars: Some(420_000),
+                ..SessionTelemetry::default()
+            },
+            usage: &fresh_usage,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::OpenCli,
+        None,
+        None,
+    )
+    .ok_or("expected open cli view")?;
+    assert_eq!(
+        open_cli_view.plain_text(),
+        "Opus 4.6 · ctx 30% 60k · $0.42 · CPU -- · RAM -- · Disk --"
+    );
+    let cost_seg = open_cli_view
+        .segments
+        .iter()
+        .find(|seg| seg.kind == StatusBarSegmentKind::SessionCost)
+        .ok_or("expected session cost segment")?;
+    assert_eq!(cost_seg.value, "$0.42");
+    assert_eq!(cost_seg.tone, StatusBarTone::Neutral);
+
+    let shell_quiet = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings,
+            telemetry: SessionTelemetry::default(),
+            usage: &fresh_usage,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::Shell,
+        None,
+        Some("Gem"),
+    )
+    .ok_or("expected quiet shell view")?;
+    assert!(shell_quiet.segments.is_empty());
+    assert_eq!(shell_quiet.plain_text(), "CPU -- · RAM -- · Disk --");
+
+    let shell_with_subagents = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings,
+            telemetry: SessionTelemetry {
+                active_subagents: Some(3),
+                ..SessionTelemetry::default()
+            },
+            usage: &fresh_usage,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::Shell,
+        None,
+        None,
+    )
+    .ok_or("expected shell view with explicit subagents")?;
+    assert_eq!(shell_with_subagents.segments.len(), 1);
+    assert_eq!(
+        shell_with_subagents.segments[0].kind,
+        StatusBarSegmentKind::Subagents
+    );
+    assert_eq!(
+        shell_with_subagents.plain_text(),
+        "⚡ 3 · CPU -- · RAM -- · Disk --"
+    );
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn executes_remote_agent_scripts_for_codex_claude_gemini_and_agy_without_prose_leakage() -> TestResult
+{
+    use std::process::Command;
+
+    use owo_mux_core::{
+        DetectedAgentKind, build_remote_usage_cache_script_for_agent,
+        parse_collected_usage_and_context_output,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "owo-mux-remote-agents-sh-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let fake_home = root.join("home");
+    let repo_dir = root.join("workspace/demo-repo");
+    fs::create_dir_all(&fake_home)?;
+    fs::create_dir_all(&repo_dir)?;
+    let repo_str = repo_dir.to_string_lossy().into_owned();
+    let secret_prose = "TOP_SECRET_CONVERSATION_PROSE_NEVER_EMIT";
+
+    let codex_dir = fake_home.join(".codex/sessions/2026/12/04");
+    fs::create_dir_all(&codex_dir)?;
+    fs::write(
+        codex_dir.join("rollout-2026-12-04T10-00-00-test.jsonl"),
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{},\"model\":\"gpt-5.3-codex\",\"effort\":\"high\"}}}}\n\
+{{\"type\":\"user_message\",\"payload\":{{\"text\":\"{secret_prose}\"}}}}\n\
+{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":64600,\"cached_input_tokens\":40000,\"total_tokens\":64600}},\"model_context_window\":258400}},\"rate_limits\":{{\"primary\":{{\"used_percent\":15.0,\"resets_at\":2099000000}},\"secondary\":{{\"used_percent\":28.0,\"resets_at\":2099500000}}}}}}}}\n",
+            JsonValue::String(repo_str.clone()).to_json_string()
+        ),
+    )?;
+
+    let encoded_claude_dir: String = repo_str
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let claude_dir = fake_home.join(".claude/projects").join(encoded_claude_dir);
+    fs::create_dir_all(&claude_dir)?;
+    fs::write(
+        claude_dir.join("sess-1.jsonl"),
+        format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"model\":\"claude-opus-4-6\",\"content\":\"{secret_prose}\",\"usage\":{{\"input_tokens\":5000,\"cache_creation_input_tokens\":15000,\"cache_read_input_tokens\":180000}}}}}}\n"
+        ),
+    )?;
+
+    let gemini_chats_dir = fake_home.join(".gemini/tmp/hash-demo/chats");
+    fs::create_dir_all(&gemini_chats_dir)?;
+    fs::write(
+        fake_home.join(".gemini/tmp/hash-demo/.project_root"),
+        repo_str.as_bytes(),
+    )?;
+    fs::write(
+        gemini_chats_dir.join("session-1.json"),
+        format!(
+            "{{\"messages\":[{{\"type\":\"user\",\"content\":\"{secret_prose}\"}},{{\"type\":\"gemini\",\"model\":\"gemini-2.5-pro\",\"content\":\"{secret_prose}\",\"tokens\":{{\"input\":180000}}}}]}}"
+        ),
+    )?;
+
+    let run_sh = |script: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .env("HOME", &fake_home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()?;
+        assert!(output.status.success(), "sh failed: {:?}", output);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            !stdout.contains(secret_prose),
+            "remote probe must never emit conversation prose"
+        );
+        Ok(stdout)
+    };
+
+    let codex_script = build_remote_usage_cache_script_for_agent(
+        DetectedAgentKind::Codex,
+        Some(&repo_str),
+        None,
+        None,
+        true,
+        false,
+    );
+    let codex_out = run_sh(&codex_script)?;
+    let codex_parsed = parse_collected_usage_and_context_output(&codex_out, 1_796_350_000);
+    let codex_tel = codex_parsed
+        .codex_telemetry
+        .ok_or("expected parsed remote codex telemetry")?;
+    let codex_ctx = codex_tel.context.as_ref().ok_or("expected codex context")?;
+    assert_eq!(codex_ctx.context_used_percent, 25);
+    assert_eq!(codex_ctx.formatted_tokens, "65k");
+    assert_eq!(codex_ctx.model_label.as_deref(), Some("GPT 5.3 Codex"));
+    assert!(codex_tel.to_usage_metrics(1_796_350_000).is_some());
+
+    let claude_script = build_remote_usage_cache_script_for_agent(
+        DetectedAgentKind::ClaudeCode,
+        Some(&repo_str),
+        None,
+        None,
+        true,
+        false,
+    );
+    let claude_out = run_sh(&claude_script)?;
+    let claude_parsed = parse_collected_usage_and_context_output(&claude_out, 0);
+    let claude_ctx = claude_parsed
+        .claude_context
+        .ok_or("expected parsed remote claude context")?;
+    assert_eq!(claude_ctx.context_used_percent, 20);
+    assert_eq!(claude_ctx.formatted_tokens, "200k");
+    assert_eq!(claude_ctx.model_label.as_deref(), Some("Claude Opus 4.6"));
+
+    let gemini_script = build_remote_usage_cache_script_for_agent(
+        DetectedAgentKind::GeminiCli,
+        Some(&repo_str),
+        None,
+        None,
+        false,
+        false,
+    );
+    let gemini_out = run_sh(&gemini_script)?;
+    let gemini_parsed = parse_collected_usage_and_context_output(&gemini_out, 0);
+    let gemini_ctx = gemini_parsed
+        .gemini_context
+        .ok_or("expected parsed remote gemini cli context")?;
+    assert_eq!(gemini_ctx.context_used_percent, 18);
+    assert_eq!(gemini_ctx.formatted_tokens, "180k");
+    assert_eq!(gemini_ctx.model_label.as_deref(), Some("Gemini 2.5 Pro"));
+
+    let agy_injection_script = build_remote_usage_cache_script_for_agent(
+        DetectedAgentKind::GeminiAntigravity,
+        Some(&repo_str),
+        Some("%17; touch /pwned"),
+        Some("bad/socket"),
+        false,
+        false,
+    );
+    assert!(!agy_injection_script.contains("touch /pwned"));
+    assert!(!agy_injection_script.contains("bad/socket"));
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
