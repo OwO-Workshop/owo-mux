@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crate::agent_detect::DetectedAgentKind;
+use crate::error::CoreError;
 
 /// Unique identifier for a Host (`local`, `devbox`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -204,6 +205,183 @@ impl SessionTelemetry {
 
 /// Maximum Unicode scalar length allowed for a Sidebar Session folder name (matches bounded single-line Sidebar header width).
 pub const MAX_FOLDER_NAME_CHARS: usize = 64;
+/// Maximum Unicode scalar length allowed for an external app identifier (`bundle_id` or `app_name`).
+pub const MAX_EXTERNAL_APP_IDENTIFIER_CHARS: usize = 256;
+/// Maximum Unicode scalar length allowed for a custom external app Sidebar subtitle.
+pub const MAX_EXTERNAL_APP_SUBTITLE_CHARS: usize = 160;
+
+/// Returns `true` when `ch` is a shell metacharacter forbidden in external app targets.
+const fn is_shell_metacharacter(ch: char) -> bool {
+    matches!(
+        ch,
+        ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '{' | '}' | '\\' | '"' | '\'' | '*' | '?' | '~' | '!'
+    )
+}
+
+/// Validates and trims a macOS bundle identifier (`bundle_id`) for an external app target.
+pub fn validate_external_app_bundle_id(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.bundle_id".into(),
+            message: "bundle_id cannot be empty".into(),
+        });
+    }
+    if trimmed.starts_with('-') {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.bundle_id".into(),
+            message: "bundle_id cannot start with '-'".into(),
+        });
+    }
+    let char_count = trimmed.chars().count();
+    if char_count > MAX_EXTERNAL_APP_IDENTIFIER_CHARS {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.bundle_id".into(),
+            message: format!(
+                "bundle_id exceeds maximum length of {MAX_EXTERNAL_APP_IDENTIFIER_CHARS} characters"
+            ),
+        });
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || is_shell_metacharacter(ch)
+            || ch == '/'
+    }) {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.bundle_id".into(),
+            message: "bundle_id contains invalid characters".into(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates and trims an external desktop application display name (`app_name`).
+pub fn validate_external_app_name(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.app_name".into(),
+            message: "app_name cannot be empty".into(),
+        });
+    }
+    if trimmed.starts_with('-') {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.app_name".into(),
+            message: "app_name cannot start with '-'".into(),
+        });
+    }
+    let char_count = trimmed.chars().count();
+    if char_count > MAX_EXTERNAL_APP_IDENTIFIER_CHARS {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.app_name".into(),
+            message: format!(
+                "app_name exceeds maximum length of {MAX_EXTERNAL_APP_IDENTIFIER_CHARS} characters"
+            ),
+        });
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || is_shell_metacharacter(ch) || ch == '/')
+    {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.app_name".into(),
+            message: "app_name contains invalid characters".into(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates and normalizes an optional custom Sidebar subtitle, returning `Ok(None)` for blank input.
+pub fn validate_external_app_subtitle(raw: &str) -> Result<Option<String>, CoreError> {
+    if raw.chars().any(|ch| ch.is_control() && !matches!(ch, '\t')) {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.subtitle".into(),
+            message: "subtitle cannot contain control characters".into(),
+        });
+    }
+    let collapsed: String = raw
+        .chars()
+        .map(|ch| if ch == '\t' { ' ' } else { ch })
+        .collect();
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_EXTERNAL_APP_SUBTITLE_CHARS {
+        return Err(CoreError::InvalidConfig {
+            key: "external_app.subtitle".into(),
+            message: format!(
+                "subtitle exceeds maximum length of {MAX_EXTERNAL_APP_SUBTITLE_CHARS} characters"
+            ),
+        });
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Target metadata identifying an external local desktop application tracked as a first-class Sidebar Session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalAppTarget {
+    /// macOS bundle identifier (for example `"com.example.tool"`), when provided.
+    pub bundle_id: Option<String>,
+    /// Desktop application display name (for example `"Preview"`), when provided.
+    pub app_name: Option<String>,
+    /// Positive OS process identifier (`> 0`), when provided.
+    pub pid: Option<u32>,
+    /// Optional custom subtitle rendered under the Sidebar Session card.
+    pub subtitle: Option<String>,
+}
+
+impl ExternalAppTarget {
+    /// Constructs and strictly validates an `ExternalAppTarget`, requiring at least one of `bundle_id`, `app_name`, or positive `pid`.
+    pub fn new(
+        bundle_id: Option<String>,
+        app_name: Option<String>,
+        pid: Option<u32>,
+        subtitle: Option<String>,
+    ) -> Result<Self, CoreError> {
+        let bundle_id = match bundle_id {
+            Some(raw) => Some(validate_external_app_bundle_id(&raw)?),
+            None => None,
+        };
+        let app_name = match app_name {
+            Some(raw) => Some(validate_external_app_name(&raw)?),
+            None => None,
+        };
+        if pid == Some(0) {
+            return Err(CoreError::InvalidConfig {
+                key: "external_app.pid".into(),
+                message: "pid must be a positive integer".into(),
+            });
+        }
+        let subtitle = match subtitle {
+            Some(raw) => validate_external_app_subtitle(&raw)?,
+            None => None,
+        };
+        if bundle_id.is_none() && app_name.is_none() && pid.is_none() {
+            return Err(CoreError::InvalidConfig {
+                key: "external_app".into(),
+                message: "specify at least one of `bundle_id`, `app_name`, or `pid`".into(),
+            });
+        }
+        Ok(Self {
+            bundle_id,
+            app_name,
+            pid,
+            subtitle,
+        })
+    }
+
+    /// Re-validates all fields of this target, returning a normalized copy.
+    pub fn validated(&self) -> Result<Self, CoreError> {
+        Self::new(
+            self.bundle_id.clone(),
+            self.app_name.clone(),
+            self.pid,
+            self.subtitle.clone(),
+        )
+    }
+}
 
 /// Maps `\r`/`\n`/`\t` to spaces, strips other control characters, skips leading whitespace, caps length at `MAX_FOLDER_NAME_CHARS`, and trims a Sidebar folder name (`RULE-027`).
 pub(crate) fn sanitize_folder_name(raw: &str) -> String {
@@ -265,6 +443,15 @@ pub struct Session {
     pub agent_profile: Option<String>,
     /// Optional Sidebar folder identifier grouping this Session (`None` means root level).
     pub folder_id: Option<String>,
+    /// Optional external desktop app target tracked without a PTY/tmux backend.
+    pub external_app: Option<ExternalAppTarget>,
+}
+
+impl Session {
+    /// Returns `true` when this Session tracks an external local desktop application instead of a PTY.
+    pub const fn is_external_app(&self) -> bool {
+        self.external_app.is_some()
+    }
 }
 
 /// Unique identifier for a dockable Panel inside the OwO Mux window.

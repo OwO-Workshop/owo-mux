@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 #[cfg(target_os = "macos")]
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_int, c_short, c_uint, c_void};
 use std::fmt;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
@@ -12,40 +12,42 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::TryRecvError;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use owo_mux_core::{
     AmbientPreset, AttentionColorUpdate, BuddySpriteCommand, ControlCommand, ControlError,
     ControlPeerOrigin, ControlServer, CoreError, CycleDirection,
-    DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
-    DefaultSidebarMode, FocusTarget, HealthReport, HealthStatus, HostId, IconPackId,
-    JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset,
-    MAX_CONTROL_MESSAGE_BYTES, MAX_CURSOR_OPACITY_PERCENT, MAX_MINIMUM_CONTRAST_TENTHS,
-    MAX_MOUSE_SCROLL_MULTIPLIER, MAX_SCROLLBACK_LIMIT_BYTES, MAX_SEND_KEY_EVENTS,
-    MAX_SEND_KEYS_BYTES, MAX_TERMINAL_LINE_HEIGHT_PERCENT, MAX_TERMINAL_PADDING_PX,
-    MIN_CURSOR_OPACITY_PERCENT, MIN_MINIMUM_CONTRAST_TENTHS, MIN_MOUSE_SCROLL_MULTIPLIER,
-    MIN_TERMINAL_LINE_HEIGHT_PERCENT, MIN_TERMINAL_PADDING_PX, McpConfig, McpPolicy, McpServer,
-    NotificationSettingsUpdate, OwOUiSurface, PopoverAction, RepoSlug, RightDrawerTab,
-    ScreenshotWindow,
-    SessionId, SessionStatus, SettingsTab, SidebarMode, StatusBarSettingsUpdate,
-    TerminalClipboardWritePolicy, TerminalCursorStyle, TerminalPalettePreset,
-    TerminalSettingsUpdate, ThemeOverrides, ThemePreset, TicketId, TicketState, ToastActionRequest,
-    ToastId, ToastKind, UiHeartbeat, UiNavigationTarget, classify_peer_origin_with_tty,
-    current_epoch_ms, decode_control_health_response, decode_control_socket_response,
-    encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
-    expand_tilde_path, handle_control_socket_line_with_health_and_origin, is_valid_agent_command,
-    jsonrpc_error_line, parse_ambient_or_custom_arg, parse_attention_color_spec,
+    DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DefaultSidebarMode, ExternalAppTarget, FocusTarget,
+    HealthReport, HealthStatus, HostId, IconPackId, JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR,
+    JsonValue, LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_CURSOR_OPACITY_PERCENT,
+    MAX_MINIMUM_CONTRAST_TENTHS, MAX_MOUSE_SCROLL_MULTIPLIER, MAX_SCROLLBACK_LIMIT_BYTES,
+    MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, MAX_TERMINAL_LINE_HEIGHT_PERCENT,
+    MAX_TERMINAL_PADDING_PX, MIN_CURSOR_OPACITY_PERCENT, MIN_MINIMUM_CONTRAST_TENTHS,
+    MIN_MOUSE_SCROLL_MULTIPLIER, MIN_TERMINAL_LINE_HEIGHT_PERCENT, MIN_TERMINAL_PADDING_PX,
+    McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, OwOUiSurface, PopoverAction,
+    RepoSlug, RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus, SettingsTab, SidebarMode,
+    StatusBarSettingsUpdate, TerminalClipboardWritePolicy, TerminalCursorStyle,
+    TerminalPalettePreset, TerminalSettingsUpdate, ThemeOverrides, ThemePreset, TicketId,
+    TicketState, ToastActionRequest, ToastId, ToastKind, UiHeartbeat, UiNavigationTarget,
+    classify_peer_origin_with_tty, current_epoch_ms, decode_control_health_response,
+    decode_control_socket_response, encode_control_ctl_request, encode_control_health_request,
+    encode_control_socket_request, encode_control_watch_stage_request, expand_tilde_path,
+    handle_control_socket_line_with_health_and_origin, is_valid_agent_command, jsonrpc_error_line,
+    parse_ambient_or_custom_arg, parse_attention_color_spec, parse_control_watch_stage_request,
     parse_default_sidebar_mode_arg, parse_hex_rgb_color, parse_json, parse_one_based_index_str,
     parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str, parse_session_status,
     parse_sidebar_mode_arg, parse_terminal_font_size_f64, parse_terminal_key_name,
     parse_terminal_settings_update_strict, parse_theme_or_custom_palette_arg, parse_ticket_filter,
     parse_ticket_state, parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64,
     session_id_to_json, validate_asset_id, validate_custom_ambient_id, validate_custom_palette_id,
-    validate_font_family, validate_unix_socket_path, validate_wasm_panel_id,
+    validate_external_app_subtitle, validate_font_family, validate_unix_socket_path,
+    validate_wasm_panel_id,
 };
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
+use crate::macos_window::StageRectHub;
 
 /// Strict POSIX directory permissions for the control socket's dedicated parent folder (`rwx------`).
 const CONTROL_DIR_MODE: u32 = 0o700;
@@ -147,6 +149,11 @@ pub enum CliCommand {
         command: ControlCommand,
         socket_path: Option<PathBuf>,
     },
+    /// Stream zero-polling center-stage rect/visibility NDJSON updates for a Session over `control.sock`.
+    WatchStage {
+        session_id: SessionId,
+        socket_path: Option<PathBuf>,
+    },
     /// Print CLI usage and exit cleanly.
     Help,
 }
@@ -169,6 +176,10 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl sessions next-attention [--no-activate]
   owo-mux ctl sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--program <p>] [--arg <a>]... [--no-activate]
   owo-mux ctl sessions close [<id>]
+  owo-mux ctl session register-app --title <title> [--bundle-id <id>] [--app-name <name>] [--pid <pid>] [--folder <folder>]
+  owo-mux ctl session set-status --id <session_id> --status <running|needs_attention|error|stopped> [--subtitle <text>]
+  owo-mux ctl session stage-rect --id <session_id>
+  owo-mux ctl session watch-stage --id <session_id>
   owo-mux ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
   owo-mux ctl read [--session <id>]
   owo-mux ctl panels list
@@ -219,6 +230,7 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl ui debug-hud (open | close)
   owo-mux ctl ui sidebar-mode (expanded | condensed)
   owo-mux ctl ui right-tab (tickets | artifacts)
+  owo-mux ctl ui borderless-fullscreen (on | off | toggle)
   owo-mux ctl debug hud [--open <bool>]
   owo-mux ctl debug bench
   owo-mux ctl screenshot [--window main|settings] [--open] [--output <path>]
@@ -378,7 +390,7 @@ fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
             cursor,
             socket_path,
         ),
-        "sessions" => parse_ctl_sessions_args(cursor, socket_path),
+        "session" | "sessions" => parse_ctl_sessions_args(cursor, socket_path),
         "send" => parse_ctl_send_args(cursor, socket_path),
         "read" => parse_ctl_read_args(cursor, socket_path),
         "panels" => parse_ctl_panels_args(cursor, socket_path),
@@ -445,11 +457,221 @@ fn parse_ctl_sessions_args(
         "next-attention" => parse_ctl_sessions_next_attention(cursor, socket_path),
         "create" => parse_ctl_sessions_create(cursor, socket_path),
         "close" => parse_ctl_sessions_close(cursor, socket_path),
+        "register-app" => parse_ctl_session_register_app(cursor, socket_path),
+        "set-status" => parse_ctl_session_set_status(cursor, socket_path),
+        "stage-rect" => parse_ctl_session_stage_rect(cursor, socket_path),
+        "watch-stage" => parse_ctl_session_watch_stage(cursor, socket_path),
         _ => Err(CliError::UnknownArgument {
             command: "owo-mux ctl sessions",
             argument: action,
         }),
     }
+}
+
+/// Parses `owo-mux ctl session register-app --title <title> [--bundle-id <id>] [--app-name <name>] [--pid <pid>] [--folder <folder>]`.
+fn parse_ctl_session_register_app(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut title: Option<String> = None;
+    let mut bundle_id: Option<String> = None;
+    let mut app_name: Option<String> = None;
+    let mut pid: Option<u32> = None;
+    let mut folder: Option<String> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_non_empty_title_option(&arg, &mut cursor)? {
+            reject_duplicate_option(&title, "--title")?;
+            if value.chars().any(char::is_control) {
+                return Err(CliError::InvalidValue {
+                    flag: "--title",
+                    message: "title cannot contain control characters".into(),
+                });
+            }
+            title = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--bundle-id", &mut cursor)? {
+            reject_duplicate_option(&bundle_id, "--bundle-id")?;
+            bundle_id = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--app-name", &mut cursor)? {
+            reject_duplicate_option(&app_name, "--app-name")?;
+            app_name = Some(value);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--pid", &mut cursor)? {
+            reject_duplicate_option(&pid, "--pid")?;
+            let parsed = value
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&num| num > 0)
+                .ok_or_else(|| CliError::InvalidValue {
+                    flag: "--pid",
+                    message: format!("expected positive u32 pid, got `{value}`"),
+                })?;
+            pid = Some(parsed);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--folder", &mut cursor)? {
+            reject_duplicate_option(&folder, "--folder")?;
+            folder = Some(value);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "owo-mux ctl session register-app",
+            argument: arg,
+        });
+    }
+
+    let title = title.ok_or(CliError::MissingValue("--title"))?;
+    let validated = ExternalAppTarget::new(bundle_id, app_name, pid, None).map_err(|err| {
+        CliError::InvalidValue {
+            flag: "session register-app",
+            message: err.to_string(),
+        }
+    })?;
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::RegisterExternalAppSession {
+            title,
+            bundle_id: validated.bundle_id,
+            app_name: validated.app_name,
+            pid: validated.pid,
+            folder,
+        },
+        socket_path,
+    })
+}
+
+/// Parses `owo-mux ctl session set-status --id <session_id> --status <running|needs_attention|error|stopped> [--subtitle <text>]`.
+fn parse_ctl_session_set_status(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut session_id: Option<SessionId> = None;
+    let mut status: Option<SessionStatus> = None;
+    let mut subtitle: Option<String> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--id", &mut cursor)? {
+            reject_duplicate_option(&session_id, "--id")?;
+            session_id = Some(parse_cli_session_id("--id", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--status", &mut cursor)? {
+            reject_duplicate_option(&status, "--status")?;
+            status = Some(
+                parse_session_status(&value).map_err(|err| CliError::InvalidValue {
+                    flag: "--status",
+                    message: err.to_string(),
+                })?,
+            );
+            continue;
+        }
+        if let Some(value) = take_raw_option(&arg, "--subtitle", &mut cursor)? {
+            reject_duplicate_option(&subtitle, "--subtitle")?;
+            let validated =
+                validate_external_app_subtitle(&value).map_err(|err| CliError::InvalidValue {
+                    flag: "--subtitle",
+                    message: err.to_string(),
+                })?;
+            subtitle = Some(validated.unwrap_or_default());
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "owo-mux ctl session set-status",
+            argument: arg,
+        });
+    }
+
+    let session_id = session_id.ok_or(CliError::MissingValue("--id"))?;
+    let status = status.ok_or(CliError::MissingValue("--status"))?;
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::SetSessionStatus {
+            session_id,
+            status,
+            subtitle,
+        },
+        socket_path,
+    })
+}
+
+/// Parses `--id <session_id>` shared by `stage-rect` and `watch-stage` subcommands.
+fn parse_ctl_session_required_id(
+    command_name: &'static str,
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<Option<(SessionId, Option<PathBuf>)>, CliError> {
+    let mut session_id: Option<SessionId> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(None);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--id", &mut cursor)? {
+            reject_duplicate_option(&session_id, "--id")?;
+            session_id = Some(parse_cli_session_id("--id", &value)?);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: command_name,
+            argument: arg,
+        });
+    }
+
+    let session_id = session_id.ok_or(CliError::MissingValue("--id"))?;
+    Ok(Some((session_id, socket_path)))
+}
+
+/// Parses `owo-mux ctl session stage-rect --id <session_id>`.
+fn parse_ctl_session_stage_rect(
+    cursor: std::vec::IntoIter<String>,
+    socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let Some((session_id, socket_path)) =
+        parse_ctl_session_required_id("owo-mux ctl session stage-rect", cursor, socket_path)?
+    else {
+        return Ok(CliCommand::Help);
+    };
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::GetSessionStageRect { session_id },
+        socket_path,
+    })
+}
+
+/// Parses `owo-mux ctl session watch-stage --id <session_id>`.
+fn parse_ctl_session_watch_stage(
+    cursor: std::vec::IntoIter<String>,
+    socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let Some((session_id, socket_path)) =
+        parse_ctl_session_required_id("owo-mux ctl session watch-stage", cursor, socket_path)?
+    else {
+        return Ok(CliCommand::Help);
+    };
+    Ok(CliCommand::WatchStage {
+        session_id,
+        socket_path,
+    })
 }
 
 /// Parses `owo-mux ctl sessions list [--host <id>] [--status <status>]`.
@@ -3490,6 +3712,36 @@ fn parse_ctl_ui_args(
                 socket_path,
             })
         }
+        "borderless-fullscreen" | "borderless_fullscreen" => {
+            let raw_action = match parse_single_positional_arg(
+                "owo-mux ctl ui borderless-fullscreen",
+                "<on|off|toggle>",
+                &mut cursor,
+                &mut socket_path,
+            )? {
+                SinglePositionalScan::Help => return Ok(CliCommand::Help),
+                SinglePositionalScan::Value(val) => val,
+            };
+            let enabled = match raw_action.trim().to_ascii_lowercase().as_str() {
+                "on" | "enter" | "open" => Some(true),
+                "off" | "exit" | "close" => Some(false),
+                "toggle" => None,
+                _ => {
+                    return Err(CliError::InvalidValue {
+                        flag: "<on|off|toggle>",
+                        message: format!(
+                            "unknown borderless-fullscreen action `{raw_action}` (expected on, off, or toggle)"
+                        ),
+                    });
+                }
+            };
+            Ok(CliCommand::Ctl {
+                command: ControlCommand::NavigateUi {
+                    target: UiNavigationTarget::BorderlessFullScreen { enabled },
+                },
+                socket_path,
+            })
+        }
         _ => Err(CliError::UnknownArgument {
             command: "owo-mux ctl ui",
             argument: target,
@@ -4056,6 +4308,8 @@ pub struct UnixControlListener {
     bound_identity: (u64, u64),
     /// Atomic stop flag observed by the blocking acceptor thread during graceful shutdown.
     shutdown: Arc<AtomicBool>,
+    /// Optional zero-polling stage-rect pub/sub hub backing `ctl/watch_stage` streams.
+    stage_hub: Option<Arc<StageRectHub>>,
     /// Background thread running the blocking `UnixListener::accept` loop until `Drop`.
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -4113,6 +4367,29 @@ impl UnixControlListener {
     where
         F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
     {
+        Self::bind_with_heartbeat_pty_pids_and_stage_hub(
+            socket_path,
+            policy,
+            heartbeat,
+            pty_pids,
+            None,
+            dispatcher,
+        )
+    }
+
+    /// Binds a user-only `0o600` Unix domain socket with `UiHeartbeat`, `pty_pids` isolation, and
+    /// an optional zero-polling `StageRectHub` for streaming `ctl/watch_stage` NDJSON subscribers.
+    pub fn bind_with_heartbeat_pty_pids_and_stage_hub<F>(
+        socket_path: PathBuf,
+        policy: McpPolicy,
+        heartbeat: Arc<UiHeartbeat>,
+        pty_pids: PtyPidProvider,
+        stage_hub: Option<Arc<StageRectHub>>,
+        dispatcher: F,
+    ) -> Result<Self, ControlError>
+    where
+        F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
+    {
         validate_unix_socket_path(&socket_path)?;
         ensure_existing_path_not_unsafe(&socket_path)?;
         prepare_socket_directory(&socket_path)?;
@@ -4157,6 +4434,7 @@ impl UnixControlListener {
         let dispatch_arc: DispatchFn = Arc::new(dispatcher);
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_socket_path = Arc::new(socket_path.clone());
+        let thread_stage_hub = stage_hub.clone();
 
         let accept_thread = thread::Builder::new()
             .name("owo-mux-control-sock".into())
@@ -4167,6 +4445,7 @@ impl UnixControlListener {
                     thread_socket_path,
                     heartbeat,
                     pty_pids,
+                    thread_stage_hub,
                     dispatch_arc,
                     thread_shutdown,
                     active_clients,
@@ -4185,6 +4464,7 @@ impl UnixControlListener {
             socket_path,
             bound_identity,
             shutdown,
+            stage_hub,
             accept_thread: Some(accept_thread),
         })
     }
@@ -4193,6 +4473,9 @@ impl UnixControlListener {
 impl Drop for UnixControlListener {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(hub) = &self.stage_hub {
+            hub.shutdown();
+        }
         // Verify socket identity BEFORE connecting to wake the blocking `accept()` so we never poke another instance.
         let owns_socket = fs::symlink_metadata(&self.socket_path)
             .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.bound_identity);
@@ -4379,6 +4662,7 @@ fn accept_loop(
     socket_path: Arc<PathBuf>,
     heartbeat: Arc<UiHeartbeat>,
     pty_pids: PtyPidProvider,
+    stage_hub: Option<Arc<StageRectHub>>,
     dispatcher: DispatchFn,
     shutdown: Arc<AtomicBool>,
     active_clients: Arc<AtomicUsize>,
@@ -4402,6 +4686,8 @@ fn accept_loop(
                     let client_dispatch = Arc::clone(&dispatcher);
                     let client_socket_path = Arc::clone(&socket_path);
                     let client_heartbeat = Arc::clone(&heartbeat);
+                    let client_stage_hub = stage_hub.clone();
+                    let client_shutdown = Arc::clone(&shutdown);
                     let spawn_result = thread::Builder::new()
                         .name("owo-mux-control-client".into())
                         .spawn(move || {
@@ -4413,6 +4699,8 @@ fn accept_loop(
                                 peer_origin,
                                 client_socket_path,
                                 client_heartbeat,
+                                client_stage_hub,
+                                client_shutdown,
                                 client_dispatch,
                             );
                         });
@@ -4693,13 +4981,249 @@ fn handle_health_overflow_stream(
     }
 }
 
-/// Serves line-delimited JSON-RPC control and health requests on a general-pool client socket until EOF, error, or I/O timeout.
+/// RAII non-blocking self-pipe waking `poll(2)` immediately when `StageRectHub` pushes a snapshot.
+#[cfg(target_os = "macos")]
+struct StageWakePipe {
+    /// Non-blocking read descriptor watched by `poll(2)`.
+    read_fd: c_int,
+    /// Non-blocking write descriptor poked by `StageRectHub` on state change.
+    write_fd: c_int,
+}
+
+#[cfg(target_os = "macos")]
+impl StageWakePipe {
+    /// Creates a non-blocking Unix pipe pair for zero-polling event wakeups.
+    fn new() -> io::Result<Self> {
+        const F_GETFL: c_int = 3;
+        const F_SETFL: c_int = 4;
+        const O_NONBLOCK: c_int = 0x0004;
+        unsafe extern "C" {
+            fn pipe(fildes: *mut c_int) -> c_int;
+            fn fcntl(fildes: c_int, cmd: c_int, ...) -> c_int;
+            fn close(fildes: c_int) -> c_int;
+        }
+        let mut fds = [-1 as c_int; 2];
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for &fd in &fds {
+            let flags = unsafe { fcntl(fd, F_GETFL) };
+            if flags < 0 || unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } < 0 {
+                let err = io::Error::last_os_error();
+                let _ = unsafe { close(fds[0]) };
+                let _ = unsafe { close(fds[1]) };
+                return Err(err);
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    /// Drains all queued wake bytes from `read_fd` without blocking.
+    fn drain(&self) {
+        unsafe extern "C" {
+            fn read(fildes: c_int, buf: *mut c_void, nbyte: usize) -> isize;
+        }
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { read(self.read_fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for StageWakePipe {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn close(fildes: c_int) -> c_int;
+        }
+        let _ = unsafe { close(self.read_fd) };
+        let _ = unsafe { close(self.write_fd) };
+    }
+}
+
+/// Streams initial + change-only `StageRectSnapshot` NDJSON lines at 0% idle CPU using `poll(2)` + self-pipe.
+#[cfg(target_os = "macos")]
+fn handle_watch_stage_stream(
+    writer: &mut UnixStream,
+    response_id: JsonValue,
+    session_id: SessionId,
+    stage_hub: Option<Arc<StageRectHub>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+    const POLLIN: c_short = 0x0001;
+    const POLLERR: c_short = 0x0008;
+    const POLLHUP: c_short = 0x0010;
+    const POLLNVAL: c_short = 0x0020;
+    const MSG_PEEK: c_int = 0x2;
+    const MSG_DONTWAIT: c_int = 0x80;
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: c_uint, timeout: c_int) -> c_int;
+        fn recv(socket: c_int, buffer: *mut c_void, length: usize, flags: c_int) -> isize;
+    }
+
+    let Some(hub) = stage_hub else {
+        let err = ControlError::ExecutionFailed("stage watcher is unavailable".into());
+        let line = jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+        let _ = writeln!(writer, "{line}");
+        let _ = writer.flush();
+        return;
+    };
+
+    let Ok(wake_pipe) = StageWakePipe::new() else {
+        let err = ControlError::ExecutionFailed("failed to allocate stage watcher pipe".into());
+        let line = jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+        let _ = writeln!(writer, "{line}");
+        let _ = writer.flush();
+        return;
+    };
+
+    let Some((subscription, initial)) = hub.subscribe(session_id, Some(wake_pipe.write_fd)) else {
+        let err = ControlError::Core(CoreError::UnknownSession(session_id));
+        let line = jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+        let _ = writeln!(writer, "{line}");
+        let _ = writer.flush();
+        return;
+    };
+
+    if writeln!(writer, "{}", initial.to_json().to_json_string()).is_err() || writer.flush().is_err()
+    {
+        return;
+    }
+
+    let sock_fd = writer.as_raw_fd();
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut fds = [
+            PollFd {
+                fd: sock_fd,
+                events: POLLIN | POLLHUP,
+                revents: 0,
+            },
+            PollFd {
+                fd: wake_pipe.read_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { poll(fds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        if (fds[1].revents & POLLIN) != 0 {
+            wake_pipe.drain();
+            loop {
+                match subscription.try_recv() {
+                    Ok(Some(snapshot)) => {
+                        if writeln!(writer, "{}", snapshot.to_json().to_json_string()).is_err()
+                            || writer.flush().is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(None) | Err(TryRecvError::Disconnected) => return,
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
+
+        if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
+            break;
+        }
+        if (fds[0].revents & POLLIN) != 0 {
+            let mut peek_byte: u8 = 0;
+            let peeked = unsafe {
+                recv(
+                    sock_fd,
+                    (&mut peek_byte as *mut u8).cast::<c_void>(),
+                    1,
+                    MSG_PEEK | MSG_DONTWAIT,
+                )
+            };
+            if peeked == 0 {
+                break;
+            }
+            if peeked < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != ErrorKind::WouldBlock && err.kind() != ErrorKind::Interrupted {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Non-macOS fallback `watch-stage` handler blocking directly on the subscription channel.
+#[cfg(not(target_os = "macos"))]
+fn handle_watch_stage_stream(
+    writer: &mut UnixStream,
+    response_id: JsonValue,
+    session_id: SessionId,
+    stage_hub: Option<Arc<StageRectHub>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let Some(hub) = stage_hub else {
+        let err = ControlError::ExecutionFailed("stage watcher is unavailable".into());
+        let line = jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+        let _ = writeln!(writer, "{line}");
+        let _ = writer.flush();
+        return;
+    };
+    let Some((subscription, initial)) = hub.subscribe(session_id, None) else {
+        let err = ControlError::Core(CoreError::UnknownSession(session_id));
+        let line = jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+        let _ = writeln!(writer, "{line}");
+        let _ = writer.flush();
+        return;
+    };
+    if writeln!(writer, "{}", initial.to_json().to_json_string()).is_err() || writer.flush().is_err()
+    {
+        return;
+    }
+    while !shutdown.load(Ordering::SeqCst) {
+        let Some(snapshot) = subscription.recv() else {
+            break;
+        };
+        if writeln!(writer, "{}", snapshot.to_json().to_json_string()).is_err()
+            || writer.flush().is_err()
+        {
+            break;
+        }
+    }
+}
+
+/// Serves line-delimited JSON-RPC control, health, and streaming `watch-stage` requests on a general-pool client socket until EOF, error, or I/O timeout.
+#[allow(clippy::too_many_arguments)]
 fn handle_client_stream(
     stream: UnixStream,
     policy: McpPolicy,
     peer_origin: ControlPeerOrigin,
     socket_path: Arc<PathBuf>,
     heartbeat: Arc<UiHeartbeat>,
+    stage_hub: Option<Arc<StageRectHub>>,
+    shutdown: Arc<AtomicBool>,
     dispatcher: DispatchFn,
 ) {
     if let Err(err) = stream.set_read_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT)) {
@@ -4724,6 +5248,29 @@ fn handle_client_stream(
             Ok(Some(line)) => {
                 if line.trim().is_empty() {
                     continue;
+                }
+                if let Some(watch_result) = parse_control_watch_stage_request(&line) {
+                    match watch_result {
+                        Ok((response_id, session_id)) => {
+                            handle_watch_stage_stream(
+                                &mut writer,
+                                response_id,
+                                session_id,
+                                stage_hub,
+                                shutdown,
+                            );
+                        }
+                        Err((error_id, err)) => {
+                            let err_line = jsonrpc_error_line(
+                                error_id,
+                                err.jsonrpc_code(),
+                                &err.to_string(),
+                            );
+                            let _ = writeln!(writer, "{err_line}");
+                            let _ = writer.flush();
+                        }
+                    }
+                    break;
                 }
                 let response = handle_control_socket_line_with_health_and_origin(
                     &line,
@@ -4974,6 +5521,106 @@ impl UnixControlClient {
         };
 
         decode_control_socket_response(SOCKET_CLIENT_REQUEST_ID, tool_name, tier, &response_line)
+    }
+
+    /// Subscribes to `ctl/watch_stage` over `control.sock` and writes each NDJSON `StageRectSnapshot`
+    /// line immediately to `writer` until the session closes or the stream terminates.
+    pub fn watch_stage_to_writer<W: Write>(
+        &self,
+        session_id: SessionId,
+        writer: &mut W,
+    ) -> Result<(), ControlError> {
+        verify_client_socket_safety(&self.socket_path)?;
+        let request_line = encode_control_watch_stage_request(SOCKET_CLIENT_REQUEST_ID, session_id);
+
+        let mut stream = UnixStream::connect(&self.socket_path).map_err(|err| {
+            ControlError::ServerUnavailable {
+                path: self.socket_path.clone(),
+                message: err.to_string(),
+            }
+        })?;
+        verify_peer_euid(&stream).map_err(|reason| ControlError::UnsafeSocketPath {
+            path: self.socket_path.clone(),
+            reason,
+        })?;
+        stream
+            .set_read_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))
+            .map_err(|err| ControlError::Io {
+                context: "set watch-stage initial read timeout".into(),
+                message: err.to_string(),
+            })?;
+        stream
+            .set_write_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))
+            .map_err(|err| ControlError::Io {
+                context: "set watch-stage write timeout".into(),
+                message: err.to_string(),
+            })?;
+
+        writeln!(stream, "{request_line}").map_err(|err| ControlError::Io {
+            context: "write watch-stage request".into(),
+            message: err.to_string(),
+        })?;
+        stream.flush().map_err(|err| ControlError::Io {
+            context: "flush watch-stage request".into(),
+            message: err.to_string(),
+        })?;
+
+        let mut reader = BufReader::new(stream);
+        let Some(first_line) = read_bounded_line(&mut reader, MAX_CONTROL_MESSAGE_BYTES)? else {
+            return Err(ControlError::ServerUnavailable {
+                path: self.socket_path.clone(),
+                message: "control socket closed before emitting initial stage snapshot".into(),
+            });
+        };
+        let parsed_first = parse_json(&first_line)?;
+        if parsed_first.get("error").is_some()
+            && parsed_first
+                .get("jsonrpc")
+                .and_then(JsonValue::as_str)
+                == Some("2.0")
+        {
+            let _ = decode_control_socket_response(
+                SOCKET_CLIENT_REQUEST_ID,
+                "watch_stage",
+                owo_mux_core::CapabilityTier::Read,
+                &first_line,
+            )?;
+        }
+        if let Err(err) = writeln!(writer, "{first_line}").and_then(|()| writer.flush()) {
+            if err.kind() == ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(ControlError::Io {
+                context: "write initial watch-stage snapshot".into(),
+                message: err.to_string(),
+            });
+        }
+
+        reader
+            .get_ref()
+            .set_read_timeout(None)
+            .map_err(|err| ControlError::Io {
+                context: "clear watch-stage stream read timeout".into(),
+                message: err.to_string(),
+            })?;
+
+        loop {
+            match read_bounded_line(&mut reader, MAX_CONTROL_MESSAGE_BYTES)? {
+                Some(line) if !line.trim().is_empty() => {
+                    if let Err(err) = writeln!(writer, "{line}").and_then(|()| writer.flush()) {
+                        if err.kind() == ErrorKind::BrokenPipe {
+                            return Ok(());
+                        }
+                        return Err(ControlError::Io {
+                            context: "write watch-stage snapshot".into(),
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                Some(_) => continue,
+                None => return Ok(()),
+            }
+        }
     }
 }
 
@@ -5480,14 +6127,30 @@ pub fn run_ctl_cli(
     command: ControlCommand,
     socket_path_override: Option<PathBuf>,
 ) -> Result<JsonValue, ControlError> {
-    let socket_path = match socket_path_override {
-        Some(override_path) => McpConfig::default().resolve_socket_path(Some(&override_path))?,
+    let socket_path = resolve_cli_socket_path(socket_path_override)?;
+    UnixControlClient::new(socket_path).execute_ctl(command)
+}
+
+/// Resolves the target `control.sock` path and streams NDJSON `StageRectSnapshot` lines for `owo-mux ctl session watch-stage`.
+pub fn run_watch_stage_cli(
+    session_id: SessionId,
+    socket_path_override: Option<PathBuf>,
+) -> Result<(), ControlError> {
+    let socket_path = resolve_cli_socket_path(socket_path_override)?;
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    UnixControlClient::new(socket_path).watch_stage_to_writer(session_id, &mut handle)
+}
+
+/// Resolves `control.sock` from an explicit CLI `--socket` override or `[mcp]` config defaults.
+fn resolve_cli_socket_path(socket_path_override: Option<PathBuf>) -> Result<PathBuf, ControlError> {
+    match socket_path_override {
+        Some(override_path) => McpConfig::default().resolve_socket_path(Some(&override_path)),
         None => {
             let config = McpConfig::load_default()?;
-            config.resolve_socket_path(None)?
+            config.resolve_socket_path(None)
         }
-    };
-    UnixControlClient::new(socket_path).execute_ctl(command)
+    }
 }
 
 /// Formats a `ControlError` as a typed, machine-readable JSON error object for `owo-mux ctl` stdout (`PROG-012`, `PROG-069`).

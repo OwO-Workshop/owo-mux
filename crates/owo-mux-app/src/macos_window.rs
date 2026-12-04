@@ -1,8 +1,88 @@
-//! Lightweight macOS `CGWindowID` extraction for GPUI windows via `raw-window-handle` and AppKit FFI.
+//! macOS AppKit window geometry, borderless full-screen, external app activation,
+//! workspace notification observers, and zero-polling `StageRectHub` pub/sub.
+
+use std::collections::HashMap;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 
 use gpui::Window;
+use owo_mux_core::{ExternalAppTarget, SessionId, StageRectSnapshot};
 #[cfg(target_os = "macos")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+/// Logical macOS screen rectangle in AppKit/Cocoa bottom-left global coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CocoaRect {
+    /// Left edge in logical Cocoa screen points.
+    pub x: f64,
+    /// Bottom edge in logical Cocoa screen points (`+Y` upward from primary display bottom).
+    pub y: f64,
+    /// Width in logical points.
+    pub width: f64,
+    /// Height in logical points.
+    pub height: f64,
+}
+
+/// Center-stage rectangle in GPUI window-local top-left logical coordinates (`+Y` downward).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct StageLocalBounds {
+    /// Left offset from the window content view's left edge in logical points.
+    pub x: f32,
+    /// Top offset from the window content view's top edge in logical points.
+    pub y: f32,
+    /// Width of the center stage in logical points.
+    pub width: f32,
+    /// Height of the center stage in logical points.
+    pub height: f32,
+}
+
+/// Global top-left logical macOS screen rectangle matching CoreGraphics `CGWindow` display coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TopLeftScreenRect {
+    /// Left edge in global top-left logical screen points.
+    pub x: i32,
+    /// Top edge in global top-left logical screen points (`+Y` downward from primary display top).
+    pub y: i32,
+    /// Width in logical points.
+    pub width: u32,
+    /// Height in logical points.
+    pub height: u32,
+}
+
+/// Identity of the currently frontmost macOS application reported by `NSWorkspace`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FrontmostAppInfo {
+    /// Positive OS process identifier of the frontmost app, when available.
+    pub pid: Option<u32>,
+    /// macOS bundle identifier of the frontmost app, when available.
+    pub bundle_id: Option<String>,
+}
+
+/// Snapshot of the main OwO Mux `NSWindow`'s content geometry, visibility, and native full-screen flag.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowStageMetrics {
+    /// Cocoa bottom-left screen rectangle of the `NSWindow`'s content view (`contentRectForFrameRect`).
+    pub content_cocoa_frame: CocoaRect,
+    /// Logical height of the primary macOS display (`NSScreen::screens()[0].frame.size.height`).
+    pub primary_screen_height: f64,
+    /// `true` when the OwO Mux window is visible (not hidden or miniaturized).
+    pub mux_visible: bool,
+    /// `true` strictly when macOS native green-button Full Screen (`NSWindowStyleMask::FullScreen`) is active.
+    pub native_fullscreen: bool,
+}
+
+/// Saved AppKit window state restored when exiting non-native borderless full screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BorderlessFullScreenState {
+    /// Window frame saved before entering borderless full screen.
+    pub saved_frame: CocoaRect,
+    /// Raw `NSWindowStyleMask` bitfield saved before entering borderless full screen.
+    pub saved_style_mask: usize,
+    /// Saved `titlebarAppearsTransparent` flag.
+    pub saved_titlebar_transparent: bool,
+    /// Raw `NSWindowTitleVisibility` value saved before entering borderless full screen.
+    pub saved_title_visibility: isize,
+}
 
 /// Converts an AppKit `NSWindow.windowNumber` (`NSInteger`) into a valid positive CoreGraphics `CGWindowID` (`u32`).
 ///
@@ -10,6 +90,400 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 /// return `None`.
 pub fn validate_cg_window_id(window_number: isize) -> Option<u32> {
     u32::try_from(window_number).ok().filter(|&id| id > 0)
+}
+
+/// Rounds and clamps a finite `f64` coordinate into `i32`, returning `0` for non-finite inputs.
+fn finite_round_i32(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    value
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+/// Rounds and clamps a finite non-negative `f64` dimension into `u32`, returning `0` for non-finite or negative inputs.
+fn finite_round_u32(value: f64) -> u32 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    value.round().clamp(0.0, f64::from(u32::MAX)) as u32
+}
+
+/// Converts a Cocoa bottom-left `NSWindow` content frame, primary display height, and GPUI local
+/// center-stage bounds into global top-left logical macOS screen coordinates (`CGWindow`).
+pub fn cocoa_window_and_stage_to_top_left_screen_rect(
+    window_content_cocoa_frame: CocoaRect,
+    primary_screen_height: f64,
+    stage_local: StageLocalBounds,
+) -> TopLeftScreenRect {
+    let content_top = primary_screen_height
+        - (window_content_cocoa_frame.y + window_content_cocoa_frame.height);
+    let global_x = window_content_cocoa_frame.x + f64::from(stage_local.x);
+    let global_y = content_top + f64::from(stage_local.y);
+    TopLeftScreenRect {
+        x: finite_round_i32(global_x),
+        y: finite_round_i32(global_y),
+        width: finite_round_u32(f64::from(stage_local.width)),
+        height: finite_round_u32(f64::from(stage_local.height)),
+    }
+}
+
+/// Computes `mux_frontmost` for a Session: `true` when OwO Mux OR the registered external app
+/// (`pid` or `bundle_id`) is frontmost; `false` when any other macOS app is frontmost.
+pub fn compute_mux_frontmost(
+    frontmost: &FrontmostAppInfo,
+    mux_pid: u32,
+    window_is_active: bool,
+    target: Option<&ExternalAppTarget>,
+) -> bool {
+    if frontmost.pid.is_none() && frontmost.bundle_id.is_none() {
+        return window_is_active;
+    }
+    if frontmost.pid == Some(mux_pid) {
+        return true;
+    }
+    if let Some(ext) = target {
+        if ext.pid.is_some() && ext.pid == frontmost.pid {
+            return true;
+        }
+        if let (Some(target_bundle), Some(front_bundle)) =
+            (ext.bundle_id.as_deref(), frontmost.bundle_id.as_deref())
+            && target_bundle.eq_ignore_ascii_case(front_bundle)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Active `watch-stage` subscriber registered in `StageRectHub`.
+struct StageSubscriber {
+    /// Monotonic subscriber identifier used for RAII unsubscribe on drop.
+    id: u64,
+    /// Target Session identifier being watched.
+    session_id: SessionId,
+    /// Last snapshot delivered to this subscriber for strict change deduplication.
+    last_sent: StageRectSnapshot,
+    /// Channel carrying changed snapshots (`Some`) or clean stream termination (`None`).
+    tx: mpsc::Sender<Option<StageRectSnapshot>>,
+    /// Optional non-blocking pipe write descriptor poked with 1 byte to wake `poll(2)` immediately.
+    wake_fd: Option<i32>,
+}
+
+/// Synchronized state owned by `StageRectHub`.
+struct StageRectHubState {
+    /// OwO Mux process identifier for `mux_frontmost` comparison.
+    mux_pid: u32,
+    /// Latest GPUI window activation flag (fallback when OS frontmost info is absent).
+    window_is_active: bool,
+    /// Latest AppKit window geometry, visibility, and native full-screen metrics.
+    window_metrics: Option<WindowStageMetrics>,
+    /// Latest GPUI center-stage local bounds within the window content view.
+    stage_local: StageLocalBounds,
+    /// Latest OS frontmost application reported by `NSWorkspace`.
+    frontmost: FrontmostAppInfo,
+    /// Currently selected Session in `CockpitController`.
+    active_session_id: Option<SessionId>,
+    /// Map of every live Session ID to its optional `ExternalAppTarget`.
+    sessions: HashMap<SessionId, Option<ExternalAppTarget>>,
+    /// Next monotonic subscriber identifier.
+    next_sub_id: u64,
+    /// Active zero-polling `watch-stage` subscribers.
+    subscribers: Vec<StageSubscriber>,
+    /// Set to `true` on shutdown so new subscriptions fail cleanly.
+    closed: bool,
+}
+
+impl StageRectHubState {
+    /// Computes the current `StageRectSnapshot` for `session_id`, or `None` if `session_id` is absent.
+    fn compute_snapshot(&self, session_id: SessionId) -> Option<StageRectSnapshot> {
+        let target = self.sessions.get(&session_id)?;
+        let selected = self.active_session_id == Some(session_id);
+        let (rect, mux_visible, native_fullscreen) = match self.window_metrics {
+            Some(metrics) => (
+                cocoa_window_and_stage_to_top_left_screen_rect(
+                    metrics.content_cocoa_frame,
+                    metrics.primary_screen_height,
+                    self.stage_local,
+                ),
+                metrics.mux_visible,
+                metrics.native_fullscreen,
+            ),
+            None => (
+                TopLeftScreenRect {
+                    x: finite_round_i32(f64::from(self.stage_local.x)),
+                    y: finite_round_i32(f64::from(self.stage_local.y)),
+                    width: finite_round_u32(f64::from(self.stage_local.width)),
+                    height: finite_round_u32(f64::from(self.stage_local.height)),
+                },
+                true,
+                false,
+            ),
+        };
+        let mux_frontmost = compute_mux_frontmost(
+            &self.frontmost,
+            self.mux_pid,
+            self.window_is_active,
+            target.as_ref(),
+        );
+        Some(StageRectSnapshot {
+            session_id,
+            selected,
+            mux_visible,
+            mux_frontmost,
+            native_fullscreen,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        })
+    }
+
+    /// Recomputes snapshots for every active subscriber and pushes strictly on state/rect changes.
+    fn notify_subscribers(&mut self) {
+        let mut idx = 0usize;
+        while idx < self.subscribers.len() {
+            let session_id = self.subscribers[idx].session_id;
+            match self.compute_snapshot(session_id) {
+                Some(next_snapshot) => {
+                    if next_snapshot != self.subscribers[idx].last_sent {
+                        self.subscribers[idx].last_sent = next_snapshot;
+                        let wake_fd = self.subscribers[idx].wake_fd;
+                        if self.subscribers[idx].tx.send(Some(next_snapshot)).is_err() {
+                            self.subscribers.swap_remove(idx);
+                            continue;
+                        }
+                        if let Some(fd) = wake_fd {
+                            poke_wake_fd(fd);
+                        }
+                    }
+                    idx += 1;
+                }
+                None => {
+                    let removed = self.subscribers.swap_remove(idx);
+                    let _ = removed.tx.send(None);
+                    if let Some(fd) = removed.wake_fd {
+                        poke_wake_fd(fd);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Writes one non-blocking wake byte to a self-pipe descriptor so `poll(2)` wakes immediately.
+#[cfg(unix)]
+fn poke_wake_fd(fd: i32) {
+    unsafe extern "C" {
+        fn write(fildes: std::ffi::c_int, buf: *const std::ffi::c_void, nbyte: usize) -> isize;
+    }
+    let byte: u8 = 1;
+    let _ = unsafe { write(fd, (&byte as *const u8).cast::<std::ffi::c_void>(), 1) };
+}
+
+/// Non-Unix no-op stub for self-pipe wakeups.
+#[cfg(not(unix))]
+fn poke_wake_fd(_fd: i32) {}
+
+/// RAII subscription handle for `watch-stage`, removing itself from `StageRectHub` on drop.
+pub struct StageSubscription {
+    /// Subscriber identifier registered inside `hub`.
+    id: u64,
+    /// Shared hub to unsubscribe from on drop.
+    hub: Arc<StageRectHub>,
+    /// Event receiver yielding changed snapshots (`Some`) or stream end (`None`).
+    rx: mpsc::Receiver<Option<StageRectSnapshot>>,
+}
+
+impl StageSubscription {
+    /// Blocks until the next changed `StageRectSnapshot` arrives (`None` on session close or shutdown).
+    pub fn recv(&self) -> Option<StageRectSnapshot> {
+        self.rx.recv().ok().flatten()
+    }
+
+    /// Attempts to dequeue a pending snapshot without blocking.
+    pub fn try_recv(&self) -> Result<Option<StageRectSnapshot>, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+impl Drop for StageSubscription {
+    fn drop(&mut self) {
+        self.hub.unsubscribe(self.id);
+    }
+}
+
+/// Thread-safe, zero-polling pub/sub hub backing `stage-rect` and `watch-stage` over `control.sock`.
+pub struct StageRectHub {
+    /// Synchronized cockpit geometry, session registry, and active subscriber list.
+    state: Mutex<StageRectHubState>,
+}
+
+impl StageRectHub {
+    /// Creates an empty `StageRectHub` bound to OwO Mux's process ID `mux_pid`.
+    pub fn new(mux_pid: u32) -> Self {
+        Self {
+            state: Mutex::new(StageRectHubState {
+                mux_pid,
+                window_is_active: true,
+                window_metrics: None,
+                stage_local: StageLocalBounds::default(),
+                frontmost: FrontmostAppInfo::default(),
+                active_session_id: None,
+                sessions: HashMap::new(),
+                next_sub_id: 1,
+                subscribers: Vec::new(),
+                closed: false,
+            }),
+        }
+    }
+
+    /// Acquires the inner state lock, recovering gracefully from poisoning.
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, StageRectHubState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Computes a point-in-time `StageRectSnapshot` for `session_id`, or `None` if unknown.
+    pub fn snapshot(&self, session_id: SessionId) -> Option<StageRectSnapshot> {
+        let state = self.lock_state();
+        state.compute_snapshot(session_id)
+    }
+
+    /// Registers a zero-polling subscriber for `session_id` and returns `(subscription, initial_snapshot)`.
+    ///
+    /// Returns `None` if the hub is shut down or `session_id` does not exist.
+    pub fn subscribe(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        wake_fd: Option<i32>,
+    ) -> Option<(StageSubscription, StageRectSnapshot)> {
+        let mut state = self.lock_state();
+        if state.closed {
+            return None;
+        }
+        let initial = state.compute_snapshot(session_id)?;
+        let id = state.next_sub_id;
+        state.next_sub_id = state.next_sub_id.saturating_add(1);
+        let (tx, rx) = mpsc::channel();
+        state.subscribers.push(StageSubscriber {
+            id,
+            session_id,
+            last_sent: initial,
+            tx,
+            wake_fd,
+        });
+        Some((
+            StageSubscription {
+                id,
+                hub: Arc::clone(self),
+                rx,
+            },
+            initial,
+        ))
+    }
+
+    /// Removes subscriber `id` immediately.
+    fn unsubscribe(&self, id: u64) {
+        let mut state = self.lock_state();
+        if let Some(pos) = state.subscribers.iter().position(|sub| sub.id == id) {
+            state.subscribers.swap_remove(pos);
+        }
+    }
+
+    /// Returns the count of currently attached `watch-stage` subscribers.
+    pub fn subscriber_count(&self) -> usize {
+        self.lock_state().subscribers.len()
+    }
+
+    /// Replaces the tracked session map and active session ID, notifying changed or closed watchers.
+    pub fn update_sessions<I>(&self, active_session_id: Option<SessionId>, sessions: I)
+    where
+        I: IntoIterator<Item = (SessionId, Option<ExternalAppTarget>)>,
+    {
+        let mut state = self.lock_state();
+        state.active_session_id = active_session_id;
+        state.sessions = sessions.into_iter().collect();
+        state.notify_subscribers();
+    }
+
+    /// Updates GPUI center-stage local bounds and notifies watchers if global rect changed.
+    pub fn update_stage_local_bounds(&self, bounds: StageLocalBounds) {
+        let mut state = self.lock_state();
+        if state.stage_local == bounds {
+            return;
+        }
+        state.stage_local = bounds;
+        state.notify_subscribers();
+    }
+
+    /// Updates AppKit window metrics (`content_cocoa_frame`, `primary_screen_height`, `mux_visible`, `native_fullscreen`).
+    pub fn update_window_metrics(&self, metrics: WindowStageMetrics) {
+        let mut state = self.lock_state();
+        if state.window_metrics == Some(metrics) {
+            return;
+        }
+        state.window_metrics = Some(metrics);
+        state.notify_subscribers();
+    }
+
+    /// Updates GPUI window activation flag (used as fallback when OS frontmost info is absent).
+    pub fn update_window_active(&self, active: bool) {
+        let mut state = self.lock_state();
+        if state.window_is_active == active {
+            return;
+        }
+        state.window_is_active = active;
+        state.notify_subscribers();
+    }
+
+    /// Updates the OS frontmost application reported by `NSWorkspace`.
+    pub fn update_frontmost(&self, frontmost: FrontmostAppInfo) {
+        let mut state = self.lock_state();
+        if state.frontmost == frontmost {
+            return;
+        }
+        state.frontmost = frontmost;
+        state.notify_subscribers();
+    }
+
+    /// Atomically updates both AppKit window metrics and OS frontmost app info, pushing at most one notification per subscriber.
+    pub fn update_window_and_frontmost(
+        &self,
+        metrics: Option<WindowStageMetrics>,
+        frontmost: FrontmostAppInfo,
+    ) {
+        let mut state = self.lock_state();
+        let mut changed = false;
+        if let Some(next_metrics) = metrics
+            && state.window_metrics != Some(next_metrics)
+        {
+            state.window_metrics = Some(next_metrics);
+            changed = true;
+        }
+        if state.frontmost != frontmost {
+            state.frontmost = frontmost;
+            changed = true;
+        }
+        if changed {
+            state.notify_subscribers();
+        }
+    }
+
+    /// Closes the hub and wakes every active subscriber to exit cleanly.
+    pub fn shutdown(&self) {
+        let mut state = self.lock_state();
+        state.closed = true;
+        for subscriber in state.subscribers.drain(..) {
+            let _ = subscriber.tx.send(None);
+            if let Some(fd) = subscriber.wake_fd {
+                poke_wake_fd(fd);
+            }
+        }
+    }
 }
 
 /// Extracts the macOS CoreGraphics `CGWindowID` (`NSWindow.windowNumber`) for a realized GPUI `Window`.
@@ -34,11 +508,183 @@ pub fn cg_window_id_from_window(window: &Window) -> Option<u32> {
     }
 }
 
+/// Queries live AppKit window geometry, visibility, and native full-screen state for a realized GPUI `Window`.
+pub fn query_window_stage_metrics(window: &Window) -> Option<WindowStageMetrics> {
+    #[cfg(target_os = "macos")]
+    {
+        let window_handle = HasWindowHandle::window_handle(window).ok()?;
+        match window_handle.as_raw() {
+            RawWindowHandle::AppKit(appkit_handle) => {
+                macos_ffi::query_window_stage_metrics_from_ns_view(appkit_handle.ns_view.as_ptr())
+            }
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+/// Queries the currently frontmost macOS application via `NSWorkspace::sharedWorkspace()`.
+pub fn query_frontmost_application() -> FrontmostAppInfo {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::query_frontmost_application()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        FrontmostAppInfo::default()
+    }
+}
+
+/// Enters Ghostty/iTerm2-style non-native borderless full screen on the active display's regular Desktop Space.
+///
+/// Saves the window's normal frame and chrome settings, auto-hides the menu bar and Dock via
+/// `NSApplicationPresentationOptions`, and resizes the window to fill 100% of `NSScreen::frame()`.
+/// Returns `Ok(None)` without mutating state when macOS native green-button Full Screen is already active.
+pub fn enter_borderless_full_screen(
+    window: &Window,
+) -> Result<Option<BorderlessFullScreenState>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let window_handle = HasWindowHandle::window_handle(window)
+            .map_err(|err| format!("window handle unavailable: {err}"))?;
+        match window_handle.as_raw() {
+            RawWindowHandle::AppKit(appkit_handle) => {
+                macos_ffi::enter_borderless_full_screen_from_ns_view(appkit_handle.ns_view.as_ptr())
+            }
+            _ => Ok(None),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Ok(None)
+    }
+}
+
+/// Exits non-native borderless full screen, restoring default presentation options and the saved window frame.
+pub fn exit_borderless_full_screen(
+    window: &Window,
+    saved: BorderlessFullScreenState,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let window_handle = HasWindowHandle::window_handle(window)
+            .map_err(|err| format!("window handle unavailable: {err}"))?;
+        match window_handle.as_raw() {
+            RawWindowHandle::AppKit(appkit_handle) => {
+                macos_ffi::exit_borderless_full_screen_from_ns_view(
+                    appkit_handle.ns_view.as_ptr(),
+                    saved,
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, saved);
+        Ok(())
+    }
+}
+
+/// Restores default macOS `NSApplicationPresentationOptions` (called on shutdown if borderless full screen was active).
+pub fn restore_default_presentation_options() {
+    #[cfg(target_os = "macos")]
+    macos_ffi::restore_default_presentation_options();
+}
+
+/// Safely activates/raises a validated external desktop application's real macOS window.
+///
+/// Uses `NSRunningApplication` (by `pid` or `bundle_id`) first, falling back to explicit-argv
+/// `/usr/bin/open -b <bundle_id>` or `/usr/bin/open -a <app_name>` with `Stdio::null()`.
+/// Strictly zero Screen Recording TCC, zero synthetic input events, and zero shell invocation.
+pub fn activate_external_app(target: &ExternalAppTarget) -> Result<(), String> {
+    let validated = target
+        .validated()
+        .map_err(|err| format!("invalid external app target: {err}"))?;
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::activate_external_app(&validated)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = validated;
+        Ok(())
+    }
+}
+
+/// RAII handle owning macOS `NSWorkspace` and `NSWindow` notification observers that keep `StageRectHub` synced at 0% idle CPU.
+pub struct StageWorkspaceObserver {
+    #[cfg(target_os = "macos")]
+    inner: Option<macos_ffi::MacosWorkspaceObserver>,
+}
+
+impl StageWorkspaceObserver {
+    /// Registers zero-polling `NSWorkspace` and `NSWindow` observers pushing geometry, visibility,
+    /// native full-screen, and frontmost-app updates directly into `hub`.
+    pub fn attach(window: &Window, hub: Arc<StageRectHub>) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let window_handle = HasWindowHandle::window_handle(window).ok()?;
+            match window_handle.as_raw() {
+                RawWindowHandle::AppKit(appkit_handle) => {
+                    let inner = macos_ffi::MacosWorkspaceObserver::attach(
+                        appkit_handle.ns_view.as_ptr(),
+                        hub,
+                    )?;
+                    Some(Self { inner: Some(inner) })
+                }
+                _ => None,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, hub);
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for StageWorkspaceObserver {
+    fn drop(&mut self) {
+        let _ = self.inner.take();
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos_ffi {
     use std::ffi::{c_char, c_void};
+    use std::process::{Command, Stdio};
+    use std::ptr::NonNull;
+    use std::sync::Arc;
 
-    use super::validate_cg_window_id;
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationOptions, NSApplicationPresentationOptions,
+        NSRunningApplication, NSScreen, NSView, NSWindow, NSWindowButton, NSWindowDidChangeScreenNotification,
+        NSWindowDidDeminiaturizeNotification, NSWindowDidEnterFullScreenNotification,
+        NSWindowDidExitFullScreenNotification, NSWindowDidMiniaturizeNotification,
+        NSWindowDidMoveNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
+        NSWindowTitleVisibility, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
+        NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
+    };
+    use objc2_foundation::{
+        MainThreadMarker, NSNotification, NSNotificationCenter, NSNotificationName,
+        NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    };
+    use owo_mux_core::ExternalAppTarget;
+
+    use super::{
+        BorderlessFullScreenState, CocoaRect, FrontmostAppInfo, StageRectHub, WindowStageMetrics,
+        validate_cg_window_id,
+    };
 
     #[link(name = "objc")]
     unsafe extern "C" {
@@ -47,8 +693,6 @@ mod macos_ffi {
     }
 
     /// Queries `[[ns_view window] windowNumber]` on the AppKit main thread and validates it as a `CGWindowID`.
-    ///
-    /// Returns `None` if `ns_view` or its owning `NSWindow` is null, or if `windowNumber <= 0`.
     pub(super) fn cg_window_id_from_ns_view(ns_view: *mut c_void) -> Option<u32> {
         if ns_view.is_null() {
             return None;
@@ -74,11 +718,327 @@ mod macos_ffi {
             validate_cg_window_id(window_number)
         }
     }
+
+    /// Resolves the owning `NSWindow` for a raw GPUI `NSView` pointer on the AppKit main thread.
+    fn ns_window_from_view_ptr(ns_view_ptr: *mut c_void) -> Option<Retained<NSWindow>> {
+        let _mtm = MainThreadMarker::new()?;
+        let view_ptr = NonNull::new(ns_view_ptr.cast::<NSView>())?;
+        let ns_view: &NSView = unsafe { view_ptr.as_ref() };
+        ns_view.window()
+    }
+
+    /// Converts an AppKit `NSRect` into our plain `CocoaRect`.
+    const fn cocoa_rect_from_ns_rect(rect: NSRect) -> CocoaRect {
+        CocoaRect {
+            x: rect.origin.x,
+            y: rect.origin.y,
+            width: rect.size.width,
+            height: rect.size.height,
+        }
+    }
+
+    /// Converts our plain `CocoaRect` into an AppKit `NSRect`.
+    const fn ns_rect_from_cocoa_rect(rect: CocoaRect) -> NSRect {
+        NSRect::new(
+            NSPoint::new(rect.x, rect.y),
+            NSSize::new(rect.width, rect.height),
+        )
+    }
+
+    /// Queries the primary display's logical height from `NSScreen::screens()[0]`.
+    fn primary_screen_height(mtm: MainThreadMarker) -> Option<f64> {
+        let screens = NSScreen::screens(mtm);
+        screens
+            .firstObject()
+            .or_else(|| NSScreen::mainScreen(mtm))
+            .map(|screen| screen.frame().size.height)
+    }
+
+    /// Queries live geometry, visibility, and native full-screen status for `ns_window`.
+    fn query_metrics_for_ns_window(
+        ns_window: &NSWindow,
+        mtm: MainThreadMarker,
+    ) -> Option<WindowStageMetrics> {
+        let primary_height = primary_screen_height(mtm)?;
+        let content_rect = ns_window.contentRectForFrameRect(ns_window.frame());
+        let app = NSApplication::sharedApplication(mtm);
+        let mux_visible = ns_window.isVisible() && !ns_window.isMiniaturized() && !app.isHidden();
+        let native_fullscreen = ns_window
+            .styleMask()
+            .contains(NSWindowStyleMask::FullScreen);
+        Some(WindowStageMetrics {
+            content_cocoa_frame: cocoa_rect_from_ns_rect(content_rect),
+            primary_screen_height: primary_height,
+            mux_visible,
+            native_fullscreen,
+        })
+    }
+
+    /// Queries `WindowStageMetrics` from a raw `NSView` pointer on the main thread.
+    pub(super) fn query_window_stage_metrics_from_ns_view(
+        ns_view_ptr: *mut c_void,
+    ) -> Option<WindowStageMetrics> {
+        let mtm = MainThreadMarker::new()?;
+        let ns_window = ns_window_from_view_ptr(ns_view_ptr)?;
+        query_metrics_for_ns_window(&ns_window, mtm)
+    }
+
+    /// Queries the currently frontmost macOS application via `NSWorkspace::sharedWorkspace()`.
+    pub(super) fn query_frontmost_application() -> FrontmostAppInfo {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let Some(app) = workspace.frontmostApplication() else {
+            return FrontmostAppInfo::default();
+        };
+        let pid = u32::try_from(app.processIdentifier())
+            .ok()
+            .filter(|&id| id > 0);
+        let bundle_id = app.bundleIdentifier().map(|ns| ns.to_string());
+        FrontmostAppInfo { pid, bundle_id }
+    }
+
+    /// Shows or hides the 3 standard macOS window traffic-light buttons on `ns_window`.
+    fn set_standard_window_buttons_hidden(ns_window: &NSWindow, hidden: bool) {
+        for button_kind in [
+            NSWindowButton::CloseButton,
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ] {
+            if let Some(button) = ns_window.standardWindowButton(button_kind) {
+                button.setHidden(hidden);
+            }
+        }
+    }
+
+    /// Enters non-native borderless full screen on the active display's regular Desktop Space.
+    pub(super) fn enter_borderless_full_screen_from_ns_view(
+        ns_view_ptr: *mut c_void,
+    ) -> Result<Option<BorderlessFullScreenState>, String> {
+        let mtm = MainThreadMarker::new()
+            .ok_or_else(|| "borderless full screen must run on the macOS main thread".to_string())?;
+        let Some(ns_window) = ns_window_from_view_ptr(ns_view_ptr) else {
+            return Ok(None);
+        };
+        let current_mask = ns_window.styleMask();
+        if current_mask.contains(NSWindowStyleMask::FullScreen) {
+            return Ok(None);
+        }
+        let Some(screen) = ns_window.screen().or_else(|| NSScreen::mainScreen(mtm)) else {
+            return Ok(None);
+        };
+        let saved = BorderlessFullScreenState {
+            saved_frame: cocoa_rect_from_ns_rect(ns_window.frame()),
+            saved_style_mask: current_mask.bits(),
+            saved_titlebar_transparent: ns_window.titlebarAppearsTransparent(),
+            saved_title_visibility: ns_window.titleVisibility().0,
+        };
+
+        let app = NSApplication::sharedApplication(mtm);
+        app.setPresentationOptions(
+            NSApplicationPresentationOptions::AutoHideDock
+                | NSApplicationPresentationOptions::AutoHideMenuBar,
+        );
+        ns_window.setStyleMask(current_mask | NSWindowStyleMask::FullSizeContentView);
+        ns_window.setTitlebarAppearsTransparent(true);
+        ns_window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        set_standard_window_buttons_hidden(&ns_window, true);
+        ns_window.setFrame_display(screen.frame(), true);
+
+        Ok(Some(saved))
+    }
+
+    /// Exits non-native borderless full screen and restores saved window geometry and chrome.
+    pub(super) fn exit_borderless_full_screen_from_ns_view(
+        ns_view_ptr: *mut c_void,
+        saved: BorderlessFullScreenState,
+    ) -> Result<(), String> {
+        let mtm = MainThreadMarker::new()
+            .ok_or_else(|| "borderless full screen must run on the macOS main thread".to_string())?;
+        let app = NSApplication::sharedApplication(mtm);
+        app.setPresentationOptions(NSApplicationPresentationOptions::Default);
+        let Some(ns_window) = ns_window_from_view_ptr(ns_view_ptr) else {
+            return Ok(());
+        };
+        if !ns_window
+            .styleMask()
+            .contains(NSWindowStyleMask::FullScreen)
+        {
+            ns_window.setStyleMask(NSWindowStyleMask::from_bits_retain(saved.saved_style_mask));
+            ns_window.setTitlebarAppearsTransparent(saved.saved_titlebar_transparent);
+            ns_window.setTitleVisibility(NSWindowTitleVisibility(saved.saved_title_visibility));
+            set_standard_window_buttons_hidden(&ns_window, false);
+            ns_window.setFrame_display(ns_rect_from_cocoa_rect(saved.saved_frame), true);
+        }
+        Ok(())
+    }
+
+    /// Restores default `NSApplicationPresentationOptions` on shutdown.
+    pub(super) fn restore_default_presentation_options() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            app.setPresentationOptions(NSApplicationPresentationOptions::Default);
+        }
+    }
+
+    /// Safely activates an external app via `NSRunningApplication` or explicit-argv `/usr/bin/open`.
+    pub(super) fn activate_external_app(target: &ExternalAppTarget) -> Result<(), String> {
+        let activation_opts = NSApplicationActivationOptions::ActivateAllWindows;
+        if let Some(pid) = target.pid
+            && let Ok(pid_i32) = i32::try_from(pid)
+            && let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid_i32)
+            && !app.isTerminated()
+            && app.activateWithOptions(activation_opts)
+        {
+            return Ok(());
+        }
+
+        if let Some(bundle_id) = target.bundle_id.as_deref() {
+            let ns_bundle_id = NSString::from_str(bundle_id);
+            let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&ns_bundle_id);
+            for app in running.iter() {
+                if !app.isTerminated() && app.activateWithOptions(activation_opts) {
+                    return Ok(());
+                }
+            }
+            return spawn_open_explicit(&["-b", bundle_id]);
+        }
+
+        if let Some(app_name) = target.app_name.as_deref() {
+            return spawn_open_explicit(&["-a", app_name]);
+        }
+
+        Err("external app target is not running and has no bundle_id or app_name fallback".into())
+    }
+
+    /// Spawns `/usr/bin/open` with explicit argv and null stdio (never via a shell).
+    fn spawn_open_explicit(args: &[&str]) -> Result<(), String> {
+        Command::new("/usr/bin/open")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("failed to launch /usr/bin/open: {err}"))
+    }
+
+    /// Live macOS notification observer tokens removed cleanly on `Drop`.
+    pub(super) struct MacosWorkspaceObserver {
+        /// Observer tokens registered on `NSWorkspace::sharedWorkspace().notificationCenter()`.
+        workspace_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+        /// Observer tokens registered on `NSNotificationCenter::defaultCenter()`.
+        window_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+        /// Retained blocks keeping observer callbacks alive until deregistration.
+        _blocks: Vec<RcBlock<dyn Fn(NonNull<NSNotification>)>>,
+    }
+
+    impl MacosWorkspaceObserver {
+        /// Attaches `NSWorkspace` and `NSWindow` notification observers updating `hub` at 0% idle CPU.
+        pub(super) fn attach(ns_view_ptr: *mut c_void, hub: Arc<StageRectHub>) -> Option<Self> {
+            let _mtm = MainThreadMarker::new()?;
+            let ns_window = ns_window_from_view_ptr(ns_view_ptr)?;
+            let workspace_center = NSWorkspace::sharedWorkspace().notificationCenter();
+            let default_center = NSNotificationCenter::defaultCenter();
+
+            let mut workspace_tokens = Vec::new();
+            let mut window_tokens = Vec::new();
+            let mut blocks = Vec::new();
+
+            let workspace_names: [&NSNotificationName; 3] = unsafe {
+                [
+                    NSWorkspaceDidActivateApplicationNotification,
+                    NSWorkspaceDidHideApplicationNotification,
+                    NSWorkspaceDidUnhideApplicationNotification,
+                ]
+            };
+            for name in workspace_names {
+                let win_ref = Retained::clone(&ns_window);
+                let hub_ref = Arc::clone(&hub);
+                let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+                    let frontmost = query_frontmost_application();
+                    let metrics = MainThreadMarker::new()
+                        .and_then(|mtm| query_metrics_for_ns_window(&win_ref, mtm));
+                    hub_ref.update_window_and_frontmost(metrics, frontmost);
+                });
+                let token = unsafe {
+                    workspace_center.addObserverForName_object_queue_usingBlock(
+                        Some(name),
+                        None,
+                        None,
+                        &block,
+                    )
+                };
+                workspace_tokens.push(token);
+                blocks.push(block);
+            }
+
+            let window_names: [&NSNotificationName; 7] = unsafe {
+                [
+                    NSWindowDidMoveNotification,
+                    NSWindowDidResizeNotification,
+                    NSWindowDidChangeScreenNotification,
+                    NSWindowDidMiniaturizeNotification,
+                    NSWindowDidDeminiaturizeNotification,
+                    NSWindowDidEnterFullScreenNotification,
+                    NSWindowDidExitFullScreenNotification,
+                ]
+            };
+            let window_obj: &AnyObject = &ns_window;
+            for name in window_names {
+                let win_ref = Retained::clone(&ns_window);
+                let hub_ref = Arc::clone(&hub);
+                let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+                    let frontmost = query_frontmost_application();
+                    let metrics = MainThreadMarker::new()
+                        .and_then(|mtm| query_metrics_for_ns_window(&win_ref, mtm));
+                    hub_ref.update_window_and_frontmost(metrics, frontmost);
+                });
+                let token = unsafe {
+                    default_center.addObserverForName_object_queue_usingBlock(
+                        Some(name),
+                        Some(window_obj),
+                        None,
+                        &block,
+                    )
+                };
+                window_tokens.push(token);
+                blocks.push(block);
+            }
+
+            Some(Self {
+                workspace_tokens,
+                window_tokens,
+                _blocks: blocks,
+            })
+        }
+    }
+
+    impl Drop for MacosWorkspaceObserver {
+        fn drop(&mut self) {
+            let workspace_center = NSWorkspace::sharedWorkspace().notificationCenter();
+            for token in self.workspace_tokens.drain(..) {
+                let obj: &AnyObject = token.as_ref();
+                unsafe { workspace_center.removeObserver(obj) };
+            }
+            let default_center = NSNotificationCenter::defaultCenter();
+            for token in self.window_tokens.drain(..) {
+                let obj: &AnyObject = token.as_ref();
+                unsafe { default_center.removeObserver(obj) };
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::validate_cg_window_id;
+    use std::sync::Arc;
+
+    use owo_mux_core::{CoreError, ExternalAppTarget, SessionId};
+
+    use super::{
+        CocoaRect, FrontmostAppInfo, StageLocalBounds, StageRectHub, TopLeftScreenRect,
+        WindowStageMetrics, cocoa_window_and_stage_to_top_left_screen_rect, compute_mux_frontmost,
+        validate_cg_window_id,
+    };
 
     #[test]
     fn validate_cg_window_id_accepts_positive_u32_and_rejects_non_positive_or_overflow() {
@@ -89,5 +1049,302 @@ mod tests {
         assert_eq!(validate_cg_window_id(u32::MAX as isize), Some(u32::MAX));
         #[cfg(target_pointer_width = "64")]
         assert_eq!(validate_cg_window_id((u32::MAX as isize) + 1), None);
+    }
+
+    #[test]
+    fn cocoa_window_and_stage_to_top_left_screen_rect_handles_primary_menubar_and_secondary_displays() {
+        let primary_borderless = cocoa_window_and_stage_to_top_left_screen_rect(
+            CocoaRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
+            },
+            900.0,
+            StageLocalBounds {
+                x: 220.0,
+                y: 0.0,
+                width: 1220.0,
+                height: 876.0,
+            },
+        );
+        assert_eq!(
+            primary_borderless,
+            TopLeftScreenRect {
+                x: 220,
+                y: 0,
+                width: 1220,
+                height: 876,
+            }
+        );
+
+        let primary_with_menubar_and_titlebar = cocoa_window_and_stage_to_top_left_screen_rect(
+            CocoaRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 847.0,
+            },
+            900.0,
+            StageLocalBounds {
+                x: 220.0,
+                y: 0.0,
+                width: 1220.0,
+                height: 823.0,
+            },
+        );
+        assert_eq!(
+            primary_with_menubar_and_titlebar,
+            TopLeftScreenRect {
+                x: 220,
+                y: 53,
+                width: 1220,
+                height: 823,
+            }
+        );
+
+        let secondary_right_taller = cocoa_window_and_stage_to_top_left_screen_rect(
+            CocoaRect {
+                x: 1440.0,
+                y: -540.0,
+                width: 2560.0,
+                height: 1440.0,
+            },
+            900.0,
+            StageLocalBounds {
+                x: 240.0,
+                y: 28.0,
+                width: 2000.0,
+                height: 1388.0,
+            },
+        );
+        assert_eq!(
+            secondary_right_taller,
+            TopLeftScreenRect {
+                x: 1680,
+                y: 28,
+                width: 2000,
+                height: 1388,
+            }
+        );
+
+        let secondary_left_negative_coords = cocoa_window_and_stage_to_top_left_screen_rect(
+            CocoaRect {
+                x: -1920.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            900.0,
+            StageLocalBounds {
+                x: 200.0,
+                y: 30.0,
+                width: 1500.0,
+                height: 1000.0,
+            },
+        );
+        assert_eq!(
+            secondary_left_negative_coords,
+            TopLeftScreenRect {
+                x: -1720,
+                y: -150,
+                width: 1500,
+                height: 1000,
+            }
+        );
+
+        let secondary_above_primary = cocoa_window_and_stage_to_top_left_screen_rect(
+            CocoaRect {
+                x: 0.0,
+                y: 900.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            900.0,
+            StageLocalBounds {
+                x: 100.0,
+                y: 0.0,
+                width: 1720.0,
+                height: 1056.0,
+            },
+        );
+        assert_eq!(
+            secondary_above_primary,
+            TopLeftScreenRect {
+                x: 100,
+                y: -1080,
+                width: 1720,
+                height: 1056,
+            }
+        );
+
+        let non_finite = cocoa_window_and_stage_to_top_left_screen_rect(
+            CocoaRect {
+                x: f64::NAN,
+                y: f64::INFINITY,
+                width: 100.0,
+                height: 100.0,
+            },
+            900.0,
+            StageLocalBounds {
+                x: 0.0,
+                y: 0.0,
+                width: -5.0,
+                height: f32::NAN,
+            },
+        );
+        assert_eq!(non_finite, TopLeftScreenRect::default());
+    }
+
+    #[test]
+    fn compute_mux_frontmost_matches_mux_or_registered_external_app_and_rejects_other_apps()
+    -> Result<(), CoreError> {
+        let target = ExternalAppTarget::new(
+            Some("com.example.monitor".into()),
+            Some("Render Monitor".into()),
+            Some(5000),
+            None,
+        )?;
+        let mux_pid = 1000;
+
+        assert!(compute_mux_frontmost(
+            &FrontmostAppInfo {
+                pid: Some(mux_pid),
+                bundle_id: Some("com.owo.mux".into()),
+            },
+            mux_pid,
+            false,
+            Some(&target),
+        ));
+        assert!(compute_mux_frontmost(
+            &FrontmostAppInfo {
+                pid: Some(5000),
+                bundle_id: Some("com.other.proc".into()),
+            },
+            mux_pid,
+            false,
+            Some(&target),
+        ));
+        assert!(compute_mux_frontmost(
+            &FrontmostAppInfo {
+                pid: Some(5999),
+                bundle_id: Some("COM.EXAMPLE.MONITOR".into()),
+            },
+            mux_pid,
+            false,
+            Some(&target),
+        ));
+        assert!(!compute_mux_frontmost(
+            &FrontmostAppInfo {
+                pid: Some(8888),
+                bundle_id: Some("com.example.unrelated".into()),
+            },
+            mux_pid,
+            true,
+            Some(&target),
+        ));
+        assert!(!compute_mux_frontmost(
+            &FrontmostAppInfo {
+                pid: Some(5000),
+                bundle_id: Some("com.example.monitor".into()),
+            },
+            mux_pid,
+            false,
+            None,
+        ));
+        assert!(compute_mux_frontmost(
+            &FrontmostAppInfo::default(),
+            mux_pid,
+            true,
+            Some(&target),
+        ));
+        assert!(!compute_mux_frontmost(
+            &FrontmostAppInfo::default(),
+            mux_pid,
+            false,
+            Some(&target),
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn stage_rect_hub_pushes_only_on_changes_and_cleans_up_subscribers_on_drop_or_close()
+    -> Result<(), CoreError> {
+        let hub = Arc::new(StageRectHub::new(1000));
+        let s1 = SessionId::new(1);
+        let s2 = SessionId::new(2);
+        let ext = ExternalAppTarget::new(
+            Some("com.example.tool".into()),
+            None,
+            Some(4242),
+            None,
+        )?;
+
+        hub.update_window_metrics(WindowStageMetrics {
+            content_cocoa_frame: CocoaRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 872.0,
+            },
+            primary_screen_height: 900.0,
+            mux_visible: true,
+            native_fullscreen: false,
+        });
+        hub.update_stage_local_bounds(StageLocalBounds {
+            x: 240.0,
+            y: 0.0,
+            width: 1200.0,
+            height: 848.0,
+        });
+        hub.update_frontmost(FrontmostAppInfo {
+            pid: Some(1000),
+            bundle_id: Some("com.owo.mux".into()),
+        });
+        hub.update_sessions(Some(s1), [(s1, None), (s2, Some(ext.clone()))]);
+
+        let (sub, initial) = hub
+            .subscribe(s2, None)
+            .ok_or(CoreError::UnknownSession(s2))?;
+        assert_eq!(hub.subscriber_count(), 1);
+        assert_eq!(initial.session_id, s2);
+        assert!(!initial.selected);
+        assert!(initial.mux_visible);
+        assert!(initial.mux_frontmost);
+        assert!(!initial.native_fullscreen);
+        assert_eq!((initial.x, initial.y, initial.width, initial.height), (240, 28, 1200, 848));
+
+        hub.update_frontmost(FrontmostAppInfo {
+            pid: Some(4242),
+            bundle_id: Some("com.example.tool".into()),
+        });
+        assert!(sub.try_recv().is_err());
+
+        hub.update_frontmost(FrontmostAppInfo {
+            pid: Some(9999),
+            bundle_id: Some("com.example.other".into()),
+        });
+        let other_front = sub
+            .recv()
+            .ok_or_else(|| CoreError::backend("test", "expected frontmost false update"))?;
+        assert!(!other_front.mux_frontmost);
+
+        hub.update_sessions(Some(s2), [(s1, None), (s2, Some(ext.clone()))]);
+        let selected_update = sub
+            .recv()
+            .ok_or_else(|| CoreError::backend("test", "expected selected true update"))?;
+        assert!(selected_update.selected);
+
+        hub.update_sessions(Some(s1), [(s1, None)]);
+        assert_eq!(sub.recv(), None);
+        assert_eq!(hub.subscriber_count(), 0);
+
+        let (sub_s1, _) = hub
+            .subscribe(s1, None)
+            .ok_or(CoreError::UnknownSession(s1))?;
+        assert_eq!(hub.subscriber_count(), 1);
+        drop(sub_s1);
+        assert_eq!(hub.subscriber_count(), 0);
+        Ok(())
     }
 }

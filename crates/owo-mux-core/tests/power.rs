@@ -307,6 +307,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             detected_agent: DetectedAgentKind::Shell,
             agent_profile: None,
             folder_id: None,
+            external_app: None,
         },
         Session {
             id: SessionId::new(2),
@@ -321,6 +322,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             detected_agent: DetectedAgentKind::Shell,
             agent_profile: None,
             folder_id: None,
+            external_app: None,
         },
         Session {
             id: SessionId::new(3),
@@ -335,6 +337,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             detected_agent: DetectedAgentKind::Shell,
             agent_profile: None,
             folder_id: None,
+            external_app: None,
         },
         Session {
             id: SessionId::new(4),
@@ -349,6 +352,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             detected_agent: DetectedAgentKind::Shell,
             agent_profile: None,
             folder_id: None,
+            external_app: None,
         },
     ];
 
@@ -382,6 +386,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
         detected_agent: DetectedAgentKind::Shell,
         agent_profile: None,
         folder_id: None,
+        external_app: None,
     });
 
     let plural = controller.summary(&hosts, &two_live);

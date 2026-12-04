@@ -1,7 +1,7 @@
 use owo_mux_core::{
-    Artifact, ArtifactId, ArtifactTarget, BuddySpecies, CockpitController, CoreError, Host, HostId,
-    HostKind, KeepAliveState, PanelSlot, RightDrawerTab, SessionId, SessionStatus, Ticket,
-    TicketId, TicketState,
+    Artifact, ArtifactId, ArtifactTarget, BuddySpecies, CockpitController, CoreError,
+    ExternalAppTarget, Host, HostId, HostKind, KeepAliveState, PanelSlot, RightDrawerTab,
+    SessionId, SessionStatus, Ticket, TicketId, TicketState,
 };
 
 /// Builds a local `Host` fixture for controller unit tests.
@@ -764,4 +764,158 @@ fn controller_debug_mode_defaults_off_tracks_transitions_and_gates_timers() {
     assert!(controller.set_debug_mode(false));
     assert!(!controller.debug_mode());
     assert_eq!(controller.debug_timer_deadline_ms(2_000, 16), None);
+}
+
+#[test]
+fn external_app_target_validation_rejects_empty_control_chars_and_shell_metacharacters() {
+    assert!(ExternalAppTarget::new(None, None, None, None).is_err());
+    assert!(ExternalAppTarget::new(None, None, Some(0), None).is_err());
+    assert!(ExternalAppTarget::new(Some("".into()), None, None, None).is_err());
+    assert!(ExternalAppTarget::new(Some("   ".into()), None, None, None).is_err());
+    assert!(ExternalAppTarget::new(Some("-b".into()), None, None, None).is_err());
+    assert!(ExternalAppTarget::new(Some("com.example;rm".into()), None, None, None).is_err());
+    assert!(ExternalAppTarget::new(Some("com.example\napp".into()), None, None, None).is_err());
+    assert!(ExternalAppTarget::new(Some("com.example app".into()), None, None, None).is_err());
+    assert!(ExternalAppTarget::new(None, Some("App$(whoami)".into()), None, None).is_err());
+    assert!(ExternalAppTarget::new(None, Some("App|cat".into()), None, None).is_err());
+    assert!(ExternalAppTarget::new(None, Some("-flag".into()), None, None).is_err());
+    assert!(ExternalAppTarget::new(None, Some("Bad/Name".into()), None, None).is_err());
+    assert!(
+        ExternalAppTarget::new(
+            Some("com.example.tool".into()),
+            None,
+            None,
+            Some("bad\u{0007}bell".into()),
+        )
+        .is_err()
+    );
+
+    let valid = ExternalAppTarget::new(
+        Some(" com.example.monitor ".into()),
+        Some(" Render Monitor ".into()),
+        Some(4242),
+        Some("  idle · 60 fps  ".into()),
+    );
+    assert_eq!(
+        valid,
+        Ok(ExternalAppTarget {
+            bundle_id: Some("com.example.monitor".into()),
+            app_name: Some("Render Monitor".into()),
+            pid: Some(4242),
+            subtitle: Some("idle · 60 fps".into()),
+        })
+    );
+}
+
+#[test]
+fn register_external_app_session_upserts_by_pid_bundle_id_and_app_name_with_folder_and_status()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let local = HostId::new("local");
+    let terminal_id = controller.create_session(&local, "Main Shell".into(), None)?;
+    assert_eq!(controller.active_session_id(), Some(terminal_id));
+
+    let ext_id = controller.register_external_app_session(
+        &local,
+        "Render Monitor".into(),
+        ExternalAppTarget::new(
+            Some("com.example.render".into()),
+            Some("Render Monitor".into()),
+            Some(9001),
+            None,
+        )?,
+        Some("Companions"),
+    )?;
+    assert_ne!(ext_id, terminal_id);
+    assert_eq!(controller.active_session_id(), Some(terminal_id));
+    assert_eq!(controller.folders().len(), 1);
+    assert_eq!(controller.folders()[0].name, "Companions");
+    assert!(controller.buddy_for_session(ext_id).is_some());
+
+    let same_by_pid = controller.register_external_app_session(
+        &local,
+        "Render Monitor v2".into(),
+        ExternalAppTarget::new(None, None, Some(9001), None)?,
+        None,
+    )?;
+    assert_eq!(same_by_pid, ext_id);
+    assert_eq!(
+        controller.session(ext_id).map(|s| s.title.as_str()),
+        Some("Render Monitor v2")
+    );
+    assert_eq!(
+        controller
+            .session(ext_id)
+            .and_then(|s| s.external_app.as_ref())
+            .and_then(|t| t.bundle_id.as_deref()),
+        Some("com.example.render")
+    );
+
+    let same_by_bundle = controller.register_external_app_session(
+        &local,
+        "Render Monitor Restarted".into(),
+        ExternalAppTarget::new(Some("com.example.render".into()), None, Some(9002), None)?,
+        Some("companions"),
+    )?;
+    assert_eq!(same_by_bundle, ext_id);
+    assert_eq!(controller.folders().len(), 1);
+    assert_eq!(
+        controller
+            .session(ext_id)
+            .and_then(|s| s.external_app.as_ref())
+            .and_then(|t| t.pid),
+        Some(9002)
+    );
+
+    let app_name_only_id = controller.register_external_app_session(
+        &local,
+        "Build Watcher".into(),
+        ExternalAppTarget::new(None, Some("Build Watcher".into()), None, None)?,
+        None,
+    )?;
+    let same_by_app_name = controller.register_external_app_session(
+        &local,
+        "Build Watcher Updated".into(),
+        ExternalAppTarget::new(None, Some("build watcher".into()), None, None)?,
+        None,
+    )?;
+    assert_eq!(same_by_app_name, app_name_only_id);
+    assert_eq!(controller.sessions().len(), 3);
+
+    controller.set_session_status(ext_id, SessionStatus::NeedsAttention)?;
+    controller.set_session_subtitle(ext_id, Some("Waiting for approval"))?;
+    let ext_session = controller
+        .session(ext_id)
+        .ok_or(CoreError::UnknownSession(ext_id))?;
+    assert_eq!(ext_session.status, SessionStatus::NeedsAttention);
+    assert!(ext_session.unread_attention);
+    assert_eq!(
+        ext_session
+            .external_app
+            .as_ref()
+            .and_then(|t| t.subtitle.as_deref()),
+        Some("Waiting for approval")
+    );
+
+    controller.set_session_status(ext_id, SessionStatus::Error)?;
+    let ext_err = controller
+        .session(ext_id)
+        .ok_or(CoreError::UnknownSession(ext_id))?;
+    assert_eq!(ext_err.status, SessionStatus::Error);
+    assert!(!ext_err.unread_attention);
+
+    controller.set_session_status(ext_id, SessionStatus::Stopped)?;
+    controller.set_session_subtitle(ext_id, Some("   "))?;
+    let ext_stopped = controller
+        .session(ext_id)
+        .ok_or(CoreError::UnknownSession(ext_id))?;
+    assert_eq!(ext_stopped.status, SessionStatus::Stopped);
+    assert_eq!(
+        ext_stopped
+            .external_app
+            .as_ref()
+            .and_then(|t| t.subtitle.as_deref()),
+        None
+    );
+    Ok(())
 }

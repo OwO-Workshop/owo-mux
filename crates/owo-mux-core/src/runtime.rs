@@ -9,8 +9,8 @@ use crate::artifact_discovery::{
 };
 use crate::controller::CockpitController;
 use crate::domain::{
-    Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionStatus, SessionTelemetry, Ticket,
-    TicketId,
+    ExternalAppTarget, Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionStatus,
+    SessionTelemetry, Ticket, TicketId,
 };
 use crate::error::CoreError;
 use crate::input::{
@@ -425,6 +425,37 @@ where
     ) -> Result<SessionId, CoreError> {
         let host_id = self.local_host_id.clone();
         self.spawn_session(&host_id, title, None, Vec::new(), working_directory)
+    }
+
+    /// Registers or idempotently updates a generic external desktop app Session on the local Host
+    /// without spawning a PTY, `tmux` pane, or VT terminal instance.
+    pub fn register_external_app_session(
+        &mut self,
+        title: String,
+        target: ExternalAppTarget,
+        folder: Option<&str>,
+    ) -> Result<SessionId, CoreError> {
+        let host_id = self.local_host_id.clone();
+        self.controller
+            .register_external_app_session(&host_id, title, target, folder)
+    }
+
+    /// Explicitly sets a Session's live status and optional custom Sidebar subtitle, updating
+    /// `unread_attention` based on whether the Session is effectively focused.
+    pub fn set_session_status_with_subtitle(
+        &mut self,
+        session_id: SessionId,
+        status: SessionStatus,
+        subtitle: Option<&str>,
+    ) -> Result<(), CoreError> {
+        if let Some(raw_subtitle) = subtitle {
+            self.controller
+                .set_session_subtitle(session_id, Some(raw_subtitle))?;
+        }
+        let is_focused = self.is_session_effectively_focused(session_id);
+        self.controller
+            .set_session_status_with_focus(session_id, status, is_focused)?;
+        Ok(())
     }
 
     /// Drops all per-Session runtime state maps for `session_id` (`RULE-027`).

@@ -493,7 +493,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(45)
+            Some(48)
         );
         assert_eq!(
             responses[3]
@@ -597,7 +597,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(57)
+            Some(60)
         );
         assert_eq!(
             responses[1]
@@ -637,7 +637,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(57)
+            Some(60)
         );
         assert_eq!(
             responses[1]
@@ -5788,5 +5788,325 @@ fn cli_debug_hud_and_bench_commands_parse_and_validate() -> TestResult {
         Err(CliError::InvalidValue { flag: "--open", .. })
     ));
 
+    Ok(())
+}
+
+#[test]
+fn ctl_session_external_app_flags_and_borderless_fullscreen_parse_strictly() -> TestResult {
+    let reg = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "session".into(),
+        "register-app".into(),
+        "--title".into(),
+        "Render Monitor".into(),
+        "--bundle-id".into(),
+        "com.example.render".into(),
+        "--app-name".into(),
+        "Render Monitor".into(),
+        "--pid".into(),
+        "4242".into(),
+        "--folder".into(),
+        "Companions".into(),
+    ])?;
+    assert_eq!(
+        reg,
+        CliCommand::Ctl {
+            command: ControlCommand::RegisterExternalAppSession {
+                title: "Render Monitor".into(),
+                bundle_id: Some("com.example.render".into()),
+                app_name: Some("Render Monitor".into()),
+                pid: Some(4242),
+                folder: Some("Companions".into()),
+            },
+            socket_path: None,
+        }
+    );
+
+    let set_status = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "session".into(),
+        "set-status".into(),
+        "--id".into(),
+        "2".into(),
+        "--status".into(),
+        "needs_attention".into(),
+        "--subtitle".into(),
+        "Waiting for input".into(),
+    ])?;
+    assert_eq!(
+        set_status,
+        CliCommand::Ctl {
+            command: ControlCommand::SetSessionStatus {
+                session_id: SessionId::new(2),
+                status: SessionStatus::NeedsAttention,
+                subtitle: Some("Waiting for input".into()),
+            },
+            socket_path: None,
+        }
+    );
+
+    let clear_subtitle = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "sessions".into(),
+        "set-status".into(),
+        "--id".into(),
+        "2".into(),
+        "--status".into(),
+        "error".into(),
+        "--subtitle".into(),
+        "".into(),
+    ])?;
+    assert_eq!(
+        clear_subtitle,
+        CliCommand::Ctl {
+            command: ControlCommand::SetSessionStatus {
+                session_id: SessionId::new(2),
+                status: SessionStatus::Error,
+                subtitle: Some(String::new()),
+            },
+            socket_path: None,
+        }
+    );
+
+    let rect = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "session".into(),
+        "stage-rect".into(),
+        "--id".into(),
+        "2".into(),
+    ])?;
+    assert_eq!(
+        rect,
+        CliCommand::Ctl {
+            command: ControlCommand::GetSessionStageRect {
+                session_id: SessionId::new(2),
+            },
+            socket_path: None,
+        }
+    );
+
+    let watch = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "session".into(),
+        "watch-stage".into(),
+        "--id".into(),
+        "2".into(),
+    ])?;
+    assert_eq!(
+        watch,
+        CliCommand::WatchStage {
+            session_id: SessionId::new(2),
+            socket_path: None,
+        }
+    );
+
+    let borderless = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "ui".into(),
+        "borderless-fullscreen".into(),
+        "toggle".into(),
+    ])?;
+    assert_eq!(
+        borderless,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::BorderlessFullScreen { enabled: None },
+            },
+            socket_path: None,
+        }
+    );
+
+    assert!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "session".into(),
+            "register-app".into(),
+            "--title".into(),
+            "Missing Target".into(),
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "session".into(),
+            "register-app".into(),
+            "--title".into(),
+            "Bad Target".into(),
+            "--bundle-id".into(),
+            "com.example;evil".into(),
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "session".into(),
+            "register-app".into(),
+            "--title".into(),
+            "Zero Pid".into(),
+            "--pid".into(),
+            "0".into(),
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "session".into(),
+            "set-status".into(),
+            "--id".into(),
+            "2".into(),
+            "--status".into(),
+            "bogus".into(),
+        ])
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn control_socket_watch_stage_streams_initial_and_changed_ndjson_and_unsubscribes_on_disconnect()
+-> TestResult {
+    use owo_mux_app::macos_window::{
+        CocoaRect, FrontmostAppInfo, StageLocalBounds, StageRectHub, WindowStageMetrics,
+    };
+    use owo_mux_core::{ExternalAppTarget, encode_control_watch_stage_request};
+
+    let tmp = ShortTempDir::new("watch-stage")?;
+    let socket_path = tmp.path().join("control.sock");
+    let hub = Arc::new(StageRectHub::new(1000));
+    let s1 = SessionId::new(1);
+    let s2 = SessionId::new(2);
+    let ext_target = ExternalAppTarget::new(
+        Some("com.example.monitor".into()),
+        Some("Render Monitor".into()),
+        Some(5150),
+        None,
+    )?;
+
+    hub.update_window_metrics(WindowStageMetrics {
+        content_cocoa_frame: CocoaRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 872.0,
+        },
+        primary_screen_height: 900.0,
+        mux_visible: true,
+        native_fullscreen: false,
+    });
+    hub.update_stage_local_bounds(StageLocalBounds {
+        x: 240.0,
+        y: 0.0,
+        width: 1200.0,
+        height: 848.0,
+    });
+    hub.update_frontmost(FrontmostAppInfo {
+        pid: Some(1000),
+        bundle_id: Some("com.owo.mux".into()),
+    });
+    hub.update_sessions(Some(s1), [(s1, None), (s2, Some(ext_target.clone()))]);
+
+    let _listener = UnixControlListener::bind_with_heartbeat_pty_pids_and_stage_hub(
+        socket_path.clone(),
+        McpPolicy::default(),
+        Arc::new(UiHeartbeat::new_now()),
+        Arc::new(|| Some(HashSet::new())),
+        Some(Arc::clone(&hub)),
+        |_cmd| Err(ControlError::ExecutionFailed("unused in stream test".into())),
+    )?;
+
+    let mut stream = UnixStream::connect(&socket_path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let req = encode_control_watch_stage_request(1, s2);
+    writeln!(stream, "{req}")?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    assert!(n > 0);
+    let initial = parse_json(line.trim())?;
+    assert_eq!(initial.get("session_id").and_then(JsonValue::as_u64), Some(2));
+    assert_eq!(initial.get("selected").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(initial.get("mux_visible").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(initial.get("mux_frontmost").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        initial.get("native_fullscreen").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(initial.get("x").and_then(JsonValue::as_i64), Some(240));
+    assert_eq!(initial.get("y").and_then(JsonValue::as_i64), Some(28));
+    assert_eq!(initial.get("width").and_then(JsonValue::as_u64), Some(1200));
+    assert_eq!(initial.get("height").and_then(JsonValue::as_u64), Some(848));
+    assert_eq!(hub.subscriber_count(), 1);
+
+    hub.update_sessions(Some(s2), [(s1, None), (s2, Some(ext_target.clone()))]);
+    line.clear();
+    assert!(reader.read_line(&mut line)? > 0);
+    let selected = parse_json(line.trim())?;
+    assert_eq!(selected.get("selected").and_then(JsonValue::as_bool), Some(true));
+
+    hub.update_frontmost(FrontmostAppInfo {
+        pid: Some(9999),
+        bundle_id: Some("com.example.other".into()),
+    });
+    line.clear();
+    assert!(reader.read_line(&mut line)? > 0);
+    let unfocused = parse_json(line.trim())?;
+    assert_eq!(
+        unfocused.get("mux_frontmost").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    drop(reader);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while hub.subscriber_count() != 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        hub.subscriber_count(),
+        0,
+        "closing watch-stage socket must immediately drop subscriber without extra events"
+    );
+
+    let mut unknown_out = Vec::new();
+    let unknown_err = UnixControlClient::new(socket_path.clone())
+        .watch_stage_to_writer(SessionId::new(999), &mut unknown_out);
+    assert!(unknown_err.is_err());
+
+    let hub_for_close = Arc::clone(&hub);
+    let client_socket = socket_path;
+    let client_handle = thread::spawn(move || -> Result<Vec<String>, ControlError> {
+        let mut buf = Vec::new();
+        UnixControlClient::new(client_socket).watch_stage_to_writer(s2, &mut buf)?;
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        Ok(text.lines().map(ToString::to_string).collect())
+    });
+
+    let wait_sub_deadline = Instant::now() + Duration::from_secs(2);
+    while hub_for_close.subscriber_count() == 0 && Instant::now() < wait_sub_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(hub_for_close.subscriber_count(), 1);
+    hub_for_close.update_sessions(Some(s1), [(s1, None)]);
+
+    let streamed_lines = client_handle
+        .join()
+        .map_err(|_| "watch-stage client thread panicked")??;
+    assert_eq!(streamed_lines.len(), 1);
+    assert_eq!(hub.subscriber_count(), 0);
     Ok(())
 }
