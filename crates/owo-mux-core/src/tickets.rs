@@ -45,6 +45,15 @@ pub const NEEDS_INFO_LABEL: &str = "needs-info";
 /// Total number of canonical Ticket Runbook steps (`runbook:01-plan` through `runbook:13-human-review`).
 pub const RUNBOOK_TOTAL_STEPS: u8 = 13;
 
+/// Maximum runbook step number classified as active agent execution (`runbook:01` through `runbook:12`; Step 13 is Human Review).
+const RUNBOOK_ACTIVE_MAX_STEP: u8 = 12;
+
+/// Canonical label marking an open Ticket as actively in progress without a local Session link.
+const IN_PROGRESS_LABEL: &str = "in-progress";
+
+/// Namespaced label marking an open Ticket as actively in progress without a local Session link.
+const STATUS_IN_PROGRESS_LABEL: &str = "status:in-progress";
+
 /// ASCII case-insensitive prefix identifying Ticket Runbook step labels (`runbook:<NN>-<slug>`).
 const RUNBOOK_LABEL_PREFIX: &str = "runbook:";
 
@@ -639,6 +648,19 @@ impl TicketRecord {
             || self.has_label(NEEDS_INFO_LABEL)
     }
 
+    /// Returns whether the Ticket is actively moving through agent runbook steps (`1..=12`)
+    /// or carries an explicit `in-progress` / `status:in-progress` label while not waiting on human triage (`RULE-027`).
+    pub fn is_runbook_in_progress(&self) -> bool {
+        if self.needs_human_triage() {
+            return false;
+        }
+        if self.has_label(IN_PROGRESS_LABEL) || self.has_label(STATUS_IN_PROGRESS_LABEL) {
+            return true;
+        }
+        self.runbook_step_progress()
+            .is_some_and(|progress| (1..=RUNBOOK_ACTIVE_MAX_STEP).contains(&progress.step_number))
+    }
+
     /// Parses the highest-numbered `runbook:<NN>-<slug>` label on this Ticket, optionally inferring
     /// `total_steps` from a Rollout/Runbook markdown checklist in `self.body` (`RULE-027`).
     ///
@@ -695,7 +717,7 @@ pub enum TicketFilter {
     AllWatchedRepos,
     /// Show only unblocked, unclaimed Frontier Tickets.
     Frontier,
-    /// Show only Active Tickets linked to a live Session.
+    /// Show only Active Tickets (linked to a live Session or moving through active runbook steps).
     Active,
     /// Show only Blocked Tickets with open upstream blockers.
     Blocked,
@@ -805,10 +827,11 @@ fn effective_active_blocker_count(record: &TicketRecord, open_fallback_count: us
     }
 }
 
-/// Groups open Tickets into Active (linked to a live Session), Blocked, and Frontier sections.
+/// Groups open Tickets into Active (linked to a live Session or in active runbook progress), Blocked, and Frontier sections.
 ///
-/// Closed Tickets are omitted. Within Frontier, `ready-for-agent` Tickets sort first, followed by
-/// deterministic `(repository, number)` order.
+/// Closed Tickets are omitted. Within Active, Tickets linked to a live Session sort first, followed by
+/// unlinked in-progress runbook Tickets in deterministic `(repository, number)` order. Within Frontier,
+/// `ready-for-agent` Tickets sort first, followed by deterministic `(repository, number)` order.
 pub fn group_tickets(
     records: &[TicketRecord],
     linked_sessions: &HashMap<TicketId, SessionId>,
@@ -852,6 +875,13 @@ pub fn group_tickets(
                 linked_session_id: None,
                 active_blocker_count,
             });
+        } else if record.is_runbook_in_progress() {
+            grouped.active.push(GroupedTicket {
+                record: record.clone(),
+                state: TicketState::Active,
+                linked_session_id: None,
+                active_blocker_count: 0,
+            });
         } else {
             grouped.frontier.push(GroupedTicket {
                 record: record.clone(),
@@ -863,9 +893,11 @@ pub fn group_tickets(
     }
 
     grouped.active.sort_by(|left, right| {
-        left.record
-            .repository
-            .cmp(&right.record.repository)
+        right
+            .linked_session_id
+            .is_some()
+            .cmp(&left.linked_session_id.is_some())
+            .then_with(|| left.record.repository.cmp(&right.record.repository))
             .then_with(|| left.record.number.cmp(&right.record.number))
     });
 
@@ -916,9 +948,9 @@ pub struct KanbanTicket {
 /// Open Tickets projected into the four Kanban board columns (`Frontier`, `Active`, `Needs Human`, `Blocked`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KanbanBoardColumns {
-    /// Unblocked, unlinked Tickets free of human-triage labels (`ready-for-agent` sorted first).
+    /// Unblocked, unlinked Tickets not in active runbook progress and free of human-triage labels (`ready-for-agent` sorted first).
     pub frontier: Vec<KanbanTicket>,
-    /// Tickets linked to a live `Running` or `Stopped` Session.
+    /// Tickets linked to a live `Running` or `Stopped` Session first, then unblocked unlinked Tickets in active runbook progress.
     pub active: Vec<KanbanTicket>,
     /// Tickets linked to a `NeedsAttention`/`Error` Session first, then unblocked unlinked human-triage Tickets.
     pub needs_human: Vec<KanbanTicket>,
@@ -1009,6 +1041,16 @@ pub fn project_kanban_columns(
                 },
                 open_blocker_numbers: Vec::new(),
             });
+        } else if record.is_runbook_in_progress() {
+            columns.active.push(KanbanTicket {
+                grouped: GroupedTicket {
+                    record: record.clone(),
+                    state: TicketState::Active,
+                    linked_session_id: None,
+                    active_blocker_count: 0,
+                },
+                open_blocker_numbers: Vec::new(),
+            });
         } else {
             columns.frontier.push(KanbanTicket {
                 grouped: GroupedTicket {
@@ -1038,10 +1080,17 @@ pub fn project_kanban_columns(
     });
 
     columns.active.sort_by(|left, right| {
-        left.grouped
-            .record
-            .repository
-            .cmp(&right.grouped.record.repository)
+        right
+            .grouped
+            .linked_session_id
+            .is_some()
+            .cmp(&left.grouped.linked_session_id.is_some())
+            .then_with(|| {
+                left.grouped
+                    .record
+                    .repository
+                    .cmp(&right.grouped.record.repository)
+            })
             .then_with(|| left.grouped.record.number.cmp(&right.grouped.record.number))
     });
 
