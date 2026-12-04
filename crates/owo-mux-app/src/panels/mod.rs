@@ -16,8 +16,9 @@ use gpui::{
     prelude::*, px, rgb,
 };
 use owo_mux_core::{
-    CockpitController, ContextUsageLevel, RightDrawerTab, RightDrawerVisibility, SessionStatus,
-    ThemeColors, show_addons_plus_button, visible_right_drawer_tabs,
+    CockpitController, ContextUsageLevel, DiscoveredArtifact, RightDrawerTab,
+    RightDrawerVisibility, SessionStatus, ThemeColors, show_addons_plus_button,
+    visible_right_drawer_tabs,
 };
 
 use crate::cockpit_shell::CockpitShell;
@@ -34,7 +35,8 @@ pub(crate) use ambient_sliver::{
 pub(crate) use artifact_webview::{
     ArtifactHoverPreviewState, ArtifactListProps, ArtifactPanelHost, ArtifactPreviewKey,
     ArtifactPreviewProps, HoverLeaveOutcome, PREVIEW_HOVER_DEBOUNCE_MS,
-    PREVIEW_HOVER_LEAVE_GRACE_MS, compute_artifact_preview_layout, render_artifact_tab_content,
+    PREVIEW_HOVER_LEAVE_GRACE_MS, compute_artifact_preview_layout, filter_valid_artifacts,
+    render_artifact_tab_content,
 };
 pub(crate) use buddies_sliver::{
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
@@ -189,6 +191,11 @@ pub(crate) struct RightDrawerSliverProps {
     pub(crate) artifacts_loading: bool,
     /// `true` while an `OwO Speak` `control.sock` query is in flight.
     pub(crate) transcripts_loading: bool,
+}
+
+/// Counts non-degenerate artifacts for the active Session so drawer header badges, sliver counts, and list rendering stay in lockstep (`RULE-027`).
+pub(crate) fn valid_artifact_count(items: &[DiscoveredArtifact]) -> usize {
+    filter_valid_artifacts(items).len()
 }
 
 /// Formats a compact sliver count badge (`None` for `0`, `"1".."99"`, or `"99+"` above `SLIVER_MAX_EXACT_COUNT`) (`RULE-024`, `RULE-027`).
@@ -434,7 +441,7 @@ pub(crate) fn render_right_drawer(
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let tickets_count = props.tickets.cached_grouped.total_count();
-    let active_discovered_count = props.artifact_list.items.len();
+    let active_discovered_count = valid_artifact_count(props.artifact_list.items);
     let transcripts_count = props.transcripts.transcripts.len();
     let tickets_syncing = props.tickets.is_syncing();
     let artifacts_loading = props.artifact_list.loading_status.is_some();
@@ -475,7 +482,7 @@ pub(crate) fn render_right_drawer(
             ),
             RightDrawerTab::Artifact => (
                 "right-drawer-tab-artifacts",
-                (active_discovered_count > 0).then_some(active_discovered_count),
+                Some(active_discovered_count),
                 artifacts_loading.then_some(colors.border_accent),
             ),
             RightDrawerTab::Transcripts => (
@@ -713,10 +720,14 @@ fn render_drawer_tab_button(
 
 #[cfg(test)]
 mod tests {
-    use owo_mux_core::{RightDrawerTab, ThemeColors, ThemePreset};
+    use owo_mux_core::{
+        DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
+        DiscoveredArtifactTarget, HostId, RightDrawerTab, SessionId, ThemeColors, ThemePreset,
+    };
 
     use super::{
-        SimpleTooltip, drawer_tab_tooltip, format_sliver_badge_count, format_sliver_tab_tooltip,
+        SimpleTooltip, drawer_tab_tooltip, filter_valid_artifacts, format_sliver_badge_count,
+        format_sliver_tab_tooltip, valid_artifact_count,
     };
     use crate::theme;
 
@@ -770,6 +781,49 @@ mod tests {
         assert_eq!(
             drawer_tab_tooltip(RightDrawerTab::Artifact, false),
             "Switch to Artifacts"
+        );
+    }
+
+    #[test]
+    fn valid_artifact_count_filters_degenerate_entries_and_matches_zero_empty_state() {
+        let make_artifact = |title: &str, seq: u64| DiscoveredArtifact {
+            dedup_key: format!("file:/workspace/report-{seq}.html"),
+            session_id: SessionId::new(1),
+            host_id: HostId::new("local"),
+            is_remote_file: false,
+            kind: DiscoveredArtifactKind::Html,
+            source: DiscoveredArtifactSource::Text,
+            title: title.to_string(),
+            target: DiscoveredArtifactTarget::FilePath(format!("/workspace/report-{seq}.html")),
+            last_seen_seq: seq,
+        };
+
+        assert_eq!(valid_artifact_count(&[]), 0);
+
+        let degenerate_only = vec![
+            make_artifact("", 1),
+            make_artifact("   ", 2),
+            make_artifact("...", 3),
+        ];
+        assert_eq!(valid_artifact_count(&degenerate_only), 0);
+        assert_eq!(
+            valid_artifact_count(&degenerate_only),
+            filter_valid_artifacts(&degenerate_only).len()
+        );
+        assert_eq!(
+            format_sliver_badge_count(valid_artifact_count(&degenerate_only)),
+            None
+        );
+
+        let mixed = vec![
+            make_artifact("   ", 4),
+            make_artifact("Latency Audit", 5),
+            make_artifact("..", 6),
+        ];
+        assert_eq!(valid_artifact_count(&mixed), 1);
+        assert_eq!(
+            valid_artifact_count(&mixed),
+            filter_valid_artifacts(&mixed).len()
         );
     }
 }
