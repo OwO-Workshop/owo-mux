@@ -1168,13 +1168,13 @@ impl TerminalSelectionState {
         } else {
             0.0
         };
-        let surface = TerminalMouseSurface {
-            width_px: clamp_surface_pixel_u32(width_f32),
-            height_px: clamp_surface_pixel_u32(height_f32),
-            cell_width_px: clamp_surface_pixel_u32(self.cell_width_px),
-            cell_height_px: clamp_surface_pixel_u32(self.line_height_px),
-            padding_px: TERMINAL_PADDING_PX as u32,
-        };
+        let surface = TerminalMouseSurface::with_uniform_padding(
+            clamp_surface_pixel_u32(width_f32),
+            clamp_surface_pixel_u32(height_f32),
+            clamp_surface_pixel_u32(self.cell_width_px),
+            clamp_surface_pixel_u32(self.line_height_px),
+            TERMINAL_PADDING_PX as u32,
+        );
         Some((surface, surface_x_px, surface_y_px, cell))
     }
 
@@ -1277,15 +1277,15 @@ impl TerminalSelectionState {
         hit_test_terminal_cell(
             f32::from(position.x),
             f32::from(position.y),
-            TerminalGridGeometry {
-                bounds_origin_x: f32::from(bounds.origin.x),
-                bounds_origin_y: f32::from(bounds.origin.y),
-                padding_px: TERMINAL_PADDING_PX,
-                cell_width_px: self.cell_width_px,
-                line_height_px: self.line_height_px,
-                cols: snapshot.cols,
-                rows: snapshot.rows,
-            },
+            TerminalGridGeometry::with_uniform_padding(
+                f32::from(bounds.origin.x),
+                f32::from(bounds.origin.y),
+                TERMINAL_PADDING_PX,
+                self.cell_width_px,
+                self.line_height_px,
+                snapshot.cols,
+                snapshot.rows,
+            ),
         )
     }
 
@@ -2568,11 +2568,7 @@ mod tests {
             cells,
             row_meta: vec![TerminalRowMeta::default(); 3],
             graphemes: Vec::new(),
-            cursor: TerminalCursor {
-                col: 0,
-                row: 0,
-                visible: true,
-            },
+            cursor: TerminalCursor::new(0, 0, true),
             palette: TerminalPalette::default(),
         }
     }
@@ -2838,7 +2834,8 @@ mod tests {
         if let Some((surface, sx, sy, cell)) = surface_hit {
             assert_eq!(surface.width_px, 120);
             assert_eq!(surface.height_px, 80);
-            assert_eq!(surface.padding_px, TERMINAL_PADDING_PX as u32);
+            assert_eq!(surface.padding_x_px, TERMINAL_PADDING_PX as u32);
+            assert_eq!(surface.padding_y_px, TERMINAL_PADDING_PX as u32);
             assert_eq!(cell, TerminalCellPoint { col: 2, row: 0 });
             assert!((sx - 28.0).abs() < 0.01);
             assert!((sy - 14.0).abs() < 0.01);
@@ -3452,11 +3449,7 @@ mod tests {
             cells: cells.clone(),
             row_meta: vec![TerminalRowMeta::default()],
             graphemes: Vec::new(),
-            cursor: TerminalCursor {
-                col: 0,
-                row: 0,
-                visible: false,
-            },
+            cursor: TerminalCursor::hidden(),
             palette: TerminalPalette::default(),
         };
 
@@ -3812,11 +3805,7 @@ mod tests {
             cells,
             row_meta,
             graphemes: Vec::new(),
-            cursor: TerminalCursor {
-                col: 2,
-                row: 0,
-                visible: true,
-            },
+            cursor: TerminalCursor::new(2, 0, true),
             palette: TerminalPalette::default(),
         };
 
@@ -4130,11 +4119,7 @@ mod tests {
             cells: invisible_wide_cells.clone(),
             row_meta: vec![TerminalRowMeta::default()],
             graphemes: Vec::new(),
-            cursor: TerminalCursor {
-                col: 0,
-                row: 0,
-                visible: false,
-            },
+            cursor: TerminalCursor::hidden(),
             palette: TerminalPalette::default(),
         };
         let mut scratch = ShapingScratch::default();
@@ -4183,11 +4168,7 @@ mod tests {
                 has_graphemes: false,
             }],
             graphemes: Vec::new(),
-            cursor: TerminalCursor {
-                col: 0,
-                row: 0,
-                visible: false,
-            },
+            cursor: TerminalCursor::hidden(),
             palette: TerminalPalette::default(),
         };
         let bounds = Bounds::new(
@@ -4270,11 +4251,7 @@ mod tests {
                 has_graphemes: true,
             }],
             graphemes: vec![" \u{0301}".to_string()],
-            cursor: TerminalCursor {
-                col: 0,
-                row: 0,
-                visible: false,
-            },
+            cursor: TerminalCursor::hidden(),
             palette: TerminalPalette::default(),
         };
         let mut grapheme_cache = ShapedRowCache::<MockShapedLine>::default();

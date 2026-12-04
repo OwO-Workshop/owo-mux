@@ -417,11 +417,7 @@ fn build_sparse_ascii_snapshot() -> TerminalSnapshot {
         cells,
         row_meta,
         graphemes: Vec::new(),
-        cursor: TerminalCursor {
-            col: 12,
-            row: BENCH_ROWS - 1,
-            visible: true,
-        },
+        cursor: TerminalCursor::new(12, BENCH_ROWS - 1, true),
         palette: TerminalPalette::default(),
     }
 }
@@ -492,11 +488,7 @@ fn build_dense_ascii_snapshot() -> TerminalSnapshot {
         cells,
         row_meta,
         graphemes: Vec::new(),
-        cursor: TerminalCursor {
-            col: 40,
-            row: BENCH_ROWS - 1,
-            visible: true,
-        },
+        cursor: TerminalCursor::new(40, BENCH_ROWS - 1, true),
         palette: TerminalPalette::default(),
     }
 }

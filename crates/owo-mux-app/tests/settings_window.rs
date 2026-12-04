@@ -198,6 +198,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         easter_egg_packs_unlocked: false,
         hide_uninstalled_addons: false,
         speak_transcripts_tab: false,
+        terminal: owo_mux_core::TerminalSettings::default(),
     };
     let (preset, colors) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &custom_settings)?;
@@ -235,6 +236,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         easter_egg_packs_unlocked: false,
         hide_uninstalled_addons: false,
         speak_transcripts_tab: false,
+        terminal: owo_mux_core::TerminalSettings::default(),
     };
     let (preset2, colors2) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &expanded_settings)?;

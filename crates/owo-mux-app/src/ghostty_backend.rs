@@ -1330,8 +1330,10 @@ impl TerminalBackend for GhosttyTerminalBackend {
         let (encoder_size, position) = if sgr_pixels {
             let screen_width = surface.width_px.max(1);
             let screen_height = surface.height_px.max(1);
-            let pad_x = surface.padding_px.min(screen_width.saturating_sub(1) / 2);
-            let pad_y = surface.padding_px.min(screen_height.saturating_sub(1) / 2);
+            let pad_x = surface.padding_x_px.min(screen_width.saturating_sub(1) / 2);
+            let pad_y = surface
+                .padding_y_px
+                .min(screen_height.saturating_sub(1) / 2);
             (
                 GhosttyMouseEncoderSize {
                     screen_width,
@@ -1915,16 +1917,8 @@ fn extract_row_cells_fallback(
 /// Converts a `ghostty_vt::render::Cursor` into a core `TerminalCursor`.
 const fn cursor_from_ghostty(cursor: ghostty_vt::render::Cursor) -> TerminalCursor {
     match cursor.viewport {
-        Some(viewport) => TerminalCursor {
-            col: viewport.x,
-            row: viewport.y,
-            visible: cursor.visible,
-        },
-        None => TerminalCursor {
-            col: 0,
-            row: 0,
-            visible: false,
-        },
+        Some(viewport) => TerminalCursor::new(viewport.x, viewport.y, cursor.visible),
+        None => TerminalCursor::hidden(),
     }
 }
 
@@ -2147,8 +2141,10 @@ fn extract_recent_screen_lines(
         return Ok(None);
     };
     let end_x = cols.saturating_sub(1);
-    let start_ref = match terminal.grid_ref(Point::Screen(PointCoordinate { x: 0, y: start_y_u32 }))
-    {
+    let start_ref = match terminal.grid_ref(Point::Screen(PointCoordinate {
+        x: 0,
+        y: start_y_u32,
+    })) {
         Ok(grid_ref) => grid_ref,
         Err(GhosttyError::InvalidValue) => return Ok(None),
         Err(err) => {
@@ -2865,7 +2861,9 @@ mod tests {
             "recent_text_lines must unwrap soft-wrapped lines cleanly: {recent:?}"
         );
         assert!(
-            recent.iter().any(|line| line.contains("live-viewport-tail")),
+            recent
+                .iter()
+                .any(|line| line.contains("live-viewport-tail")),
             "recent_text_lines must include live viewport text: {recent:?}"
         );
 

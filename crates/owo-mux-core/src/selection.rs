@@ -28,11 +28,36 @@ impl PartialOrd for TerminalCellPoint {
 pub struct TerminalGridGeometry {
     pub bounds_origin_x: f32,
     pub bounds_origin_y: f32,
-    pub padding_px: f32,
+    pub padding_x_px: f32,
+    pub padding_y_px: f32,
     pub cell_width_px: f32,
     pub line_height_px: f32,
     pub cols: u16,
     pub rows: u16,
+}
+
+impl TerminalGridGeometry {
+    /// Constructs a `TerminalGridGeometry` with identical horizontal and vertical inner padding.
+    pub const fn with_uniform_padding(
+        bounds_origin_x: f32,
+        bounds_origin_y: f32,
+        padding_px: f32,
+        cell_width_px: f32,
+        line_height_px: f32,
+        cols: u16,
+        rows: u16,
+    ) -> Self {
+        Self {
+            bounds_origin_x,
+            bounds_origin_y,
+            padding_x_px: padding_px,
+            padding_y_px: padding_px,
+            cell_width_px,
+            line_height_px,
+            cols,
+            rows,
+        }
+    }
 }
 
 /// Granularity of an active terminal text selection.
@@ -230,8 +255,10 @@ pub fn hit_test_terminal_cell(
         || !pixel_y.is_finite()
         || !geometry.bounds_origin_x.is_finite()
         || !geometry.bounds_origin_y.is_finite()
-        || !geometry.padding_px.is_finite()
-        || geometry.padding_px < 0.0
+        || !geometry.padding_x_px.is_finite()
+        || geometry.padding_x_px < 0.0
+        || !geometry.padding_y_px.is_finite()
+        || geometry.padding_y_px < 0.0
         || !geometry.cell_width_px.is_finite()
         || geometry.cell_width_px <= 0.0
         || !geometry.line_height_px.is_finite()
@@ -240,8 +267,8 @@ pub fn hit_test_terminal_cell(
         return None;
     }
 
-    let rel_x = pixel_x - (geometry.bounds_origin_x + geometry.padding_px);
-    let rel_y = pixel_y - (geometry.bounds_origin_y + geometry.padding_px);
+    let rel_x = pixel_x - (geometry.bounds_origin_x + geometry.padding_x_px);
+    let rel_y = pixel_y - (geometry.bounds_origin_y + geometry.padding_y_px);
 
     // `cols` and `rows` are verified > 0 above; convert counts into inclusive max 0-based indices.
     let max_col = geometry.cols.checked_sub(1)?;

@@ -98,9 +98,21 @@ pub struct TerminalKeyInput {
 }
 
 /// Translates a keyboard press into VT escape bytes for the active PTY, or `None` for host-only shortcuts.
+///
+/// Delegates to `encode_key_input_with_options` with `option_as_alt = true`.
 pub fn encode_key_input(
     input: &TerminalKeyInput,
     application_cursor_keys: bool,
+) -> Option<Vec<u8>> {
+    encode_key_input_with_options(input, application_cursor_keys, true)
+}
+
+/// Translates a keyboard press into VT escape bytes for the active PTY, controlling whether
+/// macOS Option (`alt`) emits Meta/ESC chords (`option_as_alt = true`) or passes composed characters (`false`).
+pub fn encode_key_input_with_options(
+    input: &TerminalKeyInput,
+    application_cursor_keys: bool,
+    option_as_alt: bool,
 ) -> Option<Vec<u8>> {
     // Command shortcuts belong to OwO Mux itself and never leak into the terminal PTY.
     if input.modifiers.platform {
@@ -108,11 +120,16 @@ pub fn encode_key_input(
     }
 
     let key = input.key.as_str();
+    let effective_alt = input.modifiers.alt && option_as_alt;
+    let effective_modifiers = KeyModifiers {
+        alt: effective_alt,
+        ..input.modifiers
+    };
 
     if input.modifiers.control
         && let Some(ctrl_bytes) = encode_control_key(key)
     {
-        return Some(if input.modifiers.alt {
+        return Some(if effective_alt {
             let mut prefixed = vec![ASCII_ESC];
             prefixed.extend_from_slice(&ctrl_bytes);
             prefixed
@@ -122,14 +139,14 @@ pub fn encode_key_input(
     }
 
     match key {
-        "enter" => Some(if input.modifiers.alt {
+        "enter" => Some(if effective_alt {
             b"\x1b\r".to_vec()
         } else if input.modifiers.shift {
             b"\n".to_vec()
         } else {
             b"\r".to_vec()
         }),
-        "backspace" => Some(if input.modifiers.alt {
+        "backspace" => Some(if effective_alt {
             vec![ASCII_ESC, ASCII_DEL]
         } else {
             vec![ASCII_DEL]
@@ -140,63 +157,70 @@ pub fn encode_key_input(
             b"\t".to_vec()
         }),
         "escape" => Some(vec![ASCII_ESC]),
-        "space" => Some(if input.modifiers.alt {
-            b"\x1b ".to_vec()
-        } else {
-            b" ".to_vec()
-        }),
+        "space" => {
+            if effective_alt {
+                Some(b"\x1b ".to_vec())
+            } else if input.modifiers.alt
+                && !option_as_alt
+                && let Some(composed) = input.key_char.as_deref().filter(|v| !v.is_empty())
+            {
+                Some(composed.as_bytes().to_vec())
+            } else {
+                Some(b" ".to_vec())
+            }
+        }
         "up" => Some(encode_cursor_key(
             b'A',
-            input.modifiers,
+            effective_modifiers,
             application_cursor_keys,
         )),
         "down" => Some(encode_cursor_key(
             b'B',
-            input.modifiers,
+            effective_modifiers,
             application_cursor_keys,
         )),
         "right" => Some(encode_cursor_key(
             b'C',
-            input.modifiers,
+            effective_modifiers,
             application_cursor_keys,
         )),
         "left" => Some(encode_cursor_key(
             b'D',
-            input.modifiers,
+            effective_modifiers,
             application_cursor_keys,
         )),
         "home" => Some(encode_cursor_key(
             b'H',
-            input.modifiers,
+            effective_modifiers,
             application_cursor_keys,
         )),
         "end" => Some(encode_cursor_key(
             b'F',
-            input.modifiers,
+            effective_modifiers,
             application_cursor_keys,
         )),
-        "insert" => Some(encode_tilde_key(2, input.modifiers)),
-        "delete" => Some(encode_tilde_key(3, input.modifiers)),
-        "pageup" => Some(encode_tilde_key(5, input.modifiers)),
-        "pagedown" => Some(encode_tilde_key(6, input.modifiers)),
-        "f1" => Some(encode_cursor_key(b'P', input.modifiers, true)),
-        "f2" => Some(encode_cursor_key(b'Q', input.modifiers, true)),
-        "f3" => Some(encode_cursor_key(b'R', input.modifiers, true)),
-        "f4" => Some(encode_cursor_key(b'S', input.modifiers, true)),
-        "f5" => Some(encode_tilde_key(15, input.modifiers)),
-        "f6" => Some(encode_tilde_key(17, input.modifiers)),
-        "f7" => Some(encode_tilde_key(18, input.modifiers)),
-        "f8" => Some(encode_tilde_key(19, input.modifiers)),
-        "f9" => Some(encode_tilde_key(20, input.modifiers)),
-        "f10" => Some(encode_tilde_key(21, input.modifiers)),
-        "f11" => Some(encode_tilde_key(23, input.modifiers)),
-        "f12" => Some(encode_tilde_key(24, input.modifiers)),
+        "insert" => Some(encode_tilde_key(2, effective_modifiers)),
+        "delete" => Some(encode_tilde_key(3, effective_modifiers)),
+        "pageup" => Some(encode_tilde_key(5, effective_modifiers)),
+        "pagedown" => Some(encode_tilde_key(6, effective_modifiers)),
+        "f1" => Some(encode_cursor_key(b'P', effective_modifiers, true)),
+        "f2" => Some(encode_cursor_key(b'Q', effective_modifiers, true)),
+        "f3" => Some(encode_cursor_key(b'R', effective_modifiers, true)),
+        "f4" => Some(encode_cursor_key(b'S', effective_modifiers, true)),
+        "f5" => Some(encode_tilde_key(15, effective_modifiers)),
+        "f6" => Some(encode_tilde_key(17, effective_modifiers)),
+        "f7" => Some(encode_tilde_key(18, effective_modifiers)),
+        "f8" => Some(encode_tilde_key(19, effective_modifiers)),
+        "f9" => Some(encode_tilde_key(20, effective_modifiers)),
+        "f10" => Some(encode_tilde_key(21, effective_modifiers)),
+        "f11" => Some(encode_tilde_key(23, effective_modifiers)),
+        "f12" => Some(encode_tilde_key(24, effective_modifiers)),
         _ => {
             // Unrecognized Ctrl+<key> combinations must not drop Ctrl and type literal text.
             if input.modifiers.control {
                 return None;
             }
-            if input.modifiers.alt {
+            if effective_alt {
                 // On macOS, Option+key populates `key_char` with composed symbols (like `∫` for
                 // Option+b). Send ESC + the uncomposed key so Meta/readline chords work cleanly.
                 let mut ch = (key.chars().count() == 1)
@@ -210,6 +234,13 @@ pub fn encode_key_input(
                 let mut utf8_buf = [0u8; 4];
                 bytes.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
                 return Some(bytes);
+            }
+            if input.modifiers.alt && !option_as_alt {
+                return input
+                    .key_char
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(|value| value.as_bytes().to_vec());
             }
             let text = input
                 .key_char
@@ -479,8 +510,30 @@ pub struct TerminalMouseSurface {
     pub cell_width_px: u32,
     /// Terminal row height in logical pixels (always >= 1).
     pub cell_height_px: u32,
-    /// Uniform inner canvas padding in logical pixels.
-    pub padding_px: u32,
+    /// Horizontal inner canvas padding in logical pixels.
+    pub padding_x_px: u32,
+    /// Vertical inner canvas padding in logical pixels.
+    pub padding_y_px: u32,
+}
+
+impl TerminalMouseSurface {
+    /// Constructs a `TerminalMouseSurface` with identical horizontal and vertical inner padding.
+    pub const fn with_uniform_padding(
+        width_px: u32,
+        height_px: u32,
+        cell_width_px: u32,
+        cell_height_px: u32,
+        padding_px: u32,
+    ) -> Self {
+        Self {
+            width_px,
+            height_px,
+            cell_width_px,
+            cell_height_px,
+            padding_x_px: padding_px,
+            padding_y_px: padding_px,
+        }
+    }
 }
 
 /// Maps a non-wheel pointer button to its xterm base button code (`0`, `1`, `2`), or `3` when absent.

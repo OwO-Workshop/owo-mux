@@ -118,11 +118,7 @@ fn detects_claude_code_ruled_box_and_unique_inverse_software_cursor() -> Result<
             "  ? for shortcuts",
         ],
         40,
-        TerminalCursor {
-            col: 0,
-            row: 5,
-            visible: false,
-        },
+        TerminalCursor::new(0, 5, false),
     );
     set_cell_inverse(&mut snapshot, 2, 10);
 
@@ -168,11 +164,7 @@ fn detects_claude_code_ruled_box_and_unique_inverse_software_cursor() -> Result<
     let mut wide_inverse = snapshot_from_lines(
         &[rule.as_str(), "❯ a  b", rule.as_str()],
         40,
-        TerminalCursor {
-            col: 0,
-            row: 0,
-            visible: false,
-        },
+        TerminalCursor::new(0, 0, false),
     );
     if let Some(row_cells) = wide_inverse.row_cells_mut(1) {
         if let Some(lead) = row_cells.get_mut(3) {
@@ -230,11 +222,7 @@ fn detects_codex_shaded_composer_and_all_unicode_box_families_with_gutter_clampi
             "status footer",
         ],
         36,
-        TerminalCursor {
-            col: 14,
-            row: 4,
-            visible: true,
-        },
+        TerminalCursor::new(14, 4, true),
     );
     for row in 1..=6 {
         shade_row_range(&mut codex, row, 0, 35, shade);
@@ -267,11 +255,7 @@ fn detects_codex_shaded_composer_and_all_unicode_box_families_with_gutter_clampi
             "╰────────────────────────╯",
         ],
         26,
-        TerminalCursor {
-            col: 10,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(10, 1, true),
     );
     let agy_region = detect_tui_prompt_box_at(&agy, 1)
         .ok_or_else(|| CoreError::backend("test", "expected agy unicode box"))?;
@@ -353,15 +337,7 @@ fn detects_codex_shaded_composer_and_all_unicode_box_families_with_gutter_clampi
             "╚══════════════════════╝",
         ),
     ] {
-        let box_snap = snapshot_from_lines(
-            &[top, mid, bot],
-            24,
-            TerminalCursor {
-                col: 8,
-                row: 1,
-                visible: true,
-            },
-        );
+        let box_snap = snapshot_from_lines(&[top, mid, bot], 24, TerminalCursor::new(8, 1, true));
         let region = detect_tui_prompt_box_at(&box_snap, 1)
             .ok_or_else(|| CoreError::backend("test", "expected unicode box family"))?;
         assert_eq!(region.box_top, 1);
@@ -385,11 +361,7 @@ fn soft_wrapped_rows_never_emit_up_down_and_box_bounds_block_out_of_box_moves()
             "────────────────────",
         ],
         20,
-        TerminalCursor {
-            col: 8,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(8, 2, true),
     );
     if let Some(meta) = wrapped_in_box.row_meta.get_mut(1) {
         meta.wrapped = true;
@@ -422,11 +394,7 @@ fn soft_wrapped_rows_never_emit_up_down_and_box_bounds_block_out_of_box_moves()
             "────────────────────",
         ],
         20,
-        TerminalCursor {
-            col: 5,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(5, 1, true),
     );
     if let Some(meta) = intermediate_wrap.row_meta.get_mut(2) {
         meta.wrapped = true;
@@ -452,11 +420,7 @@ fn soft_wrapped_rows_never_emit_up_down_and_box_bounds_block_out_of_box_moves()
             "────────────────────",
         ],
         20,
-        TerminalCursor {
-            col: 5,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(5, 1, true),
     );
     assert_eq!(
         plan_click_cursor_move(
@@ -501,11 +465,7 @@ fn two_phase_move_converges_over_short_intermediate_row_checks_timeout_boundarie
             rule.as_str(),
         ],
         40,
-        TerminalCursor {
-            col: 0,
-            row: 0,
-            visible: false,
-        },
+        TerminalCursor::new(0, 0, false),
     );
     set_cell_inverse(&mut initial, 1, 30);
 
@@ -546,11 +506,7 @@ fn two_phase_move_converges_over_short_intermediate_row_checks_timeout_boundarie
             rule.as_str(),
         ],
         40,
-        TerminalCursor {
-            col: 0,
-            row: 0,
-            visible: false,
-        },
+        TerminalCursor::new(0, 0, false),
     );
     set_cell_inverse(&mut redrawn, 3, 4);
 
@@ -582,11 +538,7 @@ fn two_phase_move_converges_over_short_intermediate_row_checks_timeout_boundarie
             rule.as_str(),
         ],
         40,
-        TerminalCursor {
-            col: 0,
-            row: 0,
-            visible: false,
-        },
+        TerminalCursor::new(0, 0, false),
     );
     set_cell_inverse(&mut wrong_row, 2, 4);
     assert_eq!(
@@ -749,13 +701,7 @@ fn runtime_fixes_osc133_c_lockout_survives_same_size_resize_and_spinner_ticks_an
     runtime2.focus_session(s2)?;
     assert!(!runtime2.has_pending_cursor_move());
 
-    let surface = TerminalMouseSurface {
-        width_px: 320,
-        height_px: 128,
-        cell_width_px: 8,
-        cell_height_px: 16,
-        padding_px: 0,
-    };
+    let surface = TerminalMouseSurface::with_uniform_padding(320, 128, 8, 16, 0);
     let mouse_ev = TerminalMouseEvent {
         action: TerminalMouseAction::Press,
         button: Some(TerminalMouseButton::Left),
@@ -878,11 +824,7 @@ fn cmd_line_editing_shortcuts_emit_emacs_bytes_on_primary_and_ignore_alternate_s
         cells: vec![TerminalCell::blank(); 20],
         row_meta: vec![TerminalRowMeta::default()],
         graphemes: Vec::new(),
-        cursor: TerminalCursor {
-            col: 5,
-            row: 0,
-            visible: true,
-        },
+        cursor: TerminalCursor::new(5, 0, true),
         palette: TerminalPalette::default(),
     };
     if let Some(cell) = osc_snap.cells.get_mut(0) {
@@ -929,11 +871,7 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_osc133_boundaries_and_shaded_i
             double_rule.as_str(),
         ],
         30,
-        TerminalCursor {
-            col: 0,
-            row: 0,
-            visible: false,
-        },
+        TerminalCursor::new(0, 0, false),
     );
     set_cell_inverse(&mut echoed_and_live, 5, 10);
 
@@ -1002,11 +940,7 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_osc133_boundaries_and_shaded_i
             double_rule.as_str(),
         ],
         30,
-        TerminalCursor {
-            col: 0,
-            row: 0,
-            visible: false,
-        },
+        TerminalCursor::new(0, 0, false),
     );
     set_cell_inverse(&mut redrawn_live, 6, 10);
     assert_eq!(
@@ -1054,11 +988,7 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_osc133_boundaries_and_shaded_i
     let mut shaded_flush_left = snapshot_from_lines(
         &["› shaded line one", "shaded line two"],
         30,
-        TerminalCursor {
-            col: 0,
-            row: 0,
-            visible: false,
-        },
+        TerminalCursor::new(0, 0, false),
     );
     shade_row_range(&mut shaded_flush_left, 0, 0, 29, shade);
     shade_row_range(&mut shaded_flush_left, 1, 0, 29, shade);
@@ -1082,11 +1012,7 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_osc133_boundaries_and_shaded_i
     let mut back_to_back_shell = snapshot_from_lines(
         &["$ cd foo", "$ echo bar"],
         20,
-        TerminalCursor {
-            col: 10,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(10, 1, true),
     );
     for row in 0..=1 {
         for col in 0..2 {
@@ -1123,11 +1049,7 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_osc133_boundaries_and_shaded_i
     let untagged_prompt = snapshot_from_lines(
         &["$ echo after clear"],
         24,
-        TerminalCursor {
-            col: 18,
-            row: 0,
-            visible: true,
-        },
+        TerminalCursor::new(18, 0, true),
     );
     assert_eq!(
         plan_click_cursor_move(
@@ -1145,11 +1067,7 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_osc133_boundaries_and_shaded_i
     let mut osc_multiline = snapshot_from_lines(
         &["$ first input", "  second input"],
         20,
-        TerminalCursor {
-            col: 5,
-            row: 0,
-            visible: true,
-        },
+        TerminalCursor::new(5, 0, true),
     );
     for col in 0..2 {
         if let Some(cell) = osc_multiline.row_cells_mut(0).and_then(|r| r.get_mut(col)) {
@@ -1295,11 +1213,7 @@ fn plans_atomic_single_line_and_soft_wrapped_selection_delete_with_wide_chars_ov
     let mut osc_snap = snapshot_from_lines(
         &["$ echo hello world"],
         30,
-        TerminalCursor {
-            col: 18,
-            row: 0,
-            visible: true,
-        },
+        TerminalCursor::new(18, 0, true),
     );
     for col in 0..2 {
         if let Some(cell) = osc_snap.row_cells_mut(0).and_then(|r| r.get_mut(col)) {
@@ -1368,15 +1282,8 @@ fn plans_atomic_single_line_and_soft_wrapped_selection_delete_with_wide_chars_ov
         None
     );
 
-    let plain_prompt = snapshot_from_lines(
-        &["❯ hello world"],
-        28,
-        TerminalCursor {
-            col: 13,
-            row: 0,
-            visible: true,
-        },
-    );
+    let plain_prompt =
+        snapshot_from_lines(&["❯ hello world"], 28, TerminalCursor::new(13, 0, true));
     assert_eq!(
         plan_selection_delete(
             SessionId::new(1),
@@ -1390,11 +1297,7 @@ fn plans_atomic_single_line_and_soft_wrapped_selection_delete_with_wide_chars_ov
     );
 
     let mut wrapped_wide = TerminalSnapshot::blank(8, 2);
-    wrapped_wide.cursor = TerminalCursor {
-        col: 4,
-        row: 1,
-        visible: true,
-    };
+    wrapped_wide.cursor = TerminalCursor::new(4, 1, true);
     if let Some(meta) = wrapped_wide.row_meta.get_mut(0) {
         meta.wrapped = true;
     }
@@ -1470,11 +1373,11 @@ fn plans_atomic_single_line_and_soft_wrapped_selection_delete_with_wide_chars_ov
                 meta.wrapped = true;
             }
         }
-        snap.cursor = TerminalCursor {
-            col: u16::try_from(char_count % usize::from(cols)).unwrap_or(0),
-            row: u16::try_from(char_count / usize::from(cols)).unwrap_or(0),
-            visible: true,
-        };
+        snap.cursor = TerminalCursor::new(
+            u16::try_from(char_count % usize::from(cols)).unwrap_or(0),
+            u16::try_from(char_count / usize::from(cols)).unwrap_or(0),
+            true,
+        );
         snap
     };
 
@@ -1529,11 +1432,7 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
             "  ? for shortcuts",
         ],
         40,
-        TerminalCursor {
-            col: 0,
-            row: 6,
-            visible: false,
-        },
+        TerminalCursor::new(0, 6, false),
     );
     set_cell_inverse(&mut claude_initial, 2, 4);
 
@@ -1572,11 +1471,7 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
             "  ? for shortcuts",
         ],
         40,
-        TerminalCursor {
-            col: 0,
-            row: 6,
-            visible: false,
-        },
+        TerminalCursor::new(0, 6, false),
     );
     set_cell_inverse(&mut claude_after_down, 4, 4);
     assert_eq!(
@@ -1596,11 +1491,7 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
             "  ? for shortcuts",
         ],
         40,
-        TerminalCursor {
-            col: 0,
-            row: 6,
-            visible: false,
-        },
+        TerminalCursor::new(0, 6, false),
     );
     set_cell_inverse(&mut claude_at_end, 4, 9);
     assert_eq!(
@@ -1625,11 +1516,7 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
             "  ? for shortcuts",
         ],
         40,
-        TerminalCursor {
-            col: 0,
-            row: 6,
-            visible: false,
-        },
+        TerminalCursor::new(0, 6, false),
     );
     set_cell_inverse(&mut claude_shifted_down_partial, 4, 10);
     assert_eq!(
@@ -1648,11 +1535,7 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
             "  ? for shortcuts",
         ],
         40,
-        TerminalCursor {
-            col: 0,
-            row: 6,
-            visible: false,
-        },
+        TerminalCursor::new(0, 6, false),
     );
     set_cell_inverse(&mut claude_converged, 4, 8);
     assert_eq!(
@@ -1674,11 +1557,7 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
             "status footer",
         ],
         28,
-        TerminalCursor {
-            col: 11,
-            row: 3,
-            visible: true,
-        },
+        TerminalCursor::new(11, 3, true),
     );
     for row in 1..=3 {
         shade_row_range(&mut codex_initial, row, 0, 27, shade);
@@ -1709,11 +1588,7 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
             "status footer",
         ],
         28,
-        TerminalCursor {
-            col: 24,
-            row: 3,
-            visible: true,
-        },
+        TerminalCursor::new(24, 3, true),
     );
     shade_row_range(&mut codex_reflowed_partial, 3, 0, 27, shade);
     assert_eq!(
@@ -1730,11 +1605,7 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
             "status footer",
         ],
         28,
-        TerminalCursor {
-            col: 23,
-            row: 3,
-            visible: true,
-        },
+        TerminalCursor::new(23, 3, true),
     );
     shade_row_range(&mut codex_reflowed_done, 3, 0, 27, shade);
     assert_eq!(
@@ -1750,11 +1621,7 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
             "╰────────────────────────╯",
         ],
         26,
-        TerminalCursor {
-            col: 15,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(15, 2, true),
     );
     let Some(SelectionDeletePlan::ClosedLoop(mut agy_job)) = plan_selection_delete(
         SessionId::new(3),
@@ -1778,11 +1645,7 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
             "╰────────────────────────╯",
         ],
         26,
-        TerminalCursor {
-            col: 10,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(10, 1, true),
     );
     assert_eq!(
         advance_selection_delete(&mut agy_job, &agy_after, safe_context(), 340),
@@ -1792,11 +1655,7 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
     let mut osc_multi = snapshot_from_lines(
         &["$ first line", "  second line"],
         24,
-        TerminalCursor {
-            col: 13,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(13, 1, true),
     );
     for col in 0..2 {
         if let Some(cell) = osc_multi.row_cells_mut(0).and_then(|r| r.get_mut(col)) {
@@ -1828,15 +1687,8 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
     };
     assert_eq!(osc_job.region_layer, PromptRegionLayer::Osc133);
     assert_eq!(osc_job.n_lower, 17);
-    let mut osc_after_burst = snapshot_from_lines(
-        &["$ first l"],
-        24,
-        TerminalCursor {
-            col: 9,
-            row: 0,
-            visible: true,
-        },
-    );
+    let mut osc_after_burst =
+        snapshot_from_lines(&["$ first l"], 24, TerminalCursor::new(9, 0, true));
     for col in 0..2 {
         if let Some(cell) = osc_after_burst
             .row_cells_mut(0)
@@ -1857,15 +1709,7 @@ fn plans_and_converges_3_phase_multi_row_delete_across_claude_codex_agy_and_osc1
         advance_selection_delete(&mut osc_job, &osc_after_burst, safe_context(), 430),
         SelectionDeleteStep::WriteBytes(vec![0x7F; 1])
     );
-    let mut osc_done = snapshot_from_lines(
-        &["$ first "],
-        24,
-        TerminalCursor {
-            col: 8,
-            row: 0,
-            visible: true,
-        },
-    );
+    let mut osc_done = snapshot_from_lines(&["$ first "], 24, TerminalCursor::new(8, 0, true));
     for col in 0..2 {
         if let Some(cell) = osc_done.row_cells_mut(0).and_then(|r| r.get_mut(col)) {
             cell.semantic_content = CellSemanticContent::Prompt;
@@ -1897,11 +1741,7 @@ fn refuses_unsafe_modes_read_only_output_collapsed_chips_phase1_mismatch_and_pha
             "  ? for shortcuts",
         ],
         44,
-        TerminalCursor {
-            col: 13,
-            row: 3,
-            visible: true,
-        },
+        TerminalCursor::new(13, 3, true),
     );
 
     for blocked_ctx in [
@@ -1973,11 +1813,7 @@ fn refuses_unsafe_modes_read_only_output_collapsed_chips_phase1_mismatch_and_pha
             rule.as_str(),
         ],
         44,
-        TerminalCursor {
-            col: 11,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(11, 2, true),
     );
     assert_eq!(
         plan_selection_delete(
@@ -2005,11 +1841,7 @@ fn refuses_unsafe_modes_read_only_output_collapsed_chips_phase1_mismatch_and_pha
     let image_chip_snap = snapshot_from_lines(
         &[rule.as_str(), "❯ see [Image #1] please", rule.as_str()],
         44,
-        TerminalCursor {
-            col: 23,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(23, 1, true),
     );
     assert_eq!(
         plan_selection_delete(
@@ -2023,11 +1855,7 @@ fn refuses_unsafe_modes_read_only_output_collapsed_chips_phase1_mismatch_and_pha
         None
     );
 
-    box_snap.cursor = TerminalCursor {
-        col: 4,
-        row: 2,
-        visible: true,
-    };
+    box_snap.cursor = TerminalCursor::new(4, 2, true);
     let Some(SelectionDeletePlan::ClosedLoop(mut mismatch_job)) = plan_selection_delete(
         SessionId::new(1),
         &box_snap,
@@ -2040,11 +1868,7 @@ fn refuses_unsafe_modes_read_only_output_collapsed_chips_phase1_mismatch_and_pha
     };
     assert_eq!(mismatch_job.phase, SelectionDeletePhase::Phase1VerticalMove);
     let mut wrong_col_after_horiz = box_snap.clone();
-    wrong_col_after_horiz.cursor = TerminalCursor {
-        col: 4,
-        row: 3,
-        visible: true,
-    };
+    wrong_col_after_horiz.cursor = TerminalCursor::new(4, 3, true);
     assert_eq!(
         advance_selection_delete(
             &mut mismatch_job,
@@ -2055,22 +1879,14 @@ fn refuses_unsafe_modes_read_only_output_collapsed_chips_phase1_mismatch_and_pha
         SelectionDeleteStep::WriteBytes(b"\x1b[C".repeat(9))
     );
     let mut wrong_landing = box_snap.clone();
-    wrong_landing.cursor = TerminalCursor {
-        col: 8,
-        row: 3,
-        visible: true,
-    };
+    wrong_landing.cursor = TerminalCursor::new(8, 3, true);
     assert_eq!(
         advance_selection_delete(&mut mismatch_job, &wrong_landing, safe_context(), 150),
         SelectionDeleteStep::Abort
     );
     assert_eq!(mismatch_job.total_del_sent(), 0);
 
-    box_snap.cursor = TerminalCursor {
-        col: 13,
-        row: 3,
-        visible: true,
-    };
+    box_snap.cursor = TerminalCursor::new(13, 3, true);
     let Some(SelectionDeletePlan::ClosedLoop(mut diverge_job)) = plan_selection_delete(
         SessionId::new(1),
         &box_snap,
@@ -2093,11 +1909,7 @@ fn refuses_unsafe_modes_read_only_output_collapsed_chips_phase1_mismatch_and_pha
             "  ? for shortcuts",
         ],
         44,
-        TerminalCursor {
-            col: 5,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(5, 2, true),
     );
     assert_eq!(
         advance_selection_delete(&mut diverge_job, &overshot_snap, safe_context(), 150),
@@ -2310,11 +2122,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
             rule.as_str(),
         ],
         40,
-        TerminalCursor {
-            col: 13,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(13, 2, true),
     );
     let Some(SelectionDeletePlan::ClosedLoop(mut drain_job)) = plan_selection_delete(
         SessionId::new(10),
@@ -2330,11 +2138,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     let mid_drain_chunk = snapshot_from_lines(
         &[rule.as_str(), "❯ alpha beta", "  gamma ", rule.as_str()],
         40,
-        TerminalCursor {
-            col: 8,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(8, 2, true),
     );
     assert_eq!(
         advance_selection_delete(&mut drain_job, &mid_drain_chunk, safe_context(), 110),
@@ -2352,11 +2156,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     let mut rprompt_empty = snapshot_from_lines(
         &["$             12:00"],
         24,
-        TerminalCursor {
-            col: 2,
-            row: 0,
-            visible: true,
-        },
+        TerminalCursor::new(2, 0, true),
     );
     for col in 0..2 {
         if let Some(cell) = rprompt_empty.row_cells_mut(0).and_then(|r| r.get_mut(col)) {
@@ -2383,11 +2183,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     let trailing_start_snap = snapshot_from_lines(
         &[rule.as_str(), "❯ alpha", "  beta", rule.as_str()],
         40,
-        TerminalCursor {
-            col: 6,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(6, 2, true),
     );
     let Some(SelectionDeletePlan::ClosedLoop(mut trailing_start_job)) = plan_selection_delete(
         SessionId::new(12),
@@ -2406,11 +2202,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     let after_trailing_start_burst = snapshot_from_lines(
         &[rule.as_str(), "❯ alpha", "  ", rule.as_str()],
         40,
-        TerminalCursor {
-            col: 2,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(2, 2, true),
     );
     assert_eq!(
         advance_selection_delete(
@@ -2424,11 +2216,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     let after_trailing_start_done = snapshot_from_lines(
         &[rule.as_str(), "❯ alpha", rule.as_str()],
         40,
-        TerminalCursor {
-            col: 7,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(7, 1, true),
     );
     assert_eq!(
         advance_selection_delete(
@@ -2443,11 +2231,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     let trailing_space_newline_snap = snapshot_from_lines(
         &[rule.as_str(), "❯ alpha  ", "  beta", rule.as_str()],
         40,
-        TerminalCursor {
-            col: 6,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(6, 2, true),
     );
     let Some(SelectionDeletePlan::ClosedLoop(mut trailing_space_job)) = plan_selection_delete(
         SessionId::new(13),
@@ -2465,11 +2249,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     let cursor_at_row2_col2 = snapshot_from_lines(
         &[rule.as_str(), "❯ alpha  ", "  ", rule.as_str()],
         40,
-        TerminalCursor {
-            col: 2,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(2, 2, true),
     );
     assert_eq!(
         advance_selection_delete(
@@ -2483,11 +2263,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     let exposed_two_spaces = snapshot_from_lines(
         &[rule.as_str(), "❯ alpha  ", rule.as_str()],
         40,
-        TerminalCursor {
-            col: 9,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(9, 1, true),
     );
     assert_eq!(
         advance_selection_delete(
@@ -2501,11 +2277,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     let converged_after_spaces = snapshot_from_lines(
         &[rule.as_str(), "❯ alpha", rule.as_str()],
         40,
-        TerminalCursor {
-            col: 7,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(7, 1, true),
     );
     assert_eq!(
         advance_selection_delete(
@@ -2526,11 +2298,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
             rule.as_str(),
         ],
         40,
-        TerminalCursor {
-            col: 12,
-            row: 3,
-            visible: true,
-        },
+        TerminalCursor::new(12, 3, true),
     );
     assert_eq!(
         plan_selection_delete(
@@ -2553,11 +2321,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
             rule.as_str(),
         ],
         40,
-        TerminalCursor {
-            col: 12,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(12, 1, true),
     );
     assert_eq!(
         plan_selection_delete(
@@ -2579,11 +2343,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
             rule.as_str(),
         ],
         40,
-        TerminalCursor {
-            col: 23,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(23, 2, true),
     );
     let Some(SelectionDeletePlan::ClosedLoop(mut round_cap_job)) = plan_selection_delete(
         SessionId::new(16),
@@ -2601,11 +2361,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     round_cap_snap = snapshot_from_lines(
         &[rule.as_str(), first_remaining.as_str(), rule.as_str()],
         40,
-        TerminalCursor {
-            col: u16::try_from(3 + remaining_chars).unwrap_or(0),
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(u16::try_from(3 + remaining_chars).unwrap_or(0), 1, true),
     );
     assert_eq!(
         advance_selection_delete(&mut round_cap_job, &round_cap_snap, safe_context(), now_ms),
@@ -2623,11 +2379,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
         let snap = snapshot_from_lines(
             &[rule.as_str(), line.as_str(), rule.as_str()],
             40,
-            TerminalCursor {
-                col: u16::try_from(3 + remaining_chars).unwrap_or(0),
-                row: 1,
-                visible: true,
-            },
+            TerminalCursor::new(u16::try_from(3 + remaining_chars).unwrap_or(0), 1, true),
         );
         let step = advance_selection_delete(&mut round_cap_job, &snap, safe_context(), now_ms);
         assert_eq!(step, SelectionDeleteStep::Waiting);
@@ -2643,11 +2395,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     let snap_17 = snapshot_from_lines(
         &[rule.as_str(), line_17.as_str(), rule.as_str()],
         40,
-        TerminalCursor {
-            col: u16::try_from(3 + remaining_chars).unwrap_or(0),
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(u16::try_from(3 + remaining_chars).unwrap_or(0), 1, true),
     );
     now_ms += 1;
     let _ = advance_selection_delete(&mut round_cap_job, &snap_17, safe_context(), now_ms);
@@ -2661,11 +2409,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     let growth_initial = snapshot_from_lines(
         &[rule.as_str(), "❯ hello world", "  foo", rule.as_str()],
         40,
-        TerminalCursor {
-            col: 5,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(5, 2, true),
     );
     let Some(SelectionDeletePlan::ClosedLoop(mut growth_job)) = plan_selection_delete(
         SessionId::new(17),
@@ -2680,11 +2424,7 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     let grown_snap = snapshot_from_lines(
         &[rule.as_str(), "❯ hello world", "  foo extra", rule.as_str()],
         40,
-        TerminalCursor {
-            col: 11,
-            row: 2,
-            visible: true,
-        },
+        TerminalCursor::new(11, 2, true),
     );
     assert_eq!(
         advance_selection_delete(&mut growth_job, &grown_snap, safe_context(), 130),
