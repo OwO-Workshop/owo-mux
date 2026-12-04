@@ -22,16 +22,14 @@ use crate::panels::{
 use crate::sidebar_rename::{InlineSidebarRename, SidebarRenameTarget};
 use crate::theme::{self, session_status_label};
 
-/// Maximum width in logical pixels of the inline remote Host badge on a Sidebar Session row (56 px fits short aliases like `devbox` without starving the title column).
-const HOST_BADGE_MAX_WIDTH_PX: f32 = 56.0;
 /// Logical width in pixels of the inline Session rename caret indicator.
 const INLINE_RENAME_CARET_WIDTH_PX: f32 = 1.5;
 /// Logical height in pixels of the inline Session rename caret indicator (matches `text_sm`).
 const INLINE_RENAME_CARET_HEIGHT_PX: f32 = 14.0;
 /// Mouse click count threshold that triggers inline Session rename on a Sidebar row.
 const DOUBLE_CLICK_COUNT: usize = 2;
-/// Maximum number of plain inline status/telemetry segments rendered on one Sidebar Session row (`status`, `%`, `⚡N`).
-const MAX_SIDEBAR_SUBTITLE_SEGMENTS: usize = 3;
+/// Maximum number of plain inline status/telemetry segments rendered on one Sidebar Session row (`status`, `%`).
+const MAX_SIDEBAR_SUBTITLE_SEGMENTS: usize = 2;
 /// Middle-dot separator placed between plain Sidebar Session subtitle segments.
 const SIDEBAR_META_SEPARATOR: &str = "·";
 /// Font size in logical pixels for Expanded Sidebar Session row titles (13 px balances legibility inside narrow indented folder rows).
@@ -1065,17 +1063,16 @@ fn is_local_host_target(controller: &CockpitController, default_host: Option<&Ho
 /// Pure view model for the plain unbordered status, telemetry, and optional Buddy note beneath a Sidebar Session title.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarRowSubtitle {
-    /// Ordered status and `·`-separated inline telemetry segments (`working`, `42%`, `⚡2`).
+    /// Ordered status and `·`-separated inline telemetry segments (`working`, `42%`).
     segments: Vec<SidebarMetaSegment>,
     /// Optional single-line pre-truncated Buddy status note rendered beneath `segments`.
     note: Option<String>,
 }
 
-/// Projects plain status text, compact telemetry segments, and a normalized pre-truncated Buddy note for one Sidebar Session row.
+/// Projects plain status text, context usage %, and a normalized pre-truncated Buddy note for one Sidebar Session row.
 fn build_sidebar_row_subtitle(
     status: SessionStatus,
     context_used_percent: Option<u8>,
-    active_subagents: Option<u16>,
     buddy_note: Option<&str>,
     colors: ThemeColors,
 ) -> SidebarRowSubtitle {
@@ -1090,12 +1087,6 @@ fn build_sidebar_row_subtitle(
         segments.push(SidebarMetaSegment {
             text: SharedString::from(format!("{percent}%")),
             color: context_usage_color(ContextUsageLevel::from_percent(percent), colors),
-        });
-    }
-    if let Some(subagent_count) = active_subagents.filter(|&count| count > 0) {
-        segments.push(SidebarMetaSegment {
-            text: SharedString::from(format!("⚡{subagent_count}")),
-            color: colors.border_accent,
         });
     }
     let note = buddy_note.and_then(normalize_sidebar_note);
@@ -1148,23 +1139,24 @@ const fn resolve_session_item_palette(
     }
 }
 
-/// Resolves the background RGB fill for an inline Sidebar Host badge so active rows keep crisp contrast against `bg_surface_active` (`RULE-024`).
-const fn resolve_host_badge_bg_color(
-    is_active: bool,
-    host_is_remote: bool,
-    colors: ThemeColors,
-) -> u32 {
+/// Formats the compact right-hand Sidebar active-subagent badge copy (`"🤖 <N>"`), returning `None` when no subagents are active (`RULE-027`).
+fn format_sidebar_subagent_badge(active_subagents: Option<u16>) -> Option<String> {
+    active_subagents
+        .filter(|&count| count > 0)
+        .map(|count| format!("\u{1f916} {count}"))
+}
+
+/// Resolves the background RGB fill for an inline Sidebar subagent badge so active rows keep crisp contrast against `bg_surface_active` (`RULE-024`).
+const fn resolve_subagent_badge_bg_color(is_active: bool, colors: ThemeColors) -> u32 {
     if is_active {
         colors.bg_window
-    } else if host_is_remote {
-        colors.bg_surface_active
     } else {
         colors.bg_surface
     }
 }
 
-/// Formats the rich hover tooltip for a Condensed rail Session tile by reusing `build_sidebar_row_subtitle`
-/// and `SIDEBAR_META_SEPARATOR` so plain status and telemetry copy live in one function (`RULE-027`).
+/// Formats the rich hover tooltip for a Condensed rail Session tile by reusing `build_sidebar_row_subtitle`,
+/// `format_sidebar_subagent_badge`, and `SIDEBAR_META_SEPARATOR` so plain status and telemetry copy live in one place (`RULE-027`).
 fn format_condensed_session_tooltip(
     title: &str,
     status: SessionStatus,
@@ -1173,9 +1165,9 @@ fn format_condensed_session_tooltip(
     active_subagents: Option<u16>,
     colors: ThemeColors,
 ) -> String {
-    let subtitle =
-        build_sidebar_row_subtitle(status, context_used_percent, active_subagents, None, colors);
-    let mut parts: Vec<&str> = Vec::with_capacity(subtitle.segments.len() + 1);
+    let subtitle = build_sidebar_row_subtitle(status, context_used_percent, None, colors);
+    let subagent_badge = format_sidebar_subagent_badge(active_subagents);
+    let mut parts: Vec<&str> = Vec::with_capacity(subtitle.segments.len() + 2);
     let mut segments = subtitle.segments.iter().map(|seg| seg.text.as_ref());
     if session_status_label(status).is_some()
         && let Some(status_segment) = segments.next()
@@ -1184,6 +1176,9 @@ fn format_condensed_session_tooltip(
     }
     parts.push(host_id);
     parts.extend(segments);
+    if let Some(badge) = subagent_badge.as_deref() {
+        parts.push(badge);
+    }
     let separator = format!(" {SIDEBAR_META_SEPARATOR} ");
     format!("{title}\n{}", parts.join(&separator))
 }
@@ -2098,9 +2093,6 @@ pub(crate) fn render_sidebar_panel(
         Vec::new()
     };
     let hosts = controller.hosts();
-    let has_remote_hosts = hosts
-        .iter()
-        .any(|host| matches!(host.kind, HostKind::RemoteSsh { .. }));
     let host_carousel_items = build_host_carousel_items(hosts);
     let default_spawn_host = resolve_default_spawn_host(controller);
     let quick_new_tooltip = format_quick_new_session_tooltip(
@@ -2146,11 +2138,8 @@ pub(crate) fn render_sidebar_panel(
             display_index + 1 == total_display_items && display_slot >= total_display_items
         });
         let is_active = active_id == Some(session_id);
-        let session_host = hosts.iter().find(|host| host.id == session.host_id);
-        let host_is_remote =
-            session_host.is_some_and(|host| matches!(host.kind, HostKind::RemoteSsh { .. }));
-        let host_badge = session.host_id.to_string();
-        let host_badge_bg = resolve_host_badge_bg_color(is_active, host_is_remote, colors);
+        let subagent_badge = format_sidebar_subagent_badge(session.telemetry.active_subagents);
+        let subagent_badge_bg = resolve_subagent_badge_bg_color(is_active, colors);
         let is_group_target = matches!(
             active_drop_target,
             Some(SidebarDropTarget::GroupWithSession(target_id)) if *target_id == session_id
@@ -2203,7 +2192,6 @@ pub(crate) fn render_sidebar_panel(
         let subtitle = build_sidebar_row_subtitle(
             session.status,
             session.telemetry.context_used_percent,
-            session.telemetry.active_subagents,
             buddy_note,
             colors,
         );
@@ -2317,26 +2305,20 @@ pub(crate) fn render_sidebar_panel(
                     .items_center()
                     .gap_1()
                     .flex_shrink_0()
-                    .when(has_remote_hosts, |el| {
+                    .when_some(subagent_badge, |el, badge_label| {
                         el.child(
                             div()
-                                .max_w(px(HOST_BADGE_MAX_WIDTH_PX))
-                                .overflow_hidden()
+                                .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
-                                .bg(rgb(host_badge_bg))
-                                .when(is_active, |el| {
-                                    el.border_1().border_color(rgb(colors.border_subtle))
-                                })
+                                .bg(rgb(subagent_badge_bg))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
                                 .text_xs()
-                                .text_color(rgb(if host_is_remote {
-                                    colors.border_accent
-                                } else {
-                                    colors.text_secondary
-                                }))
-                                .child(host_badge),
+                                .text_color(rgb(colors.border_accent))
+                                .child(badge_label),
                         )
                     })
                     .child(
@@ -2913,10 +2895,10 @@ mod tests {
         build_host_carousel_items, build_sidebar_display_items, build_sidebar_row_subtitle,
         compute_sidebar_drop_target, compute_sidebar_folder_drop_target, drop_slot_to_target_index,
         format_condensed_folder_tooltip, format_condensed_session_tooltip,
-        format_quick_new_session_tooltip, format_unread_attention_label,
-        group_sidebar_display_items, is_local_host_target, normalize_sidebar_note,
-        resolve_default_spawn_host, resolve_host_badge_bg_color, resolve_session_item_palette,
-        sidebar_edge_toggle_tooltip,
+        format_quick_new_session_tooltip, format_sidebar_subagent_badge,
+        format_unread_attention_label, group_sidebar_display_items, is_local_host_target,
+        normalize_sidebar_note, resolve_default_spawn_host, resolve_session_item_palette,
+        resolve_subagent_badge_bg_color, sidebar_edge_toggle_tooltip,
     };
     use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
     use crate::theme::{self, session_status_label};
@@ -2939,22 +2921,20 @@ mod tests {
     fn sidebar_row_subtitle_renders_plain_status_telemetry_and_note_without_lid_safe() {
         let colors = ThemeColors::from_preset(ThemePreset::Midnight);
 
-        let local_plain =
-            build_sidebar_row_subtitle(SessionStatus::Running, None, None, None, colors);
+        let local_plain = build_sidebar_row_subtitle(SessionStatus::Running, None, None, colors);
         assert_eq!(local_plain.segments.len(), 1);
         assert_eq!(local_plain.segments[0].text.as_ref(), "working");
         assert_eq!(local_plain.segments[0].color, colors.text_secondary);
         assert_eq!(local_plain.note, None);
 
         let attention_plain =
-            build_sidebar_row_subtitle(SessionStatus::NeedsAttention, None, None, None, colors);
+            build_sidebar_row_subtitle(SessionStatus::NeedsAttention, None, None, colors);
         assert!(attention_plain.segments.is_empty());
         assert_eq!(attention_plain.note, None);
 
         let remote_full = build_sidebar_row_subtitle(
             SessionStatus::NeedsAttention,
             Some(42),
-            Some(2),
             Some("  running tests \n now  "),
             colors,
         );
@@ -2963,7 +2943,7 @@ mod tests {
             .iter()
             .map(|seg| seg.text.as_ref())
             .collect();
-        assert_eq!(texts, vec!["42%", "⚡2"]);
+        assert_eq!(texts, vec!["42%"]);
         assert!(
             texts
                 .iter()
@@ -2974,12 +2954,21 @@ mod tests {
                 .iter()
                 .all(|seg| !seg.to_ascii_lowercase().contains("lid-safe"))
         );
+        assert!(texts.iter().all(|seg| !seg.contains('⚡') && !seg.contains('🤖')));
         assert_eq!(remote_full.segments[0].color, colors.context_warn);
-        assert_eq!(remote_full.segments[1].color, colors.border_accent);
         assert_eq!(remote_full.note.as_deref(), Some("running tests now"));
 
+        let working_context =
+            build_sidebar_row_subtitle(SessionStatus::Running, Some(42), None, colors);
+        let working_texts: Vec<&str> = working_context
+            .segments
+            .iter()
+            .map(|seg| seg.text.as_ref())
+            .collect();
+        assert_eq!(working_texts, vec!["working", "42%"]);
+
         let low_context =
-            build_sidebar_row_subtitle(SessionStatus::Stopped, Some(15), None, None, colors);
+            build_sidebar_row_subtitle(SessionStatus::Stopped, Some(15), None, colors);
         let low_texts: Vec<&str> = low_context
             .segments
             .iter()
@@ -2989,22 +2978,17 @@ mod tests {
         assert_eq!(low_context.segments[0].color, colors.text_muted);
         assert_eq!(low_context.segments[1].color, colors.status_running);
 
-        let zero_subagents = build_sidebar_row_subtitle(
-            SessionStatus::Error,
-            Some(92),
-            Some(0),
-            Some("   "),
-            colors,
-        );
-        let zero_texts: Vec<&str> = zero_subagents
+        let error_context =
+            build_sidebar_row_subtitle(SessionStatus::Error, Some(92), Some("   "), colors);
+        let error_texts: Vec<&str> = error_context
             .segments
             .iter()
             .map(|seg| seg.text.as_ref())
             .collect();
-        assert_eq!(zero_texts, vec!["error", "92%"]);
-        assert_eq!(zero_subagents.segments[0].color, colors.status_error);
-        assert_eq!(zero_subagents.segments[1].color, colors.status_error);
-        assert_eq!(zero_subagents.note, None);
+        assert_eq!(error_texts, vec!["error", "92%"]);
+        assert_eq!(error_context.segments[0].color, colors.status_error);
+        assert_eq!(error_context.segments[1].color, colors.status_error);
+        assert_eq!(error_context.note, None);
     }
 
     #[test]
@@ -3225,7 +3209,7 @@ mod tests {
             Some(2),
             colors,
         );
-        assert_eq!(remote_attention, "Remote Fuzzer\ndevbox · 42% · ⚡2");
+        assert_eq!(remote_attention, "Remote Fuzzer\ndevbox · 42% · 🤖 2");
         assert!(!remote_attention.contains("lid-safe"));
         assert_eq!(
             format_condensed_session_tooltip(
@@ -4006,8 +3990,41 @@ mod tests {
             "expanded folder children must not use an individual Display::Block wrapper per row"
         );
         assert!(
-            sidebar_prod.contains("resolve_host_badge_bg_color("),
-            "expanded session row must resolve active Host badge background via resolve_host_badge_bg_color"
+            sidebar_prod.contains("format_sidebar_subagent_badge("),
+            "expanded session row must format active subagent badge via format_sidebar_subagent_badge"
+        );
+        assert!(
+            sidebar_prod.contains("resolve_subagent_badge_bg_color("),
+            "expanded session row must resolve active subagent badge background via resolve_subagent_badge_bg_color"
+        );
+        assert!(
+            !sidebar_prod.contains("HOST_BADGE_MAX_WIDTH_PX")
+                && !sidebar_prod.contains("resolve_host_badge_bg_color("),
+            "expanded session row must not render inline Host tag badge"
+        );
+        assert!(
+            !sidebar_prod.contains('⚡') && !sidebar_prod.contains("\\u{26a1}"),
+            "sidebar must use robot icon rather than lightning bolt for subagents"
+        );
+        let subagent_badge_idx = sidebar_prod
+            .find(".when_some(subagent_badge,")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing subagent_badge mount")
+            })?;
+        let close_session_idx = sidebar_prod[subagent_badge_idx..]
+            .find("\"close-session-{}\"")
+            .map(|offset| subagent_badge_idx + offset)
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing close-session button after badge")
+            })?;
+        let subagent_badge_window = &sidebar_prod[subagent_badge_idx..close_session_idx];
+        assert!(
+            subagent_badge_window.contains(".rounded_sm()")
+                && subagent_badge_window.contains(".whitespace_nowrap()")
+                && subagent_badge_window.contains("colors.border_subtle")
+                && !subagent_badge_window.contains(".rounded_full()")
+                && !subagent_badge_window.contains(".truncate()"),
+            "subagent badge must be a non-truncating rounded_sm badge with subtle border"
         );
         let expanded_group_idx = sidebar_prod
             .find(".children(folder_child_rows)")
@@ -4060,29 +4077,32 @@ mod tests {
     }
 
     #[test]
-    fn host_badge_bg_color_contrasts_with_active_row_across_all_themes() {
+    fn sidebar_subagent_badge_formats_active_count_and_omits_zero_or_none() {
+        assert_eq!(format_sidebar_subagent_badge(None), None);
+        assert_eq!(format_sidebar_subagent_badge(Some(0)), None);
+        assert_eq!(
+            format_sidebar_subagent_badge(Some(1)),
+            Some("🤖 1".to_string())
+        );
+        assert_eq!(
+            format_sidebar_subagent_badge(Some(3)),
+            Some("🤖 3".to_string())
+        );
+    }
+
+    #[test]
+    fn subagent_badge_bg_color_contrasts_with_active_row_across_all_themes() {
         for preset in ThemePreset::ALL {
             let colors = ThemeColors::from_preset(preset);
-            let active_remote = resolve_host_badge_bg_color(true, true, colors);
-            let active_local = resolve_host_badge_bg_color(true, false, colors);
-            assert_eq!(active_remote, colors.bg_window);
-            assert_eq!(active_local, colors.bg_window);
+            let active_bg = resolve_subagent_badge_bg_color(true, colors);
+            assert_eq!(active_bg, colors.bg_window);
             assert_ne!(
-                active_remote, colors.bg_surface_active,
-                "active remote Host badge must remain distinct from bg_surface_active in {:?}",
-                preset
-            );
-            assert_ne!(
-                active_local, colors.bg_surface_active,
-                "active local Host badge must remain distinct from bg_surface_active in {:?}",
+                active_bg, colors.bg_surface_active,
+                "active subagent badge must remain distinct from bg_surface_active in {:?}",
                 preset
             );
             assert_eq!(
-                resolve_host_badge_bg_color(false, true, colors),
-                colors.bg_surface_active
-            );
-            assert_eq!(
-                resolve_host_badge_bg_color(false, false, colors),
+                resolve_subagent_badge_bg_color(false, colors),
                 colors.bg_surface
             );
         }
