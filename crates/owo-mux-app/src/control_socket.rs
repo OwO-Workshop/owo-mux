@@ -200,7 +200,7 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl tickets dispatch <ticket_id> [--host <id>] [--agent <profile|cmd>]
   owo-mux ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <profile|cmd> | confirm | cancel)
   owo-mux ctl settings get
-  owo-mux ctl settings set [--theme <preset|custom_id>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <owo_standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--terminal-font-family <name>] [--terminal-line-height <100..=200>] [--terminal-ligatures <bool>] [--terminal-cursor-style <block|bar|underline|block_hollow>] [--terminal-cursor-blink <bool|default>] [--terminal-cursor-opacity <10..=100>] [--terminal-cursor-color <#RRGGBB|default>] [--terminal-cursor-text-color <#RRGGBB|default>] [--terminal-palette <preset>] [--terminal-bg <#RRGGBB|default>] [--terminal-fg <#RRGGBB|default>] [--terminal-selection-bg <#RRGGBB|default>] [--terminal-selection-fg <#RRGGBB|default>] [--terminal-bold-is-bright <bool>] [--terminal-min-contrast <1.0..=21.0>] [--terminal-padding-x <0..=48>] [--terminal-padding-y <0..=48>] [--terminal-scrollback-bytes <0..=104857600>] [--terminal-scroll-multiplier <1..=10>] [--terminal-copy-on-select <bool>] [--terminal-option-as-alt <bool>] [--terminal-mouse-hide-while-typing <bool>] [--terminal-clipboard-write <allow|deny>] [--terminal-json <json>] [--reset-terminal] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|custom_id>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>] [--status-bar-visible <bool>] [--status-bar-show-context-window <bool>] [--status-bar-show-5h-quota <bool>] [--status-bar-show-7d-quota <bool>] [--status-bar-show-pace <bool>] [--status-bar-show-subagents <bool>] [--status-bar-show-system-summary <bool>]
+  owo-mux ctl settings set|update [--theme <preset|custom_id>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <owo_standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--terminal-font-family <name>] [--terminal-line-height <100..=200>] [--terminal-ligatures <bool>] [--terminal-cursor-style <block|bar|underline|block_hollow>] [--terminal-cursor-blink <bool|default>] [--terminal-cursor-opacity <10..=100>] [--terminal-cursor-color <#RRGGBB|default>] [--terminal-cursor-text-color <#RRGGBB|default>] [--terminal-palette <preset>] [--terminal-bg <#RRGGBB|default>] [--terminal-fg <#RRGGBB|default>] [--terminal-selection-bg <#RRGGBB|default>] [--terminal-selection-fg <#RRGGBB|default>] [--terminal-bold-is-bright <bool>] [--terminal-min-contrast <1.0..=21.0>] [--terminal-padding-x <0..=48>] [--terminal-padding-y <0..=48>] [--terminal-scrollback-bytes <0..=104857600>] [--terminal-scroll-multiplier <1..=10>] [--terminal-copy-on-select <bool>] [--terminal-option-as-alt <bool>] [--terminal-mouse-hide-while-typing <bool>] [--terminal-clipboard-write <allow|deny>] [--terminal-json <json>] [--reset-terminal] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|custom_id>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--debug-mode <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>] [--status-bar-visible <bool>] [--status-bar-show-context-window <bool>] [--status-bar-show-5h-quota <bool>] [--status-bar-show-7d-quota <bool>] [--status-bar-show-pace <bool>] [--status-bar-show-subagents <bool>] [--status-bar-show-system-summary <bool>]
   owo-mux ctl settings import-ghostty [--path <file>] [--dry-run]
   owo-mux ctl settings terminal-themes
   owo-mux ctl toast send [--kind <info|attention|error|success>] --title <text> [--body <text>] [--session <id>] [--action <open_settings|configure>] [--action-label <text>]
@@ -1689,6 +1689,7 @@ fn parse_ctl_buddies_use(
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: NotificationSettingsUpdate::default(),
                 status_bar: StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
@@ -2274,7 +2275,7 @@ fn parse_ctl_settings_args(
             cursor,
             socket_path,
         ),
-        "set" => parse_ctl_settings_set(cursor, socket_path),
+        "set" | "update" => parse_ctl_settings_set(cursor, socket_path),
         "import-ghostty" | "import_ghostty" => parse_ctl_settings_import_ghostty(cursor, socket_path),
         "terminal-themes" | "terminal_themes" => parse_ctl_no_arg_command(
             "owo-mux ctl settings terminal-themes",
@@ -2580,6 +2581,7 @@ fn parse_ctl_settings_set(
     let mut dangerously_skip_permissions: Option<bool> = None;
     let mut confirm_close_session: Option<bool> = None;
     let mut keep_alive_enabled: Option<bool> = None;
+    let mut debug_mode: Option<bool> = None;
     let mut notifications = NotificationSettingsUpdate::default();
     let mut status_bar = StatusBarSettingsUpdate::default();
     let mut terminal = TerminalSettingsUpdate::default();
@@ -2738,6 +2740,11 @@ fn parse_ctl_settings_set(
         if let Some(value) = take_validated_option(&arg, "--keep-alive", &mut cursor)? {
             reject_duplicate_option(&keep_alive_enabled, "--keep-alive")?;
             keep_alive_enabled = Some(parse_cli_bool("--keep-alive", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--debug-mode", &mut cursor)? {
+            reject_duplicate_option(&debug_mode, "--debug-mode")?;
+            debug_mode = Some(parse_cli_bool("--debug-mode", &value)?);
             continue;
         }
         if let Some(value) = take_validated_option(&arg, "--toast-enabled", &mut cursor)? {
@@ -3154,6 +3161,7 @@ fn parse_ctl_settings_set(
         && dangerously_skip_permissions.is_none()
         && confirm_close_session.is_none()
         && keep_alive_enabled.is_none()
+        && debug_mode.is_none()
         && notifications.is_empty()
         && status_bar.is_empty()
         && terminal.is_empty()
@@ -3182,6 +3190,7 @@ fn parse_ctl_settings_set(
             dangerously_skip_permissions,
             confirm_close_session,
             keep_alive_enabled,
+            debug_mode,
             notifications,
             status_bar,
             terminal: Box::new(terminal),

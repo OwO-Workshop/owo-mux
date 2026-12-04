@@ -5246,6 +5246,7 @@ fn ctl_call_blocks_orchestrate_mutations_from_inside_pty_and_unverified_peers_fa
             dangerously_skip_permissions: Some(true),
             confirm_close_session: None,
             keep_alive_enabled: None,
+            debug_mode: None,
             notifications: NotificationSettingsUpdate::default(),
             status_bar: StatusBarSettingsUpdate::default(),
             terminal: Box::default(),
@@ -5314,6 +5315,7 @@ fn ctl_call_blocks_orchestrate_mutations_from_inside_pty_and_unverified_peers_fa
             dangerously_skip_permissions: None,
             confirm_close_session: None,
             keep_alive_enabled: None,
+            debug_mode: None,
             notifications: NotificationSettingsUpdate::default(),
             status_bar: StatusBarSettingsUpdate::default(),
             terminal: Box::default(),
@@ -6122,6 +6124,126 @@ fn open_ui_surface_and_close_center_view_enforce_enum_allowlist_and_report_state
         &ControlCommand::CloseCenterView.to_wire_params(),
     )?;
     assert_eq!(close_rt, ControlCommand::CloseCenterView);
+
+    Ok(())
+}
+
+#[test]
+fn mcp_debug_mode_defaults_off_toggles_in_customize_tier_and_exposes_in_get_state() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let initial_settings = extract_tool_payload(&call_tool(
+        &mut server,
+        1,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        initial_settings
+            .get("debug_mode")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let initial_state = extract_tool_payload(&call_tool(
+        &mut server,
+        2,
+        "get_state",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        initial_state
+            .get("settings")
+            .and_then(|s| s.get("debug_mode"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut enable_args = BTreeMap::new();
+    enable_args.insert("debug_mode".into(), JsonValue::Bool(true));
+    let enable_cmd = ControlCommand::from_tool_call(
+        "update_settings",
+        &JsonValue::Object(enable_args.clone()),
+    )?;
+    assert_eq!(enable_cmd.tier(), CapabilityTier::Customize);
+    let round_tripped =
+        ControlCommand::from_tool_call("update_settings", &enable_cmd.to_wire_params())?;
+    assert_eq!(enable_cmd, round_tripped);
+
+    let enabled = extract_tool_payload(&call_tool(
+        &mut server,
+        3,
+        "update_settings",
+        JsonValue::Object(enable_args),
+    )?)?;
+    assert_eq!(
+        enabled.get("debug_mode").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let state_after_enable = extract_tool_payload(&call_tool(
+        &mut server,
+        4,
+        "get_state",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        state_after_enable
+            .get("settings")
+            .and_then(|s| s.get("debug_mode"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut disable_args = BTreeMap::new();
+    disable_args.insert("debug_mode".into(), JsonValue::Bool(false));
+    let disabled = extract_tool_payload(&call_tool(
+        &mut server,
+        5,
+        "update_settings",
+        JsonValue::Object(disable_args),
+    )?)?;
+    assert_eq!(
+        disabled.get("debug_mode").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut bad_args = BTreeMap::new();
+    bad_args.insert("debug_mode".into(), JsonValue::String("true".into()));
+    let bad_resp = call_tool(
+        &mut server,
+        6,
+        "update_settings",
+        JsonValue::Object(bad_args),
+    )?;
+    assert_eq!(
+        bad_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let tools_resp = call_mcp(&mut server, r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#)?;
+    let tools = tools_resp
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing tools array in tools/list")?;
+    let update_tool = tools
+        .iter()
+        .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("update_settings"))
+        .ok_or("missing update_settings tool descriptor")?;
+    let debug_prop = update_tool
+        .get("inputSchema")
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.get("debug_mode"))
+        .ok_or("missing debug_mode property in update_settings schema")?;
+    assert_eq!(
+        debug_prop.get("type").and_then(JsonValue::as_str),
+        Some("boolean")
+    );
 
     Ok(())
 }

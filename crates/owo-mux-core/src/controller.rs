@@ -8,6 +8,7 @@ use crate::domain::{
     TicketId, TicketState, sanitize_folder_name,
 };
 use crate::error::CoreError;
+use crate::settings::debug_overlay_next_deadline_ms;
 
 /// Starting value for monotonically assigned Session and Buddy identifiers.
 const INITIAL_ENTITY_ID: u64 = 1;
@@ -44,6 +45,8 @@ pub struct CockpitController {
     last_right_drawer_tab: RightDrawerTab,
     /// Workspace Keep Alive toggle state and latest local power/display environment snapshot.
     keep_alive: KeepAliveState,
+    /// When `true`, enables developer debug overlays and benchmark triggers (`false` by default for 0 Hz idle overhead).
+    debug_mode: bool,
     /// Next monotonically increasing raw identifier allocated to a new Session and its Buddy.
     next_entity_raw_id: u64,
     /// Next numeric suffix considered when allocating a new deterministic `folder-<N>` identifier.
@@ -102,6 +105,7 @@ impl CockpitController {
             active_session_id: None,
             last_right_drawer_tab: RightDrawerTab::Tickets,
             keep_alive: KeepAliveState::default(),
+            debug_mode: false,
             next_entity_raw_id: INITIAL_ENTITY_ID,
             next_folder_seq: INITIAL_ENTITY_ID,
         }
@@ -110,6 +114,25 @@ impl CockpitController {
     /// Returns all registered Hosts.
     pub fn hosts(&self) -> &[Host] {
         &self.hosts
+    }
+
+    /// Returns whether developer Debug Mode is currently active (`false` by default).
+    pub const fn debug_mode(&self) -> bool {
+        self.debug_mode
+    }
+
+    /// Updates developer Debug Mode, returning `true` when the flag changed and `false` when unchanged.
+    pub fn set_debug_mode(&mut self, enabled: bool) -> bool {
+        if self.debug_mode == enabled {
+            return false;
+        }
+        self.debug_mode = enabled;
+        true
+    }
+
+    /// Returns the next monotonic millisecond deadline for debug-only sampling, or `None` (0 Hz) whenever Debug Mode is off.
+    pub const fn debug_timer_deadline_ms(&self, now_ms: u64, interval_ms: u64) -> Option<u64> {
+        debug_overlay_next_deadline_ms(self.debug_mode, interval_ms, now_ms)
     }
 
     /// Registers an additional Host (such as a configured remote SSH Host like `devbox`).

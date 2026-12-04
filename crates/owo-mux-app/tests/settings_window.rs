@@ -204,6 +204,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         dangerously_skip_permissions: false,
         confirm_close_session: false,
         keep_alive_enabled: true,
+        debug_mode: true,
         notifications: NotificationSettings::default(),
         status_bar: owo_mux_core::StatusBarSettings::default(),
         easter_egg_packs_unlocked: false,
@@ -233,6 +234,8 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
             .is_panel_visible(PanelSlot::BuddiesSliver)
     );
     assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+    assert!(runtime.debug_mode());
+    assert!(runtime.controller().debug_mode());
 
     let expanded_settings = AppSettings {
         icon_pack: IconPackId::OwOStandard,
@@ -244,6 +247,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         dangerously_skip_permissions: true,
         confirm_close_session: true,
         keep_alive_enabled: false,
+        debug_mode: false,
         notifications: NotificationSettings::default(),
         status_bar: owo_mux_core::StatusBarSettings::default(),
         easter_egg_packs_unlocked: false,
@@ -276,6 +280,8 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
             .is_panel_visible(PanelSlot::BuddiesSliver)
     );
     assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+    assert!(!runtime.debug_mode());
+    assert!(!runtime.controller().debug_mode());
 
     let session_id =
         runtime.spawn_session(&HostId::new("local"), "Work".into(), None, Vec::new(), None)?;
@@ -407,6 +413,7 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
         dangerously_skip_permissions: false,
         confirm_close_session: true,
         keep_alive_enabled: true,
+        debug_mode: false,
         keep_alive_headline: "Active — Clamshell Mode supported (AC + external display)",
         notifications: NotificationSettings::default(),
         status_bar: owo_mux_core::StatusBarSettings::default(),

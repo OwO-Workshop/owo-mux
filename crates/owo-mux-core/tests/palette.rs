@@ -1588,3 +1588,37 @@ fn rank_palette_items_strictly_prioritizes_commands_sessions_artifacts_and_exclu
             .all(|entry| entry.item.category != PaletteCategory::File)
     );
 }
+
+#[test]
+fn palette_ranks_toggle_debug_mode_action_on_debug_query() {
+    let items = vec![
+        PaletteItem {
+            id: "action:reset-layout".into(),
+            category: PaletteCategory::Action,
+            title: "Reset Panel Layout".into(),
+            subtitle: "Restore default panels".into(),
+            keywords: "layout reset".into(),
+            shortcut: Some("⌘⇧0"),
+            default_priority: 1,
+            kind: PaletteItemKind::Action(PaletteActionKind::ResetLayout),
+        },
+        PaletteItem {
+            id: "action:toggle-debug-mode".into(),
+            category: PaletteCategory::Action,
+            title: "Toggle Debug Mode".into(),
+            subtitle: "Currently Off · Unlocks F3 performance HUD & benchmarks".into(),
+            keywords: "debug mode developer hud f3 performance benchmark diagnostics".into(),
+            shortcut: None,
+            default_priority: 2,
+            kind: PaletteItemKind::Action(PaletteActionKind::ToggleDebugMode),
+        },
+    ];
+
+    let ranked = rank_palette_items("debug", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].item.id, "action:toggle-debug-mode");
+    assert_eq!(
+        ranked[0].item.kind,
+        PaletteItemKind::Action(PaletteActionKind::ToggleDebugMode)
+    );
+}

@@ -9,7 +9,8 @@ use owo_mux_core::{
     DEFAULT_TERMINAL_FG, DEFAULT_TERMINAL_FONT_SIZE_PX, DefaultSidebarMode, IconPackId,
     MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX, SETTINGS_SCHEMA_VERSION,
     SettingsPersistenceError, TERMINAL_FONT_SIZE_STEP_PX, ThemeColors, ThemePreset,
-    clamp_terminal_font_size_px, default_config_path, default_settings_path, load_app_settings,
+    clamp_terminal_font_size_px, debug_overlay_next_deadline_ms, default_config_path,
+    default_settings_path, load_app_settings,
     load_app_settings_or_default, load_app_settings_or_default_with_config_dir,
     load_embedded_shared_themes, parse_app_settings, parse_shared_themes_json,
     save_app_settings_atomic, serialize_app_settings, step_terminal_font_size_px,
@@ -253,6 +254,7 @@ fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissio
                             dangerously_skip_permissions: false,
                             confirm_close_session: true,
                             keep_alive_enabled: true,
+                            debug_mode: false,
                             notifications: owo_mux_core::NotificationSettings::default(),
                             status_bar: owo_mux_core::StatusBarSettings::default(),
                             easter_egg_packs_unlocked: false,
@@ -308,6 +310,7 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
             dangerously_skip_permissions: false,
             confirm_close_session: true,
             keep_alive_enabled: true,
+            debug_mode: false,
             notifications: owo_mux_core::NotificationSettings::default(),
             status_bar: owo_mux_core::StatusBarSettings::default(),
             easter_egg_packs_unlocked: false,
@@ -1056,5 +1059,48 @@ fn settings_loader_applies_owo_toml_theme_precedence_and_degrades_safely() -> Te
     assert_eq!(err, None);
     assert_eq!(missing_owo_fallback.theme_preset, ThemePreset::OwoBrass);
 
+    Ok(())
+}
+
+#[test]
+fn debug_mode_defaults_off_round_trips_and_gates_idle_timers() -> TestResult {
+    let defaults = AppSettings::default();
+    assert!(!defaults.debug_mode);
+
+    let legacy_omitted = parse_app_settings(r#"{"version":1}"#)?;
+    assert!(!legacy_omitted.debug_mode);
+
+    let null_value = parse_app_settings(r#"{"version":1,"debug_mode":null}"#)?;
+    assert!(!null_value.debug_mode);
+
+    let invalid_type = parse_app_settings(r#"{"version":1,"debug_mode":"yes"}"#);
+    assert!(matches!(
+        invalid_type,
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+
+    let enabled = AppSettings {
+        debug_mode: true,
+        ..AppSettings::default()
+    };
+    let encoded = serialize_app_settings(&enabled);
+    assert!(encoded.contains("\"debug_mode\":true"));
+    let decoded = parse_app_settings(&encoded)?;
+    assert!(decoded.debug_mode);
+
+    let dir = TempDir::new("debug-mode")?;
+    let path = dir.path().join("settings.json");
+    save_app_settings_atomic(&path, &enabled)?;
+    let loaded = load_app_settings(&path)?.ok_or("expected saved settings file")?;
+    assert!(loaded.debug_mode);
+
+    assert_eq!(debug_overlay_next_deadline_ms(false, 16, 1_000), None);
+    assert_eq!(debug_overlay_next_deadline_ms(false, 1_000, 5_000), None);
+    assert_eq!(debug_overlay_next_deadline_ms(true, 0, 1_000), None);
+    assert_eq!(debug_overlay_next_deadline_ms(true, 16, 1_000), Some(1_016));
+    assert_eq!(
+        debug_overlay_next_deadline_ms(true, 50, u64::MAX - 10),
+        Some(u64::MAX)
+    );
     Ok(())
 }

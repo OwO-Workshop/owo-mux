@@ -15,6 +15,11 @@ const STATUS_BAR_PILL_HEIGHT_PX: f32 = 16.0;
 /// Maximum logical width in pixels for the leading active Host name inside the telemetry pill so narrow viewports never clip CPU / RAM / Disk.
 const STATUS_BAR_HOST_LABEL_MAX_WIDTH_PX: f32 = 112.0;
 
+/// Returns the crisp `DEBUG` status-bar indicator label only when `debug_mode` is active (zero elements when off).
+pub(crate) const fn status_bar_debug_badge_label(debug_mode: bool) -> Option<&'static str> {
+    if debug_mode { Some("DEBUG") } else { None }
+}
+
 /// Maps a semantic `StatusBarTone` to its active `ThemeColors` 24-bit RGB hex value.
 pub(crate) const fn status_bar_tone_color(tone: StatusBarTone, colors: ThemeColors) -> u32 {
     match tone {
@@ -62,6 +67,7 @@ fn render_status_bar_segment(segment: &StatusBarSegment, colors: ThemeColors) ->
 pub(crate) fn render_status_bar(
     view: &StatusBarView,
     colors: ThemeColors,
+    debug_mode: bool,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
     let mut left_strip = div()
@@ -197,6 +203,29 @@ pub(crate) fn render_status_bar(
         container
     });
 
+    let debug_badge = status_bar_debug_badge_label(debug_mode).map(|label| {
+        div()
+            .id("status-bar-debug-badge")
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .h(px(STATUS_BAR_PILL_HEIGHT_PX))
+            .px_1p5()
+            .rounded_sm()
+            .flex()
+            .flex_row()
+            .items_center()
+            .border_1()
+            .border_color(rgb(colors.context_warn))
+            .bg(rgb(colors.bg_surface))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(colors.context_warn))
+            .tooltip(simple_tooltip_builder(
+                "Debug Mode active · F3 performance HUD & benchmarks unlocked · Toggle via ⌘K or Settings",
+                colors,
+            ))
+            .child(label)
+    });
+
     div()
         .id("bottom-status-bar")
         .flex_shrink_0()
@@ -214,6 +243,7 @@ pub(crate) fn render_status_bar(
         .justify_between()
         .gap_1p5()
         .child(left_strip)
+        .when_some(debug_badge, |el, badge| el.child(badge))
         .when_some(system_pill, |el, pill| el.child(pill))
 }
 
@@ -225,12 +255,14 @@ mod tests {
         ThemePreset, UsageCacheState, project_status_bar,
     };
 
-    use super::{STATUS_BAR_HEIGHT_PX, status_bar_tone_color};
+    use super::{STATUS_BAR_HEIGHT_PX, status_bar_debug_badge_label, status_bar_tone_color};
 
     #[test]
     fn status_bar_height_and_tone_colors_match_contract() {
         assert_eq!(STATUS_BAR_HEIGHT_PX, 24.0);
         assert!((22.0..=24.0).contains(&STATUS_BAR_HEIGHT_PX));
+        assert_eq!(status_bar_debug_badge_label(false), None);
+        assert_eq!(status_bar_debug_badge_label(true), Some("DEBUG"));
         let colors = ThemeColors::from_preset(ThemePreset::Midnight);
         assert_eq!(
             status_bar_tone_color(StatusBarTone::Green, colors),

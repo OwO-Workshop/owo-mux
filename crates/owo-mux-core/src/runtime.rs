@@ -205,6 +205,16 @@ where
         &self.controller
     }
 
+    /// Returns whether developer Debug Mode is currently active on the underlying `CockpitController`.
+    pub const fn debug_mode(&self) -> bool {
+        self.controller.debug_mode()
+    }
+
+    /// Updates developer Debug Mode on the underlying `CockpitController`, returning `true` when the flag changed.
+    pub fn set_debug_mode(&mut self, enabled: bool) -> bool {
+        self.controller.set_debug_mode(enabled)
+    }
+
     /// Returns a read-only reference to the `SessionBackend`.
     pub fn session_backend(&self) -> &S {
         &self.session_backend
