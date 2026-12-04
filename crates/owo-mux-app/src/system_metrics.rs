@@ -1,18 +1,28 @@
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use owo_mux_core::{
-    CoreError, CpuMetrics, CpuTicksSample, DEFAULT_TOP_MEMORY_PROCESS_LIMIT, HostId,
-    RemoteHostConfig, SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS, SystemMetricsSnapshot, UsageCacheState,
-    build_remote_metrics_collection_script, build_remote_usage_cache_script,
+    AgentUsageMetrics, AgySessionContext, AgyUsageThrottleCache, CoreError, CpuMetrics,
+    CpuTicksSample, DEFAULT_TOP_MEMORY_PROCESS_LIMIT, HostId, RemoteHostConfig,
+    SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS, SystemMetricsSnapshot, UsageCacheState,
+    build_remote_metrics_collection_script_with_agy, build_remote_usage_cache_script_with_options,
     build_ssh_multiplexed_command_args, compute_cpu_metrics, current_epoch_ms,
-    load_usage_cache_from_home, parse_collected_metrics_output, parse_collected_usage_output,
+    load_agy_session_context_from_home, load_usage_cache_from_home, parse_agy_usage_json,
+    parse_collected_metrics_output_with_agy, parse_collected_usage_and_context_output,
     parse_df_storage, parse_ps_memory_by_process, parse_top_cpu_usage,
 };
 
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
+
+/// Relative paths under `$HOME` searched for the `agy` CLI binary when it is not on `$PATH` (`PROG-051`).
+const AGY_HOME_RELATIVE_BIN_CANDIDATES: [&str; 2] =
+    [".local/bin/agy", ".gemini/antigravity-cli/bin/agy"];
+/// Standard macOS/POSIX absolute paths searched for the `agy` CLI binary after `$PATH` and `$HOME` (`PROG-051`).
+const AGY_SYSTEM_BIN_CANDIDATES: [&str; 2] = ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"];
 
 /// Target Host descriptor passed to the background Utility-QoS System Monitor collector.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +83,134 @@ pub(crate) fn current_epoch_secs() -> i64 {
     (current_epoch_ms() / 1_000) as i64
 }
 
+/// Returns the process-wide per-Host 60 s throttle cache shared by the Bottom Status Bar and System Monitor (`RULE-027`).
+fn agy_usage_throttle_cache() -> &'static Mutex<AgyUsageThrottleCache> {
+    static CACHE: OnceLock<Mutex<AgyUsageThrottleCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AgyUsageThrottleCache::default()))
+}
+
+/// RAII guard owning an in-flight per-Host `agy usage --json` fallback slot so early returns or SSH errors never wedge throttling.
+struct AgyUsageProbeGuard {
+    /// Host identifier whose in-flight probe slot is currently claimed.
+    host_id: HostId,
+    /// `true` once `finish` has recorded the final probe outcome.
+    finished: bool,
+}
+
+impl AgyUsageProbeGuard {
+    /// Attempts to claim the 60 s `agy usage --json` fallback slot for `host_id` at `local_now_epoch_secs`.
+    fn begin(host_id: HostId, local_now_epoch_secs: i64) -> Option<Self> {
+        let claimed = {
+            let mut cache = agy_usage_throttle_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.try_begin_probe(&host_id, local_now_epoch_secs)
+        };
+        if claimed {
+            Some(Self {
+                host_id,
+                finished: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Finalizes the probe slot, recording a cooldown attempt only when `agy_attempted` is `true`.
+    fn finish(
+        mut self,
+        agy_attempted: bool,
+        metrics: Option<AgentUsageMetrics>,
+        local_now_epoch_secs: i64,
+    ) {
+        self.finished = true;
+        let mut cache = agy_usage_throttle_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.finish_probe(&self.host_id, agy_attempted, metrics, local_now_epoch_secs);
+    }
+}
+
+impl Drop for AgyUsageProbeGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut cache = agy_usage_throttle_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.cancel_probe(&self.host_id);
+        }
+    }
+}
+
+/// Returns the cached `agy usage --json` metrics for `host_id`, if any have been collected.
+fn cached_agy_usage_for_host(host_id: &HostId) -> Option<AgentUsageMetrics> {
+    let cache = agy_usage_throttle_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.cached_metrics(host_id).cloned()
+}
+
+/// Returns `true` when `usage.txt` cache state is missing, unreadable, or stale (`> 300 s`) and should fall back to `agy usage --json`.
+const fn usage_cache_needs_agy_fallback(state: &UsageCacheState, now_epoch_secs: i64) -> bool {
+    match state {
+        UsageCacheState::Available(usage) => usage.is_stale(now_epoch_secs),
+        UsageCacheState::Missing | UsageCacheState::Unreadable => true,
+    }
+}
+
+/// Returns `true` when `path` points to a regular executable file on this OS.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves the `agy` CLI binary across `path_env`, standard `$HOME` locations, and system Homebrew/POSIX paths (`PROG-038`).
+fn resolve_agy_binary_from(path_env: Option<&OsStr>, home_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join("agy");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = home_dir {
+        for rel in AGY_HOME_RELATIVE_BIN_CANDIDATES {
+            let candidate = home.join(rel);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for abs in AGY_SYSTEM_BIN_CANDIDATES {
+        let candidate = Path::new(abs);
+        if is_executable_file(candidate) {
+            return Some(candidate.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Resolves the local `agy` CLI binary using live `PATH` and `HOME` environment variables.
+fn resolve_local_agy_binary() -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_agy_binary_from(path_env.as_deref(), home.as_deref())
+}
+
 /// Reads and parses the local `$HOME` agent usage cache via `load_usage_cache_from_home` (`RULE-027`).
 fn read_local_usage_cache() -> UsageCacheState {
     std::env::var("HOME")
@@ -81,6 +219,71 @@ fn read_local_usage_cache() -> UsageCacheState {
         .map_or(UsageCacheState::Missing, |home| {
             load_usage_cache_from_home(Path::new(&home))
         })
+}
+
+/// Resolves local Host usage: uses fresh `usage.txt` first, falling back to throttled `agy usage --json` (`RULE-027`).
+fn resolve_local_usage_with_agy_fallback(
+    host_id: &HostId,
+    file_usage: UsageCacheState,
+    now_epoch_secs: i64,
+) -> UsageCacheState {
+    if !usage_cache_needs_agy_fallback(&file_usage, now_epoch_secs) {
+        return file_usage;
+    }
+    if let Some(guard) = AgyUsageProbeGuard::begin(host_id.clone(), now_epoch_secs) {
+        let parsed = resolve_local_agy_binary()
+            .and_then(|binary| run_local_command_path(&binary, &["usage", "--json"]))
+            .and_then(|stdout| parse_agy_usage_json(&stdout, now_epoch_secs));
+        guard.finish(true, parsed.clone(), current_epoch_secs());
+        if let Some(fresh) = parsed {
+            return UsageCacheState::Available(fresh);
+        }
+    }
+    if let Some(cached) = cached_agy_usage_for_host(host_id) {
+        return UsageCacheState::Available(cached);
+    }
+    file_usage
+}
+
+/// Reconciles remote `===USAGE===` and optional `===AGY_USAGE===` sections with the per-Host 60 s throttle cache (`RULE-027`).
+fn resolve_remote_usage_with_agy_cache(
+    host_id: &HostId,
+    file_usage: UsageCacheState,
+    remote_epoch_secs: i64,
+    agy_usage_attempted: bool,
+    agy_usage: Option<AgentUsageMetrics>,
+    probe_guard: Option<AgyUsageProbeGuard>,
+    local_now_epoch_secs: i64,
+) -> UsageCacheState {
+    if let Some(guard) = probe_guard {
+        guard.finish(
+            agy_usage_attempted,
+            agy_usage.clone(),
+            local_now_epoch_secs,
+        );
+    }
+    if !usage_cache_needs_agy_fallback(&file_usage, remote_epoch_secs) {
+        return file_usage;
+    }
+    if let Some(fresh) = agy_usage {
+        return UsageCacheState::Available(fresh);
+    }
+    if let Some(cached) = cached_agy_usage_for_host(host_id) {
+        return UsageCacheState::Available(cached);
+    }
+    file_usage
+}
+
+/// Reads local `agy` session transcript context for `active_cwd` under `$HOME`, if present.
+fn read_local_agy_session_context(active_cwd: Option<&str>) -> Option<AgySessionContext> {
+    let cwd = active_cwd?.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.trim().is_empty())?;
+    load_agy_session_context_from_home(Path::new(&home), cwd)
 }
 
 /// Executes a remote POSIX shell probe over a Host's warm multiplexed SSH connection and returns stdout (`RULE-027`).
@@ -116,36 +319,65 @@ fn run_remote_ssh_script(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Collects only the agent usage cache TSV and Host wall-clock epoch for `target` on Apple Silicon E-cores (`ThreadQosClass::Utility`).
+/// Collects the agent usage state (with throttled `agy usage --json` fallback), Host wall-clock epoch,
+/// and optional direct `agy` per-session transcript context for `active_cwd` on Apple Silicon E-cores (`ThreadQosClass::Utility`).
 ///
-/// Local reads check `$HOME/context/cache/usage.txt` then `$HOME/.claude/statusline/usage.txt`.
-/// Remote SSH reads run the minimal `build_remote_usage_cache_script` over the Host's warm multiplexed SSH socket.
-pub fn collect_usage_cache_for_host(
+/// Local reads check `$HOME/context/cache/usage.txt` then `$HOME/.claude/statusline/usage.txt` before
+/// falling back to `agy usage --json`. Remote SSH reads piggyback both fallback usage and `agy` transcript
+/// tail extraction onto a single warm multiplexed SSH round trip.
+pub fn collect_usage_and_agy_context_for_host(
     target: &MetricsHostTarget,
-) -> Result<(UsageCacheState, i64), CoreError> {
+    active_cwd: Option<&str>,
+) -> Result<(UsageCacheState, i64, Option<AgySessionContext>), CoreError> {
     let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
     let now_epoch_secs = current_epoch_secs();
     match target {
-        MetricsHostTarget::Local { .. } => Ok((read_local_usage_cache(), now_epoch_secs)),
+        MetricsHostTarget::Local { host_id } => {
+            let file_usage = read_local_usage_cache();
+            let usage = resolve_local_usage_with_agy_fallback(host_id, file_usage, now_epoch_secs);
+            let agy_context = read_local_agy_session_context(active_cwd);
+            Ok((usage, now_epoch_secs, agy_context))
+        }
         MetricsHostTarget::RemoteSsh {
+            host_id,
             ssh_alias,
             remote_config,
-            ..
         } => {
-            let script = build_remote_usage_cache_script();
+            let probe_guard = AgyUsageProbeGuard::begin(host_id.clone(), now_epoch_secs);
+            let script =
+                build_remote_usage_cache_script_with_options(active_cwd, probe_guard.is_some());
             let stdout = run_remote_ssh_script(
-                "collect_usage_cache_for_host",
+                "collect_usage_and_agy_context_for_host",
                 ssh_alias,
                 remote_config.as_deref(),
                 &script,
             )?;
-            Ok(parse_collected_usage_output(&stdout, now_epoch_secs))
+            let probe = parse_collected_usage_and_context_output(&stdout, now_epoch_secs);
+            let usage = resolve_remote_usage_with_agy_cache(
+                host_id,
+                probe.usage_cache,
+                probe.epoch_secs,
+                probe.agy_usage_attempted,
+                probe.agy_usage,
+                probe_guard,
+                current_epoch_secs(),
+            );
+            Ok((usage, probe.epoch_secs, probe.agy_context))
         }
     }
 }
 
-/// Executes a local non-interactive utility command and returns UTF-8 stdout on zero exit status.
-fn run_local_command(program: &str, args: &[&str]) -> Option<String> {
+/// Collects only the agent usage cache TSV (with throttled `agy usage --json` fallback) and Host wall-clock epoch
+/// for `target` on Apple Silicon E-cores (`ThreadQosClass::Utility`).
+pub fn collect_usage_cache_for_host(
+    target: &MetricsHostTarget,
+) -> Result<(UsageCacheState, i64), CoreError> {
+    let (usage, epoch_secs, _context) = collect_usage_and_agy_context_for_host(target, None)?;
+    Ok((usage, epoch_secs))
+}
+
+/// Executes a local non-interactive utility command by path and returns UTF-8 stdout on zero exit status (`RULE-027`).
+fn run_local_command_path(program: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -156,6 +388,11 @@ fn run_local_command(program: &str, args: &[&str]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Executes a local non-interactive utility command and returns UTF-8 stdout on zero exit status.
+fn run_local_command(program: &str, args: &[&str]) -> Option<String> {
+    run_local_command_path(Path::new(program), args)
 }
 
 /// Collects live metrics from the local machine using native Mach CPU ticks + OS tools.
@@ -191,7 +428,9 @@ fn collect_local_metrics(
     let df_raw = run_local_command("df", &["-Pk"]).unwrap_or_default();
     let storage = parse_df_storage(&df_raw);
 
-    let agent_usage = read_local_usage_cache();
+    let file_usage = read_local_usage_cache();
+    let agent_usage =
+        resolve_local_usage_with_agy_fallback(&host_id, file_usage, collected_at_epoch_secs);
 
     Ok(SystemMetricsSnapshot {
         host_id,
@@ -241,9 +480,30 @@ fn collect_remote_metrics(
     remote_config: Option<&RemoteHostConfig>,
     previous_cpu_ticks: Option<&CpuTicksSample>,
 ) -> Result<SystemMetricsSnapshot, CoreError> {
-    let script = build_remote_metrics_collection_script(previous_cpu_ticks.is_none());
+    let local_now = current_epoch_secs();
+    let probe_guard = AgyUsageProbeGuard::begin(host_id.clone(), local_now);
+    let script = build_remote_metrics_collection_script_with_agy(
+        previous_cpu_ticks.is_none(),
+        probe_guard.is_some(),
+    );
     let stdout = run_remote_ssh_script("collect_remote_metrics", ssh_alias, remote_config, &script)?;
-    parse_collected_metrics_output(host_id, &stdout, previous_cpu_ticks, current_epoch_secs())
+    let mut probe = parse_collected_metrics_output_with_agy(
+        host_id.clone(),
+        &stdout,
+        previous_cpu_ticks,
+        local_now,
+    )?;
+    let resolved_usage = resolve_remote_usage_with_agy_cache(
+        &host_id,
+        probe.snapshot.agent_usage,
+        probe.snapshot.collected_at_epoch_secs,
+        probe.agy_usage_attempted,
+        probe.agy_usage,
+        probe_guard,
+        current_epoch_secs(),
+    );
+    probe.snapshot.agent_usage = resolved_usage;
+    Ok(probe.snapshot)
 }
 
 #[cfg(target_os = "macos")]
@@ -340,9 +600,16 @@ fn read_local_cpu_ticks() -> Option<CpuTicksSample> {
 
 #[cfg(test)]
 mod tests {
-    use owo_mux_core::HostId;
+    use std::ffi::OsString;
+    use std::fs;
 
-    use super::{MetricsHostTarget, collect_metrics_for_host, collect_usage_cache_for_host};
+    use owo_mux_core::{AgentUsageMetrics, HostId, UsageCacheState};
+
+    use super::{
+        AgyUsageProbeGuard, MetricsHostTarget, collect_metrics_for_host,
+        collect_usage_and_agy_context_for_host, collect_usage_cache_for_host,
+        resolve_agy_binary_from, resolve_remote_usage_with_agy_cache,
+    };
 
     #[test]
     fn collects_local_usage_cache_with_valid_epoch() -> Result<(), Box<dyn std::error::Error>> {
@@ -351,7 +618,117 @@ mod tests {
         };
         let (_state, epoch_secs) = collect_usage_cache_for_host(&target)?;
         assert!(epoch_secs > 0);
+        let (_state2, epoch_secs2, _ctx) = collect_usage_and_agy_context_for_host(&target, None)?;
+        assert!(epoch_secs2 > 0);
         Ok(())
+    }
+
+    #[test]
+    fn resolves_agy_binary_across_path_and_home_fallbacks() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = std::env::temp_dir().join(format!("owo-mux-agy-bin-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let local_bin = root.join(".local/bin");
+        let gemini_bin = root.join(".gemini/antigravity-cli/bin");
+        let custom_path_dir = root.join("custom-path");
+        fs::create_dir_all(&local_bin)?;
+        fs::create_dir_all(&gemini_bin)?;
+        fs::create_dir_all(&custom_path_dir)?;
+
+        let gemini_agy = gemini_bin.join("agy");
+        fs::write(&gemini_agy, "#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&gemini_agy, fs::Permissions::from_mode(0o755))?;
+        }
+        assert_eq!(
+            resolve_agy_binary_from(Some(&OsString::from(&custom_path_dir)), Some(&root)),
+            Some(gemini_agy.clone())
+        );
+
+        let local_agy = local_bin.join("agy");
+        fs::write(&local_agy, "#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&local_agy, fs::Permissions::from_mode(0o755))?;
+        }
+        assert_eq!(
+            resolve_agy_binary_from(Some(&OsString::from(&custom_path_dir)), Some(&root)),
+            Some(local_agy.clone())
+        );
+
+        let path_agy = custom_path_dir.join("agy");
+        fs::write(&path_agy, "#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path_agy, fs::Permissions::from_mode(0o755))?;
+        }
+        assert_eq!(
+            resolve_agy_binary_from(Some(&OsString::from(&custom_path_dir)), Some(&root)),
+            Some(path_agy)
+        );
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reconciles_remote_usage_fallback_and_60s_per_host_cache() {
+        let host = HostId::new("remote-agy-fallback-test-host");
+        let agy_metrics = AgentUsageMetrics {
+            epoch_secs: 2_000,
+            five_hour_percent: 32.0,
+            five_hour_reset: "3h43m".into(),
+            seven_day_percent: 49.0,
+            seven_day_reset: "6d12h".into(),
+            pace_percent: -42,
+        };
+        let guard = AgyUsageProbeGuard::begin(host.clone(), 2_000);
+        assert!(guard.is_some());
+        let resolved = resolve_remote_usage_with_agy_cache(
+            &host,
+            UsageCacheState::Missing,
+            2_000,
+            true,
+            Some(agy_metrics.clone()),
+            guard,
+            2_000,
+        );
+        assert_eq!(resolved, UsageCacheState::Available(agy_metrics.clone()));
+
+        assert!(AgyUsageProbeGuard::begin(host.clone(), 2_030).is_none());
+        let throttled = resolve_remote_usage_with_agy_cache(
+            &host,
+            UsageCacheState::Missing,
+            2_030,
+            false,
+            None,
+            None,
+            2_030,
+        );
+        assert_eq!(throttled, UsageCacheState::Available(agy_metrics));
+
+        let fresh_file = AgentUsageMetrics {
+            epoch_secs: 2_025,
+            five_hour_percent: 10.0,
+            five_hour_reset: "4h".into(),
+            seven_day_percent: 5.0,
+            seven_day_reset: "6d".into(),
+            pace_percent: 2,
+        };
+        let file_wins = resolve_remote_usage_with_agy_cache(
+            &host,
+            UsageCacheState::Available(fresh_file.clone()),
+            2_030,
+            false,
+            None,
+            None,
+            2_030,
+        );
+        assert_eq!(file_wins, UsageCacheState::Available(fresh_file));
     }
 
     #[test]

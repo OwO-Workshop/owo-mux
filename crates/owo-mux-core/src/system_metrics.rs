@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::domain::{HostId, SessionTelemetry};
 use crate::error::CoreError;
+use crate::input::shell_single_quote;
+use crate::json::{JsonValue, parse_json};
 use crate::settings::StatusBarSettings;
 
 /// Load percentage below which CPU, memory, and storage bars render in green (`< 60%`).
@@ -67,8 +69,41 @@ const REMOTE_METRICS_SECTION_PS: &str = "===PS===";
 const REMOTE_METRICS_SECTION_DF: &str = "===DF===";
 /// Delimiter marking the agent usage cache file section.
 const REMOTE_METRICS_SECTION_USAGE: &str = "===USAGE===";
+/// Delimiter marking the fallback `agy usage --json` payload section.
+const REMOTE_METRICS_SECTION_AGY_USAGE: &str = "===AGY_USAGE===";
+/// Delimiter marking the direct `agy` per-session transcript context section.
+const REMOTE_METRICS_SECTION_AGY_CONTEXT: &str = "===AGY_CONTEXT===";
 /// Sentinel emitted in the remote `===USAGE===` section when neither cache path exists.
 const REMOTE_USAGE_MISSING_SENTINEL: &str = "__OWO_MUX_USAGE_MISSING__";
+/// Minimum cooldown in seconds between `agy usage --json` fallback polls per Host so 10 s / 1 s UI timers never spam quota RPCs (`PROG-051`).
+pub const AGY_USAGE_POLL_COOLDOWN_SECS: i64 = 60;
+/// Maximum number of trailing bytes read from an `agy` session `transcript.jsonl` log (`64 KiB`, enough for recent model turns without loading full transcripts) (`PROG-051`).
+pub const AGY_TRANSCRIPT_TAIL_BYTES: usize = 65_536;
+/// Seconds per 7-day plan window (`7 * 86_400`) used for burn-rate pace calculation (`PROG-051`).
+const SECS_PER_WEEK: i64 = 604_800;
+/// Minimum Unix epoch timestamp treated as a real `agy` quota reset time (`1970-01-02T00:00:00Z`, excluding unused `1970-01-01T00:00:00Z` buckets) (`PROG-051`).
+const AGY_USAGE_EPOCH_MIN_VALID_SECS: i64 = 86_400;
+/// Default context window size in tokens for Gemini 2.5/3/4/Pro and unknown `agy` models (`1 Mi` tokens) (`PROG-051`).
+const AGY_CONTEXT_WINDOW_DEFAULT: u64 = 1_048_576;
+/// Context window size in tokens for 1M-context Claude 4.5 / 4.6 / 5.x models (`PROG-051`).
+const AGY_CONTEXT_WINDOW_CLAUDE_1M: u64 = 1_000_000;
+/// Context window size in tokens for legacy 200k-context Claude models (`PROG-051`).
+const AGY_CONTEXT_WINDOW_CLAUDE_200K: u64 = 200_000;
+/// Relative path under `$HOME` holding the `agy` workspace-cwd to conversation-UUID index (`PROG-051`).
+const AGY_LAST_CONVERSATIONS_RELATIVE_PATH: &str =
+    ".gemini/antigravity-cli/cache/last_conversations.json";
+/// Relative directory under `$HOME` holding per-conversation `agy` artifacts and transcript logs (`PROG-051`).
+const AGY_BRAIN_RELATIVE_PATH: &str = ".gemini/antigravity-cli/brain";
+/// Relative path inside an `agy` conversation directory holding its JSONL transcript log (`PROG-051`).
+const AGY_TRANSCRIPT_LOG_RELATIVE_PATH: &str = ".system_generated/logs/transcript.jsonl";
+/// Recognized trailing reasoning-effort suffixes formatted as `<Model>·<effort>` (`PROG-051`).
+const AGY_MODEL_EFFORT_SUFFIXES: [&str; 6] = ["low", "medium", "high", "max", "minimal", "xhigh"];
+/// Compact token threshold at which raw counts switch to rounded `k` suffixes (`PROG-051`).
+const TOKENS_PER_THOUSAND: u64 = 1_000;
+/// Compact token threshold at which `k` suffixes switch to 1-decimal `M` suffixes (`PROG-051`).
+const TOKENS_PER_MILLION: u64 = 1_000_000;
+/// Token value whose rounded-thousands display reaches `1000k` and therefore promotes to `1.0M` (`PROG-051`).
+const TOKENS_PROMOTE_TO_MILLION_THRESHOLD: u64 = 999_500;
 
 /// Default macOS virtual memory page size in bytes when the `vm_stat` header omits it.
 const DEFAULT_MACOS_PAGE_SIZE_BYTES: u64 = 4_096;
@@ -933,7 +968,9 @@ pub fn format_status_bar_pace(pace_percent: i32) -> String {
 /// Logical category of one segment projected onto the left side of the Bottom Status Bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StatusBarSegmentKind {
-    /// Active Session context window utilization (`ctx 27%` or dim `ctx --`).
+    /// Active `agy` session model and optional reasoning effort label (`Gemini 4 Neon·high`).
+    Model,
+    /// Active Session context window utilization (`ctx 27%`, `ctx 8% 82k`, or dim `ctx --`).
     ContextWindow,
     /// Running subagent count (`⚡2`, omitted when `None` or `0`).
     Subagents,
@@ -1057,21 +1094,60 @@ fn format_plan_reset_suffix(raw_reset: &str) -> Option<String> {
 
 /// Projects `StatusBarInput` into a `StatusBarView`, returning `None` when `settings.visible == false`.
 pub fn project_status_bar(input: &StatusBarInput<'_>) -> Option<StatusBarView> {
+    project_status_bar_with_context(input, None)
+}
+
+/// Projects `StatusBarInput` and optional direct `AgySessionContext` metadata into a `StatusBarView`,
+/// returning `None` when `settings.visible == false` (`RULE-027`).
+///
+/// Primary `input.telemetry.context_used_percent` (OSC 7501 or terminal footer) always takes priority
+/// over `agy_context.context_used_percent`; compact token suffixes attach only when no conflicting
+/// primary percentage overrides the `agy` transcript reading.
+pub fn project_status_bar_with_context(
+    input: &StatusBarInput<'_>,
+    agy_context: Option<&AgySessionContext>,
+) -> Option<StatusBarView> {
     if !input.settings.visible {
         return None;
     }
 
     let mut segments = Vec::new();
 
+    if input.settings.show_context_window
+        && let Some(model_label) = agy_context
+            .and_then(|ctx| ctx.model_label.as_deref())
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+    {
+        segments.push(StatusBarSegment {
+            kind: StatusBarSegmentKind::Model,
+            prefix: String::new(),
+            value: model_label.to_string(),
+            suffix: None,
+            tone: StatusBarTone::Neutral,
+        });
+    }
+
     if input.settings.show_context_window {
-        match input.telemetry.context_used_percent {
+        let effective_ctx_pct = input
+            .telemetry
+            .context_used_percent
+            .or_else(|| agy_context.map(|ctx| ctx.context_used_percent));
+        match effective_ctx_pct {
             Some(raw_pct) => {
                 let pct = raw_pct.min(100);
+                let token_suffix = agy_context.and_then(|ctx| {
+                    let tokens_match = input.telemetry.context_used_percent.is_none()
+                        || input.telemetry.context_used_percent
+                            == Some(ctx.context_used_percent.min(100));
+                    (tokens_match && !ctx.formatted_tokens.is_empty())
+                        .then(|| ctx.formatted_tokens.clone())
+                });
                 segments.push(StatusBarSegment {
                     kind: StatusBarSegmentKind::ContextWindow,
                     prefix: "ctx".to_string(),
                     value: format!("{pct}%"),
-                    suffix: None,
+                    suffix: token_suffix,
                     tone: classify_status_bar_context_tone(pct),
                 });
             }
@@ -1182,28 +1258,136 @@ pub fn project_status_bar(input: &StatusBarInput<'_>) -> Option<StatusBarView> {
     })
 }
 
-/// Shared POSIX shell fragment emitting `===USAGE===` from primary or fallback usage cache paths (`RULE-027`).
-fn remote_usage_cache_shell_snippet() -> String {
+/// Shared POSIX shell fragment emitting `===USAGE===` from primary or fallback usage cache paths,
+/// and optionally emitting `===AGY_USAGE===` via `agy usage --json` when the cache is missing,
+/// unreadable, or stale (`> USAGE_STALE_THRESHOLD_SECS`) (`RULE-027`).
+fn remote_usage_cache_shell_snippet(include_agy_usage_fallback: bool) -> String {
+    if !include_agy_usage_fallback {
+        return format!(
+            "echo '{REMOTE_METRICS_SECTION_USAGE}'; \
+            if [ -s \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+                cat \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
+            elif [ -s \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+                cat \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
+            elif [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+                true; \
+            else \
+                echo '{REMOTE_USAGE_MISSING_SENTINEL}'; \
+            fi"
+        );
+    }
+
     format!(
         "echo '{REMOTE_METRICS_SECTION_USAGE}'; \
+        USAGE_FILE=''; \
         if [ -s \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
-            cat \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
+            USAGE_FILE=\"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\"; \
+            cat \"$USAGE_FILE\" 2>/dev/null; \
         elif [ -s \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
-            cat \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
+            USAGE_FILE=\"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\"; \
+            cat \"$USAGE_FILE\" 2>/dev/null; \
         elif [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
             true; \
         else \
             echo '{REMOTE_USAGE_MISSING_SENTINEL}'; \
+        fi; \
+        NEED_AGY_USAGE=1; \
+        if [ -n \"$USAGE_FILE\" ]; then \
+            USAGE_LINE=$(awk 'NF {{print; exit}}' \"$USAGE_FILE\" 2>/dev/null); \
+            U_EPOCH=$(printf '%s' \"$USAGE_LINE\" | awk -F '\\t' 'NF >= 6 && $1 ~ /^[0-9]+$/ && $2 != \"\" && $4 != \"\" && $6 != \"\" {{print $1; exit}}'); \
+            if [ -n \"$U_EPOCH\" ]; then \
+                NOW_EPOCH=$(date +%s 2>/dev/null); \
+                case \"$NOW_EPOCH\" in \
+                    ''|*[!0-9]*) NEED_AGY_USAGE=1 ;; \
+                    *) if [ $((NOW_EPOCH - U_EPOCH)) -le {USAGE_STALE_THRESHOLD_SECS} ]; then NEED_AGY_USAGE=0; fi ;; \
+                esac; \
+            fi; \
+        fi; \
+        if [ \"$NEED_AGY_USAGE\" = \"1\" ]; then \
+            echo '{REMOTE_METRICS_SECTION_AGY_USAGE}'; \
+            AGY_BIN=$(command -v agy 2>/dev/null || true); \
+            if [ -z \"$AGY_BIN\" ]; then \
+                for cand in \"$HOME/.local/bin/agy\" \"$HOME/.gemini/antigravity-cli/bin/agy\" /opt/homebrew/bin/agy /usr/local/bin/agy; do \
+                    if [ -x \"$cand\" ]; then AGY_BIN=\"$cand\"; break; fi; \
+                done; \
+            fi; \
+            if [ -n \"$AGY_BIN\" ]; then \"$AGY_BIN\" usage --json 2>/dev/null || true; fi; \
         fi"
+    )
+}
+
+/// Builds a remote POSIX shell fragment emitting `===AGY_CONTEXT===` with the latest model-turn
+/// token JSON object for `active_cwd`, safely single-quote escaping `active_cwd` as `sys.argv[1]`.
+fn remote_agy_context_shell_snippet(active_cwd: &str) -> String {
+    let quoted_cwd = shell_single_quote(active_cwd);
+    let python_script = format!(
+        r#"import json,os,sys
+cwd=os.path.expanduser(sys.argv[1]).rstrip("/") or "/"
+try: canon_cwd=os.path.realpath(cwd)
+except OSError: canon_cwd=cwd
+home=os.path.expanduser("~")
+idx_path=os.path.join(home,".gemini","antigravity-cli","cache","last_conversations.json")
+try:
+    with open(idx_path,"r",encoding="utf-8") as f: data=json.load(f)
+except Exception: sys.exit(0)
+if not isinstance(data,dict): sys.exit(0)
+cid=data.get(cwd) or data.get(canon_cwd)
+if not isinstance(cid,str):
+    for k,v in data.items():
+        if not isinstance(k,str) or not isinstance(v,str): continue
+        nk=k.rstrip("/") or "/"
+        if nk==cwd or nk==canon_cwd:
+            cid=v; break
+        try:
+            if os.path.realpath(k)==canon_cwd:
+                cid=v; break
+        except OSError: pass
+if not isinstance(cid,str) or not cid or "/" in cid or "\\" in cid or ".." in cid: sys.exit(0)
+tp=os.path.join(home,".gemini","antigravity-cli","brain",cid,".system_generated","logs","transcript.jsonl")
+try:
+    with open(tp,"rb") as f:
+        f.seek(0,2); sz=f.tell()
+        f.seek(max(0,sz-{AGY_TRANSCRIPT_TAIL_BYTES}))
+        tail=f.read().decode("utf-8","replace")
+except Exception: sys.exit(0)
+for line in reversed(tail.splitlines()):
+    s=line.strip()
+    if not s.startswith("{{"): continue
+    try: obj=json.loads(s)
+    except Exception: continue
+    if isinstance(obj,dict) and isinstance(obj.get("input_tokens"),(int,float)) and not isinstance(obj.get("input_tokens"),bool):
+        out={{"input_tokens":int(obj["input_tokens"])}}
+        cr=obj.get("cache_read_tokens")
+        if isinstance(cr,(int,float)) and not isinstance(cr,bool): out["cache_read_tokens"]=int(cr)
+        m=obj.get("model")
+        if isinstance(m,str): out["model"]=m
+        print(json.dumps(out)); break"#
+    );
+    format!(
+        "echo '{REMOTE_METRICS_SECTION_AGY_CONTEXT}'; python3 -c '{python_script}' {quoted_cwd} 2>/dev/null || true"
     )
 }
 
 /// Builds a minimal POSIX shell script executed over SSH to read only remote wall-clock epoch and `usage.txt`.
 pub fn build_remote_usage_cache_script() -> String {
-    format!(
+    build_remote_usage_cache_script_with_options(None, false)
+}
+
+/// Builds a single-round-trip POSIX shell script over SSH reading remote epoch, `usage.txt`,
+/// optional throttled `agy usage --json` fallback, and optional `agy` transcript context for `active_cwd`.
+pub fn build_remote_usage_cache_script_with_options(
+    active_cwd: Option<&str>,
+    include_agy_usage_fallback: bool,
+) -> String {
+    let mut script = format!(
         "echo '{REMOTE_METRICS_SECTION_EPOCH}'; date +%s 2>/dev/null; {}",
-        remote_usage_cache_shell_snippet()
-    )
+        remote_usage_cache_shell_snippet(include_agy_usage_fallback)
+    );
+    if let Some(cwd) = active_cwd.map(str::trim).filter(|dir| !dir.is_empty()) {
+        script.push_str("; ");
+        script.push_str(&remote_agy_context_shell_snippet(cwd));
+    }
+    script
 }
 
 /// Parses the `===USAGE===` section from a delimited remote probe payload (`RULE-027`).
@@ -1223,18 +1407,71 @@ fn parse_usage_cache_section(sections: &BTreeMap<&str, String>) -> UsageCacheSta
     }
 }
 
+/// Parses the optional `===AGY_USAGE===` section from a delimited remote probe payload (`RULE-027`).
+fn parse_remote_agy_usage_section(
+    sections: &BTreeMap<&str, String>,
+    epoch_secs: i64,
+) -> (bool, Option<AgentUsageMetrics>) {
+    match sections.get(REMOTE_METRICS_SECTION_AGY_USAGE) {
+        None => (false, None),
+        Some(body) => (true, parse_agy_usage_json(body, epoch_secs)),
+    }
+}
+
+/// Parsed output of a single-round-trip remote Status Bar usage and `agy` context SSH probe.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteUsageProbeResult {
+    /// Parsed `usage.txt` cache state from `===USAGE===`.
+    pub usage_cache: UsageCacheState,
+    /// Remote Host wall-clock Unix epoch seconds from `===EPOCH===` (or local fallback).
+    pub epoch_secs: i64,
+    /// `true` when the remote shell emitted `===AGY_USAGE===` (so the 60 s per-Host throttle records an attempt).
+    pub agy_usage_attempted: bool,
+    /// Parsed `agy usage --json` metrics when `===AGY_USAGE===` contained a valid quota payload.
+    pub agy_usage: Option<AgentUsageMetrics>,
+    /// Parsed direct `agy` session transcript context from `===AGY_CONTEXT===`, when available.
+    pub agy_context: Option<AgySessionContext>,
+}
+
+/// Parsed output of a remote `⌘S` System Monitor probe including optional `===AGY_USAGE===` fallback data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteMetricsProbeResult {
+    /// Complete parsed System Monitor snapshot (with `agent_usage` reflecting `===USAGE===`).
+    pub snapshot: SystemMetricsSnapshot,
+    /// `true` when the remote shell emitted `===AGY_USAGE===` (so the 60 s per-Host throttle records an attempt).
+    pub agy_usage_attempted: bool,
+    /// Parsed `agy usage --json` metrics when `===AGY_USAGE===` contained a valid quota payload.
+    pub agy_usage: Option<AgentUsageMetrics>,
+}
+
 /// Parses the lightweight `build_remote_usage_cache_script` output into `(UsageCacheState, epoch_secs)`.
-pub fn parse_collected_usage_output(
+pub fn parse_collected_usage_output(raw: &str, fallback_epoch_secs: i64) -> (UsageCacheState, i64) {
+    let parsed = parse_collected_usage_and_context_output(raw, fallback_epoch_secs);
+    (parsed.usage_cache, parsed.epoch_secs)
+}
+
+/// Parses `build_remote_usage_cache_script_with_options` output into `RemoteUsageProbeResult`.
+pub fn parse_collected_usage_and_context_output(
     raw: &str,
     fallback_epoch_secs: i64,
-) -> (UsageCacheState, i64) {
+) -> RemoteUsageProbeResult {
     let sections = split_delimited_sections(raw);
     let epoch_secs = sections
         .get(REMOTE_METRICS_SECTION_EPOCH)
         .and_then(|body| body.trim().parse::<i64>().ok())
         .unwrap_or(fallback_epoch_secs);
-    let state = parse_usage_cache_section(&sections);
-    (state, epoch_secs)
+    let usage_cache = parse_usage_cache_section(&sections);
+    let (agy_usage_attempted, agy_usage) = parse_remote_agy_usage_section(&sections, epoch_secs);
+    let agy_context = sections
+        .get(REMOTE_METRICS_SECTION_AGY_CONTEXT)
+        .and_then(|body| parse_agy_transcript_context(body));
+    RemoteUsageProbeResult {
+        usage_cache,
+        epoch_secs,
+        agy_usage_attempted,
+        agy_usage,
+        agy_context,
+    }
 }
 
 /// Builds the batched POSIX shell script executed over SSH to collect all System Monitor metrics in one round trip.
@@ -1243,6 +1480,14 @@ pub fn parse_collected_usage_output(
 /// `SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS` so the first render on a newly selected Host displays
 /// immediate per-core CPU percentages. Falls back to `top -l 1` on Darwin only when Mach ticks are unavailable.
 pub fn build_remote_metrics_collection_script(include_cpu_delta: bool) -> String {
+    build_remote_metrics_collection_script_with_agy(include_cpu_delta, false)
+}
+
+/// Builds the batched System Monitor remote shell script with optional throttled `agy usage --json` fallback.
+pub fn build_remote_metrics_collection_script_with_agy(
+    include_cpu_delta: bool,
+    include_agy_usage_fallback: bool,
+) -> String {
     let sleep_secs = format!(
         "{:.3}",
         SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS as f64 / 1_000.0
@@ -1291,7 +1536,7 @@ n=min(ncpu.value,cnt.value//4) if kr==0 and info else 0; \
         echo '{REMOTE_METRICS_SECTION_PS}'; ps -axo rss=,comm= 2>/dev/null; \
         echo '{REMOTE_METRICS_SECTION_DF}'; df -Pk 2>/dev/null; \
         {usage_snippet}",
-        usage_snippet = remote_usage_cache_shell_snippet()
+        usage_snippet = remote_usage_cache_shell_snippet(include_agy_usage_fallback)
     )
 }
 
@@ -1315,6 +1560,8 @@ fn split_delimited_sections(raw: &str) -> BTreeMap<&str, String> {
             REMOTE_METRICS_SECTION_PS => Some(REMOTE_METRICS_SECTION_PS),
             REMOTE_METRICS_SECTION_DF => Some(REMOTE_METRICS_SECTION_DF),
             REMOTE_METRICS_SECTION_USAGE => Some(REMOTE_METRICS_SECTION_USAGE),
+            REMOTE_METRICS_SECTION_AGY_USAGE => Some(REMOTE_METRICS_SECTION_AGY_USAGE),
+            REMOTE_METRICS_SECTION_AGY_CONTEXT => Some(REMOTE_METRICS_SECTION_AGY_CONTEXT),
             _ => None,
         };
         if let Some(header) = matched_header {
@@ -1338,6 +1585,17 @@ pub fn parse_collected_metrics_output(
     previous_cpu_ticks: Option<&CpuTicksSample>,
     fallback_epoch_secs: i64,
 ) -> Result<SystemMetricsSnapshot, CoreError> {
+    parse_collected_metrics_output_with_agy(host_id, raw, previous_cpu_ticks, fallback_epoch_secs)
+        .map(|probe| probe.snapshot)
+}
+
+/// Parses a complete delimited remote metrics payload along with optional `===AGY_USAGE===` fallback data.
+pub fn parse_collected_metrics_output_with_agy(
+    host_id: HostId,
+    raw: &str,
+    previous_cpu_ticks: Option<&CpuTicksSample>,
+    fallback_epoch_secs: i64,
+) -> Result<RemoteMetricsProbeResult, CoreError> {
     let sections = split_delimited_sections(raw);
     let has_metric_section = [
         REMOTE_METRICS_SECTION_CPU_TICKS_1,
@@ -1416,15 +1674,627 @@ pub fn parse_collected_metrics_output(
     let storage = parse_df_storage(section_str(REMOTE_METRICS_SECTION_DF));
 
     let agent_usage = parse_usage_cache_section(&sections);
+    let (agy_usage_attempted, agy_usage) =
+        parse_remote_agy_usage_section(&sections, collected_at_epoch_secs);
 
-    Ok(SystemMetricsSnapshot {
-        host_id,
-        collected_at_epoch_secs,
-        cpu,
-        memory,
-        top_processes,
-        storage,
-        agent_usage,
-        raw_cpu_ticks,
+    Ok(RemoteMetricsProbeResult {
+        snapshot: SystemMetricsSnapshot {
+            host_id,
+            collected_at_epoch_secs,
+            cpu,
+            memory,
+            top_processes,
+            storage,
+            agent_usage,
+            raw_cpu_ticks,
+        },
+        agy_usage_attempted,
+        agy_usage,
     })
+}
+
+/// Direct context fill, token count, and compact model display label parsed from an `agy` transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgySessionContext {
+    /// Rounded percentage of the model's context window currently filled (`0..=100`).
+    pub context_used_percent: u8,
+    /// Total prompt context tokens (`input_tokens + cache_read_tokens`) from the latest model turn.
+    pub context_tokens: u64,
+    /// Compact human-readable token count (`999`, `82k`, `268k`, `1.2M`).
+    pub formatted_tokens: String,
+    /// Optional formatted model and effort label (for example `"Gemini 4 Neon·high"`).
+    pub model_label: Option<String>,
+}
+
+/// Returns `true` when `year` is a proleptic Gregorian leap year.
+const fn is_gregorian_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Returns the number of calendar days in `(year, month)` for `month` in `1..=12`.
+const fn days_in_gregorian_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_gregorian_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Converts a validated Gregorian `(year, month, day)` date into signed days since `1970-01-01`.
+const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let adjusted_year = if month <= 2 { year - 1 } else { year };
+    let era = if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    } / 400;
+    let yoe = (adjusted_year - era * 400) as u64;
+    let shifted_month = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * shifted_month + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Parses an RFC-3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into Unix epoch seconds.
+pub fn parse_rfc3339_utc_epoch(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: u32 = s.get(11..13)?.parse().ok()?;
+    let minute: u32 = s.get(14..16)?.parse().ok()?;
+    let second: u32 = s.get(17..19)?.parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_gregorian_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+
+    let mut tz_pos = 19usize;
+    if bytes.get(tz_pos) == Some(&b'.') {
+        tz_pos += 1;
+        let frac_start = tz_pos;
+        while tz_pos < bytes.len() && bytes[tz_pos].is_ascii_digit() {
+            tz_pos += 1;
+        }
+        if tz_pos == frac_start {
+            return None;
+        }
+    }
+
+    let tz_offset_secs: i64 = match bytes.get(tz_pos) {
+        Some(b'Z' | b'z') if tz_pos + 1 == bytes.len() => 0,
+        Some(sign @ (b'+' | b'-')) if tz_pos + 6 == bytes.len() && bytes[tz_pos + 3] == b':' => {
+            let off_hours: i64 = s.get(tz_pos + 1..tz_pos + 3)?.parse().ok()?;
+            let off_mins: i64 = s.get(tz_pos + 4..tz_pos + 6)?.parse().ok()?;
+            if !(0..=23).contains(&off_hours) || !(0..=59).contains(&off_mins) {
+                return None;
+            }
+            let magnitude =
+                off_hours * (SECS_PER_HOUR as i64) + off_mins * (SECS_PER_MINUTE as i64);
+            if *sign == b'+' { magnitude } else { -magnitude }
+        }
+        _ => return None,
+    };
+
+    let days = days_from_civil(year, month, day);
+    let day_secs = i64::from(hour) * (SECS_PER_HOUR as i64)
+        + i64::from(minute) * (SECS_PER_MINUTE as i64)
+        + i64::from(second.min(59));
+    days.checked_mul(SECS_PER_DAY as i64)?
+        .checked_add(day_secs)?
+        .checked_sub(tz_offset_secs)
+}
+
+/// Formats a quota reset timestamp relative to `now_epoch_secs` using the 2-largest-units format
+/// from `statusline/README.md` (`6d12h`, `6d`, `3h43m`, `3h`, `12m`, `<1m`, `now`, or `""` when unset/epoch).
+pub fn format_reset_countdown(reset_epoch_secs: Option<i64>, now_epoch_secs: i64) -> String {
+    let Some(reset_epoch) = reset_epoch_secs.filter(|&ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS)
+    else {
+        return String::new();
+    };
+    let remaining = reset_epoch.saturating_sub(now_epoch_secs);
+    if remaining <= 0 {
+        return "now".to_string();
+    }
+    let rem = remaining as u64;
+    if rem < SECS_PER_MINUTE {
+        return "<1m".to_string();
+    }
+    let days = rem / SECS_PER_DAY;
+    let hours = (rem % SECS_PER_DAY) / SECS_PER_HOUR;
+    let minutes = (rem % SECS_PER_HOUR) / SECS_PER_MINUTE;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d{hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if minutes > 0 {
+            format!("{hours}h{minutes}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// Parsed candidate quota group extracted from `agy usage --json`.
+struct ParsedAgyQuotaGroup {
+    /// Remaining fraction (`0.0..=1.0`) for the 5-hour rolling window.
+    five_hour_remaining: f64,
+    /// Optional parsed UTC reset epoch for the 5-hour window.
+    five_hour_reset_epoch: Option<i64>,
+    /// Remaining fraction (`0.0..=1.0`) for the weekly rolling window.
+    seven_day_remaining: f64,
+    /// Optional parsed UTC reset epoch for the weekly window.
+    seven_day_reset_epoch: Option<i64>,
+    /// `true` when at least one bucket carries a real non-epoch reset timestamp (`> 1970-01-02`).
+    has_real_reset: bool,
+}
+
+/// Parses `agy usage --json` stdout into `AgentUsageMetrics` relative to `now_epoch_secs`.
+///
+/// Prefers the active quota group whose buckets carry real non-epoch `reset_time` timestamps and
+/// lowest `remaining_fraction`, falling back to the first valid group when all groups are unused.
+pub fn parse_agy_usage_json(raw_json: &str, now_epoch_secs: i64) -> Option<AgentUsageMetrics> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let root = parse_json(trimmed).ok()?;
+    if let Some(status) = root.get("status").and_then(JsonValue::as_str)
+        && status != "SUCCESS"
+    {
+        return None;
+    }
+    let groups = root
+        .get("command")?
+        .get("data")?
+        .get("groups")?
+        .as_array()?;
+
+    let mut best_group: Option<ParsedAgyQuotaGroup> = None;
+    for group in groups {
+        let Some(buckets) = group.get("buckets").and_then(JsonValue::as_array) else {
+            continue;
+        };
+        let mut five_hour: Option<(f64, Option<i64>)> = None;
+        let mut weekly: Option<(f64, Option<i64>)> = None;
+        for bucket in buckets {
+            let Some(window) = bucket.get("window").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let Some(remaining) = bucket.get("remaining_fraction").and_then(JsonValue::as_f64)
+            else {
+                continue;
+            };
+            let reset_epoch = bucket
+                .get("reset_time")
+                .and_then(JsonValue::as_str)
+                .and_then(parse_rfc3339_utc_epoch);
+            match window {
+                "5h" => five_hour = Some((remaining.clamp(0.0, 1.0), reset_epoch)),
+                "weekly" => weekly = Some((remaining.clamp(0.0, 1.0), reset_epoch)),
+                _ => {}
+            }
+        }
+        let (Some((rem_5h, reset_5h)), Some((rem_7d, reset_7d))) = (five_hour, weekly) else {
+            continue;
+        };
+        let has_real_reset = reset_5h.is_some_and(|ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS)
+            || reset_7d.is_some_and(|ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS);
+        let candidate = ParsedAgyQuotaGroup {
+            five_hour_remaining: rem_5h,
+            five_hour_reset_epoch: reset_5h,
+            seven_day_remaining: rem_7d,
+            seven_day_reset_epoch: reset_7d,
+            has_real_reset,
+        };
+        let should_replace = match &best_group {
+            None => true,
+            Some(current) => {
+                if candidate.has_real_reset != current.has_real_reset {
+                    candidate.has_real_reset
+                } else {
+                    let cand_min = candidate
+                        .five_hour_remaining
+                        .min(candidate.seven_day_remaining);
+                    let curr_min = current.five_hour_remaining.min(current.seven_day_remaining);
+                    cand_min < curr_min
+                        || (cand_min == curr_min
+                            && candidate.seven_day_remaining < current.seven_day_remaining)
+                }
+            }
+        };
+        if should_replace {
+            best_group = Some(candidate);
+        }
+    }
+
+    let selected = best_group?;
+    let five_hour_used = ((1.0 - selected.five_hour_remaining) * 100.0).clamp(0.0, 100.0);
+    let seven_day_used = ((1.0 - selected.seven_day_remaining) * 100.0).clamp(0.0, 100.0);
+    let five_hour_reset = format_reset_countdown(selected.five_hour_reset_epoch, now_epoch_secs);
+    let seven_day_reset = format_reset_countdown(selected.seven_day_reset_epoch, now_epoch_secs);
+    let pace_percent = match selected
+        .seven_day_reset_epoch
+        .filter(|&ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS)
+    {
+        Some(reset_7d_epoch) => {
+            let remaining_secs = reset_7d_epoch.saturating_sub(now_epoch_secs);
+            let elapsed_secs = SECS_PER_WEEK
+                .saturating_sub(remaining_secs)
+                .clamp(0, SECS_PER_WEEK);
+            let expected_used = (elapsed_secs as f64 / SECS_PER_WEEK as f64) * 100.0;
+            (expected_used - seven_day_used).round() as i32
+        }
+        None => 0,
+    };
+
+    Some(AgentUsageMetrics {
+        epoch_secs: now_epoch_secs,
+        five_hour_percent: five_hour_used as f32,
+        five_hour_reset,
+        seven_day_percent: seven_day_used as f32,
+        seven_day_reset,
+        pace_percent,
+    })
+}
+
+/// Returns the model context window size in tokens for an `agy` transcript `model` identifier.
+pub fn agy_context_window_for_model(model: Option<&str>) -> u64 {
+    let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return AGY_CONTEXT_WINDOW_DEFAULT;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("gemini-4-")
+        || lower.starts_with("gemini-pro-")
+        || lower.starts_with("gemini-2.5-")
+        || lower.starts_with("gemini-3-")
+    {
+        return AGY_CONTEXT_WINDOW_DEFAULT;
+    }
+    if lower.starts_with("claude-opus-5-")
+        || lower.starts_with("claude-sonnet-5-")
+        || lower.starts_with("claude-opus-4-5")
+        || lower.starts_with("claude-sonnet-4-5")
+        || lower.starts_with("claude-opus-4.5")
+        || lower.starts_with("claude-sonnet-4.5")
+        || lower.starts_with("claude-opus-4-6")
+        || lower.starts_with("claude-sonnet-4-6")
+    {
+        return AGY_CONTEXT_WINDOW_CLAUDE_1M;
+    }
+    if lower.starts_with("claude-") {
+        return AGY_CONTEXT_WINDOW_CLAUDE_200K;
+    }
+    AGY_CONTEXT_WINDOW_DEFAULT
+}
+
+/// Formats a token count per `statusline/README.md` (`<1000` raw, rounded `k`, 1-decimal `M`).
+pub fn format_compact_tokens(tokens: u64) -> String {
+    if tokens < TOKENS_PER_THOUSAND {
+        format!("{tokens}")
+    } else if tokens >= TOKENS_PROMOTE_TO_MILLION_THRESHOLD {
+        format!("{:.1}M", tokens as f64 / TOKENS_PER_MILLION as f64)
+    } else {
+        let thousands = ((tokens as f64) / TOKENS_PER_THOUSAND as f64).round() as u64;
+        format!("{thousands}k")
+    }
+}
+
+/// Formats an `agy` transcript model identifier into a compact Status Bar label
+/// (for example `"gemini-4-neon-high"` -> `"Gemini 4 Neon·high"`, `"claude-opus-5-5-high"` -> `"Claude Opus 5.5·high"`).
+pub fn format_agy_model_label(raw_model: &str) -> Option<String> {
+    let trimmed = raw_model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = trimmed
+        .split('-')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let effort = if parts.len() >= 2
+        && let Some(&last) = parts.last()
+        && AGY_MODEL_EFFORT_SUFFIXES
+            .iter()
+            .any(|suffix| suffix.eq_ignore_ascii_case(last))
+    {
+        parts.pop().map(str::to_ascii_lowercase)
+    } else {
+        None
+    };
+
+    let mut display_words: Vec<String> = Vec::with_capacity(parts.len());
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let token = parts[idx];
+        let is_short_digits = token.len() <= 2 && token.bytes().all(|b| b.is_ascii_digit());
+        if is_short_digits
+            && let Some(&next) = parts.get(idx + 1)
+            && next.len() <= 2
+            && next.bytes().all(|b| b.is_ascii_digit())
+        {
+            display_words.push(format!("{token}.{next}"));
+            idx += 2;
+            continue;
+        }
+        display_words.push(format_model_word(token));
+        idx += 1;
+    }
+
+    let base = display_words.join(" ");
+    if base.is_empty() {
+        return None;
+    }
+    match effort {
+        Some(level) => Some(format!("{base}\u{00b7}{level}")),
+        None => Some(base),
+    }
+}
+
+/// Title-cases one model token while preserving uppercase acronyms (`GPT`) and numeric versions.
+fn format_model_word(token: &str) -> String {
+    if token.eq_ignore_ascii_case("gpt") {
+        return "GPT".to_string();
+    }
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(token.len());
+    out.push(first.to_ascii_uppercase());
+    for ch in chars {
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+/// Parses the trailing slice of an `agy` `transcript.jsonl` log bottom-up for the latest model turn
+/// carrying numeric `input_tokens` (plus optional `cache_read_tokens` and `model`), safely skipping
+/// empty lines and any truncated partial head line produced by tail-byte reads.
+pub fn parse_agy_transcript_context(tail_jsonl: &str) -> Option<AgySessionContext> {
+    for line in tail_jsonl.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = parse_json(trimmed) else {
+            continue;
+        };
+        let Some(input_tokens) = value.get("input_tokens").and_then(JsonValue::as_u64) else {
+            continue;
+        };
+        let cache_read_tokens = value
+            .get("cache_read_tokens")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let context_tokens = input_tokens.saturating_add(cache_read_tokens);
+        let model = value.get("model").and_then(JsonValue::as_str);
+        let window = agy_context_window_for_model(model);
+        let context_used_percent = ((context_tokens as f64 / window as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        return Some(AgySessionContext {
+            context_used_percent,
+            context_tokens,
+            formatted_tokens: format_compact_tokens(context_tokens),
+            model_label: model.and_then(format_agy_model_label),
+        });
+    }
+    None
+}
+
+/// Normalizes a POSIX workspace path by trimming trailing slashes while preserving root `"/"`.
+fn normalize_workspace_path_key(path: &str) -> &str {
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed.is_empty() && path.trim().starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+/// Returns `true` when `conversation_id` is a safe single path segment (ASCII alphanumeric, `-`, `_`).
+fn is_safe_agy_conversation_id(conversation_id: &str) -> bool {
+    !conversation_id.is_empty()
+        && conversation_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Resolves the `agy` conversation UUID for `cwd` from `last_conversations.json`, matching raw paths,
+/// normalized paths without trailing slashes, `canonical_cwd`, and canonicalized index keys (`PROG-038`).
+pub fn resolve_agy_conversation_id_from_map<F>(
+    index_json: &str,
+    cwd: &str,
+    canonical_cwd: Option<&str>,
+    canonicalize: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let normalized_cwd = normalize_workspace_path_key(cwd);
+    if normalized_cwd.is_empty() {
+        return None;
+    }
+    let normalized_canon = canonical_cwd.map(normalize_workspace_path_key);
+    let parsed = parse_json(index_json.trim()).ok()?;
+    let map = parsed.as_object()?;
+
+    for candidate_key in [Some(cwd.trim()), Some(normalized_cwd), normalized_canon]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(cid) = map.get(candidate_key).and_then(JsonValue::as_str)
+            && is_safe_agy_conversation_id(cid)
+        {
+            return Some(cid.to_string());
+        }
+    }
+
+    for (key, value) in map {
+        let Some(cid) = value.as_str().filter(|id| is_safe_agy_conversation_id(id)) else {
+            continue;
+        };
+        let norm_key = normalize_workspace_path_key(key);
+        if norm_key == normalized_cwd || normalized_canon == Some(norm_key) {
+            return Some(cid.to_string());
+        }
+        if let Some(target_canon) = normalized_canon
+            && let Some(key_canon) = canonicalize(key)
+            && normalize_workspace_path_key(&key_canon) == target_canon
+        {
+            return Some(cid.to_string());
+        }
+    }
+    None
+}
+
+/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of the active `agy` conversation transcript under `home_dir`
+/// for `cwd`, resolving symlink aliases via `fs::canonicalize`.
+pub fn load_agy_session_context_from_home(home_dir: &Path, cwd: &str) -> Option<AgySessionContext> {
+    let trimmed_cwd = cwd.trim();
+    if trimmed_cwd.is_empty() {
+        return None;
+    }
+    let index_path = home_dir.join(AGY_LAST_CONVERSATIONS_RELATIVE_PATH);
+    let index_json = fs::read_to_string(index_path).ok()?;
+    let canonical_cwd = fs::canonicalize(trimmed_cwd)
+        .ok()
+        .and_then(|path| path.to_str().map(ToString::to_string));
+    let conversation_id = resolve_agy_conversation_id_from_map(
+        &index_json,
+        trimmed_cwd,
+        canonical_cwd.as_deref(),
+        |key| {
+            fs::canonicalize(key)
+                .ok()
+                .and_then(|path| path.to_str().map(ToString::to_string))
+        },
+    )?;
+
+    let transcript_path = home_dir
+        .join(AGY_BRAIN_RELATIVE_PATH)
+        .join(&conversation_id)
+        .join(AGY_TRANSCRIPT_LOG_RELATIVE_PATH);
+    let mut file = File::open(transcript_path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let tail_start = file_len.saturating_sub(AGY_TRANSCRIPT_TAIL_BYTES as u64);
+    file.seek(SeekFrom::Start(tail_start)).ok()?;
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(file_len.saturating_sub(tail_start))
+            .unwrap_or(AGY_TRANSCRIPT_TAIL_BYTES)
+            .min(AGY_TRANSCRIPT_TAIL_BYTES),
+    );
+    file.take(AGY_TRANSCRIPT_TAIL_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let tail_text = String::from_utf8_lossy(&bytes);
+    parse_agy_transcript_context(&tail_text)
+}
+
+/// Per-Host in-memory throttle state ensuring `agy usage --json` runs at most once every
+/// `AGY_USAGE_POLL_COOLDOWN_SECS` (60 s) per Host while deduplicating overlapping polls.
+#[derive(Debug, Clone, Default)]
+struct CachedAgyUsageEntry {
+    /// Local wall-clock epoch seconds when `agy usage --json` was last attempted on this Host.
+    last_attempt_epoch_secs: Option<i64>,
+    /// Most recently parsed `AgentUsageMetrics` from `agy usage --json` on this Host.
+    metrics: Option<AgentUsageMetrics>,
+    /// `true` while a background thread is actively running an `agy usage --json` probe for this Host.
+    in_flight: bool,
+}
+
+/// Pure per-Host throttle and cache state machine for `agy usage --json` fallback polls (`PROG-038`).
+#[derive(Debug, Clone, Default)]
+pub struct AgyUsageThrottleCache {
+    /// Cached cooldown and quota rows keyed by registered `HostId`.
+    by_host: BTreeMap<HostId, CachedAgyUsageEntry>,
+}
+
+impl AgyUsageThrottleCache {
+    /// Attempts to claim the per-Host 60 s `agy usage --json` probe slot at `now_epoch_secs`.
+    ///
+    /// Returns `true` when no probe is currently in-flight and at least `AGY_USAGE_POLL_COOLDOWN_SECS`
+    /// have elapsed since the previous attempt on `host_id`.
+    pub fn try_begin_probe(&mut self, host_id: &HostId, now_epoch_secs: i64) -> bool {
+        let entry = self.by_host.entry(host_id.clone()).or_default();
+        if entry.in_flight {
+            return false;
+        }
+        if let Some(last) = entry.last_attempt_epoch_secs
+            && now_epoch_secs.saturating_sub(last) < AGY_USAGE_POLL_COOLDOWN_SECS
+        {
+            return false;
+        }
+        entry.in_flight = true;
+        true
+    }
+
+    /// Completes an in-flight probe slot on `host_id`.
+    ///
+    /// Records `last_attempt_epoch_secs = Some(now_epoch_secs)` only when `agy_attempted` is `true`
+    /// so a fresh `usage.txt` read never consumes the 60 s fallback cooldown.
+    pub fn finish_probe(
+        &mut self,
+        host_id: &HostId,
+        agy_attempted: bool,
+        metrics: Option<AgentUsageMetrics>,
+        now_epoch_secs: i64,
+    ) {
+        let entry = self.by_host.entry(host_id.clone()).or_default();
+        entry.in_flight = false;
+        if agy_attempted {
+            entry.last_attempt_epoch_secs = Some(now_epoch_secs);
+            if let Some(parsed) = metrics {
+                entry.metrics = Some(parsed);
+            }
+        }
+    }
+
+    /// Releases an in-flight probe slot without recording a cooldown attempt (used on early exit or SSH error).
+    pub fn cancel_probe(&mut self, host_id: &HostId) {
+        if let Some(entry) = self.by_host.get_mut(host_id) {
+            entry.in_flight = false;
+        }
+    }
+
+    /// Returns the most recently cached `AgentUsageMetrics` obtained from `agy usage --json` for `host_id`.
+    pub fn cached_metrics(&self, host_id: &HostId) -> Option<&AgentUsageMetrics> {
+        self.by_host
+            .get(host_id)
+            .and_then(|entry| entry.metrics.as_ref())
+    }
 }

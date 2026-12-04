@@ -798,3 +798,626 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
 
     Ok(())
 }
+
+#[test]
+fn parses_agy_usage_json_with_epoch_filtering_countdowns_pace_and_malformed_inputs() -> TestResult {
+    use owo_mux_core::{
+        format_reset_countdown, parse_agy_usage_json, parse_rfc3339_utc_epoch,
+    };
+
+    assert_eq!(parse_rfc3339_utc_epoch("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(
+        parse_rfc3339_utc_epoch("2026-12-04T06:50:01Z"),
+        Some(1_796_367_001)
+    );
+    assert_eq!(
+        parse_rfc3339_utc_epoch("2026-12-10T15:50:01.425Z"),
+        Some(1_796_917_801)
+    );
+    assert_eq!(
+        parse_rfc3339_utc_epoch("2024-02-29T12:00:00Z"),
+        Some(1_709_208_000)
+    );
+    assert_eq!(parse_rfc3339_utc_epoch("2025-02-29T12:00:00Z"), None);
+    assert_eq!(parse_rfc3339_utc_epoch("not-a-timestamp"), None);
+
+    let now_epoch = 1_796_353_621;
+    assert_eq!(format_reset_countdown(None, now_epoch), "");
+    assert_eq!(format_reset_countdown(Some(0), now_epoch), "");
+    assert_eq!(format_reset_countdown(Some(86_400), now_epoch), "");
+    assert_eq!(format_reset_countdown(Some(now_epoch), now_epoch), "now");
+    assert_eq!(format_reset_countdown(Some(now_epoch - 5), now_epoch), "now");
+    assert_eq!(
+        format_reset_countdown(Some(now_epoch + 59), now_epoch),
+        "<1m"
+    );
+    assert_eq!(
+        format_reset_countdown(Some(now_epoch + 720), now_epoch),
+        "12m"
+    );
+    assert_eq!(
+        format_reset_countdown(Some(now_epoch + 10_800), now_epoch),
+        "3h"
+    );
+    assert_eq!(
+        format_reset_countdown(Some(now_epoch + 13_380), now_epoch),
+        "3h43m"
+    );
+    assert_eq!(
+        format_reset_countdown(Some(now_epoch + 518_400), now_epoch),
+        "6d"
+    );
+    assert_eq!(
+        format_reset_countdown(Some(now_epoch + 564_180), now_epoch),
+        "6d12h"
+    );
+
+    let live_payload = r#"{
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                            {"id": "3p-5h", "window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}
+                        ]
+                    },
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.50935477, "reset_time": "2026-12-10T15:50:01Z"},
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.67558014, "reset_time": "2026-12-04T06:50:01Z"}
+                        ]
+                    }
+                ]
+            }
+        }
+    }"#;
+    let parsed = parse_agy_usage_json(live_payload, now_epoch).ok_or("expected agy usage")?;
+    assert_eq!(parsed.epoch_secs, now_epoch);
+    assert!((parsed.five_hour_percent - 32.442).abs() < 0.05);
+    assert_eq!(parsed.five_hour_reset, "3h43m");
+    assert!((parsed.seven_day_percent - 49.065).abs() < 0.05);
+    assert_eq!(parsed.seven_day_reset, "6d12h");
+    assert_eq!(parsed.pace_percent, -42);
+
+    let all_unused = r#"{
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}
+                        ]
+                    }
+                ]
+            }
+        }
+    }"#;
+    let unused = parse_agy_usage_json(all_unused, now_epoch).ok_or("expected unused fallback")?;
+    assert_eq!(unused.five_hour_percent, 0.0);
+    assert_eq!(unused.seven_day_percent, 0.0);
+    assert_eq!(unused.five_hour_reset, "");
+    assert_eq!(unused.seven_day_reset, "");
+    assert_eq!(unused.pace_percent, 0);
+
+    let error_status = r#"{"status":"ERROR","command":{"name":"usage","data":{"groups":[]}}}"#;
+    assert!(parse_agy_usage_json(error_status, now_epoch).is_none());
+    assert!(parse_agy_usage_json("{not json", now_epoch).is_none());
+    assert!(parse_agy_usage_json("", now_epoch).is_none());
+    Ok(())
+}
+
+#[test]
+fn parses_agy_transcript_context_with_truncated_head_model_windows_tokens_and_labels() -> TestResult {
+    use owo_mux_core::{
+        AgySessionContext, agy_context_window_for_model, format_agy_model_label,
+        format_compact_tokens, parse_agy_transcript_context,
+    };
+
+    assert_eq!(format_compact_tokens(0), "0");
+    assert_eq!(format_compact_tokens(999), "999");
+    assert_eq!(format_compact_tokens(1_000), "1k");
+    assert_eq!(format_compact_tokens(82_297), "82k");
+    assert_eq!(format_compact_tokens(268_400), "268k");
+    assert_eq!(format_compact_tokens(999_499), "999k");
+    assert_eq!(format_compact_tokens(999_500), "1.0M");
+    assert_eq!(format_compact_tokens(1_240_000), "1.2M");
+
+    assert_eq!(
+        format_agy_model_label("gemini-4-neon-high").as_deref(),
+        Some("Gemini 4 Neon·high")
+    );
+    assert_eq!(
+        format_agy_model_label("claude-opus-5-5-high").as_deref(),
+        Some("Claude Opus 5.5·high")
+    );
+    assert_eq!(
+        format_agy_model_label("claude-sonnet-4-5-medium").as_deref(),
+        Some("Claude Sonnet 4.5·medium")
+    );
+    assert_eq!(
+        format_agy_model_label("gemini-2.5-pro").as_deref(),
+        Some("Gemini 2.5 Pro")
+    );
+    assert_eq!(format_agy_model_label("   "), None);
+
+    assert_eq!(
+        agy_context_window_for_model(Some("gemini-4-neon-high")),
+        1_048_576
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("gemini-3-pro")),
+        1_048_576
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-opus-5-5-high")),
+        1_000_000
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-sonnet-4-5-medium")),
+        1_000_000
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-3-7-sonnet")),
+        200_000
+    );
+    assert_eq!(agy_context_window_for_model(None), 1_048_576);
+
+    let truncated_jsonl = "\
+partial-truncated-head-bytes\":\"ignored\"}\n\
+{\"step_index\":10,\"model\":\"gemini-4-neon-high\",\"input_tokens\":5000,\"cache_read_tokens\":64000}\n\
+{\"step_index\":11,\"source\":\"USER\",\"content\":\"next prompt\"}\n\
+{\"step_index\":12,\"model\":\"gemini-4-neon-high\",\"input_tokens\":7659,\"cache_read_tokens\":74638,\"output_tokens\":1216}\n\
+{\"step_index\":13,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"content\":\"tool output\"}\n";
+
+    let parsed = parse_agy_transcript_context(truncated_jsonl).ok_or("expected parsed context")?;
+    assert_eq!(
+        parsed,
+        AgySessionContext {
+            context_used_percent: 8,
+            context_tokens: 82_297,
+            formatted_tokens: "82k".into(),
+            model_label: Some("Gemini 4 Neon·high".into()),
+        }
+    );
+
+    let claude_old =
+        r#"{"model":"claude-3-5-sonnet","input_tokens":10000,"cache_read_tokens":90000}"#;
+    let parsed_old = parse_agy_transcript_context(claude_old).ok_or("expected claude 200k")?;
+    assert_eq!(parsed_old.context_used_percent, 50);
+    assert_eq!(parsed_old.formatted_tokens, "100k");
+
+    let claude_1m =
+        r#"{"model":"claude-opus-5-5-high","input_tokens":50000,"cache_read_tokens":310000}"#;
+    let parsed_1m = parse_agy_transcript_context(claude_1m).ok_or("expected claude 1m")?;
+    assert_eq!(parsed_1m.context_used_percent, 36);
+    assert_eq!(
+        parsed_1m.model_label.as_deref(),
+        Some("Claude Opus 5.5·high")
+    );
+
+    assert!(parse_agy_transcript_context("{\"type\":\"GENERIC\"}\n").is_none());
+    assert!(parse_agy_transcript_context("").is_none());
+    Ok(())
+}
+
+#[test]
+fn resolves_agy_conversation_id_and_loads_tail_from_home_with_symlink_matching() -> TestResult {
+    use owo_mux_core::{
+        AGY_TRANSCRIPT_TAIL_BYTES, load_agy_session_context_from_home,
+        resolve_agy_conversation_id_from_map,
+    };
+
+    let map_json = r#"{
+        "/Users/tester/Documents/Workspace/project-alpha": "11111111-2222-3333-4444-555555555555",
+        "/tmp/bad": "../escape"
+    }"#;
+    let matched = resolve_agy_conversation_id_from_map(
+        map_json,
+        "/Volumes/Disk/Workspace/project-alpha/",
+        Some("/Volumes/Disk/Workspace/project-alpha"),
+        |key| {
+            if key == "/Users/tester/Documents/Workspace/project-alpha" {
+                Some("/Volumes/Disk/Workspace/project-alpha".into())
+            } else {
+                None
+            }
+        },
+    );
+    assert_eq!(
+        matched.as_deref(),
+        Some("11111111-2222-3333-4444-555555555555")
+    );
+    assert_eq!(
+        resolve_agy_conversation_id_from_map(map_json, "/tmp/bad", None, |_| None),
+        None
+    );
+
+    let root = std::env::temp_dir().join(format!("owo-mux-agy-ctx-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let real_workspace = root.join("real-disk/project-alpha");
+    let alias_parent = root.join("alias-parent");
+    let alias_workspace = alias_parent.join("project-alpha");
+    let cid = "aaaa1111-bbbb-2222-cccc-3333dddd4444";
+    let cache_dir = root.join(".gemini/antigravity-cli/cache");
+    let logs_dir = root.join(format!(
+        ".gemini/antigravity-cli/brain/{cid}/.system_generated/logs"
+    ));
+    fs::create_dir_all(&real_workspace)?;
+    fs::create_dir_all(&alias_parent)?;
+    fs::create_dir_all(&cache_dir)?;
+    fs::create_dir_all(&logs_dir)?;
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_workspace, &alias_workspace)?;
+    #[cfg(not(unix))]
+    fs::create_dir_all(&alias_workspace)?;
+
+    let mut map = BTreeMap::new();
+    map.insert(
+        alias_workspace.to_string_lossy().into_owned(),
+        JsonValue::String(cid.into()),
+    );
+    fs::write(
+        cache_dir.join("last_conversations.json"),
+        JsonValue::Object(map).to_json_string(),
+    )?;
+
+    let mut big_transcript = String::with_capacity(AGY_TRANSCRIPT_TAIL_BYTES + 4_096);
+    let filler_line = "{\"type\":\"GENERIC\",\"content\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}\n";
+    while big_transcript.len() < AGY_TRANSCRIPT_TAIL_BYTES + 1_024 {
+        big_transcript.push_str(filler_line);
+    }
+    big_transcript.push_str(
+        "{\"model\":\"gemini-4-neon-high\",\"input_tokens\":18000,\"cache_read_tokens\":360000}\n",
+    );
+    fs::write(logs_dir.join("transcript.jsonl"), big_transcript)?;
+
+    let loaded = load_agy_session_context_from_home(&root, &real_workspace.to_string_lossy())
+        .ok_or("expected agy context via canonical symlink match")?;
+    assert_eq!(loaded.context_used_percent, 36);
+    assert_eq!(loaded.context_tokens, 378_000);
+    assert_eq!(loaded.formatted_tokens, "378k");
+    assert_eq!(loaded.model_label.as_deref(), Some("Gemini 4 Neon·high"));
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn throttles_agy_usage_fallback_per_host_at_60s_boundaries_and_deduplicates_in_flight() -> TestResult
+{
+    use owo_mux_core::{AGY_USAGE_POLL_COOLDOWN_SECS, AgyUsageThrottleCache};
+
+    assert_eq!(AGY_USAGE_POLL_COOLDOWN_SECS, 60);
+
+    let mut cache = AgyUsageThrottleCache::default();
+    let host_a = HostId::new("local");
+    let host_b = HostId::new("devbox");
+
+    assert!(cache.try_begin_probe(&host_a, 1_000));
+    assert!(!cache.try_begin_probe(&host_a, 1_000));
+    assert!(cache.try_begin_probe(&host_b, 1_000));
+
+    let sample_a = AgentUsageMetrics {
+        epoch_secs: 1_000,
+        five_hour_percent: 32.0,
+        five_hour_reset: "3h43m".into(),
+        seven_day_percent: 49.0,
+        seven_day_reset: "6d12h".into(),
+        pace_percent: -42,
+    };
+    cache.finish_probe(&host_a, true, Some(sample_a.clone()), 1_000);
+    cache.finish_probe(&host_b, false, None, 1_000);
+
+    assert!(!cache.try_begin_probe(&host_a, 1_059));
+    assert_eq!(cache.cached_metrics(&host_a), Some(&sample_a));
+    assert!(cache.try_begin_probe(&host_b, 1_001));
+    cache.cancel_probe(&host_b);
+
+    assert!(cache.try_begin_probe(&host_a, 1_060));
+    cache.finish_probe(&host_a, true, None, 1_060);
+    assert_eq!(cache.cached_metrics(&host_a), Some(&sample_a));
+    assert!(!cache.try_begin_probe(&host_a, 1_119));
+    assert!(cache.try_begin_probe(&host_a, 1_120));
+    cache.cancel_probe(&host_a);
+    Ok(())
+}
+
+#[test]
+fn builds_and_parses_remote_agy_usage_and_context_probes_with_safe_shell_quoting() -> TestResult {
+    use owo_mux_core::{
+        build_remote_metrics_collection_script_with_agy,
+        build_remote_usage_cache_script_with_options, parse_collected_metrics_output_with_agy,
+        parse_collected_usage_and_context_output, shell_single_quote,
+    };
+
+    let tricky_cwd = "/Volumes/Data/user's $(touch /pwned) `id` repo";
+    let script = build_remote_usage_cache_script_with_options(Some(tricky_cwd), true);
+    assert!(script.contains("===EPOCH==="));
+    assert!(script.contains("===USAGE==="));
+    assert!(script.contains("===AGY_USAGE==="));
+    assert!(script.contains("===AGY_CONTEXT==="));
+    assert!(script.contains("$HOME/.local/bin/agy"));
+    assert!(script.contains("$HOME/.gemini/antigravity-cli/bin/agy"));
+    assert!(script.contains("/opt/homebrew/bin/agy"));
+    assert!(script.contains("/usr/local/bin/agy"));
+    assert!(script.contains(&shell_single_quote(tricky_cwd)));
+    assert!(!script.contains("vm_stat"));
+
+    let throttled_script = build_remote_usage_cache_script_with_options(None, false);
+    assert!(!throttled_script.contains("===AGY_USAGE==="));
+    assert!(!throttled_script.contains("===AGY_CONTEXT==="));
+
+    let metrics_script = build_remote_metrics_collection_script_with_agy(false, true);
+    assert!(metrics_script.contains("===AGY_USAGE==="));
+    let metrics_script_throttled = build_remote_metrics_collection_script_with_agy(false, false);
+    assert!(!metrics_script_throttled.contains("===AGY_USAGE==="));
+
+    let combined_payload = "\
+===EPOCH===
+1796353621
+===USAGE===
+__OWO_MUX_USAGE_MISSING__
+===AGY_USAGE===
+{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"window\":\"weekly\",\"remaining_fraction\":0.50935477,\"reset_time\":\"2026-12-10T15:50:01Z\"},{\"window\":\"5h\",\"remaining_fraction\":0.67558014,\"reset_time\":\"2026-12-04T06:50:01Z\"}]}]}}}
+===AGY_CONTEXT===
+{\"model\":\"gemini-4-neon-high\",\"input_tokens\":7659,\"cache_read_tokens\":74638}
+";
+    let parsed = parse_collected_usage_and_context_output(combined_payload, 100);
+    assert_eq!(parsed.epoch_secs, 1_796_353_621);
+    assert_eq!(parsed.usage_cache, UsageCacheState::Missing);
+    assert!(parsed.agy_usage_attempted);
+    let agy_usage = parsed.agy_usage.ok_or("expected parsed remote agy usage")?;
+    assert_eq!(agy_usage.five_hour_reset, "3h43m");
+    assert_eq!(agy_usage.seven_day_reset, "6d12h");
+    assert_eq!(agy_usage.pace_percent, -42);
+    let agy_ctx = parsed
+        .agy_context
+        .ok_or("expected parsed remote agy context")?;
+    assert_eq!(agy_ctx.context_used_percent, 8);
+    assert_eq!(agy_ctx.formatted_tokens, "82k");
+    assert_eq!(agy_ctx.model_label.as_deref(), Some("Gemini 4 Neon·high"));
+
+    let metrics_payload = "\
+===EPOCH===
+1796353621
+===OS===
+Darwin
+===MEMSIZE===
+8589934592
+===VM_STAT===
+Pages active: 1000.
+===USAGE===
+__OWO_MUX_USAGE_MISSING__
+===AGY_USAGE===
+{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"window\":\"weekly\",\"remaining_fraction\":0.50935477,\"reset_time\":\"2026-12-10T15:50:01Z\"},{\"window\":\"5h\",\"remaining_fraction\":0.67558014,\"reset_time\":\"2026-12-04T06:50:01Z\"}]}]}}}
+";
+    let metrics_probe =
+        parse_collected_metrics_output_with_agy(HostId::new("devbox"), metrics_payload, None, 0)?;
+    assert!(metrics_probe.agy_usage_attempted);
+    assert!(metrics_probe.agy_usage.is_some());
+    assert_eq!(metrics_probe.snapshot.agent_usage, UsageCacheState::Missing);
+    Ok(())
+}
+
+#[test]
+fn projects_status_bar_with_agy_context_tokens_and_model_label_while_preserving_footer_priority()
+-> TestResult {
+    use owo_mux_core::{
+        AgySessionContext, SessionTelemetry, StatusBarInput, StatusBarSegmentKind,
+        StatusBarSettings, StatusBarTone, project_status_bar_with_context,
+    };
+
+    let fresh_usage = UsageCacheState::Available(AgentUsageMetrics {
+        epoch_secs: 1_000,
+        five_hour_percent: 32.0,
+        five_hour_reset: "3h43m".into(),
+        seven_day_percent: 49.0,
+        seven_day_reset: "6d12h".into(),
+        pace_percent: -42,
+    });
+    let agy_ctx = AgySessionContext {
+        context_used_percent: 8,
+        context_tokens: 82_297,
+        formatted_tokens: "82k".into(),
+        model_label: Some("Gemini 4 Neon·high".into()),
+    };
+
+    let with_agy = project_status_bar_with_context(
+        &StatusBarInput {
+            settings: StatusBarSettings::default(),
+            telemetry: SessionTelemetry {
+                context_used_percent: Some(8),
+                active_subagents: None,
+            },
+            usage: &fresh_usage,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: true,
+            active_host_label: Some("Local"),
+        },
+        Some(&agy_ctx),
+    )
+    .ok_or("expected status bar view with agy context")?;
+    assert_eq!(
+        with_agy.plain_text(),
+        "Gemini 4 Neon·high · ctx 8% 82k · 5h 32% (3h) · 7d 49% (6d) · pace -42% · ☕ On"
+    );
+    assert_eq!(with_agy.segments[0].kind, StatusBarSegmentKind::Model);
+    assert_eq!(with_agy.segments[0].tone, StatusBarTone::Neutral);
+    assert_eq!(
+        with_agy.segments[1].kind,
+        StatusBarSegmentKind::ContextWindow
+    );
+    assert_eq!(with_agy.segments[1].suffix.as_deref(), Some("82k"));
+
+    let fallback_when_telemetry_none = project_status_bar_with_context(
+        &StatusBarInput {
+            settings: StatusBarSettings::default(),
+            telemetry: SessionTelemetry::default(),
+            usage: &fresh_usage,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+        },
+        Some(&agy_ctx),
+    )
+    .ok_or("expected fallback view")?;
+    assert_eq!(
+        fallback_when_telemetry_none.plain_text(),
+        "Gemini 4 Neon·high · ctx 8% 82k · 5h 32% (3h) · 7d 49% (6d) · pace -42% · ☕ Off"
+    );
+
+    let mismatched_footer_wins = project_status_bar_with_context(
+        &StatusBarInput {
+            settings: StatusBarSettings::default(),
+            telemetry: SessionTelemetry {
+                context_used_percent: Some(42),
+                active_subagents: None,
+            },
+            usage: &fresh_usage,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: true,
+            active_host_label: None,
+        },
+        Some(&agy_ctx),
+    )
+    .ok_or("expected footer priority view")?;
+    assert_eq!(mismatched_footer_wins.segments[1].value, "42%");
+    assert_eq!(mismatched_footer_wins.segments[1].suffix, None);
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn executes_remote_usage_and_context_shell_script_end_to_end_across_missing_fresh_and_stale_cache()
+-> TestResult {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    use owo_mux_core::{
+        build_remote_usage_cache_script_with_options, current_epoch_ms,
+        parse_collected_usage_and_context_output,
+    };
+
+    let root =
+        std::env::temp_dir().join(format!("owo-mux-remote-sh-probe-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let fake_home = root.join("home");
+    let local_bin = fake_home.join(".local/bin");
+    let real_repo = root.join("real-disk/user's repo");
+    let alias_parent = root.join("alias-parent");
+    let alias_repo = alias_parent.join("user's repo");
+    let cid = "cccc1111-dddd-2222-eeee-3333ffff4444";
+    let cache_dir = fake_home.join(".gemini/antigravity-cli/cache");
+    let logs_dir = fake_home.join(format!(
+        ".gemini/antigravity-cli/brain/{cid}/.system_generated/logs"
+    ));
+    let agy_invoked_marker = root.join("agy-invoked.txt");
+
+    fs::create_dir_all(&local_bin)?;
+    fs::create_dir_all(&real_repo)?;
+    fs::create_dir_all(&alias_parent)?;
+    fs::create_dir_all(&cache_dir)?;
+    fs::create_dir_all(&logs_dir)?;
+    symlink(&real_repo, &alias_repo)?;
+
+    let fake_agy = local_bin.join("agy");
+    let fake_agy_script = format!(
+        "#!/bin/sh\necho invoked >> '{}'\nprintf '%s\\n' '{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[{{\"name\":\"Gemini Models\",\"buckets\":[{{\"window\":\"weekly\",\"remaining_fraction\":0.5,\"reset_time\":\"2099-01-08T00:00:00Z\"}},{{\"window\":\"5h\",\"remaining_fraction\":0.75,\"reset_time\":\"2099-01-01T05:00:00Z\"}}]}}]}}}}}}'\n",
+        agy_invoked_marker.to_string_lossy()
+    );
+    fs::write(&fake_agy, fake_agy_script)?;
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755))?;
+
+    let mut conv_map = BTreeMap::new();
+    conv_map.insert(
+        alias_repo.to_string_lossy().into_owned(),
+        JsonValue::String(cid.into()),
+    );
+    fs::write(
+        cache_dir.join("last_conversations.json"),
+        JsonValue::Object(conv_map).to_json_string(),
+    )?;
+    fs::write(
+        logs_dir.join("transcript.jsonl"),
+        "{\"model\":\"gemini-4-neon-high\",\"input_tokens\":7659,\"cache_read_tokens\":74638}\n",
+    )?;
+
+    let script = build_remote_usage_cache_script_with_options(
+        Some(&real_repo.to_string_lossy()),
+        true,
+    );
+    let run_probe = || -> Result<String, Box<dyn std::error::Error>> {
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .env("HOME", &fake_home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()?;
+        assert!(output.status.success(), "sh probe failed: {:?}", output);
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+
+    let stdout_missing = run_probe()?;
+    let parsed_missing = parse_collected_usage_and_context_output(&stdout_missing, 0);
+    assert_eq!(parsed_missing.usage_cache, UsageCacheState::Missing);
+    assert!(parsed_missing.agy_usage_attempted);
+    let agy_usage = parsed_missing
+        .agy_usage
+        .ok_or("expected agy usage when cache missing")?;
+    assert!((agy_usage.five_hour_percent - 25.0).abs() < 0.05);
+    assert!((agy_usage.seven_day_percent - 50.0).abs() < 0.05);
+    let agy_ctx = parsed_missing
+        .agy_context
+        .ok_or("expected agy context via remote python3 probe")?;
+    assert_eq!(agy_ctx.context_used_percent, 8);
+    assert_eq!(agy_ctx.formatted_tokens, "82k");
+    assert_eq!(agy_ctx.model_label.as_deref(), Some("Gemini 4 Neon·high"));
+    assert!(agy_invoked_marker.exists());
+
+    fs::remove_file(&agy_invoked_marker)?;
+    let usage_file = fake_home.join("context/cache/usage.txt");
+    if let Some(parent) = usage_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let now_secs = (current_epoch_ms() / 1_000) as i64;
+    fs::write(
+        &usage_file,
+        format!("{}\t12\t4h10m\t7\t6d2h\t5\n", now_secs - 10),
+    )?;
+    let stdout_fresh = run_probe()?;
+    let parsed_fresh = parse_collected_usage_and_context_output(&stdout_fresh, 0);
+    assert!(!parsed_fresh.agy_usage_attempted);
+    assert!(!agy_invoked_marker.exists());
+    assert!(matches!(
+        parsed_fresh.usage_cache,
+        UsageCacheState::Available(AgentUsageMetrics {
+            pace_percent: 5,
+            ..
+        })
+    ));
+    assert!(parsed_fresh.agy_context.is_some());
+
+    fs::write(
+        &usage_file,
+        format!("{}\t12\t4h10m\t7\t6d2h\t5\n", now_secs - 400),
+    )?;
+    let stdout_stale = run_probe()?;
+    let parsed_stale = parse_collected_usage_and_context_output(&stdout_stale, 0);
+    assert!(parsed_stale.agy_usage_attempted);
+    assert!(parsed_stale.agy_usage.is_some());
+    assert!(agy_invoked_marker.exists());
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}

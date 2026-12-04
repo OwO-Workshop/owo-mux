@@ -114,6 +114,7 @@ where
     agent_enter_grace_until_ms: HashMap<SessionId, u64>,
     osc_telemetry: HashMap<SessionId, SessionTelemetry>,
     footer_telemetry: HashMap<SessionId, SessionTelemetry>,
+    fallback_context_percent: HashMap<SessionId, u8>,
     extra_telemetry_keywords: Vec<String>,
     telemetry_dirty_sessions: HashSet<SessionId>,
     artifact_scanners: HashMap<SessionId, ArtifactStreamScanner>,
@@ -165,6 +166,7 @@ where
             agent_enter_grace_until_ms: HashMap::new(),
             osc_telemetry: HashMap::new(),
             footer_telemetry: HashMap::new(),
+            fallback_context_percent: HashMap::new(),
             extra_telemetry_keywords: Vec::new(),
             telemetry_dirty_sessions: HashSet::new(),
             artifact_scanners: HashMap::new(),
@@ -385,6 +387,7 @@ where
         self.agent_enter_grace_until_ms.remove(&session_id);
         self.osc_telemetry.remove(&session_id);
         self.footer_telemetry.remove(&session_id);
+        self.fallback_context_percent.remove(&session_id);
         self.telemetry_dirty_sessions.remove(&session_id);
         self.artifact_scanners.remove(&session_id);
         self.discovered_artifacts.remove(&session_id);
@@ -2163,7 +2166,49 @@ where
         Ok(true)
     }
 
-    /// Computes effective telemetry for `session_id` with per-field Layer 1 OSC 7501 precedence over Layer 2 footer parsing.
+    /// Returns `true` when `session_id` currently has Layer 1 OSC 7501 or Layer 2 terminal footer context %.
+    pub fn has_primary_context_telemetry(&self, session_id: SessionId) -> bool {
+        self.osc_telemetry
+            .get(&session_id)
+            .and_then(|telemetry| telemetry.context_used_percent)
+            .is_some()
+            || self
+                .footer_telemetry
+                .get(&session_id)
+                .and_then(|telemetry| telemetry.context_used_percent)
+                .is_some()
+    }
+
+    /// Sets or clears the Layer 3 direct-transcript fallback context percentage for `session_id`.
+    ///
+    /// Layer 1 OSC 7501 and Layer 2 terminal footer telemetry always take precedence over this fallback,
+    /// and idle shell Sessions ignore non-empty fallback updates so exiting an agent immediately clears `ctx%`.
+    pub fn set_session_fallback_context_percent(
+        &mut self,
+        session_id: SessionId,
+        context_used_percent: Option<u8>,
+        now_ms: u64,
+    ) -> Result<bool, CoreError> {
+        if self.controller.session(session_id).is_none() {
+            return Ok(false);
+        }
+        if self.idle_shell_sessions.contains(&session_id) {
+            self.fallback_context_percent.remove(&session_id);
+            return self.sync_session_telemetry(session_id, now_ms);
+        }
+        match context_used_percent {
+            Some(percent) => {
+                self.fallback_context_percent
+                    .insert(session_id, percent.min(100));
+            }
+            None => {
+                self.fallback_context_percent.remove(&session_id);
+            }
+        }
+        self.sync_session_telemetry(session_id, now_ms)
+    }
+
+    /// Computes effective telemetry for `session_id` with Layer 1 OSC 7501 > Layer 2 footer > Layer 3 transcript fallback precedence.
     fn effective_telemetry(&self, session_id: SessionId) -> SessionTelemetry {
         let osc = self
             .osc_telemetry
@@ -2175,8 +2220,12 @@ where
             .get(&session_id)
             .copied()
             .unwrap_or_default();
+        let fallback_context = self.fallback_context_percent.get(&session_id).copied();
         SessionTelemetry {
-            context_used_percent: osc.context_used_percent.or(footer.context_used_percent),
+            context_used_percent: osc
+                .context_used_percent
+                .or(footer.context_used_percent)
+                .or(fallback_context),
             active_subagents: osc.active_subagents.or(footer.active_subagents),
         }
     }
@@ -2213,6 +2262,7 @@ where
     ) -> Result<bool, CoreError> {
         self.osc_telemetry.remove(&session_id);
         self.footer_telemetry.remove(&session_id);
+        self.fallback_context_percent.remove(&session_id);
         self.telemetry_dirty_sessions.remove(&session_id);
         self.sync_session_telemetry(session_id, now_ms)
     }
