@@ -380,6 +380,7 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
         show_inline_buddies: true,
         default_sidebar_mode: DefaultSidebarMode::Expanded,
         terminal_font_size_px: 13,
+        terminal: owo_mux_core::TerminalSettings::default(),
         ambient_visible: false,
         ambient_preset: AmbientPreset::Aquarium,
         custom_ambient_id: None,

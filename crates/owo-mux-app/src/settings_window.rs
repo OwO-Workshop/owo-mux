@@ -15,9 +15,9 @@ use owo_mux_core::{
     HostId, IconPackId, KeyModifiers, LocalBuddyPack, MAX_TERMINAL_FONT_SIZE_PX,
     MAX_TOAST_AUTO_DISMISS_SECS, MIN_TERMINAL_FONT_SIZE_PX, MIN_TOAST_AUTO_DISMISS_SECS,
     NotificationSettings, PanelSlot, RemoteHostConfig, SessionBackend, StatusBarSettings,
-    StatusBarSettingsUpdate, TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors, ThemePreset,
-    ToastKind, format_hex_rgb_color, frame_index_for_icon_at, parse_hex_rgb_color,
-    resolve_toast_accent_color,
+    StatusBarSettingsUpdate, TYPING_FRAME_DURATION_MS, TerminalBackend, TerminalSettings,
+    ThemeColors, ThemePreset, ToastKind, format_hex_rgb_color, frame_index_for_icon_at,
+    parse_hex_rgb_color, resolve_toast_accent_color,
 };
 
 use crate::buddy_sprites::BuddySpriteAtlas;
@@ -772,6 +772,8 @@ pub struct SettingsSnapshot {
     pub default_sidebar_mode: DefaultSidebarMode,
     /// Active terminal monospace font size in logical pixels (`9..=28`).
     pub terminal_font_size_px: u8,
+    /// Complete Ghostty-compatible terminal typography, palette, cursor, layout, and input settings.
+    pub terminal: TerminalSettings,
     /// Whether the top-middle native ambient visualization bar is currently visible.
     pub ambient_visible: bool,
     /// Currently selected built-in ambient visualization preset.
@@ -815,10 +817,10 @@ where
     buddies.set_active_pack(settings.icon_pack);
     runtime.set_panel_visible(PanelSlot::BuddiesSliver, settings.show_inline_buddies)?;
     runtime.set_panel_visible(PanelSlot::Sidebar, true)?;
-    Ok((
-        settings.theme_preset,
-        ThemeColors::resolve(settings.theme_preset, settings.attention_color),
-    ))
+    let theme_colors = ThemeColors::resolve(settings.theme_preset, settings.attention_color);
+    runtime.apply_terminal_config(settings.terminal.to_vt_config(&theme_colors));
+    runtime.set_option_as_alt(settings.terminal.macos_option_as_alt);
+    Ok((settings.theme_preset, theme_colors))
 }
 
 /// Builds centered `520×480` native macOS `WindowOptions` for the single-instance Settings window.

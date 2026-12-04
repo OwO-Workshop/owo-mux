@@ -16,7 +16,8 @@ use owo_mux_core::{
     BellPlayer, CoreError, HostId, PowerAssertion, PowerAssertionHandle, PowerEnvironment,
     SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent,
     SessionProcessLiveness, SessionSpawnConfig, TerminalBackend, TerminalEvent, TerminalMouseEvent,
-    TerminalMouseSurface, TerminalScroll, TerminalSize, TerminalSnapshot, ToastKind,
+    TerminalMouseSurface, TerminalScroll, TerminalSize, TerminalSnapshot, TerminalVtConfig,
+    ToastKind,
 };
 
 use crate::control_socket::PtyPidProvider;
@@ -596,6 +597,14 @@ impl TerminalBackend for AppTerminalBackend {
             Self::Live(backend) => backend.output_block_at(row),
             #[cfg(any(test, feature = "sim-harness"))]
             Self::Sim(backend) => backend.output_block_at(row),
+        }
+    }
+
+    fn apply_terminal_config(&mut self, config: &TerminalVtConfig) {
+        match self {
+            Self::Live(backend) => backend.apply_terminal_config(config),
+            #[cfg(any(test, feature = "sim-harness"))]
+            Self::Sim(backend) => backend.apply_terminal_config(config),
         }
     }
 }
