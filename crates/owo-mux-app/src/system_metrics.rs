@@ -216,6 +216,22 @@ fn cached_agy_usage_for_host(host_id: &HostId) -> Option<AgentUsageMetrics> {
     cache.cached_metrics(host_id).cloned()
 }
 
+/// Clears the 60 s `agy usage --json` fallback cooldown for `host_id` so an explicit refresh probes immediately.
+pub fn invalidate_agy_usage_cache_for_host(host_id: &HostId) {
+    let mut cache = agy_usage_throttle_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.clear_host_cooldown(host_id);
+}
+
+/// Clears the 60 s `agy usage --json` fallback cooldown across every Host so an explicit `⌘R` refresh probes immediately.
+pub fn invalidate_all_agy_usage_caches() {
+    let mut cache = agy_usage_throttle_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.clear_all_cooldowns();
+}
+
 /// Returns `true` when `usage.txt` cache state is missing, unreadable, or stale (`> 300 s`) and should fall back to `agy usage --json`.
 const fn usage_cache_needs_agy_fallback(state: &UsageCacheState, now_epoch_secs: i64) -> bool {
     match state {
@@ -384,7 +400,7 @@ fn resolve_remote_usage_with_agy_cache(
 }
 
 /// Reads local `agy` session transcript context for `active_cwd` under `$HOME`, if present.
-fn read_local_agy_session_context(active_cwd: Option<&str>) -> Option<AgySessionContext> {
+pub(crate) fn read_local_agy_session_context(active_cwd: Option<&str>) -> Option<AgySessionContext> {
     let cwd = active_cwd?.trim();
     if cwd.is_empty() {
         return None;
@@ -748,7 +764,9 @@ mod tests {
     use super::{
         AgyUsageProbeGuard, MetricsHostTarget, collect_metrics_for_host,
         collect_status_bar_metrics_for_host, collect_usage_and_agy_context_for_host,
-        collect_usage_cache_for_host, resolve_agy_binary_from, resolve_remote_usage_with_agy_cache,
+        collect_usage_cache_for_host, invalidate_agy_usage_cache_for_host,
+        invalidate_all_agy_usage_caches, resolve_agy_binary_from,
+        resolve_remote_usage_with_agy_cache,
     };
 
     #[test]
@@ -905,6 +923,39 @@ mod tests {
         assert!(!status_snap.storage.is_empty());
         assert!(status_snap.raw_cpu_ticks.is_some());
         assert!(agy_ctx.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn invalidate_agy_usage_cache_helpers_bypass_60s_cooldown_for_target_and_all_hosts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host_a = HostId::new("test-cmd-r-invalidate-host-a");
+        let host_b = HostId::new("test-cmd-r-invalidate-host-b");
+
+        let guard_a = AgyUsageProbeGuard::begin(host_a.clone(), 10_000)
+            .ok_or("expected initial host_a guard")?;
+        guard_a.finish(true, None, 10_000);
+        let guard_b = AgyUsageProbeGuard::begin(host_b.clone(), 10_000)
+            .ok_or("expected initial host_b guard")?;
+        guard_b.finish(true, None, 10_000);
+
+        assert!(AgyUsageProbeGuard::begin(host_a.clone(), 10_010).is_none());
+        assert!(AgyUsageProbeGuard::begin(host_b.clone(), 10_010).is_none());
+
+        invalidate_agy_usage_cache_for_host(&host_a);
+        let reprobe_a = AgyUsageProbeGuard::begin(host_a.clone(), 10_010)
+            .ok_or("expected host_a reprobe after targeted invalidation")?;
+        assert!(AgyUsageProbeGuard::begin(host_b.clone(), 10_010).is_none());
+        reprobe_a.finish(true, None, 10_010);
+
+        assert!(AgyUsageProbeGuard::begin(host_a.clone(), 10_020).is_none());
+        invalidate_all_agy_usage_caches();
+        let all_a = AgyUsageProbeGuard::begin(host_a, 10_020)
+            .ok_or("expected host_a reprobe after global invalidation")?;
+        let all_b = AgyUsageProbeGuard::begin(host_b, 10_020)
+            .ok_or("expected host_b reprobe after global invalidation")?;
+        drop(all_a);
+        drop(all_b);
         Ok(())
     }
 }

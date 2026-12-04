@@ -1110,6 +1110,18 @@ where
         Ok(true)
     }
 
+    /// Forces an immediate full tracking refresh across every live Session (active and unfocused) at the current monotonic timestamp.
+    ///
+    /// Bypasses `LIVENESS_POLL_INTERVAL_MS`, `WORKING_DIRECTORY_POLL_INTERVAL_MS`, `TELEMETRY_POLL_INTERVAL_MS`,
+    /// and dirty flags to reconcile OS liveness, working directories, Layer 2 footer telemetry (`context_used_percent`,
+    /// `active_subagents`), 4-way viewport activity (`ActiveWork`, `InteractivePrompt`, `ErrorPrompt`, `IdlePrompt`),
+    /// Signal 3 agent detection, and detector timers (`on_tick`) across all non-exited Sessions.
+    /// Returns `Ok(true)` when any Session status, telemetry, detected agent, title, or working directory changed.
+    pub fn force_refresh_all_session_tracking(&mut self) -> Result<bool, CoreError> {
+        let now_ms = self.last_timestamp_ms;
+        self.poll_liveness_and_timers_inner(now_ms, true)
+    }
+
     /// Advances the runtime's monotonic timestamp without draining events so user input sees current time.
     pub fn set_timestamp_ms(&mut self, now_ms: u64) {
         self.last_timestamp_ms = self.last_timestamp_ms.max(now_ms);
@@ -1840,6 +1852,16 @@ where
 
     /// Polls throttled Layer 2 process liveness, 1 Hz working directories, throttled footer telemetry, and silence timers for all non-exited Sessions at `now_ms`.
     fn poll_liveness_and_timers(&mut self, now_ms: u64) -> Result<bool, CoreError> {
+        self.poll_liveness_and_timers_inner(now_ms, false)
+    }
+
+    /// Reconciles Layer 2 liveness, working directories, footer telemetry, viewport activity, agent detection,
+    /// and detector timers across all non-exited Sessions at `now_ms`, bypassing throttles and dirty flags when `force_all` is `true`.
+    fn poll_liveness_and_timers_inner(
+        &mut self,
+        now_ms: u64,
+        force_all: bool,
+    ) -> Result<bool, CoreError> {
         if self.controller.sessions().is_empty() {
             return Ok(false);
         }
@@ -1851,32 +1873,36 @@ where
             .values()
             .any(|&until| now_ms >= until);
         // Clamp elapsed interval at zero if callers pass a non-advancing timestamp.
-        let should_poll_liveness = if tracks_dirty {
-            metadata_dirty || any_enter_grace_expired
-        } else {
-            metadata_dirty
-                || self
-                    .last_liveness_poll_ms
-                    .is_none_or(|last| now_ms.saturating_sub(last) >= LIVENESS_POLL_INTERVAL_MS)
-        };
-        let should_poll_working_directory = if tracks_dirty {
-            metadata_dirty
-        } else {
-            metadata_dirty
-                || self.last_working_directory_poll_ms.is_none_or(|last| {
-                    now_ms.saturating_sub(last) >= WORKING_DIRECTORY_POLL_INTERVAL_MS
-                })
-        };
-        let telemetry_interval_elapsed = self
-            .last_telemetry_poll_ms
-            .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS);
+        let should_poll_liveness = force_all
+            || if tracks_dirty {
+                metadata_dirty || any_enter_grace_expired
+            } else {
+                metadata_dirty
+                    || self
+                        .last_liveness_poll_ms
+                        .is_none_or(|last| now_ms.saturating_sub(last) >= LIVENESS_POLL_INTERVAL_MS)
+            };
+        let should_poll_working_directory = force_all
+            || if tracks_dirty {
+                metadata_dirty
+            } else {
+                metadata_dirty
+                    || self.last_working_directory_poll_ms.is_none_or(|last| {
+                        now_ms.saturating_sub(last) >= WORKING_DIRECTORY_POLL_INTERVAL_MS
+                    })
+            };
+        let telemetry_interval_elapsed = force_all
+            || self
+                .last_telemetry_poll_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS);
         let should_poll_telemetry =
-            telemetry_interval_elapsed && self.has_actionable_telemetry_dirty();
+            force_all || (telemetry_interval_elapsed && self.has_actionable_telemetry_dirty());
         let should_poll_artifact_viewport = self.is_active_artifact_viewport_scan_due(now_ms);
-        let any_silence_timer_due = self
-            .detectors
-            .values()
-            .any(|detector| detector.is_tick_due(now_ms));
+        let any_silence_timer_due = force_all
+            || self
+                .detectors
+                .values()
+                .any(|detector| detector.is_tick_due(now_ms));
 
         if !should_poll_liveness
             && !should_poll_working_directory
@@ -1923,7 +1949,7 @@ where
                     .as_ref()
                     .and_then(|snapshot| snapshot.working_directory.as_deref())
             {
-                match self.apply_backend_working_directory(session_id, raw_dir, false) {
+                match self.apply_backend_working_directory(session_id, raw_dir, force_all) {
                     Ok(updated) => changed |= updated,
                     Err(err) if first_error.is_none() => first_error = Some(err),
                     Err(_) => {}
@@ -1948,7 +1974,7 @@ where
                     .insert(session_id, liveness.foreground_job_active);
                 if liveness.foreground_job_active {
                     self.agent_enter_grace_until_ms.remove(&session_id);
-                    if previous_foreground_active == Some(false)
+                    if (force_all || previous_foreground_active == Some(false))
                         && self.idle_shell_sessions.remove(&session_id)
                     {
                         self.telemetry_dirty_sessions.insert(session_id);
@@ -2055,12 +2081,13 @@ where
                 }
             }
 
-            if telemetry_interval_elapsed
-                && self.telemetry_dirty_sessions.contains(&session_id)
+            if (force_all
+                || (telemetry_interval_elapsed
+                    && self.telemetry_dirty_sessions.contains(&session_id)))
                 && !self.idle_shell_sessions.contains(&session_id)
             {
                 ran_telemetry_poll = true;
-                match self.poll_session_footer_telemetry(session_id, now_ms) {
+                match self.poll_session_footer_telemetry(session_id, now_ms, force_all) {
                     Ok(updated) => changed |= updated,
                     Err(err) if first_error.is_none() => first_error = Some(err),
                     Err(_) => {}
@@ -2377,18 +2404,21 @@ where
         self.extra_telemetry_keywords = filtered;
     }
 
-    /// Scans the bottom visible rows of a dirty non-idle Session for Layer 2 footer telemetry, 4-way viewport activity classification, and Signal 3 agent hints.
+    /// Scans the bottom visible rows of a non-idle Session for Layer 2 footer telemetry, 4-way viewport activity classification, and Signal 3 agent hints.
+    ///
+    /// When `force` is `true`, bypasses `telemetry_dirty_sessions` and `needs_footer_scan` so manual refreshes reconcile every live bottom-anchored viewport immediately.
     fn poll_session_footer_telemetry(
         &mut self,
         session_id: SessionId,
         now_ms: u64,
+        force: bool,
     ) -> Result<bool, CoreError> {
-        if !self.telemetry_dirty_sessions.contains(&session_id)
+        if (!force && !self.telemetry_dirty_sessions.contains(&session_id))
             || self.idle_shell_sessions.contains(&session_id)
         {
             return Ok(false);
         }
-        if !self.needs_footer_scan(session_id) {
+        if !force && !self.needs_footer_scan(session_id) {
             self.telemetry_dirty_sessions.remove(&session_id);
             return Ok(false);
         }
