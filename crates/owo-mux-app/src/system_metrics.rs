@@ -7,19 +7,23 @@ use std::time::Duration;
 
 use owo_mux_core::{
     AgentContextSnapshot, AgentUsageMetrics, AgyQuotaSnapshot, AgySessionContext,
-    AgyUsageThrottleCache, CoreError, CpuMetrics, CpuTicksSample, DEFAULT_TOP_MEMORY_PROCESS_LIMIT,
-    DetectedAgentKind, HostId, QuotaProvider, RemoteHostConfig,
-    SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS, SystemMetricsSnapshot, UsageCacheState,
+    AgyUsageThrottleCache, AuditLogReadOutcome, CoreError, CpuMetrics, CpuTicksSample,
+    DEFAULT_TOP_MEMORY_PROCESS_LIMIT, DailyAuditStatus, DetectedAgentKind, HostId, QuotaProvider,
+    RemoteHostConfig, RepoSlug, SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS, SystemMetricsSnapshot,
+    UsageCacheState, audit_log_candidate_slugs,
+    build_remote_daily_audit_script, build_remote_daily_audit_script_for_cwd,
     build_remote_metrics_collection_script_with_agy_mode,
     build_remote_usage_cache_script_for_agent, build_remote_usage_cache_script_for_provider,
     build_ssh_multiplexed_command_args, compute_cpu_metrics, current_epoch_ms,
-    expand_tilde_path_with_home, extract_agy_conversation_id_from_ps_tree,
+    days_since_epoch_to_civil_date, expand_tilde_path_with_home,
+    extract_agy_conversation_id_from_ps_tree, is_valid_civil_date,
     load_agy_session_context_from_home, load_agy_session_context_from_home_with_conversation,
     load_claude_session_context_from_home, load_codex_session_telemetry_from_home,
     load_gemini_cli_session_context_from_home, load_usage_cache_from_env,
     parse_agy_usage_pools_json, parse_collected_metrics_output_with_agy,
-    parse_collected_usage_and_context_output, parse_df_storage, parse_ps_memory_by_process,
-    parse_top_cpu_usage, resolve_owo_home_from_env, usage_cache_candidate_paths_with_env,
+    parse_collected_usage_and_context_output, parse_daily_audit_log, parse_df_storage,
+    parse_ps_memory_by_process, parse_remote_daily_audit_output, parse_top_cpu_usage,
+    read_local_audit_log_from_env, resolve_owo_home_from_env, usage_cache_candidate_paths_with_env,
 };
 
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
@@ -885,6 +889,222 @@ pub fn collect_provider_usage_and_agent_context_for_host(
     }
 }
 
+/// Result of probing a local or remote Host's `$OWO_HOME/audits/` log for the active repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyAuditProbeResult {
+    /// Display label for the linked repository (`owner/repo` or local git root basename).
+    pub repo_label: String,
+    /// Calendar date `(year, month, day)` evaluated on the target Host (for midnight rollover checks).
+    pub evaluated_today_ymd: (i32, u32, u32),
+    /// Evaluated audit status, or `None` when `$OWO_HOME/audits/` is absent or unreadable.
+    pub status: Option<DailyAuditStatus>,
+}
+
+/// Maximum ancestor directory hops walked while locating a local `.git` marker from a Session CWD.
+const MAX_LOCAL_GIT_ANCESTOR_HOPS: usize = 64;
+
+/// Returns the local Host's current calendar date `(year, month, day)` in the local timezone,
+/// falling back to UTC civil date if `localtime_r` is unavailable.
+pub fn local_today_ymd() -> (i32, u32, u32) {
+    let epoch_secs = current_epoch_secs();
+    #[cfg(unix)]
+    if let Some(ymd) = unix_local_ymd(epoch_secs) {
+        return ymd;
+    }
+    days_since_epoch_to_civil_date(epoch_secs.div_euclid(86_400))
+}
+
+#[cfg(unix)]
+fn unix_local_ymd(epoch_secs: i64) -> Option<(i32, u32, u32)> {
+    use std::ffi::{c_char, c_int, c_long};
+    use std::ptr;
+
+    #[repr(C)]
+    struct PosixTm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: *const c_char,
+    }
+
+    unsafe extern "C" {
+        fn localtime_r(timep: *const i64, result: *mut PosixTm) -> *mut PosixTm;
+    }
+
+    let mut out = PosixTm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: ptr::null(),
+    };
+    let res = unsafe { localtime_r(&epoch_secs, &mut out) };
+    if res.is_null() {
+        return None;
+    }
+    let year = out.tm_year.checked_add(1900)?;
+    let month = u32::try_from(out.tm_mon.checked_add(1)?).ok()?;
+    let day = u32::try_from(out.tm_mday).ok()?;
+    is_valid_civil_date(year, month, day).then_some((year, month, day))
+}
+
+/// Walks upward from `start_dir` for `.git` and returns the enclosing repository root's basename.
+fn find_local_git_root_name(start_dir: &str) -> Option<String> {
+    let trimmed = start_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut current = Path::new(trimmed);
+    for _ in 0..MAX_LOCAL_GIT_ANCESTOR_HOPS {
+        if current.join(".git").exists() {
+            return current
+                .file_name()
+                .and_then(OsStr::to_str)
+                .map(ToString::to_string);
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current {
+            break;
+        }
+        current = parent;
+    }
+    None
+}
+
+/// Maps an `AuditLogReadOutcome` + Host calendar date into an optional `DailyAuditStatus`.
+fn evaluate_audit_outcome(
+    outcome: AuditLogReadOutcome,
+    today_ymd: (i32, u32, u32),
+) -> Option<DailyAuditStatus> {
+    match outcome {
+        AuditLogReadOutcome::Present(markdown) => Some(parse_daily_audit_log(Some(&markdown), today_ymd)),
+        AuditLogReadOutcome::Missing => Some(parse_daily_audit_log(None, today_ymd)),
+        AuditLogReadOutcome::NoAuditsDir | AuditLogReadOutcome::Unreadable => None,
+    }
+}
+
+/// Collects Daily Audit status for the active repository on `target` (local filesystem or warm SSH)
+/// on Apple Silicon E-cores (`ThreadQosClass::Utility`).
+///
+/// Returns `Ok(None)` when no git repository is linked to the active Session.
+pub fn collect_daily_audit_status_for_host(
+    target: &MetricsHostTarget,
+    repo: Option<&RepoSlug>,
+    active_cwd: Option<&str>,
+) -> Result<Option<DailyAuditProbeResult>, CoreError> {
+    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+    let local_today = local_today_ymd();
+    match target {
+        MetricsHostTarget::Local { .. } => {
+            let (repo_label, folder_name) = match repo {
+                Some(slug) => {
+                    let folder = active_cwd
+                        .and_then(find_local_git_root_name)
+                        .or_else(|| {
+                            active_cwd.and_then(|dir| {
+                                Path::new(dir)
+                                    .file_name()
+                                    .and_then(OsStr::to_str)
+                                    .map(ToString::to_string)
+                            })
+                        });
+                    (slug.full_name(), folder)
+                }
+                None => {
+                    let Some(folder) = active_cwd.and_then(find_local_git_root_name) else {
+                        return Ok(None);
+                    };
+                    (folder.clone(), Some(folder))
+                }
+            };
+            let Some(home_dir) = std::env::var_os("HOME").map(PathBuf::from) else {
+                return Ok(None);
+            };
+            let owo_home_env = std::env::var("OWO_HOME").ok();
+            let outcome = read_local_audit_log_from_env(
+                owo_home_env.as_deref(),
+                &home_dir,
+                repo,
+                folder_name.as_deref(),
+            );
+            let status = evaluate_audit_outcome(outcome, local_today);
+            Ok(Some(DailyAuditProbeResult {
+                repo_label,
+                evaluated_today_ymd: local_today,
+                status,
+            }))
+        }
+        MetricsHostTarget::RemoteSsh {
+            ssh_alias,
+            remote_config,
+            ..
+        } => {
+            if let Some(slug) = repo {
+                let folder_name = active_cwd.and_then(|dir| {
+                    Path::new(dir.trim())
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                });
+                let candidate_slugs = audit_log_candidate_slugs(Some(slug), folder_name);
+                let Some(script) = build_remote_daily_audit_script(&candidate_slugs) else {
+                    return Ok(None);
+                };
+                let stdout = run_remote_ssh_script(
+                    "collect_daily_audit_status_for_host",
+                    ssh_alias,
+                    remote_config.as_deref(),
+                    &script,
+                )?;
+                let probe = parse_remote_daily_audit_output(&stdout, local_today);
+                let status = evaluate_audit_outcome(probe.outcome, probe.today_ymd);
+                Ok(Some(DailyAuditProbeResult {
+                    repo_label: slug.full_name(),
+                    evaluated_today_ymd: probe.today_ymd,
+                    status,
+                }))
+            } else {
+                let Some(cwd) = active_cwd.map(str::trim).filter(|dir| !dir.is_empty()) else {
+                    return Ok(None);
+                };
+                let Some(script) = build_remote_daily_audit_script_for_cwd(cwd) else {
+                    return Ok(None);
+                };
+                let stdout = run_remote_ssh_script(
+                    "collect_daily_audit_status_for_host",
+                    ssh_alias,
+                    remote_config.as_deref(),
+                    &script,
+                )?;
+                let probe = parse_remote_daily_audit_output(&stdout, local_today);
+                let Some(repo_label) = probe.repo_label else {
+                    return Ok(None);
+                };
+                let status = evaluate_audit_outcome(probe.outcome, probe.today_ymd);
+                Ok(Some(DailyAuditProbeResult {
+                    repo_label,
+                    evaluated_today_ymd: probe.today_ymd,
+                    status,
+                }))
+            }
+        }
+    }
+}
+
 /// Executes a remote POSIX shell probe over a Host's warm multiplexed SSH connection and returns stdout (`RULE-027`).
 fn run_remote_ssh_script(
     op_name: &'static str,
@@ -1581,6 +1801,38 @@ mod tests {
             .ok_or("expected host_b reprobe after global invalidation")?;
         drop(all_a);
         drop(all_b);
+        Ok(())
+    }
+
+    #[test]
+    fn local_today_ymd_and_local_git_root_detection_work_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{find_local_git_root_name, local_today_ymd};
+        let (year, month, day) = local_today_ymd();
+        assert!(owo_mux_core::is_valid_civil_date(year, month, day));
+        assert!(year >= 2020);
+
+        let root = std::env::temp_dir().join(format!(
+            "owo-mux-git-root-probe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let plain_dir = root.join("plain");
+        let repo_root = root.join("sample-repo");
+        let nested_dir = repo_root.join("src/nested");
+        std::fs::create_dir_all(&plain_dir)?;
+        std::fs::create_dir_all(repo_root.join(".git"))?;
+        std::fs::create_dir_all(&nested_dir)?;
+
+        let plain_str = plain_dir.to_str().ok_or("non-utf8 plain dir")?;
+        let nested_str = nested_dir.to_str().ok_or("non-utf8 nested dir")?;
+        assert_eq!(find_local_git_root_name(plain_str), None);
+        assert_eq!(
+            find_local_git_root_name(nested_str).as_deref(),
+            Some("sample-repo")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

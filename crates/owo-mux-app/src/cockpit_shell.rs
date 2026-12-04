@@ -27,7 +27,8 @@ use owo_mux_core::{
     CockpitStateSnapshot, ConfiguredMuxApp, ContextDrawerWasmPluginSummary, ContextPluginId,
     ControlCommand,
     ControlError, CoreError, CustomAmbientSpec,
-    CustomBuddyCharacter, CycleDirection, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
+    CustomBuddyCharacter, CycleDirection, DAILY_AUDIT_REFRESH_INTERVAL_MS, DEBUG_HUD_BAR_COUNT,
+    DEBUG_HUD_REFRESH_INTERVAL_MS,
     DEBUG_MODE_REQUIRED_ERROR, DEFAULT_AGENT_FALLBACK, DEFAULT_MOUSE_SCROLL_MULTIPLIER,
     DEFAULT_SPEAK_LIST_LIMIT, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS,
     DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode, DetectedAgentKind,
@@ -52,7 +53,7 @@ use owo_mux_core::{
     SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot,
     SettingsTab, SidebarMenuInstalledProducts, SidebarMenuTarget, SidebarMode, SmartCopyTarget,
     SpeakBridgeError, SpeakBridgePort,
-    SpeakRefreshDecision, SpeakStoreFingerprint, SpeakTabMode, StatusBarInput,
+    SpeakRefreshDecision, SpeakStoreFingerprint, SpeakTabMode, StatusBarAuditPill, StatusBarInput,
     StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalCursor,
     TerminalKeyInput, TerminalLinkSpan, TerminalMouseAction, TerminalMouseButton,
@@ -66,7 +67,8 @@ use owo_mux_core::{
     add_remote_host_to_config_path_with_legacy,
     apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
     apply_restored_session_metadata, artifact_kind_wire_name, build_attach_pane_palette_item,
-    build_reopen_session_palette_item, build_sidebar_app_menu_items, build_sidebar_menu_items,
+    build_daily_audit_nudge_prompt, build_reopen_session_palette_item,
+    build_sidebar_app_menu_items, build_sidebar_menu_items,
     build_terminal_text_palette_items,
     build_ticket_dispatch_prompt, capture_closed_session_history_entry,
     capture_persisted_sessions_preserving_order, clamp_mouse_scroll_multiplier,
@@ -87,7 +89,8 @@ use owo_mux_core::{
     merge_repo_ticket_records, merge_session_telemetry_with_structured, normalize_html_artifact_path,
     parse_local_pack_character_id, persisted_adoption_target_index,
     plan_worktree_dispatch_with_registry, probe_speak_store_fingerprint,
-    project_status_bar_for_agent, quota_provider_for_agent, record_dismissed_remote_pane,
+    project_status_bar_audit_pill, project_status_bar_for_agent, quota_provider_for_agent,
+    record_dismissed_remote_pane,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
     resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_lifecycle_command,
     resolve_and_parse_ghostty_import, resolve_launch_invocation, resolve_owo_cli_binary,
@@ -173,11 +176,12 @@ use crate::sidebar_rename::{InlineSidebarRename, InlineSidebarRenameOutcome, Sid
 #[cfg(any(test, feature = "sim-harness"))]
 use crate::sim_fixture::{BuiltSimRuntime, SimFixture, SimTempArtifactDir};
 use crate::system_metrics::{
-    AgentProbeTarget, FullRefreshMetricsResult, MetricsHostTarget, ProviderQuotaResult,
+    AgentProbeTarget, DailyAuditProbeResult, FullRefreshMetricsResult, MetricsHostTarget,
+    ProviderQuotaResult, collect_daily_audit_status_for_host,
     collect_full_refresh_metrics_for_host, collect_metrics_for_host_with_override,
     collect_provider_usage_and_agent_context_for_host,
     collect_status_bar_metrics_for_host_and_agent, current_epoch_secs,
-    invalidate_all_agy_usage_caches, local_usage_cache_file_present,
+    invalidate_all_agy_usage_caches, local_today_ymd, local_usage_cache_file_present,
     read_local_agent_context_and_codex_quota,
 };
 use crate::terminal_bridge::TerminalBridgeController;
@@ -248,12 +252,10 @@ const SESSIONS_CWD_SAVE_DEBOUNCE_MS: u64 = 1_000;
 const CONTROL_QUIT_FLUSH_DELAY: Duration = Duration::from_millis(50);
 /// Brief delay after opening Settings on demand during `capture_screenshot --open` so AppKit realizes its backing layer (`PROG-051`).
 const SETTINGS_CAPTURE_READY_DELAY: Duration = Duration::from_millis(50);
-/// Brief delay between bracketed paste and Enter (`\r`) during coordinated Ticket Dispatch so TUI harnesses flush paste buffers before submitting (`PROG-051`).
-#[expect(
-    dead_code,
-    reason = "Retained intact while Tickets UI Dispatch buttons are removed (#174)"
-)]
+/// Brief delay between bracketed paste and Enter (`\r`) during coordinated prompt injection so TUI harnesses flush paste buffers before submitting (`PROG-051`).
 const COORDINATED_DISPATCH_SUBMIT_DELAY: Duration = Duration::from_millis(50);
+/// Delay before re-probing `$OWO_HOME/audits/` after clicking the Daily Audit nudge button (`PROG-051`).
+const DAILY_AUDIT_POST_NUDGE_REPROBE_DELAY: Duration = Duration::from_secs(30);
 /// Extra top inset in logical pixels above the terminal surface while the 56 px ambient bar is visible so row 0 stays crisp beneath the downward drop shadow.
 const AMBIENT_TERMINAL_TOP_INSET_PX: f32 = 4.0;
 /// Default logical X coordinate used to anchor the runbook step-progress popover when opened programmatically via `ctl ui runbook-popover` (`PROG-051`).
@@ -570,6 +572,8 @@ struct FrameDirtyInputs {
     buddy_tick_changed: bool,
     /// 20 Hz Sidebar breathing outline frame advanced (hidden Context Drawer `⌘B` or `NeedsAttention` Session card).
     sidebar_breathing_tick_changed: bool,
+    /// 20 Hz Bottom Status Bar breathing frame advanced (visible overdue Daily Audit button).
+    status_bar_breathing_tick_changed: bool,
     /// Buddy picker popover or Tickets modal displaying animated Buddies is currently visible.
     buddy_overlay_visible: bool,
     /// 24 Hz Ambient visualization sliver frame advanced.
@@ -624,6 +628,9 @@ const fn route_panel_dirty_mask(inputs: FrameDirtyInputs) -> PanelDirtyMask {
     if inputs.sidebar_breathing_tick_changed {
         mask = mask.union(PanelDirtyMask::SIDEBAR);
     }
+    if inputs.status_bar_breathing_tick_changed {
+        mask = mask.union(PanelDirtyMask::STATUS_BAR);
+    }
     if inputs.ambient_tick_changed {
         mask = mask.union(PanelDirtyMask::AMBIENT);
     }
@@ -643,6 +650,24 @@ const fn route_panel_dirty_mask(inputs: FrameDirtyInputs) -> PanelDirtyMask {
         mask = mask.union(PanelDirtyMask::RIGHT_DRAWER);
     }
     mask
+}
+
+/// Cache key isolating Daily Audit probe state per `(HostId, repository/cwd key)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DailyAuditCacheKey {
+    /// Host owning the `$OWO_HOME/audits/` directory.
+    host_id: HostId,
+    /// Stable identifier for the active GitHub repo (`gh:owner/repo`) or local CWD (`cwd:/path`).
+    repo_key: String,
+}
+
+/// Cached Daily Audit probe result paired with its monotonic fetch timestamp for refresh throttling.
+#[derive(Debug, Clone)]
+struct CachedDailyAuditStatus {
+    /// Latest successful probe result (`None` when active directory is not a git repo).
+    result: Option<DailyAuditProbeResult>,
+    /// Monotonic millisecond timestamp when this entry was last probed.
+    fetched_at_ms: u64,
 }
 
 /// Isolated cached GPUI view wrapper for the Left Sessions Sidebar (`AnyView::cached`).
@@ -807,6 +832,8 @@ pub struct CockpitShell {
     cursor_blink_next_toggle_ms: Option<u64>,
     /// Monotonic millisecond deadline of the next 20 Hz Sidebar breathing tick, or `None` when idle (`0 Hz`).
     sidebar_breathing_next_ms: Option<u64>,
+    /// Monotonic millisecond deadline of the next 20 Hz Bottom Status Bar Daily Audit breathing tick, or `None` when idle (`0 Hz`).
+    status_bar_breathing_next_ms: Option<u64>,
     /// `true` while `mouse_hide_while_typing` has hidden the pointer over the terminal surface until the next mouse move.
     mouse_hidden_while_typing: bool,
     /// Bounded per-`RowId` GPUI `ShapedLine` cache shared with the terminal canvas paint closure.
@@ -959,6 +986,14 @@ pub struct CockpitShell {
         reason = "Retained intact while Tickets UI Dispatch buttons are removed (#174)"
     )]
     in_flight_coordinated_dispatches: HashSet<SessionId>,
+    /// Active Sessions with a Daily Audit nudge paste awaiting its delayed `\r` submit (deduplicates clicks).
+    in_flight_audit_nudges: HashSet<SessionId>,
+    /// Cached per-`(HostId, repo)` Daily Audit probe results powering the breathing Bottom Status Bar button.
+    daily_audit_by_key: HashMap<DailyAuditCacheKey, CachedDailyAuditStatus>,
+    /// Keys currently undergoing an E-core Daily Audit probe to prevent overlapping local/SSH reads.
+    daily_audit_in_flight: HashSet<DailyAuditCacheKey>,
+    /// Owned one-shot delayed task re-probing `$OWO_HOME/audits/` after a Daily Audit nudge click.
+    daily_audit_reprobe_task: Option<Task<()>>,
     /// Monotonic sequence counter generating unique remote staging directory identifiers per drop.
     next_file_drop_sequence: u64,
     /// Active background remote file-drop transfers keyed by drop sequence -> Host label for the floating status overlay.
@@ -1467,6 +1502,7 @@ impl CockpitShell {
                 shell.mouse_hidden_while_typing = false;
                 shell.cursor_blink_next_toggle_ms = None;
                 shell.cursor_blink_visible = true;
+                shell.status_bar_breathing_next_ms = None;
                 shell.close_command_palette_on_blur();
                 shell.close_session_tracker_on_blur();
                 let kanban_snapped = shell.kanban_modal.snap_on_blur();
@@ -1498,8 +1534,11 @@ impl CockpitShell {
             if let Err(err) = shell.runtime.set_window_focused(is_active) {
                 shell.last_error = Some(err.to_string());
             }
-            if !was_active && is_active && shell.is_tickets_visible() {
-                shell.maybe_auto_refresh_stale_tickets(cx);
+            if !was_active && is_active {
+                if shell.is_tickets_visible() {
+                    shell.maybe_auto_refresh_stale_tickets(cx);
+                }
+                shell.maybe_refresh_active_daily_audit(false, cx);
             }
             shell.sync_stage_rect_from_window(window);
             shell.stage_rect_hub.update_window_active(is_active);
@@ -1709,6 +1748,7 @@ impl CockpitShell {
             cursor_blink_visible: true,
             cursor_blink_next_toggle_ms: None,
             sidebar_breathing_next_ms: None,
+            status_bar_breathing_next_ms: None,
             mouse_hidden_while_typing: false,
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
@@ -1783,6 +1823,10 @@ impl CockpitShell {
             active_context_override: None,
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
+            in_flight_audit_nudges: HashSet::new(),
+            daily_audit_by_key: HashMap::new(),
+            daily_audit_in_flight: HashSet::new(),
+            daily_audit_reprobe_task: None,
             next_file_drop_sequence: INITIAL_FILE_DROP_SEQUENCE,
             in_flight_remote_drops: BTreeMap::new(),
             pending_terminal_focus: false,
@@ -2155,6 +2199,7 @@ impl CockpitShell {
             cursor_blink_visible: true,
             cursor_blink_next_toggle_ms: None,
             sidebar_breathing_next_ms: None,
+            status_bar_breathing_next_ms: None,
             mouse_hidden_while_typing: false,
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
@@ -2229,6 +2274,10 @@ impl CockpitShell {
             active_context_override: None,
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
+            in_flight_audit_nudges: HashSet::new(),
+            daily_audit_by_key: HashMap::new(),
+            daily_audit_in_flight: HashSet::new(),
+            daily_audit_reprobe_task: None,
             next_file_drop_sequence: INITIAL_FILE_DROP_SEQUENCE,
             in_flight_remote_drops: BTreeMap::new(),
             pending_terminal_focus: false,
@@ -2808,17 +2857,31 @@ impl CockpitShell {
         let with_breathing = if self.window_is_active {
             let right_drawer_hidden = self.is_right_drawer_hidden();
             let any_attention = self.any_session_needs_attention();
-            let breathing_deadline = if right_drawer_hidden || any_attention {
+            let sidebar_deadline = if right_drawer_hidden || any_attention {
                 self.sidebar_breathing_next_ms.or_else(|| {
                     sidebar_breathing_next_deadline_ms(now_ms, right_drawer_hidden, any_attention)
                 })
             } else {
                 None
             };
-            match breathing_deadline {
-                Some(deadline) => with_speak.min(deadline),
-                None => with_speak,
-            }
+            let status_bar_deadline = if self.is_status_bar_audit_pill_visible() {
+                self.status_bar_breathing_next_ms.or_else(|| {
+                    status_bar_breathing_next_deadline_ms(now_ms, true)
+                })
+            } else {
+                None
+            };
+            let audit_refresh_deadline = if !self.sim_mode && self.app_settings.status_bar.visible {
+                self.active_daily_audit_target()
+                    .and_then(|(_, _, _, key)| self.daily_audit_by_key.get(&key))
+                    .map(|cached| cached.fetched_at_ms.saturating_add(DAILY_AUDIT_REFRESH_INTERVAL_MS))
+            } else {
+                None
+            };
+            [sidebar_deadline, status_bar_deadline, audit_refresh_deadline]
+                .into_iter()
+                .flatten()
+                .fold(with_speak, u64::min)
         } else {
             with_speak
         };
@@ -3013,6 +3076,23 @@ impl CockpitShell {
         } else {
             self.sidebar_breathing_next_ms = None;
         }
+
+        let status_bar_breathing_active =
+            self.window_is_active && self.is_status_bar_audit_pill_visible();
+        if status_bar_breathing_active {
+            if self
+                .status_bar_breathing_next_ms
+                .is_none_or(|deadline| now_ms >= deadline)
+            {
+                self.status_bar_breathing_next_ms =
+                    Some(now_ms.saturating_add(crate::theme::BREATHING_FRAME_INTERVAL_MS));
+                tick_inputs.status_bar_breathing_tick_changed = true;
+            }
+        } else {
+            self.status_bar_breathing_next_ms = None;
+        }
+
+        self.maybe_refresh_active_daily_audit(false, cx);
 
         if self.toasts.prune_expired(now_ms) {
             tick_inputs.toast_changed = true;
@@ -8053,6 +8133,7 @@ impl CockpitShell {
     fn trigger_full_refresh_background_probes(&mut self, cx: &mut Context<Self>) {
         self.manual_refresh_generation = self.manual_refresh_generation.wrapping_add(1);
         let generation = self.manual_refresh_generation;
+        self.maybe_refresh_active_daily_audit(true, cx);
 
         let active_host_id = self.active_status_bar_host_id();
         if self
@@ -11628,9 +11709,20 @@ impl CockpitShell {
         }
         let active_key = self.active_session_lookup_key();
         self.tickets.update_loading_flag(active_key.as_ref());
+        if allow_background_io {
+            self.maybe_refresh_active_daily_audit(false, cx);
+        }
+        let audit_pill_visible = self.is_status_bar_audit_pill_visible();
+        if !audit_pill_visible {
+            self.status_bar_breathing_next_ms = None;
+        }
+        let audit_breathing_changed =
+            self.window_is_active && (self.status_bar_breathing_next_ms.is_some() != audit_pill_visible);
         if self.tickets.current_repo != previous_current_repo
             || self.tickets.sync_phase.is_syncing() != previous_syncing
+            || audit_breathing_changed
         {
+            self.notify_panels(PanelDirtyMask::STATUS_BAR, cx);
             self.reschedule_deadline_timer(cx);
         }
     }
@@ -18307,7 +18399,7 @@ impl CockpitShell {
             effective_status_bar.show_pace = false;
         }
         let system_metrics = self.last_system_metrics_by_host.get(&active_host_id);
-        project_status_bar_for_agent(
+        let mut view = project_status_bar_for_agent(
             &StatusBarInput {
                 settings: effective_status_bar,
                 telemetry,
@@ -18320,17 +18412,323 @@ impl CockpitShell {
             agent_kind,
             None,
             quota_pool_badge,
-        )
+        )?;
+        view.audit_pill = self.active_status_bar_audit_pill();
+        Some(view)
+    }
+
+    /// Resolves `(host_id, repo_slug, active_cwd, cache_key)` for the active Session's Daily Audit probe.
+    fn active_daily_audit_target(
+        &self,
+    ) -> Option<(HostId, Option<RepoSlug>, Option<String>, DailyAuditCacheKey)> {
+        let controller = self.runtime.controller();
+        let active_session = controller
+            .active_session_id()
+            .and_then(|id| controller.session(id))?;
+        if active_session.is_external_app() {
+            return None;
+        }
+        let host_id = active_session.host_id.clone();
+        let active_cwd = active_session
+            .working_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(ToString::to_string);
+        let repo = self.tickets.current_repo.clone();
+        let repo_key = if let Some(slug) = &repo {
+            format!("gh:{}", slug.full_name())
+        } else if let Some(cwd) = &active_cwd {
+            format!("cwd:{cwd}")
+        } else {
+            return None;
+        };
+        let key = DailyAuditCacheKey {
+            host_id: host_id.clone(),
+            repo_key,
+        };
+        Some((host_id, repo, active_cwd, key))
+    }
+
+    /// Returns the active Session's projected `StatusBarAuditPill` when visible and overdue/due-soon.
+    fn active_status_bar_audit_pill(&self) -> Option<StatusBarAuditPill> {
+        if !self.app_settings.status_bar.visible {
+            return None;
+        }
+        let (_, _, _, key) = self.active_daily_audit_target()?;
+        let cached = self.daily_audit_by_key.get(&key)?;
+        let probe = cached.result.as_ref()?;
+        let status = probe.status.as_ref()?;
+        project_status_bar_audit_pill(&probe.repo_label, status)
+    }
+
+    /// Returns `true` when the Bottom Status Bar is visible and currently displays a breathing Daily Audit button.
+    fn is_status_bar_audit_pill_visible(&self) -> bool {
+        self.app_settings.status_bar.visible && self.active_status_bar_audit_pill().is_some()
+    }
+
+    /// Spawns a deduplicated Utility-QoS probe of `$OWO_HOME/audits/` for the active Session's Host and repo
+    /// when missing, stale (`>= 10 min`), or across a midnight rollover (strictly 0 Hz when unfocused or in `sim_mode`).
+    fn maybe_refresh_active_daily_audit(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.sim_mode || !self.window_is_active || !self.app_settings.status_bar.visible {
+            return;
+        }
+        let Some((host_id, repo, active_cwd, cache_key)) = self.active_daily_audit_target() else {
+            return;
+        };
+        if self.daily_audit_in_flight.contains(&cache_key) {
+            return;
+        }
+        let now_ms = self.elapsed_ms();
+        let today_ymd = local_today_ymd();
+        if !force
+            && !should_refresh_daily_audit_cache(
+                self.daily_audit_by_key.get(&cache_key),
+                now_ms,
+                today_ymd,
+            )
+        {
+            return;
+        }
+        let Some(target) = self.build_metrics_host_target(&host_id) else {
+            return;
+        };
+        self.daily_audit_in_flight.insert(cache_key.clone());
+
+        cx.spawn(async move |this, cx| {
+            let probe_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                collect_daily_audit_status_for_host(&target, repo.as_ref(), active_cwd.as_deref())
+            })
+            .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.daily_audit_in_flight.remove(&cache_key);
+                let finished_ms = shell.elapsed_ms();
+                match probe_result {
+                    Ok(result) => {
+                        shell.daily_audit_by_key.insert(
+                            cache_key,
+                            CachedDailyAuditStatus {
+                                result,
+                                fetched_at_ms: finished_ms,
+                            },
+                        );
+                        if !shell.is_status_bar_audit_pill_visible() {
+                            shell.status_bar_breathing_next_ms = None;
+                        }
+                        shell.notify_panels(PanelDirtyMask::STATUS_BAR, cx);
+                        shell.reschedule_deadline_timer(cx);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "owo-mux daily audit probe ({}:{}) failed: {err}",
+                            cache_key.host_id, cache_key.repo_key
+                        );
+                        shell
+                            .daily_audit_by_key
+                            .entry(cache_key)
+                            .and_modify(|existing| existing.fetched_at_ms = finished_ms)
+                            .or_insert(CachedDailyAuditStatus {
+                                result: None,
+                                fetched_at_ms: finished_ms,
+                            });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Schedules a single delayed re-probe after clicking the Daily Audit nudge so completed audits hide the button promptly.
+    fn schedule_post_nudge_daily_audit_reprobe(&mut self, cx: &mut Context<Self>) {
+        if self.sim_mode {
+            return;
+        }
+        self.daily_audit_reprobe_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(DAILY_AUDIT_POST_NUDGE_REPROBE_DELAY)
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.daily_audit_reprobe_task = None;
+                shell.maybe_refresh_active_daily_audit(true, cx);
+            });
+        }));
+    }
+
+    /// Handles a left-click on the Bottom Status Bar Daily Audit button by safely injecting a `RULE-021` prompt nudge
+    /// into the active coding-agent Session (with strict guards for external apps, plain shells, exited, and busy runs).
+    pub(crate) fn nudge_active_session_daily_audit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pill) = self.active_status_bar_audit_pill() else {
+            return;
+        };
+        let controller = self.runtime.controller();
+        let Some(active_session_id) = controller.active_session_id() else {
+            let _ = self.push_toast(
+                ToastRequest::new(
+                    ToastKind::Info,
+                    "Open an agent session first to run the daily audit",
+                ),
+                cx,
+            );
+            return;
+        };
+        let Some(active_session) = controller.session(active_session_id) else {
+            return;
+        };
+        let action = plan_daily_audit_nudge_action(
+            active_session.is_external_app(),
+            active_session.detected_agent,
+            active_session.status,
+        );
+        match action {
+            DailyAuditNudgePlan::RejectExternalApp => {
+                let _ = self.push_toast(
+                    ToastRequest::new(
+                        ToastKind::Info,
+                        "Active session is an external app — switch to an agent terminal session to nudge the daily audit",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            DailyAuditNudgePlan::RejectStopped => {
+                let _ = self.push_toast(
+                    ToastRequest::new(
+                        ToastKind::Info,
+                        "Active session has stopped — switch to a live agent session to run the daily audit",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            DailyAuditNudgePlan::RejectPlainShell => {
+                let _ = self.push_toast(
+                    ToastRequest::new(
+                        ToastKind::Info,
+                        "Active session is a plain shell — start a coding agent first to run the daily audit",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            DailyAuditNudgePlan::PasteOnlyBusy | DailyAuditNudgePlan::PasteAndSubmit => {}
+        }
+
+        if self.in_flight_audit_nudges.contains(&active_session_id) {
+            let _ = self.push_toast(
+                ToastRequest::new(
+                    ToastKind::Info,
+                    "Daily audit nudge already submitting to active session",
+                ),
+                cx,
+            );
+            return;
+        }
+
+        let prompt = build_daily_audit_nudge_prompt(
+            &pill.repo_label,
+            &pill.recommended_audit,
+            pill.days_overdue,
+        );
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
+        if let Err(err) = self
+            .runtime
+            .send_paste_to_session(active_session_id, &prompt)
+        {
+            let _ = self.push_toast(
+                ToastRequest::new(
+                    ToastKind::Error,
+                    format!("Failed to paste daily audit nudge: {err}"),
+                ),
+                cx,
+            );
+            return;
+        }
+
+        self.snapshot_dirty = true;
+        self.terminal_selection.clear();
+        self.focus_handle.focus(window);
+        self.reschedule_deadline_timer_if_sooner(cx);
+
+        if action == DailyAuditNudgePlan::PasteOnlyBusy {
+            let _ = self.push_toast(
+                ToastRequest::new(
+                    ToastKind::Info,
+                    "Audit nudge pasted (session busy — press Enter when ready)",
+                ),
+                cx,
+            );
+            self.schedule_post_nudge_daily_audit_reprobe(cx);
+            cx.notify();
+            return;
+        }
+
+        self.in_flight_audit_nudges.insert(active_session_id);
+        let recommended_audit = pill.recommended_audit.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(COORDINATED_DISPATCH_SUBMIT_DELAY)
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.in_flight_audit_nudges.remove(&active_session_id);
+                if shell
+                    .runtime
+                    .controller()
+                    .session(active_session_id)
+                    .is_none()
+                {
+                    return;
+                }
+                shell.runtime.set_timestamp_ms(shell.elapsed_ms());
+                match shell.runtime.send_raw_input(active_session_id, b"\r") {
+                    Ok(()) => {
+                        shell.snapshot_dirty = true;
+                        let _ = shell.push_toast(
+                            ToastRequest::new(
+                                ToastKind::Success,
+                                format!("Nudged active session to run {recommended_audit}"),
+                            ),
+                            cx,
+                        );
+                        shell.schedule_post_nudge_daily_audit_reprobe(cx);
+                        shell.reschedule_deadline_timer_if_sooner(cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        let _ = shell.push_toast(
+                            ToastRequest::new(
+                                ToastKind::Error,
+                                format!("Failed to submit daily audit nudge: {err}"),
+                            ),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Renders the Bottom Status Bar inside `StatusBarPanelView` for `AnyView::cached` isolation.
     fn render_status_bar_panel_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let breathing_now_ms = if self.sim_mode {
+            SIM_BREATHING_NOW_MS
+        } else {
+            self.elapsed_ms()
+        };
         match self.build_status_bar_view() {
             Some(view) => render_status_bar(
                 &view,
                 self.theme_colors,
                 self.app_settings.debug_mode,
                 self.debug_hud_open,
+                breathing_now_ms,
                 cx,
             )
             .into_any_element(),
@@ -20063,6 +20461,72 @@ const fn sidebar_breathing_next_deadline_ms(
     } else {
         None
     }
+}
+
+/// Returns the next 20 Hz status-bar breathing deadline strictly while the Daily Audit button is visible (`0 Hz` otherwise, `RULE-024`).
+const fn status_bar_breathing_next_deadline_ms(
+    now_ms: u64,
+    audit_pill_visible: bool,
+) -> Option<u64> {
+    if audit_pill_visible {
+        Some(now_ms.saturating_add(crate::theme::BREATHING_FRAME_INTERVAL_MS))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when cached Daily Audit state should be re-probed (absent, older than 10 min, or local date rolled over).
+fn should_refresh_daily_audit_cache(
+    cached: Option<&CachedDailyAuditStatus>,
+    now_ms: u64,
+    today_ymd: (i32, u32, u32),
+) -> bool {
+    let Some(entry) = cached else {
+        return true;
+    };
+    if now_ms.saturating_sub(entry.fetched_at_ms) >= DAILY_AUDIT_REFRESH_INTERVAL_MS {
+        return true;
+    }
+    entry
+        .result
+        .as_ref()
+        .is_some_and(|probe| probe.evaluated_today_ymd != today_ymd)
+}
+
+/// Planned action when the user clicks the Bottom Status Bar Daily Audit button (`RULE-024`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DailyAuditNudgePlan {
+    /// Active session is an external app (not an interactive terminal agent).
+    RejectExternalApp,
+    /// Active session is a plain interactive shell (never inject natural-language commands into a shell).
+    RejectPlainShell,
+    /// Active session has stopped and cannot accept terminal input.
+    RejectStopped,
+    /// Active coding-agent session is currently mid-turn: paste without `\r` so we never interrupt it.
+    PasteOnlyBusy,
+    /// Active coding-agent session is idle/waiting: bracketed paste followed by delayed `\r`.
+    PasteAndSubmit,
+}
+
+/// Classifies the safe click action for the active Session before injecting a Daily Audit nudge.
+const fn plan_daily_audit_nudge_action(
+    is_external_app: bool,
+    detected_agent: DetectedAgentKind,
+    status: SessionStatus,
+) -> DailyAuditNudgePlan {
+    if is_external_app {
+        return DailyAuditNudgePlan::RejectExternalApp;
+    }
+    if matches!(status, SessionStatus::Stopped) {
+        return DailyAuditNudgePlan::RejectStopped;
+    }
+    if matches!(detected_agent, DetectedAgentKind::Shell) {
+        return DailyAuditNudgePlan::RejectPlainShell;
+    }
+    if matches!(status, SessionStatus::Running) {
+        return DailyAuditNudgePlan::PasteOnlyBusy;
+    }
+    DailyAuditNudgePlan::PasteAndSubmit
 }
 
 /// Returns `true` strictly for unmodified `Backspace` or unmodified `Delete` so normal typing after `Cmd+C` never deletes selections.
@@ -23145,6 +23609,87 @@ mod tests {
             sidebar_breathing_next_deadline_ms(u64::MAX, true, true),
             Some(u64::MAX)
         );
+        assert_eq!(status_bar_breathing_next_deadline_ms(1_000, false), None);
+        assert_eq!(
+            status_bar_breathing_next_deadline_ms(1_000, true),
+            Some(1_000 + crate::theme::BREATHING_FRAME_INTERVAL_MS)
+        );
+        assert_eq!(
+            status_bar_breathing_next_deadline_ms(u64::MAX, true),
+            Some(u64::MAX)
+        );
+        assert!(should_refresh_daily_audit_cache(None, 1_000, (2026, 4, 10)));
+        let fresh_cache = CachedDailyAuditStatus {
+            result: Some(DailyAuditProbeResult {
+                repo_label: "acme/widget".to_string(),
+                evaluated_today_ymd: (2026, 4, 10),
+                status: None,
+            }),
+            fetched_at_ms: 1_000,
+        };
+        assert!(!should_refresh_daily_audit_cache(
+            Some(&fresh_cache),
+            1_000 + DAILY_AUDIT_REFRESH_INTERVAL_MS - 1,
+            (2026, 4, 10)
+        ));
+        assert!(should_refresh_daily_audit_cache(
+            Some(&fresh_cache),
+            1_000 + DAILY_AUDIT_REFRESH_INTERVAL_MS,
+            (2026, 4, 10)
+        ));
+        assert!(should_refresh_daily_audit_cache(
+            Some(&fresh_cache),
+            2_000,
+            (2026, 4, 11)
+        ));
+        assert_eq!(
+            plan_daily_audit_nudge_action(
+                true,
+                DetectedAgentKind::ClaudeCode,
+                SessionStatus::NeedsAttention
+            ),
+            DailyAuditNudgePlan::RejectExternalApp
+        );
+        assert_eq!(
+            plan_daily_audit_nudge_action(
+                false,
+                DetectedAgentKind::Shell,
+                SessionStatus::NeedsAttention
+            ),
+            DailyAuditNudgePlan::RejectPlainShell
+        );
+        assert_eq!(
+            plan_daily_audit_nudge_action(
+                false,
+                DetectedAgentKind::ClaudeCode,
+                SessionStatus::Stopped
+            ),
+            DailyAuditNudgePlan::RejectStopped
+        );
+        assert_eq!(
+            plan_daily_audit_nudge_action(
+                false,
+                DetectedAgentKind::ClaudeCode,
+                SessionStatus::Running
+            ),
+            DailyAuditNudgePlan::PasteOnlyBusy
+        );
+        assert_eq!(
+            plan_daily_audit_nudge_action(
+                false,
+                DetectedAgentKind::ClaudeCode,
+                SessionStatus::Error
+            ),
+            DailyAuditNudgePlan::PasteAndSubmit
+        );
+        assert_eq!(
+            plan_daily_audit_nudge_action(
+                false,
+                DetectedAgentKind::GeminiAntigravity,
+                SessionStatus::NeedsAttention
+            ),
+            DailyAuditNudgePlan::PasteAndSubmit
+        );
         assert_eq!(
             copy_text_for_history_target(Some("  /workspace/Office  "), "Fallback"),
             "/workspace/Office"
@@ -25340,6 +25885,16 @@ command = "true"
         assert!(!breathing_sidebar_only.contains(PanelDirtyMask::TERMINAL));
         assert!(!breathing_sidebar_only.contains(PanelDirtyMask::RIGHT_DRAWER));
         assert!(!breathing_sidebar_only.contains(PanelDirtyMask::SHELL_CHROME));
+
+        let breathing_status_bar_only = route_panel_dirty_mask(FrameDirtyInputs {
+            status_bar_breathing_tick_changed: true,
+            ..Default::default()
+        });
+        assert_eq!(breathing_status_bar_only, PanelDirtyMask::STATUS_BAR);
+        assert!(!breathing_status_bar_only.contains(PanelDirtyMask::TERMINAL));
+        assert!(!breathing_status_bar_only.contains(PanelDirtyMask::SIDEBAR));
+        assert!(!breathing_status_bar_only.contains(PanelDirtyMask::RIGHT_DRAWER));
+        assert!(!breathing_status_bar_only.contains(PanelDirtyMask::SHELL_CHROME));
 
         let buddy_with_overlay = route_panel_dirty_mask(FrameDirtyInputs {
             buddy_tick_changed: true,

@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::agent_detect::DetectedAgentKind;
+use crate::daily_audit::StatusBarAuditPill;
 use crate::domain::{HostId, SessionTelemetry};
 use crate::error::CoreError;
 use crate::input::shell_single_quote;
@@ -1379,18 +1380,23 @@ pub struct StatusBarInput<'a> {
 pub struct StatusBarView {
     /// Left-hand ordered telemetry and plan-quota segments joined by ` · `.
     pub segments: Vec<StatusBarSegment>,
+    /// Optional clickable breathing Daily Audit button rendered between left segments and right controls.
+    pub audit_pill: Option<StatusBarAuditPill>,
     /// Optional right-hand clickable System Monitor stats group.
     pub system_pill: Option<StatusBarSystemPill>,
 }
 
 impl StatusBarView {
-    /// Joins all visible segments and optional right-hand pill with ` · ` for deterministic testing.
+    /// Joins all visible segments, optional audit button, and optional right-hand pill with ` · ` for deterministic testing.
     pub fn plain_text(&self) -> String {
         let mut parts: Vec<String> = self
             .segments
             .iter()
             .map(StatusBarSegment::display_text)
             .collect();
+        if let Some(audit) = &self.audit_pill {
+            parts.push(audit.label.clone());
+        }
         if let Some(pill) = &self.system_pill {
             parts.push(pill.label.clone());
         }
@@ -1801,6 +1807,7 @@ pub fn project_status_bar_for_agent(
 
     Some(StatusBarView {
         segments,
+        audit_pill: None,
         system_pill,
     })
 }
