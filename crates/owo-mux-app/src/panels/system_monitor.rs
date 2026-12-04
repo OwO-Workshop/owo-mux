@@ -234,7 +234,7 @@ fn render_gauge_bar(
     div()
         .w_full()
         .h(px(height_px))
-        .rounded_full()
+        .rounded_sm()
         .overflow_hidden()
         .bg(rgb(colors.bg_window))
         .border_1()
@@ -243,7 +243,7 @@ fn render_gauge_bar(
             div()
                 .h_full()
                 .w(relative(clamped_ratio))
-                .rounded_full()
+                .rounded_sm()
                 .bg(rgb(fill_color)),
         )
         .into_any_element()

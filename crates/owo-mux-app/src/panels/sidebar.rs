@@ -496,7 +496,7 @@ fn render_drop_insertion_bar(edge: DropBarEdge, colors: ThemeColors) -> AnyEleme
         .left_0()
         .right_0()
         .h(px(DROP_INDICATOR_HEIGHT_PX))
-        .rounded_full()
+        .rounded_sm()
         .bg(rgb(colors.border_accent));
     match edge {
         DropBarEdge::Top => base.top(px(-DROP_INDICATOR_OUTSET_PX)).into_any_element(),
@@ -546,7 +546,8 @@ fn render_inline_rename_input(
             .text_color(rgb(theme::contrasting_foreground_for_bg(
                 colors.accent_primary,
             )))
-            .truncate()
+            .overflow_hidden()
+            .whitespace_nowrap()
             .child(rename_state.draft().to_string())
             .into_any_element()
     } else {
@@ -830,7 +831,7 @@ fn build_sidebar_row_subtitle(
     SidebarRowSubtitle { segments, note }
 }
 
-/// Formats the clickable Sidebar unread attention pill copy (`"{N} waiting"`).
+/// Formats the clickable Sidebar unread attention badge copy (`"{N} waiting"`).
 fn format_unread_attention_label(unread_count: usize) -> String {
     format!("{unread_count} waiting")
 }
@@ -1826,7 +1827,8 @@ pub(crate) fn render_sidebar_panel(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .child(name.clone())
                         .into_any_element()
                 };
@@ -1914,7 +1916,7 @@ pub(crate) fn render_sidebar_panel(
                                 div()
                                     .px_1p5()
                                     .py_0p5()
-                                    .rounded_full()
+                                    .rounded_sm()
                                     .bg(rgb(colors.bg_window))
                                     .text_xs()
                                     .text_color(rgb(colors.text_secondary))
@@ -2017,7 +2019,8 @@ pub(crate) fn render_sidebar_panel(
                     div()
                         .text_sm()
                         .text_color(rgb(title_color))
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .child(session.title.clone())
                         .into_any_element()
                 };
@@ -2111,7 +2114,8 @@ pub(crate) fn render_sidebar_panel(
                                 el.child(
                                     div()
                                         .max_w(px(HOST_BADGE_MAX_WIDTH_PX))
-                                        .truncate()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
                                         .px_1p5()
                                         .py_0p5()
                                         .rounded_sm()
@@ -3117,6 +3121,75 @@ mod tests {
         assert_eq!(
             format_condensed_folder_tooltip("Solo", 1, false),
             "Solo\n1 session · click to collapse"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_and_condensed_waiting_badges_use_rounded_rectangles_not_pills()
+    -> Result<(), owo_mux_core::CoreError> {
+        let sidebar_prod = include_str!("sidebar.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
+        let unread_idx = sidebar_prod.find("unread-attention-badge").ok_or_else(|| {
+            owo_mux_core::CoreError::backend("test", "missing unread-attention-badge")
+        })?;
+        let unread_window = &sidebar_prod[unread_idx..(unread_idx + 240).min(sidebar_prod.len())];
+        assert!(
+            unread_window.contains(".rounded_sm()") || unread_window.contains(".rounded_md()"),
+            "unread-attention-badge must use rounded_sm/rounded_md"
+        );
+        assert!(
+            !unread_window.contains(".rounded_full()"),
+            "unread-attention-badge must not use rounded_full()"
+        );
+
+        let folder_title_idx = sidebar_prod.find(".child(name.clone())").ok_or_else(|| {
+            owo_mux_core::CoreError::backend("test", "missing folder title node")
+        })?;
+        let folder_window = &sidebar_prod[folder_title_idx.saturating_sub(140)..folder_title_idx];
+        assert!(
+            folder_window.contains(".overflow_hidden()")
+                && folder_window.contains(".whitespace_nowrap()")
+                && !folder_window.contains(".truncate()"),
+            "folder title must use overflow_hidden + whitespace_nowrap instead of truncate()"
+        );
+
+        let session_title_idx = sidebar_prod
+            .find(".child(session.title.clone())")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing session title node")
+            })?;
+        let session_window =
+            &sidebar_prod[session_title_idx.saturating_sub(140)..session_title_idx];
+        assert!(
+            session_window.contains(".overflow_hidden()")
+                && session_window.contains(".whitespace_nowrap()")
+                && !session_window.contains(".truncate()"),
+            "session title must use overflow_hidden + whitespace_nowrap instead of truncate()"
+        );
+
+        let sliver_prod = include_str!("buddies_sliver.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing buddies_sliver source")
+            })?;
+        let condensed_idx = sliver_prod
+            .find("condensed-unread-attention-badge")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing condensed-unread-attention-badge")
+            })?;
+        let condensed_window =
+            &sliver_prod[condensed_idx..(condensed_idx + 240).min(sliver_prod.len())];
+        assert!(
+            condensed_window.contains(".rounded_sm()") || condensed_window.contains(".rounded_md()"),
+            "condensed-unread-attention-badge must use rounded_sm/rounded_md"
+        );
+        assert!(
+            !condensed_window.contains(".rounded_full()"),
+            "condensed-unread-attention-badge must not use rounded_full()"
         );
         Ok(())
     }

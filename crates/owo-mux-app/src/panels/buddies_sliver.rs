@@ -31,7 +31,7 @@ const SIDEBAR_POPOVER_EDGE_MARGIN_PX: f32 = 8.0;
 const BUDDY_META_FONT_PX: f32 = 9.0;
 /// Line height in logical pixels for compact Buddy character picker labels (11 px gives 2 px vertical breathing room for 9 px labels).
 const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
-/// Hover opacity applied to the Condensed unread attention pill so GPUI 0.2.2 refreshes tooltip dismissal on mouse-leave.
+/// Hover opacity applied to the Condensed unread attention badge so GPUI 0.2.2 refreshes tooltip dismissal on mouse-leave.
 const CONDENSED_BADGE_HOVER_OPACITY: f32 = 0.85;
 
 /// Viewport and native `WKWebView` clearance inputs for positioning the floating Buddy character picker.
@@ -1278,7 +1278,7 @@ fn condensed_unread_attention_tooltip(unread_count: usize) -> String {
     format!("{unread_count} waiting — click to jump")
 }
 
-/// Computes the WCAG-contrasting foreground text color for the Condensed unread attention pill.
+/// Computes the WCAG-contrasting foreground text color for the Condensed unread attention badge.
 fn condensed_unread_attention_text_color(colors: ThemeColors) -> u32 {
     theme::contrasting_foreground_for_bg(colors.status_attention)
 }
