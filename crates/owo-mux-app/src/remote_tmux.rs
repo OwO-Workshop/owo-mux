@@ -10,18 +10,19 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_mux_core::{
-    CoreError, HostId, LocalHostConfig, RemoteHostConfig, SessionBackend, SessionId,
-    SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
-    TerminalSize, TmuxCommandBlock, TmuxControlEvent, TmuxControlParser, TmuxFlowController,
-    TmuxPaneInfo, TmuxPassthroughUnwrapper, build_remote_tmux_command, build_ssh_control_args,
-    compute_redraw_bounce_size, default_control_socket_path_checked, encode_capture_pane,
-    encode_detach_client, encode_kill_pane, encode_list_panes, encode_new_window,
+    ActivePtyPidSnapshot, CoreError, HostId, LocalHostConfig, OWO_MUX_SESSION_ID_ENV,
+    RemoteHostConfig, SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent,
+    SessionProcessLiveness, SessionSpawnConfig, TerminalSize, TmuxCommandBlock, TmuxControlEvent,
+    TmuxControlParser, TmuxFlowController, TmuxPaneInfo, TmuxPassthroughUnwrapper,
+    build_remote_tmux_command, build_ssh_control_args, compute_redraw_bounce_size,
+    default_control_socket_path_checked, encode_capture_pane, encode_detach_client,
+    encode_kill_pane, encode_list_panes, encode_new_window, encode_new_window_with_env,
     encode_refresh_client_pause_after, encode_refresh_client_size, encode_send_keys_hex,
     encode_set_remain_on_exit, is_idle_shell_command, parse_pane_list, parse_pane_row,
     prepare_ssh_control_socket_dir, validate_pane_id, validate_window_id,
 };
 
-use crate::control_socket::PtyPidProvider;
+use crate::control_socket::{PtyPidProvider, PtySessionPidProvider};
 use crate::local_pty::{
     DEFAULT_COLORTERM, DEFAULT_TERM_PROGRAM, DEFAULT_UTF8_LANG, LocalPtySessionBackend,
     default_scrubbed_env_vars,
@@ -1448,6 +1449,41 @@ impl RemoteTmuxSessionBackend {
         })
     }
 
+    /// Returns a live snapshot callback yielding the isolated local `tmux` server PID, every known
+    /// local `tmux` pane PID, and the `pane_pid -> SessionId` ownership map for attached Sessions.
+    pub fn active_pane_sessions_provider(&self) -> PtySessionPidProvider {
+        let session_pane_infos = Arc::clone(&self.session_pane_infos);
+        let unattached_live_panes = Arc::clone(&self.unattached_live_panes);
+        let local_server_pid = self.local_server_pid.clone();
+        Arc::new(move || {
+            let infos = session_pane_infos.lock().ok()?;
+            let unattached = unattached_live_panes.lock().ok()?;
+            let mut snapshot = ActivePtyPidSnapshot::default();
+            if let Some(server_pid) = &local_server_pid {
+                let raw = server_pid.load(Ordering::Acquire);
+                if raw > 0 {
+                    snapshot.root_pids.insert(raw);
+                }
+            }
+            for (&session_id, (discovered, _)) in infos.iter() {
+                if let Some(pid) = discovered.pane.pane_pid
+                    && pid > 0
+                {
+                    snapshot.root_pids.insert(pid);
+                    snapshot.session_by_root_pid.insert(pid, session_id);
+                }
+            }
+            for discovered in unattached.iter() {
+                if let Some(pid) = discovered.pane.pane_pid
+                    && pid > 0
+                {
+                    snapshot.root_pids.insert(pid);
+                }
+            }
+            Some(snapshot)
+        })
+    }
+
     /// Returns `true` if `unattached_live_panes` changed since the last check and clears the flag.
     pub fn take_unattached_dirty(&self) -> bool {
         self.unattached_dirty.swap(false, Ordering::AcqRel)
@@ -2413,12 +2449,24 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     .working_directory
                     .as_deref()
                     .or(self.host_config.default_working_directory.as_deref());
-                let cmd_str = match encode_new_window(
-                    config.title.as_deref(),
-                    working_dir,
-                    config.program.as_deref(),
-                    &config.args,
-                ) {
+                let session_id_env = config.session_id.raw().to_string();
+                let cmd_result = if self.options.configure_isolated_server {
+                    encode_new_window_with_env(
+                        config.title.as_deref(),
+                        working_dir,
+                        config.program.as_deref(),
+                        &config.args,
+                        &[(OWO_MUX_SESSION_ID_ENV, session_id_env.as_str())],
+                    )
+                } else {
+                    encode_new_window(
+                        config.title.as_deref(),
+                        working_dir,
+                        config.program.as_deref(),
+                        &config.args,
+                    )
+                };
+                let cmd_str = match cmd_result {
                     Ok(cmd) => cmd,
                     Err(err) => {
                         let _ = reply_tx.send(Err(CoreError::from(err)));
@@ -3506,6 +3554,15 @@ impl LocalSessionBackend {
         }
     }
 
+    /// Returns a live snapshot callback yielding active local PTY / `tmux` pane PIDs and their
+    /// attached `SessionId` ownership mappings for fail-closed peer-session auth.
+    pub fn active_pty_sessions_provider(&self) -> PtySessionPidProvider {
+        match self {
+            Self::Tmux(backend) => backend.active_pane_sessions_provider(),
+            Self::Pty(backend) => backend.active_pty_sessions_provider(),
+        }
+    }
+
     /// Initiates FIFO shutdown on the local `tmux -C` backend when active.
     pub(crate) fn begin_shutdown_tmux(&self) {
         if let Self::Tmux(backend) = self {
@@ -3688,6 +3745,11 @@ impl MultiHostSessionBackend {
     /// Returns a live snapshot callback yielding all active local PTY / `tmux` pane PIDs owned by OwO Mux.
     pub fn active_pty_pids_provider(&self) -> PtyPidProvider {
         self.local.active_pty_pids_provider()
+    }
+
+    /// Returns a live snapshot callback yielding active local PTY / `tmux` pane PIDs and owning `SessionId`s.
+    pub fn active_pty_sessions_provider(&self) -> PtySessionPidProvider {
+        self.local.active_pty_sessions_provider()
     }
 
     /// Registers a remote SSH `tmux` backend for `host_id`.

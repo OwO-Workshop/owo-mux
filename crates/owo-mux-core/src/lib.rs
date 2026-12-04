@@ -137,28 +137,29 @@ pub use context_drawer::{
 #[cfg(any(test, feature = "sim"))]
 pub use control::SimControlServer;
 pub use control::{
-    ArtifactStateSnapshot, AttentionColorUpdate, BuddySpriteCommand, CapabilityTier,
-    CockpitStateSnapshot, ControlCommand, ControlError, ControlPeerOrigin, ControlServer,
-    CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
-    DispatchLauncherSnapshot, FocusTarget, HealthReport, HealthStatus, HostConnectionStatus,
-    JSONRPC_CAPABILITY_DENIED, JSONRPC_EXECUTION_ERROR, JSONRPC_INTERNAL_ERROR,
-    JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
-    LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
-    MAX_PROCESS_ANCESTRY_DEPTH, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES,
-    MAX_UNIX_SOCKET_PATH_BYTES, MAX_WASM_PANEL_ID_LEN, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
-    McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, PopoverAction,
+    ActivePtyPidSnapshot, ArtifactStateSnapshot, AttentionColorUpdate, BuddySpriteCommand,
+    CapabilityTier, CockpitStateSnapshot, ControlCommand, ControlError, ControlPeerOrigin,
+    ControlServer, CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
+    DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, DispatchLauncherSnapshot, FocusTarget, HealthReport,
+    HealthStatus, HostConnectionStatus, JSONRPC_CAPABILITY_DENIED, JSONRPC_EXECUTION_ERROR,
+    JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, LayoutPreset, MAX_CONTROL_MESSAGE_BYTES,
+    MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, MAX_PROCESS_ANCESTRY_DEPTH, MAX_SEND_KEY_EVENTS,
+    MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES, MAX_WASM_PANEL_ID_LEN, MCP_PROTOCOL_VERSION,
+    MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, PopoverAction,
     RegisteredWasmPanel, ScreenshotWindow, SettingsStateSnapshot, StageRectSnapshot,
     StatusBarSettingsUpdate, TicketsStateSnapshot, ToastActionRequest, UiHeartbeat,
     UiNavigationTarget, UiStateSnapshot, WindowsStateSnapshot, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, artifact_kind_wire_name,
-    classify_peer_origin, classify_peer_origin_with_tty, current_epoch_ms,
-    decode_control_health_response, decode_control_socket_response,
-    default_app_control_socket_path, detect_layout_preset, encode_control_ctl_request,
-    encode_control_health_request, encode_control_socket_request,
+    authorize_command_for_peer, classify_peer_origin, classify_peer_origin_with_session,
+    classify_peer_origin_with_tty, current_epoch_ms, decode_control_health_response,
+    decode_control_socket_response, default_app_control_socket_path, detect_layout_preset,
+    encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
     encode_control_watch_stage_request, evaluate_ui_heartbeat, execute_get_session_status,
     execute_list_sessions, execute_read_terminal, execute_send_keys, execute_set_theme,
     handle_control_socket_line, handle_control_socket_line_with_health,
-    handle_control_socket_line_with_health_and_origin, handle_removed_keep_alive_popover,
+    handle_control_socket_line_with_health_and_origin,
+    handle_control_socket_line_with_health_origin_and_session, handle_removed_keep_alive_popover,
     jsonrpc_error_line, parse_ambient_or_custom_arg, parse_ambient_preset_arg,
     parse_attention_color_spec, parse_control_watch_stage_request,
     parse_default_sidebar_mode_arg, parse_mcp_config, parse_one_based_index_str, parse_panel_slot,
@@ -179,7 +180,7 @@ pub use control::{
     serialize_ui_state_payload, serialize_windows_state_payload, session_id_to_json,
     tool_tier_by_name, validate_unix_socket_path, validate_wasm_panel_id,
 };
-pub use controller::CockpitController;
+pub use controller::{CockpitController, ExternalAppReleaseOutcome};
 pub use debug_perf::{
     DEBUG_FRAME_RING_CAPACITY, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
     DEBUG_MODE_REQUIRED_ERROR, DebugBenchmarkMetric, DebugBenchmarkSuiteReport, DebugHudSnapshot,
@@ -306,8 +307,8 @@ pub use selection::{
 #[cfg(any(test, feature = "sim"))]
 pub use session_backend::SimSessionBackend;
 pub use session_backend::{
-    SessionBackend, SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness,
-    SessionSpawnConfig, compute_redraw_bounce_size,
+    OWO_MUX_SESSION_ID_ENV, SessionBackend, SessionMetadataSnapshot, SessionOutputEvent,
+    SessionProcessLiveness, SessionSpawnConfig, compute_redraw_bounce_size,
 };
 pub use session_history::{
     DEFAULT_SESSION_HISTORY_RELATIVE_PATH, MAX_SESSION_HISTORY_ENTRIES, RankedSessionTrackerItem,
@@ -473,7 +474,8 @@ pub use tmux_control::{
     TmuxControlParser, TmuxFlowController, TmuxLayoutChange, TmuxPaneInfo,
     TmuxPassthroughUnwrapper, TmuxPauseRecovery, TmuxProtocolError, decode_tmux_octal_bytes,
     encode_capture_pane, encode_continue_pane, encode_detach_client, encode_kill_pane,
-    encode_list_panes, encode_new_window, encode_refresh_client_pause_after,
+    encode_list_panes, encode_new_window, encode_new_window_with_env,
+    encode_refresh_client_pause_after,
     encode_refresh_client_size, encode_send_keys_hex, encode_set_remain_on_exit, parse_pane_list,
     parse_pane_row, unwrap_tmux_passthrough_sequences, validate_pane_id, validate_window_id,
 };

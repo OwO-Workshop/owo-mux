@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -378,6 +378,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "set_buddy_sprite"
         | "set_buddy_note"
         | "register_external_app_session"
+        | "release_external_app_session"
         | "set_session_status"
         | "create_palette"
         | "list_palettes"
@@ -1927,7 +1928,7 @@ pub enum ControlCommand {
         /// Target Session ID to query.
         session_id: SessionId,
     },
-    /// Registers or idempotently updates a generic external desktop app Session without creating a PTY.
+    /// Registers or idempotently updates a generic external desktop app Session, or adopts an existing PTY Session in-place.
     RegisterExternalAppSession {
         /// Display title rendered on the Sidebar Session card.
         title: String,
@@ -1939,6 +1940,13 @@ pub enum ControlCommand {
         pid: Option<u32>,
         /// Optional Sidebar folder ID or display name (created if absent).
         folder: Option<String>,
+        /// Optional existing Session ID to adopt in-place instead of creating a new Sidebar row.
+        adopt_session_id: Option<SessionId>,
+    },
+    /// Detaches an external app from an adopted PTY Session (restoring prior title and terminal view) or closes a pure non-PTY external Session.
+    ReleaseExternalAppSession {
+        /// Target Session ID to release.
+        session_id: SessionId,
     },
     /// Updates a Session's live status (`running|needs_attention|error|stopped`) and optional custom Sidebar subtitle.
     SetSessionStatus {
@@ -2118,6 +2126,7 @@ impl ControlCommand {
             | Self::SetBuddySprite { .. }
             | Self::SetBuddyNote { .. }
             | Self::RegisterExternalAppSession { .. }
+            | Self::ReleaseExternalAppSession { .. }
             | Self::SetSessionStatus { .. }
             | Self::CreatePalette { .. }
             | Self::ListPalettes
@@ -2188,6 +2197,7 @@ impl ControlCommand {
             Self::ListSessions { .. } => "list_sessions",
             Self::GetSessionStatus { .. } => "get_session_status",
             Self::RegisterExternalAppSession { .. } => "register_external_app_session",
+            Self::ReleaseExternalAppSession { .. } => "release_external_app_session",
             Self::SetSessionStatus { .. } => "set_session_status",
             Self::GetSessionStageRect { .. } => "get_session_stage_rect",
             Self::ListConfiguredApps => "list_configured_apps",
@@ -3300,7 +3310,14 @@ impl ControlCommand {
                 reject_unknown_keys(
                     name,
                     args,
-                    &["title", "bundle_id", "app_name", "pid", "folder"],
+                    &[
+                        "title",
+                        "bundle_id",
+                        "app_name",
+                        "pid",
+                        "folder",
+                        "adopt_session_id",
+                    ],
                 )?;
                 let title = require_non_empty_string(name, args, "title")?;
                 if title.chars().any(char::is_control) {
@@ -3330,6 +3347,10 @@ impl ControlCommand {
                     }
                 };
                 let folder = optional_non_empty_string(name, args, "folder")?;
+                let adopt_session_id = match args.get("adopt_session_id") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(value) => Some(parse_session_id_json_value(name, value)?),
+                };
                 let target = ExternalAppTarget::new(bundle_id, app_name, pid, None).map_err(
                     |err| ControlError::InvalidParams {
                         tool: name.into(),
@@ -3342,7 +3363,13 @@ impl ControlCommand {
                     app_name: target.app_name,
                     pid: target.pid,
                     folder,
+                    adopt_session_id,
                 })
+            }
+            "release_external_app_session" => {
+                reject_unknown_keys(name, args, &["session_id"])?;
+                let session_id = require_session_id(name, args)?;
+                Ok(Self::ReleaseExternalAppSession { session_id })
             }
             "set_session_status" => {
                 reject_unknown_keys(name, args, &["session_id", "status", "subtitle"])?;
@@ -4152,6 +4179,7 @@ impl ControlCommand {
                 app_name,
                 pid,
                 folder,
+                adopt_session_id,
             } => {
                 map.insert("title".into(), JsonValue::String(title.clone()));
                 if let Some(bundle_id) = bundle_id {
@@ -4166,6 +4194,12 @@ impl ControlCommand {
                 if let Some(folder) = folder {
                     map.insert("folder".into(), JsonValue::String(folder.clone()));
                 }
+                if let Some(adopt_id) = adopt_session_id {
+                    map.insert("adopt_session_id".into(), session_id_to_json(*adopt_id));
+                }
+            }
+            Self::ReleaseExternalAppSession { session_id } => {
+                map.insert("session_id".into(), session_id_to_json(*session_id));
             }
             Self::SetSessionStatus {
                 session_id,
@@ -7140,6 +7174,7 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
             | "list_sessions"
             | "get_session_status"
             | "register_external_app_session"
+            | "release_external_app_session"
             | "set_session_status"
             | "get_session_stage_rect"
             | "list_configured_apps"
@@ -7259,6 +7294,102 @@ where
     }
 
     ControlPeerOrigin::Unverified
+}
+
+/// Snapshot of live local PTY / `tmux` root PIDs and attached `SessionId` ownership for `control.sock` peer auth.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivePtyPidSnapshot {
+    /// Every active local PTY/pane root PID (plus local `tmux` server and unattached pane PIDs).
+    pub root_pids: HashSet<u32>,
+    /// Mapping from each attached Session's local PTY/pane root PID to its owning `SessionId`.
+    pub session_by_root_pid: HashMap<u32, SessionId>,
+}
+
+/// Classifies `peer_pid` using both parent-PID ancestry and controlling-TTY device matching while
+/// also resolving the owning `SessionId` when the peer belongs to an attached local PTY Session.
+pub fn classify_peer_origin_with_session<F>(
+    peer_pid: u32,
+    peer_tdev: Option<u32>,
+    snapshot: &ActivePtyPidSnapshot,
+    tdev_to_root_pid: &HashMap<u32, u32>,
+    parent_pid_lookup: F,
+) -> (ControlPeerOrigin, Option<SessionId>)
+where
+    F: FnMut(u32) -> Option<u32>,
+{
+    if peer_pid == 0 {
+        return (ControlPeerOrigin::Unverified, None);
+    }
+    if let Some(tdev) = peer_tdev
+        && tdev != 0
+        && tdev != u32::MAX
+        && let Some(&matched_root_pid) = tdev_to_root_pid.get(&tdev)
+    {
+        let owner = snapshot.session_by_root_pid.get(&matched_root_pid).copied();
+        return (
+            ControlPeerOrigin::InsidePty {
+                peer_pid,
+                pty_pid: matched_root_pid,
+            },
+            owner,
+        );
+    }
+    let origin = classify_peer_origin(peer_pid, &snapshot.root_pids, parent_pid_lookup);
+    let owner = match origin {
+        ControlPeerOrigin::InsidePty { pty_pid, .. } => {
+            snapshot.session_by_root_pid.get(&pty_pid).copied()
+        }
+        ControlPeerOrigin::External | ControlPeerOrigin::Unverified => None,
+    };
+    (origin, owner)
+}
+
+/// Enforces fail-closed session-ownership authorization for external-app adoption, status updates,
+/// and release commands invoked from inside a PTY or unverified peer (`RULE-025`, `PROG-064`).
+///
+/// External peers may target any existing Session. PTY peers (`ControlPeerOrigin::InsidePty`) may
+/// only adopt, update status on, or release their own local PTY Session; cross-session targets and
+/// unverified peers are rejected with `ControlError::CapabilityDenied`.
+pub fn authorize_command_for_peer(
+    command: &ControlCommand,
+    peer_origin: ControlPeerOrigin,
+    peer_session_id: Option<SessionId>,
+) -> Result<(), ControlError> {
+    if matches!(peer_origin, ControlPeerOrigin::External) {
+        return Ok(());
+    }
+    let (target_session_id, action_verb) = match command {
+        ControlCommand::RegisterExternalAppSession {
+            adopt_session_id: Some(target_id),
+            ..
+        } => (*target_id, "adopt"),
+        ControlCommand::ReleaseExternalAppSession { session_id } => (*session_id, "release"),
+        ControlCommand::SetSessionStatus { session_id, .. } => (*session_id, "update status for"),
+        _ => return Ok(()),
+    };
+    if matches!(peer_origin, ControlPeerOrigin::InsidePty { .. })
+        && peer_session_id == Some(target_session_id)
+    {
+        return Ok(());
+    }
+    let reason = match peer_origin {
+        ControlPeerOrigin::InsidePty { peer_pid, pty_pid } => match peer_session_id {
+            Some(owner_id) => format!(
+                "permission denied: PTY peer may only {action_verb} its own session (peer pid {peer_pid}, pty root pid {pty_pid}, owner {owner_id}, target {target_session_id})"
+            ),
+            None => format!(
+                "permission denied: PTY peer may only {action_verb} its own session (peer pid {peer_pid}, pty root pid {pty_pid} is not mapped to {target_session_id})"
+            ),
+        },
+        ControlPeerOrigin::Unverified | ControlPeerOrigin::External => format!(
+            "permission denied: peer process ownership could not be verified to {action_verb} {target_session_id} (fail-closed)"
+        ),
+    };
+    Err(ControlError::CapabilityDenied {
+        tool: command.tool_name().to_string(),
+        tier: command.tier(),
+        reason,
+    })
 }
 
 /// Classifies `peer_pid` using both parent-PID ancestry and controlling-TTY device matching (`PROG-038`).
@@ -7783,6 +7914,31 @@ impl UiHeartbeat {
 }
 
 /// Handles one JSON-RPC 2.0 request arriving directly on the `0o600` Unix control socket,
+/// delegating `"health"` to `health`, enforcing PTY-ancestry `McpPolicy` restrictions on `"ctl/call"`,
+/// and enforcing fail-closed peer session ownership on adoption/release/status mutations.
+pub fn handle_control_socket_line_with_health_origin_and_session<F, H>(
+    line: &str,
+    policy: McpPolicy,
+    peer_origin: ControlPeerOrigin,
+    peer_session_id: Option<SessionId>,
+    mut health: H,
+    mut dispatch: F,
+) -> String
+where
+    F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
+    H: FnMut() -> JsonValue,
+{
+    handle_control_socket_line_inner(
+        line,
+        policy,
+        peer_origin,
+        peer_session_id,
+        Some(&mut health),
+        &mut dispatch,
+    )
+}
+
+/// Handles one JSON-RPC 2.0 request arriving directly on the `0o600` Unix control socket,
 /// delegating `"health"` to the non-blocking `health` callback without touching `dispatch`
 /// and enforcing PTY-ancestry `McpPolicy` restrictions on `"ctl/call"` according to `peer_origin`.
 pub fn handle_control_socket_line_with_health_and_origin<F, H>(
@@ -7796,7 +7952,14 @@ where
     F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
     H: FnMut() -> JsonValue,
 {
-    handle_control_socket_line_inner(line, policy, peer_origin, Some(&mut health), &mut dispatch)
+    handle_control_socket_line_inner(
+        line,
+        policy,
+        peer_origin,
+        None,
+        Some(&mut health),
+        &mut dispatch,
+    )
 }
 
 /// Handles one JSON-RPC 2.0 request arriving directly on the `0o600` Unix control socket,
@@ -7820,6 +7983,7 @@ where
         line,
         policy,
         ControlPeerOrigin::External,
+        None,
         Some(&mut health),
         &mut dispatch,
     )
@@ -7836,6 +8000,7 @@ where
         policy,
         ControlPeerOrigin::External,
         None,
+        None,
         &mut dispatch,
     )
 }
@@ -7846,6 +8011,7 @@ fn handle_control_socket_line_inner(
     line: &str,
     policy: McpPolicy,
     peer_origin: ControlPeerOrigin,
+    peer_session_id: Option<SessionId>,
     health: Option<&mut dyn FnMut() -> JsonValue>,
     dispatch: &mut dyn FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
 ) -> String {
@@ -7879,6 +8045,9 @@ fn handle_control_socket_line_inner(
                     return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
                 }
             };
+            if let Err(err) = authorize_command_for_peer(&command, peer_origin, peer_session_id) {
+                return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+            }
             match dispatch(command) {
                 Ok(payload) => jsonrpc_result_line(response_id, payload),
                 Err(err) => jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string()),
@@ -8933,7 +9102,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "register_external_app_session",
-            "Register or idempotently update a generic external local desktop application Session in the Sidebar without creating a PTY.",
+            "Register or idempotently update a generic external local desktop application Session in the Sidebar, or adopt an existing PTY Session in-place via adopt_session_id.",
             json_object_schema(
                 &[
                     (
@@ -8961,8 +9130,25 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         SchemaType::Scalar("string"),
                         "Optional Sidebar folder name or ID (created if absent)",
                     ),
+                    (
+                        "adopt_session_id",
+                        SchemaType::Scalar("integer"),
+                        "Optional existing PTY Session numeric ID to adopt in-place",
+                    ),
                 ],
                 &["title"],
+            ),
+        ),
+        tool_descriptor(
+            "release_external_app_session",
+            "Detach an external desktop app from an adopted PTY Session (restoring its prior title and terminal view) or close a pure non-PTY external Session.",
+            json_object_schema(
+                &[(
+                    "session_id",
+                    SchemaType::Scalar("integer"),
+                    "Target Session numeric id",
+                )],
+                &["session_id"],
             ),
         ),
         tool_descriptor(
@@ -11109,6 +11295,7 @@ impl ControlServer for SimControlServer {
                 app_name,
                 pid,
                 folder,
+                adopt_session_id,
             } => {
                 let target = ExternalAppTarget::new(bundle_id, app_name, pid, None).map_err(
                     |err| ControlError::InvalidParams {
@@ -11116,13 +11303,36 @@ impl ControlServer for SimControlServer {
                         message: err.to_string(),
                     },
                 )?;
-                let session_id = self.runtime.register_external_app_session(
-                    title,
-                    target,
-                    folder.as_deref(),
-                )?;
+                let (session_id, adopted) = match adopt_session_id {
+                    Some(target_id) => (
+                        self.runtime.adopt_external_app_session(
+                            target_id,
+                            title,
+                            target,
+                            folder.as_deref(),
+                        )?,
+                        true,
+                    ),
+                    None => (
+                        self.runtime.register_external_app_session(
+                            title,
+                            target,
+                            folder.as_deref(),
+                        )?,
+                        false,
+                    ),
+                };
                 let mut out = BTreeMap::new();
                 out.insert("session_id".into(), session_id_to_json(session_id));
+                out.insert("adopted".into(), JsonValue::Bool(adopted));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ReleaseExternalAppSession { session_id } => {
+                let outcome = self.runtime.release_external_app_session(session_id)?;
+                let mut out = BTreeMap::new();
+                out.insert("session_id".into(), session_id_to_json(outcome.session_id));
+                out.insert("released".into(), JsonValue::Bool(outcome.released));
+                out.insert("closed".into(), JsonValue::Bool(outcome.closed));
                 Ok(JsonValue::Object(out))
             }
             ControlCommand::SetSessionStatus {

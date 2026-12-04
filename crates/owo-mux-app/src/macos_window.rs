@@ -10,6 +10,8 @@ use owo_mux_core::{ExternalAppTarget, SessionId, StageRectSnapshot};
 #[cfg(target_os = "macos")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use crate::wakeup::WakeupSignal;
+
 /// Logical macOS screen rectangle in AppKit/Cocoa bottom-left global coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CocoaRect {
@@ -163,6 +165,8 @@ struct StageSubscriber {
     id: u64,
     /// Target Session identifier being watched.
     session_id: SessionId,
+    /// `true` when the watched Session carried an `ExternalAppTarget` at subscription time.
+    watched_external_app: bool,
     /// Last snapshot delivered to this subscriber for strict change deduplication.
     last_sent: StageRectSnapshot,
     /// Channel carrying changed snapshots (`Some`) or clean stream termination (`None`).
@@ -245,6 +249,25 @@ impl StageRectHubState {
         let mut idx = 0usize;
         while idx < self.subscribers.len() {
             let session_id = self.subscribers[idx].session_id;
+            let released_external_app = self.subscribers[idx].watched_external_app
+                && self
+                    .sessions
+                    .get(&session_id)
+                    .is_some_and(Option::is_none);
+            if released_external_app {
+                if let Some(mut next_snapshot) = self.compute_snapshot(session_id) {
+                    next_snapshot.selected = false;
+                    if next_snapshot != self.subscribers[idx].last_sent {
+                        let _ = self.subscribers[idx].tx.send(Some(next_snapshot));
+                    }
+                }
+                let removed = self.subscribers.swap_remove(idx);
+                let _ = removed.tx.send(None);
+                if let Some(fd) = removed.wake_fd {
+                    poke_wake_fd(fd);
+                }
+                continue;
+            }
             match self.compute_snapshot(session_id) {
                 Some(next_snapshot) => {
                     if next_snapshot != self.subscribers[idx].last_sent {
@@ -318,11 +341,18 @@ impl Drop for StageSubscription {
 pub struct StageRectHub {
     /// Synchronized cockpit geometry, session registry, and active subscriber list.
     state: Mutex<StageRectHubState>,
+    /// Optional coalescing wakeup signal fired when an external app terminates or disconnects `watch-stage`.
+    lifecycle_wakeup: Option<WakeupSignal>,
 }
 
 impl StageRectHub {
     /// Creates an empty `StageRectHub` bound to OwO Mux's process ID `mux_pid`.
     pub fn new(mux_pid: u32) -> Self {
+        Self::new_with_wakeup(mux_pid, None)
+    }
+
+    /// Creates an empty `StageRectHub` bound to `mux_pid` with an optional external-app lifecycle wakeup signal.
+    pub fn new_with_wakeup(mux_pid: u32, lifecycle_wakeup: Option<WakeupSignal>) -> Self {
         Self {
             state: Mutex::new(StageRectHubState {
                 mux_pid,
@@ -336,6 +366,22 @@ impl StageRectHub {
                 subscribers: Vec::new(),
                 closed: false,
             }),
+            lifecycle_wakeup,
+        }
+    }
+
+    /// Signals `lifecycle_wakeup` when at least one Session currently tracks an external desktop app.
+    pub fn signal_external_app_lifecycle_wakeup(&self) {
+        let Some(wakeup) = &self.lifecycle_wakeup else {
+            return;
+        };
+        let has_external = self
+            .lock_state()
+            .sessions
+            .values()
+            .any(Option::is_some);
+        if has_external {
+            wakeup.signal();
         }
     }
 
@@ -365,6 +411,10 @@ impl StageRectHub {
         if state.closed {
             return None;
         }
+        let watched_external_app = state
+            .sessions
+            .get(&session_id)
+            .is_some_and(Option::is_some);
         let initial = state.compute_snapshot(session_id)?;
         let id = state.next_sub_id;
         state.next_sub_id = state.next_sub_id.saturating_add(1);
@@ -372,6 +422,7 @@ impl StageRectHub {
         state.subscribers.push(StageSubscriber {
             id,
             session_id,
+            watched_external_app,
             last_sent: initial,
             tx,
             wake_fd,
@@ -386,11 +437,20 @@ impl StageRectHub {
         ))
     }
 
-    /// Removes subscriber `id` immediately.
+    /// Removes subscriber `id` immediately and wakes external-app PID checks if it watched an external app.
     fn unsubscribe(&self, id: u64) {
-        let mut state = self.lock_state();
-        if let Some(pos) = state.subscribers.iter().position(|sub| sub.id == id) {
-            state.subscribers.swap_remove(pos);
+        let should_wake = {
+            let mut state = self.lock_state();
+            if let Some(pos) = state.subscribers.iter().position(|sub| sub.id == id) {
+                let removed = state.subscribers.swap_remove(pos);
+                removed.watched_external_app
+                    && state.sessions.values().any(Option::is_some)
+            } else {
+                false
+            }
+        };
+        if should_wake && let Some(wakeup) = &self.lifecycle_wakeup {
+            wakeup.signal();
         }
     }
 
@@ -698,7 +758,8 @@ mod macos_ffi {
         NSWindowDidExitFullScreenNotification, NSWindowDidMiniaturizeNotification,
         NSWindowDidMoveNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
         NSWindowTitleVisibility, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
-        NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
+        NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
+        NSWorkspaceDidUnhideApplicationNotification,
     };
     use objc2_foundation::{
         MainThreadMarker, NSNotification, NSNotificationCenter, NSNotificationName,
@@ -968,14 +1029,16 @@ mod macos_ffi {
             let mut window_tokens = Vec::new();
             let mut blocks = Vec::new();
 
-            let workspace_names: [&NSNotificationName; 3] = unsafe {
+            let workspace_names: [&NSNotificationName; 4] = unsafe {
                 [
                     NSWorkspaceDidActivateApplicationNotification,
                     NSWorkspaceDidHideApplicationNotification,
                     NSWorkspaceDidUnhideApplicationNotification,
+                    NSWorkspaceDidTerminateApplicationNotification,
                 ]
             };
-            for name in workspace_names {
+            for (idx, name) in workspace_names.into_iter().enumerate() {
+                let is_terminate = idx == 3;
                 let win_ref = Retained::clone(&ns_window);
                 let hub_ref = Arc::clone(&hub);
                 let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
@@ -983,6 +1046,9 @@ mod macos_ffi {
                     let metrics = MainThreadMarker::new()
                         .and_then(|mtm| query_metrics_for_ns_window(&win_ref, mtm));
                     hub_ref.update_window_and_frontmost(metrics, frontmost);
+                    if is_terminate {
+                        hub_ref.signal_external_app_lifecycle_wakeup();
+                    }
                 });
                 let token = unsafe {
                     workspace_center.addObserverForName_object_queue_usingBlock(
@@ -1370,6 +1436,47 @@ mod tests {
         assert_eq!(hub.subscriber_count(), 1);
         drop(sub_s1);
         assert_eq!(hub.subscriber_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn stage_rect_hub_emits_selected_false_and_closes_watcher_when_adopted_session_releases()
+    -> Result<(), CoreError> {
+        let (wakeup_signal, _wakeup_rx) = crate::wakeup::wakeup_channel();
+        let hub = Arc::new(StageRectHub::new_with_wakeup(
+            1000,
+            Some(wakeup_signal.clone()),
+        ));
+        let s1 = SessionId::new(1);
+        let ext = ExternalAppTarget::new(
+            Some("com.example.docked".into()),
+            Some("Docked".into()),
+            Some(6100),
+            None,
+        )?;
+
+        hub.update_sessions(Some(s1), [(s1, Some(ext.clone()))]);
+        let (sub, initial) = hub
+            .subscribe(s1, None)
+            .ok_or(CoreError::UnknownSession(s1))?;
+        assert!(initial.selected);
+        assert_eq!(hub.subscriber_count(), 1);
+
+        hub.update_sessions(Some(s1), [(s1, None)]);
+        let release_frame = sub
+            .recv()
+            .ok_or_else(|| CoreError::backend("test", "expected selected=false snapshot on release"))?;
+        assert!(!release_frame.selected);
+        assert_eq!(sub.recv(), None);
+        assert_eq!(hub.subscriber_count(), 0);
+
+        hub.update_sessions(Some(s1), [(s1, Some(ext))]);
+        let (sub_drop, _) = hub
+            .subscribe(s1, None)
+            .ok_or(CoreError::UnknownSession(s1))?;
+        assert!(!wakeup_signal.is_pending());
+        drop(sub_drop);
+        assert!(wakeup_signal.is_pending());
         Ok(())
     }
 }

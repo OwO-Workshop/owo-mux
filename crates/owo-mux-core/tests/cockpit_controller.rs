@@ -919,3 +919,128 @@ fn register_external_app_session_upserts_by_pid_bundle_id_and_app_name_with_fold
     );
     Ok(())
 }
+
+#[test]
+fn adopt_and_release_external_app_session_preserves_slot_buddy_folder_and_restores_title()
+-> Result<(), CoreError> {
+    let local = HostId::new("local");
+    let mut controller = CockpitController::new(Host::local(local.clone(), "Local"));
+    let first = controller.create_session(&local, "Shell Alpha".into(), Some("/work/a".into()))?;
+    let second = controller.create_session(&local, "Shell Beta".into(), Some("/work/b".into()))?;
+    let third = controller.create_session(&local, "Shell Gamma".into(), None)?;
+    let existing_folder = controller.create_folder("Workspace")?;
+    controller.set_session_folder(second, Some(&existing_folder.id))?;
+    let original_buddy_id = controller
+        .session(second)
+        .ok_or(CoreError::UnknownSession(second))?
+        .buddy_id;
+    controller.focus_session(third)?;
+    controller.set_session_status(second, SessionStatus::NeedsAttention)?;
+
+    let target_v1 = ExternalAppTarget::new(
+        Some("com.example.viewer".into()),
+        Some("Viewer".into()),
+        Some(4100),
+        None,
+    )?;
+    let adopted_id =
+        controller.adopt_external_app_session(second, "Live Viewer".into(), target_v1, None)?;
+    assert_eq!(adopted_id, second);
+    assert_eq!(controller.sessions().len(), 3);
+    assert_eq!(controller.sessions()[1].id, second);
+    assert_eq!(controller.active_session_id(), Some(second));
+
+    let adopted = controller
+        .session(second)
+        .ok_or(CoreError::UnknownSession(second))?;
+    assert_eq!(adopted.title, "Live Viewer");
+    assert_eq!(adopted.adopted_prior_title.as_deref(), Some("Shell Beta"));
+    assert!(adopted.is_external_app());
+    assert!(adopted.is_adopted_external_app());
+    assert_eq!(adopted.buddy_id, original_buddy_id);
+    assert_eq!(
+        adopted.folder_id.as_deref(),
+        Some(existing_folder.id.as_str())
+    );
+    assert_eq!(adopted.status, SessionStatus::Running);
+    assert!(!adopted.unread_attention);
+
+    let target_v2 = ExternalAppTarget::new(None, Some("Viewer v2".into()), Some(4101), None)?;
+    let readopted = controller.adopt_external_app_session(
+        second,
+        "Live Viewer v2".into(),
+        target_v2,
+        Some("Companions"),
+    )?;
+    assert_eq!(readopted, second);
+    let after_readopt = controller
+        .session(second)
+        .ok_or(CoreError::UnknownSession(second))?;
+    assert_eq!(
+        after_readopt.adopted_prior_title.as_deref(),
+        Some("Shell Beta")
+    );
+    assert_eq!(after_readopt.title, "Live Viewer v2");
+    assert_eq!(
+        after_readopt
+            .external_app
+            .as_ref()
+            .and_then(|ext| ext.pid),
+        Some(4101)
+    );
+    assert_eq!(controller.folders().len(), 2);
+
+    controller.set_session_status(second, SessionStatus::Error)?;
+    let released = controller.release_external_app_session(second)?;
+    assert!(released.released);
+    assert!(!released.closed);
+    assert_eq!(released.session_id, second);
+
+    let restored = controller
+        .session(second)
+        .ok_or(CoreError::UnknownSession(second))?;
+    assert_eq!(restored.title, "Shell Beta");
+    assert_eq!(restored.adopted_prior_title, None);
+    assert!(!restored.is_external_app());
+    assert!(!restored.is_adopted_external_app());
+    assert_eq!(restored.status, SessionStatus::Running);
+    assert!(!restored.unread_attention);
+    assert_eq!(controller.sessions()[1].id, second);
+
+    let idempotent = controller.release_external_app_session(second)?;
+    assert!(!idempotent.released);
+    assert!(!idempotent.closed);
+    assert_eq!(controller.sessions().len(), 3);
+
+    let pure_ext = controller.register_external_app_session(
+        &local,
+        "Standalone Monitor".into(),
+        ExternalAppTarget::new(Some("com.example.standalone".into()), None, Some(5200), None)?,
+        None,
+    )?;
+    assert_eq!(controller.sessions().len(), 4);
+    let closed_pure = controller.release_external_app_session(pure_ext)?;
+    assert!(closed_pure.released);
+    assert!(closed_pure.closed);
+    assert_eq!(controller.session(pure_ext), None);
+    assert_eq!(controller.sessions().len(), 3);
+
+    let missing_id = SessionId::new(999);
+    let folder_count_before = controller.folders().len();
+    assert_eq!(
+        controller.adopt_external_app_session(
+            missing_id,
+            "Missing".into(),
+            ExternalAppTarget::new(None, Some("Ghost".into()), None, None)?,
+            Some("ShouldNotBeCreated"),
+        ),
+        Err(CoreError::UnknownSession(missing_id))
+    );
+    assert_eq!(controller.folders().len(), folder_count_before);
+    assert_eq!(
+        controller.release_external_app_session(missing_id),
+        Err(CoreError::UnknownSession(missing_id))
+    );
+    assert_eq!(controller.sessions()[0].id, first);
+    Ok(())
+}

@@ -290,7 +290,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 49);
+    assert_eq!(tool_names.len(), 50);
     for expected in [
         "get_state",
         "get_settings",
@@ -331,6 +331,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "list_sessions",
         "get_session_status",
         "register_external_app_session",
+        "release_external_app_session",
         "set_session_status",
         "get_session_stage_rect",
         "list_configured_apps",
@@ -382,7 +383,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 62);
+    assert_eq!(opt_in_names.len(), 63);
     for orchestrate_tool in [
         "create_session",
         "dispatch_ticket",
@@ -6777,6 +6778,328 @@ dock = true
             .and_then(|err| err.get("code"))
             .and_then(JsonValue::as_i64),
         Some(JSONRPC_INVALID_PARAMS)
+    );
+    Ok(())
+}
+
+#[test]
+fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> TestResult {
+    use std::collections::{HashMap, HashSet};
+    use owo_mux_core::{
+        ActivePtyPidSnapshot, classify_peer_origin_with_session,
+        handle_control_socket_line_with_health_origin_and_session,
+    };
+
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let second_created = sim.execute(ControlCommand::CreateSession {
+        host_id: None,
+        title: Some("Shell Two".into()),
+        working_directory: None,
+        program: None,
+        args: Vec::new(),
+        activate: false,
+    })?;
+    let s1 = SessionId::new(1);
+    let s2_raw = second_created
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing second session_id")?;
+    let s2 = SessionId::new(s2_raw);
+
+    let snapshot = ActivePtyPidSnapshot {
+        root_pids: HashSet::from([1000, 1001, 1002]),
+        session_by_root_pid: HashMap::from([(1001, s1), (1002, s2)]),
+    };
+    let tdev_map = HashMap::from([(0x1000_0001_u32, 1001_u32), (0x1000_0002_u32, 1002_u32)]);
+    let (origin_s1, owner_s1) = classify_peer_origin_with_session(
+        2001,
+        None,
+        &snapshot,
+        &tdev_map,
+        |pid| match pid {
+            2001 => Some(1001),
+            1001 => Some(1000),
+            1000 => Some(1),
+            _ => None,
+        },
+    );
+    assert_eq!(
+        origin_s1,
+        ControlPeerOrigin::InsidePty {
+            peer_pid: 2001,
+            pty_pid: 1001,
+        }
+    );
+    assert_eq!(owner_s1, Some(s1));
+
+    let (origin_tty_s2, owner_tty_s2) = classify_peer_origin_with_session(
+        9999,
+        Some(0x1000_0002),
+        &snapshot,
+        &tdev_map,
+        |_| Some(1),
+    );
+    assert_eq!(
+        origin_tty_s2,
+        ControlPeerOrigin::InsidePty {
+            peer_pid: 9999,
+            pty_pid: 1002,
+        }
+    );
+    assert_eq!(owner_tty_s2, Some(s2));
+
+    let adopt_s2_cmd = ControlCommand::RegisterExternalAppSession {
+        title: "Hijack Attempt".into(),
+        bundle_id: Some("com.example.app".into()),
+        app_name: Some("App".into()),
+        pid: Some(2001),
+        folder: None,
+        adopt_session_id: Some(s2),
+    };
+    let hijack_line = encode_control_ctl_request(1, &adopt_s2_cmd);
+    let mut dispatched = false;
+    let hijack_resp = handle_control_socket_line_with_health_origin_and_session(
+        &hijack_line,
+        McpPolicy::default(),
+        origin_s1,
+        owner_s1,
+        || JsonValue::Null,
+        |cmd| {
+            dispatched = true;
+            sim.execute(cmd)
+        },
+    );
+    assert!(!dispatched, "cross-session PTY adoption must fail before dispatch");
+    let hijack_err = parse_json(&hijack_resp)?;
+    assert_eq!(
+        hijack_err
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+    assert!(
+        hijack_err
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|msg| msg.contains("permission denied")),
+        "expected permission denied diagnostic, got {hijack_err:?}"
+    );
+
+    let unverified_resp = handle_control_socket_line_with_health_origin_and_session(
+        &hijack_line,
+        McpPolicy::default(),
+        ControlPeerOrigin::Unverified,
+        None,
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    );
+    assert_eq!(
+        parse_json(&unverified_resp)?
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    let cross_status_line = encode_control_ctl_request(
+        2,
+        &ControlCommand::SetSessionStatus {
+            session_id: s2,
+            status: SessionStatus::Error,
+            subtitle: None,
+        },
+    );
+    let cross_status_resp = handle_control_socket_line_with_health_origin_and_session(
+        &cross_status_line,
+        McpPolicy::default(),
+        origin_s1,
+        owner_s1,
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    );
+    assert_eq!(
+        parse_json(&cross_status_resp)?
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    let cross_release_line = encode_control_ctl_request(
+        3,
+        &ControlCommand::ReleaseExternalAppSession { session_id: s2 },
+    );
+    let cross_release_resp = handle_control_socket_line_with_health_origin_and_session(
+        &cross_release_line,
+        McpPolicy::default(),
+        origin_s1,
+        owner_s1,
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    );
+    assert_eq!(
+        parse_json(&cross_release_resp)?
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    let adopt_own_cmd = ControlCommand::RegisterExternalAppSession {
+        title: "Own Docked App".into(),
+        bundle_id: Some("com.example.own".into()),
+        app_name: Some("Own App".into()),
+        pid: Some(2001),
+        folder: None,
+        adopt_session_id: Some(s1),
+    };
+    let adopt_own_line = encode_control_ctl_request(4, &adopt_own_cmd);
+    let adopt_own_resp = handle_control_socket_line_with_health_origin_and_session(
+        &adopt_own_line,
+        McpPolicy::default(),
+        origin_s1,
+        owner_s1,
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    );
+    let adopted_payload = decode_control_socket_response(
+        4,
+        "register_external_app_session",
+        CapabilityTier::Customize,
+        &adopt_own_resp,
+    )?;
+    assert_eq!(
+        adopted_payload.get("session_id").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        adopted_payload.get("adopted").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let own_status_line = encode_control_ctl_request(
+        5,
+        &ControlCommand::SetSessionStatus {
+            session_id: s1,
+            status: SessionStatus::NeedsAttention,
+            subtitle: Some("Ready".into()),
+        },
+    );
+    let own_status_resp = handle_control_socket_line_with_health_origin_and_session(
+        &own_status_line,
+        McpPolicy::default(),
+        origin_s1,
+        owner_s1,
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    );
+    let own_status_payload = decode_control_socket_response(
+        5,
+        "set_session_status",
+        CapabilityTier::Customize,
+        &own_status_resp,
+    )?;
+    assert_eq!(
+        own_status_payload.get("status").and_then(JsonValue::as_str),
+        Some("needs_attention")
+    );
+
+    let own_release_line = encode_control_ctl_request(
+        6,
+        &ControlCommand::ReleaseExternalAppSession { session_id: s1 },
+    );
+    let own_release_resp = handle_control_socket_line_with_health_origin_and_session(
+        &own_release_line,
+        McpPolicy::default(),
+        origin_s1,
+        owner_s1,
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    );
+    let own_release_payload = decode_control_socket_response(
+        6,
+        "release_external_app_session",
+        CapabilityTier::Customize,
+        &own_release_resp,
+    )?;
+    assert_eq!(
+        own_release_payload
+            .get("session_id")
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        own_release_payload
+            .get("released")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        own_release_payload
+            .get("closed")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut mcp_server = McpServer::new(McpPolicy::default(), sim);
+    let mcp_adopted = extract_tool_payload(&call_mcp(
+        &mut mcp_server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{{"name":"register_external_app_session","arguments":{{"title":"MCP Docked","app_name":"MCP App","pid":6001,"adopt_session_id":{s2_raw}}}}}}}"#
+        ),
+    )?)?;
+    assert_eq!(
+        mcp_adopted.get("session_id").and_then(JsonValue::as_u64),
+        Some(s2_raw)
+    );
+    assert_eq!(
+        mcp_adopted.get("adopted").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mcp_released = extract_tool_payload(&call_mcp(
+        &mut mcp_server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{{"name":"release_external_app_session","arguments":{{"session_id":{s2_raw}}}}}}}"#
+        ),
+    )?)?;
+    assert_eq!(
+        mcp_released.get("released").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        mcp_released.get("closed").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let pure_reg = extract_tool_payload(&call_mcp(
+        &mut mcp_server,
+        r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Pure External","app_name":"Pure Tool","pid":6002}}}"#,
+    )?)?;
+    let pure_id = pure_reg
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing pure session_id")?;
+    assert_eq!(
+        pure_reg.get("adopted").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let pure_released = extract_tool_payload(&call_mcp(
+        &mut mcp_server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{{"name":"release_external_app_session","arguments":{{"session_id":{pure_id}}}}}}}"#
+        ),
+    )?)?;
+    assert_eq!(
+        pure_released.get("released").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        pure_released.get("closed").and_then(JsonValue::as_bool),
+        Some(true)
     );
     Ok(())
 }

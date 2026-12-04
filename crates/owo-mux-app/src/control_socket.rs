@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(target_os = "macos")]
 use std::ffi::{c_int, c_short, c_uint, c_void};
 use std::fmt;
@@ -17,8 +17,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use owo_mux_core::{
-    AmbientPreset, AttentionColorUpdate, BuddySpriteCommand, ControlCommand, ControlError,
-    ControlPeerOrigin, ControlServer, CoreError, CycleDirection,
+    ActivePtyPidSnapshot, AmbientPreset, AttentionColorUpdate, BuddySpriteCommand, ControlCommand,
+    ControlError, ControlPeerOrigin, ControlServer, CoreError, CycleDirection,
     DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DefaultSidebarMode, ExternalAppTarget, FocusTarget,
     HealthReport, HealthStatus, HostId, IconPackId, JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR,
     JsonValue, LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_CURSOR_OPACITY_PERCENT,
@@ -31,10 +31,11 @@ use owo_mux_core::{
     StatusBarSettingsUpdate, TerminalClipboardWritePolicy, TerminalCursorStyle,
     TerminalPalettePreset, TerminalSettingsUpdate, ThemeOverrides, ThemePreset, TicketId,
     TicketState, ToastActionRequest, ToastId, ToastKind, UiHeartbeat, UiNavigationTarget,
-    classify_peer_origin_with_tty, current_epoch_ms, decode_control_health_response,
+    classify_peer_origin_with_session, current_epoch_ms, decode_control_health_response,
     decode_control_socket_response, encode_control_ctl_request, encode_control_health_request,
     encode_control_socket_request, encode_control_watch_stage_request, expand_tilde_path,
-    handle_control_socket_line_with_health_and_origin, is_valid_agent_command, jsonrpc_error_line,
+    handle_control_socket_line_with_health_origin_and_session, is_valid_agent_command,
+    jsonrpc_error_line,
     parse_ambient_or_custom_arg, parse_attention_color_spec, parse_control_watch_stage_request,
     parse_default_sidebar_mode_arg, parse_hex_rgb_color, parse_json, parse_one_based_index_str,
     parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str, parse_session_status,
@@ -177,7 +178,8 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl sessions next-attention [--no-activate]
   owo-mux ctl sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--program <p>] [--arg <a>]... [--no-activate]
   owo-mux ctl sessions close [<id>]
-  owo-mux ctl session register-app --title <title> [--bundle-id <id>] [--app-name <name>] [--pid <pid>] [--folder <folder>]
+  owo-mux ctl session register-app --title <title> [--bundle-id <id>] [--app-name <name>] [--pid <pid>] [--folder <folder>] [--adopt-session <id>]
+  owo-mux ctl session release-app --id <session_id>
   owo-mux ctl session set-status --id <session_id> --status <running|needs_attention|error|stopped> [--subtitle <text>]
   owo-mux ctl session stage-rect --id <session_id>
   owo-mux ctl session watch-stage --id <session_id>
@@ -537,6 +539,7 @@ fn parse_ctl_sessions_args(
         "create" => parse_ctl_sessions_create(cursor, socket_path),
         "close" => parse_ctl_sessions_close(cursor, socket_path),
         "register-app" => parse_ctl_session_register_app(cursor, socket_path),
+        "release-app" => parse_ctl_session_release_app(cursor, socket_path),
         "set-status" => parse_ctl_session_set_status(cursor, socket_path),
         "stage-rect" => parse_ctl_session_stage_rect(cursor, socket_path),
         "watch-stage" => parse_ctl_session_watch_stage(cursor, socket_path),
@@ -547,7 +550,7 @@ fn parse_ctl_sessions_args(
     }
 }
 
-/// Parses `owo-mux ctl session register-app --title <title> [--bundle-id <id>] [--app-name <name>] [--pid <pid>] [--folder <folder>]`.
+/// Parses `owo-mux ctl session register-app --title <title> [--bundle-id <id>] [--app-name <name>] [--pid <pid>] [--folder <folder>] [--adopt-session <id>]`.
 fn parse_ctl_session_register_app(
     mut cursor: std::vec::IntoIter<String>,
     mut socket_path: Option<PathBuf>,
@@ -557,6 +560,7 @@ fn parse_ctl_session_register_app(
     let mut app_name: Option<String> = None;
     let mut pid: Option<u32> = None;
     let mut folder: Option<String> = None;
+    let mut adopt_session_id: Option<SessionId> = None;
 
     while let Some(arg) = cursor.next() {
         if arg == "-h" || arg == "--help" {
@@ -605,6 +609,11 @@ fn parse_ctl_session_register_app(
             folder = Some(value);
             continue;
         }
+        if let Some(value) = take_validated_option(&arg, "--adopt-session", &mut cursor)? {
+            reject_duplicate_option(&adopt_session_id, "--adopt-session")?;
+            adopt_session_id = Some(parse_cli_session_id("--adopt-session", &value)?);
+            continue;
+        }
         return Err(CliError::UnknownArgument {
             command: "owo-mux ctl session register-app",
             argument: arg,
@@ -626,7 +635,24 @@ fn parse_ctl_session_register_app(
             app_name: validated.app_name,
             pid: validated.pid,
             folder,
+            adopt_session_id,
         },
+        socket_path,
+    })
+}
+
+/// Parses `owo-mux ctl session release-app --id <session_id>`.
+fn parse_ctl_session_release_app(
+    cursor: std::vec::IntoIter<String>,
+    socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let Some((session_id, socket_path)) =
+        parse_ctl_session_required_id("owo-mux ctl session release-app", cursor, socket_path)?
+    else {
+        return Ok(CliCommand::Help);
+    };
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::ReleaseExternalAppSession { session_id },
         socket_path,
     })
 }
@@ -4358,6 +4384,8 @@ type DispatchFn = Arc<dyn Fn(ControlCommand) -> Result<JsonValue, ControlError> 
 ///
 /// Returns `None` if an internal lock is poisoned so callers fail closed (`ControlPeerOrigin::Unverified`).
 pub type PtyPidProvider = Arc<dyn Fn() -> Option<HashSet<u32>> + Send + Sync>;
+/// Live snapshot callback returning active local PTY root PIDs and owning `SessionId` mappings (`None` fails closed).
+pub type PtySessionPidProvider = Arc<dyn Fn() -> Option<ActivePtyPidSnapshot> + Send + Sync>;
 /// macOS `<sys/un.h>` `SOL_LOCAL` socket option level for Unix domain peer credentials.
 #[cfg(target_os = "macos")]
 const SOL_LOCAL: c_int = 0;
@@ -4469,6 +4497,37 @@ impl UnixControlListener {
     where
         F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
     {
+        let pty_sessions: PtySessionPidProvider = Arc::new(move || {
+            let root_pids = pty_pids()?;
+            Some(ActivePtyPidSnapshot {
+                root_pids,
+                session_by_root_pid: HashMap::new(),
+            })
+        });
+        Self::bind_with_heartbeat_pty_sessions_and_stage_hub(
+            socket_path,
+            policy,
+            heartbeat,
+            pty_sessions,
+            stage_hub,
+            dispatcher,
+        )
+    }
+
+    /// Binds a user-only `0o600` Unix domain socket with `UiHeartbeat`, session-aware `pty_sessions`
+    /// isolation (for fail-closed cross-session adoption/release/status checks), and an optional
+    /// zero-polling `StageRectHub`.
+    pub fn bind_with_heartbeat_pty_sessions_and_stage_hub<F>(
+        socket_path: PathBuf,
+        policy: McpPolicy,
+        heartbeat: Arc<UiHeartbeat>,
+        pty_sessions: PtySessionPidProvider,
+        stage_hub: Option<Arc<StageRectHub>>,
+        dispatcher: F,
+    ) -> Result<Self, ControlError>
+    where
+        F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
+    {
         validate_unix_socket_path(&socket_path)?;
         ensure_existing_path_not_unsafe(&socket_path)?;
         prepare_socket_directory(&socket_path)?;
@@ -4523,7 +4582,7 @@ impl UnixControlListener {
                     policy,
                     thread_socket_path,
                     heartbeat,
-                    pty_pids,
+                    pty_sessions,
                     thread_stage_hub,
                     dispatch_arc,
                     thread_shutdown,
@@ -4740,7 +4799,7 @@ fn accept_loop(
     policy: McpPolicy,
     socket_path: Arc<PathBuf>,
     heartbeat: Arc<UiHeartbeat>,
-    pty_pids: PtyPidProvider,
+    pty_sessions: PtySessionPidProvider,
     stage_hub: Option<Arc<StageRectHub>>,
     dispatcher: DispatchFn,
     shutdown: Arc<AtomicBool>,
@@ -4758,7 +4817,8 @@ fn accept_loop(
                     eprintln!("owo-mux control socket rejected peer: {err}");
                     continue;
                 }
-                let peer_origin = classify_stream_peer_origin(&stream, &pty_pids);
+                let (peer_origin, peer_session_id) =
+                    classify_stream_peer_origin(&stream, &pty_sessions);
                 if let Some(slot_guard) =
                     try_acquire_slot(&active_clients, MAX_CONCURRENT_CONTROL_CLIENTS)
                 {
@@ -4776,6 +4836,7 @@ fn accept_loop(
                                 stream,
                                 policy,
                                 peer_origin,
+                                peer_session_id,
                                 client_socket_path,
                                 client_heartbeat,
                                 client_stage_hub,
@@ -4977,38 +5038,49 @@ fn query_process_bsd_info(pid: u32) -> Option<(u32, Option<u32>)> {
     Some((info.pbi_ppid, tdev))
 }
 
-/// Classifies whether an accepted `UnixStream` originates from inside an active OwO Mux PTY,
-/// failing closed (`ControlPeerOrigin::Unverified`) on peer lookup or poisoned-lock errors.
+/// Classifies whether an accepted `UnixStream` originates from inside an active OwO Mux PTY and
+/// resolves its owning `SessionId`, failing closed (`ControlPeerOrigin::Unverified`) on errors.
 #[cfg(target_os = "macos")]
 fn classify_stream_peer_origin(
     stream: &UnixStream,
-    pty_pids: &PtyPidProvider,
-) -> ControlPeerOrigin {
+    pty_sessions: &PtySessionPidProvider,
+) -> (ControlPeerOrigin, Option<SessionId>) {
     let Some(peer_pid) = query_peer_pid(stream) else {
-        return ControlPeerOrigin::Unverified;
+        return (ControlPeerOrigin::Unverified, None);
     };
-    let Some(pty_roots) = pty_pids() else {
-        return ControlPeerOrigin::Unverified;
+    let Some(snapshot) = pty_sessions() else {
+        return (ControlPeerOrigin::Unverified, None);
     };
     let Some((_, peer_tdev)) = query_process_bsd_info(peer_pid) else {
-        return ControlPeerOrigin::Unverified;
+        return (ControlPeerOrigin::Unverified, None);
     };
-    let pty_tdevs: HashSet<u32> = pty_roots
-        .iter()
-        .filter_map(|&root_pid| query_process_bsd_info(root_pid).and_then(|(_, tdev)| tdev))
-        .collect();
-    classify_peer_origin_with_tty(peer_pid, peer_tdev, &pty_roots, &pty_tdevs, |pid| {
-        query_process_bsd_info(pid).map(|(ppid, _)| ppid)
-    })
+    let mut tdev_to_root_pid: HashMap<u32, u32> = HashMap::new();
+    for &root_pid in snapshot.session_by_root_pid.keys() {
+        if let Some((_, Some(tdev))) = query_process_bsd_info(root_pid) {
+            tdev_to_root_pid.entry(tdev).or_insert(root_pid);
+        }
+    }
+    for &root_pid in &snapshot.root_pids {
+        if let Some((_, Some(tdev))) = query_process_bsd_info(root_pid) {
+            tdev_to_root_pid.entry(tdev).or_insert(root_pid);
+        }
+    }
+    classify_peer_origin_with_session(
+        peer_pid,
+        peer_tdev,
+        &snapshot,
+        &tdev_to_root_pid,
+        |pid| query_process_bsd_info(pid).map(|(ppid, _)| ppid),
+    )
 }
 
 /// Non-macOS stub failing closed (`ControlPeerOrigin::Unverified`) on auxiliary platforms while macOS enforces `LOCAL_PEERPID`.
 #[cfg(not(target_os = "macos"))]
 fn classify_stream_peer_origin(
     _stream: &UnixStream,
-    _pty_pids: &PtyPidProvider,
-) -> ControlPeerOrigin {
-    ControlPeerOrigin::Unverified
+    _pty_sessions: &PtySessionPidProvider,
+) -> (ControlPeerOrigin, Option<SessionId>) {
+    (ControlPeerOrigin::Unverified, None)
 }
 
 /// Serves a single bounded `"health"` or `"ping"` request on the overflow pool while rejecting tool dispatches as busy.
@@ -5032,10 +5104,11 @@ fn handle_health_overflow_stream(
     let mut reader = BufReader::new(stream);
     match read_bounded_line_raw(&mut reader, MAX_CONTROL_MESSAGE_BYTES, false) {
         Ok(Some(line)) if !line.trim().is_empty() => {
-            let response = handle_control_socket_line_with_health_and_origin(
+            let response = handle_control_socket_line_with_health_origin_and_session(
                 &line,
                 policy,
                 peer_origin,
+                None,
                 || {
                     heartbeat
                         .snapshot_now(std::process::id(), &socket_path, policy.allow_orchestrate)
@@ -5299,6 +5372,7 @@ fn handle_client_stream(
     stream: UnixStream,
     policy: McpPolicy,
     peer_origin: ControlPeerOrigin,
+    peer_session_id: Option<SessionId>,
     socket_path: Arc<PathBuf>,
     heartbeat: Arc<UiHeartbeat>,
     stage_hub: Option<Arc<StageRectHub>>,
@@ -5351,10 +5425,11 @@ fn handle_client_stream(
                     }
                     break;
                 }
-                let response = handle_control_socket_line_with_health_and_origin(
+                let response = handle_control_socket_line_with_health_origin_and_session(
                     &line,
                     policy,
                     peer_origin,
+                    peer_session_id,
                     || {
                         heartbeat
                             .snapshot_now(

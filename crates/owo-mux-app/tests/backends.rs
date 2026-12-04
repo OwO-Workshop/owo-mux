@@ -1168,3 +1168,64 @@ fn local_pty_resize_cancels_pending_redraw_restore() -> Result<(), CoreError> {
     backend.close_session(session_id)?;
     Ok(())
 }
+
+#[test]
+fn local_pty_injects_owo_mux_session_id_and_tracks_session_pid_ownership() -> Result<(), CoreError> {
+    let mut backend = LocalPtySessionBackend::new();
+    let session_id = SessionId::new(42);
+    let initial_size = TerminalSize::new(80, 24, 8, 16)?;
+    let cwd = std::env::current_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .ok();
+    backend.spawn_session(SessionSpawnConfig {
+        session_id,
+        host_id: HostId::new("local"),
+        title: Some("Env Probe".into()),
+        program: Some("/bin/sh".into()),
+        args: vec![
+            "-c".into(),
+            "printf 'SID=%s\\n' \"$OWO_MUX_SESSION_ID\"; sleep 0.3".into(),
+        ],
+        working_directory: cwd,
+        initial_size,
+    })?;
+
+    let sessions_provider = backend.active_pty_sessions_provider();
+    let snapshot = sessions_provider()
+        .ok_or_else(|| CoreError::backend("test", "expected active_pty_sessions_provider snapshot"))?;
+    assert!(
+        snapshot.session_by_root_pid.values().any(|&id| id == session_id),
+        "expected live local PTY child PID to map to {session_id}, got {snapshot:?}"
+    );
+    assert!(
+        snapshot
+            .session_by_root_pid
+            .keys()
+            .all(|pid| snapshot.root_pids.contains(pid))
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut output = String::new();
+    while Instant::now() < deadline && !output.contains("SID=42") {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Output {
+                session_id: evt_id,
+                bytes,
+            } = event
+                && evt_id == session_id
+            {
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        if !output.contains("SID=42") {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    assert!(
+        output.contains("SID=42"),
+        "expected OWO_MUX_SESSION_ID=42 in local PTY child env, got {output:?}"
+    );
+
+    backend.close_session(session_id)?;
+    Ok(())
+}
