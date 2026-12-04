@@ -1,7 +1,42 @@
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use crate::control::ControlError;
-use crate::json::JsonValue;
+use crate::json::{JsonValue, parse_json};
+
+/// Canonical shared OwO Line themes catalog embedded directly from `.owo-spec/themes/themes.json`.
+pub const EMBEDDED_SHARED_THEMES_JSON: &str = include_str!("../../../.owo-spec/themes/themes.json");
+
+/// Required state-token keys validated for every preset in `.owo-spec/themes/themes.json`.
+const REQUIRED_STATE_KEYS: [&str; 6] =
+    ["idle", "thinking", "working", "happy", "alert", "sleeping"];
+
+/// Emergency all-zero fallback palette used only if embedded `themes.json` fails to parse (prevented by unit tests).
+const FALLBACK_EMPTY_PALETTE: ThemeColors = ThemeColors {
+    bg_window: 0,
+    bg_panel: 0,
+    bg_surface: 0,
+    bg_surface_active: 0,
+    bg_surface_hover: 0,
+    border_subtle: 0,
+    border_accent: 0,
+    text_primary: 0,
+    text_secondary: 0,
+    text_muted: 0,
+    status_running: 0,
+    status_attention: 0,
+    status_stopped: 0,
+    status_error: 0,
+    context_warn: 0,
+    accent_primary: 0,
+    accent_primary_hover: 0,
+    terminal_bg: 0,
+    terminal_fg: 0,
+    terminal_cursor: 0,
+};
+
+/// Process-wide cache of all 9 curated `ThemeColors` parsed once from `.owo-spec/themes/themes.json`.
+static EMBEDDED_THEME_PALETTES: OnceLock<[ThemeColors; ThemePreset::ALL.len()]> = OnceLock::new();
 
 /// Curated color presets selectable via Settings, Command Palette, and `set_theme`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,7 +89,7 @@ impl ThemePreset {
             "owo-brass" | "owobrass" | "default" => Ok(Self::OwoBrass),
             "midnight" => Ok(Self::Midnight),
             "nord" => Ok(Self::Nord),
-            "gruvbox" => Ok(Self::Gruvbox),
+            "gruvbox" | "gruvbox-dark" => Ok(Self::Gruvbox),
             "catppuccin" | "catppuccin-mocha" => Ok(Self::Catppuccin),
             "tokyo-night" => Ok(Self::TokyoNight),
             "monochrome-dark" | "mono-dark" => Ok(Self::MonochromeDark),
@@ -81,6 +116,52 @@ impl ThemePreset {
             Self::MonochromeDark => "monochrome_dark",
             Self::SlateLight => "slate-light",
             Self::MonochromeLight => "monochrome_light",
+        }
+    }
+
+    /// Canonical snake_case preset ID matching `.owo-spec/themes/themes.json` and `owo.toml` `[theme].preset`.
+    pub const fn spec_id(self) -> &'static str {
+        match self {
+            Self::OwoBrass => "owo_brass",
+            Self::Midnight => "midnight",
+            Self::Nord => "nord",
+            Self::Gruvbox => "gruvbox",
+            Self::Catppuccin => "catppuccin",
+            Self::TokyoNight => "tokyo_night",
+            Self::MonochromeDark => "monochrome_dark",
+            Self::SlateLight => "slate_light",
+            Self::MonochromeLight => "monochrome_light",
+        }
+    }
+
+    /// Parses a strict canonical snake_case preset ID from `.owo-spec/themes/themes.json`.
+    fn from_spec_id(id: &str) -> Option<Self> {
+        match id {
+            "owo_brass" => Some(Self::OwoBrass),
+            "midnight" => Some(Self::Midnight),
+            "nord" => Some(Self::Nord),
+            "gruvbox" => Some(Self::Gruvbox),
+            "catppuccin" => Some(Self::Catppuccin),
+            "tokyo_night" => Some(Self::TokyoNight),
+            "monochrome_dark" => Some(Self::MonochromeDark),
+            "slate_light" => Some(Self::SlateLight),
+            "monochrome_light" => Some(Self::MonochromeLight),
+            _ => None,
+        }
+    }
+
+    /// Stable array index into `ThemePreset::ALL` and the cached palette table.
+    const fn index(self) -> usize {
+        match self {
+            Self::OwoBrass => 0,
+            Self::Midnight => 1,
+            Self::Nord => 2,
+            Self::Gruvbox => 3,
+            Self::Catppuccin => 4,
+            Self::TokyoNight => 5,
+            Self::MonochromeDark => 6,
+            Self::SlateLight => 7,
+            Self::MonochromeLight => 8,
         }
     }
 }
@@ -120,215 +201,15 @@ impl Default for ThemeColors {
 }
 
 impl ThemeColors {
-    /// Returns the curated `ThemeColors` for `preset`.
-    pub const fn from_preset(preset: ThemePreset) -> Self {
-        match preset {
-            ThemePreset::OwoBrass => Self {
-                bg_window: 0x101113,
-                bg_panel: 0x17191D,
-                bg_surface: 0x121417,
-                bg_surface_active: 0x1F2228,
-                bg_surface_hover: 0x1F2228,
-                border_subtle: 0x262930,
-                border_accent: 0x8DB4FF,
-                text_primary: 0xECEAE4,
-                text_secondary: 0xB8B6B0,
-                text_muted: 0x8C8F96,
-                status_running: 0x56D364,
-                status_attention: 0xE3B341,
-                status_stopped: 0x7C5CFF,
-                status_error: 0xFF6A5C,
-                context_warn: 0xE3B341,
-                accent_primary: 0xC8A86B,
-                accent_primary_hover: 0xDEC084,
-                terminal_bg: 0x101113,
-                terminal_fg: 0xECEAE4,
-                terminal_cursor: 0x8DB4FF,
-            },
-            ThemePreset::Midnight => Self {
-                bg_window: 0x0B0E14,
-                bg_panel: 0x11151F,
-                bg_surface: 0x181E2C,
-                bg_surface_active: 0x222C42,
-                bg_surface_hover: 0x1D2537,
-                border_subtle: 0x242D40,
-                border_accent: 0x4C8DFF,
-                text_primary: 0xE6EBF5,
-                text_secondary: 0x94A3B8,
-                text_muted: 0x64748B,
-                status_running: 0x34D399,
-                status_attention: 0xFBBF24,
-                status_stopped: 0x64748B,
-                status_error: 0xF87171,
-                context_warn: 0xFB923C,
-                accent_primary: 0x3B82F6,
-                accent_primary_hover: 0x2563EB,
-                terminal_bg: 0x10131A,
-                terminal_fg: 0xE6EBF5,
-                terminal_cursor: 0x7AB8FF,
-            },
-            ThemePreset::Nord => Self {
-                bg_window: 0x242933,
-                bg_panel: 0x2E3440,
-                bg_surface: 0x3B4252,
-                bg_surface_active: 0x434C5E,
-                bg_surface_hover: 0x4C566A,
-                border_subtle: 0x434C5E,
-                border_accent: 0x88C0D0,
-                text_primary: 0xECEFF4,
-                text_secondary: 0xD8DEE9,
-                text_muted: 0x8F9BB3,
-                status_running: 0xA3BE8C,
-                status_attention: 0xEBCB8B,
-                status_stopped: 0x8F9BB3,
-                status_error: 0xBF616A,
-                context_warn: 0xE09472,
-                accent_primary: 0x5E81AC,
-                accent_primary_hover: 0x81A1C1,
-                terminal_bg: 0x242933,
-                terminal_fg: 0xECEFF4,
-                terminal_cursor: 0x88C0D0,
-            },
-            ThemePreset::Gruvbox => Self {
-                bg_window: 0x1D2021,
-                bg_panel: 0x282828,
-                bg_surface: 0x32302F,
-                bg_surface_active: 0x3C3836,
-                bg_surface_hover: 0x504945,
-                border_subtle: 0x504945,
-                border_accent: 0xFABD2F,
-                text_primary: 0xEBDBB2,
-                text_secondary: 0xD5C4A1,
-                text_muted: 0x928374,
-                status_running: 0xB8BB26,
-                status_attention: 0xFABD2F,
-                status_stopped: 0x928374,
-                status_error: 0xFB4934,
-                context_warn: 0xFE8019,
-                accent_primary: 0xAF3A03,
-                accent_primary_hover: 0xD65D0E,
-                terminal_bg: 0x1D2021,
-                terminal_fg: 0xEBDBB2,
-                terminal_cursor: 0xFABD2F,
-            },
-            ThemePreset::Catppuccin => Self {
-                bg_window: 0x11111B,
-                bg_panel: 0x181825,
-                bg_surface: 0x1E1E2E,
-                bg_surface_active: 0x313244,
-                bg_surface_hover: 0x45475A,
-                border_subtle: 0x313244,
-                border_accent: 0x89B4FA,
-                text_primary: 0xCDD6F4,
-                text_secondary: 0xBAC2DE,
-                text_muted: 0x7F849C,
-                status_running: 0xA6E3A1,
-                status_attention: 0xF9E2AF,
-                status_stopped: 0x7F849C,
-                status_error: 0xF38BA8,
-                context_warn: 0xFAB387,
-                accent_primary: 0x3B5998,
-                accent_primary_hover: 0x4B6CB7,
-                terminal_bg: 0x11111B,
-                terminal_fg: 0xCDD6F4,
-                terminal_cursor: 0x89B4FA,
-            },
-            ThemePreset::TokyoNight => Self {
-                bg_window: 0x16161E,
-                bg_panel: 0x1A1B26,
-                bg_surface: 0x24283B,
-                bg_surface_active: 0x2F3549,
-                bg_surface_hover: 0x292E42,
-                border_subtle: 0x333A52,
-                border_accent: 0x7AA2F7,
-                text_primary: 0xC0CAF5,
-                text_secondary: 0x9AA5CE,
-                text_muted: 0x6B7499,
-                status_running: 0x9ECE6A,
-                status_attention: 0xE0AF68,
-                status_stopped: 0x6B7499,
-                status_error: 0xF7768E,
-                context_warn: 0xFF9E64,
-                accent_primary: 0x3D59A1,
-                accent_primary_hover: 0x4E6EC2,
-                terminal_bg: 0x16161E,
-                terminal_fg: 0xC0CAF5,
-                terminal_cursor: 0x7AA2F7,
-            },
-            ThemePreset::MonochromeDark => Self {
-                bg_window: 0x0A0A0A,
-                bg_panel: 0x121212,
-                bg_surface: 0x1C1C1C,
-                bg_surface_active: 0x2A2A2A,
-                bg_surface_hover: 0x242424,
-                border_subtle: 0x2E2E2E,
-                border_accent: 0xE5E5E5,
-                text_primary: 0xF5F5F5,
-                text_secondary: 0xB3B3B3,
-                text_muted: 0x787878,
-                status_running: 0xD4D4D4,
-                status_attention: 0xFBBF24,
-                status_stopped: 0x737373,
-                status_error: 0xEF4444,
-                context_warn: 0xFB923C,
-                accent_primary: 0x404040,
-                accent_primary_hover: 0x525252,
-                terminal_bg: 0x0A0A0A,
-                terminal_fg: 0xF2F2F2,
-                terminal_cursor: 0xFFFFFF,
-            },
-            ThemePreset::SlateLight => Self {
-                bg_window: 0xF8FAFC,
-                bg_panel: 0xF1F5F9,
-                bg_surface: 0xFFFFFF,
-                bg_surface_active: 0xE2E8F0,
-                bg_surface_hover: 0xE2E8F0,
-                border_subtle: 0xCBD5E1,
-                border_accent: 0x2563EB,
-                text_primary: 0x0F172A,
-                text_secondary: 0x334155,
-                text_muted: 0x64748B,
-                status_running: 0x059669,
-                status_attention: 0xD97706,
-                status_stopped: 0x64748B,
-                status_error: 0xDC2626,
-                context_warn: 0xC2410C,
-                // Soft sky-blue primary button surface keeps high contrast (>= 9:1) under dark `text_primary`.
-                accent_primary: 0x93C5FD,
-                accent_primary_hover: 0x60A5FA,
-                terminal_bg: 0xFFFFFF,
-                terminal_fg: 0x0F172A,
-                terminal_cursor: 0x2563EB,
-            },
-            ThemePreset::MonochromeLight => Self {
-                bg_window: 0xFAFAFA,
-                bg_panel: 0xF2F2F2,
-                bg_surface: 0xFFFFFF,
-                bg_surface_active: 0xE5E5E5,
-                bg_surface_hover: 0xEBEBEB,
-                border_subtle: 0xD4D4D4,
-                border_accent: 0x171717,
-                text_primary: 0x111111,
-                text_secondary: 0x404040,
-                text_muted: 0x6E6E6E,
-                status_running: 0x262626,
-                status_attention: 0xD97706,
-                status_stopped: 0x737373,
-                status_error: 0xDC2626,
-                context_warn: 0xC2410C,
-                accent_primary: 0xD4D4D4,
-                accent_primary_hover: 0xBFBFBF,
-                terminal_bg: 0xFAFAFA,
-                terminal_fg: 0x111111,
-                terminal_cursor: 0x171717,
-            },
-        }
+    /// Returns the curated `ThemeColors` for `preset`, parsed once and cached from `.owo-spec/themes/themes.json`.
+    pub fn from_preset(preset: ThemePreset) -> Self {
+        embedded_theme_palettes()[preset.index()]
     }
 
     /// Resolves `preset` with an optional custom `attention_color` applied onto `status_attention` (`RULE-027`).
     ///
     /// Leaves `status_error` untouched so error cues always highlight in red.
-    pub const fn resolve(preset: ThemePreset, attention_color: Option<u32>) -> Self {
+    pub fn resolve(preset: ThemePreset, attention_color: Option<u32>) -> Self {
         Self::from_preset(preset).with_attention_color(attention_color)
     }
 
@@ -479,5 +360,148 @@ fn parse_hex_rgb(raw: &str) -> Result<u32, ControlError> {
     parse_hex_rgb_color(raw).ok_or_else(|| ControlError::InvalidParams {
         tool: "set_theme".into(),
         message: format!("invalid RGB hex color `{raw}` (expected #RRGGBB)"),
+    })
+}
+
+/// Parses and validates all 9 built-in `ThemeColors` palettes from an OwO Spec `themes.json` document.
+pub fn parse_shared_themes_json(
+    input: &str,
+) -> Result<[ThemeColors; ThemePreset::ALL.len()], ControlError> {
+    let root = parse_json(input)?;
+    let Some(presets) = root.get("presets").and_then(JsonValue::as_array) else {
+        return Err(ControlError::ParseError(
+            "themes.json must contain a top-level `presets` array".into(),
+        ));
+    };
+
+    let mut slots: [Option<ThemeColors>; ThemePreset::ALL.len()] = [None; ThemePreset::ALL.len()];
+    for entry in presets {
+        let Some(entry_obj) = entry.as_object() else {
+            return Err(ControlError::ParseError(
+                "each entry in themes.json `presets` must be an object".into(),
+            ));
+        };
+        let Some(id) = entry_obj.get("id").and_then(JsonValue::as_str) else {
+            return Err(ControlError::ParseError(
+                "each preset in themes.json must specify a string `id`".into(),
+            ));
+        };
+        let Some(preset) = ThemePreset::from_spec_id(id) else {
+            return Err(ControlError::ParseError(format!(
+                "unrecognized preset id `{id}` in themes.json"
+            )));
+        };
+        let slot_idx = preset.index();
+        if slots[slot_idx].is_some() {
+            return Err(ControlError::ParseError(format!(
+                "duplicate preset id `{id}` in themes.json"
+            )));
+        }
+
+        let Some(colors_obj) = entry_obj.get("colors").and_then(JsonValue::as_object) else {
+            return Err(ControlError::ParseError(format!(
+                "preset `{id}` is missing a `colors` object in themes.json"
+            )));
+        };
+        let Some(states_obj) = entry_obj.get("states").and_then(JsonValue::as_object) else {
+            return Err(ControlError::ParseError(format!(
+                "preset `{id}` is missing a `states` object in themes.json"
+            )));
+        };
+        validate_preset_states(id, states_obj)?;
+
+        slots[slot_idx] = Some(ThemeColors {
+            bg_window: parse_required_hex_token(colors_obj, id, "bg_window")?,
+            bg_panel: parse_required_hex_token(colors_obj, id, "bg_panel")?,
+            bg_surface: parse_required_hex_token(colors_obj, id, "bg_surface")?,
+            bg_surface_active: parse_required_hex_token(colors_obj, id, "bg_surface_active")?,
+            bg_surface_hover: parse_required_hex_token(colors_obj, id, "bg_surface_hover")?,
+            border_subtle: parse_required_hex_token(colors_obj, id, "border_subtle")?,
+            border_accent: parse_required_hex_token(colors_obj, id, "border_accent")?,
+            text_primary: parse_required_hex_token(colors_obj, id, "text_primary")?,
+            text_secondary: parse_required_hex_token(colors_obj, id, "text_secondary")?,
+            text_muted: parse_required_hex_token(colors_obj, id, "text_muted")?,
+            status_running: parse_required_hex_token(colors_obj, id, "status_running")?,
+            status_attention: parse_required_hex_token(colors_obj, id, "status_attention")?,
+            status_stopped: parse_required_hex_token(colors_obj, id, "status_stopped")?,
+            status_error: parse_required_hex_token(colors_obj, id, "status_error")?,
+            context_warn: parse_required_hex_token(colors_obj, id, "context_warn")?,
+            accent_primary: parse_required_hex_token(colors_obj, id, "accent_primary")?,
+            accent_primary_hover: parse_required_hex_token(colors_obj, id, "accent_primary_hover")?,
+            terminal_bg: parse_required_hex_token(colors_obj, id, "terminal_bg")?,
+            terminal_fg: parse_required_hex_token(colors_obj, id, "terminal_fg")?,
+            terminal_cursor: parse_required_hex_token(colors_obj, id, "terminal_cursor")?,
+        });
+    }
+
+    let mut out = [FALLBACK_EMPTY_PALETTE; ThemePreset::ALL.len()];
+    for (idx, preset) in ThemePreset::ALL.into_iter().enumerate() {
+        let Some(palette) = slots[idx] else {
+            return Err(ControlError::ParseError(format!(
+                "themes.json is missing required preset `{}`",
+                preset.spec_id()
+            )));
+        };
+        out[idx] = palette;
+    }
+    Ok(out)
+}
+
+/// Parses and validates all 9 built-in `ThemeColors` palettes from the embedded `.owo-spec/themes/themes.json`.
+pub fn load_embedded_shared_themes() -> Result<[ThemeColors; ThemePreset::ALL.len()], ControlError>
+{
+    parse_shared_themes_json(EMBEDDED_SHARED_THEMES_JSON)
+}
+
+/// Extracts and validates one required `#RRGGBB` color token from a preset's `colors` object.
+fn parse_required_hex_token(
+    colors: &BTreeMap<String, JsonValue>,
+    preset_id: &str,
+    token: &str,
+) -> Result<u32, ControlError> {
+    let Some(raw) = colors.get(token).and_then(JsonValue::as_str) else {
+        return Err(ControlError::ParseError(format!(
+            "preset `{preset_id}` is missing string token `colors.{token}` in themes.json"
+        )));
+    };
+    parse_hex_rgb_color(raw).ok_or_else(|| {
+        ControlError::ParseError(format!(
+            "preset `{preset_id}` has invalid hex color `{raw}` for `colors.{token}`"
+        ))
+    })
+}
+
+/// Validates that all 6 canonical state colors (`idle`..`sleeping`) carry valid `#RRGGBB` `hex` fields.
+fn validate_preset_states(
+    preset_id: &str,
+    states: &BTreeMap<String, JsonValue>,
+) -> Result<(), ControlError> {
+    for key in REQUIRED_STATE_KEYS {
+        let Some(hex) = states
+            .get(key)
+            .and_then(|value| value.get("hex"))
+            .and_then(JsonValue::as_str)
+        else {
+            return Err(ControlError::ParseError(format!(
+                "preset `{preset_id}` is missing `states.{key}.hex` in themes.json"
+            )));
+        };
+        if parse_hex_rgb_color(hex).is_none() {
+            return Err(ControlError::ParseError(format!(
+                "preset `{preset_id}` has invalid hex color `{hex}` for `states.{key}.hex`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Returns the lazily initialized palette table parsed from `EMBEDDED_SHARED_THEMES_JSON`.
+fn embedded_theme_palettes() -> &'static [ThemeColors; ThemePreset::ALL.len()] {
+    EMBEDDED_THEME_PALETTES.get_or_init(|| match load_embedded_shared_themes() {
+        Ok(palettes) => palettes,
+        Err(err) => {
+            eprintln!("owo-mux: failed to parse embedded .owo-spec/themes/themes.json: {err}");
+            [FALLBACK_EMPTY_PALETTE; ThemePreset::ALL.len()]
+        }
     })
 }

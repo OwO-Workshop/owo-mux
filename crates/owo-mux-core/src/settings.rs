@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::bridges::SpeakTabMode;
+use crate::host_config::{default_owo_config_dir, load_theme_preset_from_config_dir};
 use crate::icon_packs::IconPackId;
 use crate::json::{JsonValue, parse_json};
 use crate::session_persistence::{SidebarMode, write_text_file_atomic};
@@ -861,11 +862,8 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         "hide_uninstalled_addons",
         defaults.hide_uninstalled_addons,
     )?;
-    let control_tile_hidden = parse_optional_bool_field(
-        root,
-        "control_tile_hidden",
-        defaults.control_tile_hidden,
-    )?;
+    let control_tile_hidden =
+        parse_optional_bool_field(root, "control_tile_hidden", defaults.control_tile_hidden)?;
     let explicit_speak_tab_mode = match root.get("speak_tab_mode") {
         None | Some(JsonValue::Null) => None,
         Some(JsonValue::String(raw)) => Some(
@@ -926,18 +924,58 @@ pub fn load_app_settings(path: &Path) -> Result<Option<AppSettings>, SettingsPer
     parse_app_settings(&raw).map(Some)
 }
 
-/// Loads `settings.json` with graceful fallback to `AppSettings::default()` on missing or corrupt files (`PROG-074`).
-///
-/// Missing files return `(AppSettings::default(), None)`; unreadable, corrupt, or unsupported files
-/// return `(AppSettings::default(), Some(error))` so callers can log the warning without failing startup.
-pub fn load_app_settings_or_default(
+/// Infers the OwO config directory paired with `settings_path`, honoring `$OWO_CONFIG_DIR` / `$XDG_CONFIG_HOME` for the active `$HOME` while keeping arbitrary test paths isolated.
+fn infer_owo_config_dir_for_settings_path(settings_path: &Path) -> Option<PathBuf> {
+    if let Ok(env_home) = std::env::var("HOME")
+        && !env_home.trim().is_empty()
+        && default_settings_path(Path::new(&env_home)) == settings_path
+    {
+        return default_owo_config_dir();
+    }
+    let rel_components = Path::new(DEFAULT_SETTINGS_RELATIVE_PATH)
+        .components()
+        .count();
+    if settings_path.ends_with(DEFAULT_SETTINGS_RELATIVE_PATH) {
+        let mut base = settings_path;
+        for _ in 0..rel_components {
+            base = base.parent()?;
+        }
+        if !base.as_os_str().is_empty() {
+            return Some(base.join(".config").join("owo"));
+        }
+    }
+    None
+}
+
+/// Loads `settings.json` with graceful fallback and overlays `[theme].preset` from `owo_config_dir/owo.toml` -> `mux.toml` -> `settings.json` -> `ThemePreset::OwoBrass`.
+pub fn load_app_settings_or_default_with_config_dir(
     path: &Path,
+    owo_config_dir: Option<&Path>,
 ) -> (AppSettings, Option<SettingsPersistenceError>) {
-    match load_app_settings(path) {
+    let (mut settings, err) = match load_app_settings(path) {
         Ok(Some(settings)) => (settings, None),
         Ok(None) => (AppSettings::default(), None),
         Err(err) => (AppSettings::default(), Some(err)),
+    };
+    if let Some(config_dir) = owo_config_dir {
+        let (shared_preset, _shared_err) = load_theme_preset_from_config_dir(config_dir);
+        if let Some(preset) = shared_preset {
+            settings.theme_preset = preset;
+        }
     }
+    (settings, err)
+}
+
+/// Loads `settings.json` with graceful fallback to `AppSettings::default()` on missing or corrupt files (`PROG-074`).
+///
+/// When `path` targets a standard `<home>/Library/Application Support/owo-mux/settings.json` location,
+/// also honors `[theme].preset` from `~/.config/owo/owo.toml` (`$OWO_CONFIG_DIR` / `$XDG_CONFIG_HOME/owo`)
+/// with graceful fallback to `mux.toml`, `settings.json`, and `ThemePreset::OwoBrass`.
+pub fn load_app_settings_or_default(
+    path: &Path,
+) -> (AppSettings, Option<SettingsPersistenceError>) {
+    let config_dir = infer_owo_config_dir_for_settings_path(path);
+    load_app_settings_or_default_with_config_dir(path, config_dir.as_deref())
 }
 
 /// Writes `settings` atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
