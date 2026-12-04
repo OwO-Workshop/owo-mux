@@ -708,3 +708,83 @@ telemetry_keywords = ["mybot-status"]
     );
     Ok(())
 }
+
+#[test]
+fn footer_parser_counts_stacked_agy_agent_tray_rows_and_respects_14_row_tail() {
+    assert_eq!(FOOTER_TELEMETRY_TAIL_ROWS, 14);
+
+    let one_agent = vec![
+        "● Agent(self: Ticket #42 Worker) · Model X  Reading file · 4m52s".to_string(),
+        "────────────────────────────────────────".to_string(),
+        ">".to_string(),
+        "agy · ctx 31% · main".to_string(),
+    ];
+    assert_eq!(
+        parse_footer_telemetry(&one_agent),
+        SessionTelemetry {
+            context_used_percent: Some(31),
+            active_subagents: Some(1),
+        }
+    );
+
+    let two_agents = vec![
+        "● Agent(self: Ticket #42 Worker) · Model X  Reading file · 4m52s".to_string(),
+        "• Agent(research: Schema Audit) · Model X  Running command · 1m05s".to_string(),
+        "────────────────────────────────────────".to_string(),
+        ">".to_string(),
+        "agy · ctx 44% · main".to_string(),
+    ];
+    assert_eq!(
+        parse_footer_telemetry(&two_agents),
+        SessionTelemetry {
+            context_used_percent: Some(44),
+            active_subagents: Some(2),
+        }
+    );
+
+    let three_agents = vec![
+        "● Agent(self: Worker 1) · Model X  Reading file · 4m52s".to_string(),
+        "• Agent(research: Worker 2) · Model X  Running command · 2m10s".to_string(),
+        "◉ Agent(self: Worker 3) · Model X  Working · 0m19s".to_string(),
+        "────────────────────────────────────────".to_string(),
+        "".to_string(),
+        "".to_string(),
+        "".to_string(),
+        ">".to_string(),
+        "────────────────────────────────────────".to_string(),
+        "agy · ctx 58% · main".to_string(),
+    ];
+    assert_eq!(
+        parse_footer_telemetry(&three_agents),
+        SessionTelemetry {
+            context_used_percent: Some(58),
+            active_subagents: Some(3),
+        }
+    );
+
+    let explicit_numeric_wins = vec![
+        "● Agent(self: Worker 1) · Model X  Reading file · 1m10s".to_string(),
+        "opus 4.6 │ ctx 22% │ 4 subagents".to_string(),
+    ];
+    assert_eq!(
+        parse_footer_telemetry(&explicit_numeric_wins),
+        SessionTelemetry {
+            context_used_percent: Some(22),
+            active_subagents: Some(4),
+        }
+    );
+
+    let prose_false_positives = [
+        "• Agent(s) run independently in each worktree",
+        "● agent(s) finished earlier",
+        "● Agent()",
+        "bullet list about Agent(foo)",
+    ];
+    for line in prose_false_positives {
+        assert_eq!(
+            parse_footer_telemetry(&[line.to_string()]),
+            SessionTelemetry::default(),
+            "unexpected subagent match for prose line: {line:?}"
+        );
+    }
+}

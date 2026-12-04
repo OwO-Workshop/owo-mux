@@ -612,6 +612,7 @@ where
     pub fn focus_ticket_session(&mut self, ticket_id: &TicketId) -> Result<SessionId, CoreError> {
         let target_id = self.controller.focus_ticket_session(ticket_id)?;
         self.cancel_pending_prompt_edits();
+        self.reconcile_all_focus_deferred();
         Ok(target_id)
     }
 
@@ -1000,12 +1001,16 @@ where
                 .detectors
                 .get(&session_id)
                 .is_some_and(SessionStateDetector::is_exited);
-            if !is_exited
-                && let Err(err) = self.session_backend.resize_session(session_id, new_size)
-                && !matches!(err, CoreError::UnknownSession(_))
-                && first_error.is_none()
-            {
-                first_error = Some(err);
+            if !is_exited {
+                if let Some(detector) = self.detectors.get_mut(&session_id) {
+                    detector.on_terminal_redraw(self.last_timestamp_ms);
+                }
+                if let Err(err) = self.session_backend.resize_session(session_id, new_size)
+                    && !matches!(err, CoreError::UnknownSession(_))
+                    && first_error.is_none()
+                {
+                    first_error = Some(err);
+                }
             }
         }
 
@@ -1039,6 +1044,9 @@ where
             .is_some_and(SessionStateDetector::is_exited);
         if is_exited {
             return Ok(false);
+        }
+        if let Some(detector) = self.detectors.get_mut(&active_id) {
+            detector.on_terminal_redraw(self.last_timestamp_ms);
         }
         self.session_backend
             .force_redraw_session(active_id, self.viewport_size)?;
@@ -1253,7 +1261,7 @@ where
         }
     }
 
-    /// Returns `true` when `session_id` still needs a Layer 2 footer scan for telemetry, Signal 3 agent hints, or viewport active-work indicators (`RULE-027`).
+    /// Returns `true` when `session_id` still needs a Layer 2 footer scan for telemetry, Signal 3 agent hints, or 3-way viewport activity classification (`RULE-027`).
     fn needs_footer_scan(&self, session_id: SessionId) -> bool {
         let osc_complete = self.osc_telemetry.get(&session_id).is_some_and(|osc| {
             osc.context_used_percent.is_some() && osc.active_subagents.is_some()
@@ -1700,8 +1708,9 @@ where
         let effective_focus = self.is_session_effectively_focused(session_id);
         let mut status_changed = false;
 
+        let now_ms = self.last_timestamp_ms;
         if let Some(detector) = self.detectors.get_mut(&session_id) {
-            let new_status = detector.on_focus_changed(effective_focus);
+            let new_status = detector.on_focus_changed_at(effective_focus, now_ms);
             status_changed |= self.sync_session_status(session_id, new_status)?;
         }
 
@@ -1726,6 +1735,9 @@ where
                 } else {
                     FOCUS_OUT_SEQUENCE
                 };
+                if let Some(detector) = self.detectors.get_mut(&session_id) {
+                    detector.on_terminal_redraw(now_ms);
+                }
                 ignore_unknown_session(self.session_backend.write_input(session_id, sequence))?;
                 self.reported_focus.insert(session_id, effective_focus);
             }
@@ -2261,7 +2273,7 @@ where
         self.extra_telemetry_keywords = filtered;
     }
 
-    /// Scans the bottom visible rows of a dirty non-idle Session for Layer 2 footer telemetry, viewport active-work indicators, and Signal 3 agent hints.
+    /// Scans the bottom visible rows of a dirty non-idle Session for Layer 2 footer telemetry, 3-way viewport activity classification, and Signal 3 agent hints.
     fn poll_session_footer_telemetry(
         &mut self,
         session_id: SessionId,
@@ -2294,9 +2306,9 @@ where
             self.footer_telemetry.insert(session_id, scan.telemetry);
         }
         let telemetry_changed = self.sync_session_telemetry(session_id, now_ms)?;
-        let active_work = SessionStateDetector::has_active_work_indicator(&tail_lines);
+        let viewport_activity = SessionStateDetector::classify_viewport_activity(&tail_lines);
         let active_work_changed = if let Some(detector) = self.detectors.get_mut(&session_id) {
-            let status = detector.on_viewport_active_work_changed(active_work, now_ms);
+            let status = detector.on_viewport_activity_changed(viewport_activity, now_ms);
             self.sync_session_status(session_id, status)?
         } else {
             false

@@ -1097,7 +1097,7 @@ fn runtime_keeps_session_running_during_active_subagents_and_viewport_work_indic
             .controller()
             .session(agent_thinking)
             .map(|s| s.status),
-        Some(SessionStatus::Running)
+        Some(SessionStatus::NeedsAttention)
     );
     let after_prompt_silence =
         prompt_at + owo_mux_core::TELEMETRY_POLL_INTERVAL_MS + owo_mux_core::SILENCE_DEBOUNCE_MS;
@@ -1112,7 +1112,7 @@ fn runtime_keeps_session_running_during_active_subagents_and_viewport_work_indic
 
     runtime
         .session_backend_mut()
-        .push_output(agent_thinking, b"ok!".to_vec())?;
+        .push_output(agent_thinking, b"\x1b[2Jok!\r\n".to_vec())?;
     runtime.pump_events_at(after_prompt_silence + 1_000)?;
     assert_eq!(
         runtime
@@ -2114,5 +2114,168 @@ fn snapshot_all_session_recent_lines_captures_scrollback_and_viewport_for_every_
         "recent lines must include every open Session: {:?}",
         snapshots[1].1
     );
+    Ok(())
+}
+
+#[test]
+fn runtime_agy_subagent_tray_stays_running_settles_idle_and_ignores_focus_out_redraws()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let session_a = runtime.spawn_local_session("agy-worker".into(), None)?;
+    let session_b = runtime.spawn_local_session("agy-other".into(), None)?;
+    assert_eq!(runtime.controller().active_session_id(), Some(session_b));
+
+    for session_id in [session_a, session_b] {
+        runtime.session_backend_mut().set_liveness(
+            session_id,
+            Some(owo_mux_core::SessionProcessLiveness {
+                foreground_job_active: true,
+            }),
+        )?;
+        runtime
+            .session_backend_mut()
+            .push_output(session_id, b"\x1b[?1004h".to_vec())?;
+    }
+
+    let agy_two_subagents = concat!(
+        "\x1b[2J\x1b[H",
+        "Delegating tasks to workers.\r\n",
+        "────────\r\n",
+        "● Agent(self: Ticket #42 Worker) · Model X  Reading file · 4m52s\r\n",
+        "● Agent(research: Codebase Audit) · Model X  Running command · 1m10s\r\n",
+        "────────\r\n",
+        ">\r\n",
+        "────────\r\n",
+        "agy · ctx 32% · main\r\n",
+    );
+    runtime
+        .session_backend_mut()
+        .push_output(session_a, agy_two_subagents.as_bytes().to_vec())?;
+    runtime.pump_events_at(1_000)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_a)
+            .map(|s| s.telemetry.active_subagents),
+        Some(Some(2))
+    );
+    assert_eq!(
+        runtime.controller().session(session_a).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    let past_silence = 1_000 + owo_mux_core::SILENCE_DEBOUNCE_MS + 30_000;
+    runtime.pump_events_at(past_silence)?;
+    assert_eq!(
+        runtime.controller().session(session_a).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    let agy_clean_done = concat!(
+        "\x1b[2J\x1b[H",
+        "All checks passed and PR is ready.\r\n",
+        "────────\r\n",
+        ">\r\n",
+        "────────\r\n",
+        "agy · ctx 36% · ? for shortcuts\r\n",
+    );
+    let done_at = past_silence + 1_000;
+    runtime
+        .session_backend_mut()
+        .push_output(session_a, agy_clean_done.as_bytes().to_vec())?;
+    runtime.pump_events_at(done_at)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_a)
+            .map(|s| s.telemetry.active_subagents),
+        Some(None)
+    );
+
+    let settled_at = done_at + owo_mux_core::SILENCE_DEBOUNCE_MS;
+    runtime.pump_events_at(settled_at)?;
+    assert_eq!(
+        runtime.controller().session(session_a).map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_a)
+            .map(|s| s.unread_attention),
+        Some(true)
+    );
+
+    let mut toast_center = owo_mux_core::ToastCenter::new();
+    let mut bell = owo_mux_core::SimBellPlayer::new();
+    let settings = owo_mux_core::NotificationSettings::default();
+    assert!(toast_center.sync_session_attention_transitions(
+        runtime.controller().sessions(),
+        &settings,
+        settled_at,
+        &mut bell,
+    ));
+    assert_eq!(bell.played_kinds().len(), 1);
+
+    runtime.set_timestamp_ms(settled_at + 1_000);
+    runtime.focus_session(session_a)?;
+    assert_eq!(
+        runtime.controller().session(session_a).map(|s| s.status),
+        Some(SessionStatus::Stopped)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_a)
+            .map(|s| s.unread_attention),
+        Some(false)
+    );
+    toast_center.sync_session_attention_transitions(
+        runtime.controller().sessions(),
+        &settings,
+        settled_at + 1_000,
+        &mut bell,
+    );
+
+    let switch_back_at = settled_at + 3_000;
+    runtime.set_timestamp_ms(switch_back_at);
+    runtime.focus_session(session_b)?;
+    assert!(
+        runtime
+            .session_backend()
+            .written_input(session_a)
+            .is_some_and(|bytes| bytes.ends_with(owo_mux_core::FOCUS_OUT_SEQUENCE))
+    );
+
+    let mut focus_out_redraw = agy_clean_done.as_bytes().to_vec();
+    focus_out_redraw.extend(std::iter::repeat_n(b' ', 320));
+    runtime
+        .session_backend_mut()
+        .push_output(session_a, focus_out_redraw)?;
+    runtime.pump_events_at(switch_back_at + 200)?;
+    assert_eq!(
+        runtime.controller().session(session_a).map(|s| s.status),
+        Some(SessionStatus::Stopped)
+    );
+
+    runtime.pump_events_at(switch_back_at + 60_000)?;
+    assert_eq!(
+        runtime.controller().session(session_a).map(|s| s.status),
+        Some(SessionStatus::Stopped)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_a)
+            .map(|s| s.unread_attention),
+        Some(false)
+    );
+    assert!(!toast_center.sync_session_attention_transitions(
+        runtime.controller().sessions(),
+        &settings,
+        switch_back_at + 60_000,
+        &mut bell,
+    ));
+    assert_eq!(bell.played_kinds().len(), 1);
     Ok(())
 }
