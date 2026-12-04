@@ -1644,6 +1644,8 @@ pub enum ControlCommand {
         confirm_close_session: Option<bool>,
         /// Optional flag enabling or disabling OwO Mux's macOS Keep Alive ("caffeine") assertion.
         keep_alive_enabled: Option<bool>,
+        /// Optional flag enabling or disabling developer Debug Mode (F3 performance HUD and benchmarks; off by default).
+        debug_mode: Option<bool>,
         /// Optional toast notification and macOS Bell preference updates.
         notifications: NotificationSettingsUpdate,
         /// Optional Bottom Status Bar visibility and per-segment toggle updates.
@@ -2125,6 +2127,7 @@ impl ControlCommand {
                         "dangerously_skip_permissions",
                         "confirm_close_session",
                         "keep_alive_enabled",
+                        "debug_mode",
                         "toast_enabled",
                         "bell_enabled",
                         "auto_dismiss",
@@ -2231,6 +2234,7 @@ impl ControlCommand {
                     optional_bool(name, args, "dangerously_skip_permissions")?;
                 let confirm_close_session = optional_bool(name, args, "confirm_close_session")?;
                 let keep_alive_enabled = optional_bool(name, args, "keep_alive_enabled")?;
+                let debug_mode = optional_bool(name, args, "debug_mode")?;
                 let toast_enabled = optional_bool(name, args, "toast_enabled")?;
                 let bell_enabled = optional_bool(name, args, "bell_enabled")?;
                 let auto_dismiss = optional_bool(name, args, "auto_dismiss")?;
@@ -2309,6 +2313,7 @@ impl ControlCommand {
                     && dangerously_skip_permissions.is_none()
                     && confirm_close_session.is_none()
                     && keep_alive_enabled.is_none()
+                    && debug_mode.is_none()
                     && notifications.is_empty()
                     && status_bar.is_empty()
                     && terminal.is_empty()
@@ -2336,6 +2341,7 @@ impl ControlCommand {
                     dangerously_skip_permissions,
                     confirm_close_session,
                     keep_alive_enabled,
+                    debug_mode,
                     notifications,
                     status_bar,
                     terminal: Box::new(terminal),
@@ -3393,6 +3399,7 @@ impl ControlCommand {
                 dangerously_skip_permissions,
                 confirm_close_session,
                 keep_alive_enabled,
+                debug_mode,
                 notifications,
                 status_bar,
                 terminal,
@@ -3470,6 +3477,9 @@ impl ControlCommand {
                 }
                 if let Some(keep_alive) = keep_alive_enabled {
                     map.insert("keep_alive_enabled".into(), JsonValue::Bool(*keep_alive));
+                }
+                if let Some(enabled) = debug_mode {
+                    map.insert("debug_mode".into(), JsonValue::Bool(*enabled));
                 }
                 if let Some(enabled) = notifications.toast_enabled {
                     map.insert("toast_enabled".into(), JsonValue::Bool(enabled));
@@ -4975,6 +4985,8 @@ pub struct SettingsStateSnapshot {
     pub confirm_close_session: bool,
     /// Whether OwO Mux's macOS Keep Alive ("caffeine") assertion is enabled (on by default).
     pub keep_alive_enabled: bool,
+    /// Whether developer Debug Mode is currently enabled (off by default, zero overhead when disabled).
+    pub debug_mode: bool,
     /// Toast overlay and macOS Bell notification preferences.
     pub notifications: NotificationSettings,
     /// Bottom Status Bar visibility and per-segment toggle preferences.
@@ -5004,6 +5016,7 @@ impl Default for SettingsStateSnapshot {
             dangerously_skip_permissions: defaults.dangerously_skip_permissions,
             confirm_close_session: defaults.confirm_close_session,
             keep_alive_enabled: defaults.keep_alive_enabled,
+            debug_mode: defaults.debug_mode,
             notifications: defaults.notifications,
             status_bar: defaults.status_bar,
             session_override_count: 0,
@@ -5149,6 +5162,7 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
         "keep_alive_enabled".into(),
         JsonValue::Bool(settings.keep_alive_enabled),
     );
+    out.insert("debug_mode".into(), JsonValue::Bool(settings.debug_mode));
     out.insert(
         "session_override_count".into(),
         usize_to_json(settings.session_override_count),
@@ -7693,7 +7707,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "get_settings",
-            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, terminal, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, keep_alive_enabled, notifications, status_bar, and session_override_count).",
+            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, terminal, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, keep_alive_enabled, debug_mode, notifications, status_bar, and session_override_count).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
@@ -7765,6 +7779,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "keep_alive_enabled",
                         SchemaType::Scalar("boolean"),
                         "Keep macOS awake via an unprivileged Keep Alive idle-sleep assertion while OwO Mux runs (on by default)",
+                    ),
+                    (
+                        "debug_mode",
+                        SchemaType::Scalar("boolean"),
+                        "Enable or disable developer Debug Mode to unlock the F3 performance HUD and in-app benchmarks (off by default, zero overhead when disabled)",
                     ),
                     (
                         "toast_enabled",
@@ -9256,6 +9275,7 @@ impl SimControlServer {
             dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
             confirm_close_session: self.app_settings.confirm_close_session,
             keep_alive_enabled: self.app_settings.keep_alive_enabled,
+            debug_mode: self.app_settings.debug_mode,
             notifications: self.app_settings.notifications,
             status_bar: self.app_settings.status_bar,
             session_override_count,
@@ -9597,6 +9617,7 @@ impl ControlServer for SimControlServer {
                 dangerously_skip_permissions,
                 confirm_close_session,
                 keep_alive_enabled,
+                debug_mode,
                 notifications,
                 status_bar,
                 terminal,
@@ -9735,6 +9756,10 @@ impl ControlServer for SimControlServer {
                 }
                 if let Some(confirm_close) = confirm_close_session {
                     self.app_settings.confirm_close_session = confirm_close;
+                }
+                if let Some(enabled) = debug_mode {
+                    self.app_settings.debug_mode = enabled;
+                    self.runtime.set_debug_mode(enabled);
                 }
                 if !notifications.is_empty() {
                     notifications.apply_to(&mut self.app_settings.notifications);

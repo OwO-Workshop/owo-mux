@@ -2795,6 +2795,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: Some(true),
                 confirm_close_session: Some(false),
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
@@ -2830,6 +2831,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: Some(false),
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
@@ -2865,6 +2867,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: None,
                 confirm_close_session: Some(true),
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
@@ -2902,6 +2905,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
@@ -2939,6 +2943,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
@@ -2976,6 +2981,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
@@ -3013,6 +3019,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
@@ -3048,6 +3055,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: Some(false),
+                debug_mode: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
@@ -3817,6 +3825,7 @@ fn ctl_notification_settings_and_toast_commands_parse_and_execute_end_to_end() -
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate {
                     toast_enabled: Some(true),
                     bell_enabled: Some(false),
@@ -4029,6 +4038,7 @@ fn cli_status_bar_settings_flags_parse_validate_and_round_trip_over_socket() -> 
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate {
                     visible: Some(false),
@@ -4335,6 +4345,7 @@ fn cli_parses_custom_palettes_ambients_and_buddies_commands_and_rejects_invalid_
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
@@ -4386,6 +4397,7 @@ fn cli_parses_custom_palettes_ambients_and_buddies_commands_and_rejects_invalid_
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
@@ -4763,6 +4775,7 @@ fn ctl_call_pty_ancestry_guard_blocks_orchestrate_from_pty_and_allows_external_a
             dangerously_skip_permissions: Some(true),
             confirm_close_session: None,
             keep_alive_enabled: None,
+            debug_mode: None,
             notifications: NotificationSettingsUpdate::default(),
             status_bar: StatusBarSettingsUpdate::default(),
             terminal: Box::default(),
@@ -5180,6 +5193,7 @@ fn ctl_settings_terminal_flags_and_json_parse_and_validate() -> TestResult {
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                debug_mode: None,
                 notifications: NotificationSettingsUpdate::default(),
                 status_bar: StatusBarSettingsUpdate::default(),
                 terminal: Box::new(expected_terminal),
@@ -5545,5 +5559,100 @@ fn ctl_ui_open_and_close_parse_strict_surface_allowlist() -> TestResult {
         ])
         .is_err()
     );
+
+    Ok(())
+}
+
+#[test]
+fn cli_settings_update_and_set_debug_mode_parity_and_validation() -> TestResult {
+    let update_true = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "settings".into(),
+        "update".into(),
+        "--debug-mode".into(),
+        "true".into(),
+    ])?;
+    assert_eq!(
+        update_true,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                custom_palette_id: None,
+                attention_color: None,
+                icon_pack: None,
+                custom_buddy_id: None,
+                apply_to_all: false,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: None,
+                ambient_visible: None,
+                ambient_preset: None,
+                custom_ambient_id: None,
+                dangerously_skip_permissions: None,
+                confirm_close_session: None,
+                keep_alive_enabled: None,
+                debug_mode: Some(true),
+                notifications: NotificationSettingsUpdate::default(),
+                status_bar: StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
+            },
+            socket_path: None,
+        }
+    );
+
+    let set_false = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "settings".into(),
+        "set".into(),
+        "--debug-mode=false".into(),
+    ])?;
+    assert!(matches!(
+        set_false,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                debug_mode: Some(false),
+                ..
+            },
+            ..
+        }
+    ));
+
+    let duplicate = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "settings".into(),
+        "update".into(),
+        "--debug-mode".into(),
+        "true".into(),
+        "--debug-mode".into(),
+        "false".into(),
+    ]);
+    assert!(matches!(
+        duplicate,
+        Err(CliError::InvalidValue {
+            flag: "--debug-mode",
+            ..
+        })
+    ));
+
+    let invalid = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "settings".into(),
+        "update".into(),
+        "--debug-mode".into(),
+        "maybe".into(),
+    ]);
+    assert!(matches!(
+        invalid,
+        Err(CliError::InvalidValue {
+            flag: "--debug-mode",
+            ..
+        })
+    ));
+
     Ok(())
 }

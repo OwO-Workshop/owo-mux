@@ -901,6 +901,8 @@ pub enum PaletteActionKind {
     JumpNextAttention,
     /// Restores default Panel visibility and right-drawer widths (`Cmd+Shift+0`).
     ResetLayout,
+    /// Toggles developer Debug Mode (gating the F3 performance HUD and in-app benchmarks).
+    ToggleDebugMode,
 }
 
 /// Artifact and WASM Panel actions surfaced in the Command Palette.

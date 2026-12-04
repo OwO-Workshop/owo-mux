@@ -743,3 +743,25 @@ fn session_agent_profile_validates_id_and_empty_folders_remain_collapsible_until
     );
     Ok(())
 }
+
+#[test]
+fn controller_debug_mode_defaults_off_tracks_transitions_and_gates_timers() {
+    let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+    assert!(!controller.debug_mode());
+    assert_eq!(controller.debug_timer_deadline_ms(1_000, 16), None);
+
+    assert!(!controller.set_debug_mode(false));
+    assert!(!controller.debug_mode());
+
+    assert!(controller.set_debug_mode(true));
+    assert!(controller.debug_mode());
+    assert_eq!(controller.debug_timer_deadline_ms(1_000, 16), Some(1_016));
+    assert_eq!(controller.debug_timer_deadline_ms(1_000, 0), None);
+
+    assert!(!controller.set_debug_mode(true));
+    assert!(controller.debug_mode());
+
+    assert!(controller.set_debug_mode(false));
+    assert!(!controller.debug_mode());
+    assert_eq!(controller.debug_timer_deadline_ms(2_000, 16), None);
+}

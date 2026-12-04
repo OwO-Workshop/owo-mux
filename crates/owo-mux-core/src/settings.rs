@@ -38,6 +38,21 @@ pub const MIN_TOAST_AUTO_DISMISS_SECS: u64 = 2;
 /// Maximum allowed auto-dismiss timeout in seconds before users should switch to click-to-dismiss mode.
 pub const MAX_TOAST_AUTO_DISMISS_SECS: u64 = 60;
 
+/// Computes the next monotonic millisecond deadline for debug-only telemetry or HUD sampling.
+///
+/// Returns `None` immediately when `debug_mode` is `false` (zero-overhead 0 Hz idle gate) or when
+/// `interval_ms` is `0`.
+pub const fn debug_overlay_next_deadline_ms(
+    debug_mode: bool,
+    interval_ms: u64,
+    now_ms: u64,
+) -> Option<u64> {
+    if !debug_mode || interval_ms == 0 {
+        return None;
+    }
+    Some(now_ms.saturating_add(interval_ms))
+}
+
 /// Clamps `secs` into the supported `[MIN_TOAST_AUTO_DISMISS_SECS, MAX_TOAST_AUTO_DISMISS_SECS]` range.
 pub const fn clamp_toast_auto_dismiss_secs(secs: u64) -> u64 {
     if secs < MIN_TOAST_AUTO_DISMISS_SECS {
@@ -263,6 +278,8 @@ pub struct AppSettings {
     pub confirm_close_session: bool,
     /// When `true`, OwO Mux holds an unprivileged macOS Keep Alive idle-sleep assertion while running (on by default).
     pub keep_alive_enabled: bool,
+    /// When `true`, unlocks developer diagnostics, the F3 performance HUD, and in-app benchmarks (off by default, zero overhead when disabled).
+    pub debug_mode: bool,
     /// Toast overlay and macOS Bell notification preferences.
     pub notifications: NotificationSettings,
     /// Bottom Status Bar visibility and per-segment display toggles.
@@ -293,6 +310,7 @@ impl Default for AppSettings {
             dangerously_skip_permissions: false,
             confirm_close_session: true,
             keep_alive_enabled: true,
+            debug_mode: false,
             notifications: NotificationSettings::default(),
             status_bar: StatusBarSettings::default(),
             easter_egg_packs_unlocked: false,
@@ -405,6 +423,7 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
         "keep_alive_enabled".into(),
         JsonValue::Bool(settings.keep_alive_enabled),
     );
+    root.insert("debug_mode".into(), JsonValue::Bool(settings.debug_mode));
     root.insert(
         "notifications".into(),
         JsonValue::Object(notification_settings_to_json_map(&settings.notifications)),
@@ -850,6 +869,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
             ));
         }
     };
+    let debug_mode = parse_optional_bool_field(root, "debug_mode", defaults.debug_mode)?;
     let notifications = parse_notification_settings(root.get("notifications"))?;
     let status_bar = parse_status_bar_settings(root.get("status_bar"))?;
     let easter_egg_packs_unlocked = parse_optional_bool_field(
@@ -898,6 +918,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         dangerously_skip_permissions,
         confirm_close_session,
         keep_alive_enabled,
+        debug_mode,
         notifications,
         status_bar,
         easter_egg_packs_unlocked,

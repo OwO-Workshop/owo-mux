@@ -829,6 +829,8 @@ pub struct SettingsSnapshot {
     pub confirm_close_session: bool,
     /// Whether OwO Mux's macOS Keep Alive ("caffeine") assertion is enabled (on by default).
     pub keep_alive_enabled: bool,
+    /// Whether developer Debug Mode is active (off by default, zero overhead when disabled).
+    pub debug_mode: bool,
     /// Honest macOS Keep Alive / Clamshell status headline displayed in the `KEEP ALIVE` section.
     pub keep_alive_headline: &'static str,
     /// Persisted bottom-right toast and macOS Bell notification preferences.
@@ -867,6 +869,7 @@ where
     let theme_colors = ThemeColors::resolve(settings.theme_preset, settings.attention_color);
     runtime.apply_terminal_config(settings.terminal.to_vt_config(&theme_colors));
     runtime.set_option_as_alt(settings.terminal.macos_option_as_alt);
+    runtime.set_debug_mode(settings.debug_mode);
     Ok((settings.theme_preset, theme_colors))
 }
 
@@ -3941,6 +3944,39 @@ impl SettingsWindow {
             )
     }
 
+    /// Renders the Developer section toggling Debug Mode (zero overhead when off, unlocks F3 HUD & benchmarks when on).
+    fn render_debug_mode_section(
+        &self,
+        snapshot: &SettingsSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = snapshot.theme_colors;
+        let enabled = snapshot.debug_mode;
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading("DEVELOPER", colors))
+            .child(settings_card(colors).child(render_notification_toggle_row(
+                "settings-toggle-debug-mode",
+                "Debug Mode",
+                "Unlock F3 performance HUD and in-app benchmarks (zero CPU or memory overhead when off)",
+                enabled,
+                colors,
+                cx.listener(|view, _, _window, cx| {
+                    cx.stop_propagation();
+                    if let Some(cockpit) = view.cockpit.upgrade() {
+                        cockpit.update(cx, |shell, cx| {
+                            shell.toggle_debug_mode(cx);
+                        });
+                    }
+                }),
+            )))
+    }
+
     /// Renders the Hosts section listing the local Host and configured remote SSH Hosts with inline add and remove controls.
     fn render_hosts_section(
         &self,
@@ -4513,7 +4549,8 @@ impl Render for SettingsWindow {
             SettingsTab::Alerts => {
                 body = body
                     .child(self.render_notifications_section(&snapshot, cx))
-                    .child(self.render_keep_alive_section(&snapshot, cx));
+                    .child(self.render_keep_alive_section(&snapshot, cx))
+                    .child(self.render_debug_mode_section(&snapshot, cx));
             }
             SettingsTab::Hosts => {
                 body = body

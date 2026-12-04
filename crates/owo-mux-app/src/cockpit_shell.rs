@@ -3421,6 +3421,7 @@ impl CockpitShell {
                 dangerously_skip_permissions,
                 confirm_close_session,
                 keep_alive_enabled,
+                debug_mode,
                 notifications,
                 status_bar,
                 terminal,
@@ -3542,6 +3543,9 @@ impl CockpitShell {
                 }
                 if let Some(enabled) = confirm_close_session {
                     self.set_confirm_close_session(enabled, cx);
+                }
+                if let Some(enabled) = debug_mode {
+                    self.set_debug_mode(enabled, cx);
                 }
                 if !notifications.is_empty() {
                     self.apply_notification_settings_update(notifications, cx);
@@ -6336,6 +6340,7 @@ impl CockpitShell {
             dangerously_skip_permissions: snapshot.dangerously_skip_permissions,
             confirm_close_session: snapshot.confirm_close_session,
             keep_alive_enabled: snapshot.keep_alive_enabled,
+            debug_mode: snapshot.debug_mode,
             notifications: snapshot.notifications,
             status_bar: snapshot.status_bar,
             session_override_count: snapshot.session_override_count,
@@ -7004,6 +7009,7 @@ impl CockpitShell {
             dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
             confirm_close_session: self.app_settings.confirm_close_session,
             keep_alive_enabled: self.keep_alive.is_enabled(),
+            debug_mode: self.app_settings.debug_mode,
             keep_alive_headline: keep_alive_summary.headline,
             notifications: self.app_settings.notifications,
             status_bar: self.app_settings.status_bar,
@@ -7880,6 +7886,25 @@ impl CockpitShell {
         }
         self.app_settings.confirm_close_session = enabled;
         self.persist_settings_now();
+        cx.notify();
+    }
+
+    /// Toggles developer Debug Mode, persists `settings.json` atomically, and updates status bar chrome.
+    pub(crate) fn toggle_debug_mode(&mut self, cx: &mut Context<Self>) {
+        let next = !self.app_settings.debug_mode;
+        self.set_debug_mode(next, cx);
+    }
+
+    /// Sets developer Debug Mode on both `AppSettings` and `CockpitController`, persisting cleanly with 0 Hz idle overhead when off.
+    pub(crate) fn set_debug_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.app_settings.debug_mode == enabled && self.runtime.debug_mode() == enabled {
+            return;
+        }
+        self.app_settings.debug_mode = enabled;
+        self.runtime.set_debug_mode(enabled);
+        self.persist_settings_now();
+        self.reschedule_deadline_timer(cx);
+        self.notify_panels(PanelDirtyMask::STATUS_BAR, cx);
         cx.notify();
     }
 
@@ -15918,6 +15943,20 @@ impl CockpitShell {
                 shortcut: Some("⌘⇧0"),
                 kind: PaletteActionKind::ResetLayout,
             },
+            QuickActionSpec {
+                id: "action:toggle-debug-mode",
+                title: "Toggle Debug Mode",
+                subtitle: if self.app_settings.debug_mode {
+                    "Currently On · Unlocks F3 performance HUD & benchmarks (zero overhead when off)"
+                        .into()
+                } else {
+                    "Currently Off · Unlocks F3 performance HUD & benchmarks (zero overhead when off)"
+                        .into()
+                },
+                keywords: "debug mode developer hud f3 performance benchmark diagnostics fps metrics",
+                shortcut: None,
+                kind: PaletteActionKind::ToggleDebugMode,
+            },
         ];
 
         for spec in quick_actions {
@@ -16203,6 +16242,7 @@ impl CockpitShell {
                     self.jump_next_attention_session(window, cx);
                 }
                 PaletteActionKind::ResetLayout => self.reset_panel_layout(window, cx),
+                PaletteActionKind::ToggleDebugMode => self.toggle_debug_mode(cx),
             },
         }
     }
@@ -17049,7 +17089,10 @@ impl CockpitShell {
     /// Renders the Bottom Status Bar inside `StatusBarPanelView` for `AnyView::cached` isolation.
     fn render_status_bar_panel_view(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.build_status_bar_view() {
-            Some(view) => render_status_bar(&view, self.theme_colors, cx).into_any_element(),
+            Some(view) => {
+                render_status_bar(&view, self.theme_colors, self.app_settings.debug_mode, cx)
+                    .into_any_element()
+            }
             None => div().into_any_element(),
         }
     }
