@@ -2075,6 +2075,22 @@ impl CockpitShell {
         }
     }
 
+    /// Applies a partial `TerminalSettingsUpdate` live in-process without disk persistence (`#263`).
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_apply_terminal_settings(
+        &mut self,
+        update: TerminalSettingsUpdate,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.apply_terminal_settings_update(update, cx)
+    }
+
+    /// Switches the active built-in Ambient bar preset in-process without disk persistence (`#263`).
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_set_ambient_preset(&mut self, preset: AmbientPreset, cx: &mut Context<Self>) {
+        self.set_ambient_preset(preset, cx);
+    }
+
     /// Notifies all 5 cached child panel entities without re-notifying `CockpitShell`.
     fn notify_all_cached_panels(&self, cx: &mut Context<Self>) {
         self.sidebar_view.update(cx, |_, cx| cx.notify());

@@ -424,9 +424,9 @@ impl SimFixture {
                 terminal_output: concat!(
                     "\x1b[1;36malpha-ecosystem\x1b[0m \x1b[90m(main)\x1b[0m $ claude\r\n",
                     "\x1b[32m●\x1b[0m Running verification suite across 3 parallel subagents...\r\n",
-                    "  ├─ [agent-1] Checking compile-time adapter seams\r\n",
-                    "  ├─ [agent-2] Auditing sidebar folder rail geometry\r\n",
-                    "  └─ [agent-3] Validating deterministic Metal frame hash\r\n",
+                    "  ├─ \x1b[34m[agent-1]\x1b[0m adapter_seam -> \x1b[32mPASS\x1b[0m (zero-cost dispatch => ok)\r\n",
+                    "  ├─ \x1b[35m[agent-2]\x1b[0m sidebar_rail !== \x1b[33mWARN\x1b[0m (geometry clamped >= 60px)\r\n",
+                    "  └─ \x1b[36m[agent-3]\x1b[0m metal_frame  -> \x1b[32mPASS\x1b[0m (\x1b[31m0\x1b[0m regressions, hash stable)\r\n",
                     "\x1b[90mContext 42% · 3 subagents active\x1b[0m\r\n",
                 )
                 .into(),
@@ -1217,6 +1217,9 @@ mod tests {
                 .active_visible_text()?
                 .ok_or_else(|| CoreError::backend("test", "missing active visible text"))?;
             assert!(visible.contains("Running verification suite"));
+            assert!(visible.contains("->"));
+            assert!(visible.contains("=>"));
+            assert!(visible.contains("!=="));
         }
 
         for path in &artifact_paths {
