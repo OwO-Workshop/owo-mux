@@ -1171,6 +1171,29 @@ impl TicketsPanelState {
         self.dispatch_launcher.is_some()
     }
 
+    /// Opens (idempotently) the runbook step-progress popover for `record` near `(anchor_x_px, anchor_y_px)`.
+    ///
+    /// Strictly refuses to open for Tickets without a valid `runbook:*` label and returns `true` when opened.
+    pub(crate) fn open_runbook_popover(
+        &mut self,
+        record: &TicketRecord,
+        anchor_x_px: f32,
+        anchor_y_px: f32,
+    ) -> bool {
+        let Some(cached_view) = project_runbook_progress_popover(record) else {
+            self.runbook_popover = None;
+            return false;
+        };
+        self.runbook_popover = Some(RunbookPopoverState {
+            ticket_id: record.id.clone(),
+            ticket_number: record.number,
+            cached_view,
+            anchor_x_px,
+            anchor_y_px,
+        });
+        true
+    }
+
     /// Toggles the runbook step-progress popover for `record` near `(anchor_x_px, anchor_y_px)`.
     ///
     /// Strictly refuses to open for Tickets without a valid `runbook:*` label, toggles closed when
@@ -1181,10 +1204,6 @@ impl TicketsPanelState {
         anchor_x_px: f32,
         anchor_y_px: f32,
     ) -> bool {
-        let Some(cached_view) = project_runbook_progress_popover(record) else {
-            self.runbook_popover = None;
-            return false;
-        };
         if self
             .runbook_popover
             .as_ref()
@@ -1193,14 +1212,7 @@ impl TicketsPanelState {
             self.runbook_popover = None;
             return false;
         }
-        self.runbook_popover = Some(RunbookPopoverState {
-            ticket_id: record.id.clone(),
-            ticket_number: record.number,
-            cached_view,
-            anchor_x_px,
-            anchor_y_px,
-        });
-        true
+        self.open_runbook_popover(record, anchor_x_px, anchor_y_px)
     }
 
     /// Refreshes the open runbook popover against updated `self.records`, pruning it immediately if a sync removed its `runbook:*` label.
@@ -5754,24 +5766,45 @@ prompt_args = ["--work", "{prompt}"]
             "SIDEBAR_STATUS_CORE_PX",
             "SIDEBAR_BUDDY_STATUS_DOT_PX",
             "MONITOR_HOST_DOT_PX",
+            "PALETTE_STATUS_DOT_PX",
+            "DRAWER_TAB_INDICATOR_DOT_PX",
+            "TOAST_DOT_SIZE_PX",
             "SETTINGS_THEME_SWATCH_DOT_PX",
             "SETTINGS_TOGGLE_KNOB_PX",
         ];
-        let sources: [(&str, &str); 5] = [
-            ("panels/tickets.rs", include_str!("tickets.rs")),
-            ("panels/sidebar.rs", include_str!("sidebar.rs")),
+        let sources: [(&str, &str); 13] = [
+            ("panels/ambient_sliver.rs", include_str!("ambient_sliver.rs")),
+            (
+                "panels/artifact_webview.rs",
+                include_str!("artifact_webview.rs"),
+            ),
             (
                 "panels/buddies_sliver.rs",
                 include_str!("buddies_sliver.rs"),
             ),
             (
+                "panels/command_palette.rs",
+                include_str!("command_palette.rs"),
+            ),
+            ("panels/mod.rs", include_str!("mod.rs")),
+            (
+                "panels/session_tracker.rs",
+                include_str!("session_tracker.rs"),
+            ),
+            ("panels/sidebar.rs", include_str!("sidebar.rs")),
+            ("panels/status_bar.rs", include_str!("status_bar.rs")),
+            (
                 "panels/system_monitor.rs",
                 include_str!("system_monitor.rs"),
             ),
+            ("panels/tickets.rs", include_str!("tickets.rs")),
+            ("panels/toast_overlay.rs", include_str!("toast_overlay.rs")),
             ("settings_window.rs", include_str!("../settings_window.rs")),
+            ("cockpit_shell.rs", include_str!("../cockpit_shell.rs")),
         ];
 
-        let mut violations = Vec::new();
+        let mut rounded_violations = Vec::new();
+        let mut truncate_violations = Vec::new();
         for (path, source) in sources {
             let prod_source = source
                 .split("\n#[cfg(test)]\nmod tests")
@@ -5779,33 +5812,36 @@ prompt_args = ["--work", "{prompt}"]
                 .unwrap_or(source);
             let lines: Vec<&str> = prod_source.lines().collect();
             for (index, line) in lines.iter().enumerate() {
-                if !line.contains(".rounded_full()") {
-                    continue;
+                if line.contains(".rounded_full()") {
+                    let start = index.saturating_sub(3);
+                    let window = lines[start..=index].join("\n");
+                    let allowed = allowed_dot_or_thumb_tokens
+                        .iter()
+                        .any(|token| window.contains(token));
+                    if !allowed {
+                        rounded_violations.push(format!("{path}:{}: {}", index + 1, line.trim()));
+                    }
                 }
-                let start = index.saturating_sub(3);
-                let window = lines[start..=index].join("\n");
-                let allowed = allowed_dot_or_thumb_tokens
-                    .iter()
-                    .any(|token| window.contains(token));
-                if !allowed {
-                    violations.push(format!("{path}:{}: {}", index + 1, line.trim()));
+                if line.contains(".truncate()") {
+                    truncate_violations.push(format!("{path}:{}: {}", index + 1, line.trim()));
                 }
             }
         }
         assert!(
-            violations.is_empty(),
+            rounded_violations.is_empty(),
             "Found non-dot/non-thumb `.rounded_full()` capsule pills:\n{}",
-            violations.join("\n")
+            rounded_violations.join("\n")
+        );
+        assert!(
+            truncate_violations.is_empty(),
+            "Found GPUI `.truncate()` calls (use `.overflow_hidden().whitespace_nowrap()` instead):\n{}",
+            truncate_violations.join("\n")
         );
 
         let tickets_prod = include_str!("tickets.rs")
             .split("\n#[cfg(test)]\nmod tests")
             .next()
             .unwrap_or("");
-        assert!(
-            !tickets_prod.contains(".truncate()"),
-            "tickets.rs production UI must use `.overflow_hidden().whitespace_nowrap()` instead of `.truncate()`"
-        );
         assert!(
             !tickets_prod.contains("fn render_runbook_step_pill"),
             "tickets.rs must replace `render_runbook_step_pill` with inline clickable subtext"

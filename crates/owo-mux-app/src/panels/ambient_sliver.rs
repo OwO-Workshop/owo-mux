@@ -363,6 +363,23 @@ impl AmbientSliverHost {
         self.last_frame_at_ms = None;
     }
 
+    /// Locks the ambient bar at a deterministic `phase_ms`, pauses playback, and renders a stable initial frame if visible (`PROG-045`).
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn set_fixed_phase_ms(&mut self, phase_ms: u64) {
+        self.phase_ms = phase_ms;
+        self.paused = true;
+        self.last_frame_at_ms = None;
+        if self.state.is_visible() {
+            self.render_and_store_frame();
+        }
+    }
+
+    /// Returns the accumulated ambient animation phase clock in milliseconds.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub const fn phase_ms(&self) -> u64 {
+        self.phase_ms
+    }
+
     /// Non-destructively pauses or resumes ambient animation while a full-window modal overlay is open.
     ///
     /// Preserves `state.visible`, `preset`, and `phase_ms` while dismissing any open style popover and hover preview.

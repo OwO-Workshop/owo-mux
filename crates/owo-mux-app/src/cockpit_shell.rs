@@ -77,6 +77,9 @@ use owo_mux_core::{
     terminal_line_height_for_font_size, tickets_next_deadline_ms,
 };
 
+use crate::app_adapters::{
+    AppBellPlayer, AppPowerAssertion, AppSessionBackend, AppTerminalBackend,
+};
 use crate::buddy_sprites::{decode_pack_strip_png, decode_rgba_png};
 use crate::control_socket::{
     self, PtyPidProvider, UnixControlListener,
@@ -87,32 +90,28 @@ use crate::file_index::{
     index_workspace_target, join_workspace_path,
 };
 use crate::gh_tickets::{GhTicketSource, load_tickets_config};
-use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_capture;
-use crate::macos_power::{
-    MacOsPowerAssertion, MacOsPowerEnvironmentObserver, probe_macos_power_environment,
-};
+use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_environment};
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
 use crate::panels::{
     AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps, ArtifactPanelHost,
     ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState, BuddyCharacterPickerState,
     BuddyCharacterPickerViewport, CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome,
-    MacOsBellPlayer, MonitorHostPill, PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS,
-    RightDrawerProps, RightDrawerSliverProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX,
-    SessionDragReorderState, SessionTrackerState, SidebarContextMenuTarget, SidebarDragSource,
-    SidebarDropTarget, SidebarItemSpan, SystemMonitorRenderProps, SystemMonitorState,
-    TicketDetailModalState, TicketsPanelState, ZoomModalState, ZoomModalViewport,
-    active_builtin_icon_for_session, apply_buddy_picker_sprite, compute_artifact_preview_layout,
-    detect_completed_tickets, detect_installed_agents, drop_slot_to_target_index,
-    error_should_offer_configure_hosts, render_ambient_sliver,
-    render_ambient_style_popover_overlay, render_buddy_character_picker, render_command_palette,
-    render_right_drawer, render_right_drawer_sliver, render_runbook_step_popover,
-    render_session_tracker, render_sidebar_panel, render_status_bar, render_system_monitor_modal,
-    render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
-    select_buddy_picker_custom_tab, select_buddy_picker_local_pack, select_buddy_picker_pack,
-    toggle_buddy_character_picker_with_local_pack,
+    MonitorHostPill, PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
+    RightDrawerSliverProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
+    SessionTrackerState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
+    SidebarItemSpan, SystemMonitorRenderProps, SystemMonitorState, TicketDetailModalState,
+    TicketsPanelState, ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session,
+    apply_buddy_picker_sprite, compute_artifact_preview_layout, detect_completed_tickets,
+    detect_installed_agents, drop_slot_to_target_index, error_should_offer_configure_hosts,
+    render_ambient_sliver, render_ambient_style_popover_overlay, render_buddy_character_picker,
+    render_command_palette, render_right_drawer, render_right_drawer_sliver,
+    render_runbook_step_popover, render_session_tracker, render_sidebar_panel, render_status_bar,
+    render_system_monitor_modal, render_ticket_detail_modal, render_tickets_kanban_modal,
+    render_toast_overlay, select_buddy_picker_custom_tab, select_buddy_picker_local_pack,
+    select_buddy_picker_pack, toggle_buddy_character_picker_with_local_pack,
 };
 use crate::persistence_worker::PersistenceWorker;
 use crate::remote_artifact::{
@@ -128,6 +127,8 @@ use crate::settings_window::{
     self, SettingsHostRow, SettingsSnapshot, SettingsWindow, apply_startup_app_settings,
 };
 use crate::sidebar_rename::{InlineSidebarRename, InlineSidebarRenameOutcome, SidebarRenameTarget};
+#[cfg(any(test, feature = "sim-harness"))]
+use crate::sim_fixture::{BuiltSimRuntime, SimFixture, SimTempArtifactDir};
 use crate::system_metrics::{
     MetricsHostTarget, collect_metrics_for_host, collect_usage_cache_for_host, current_epoch_secs,
 };
@@ -205,8 +206,13 @@ const SETTINGS_CAPTURE_READY_DELAY: Duration = Duration::from_millis(50);
 const COORDINATED_DISPATCH_SUBMIT_DELAY: Duration = Duration::from_millis(50);
 /// Extra top inset in logical pixels above the terminal surface while the 56 px ambient bar is visible so row 0 stays crisp beneath the downward drop shadow.
 const AMBIENT_TERMINAL_TOP_INSET_PX: f32 = 4.0;
+/// Default logical X coordinate used to anchor the runbook step-progress popover when opened programmatically via `ctl ui runbook-popover` (`PROG-051`).
+const DEFAULT_RUNBOOK_POPOVER_ANCHOR_X_PX: f32 = 960.0;
+/// Default logical Y coordinate used to anchor the runbook step-progress popover when opened programmatically via `ctl ui runbook-popover` (`PROG-051`).
+const DEFAULT_RUNBOOK_POPOVER_ANCHOR_Y_PX: f32 = 220.0;
 
-type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBackend>;
+/// Active `CockpitRuntime` parameterized by zero-cost compile-time adapter enums (`PROG-045`).
+type AppRuntime = CockpitRuntime<AppSessionBackend, AppTerminalBackend>;
 
 /// Queued `control.sock` request sent from the socket listener thread to the GPUI main thread.
 struct PendingControlRequest {
@@ -559,14 +565,14 @@ impl Render for StatusBarPanelView {
 /// 2. Full-height Center interactive raw Terminal Panel
 /// 3. Collapsible Unified Right Drawer with `Tickets | Artifacts` tab switcher
 pub struct CockpitShell {
-    /// Core multi-host session and libghostty terminal runtime driving all PTYs and state machines.
-    runtime: LiveRuntime,
+    /// Core multi-host session and terminal runtime behind compile-time adapter enums (`PROG-045`).
+    runtime: AppRuntime,
     /// Inline Sidebar Buddy animation controller, sprite atlas, and frame-signature polling cache.
     buddies: BuddiesSliverState,
     /// Tracks macOS window activation so background Buddy polling pauses when unfocused.
     window_is_active: bool,
-    /// Unprivileged IOKit `IOPMAssertion` controller and AC/battery/display clamshell probe state.
-    keep_alive: KeepAliveController<MacOsPowerAssertion>,
+    /// Power assertion controller behind the compile-time `AppPowerAssertion` seam (`PROG-045`).
+    keep_alive: KeepAliveController<AppPowerAssertion>,
     /// Monotonic timestamp when the active Keep Alive assertion was acquired, driving `☕ awake <dur>`.
     keep_alive_enabled_since: Option<Instant>,
     /// Latest IOKit power/display assertion or probe error surfaced through `get_keep_alive_status`.
@@ -707,8 +713,8 @@ pub struct CockpitShell {
     last_toasted_error: Option<String>,
     /// Pure-Rust bottom-right toast queue, deduplication, auto-dismiss deadlines, and Session attention transition tracker.
     toasts: ToastCenter,
-    /// Non-blocking macOS AppKit Bell player behind the testable `BellPlayer` seam.
-    bell_player: MacOsBellPlayer,
+    /// Audio bell player behind the compile-time `AppBellPlayer` seam (`PROG-045`).
+    bell_player: AppBellPlayer,
     /// Right-hand Tickets Panel state, caches, background sync handles, and Dispatch launcher.
     tickets: TicketsPanelState,
     /// Tracks previous `PanelSlot::Tickets` visibility so hidden-to-visible transitions trigger stale auto-refresh once.
@@ -805,6 +811,17 @@ pub struct CockpitShell {
     in_flight_file_index_key: Option<(HostId, String)>,
     /// Owned background workspace file indexing task replaced when switching workspace targets.
     file_index_task: Option<Task<()>>,
+    /// `true` strictly when constructed via `CockpitShell::new_simulated`, disabling live OS/SSH/GitHub background pollers (`PROG-045`).
+    sim_mode: bool,
+    /// Deterministic per-Host `SystemMetricsSnapshot` map served to System Monitor in `sim_mode`.
+    #[cfg(any(test, feature = "sim-harness"))]
+    sim_system_metrics: BTreeMap<HostId, owo_mux_core::SystemMetricsSnapshot>,
+    /// Fixed Unix epoch milliseconds powering deterministic Session Tracker relative ages in `sim_mode`.
+    #[cfg(any(test, feature = "sim-harness"))]
+    sim_epoch_ms: u64,
+    /// Owned RAII handle retaining temporary local sample HTML artifacts for the lifetime of a simulated shell.
+    #[cfg(any(test, feature = "sim-harness"))]
+    _sim_artifact_temp_dir: Option<Arc<SimTempArtifactDir>>,
 }
 
 /// Raw recent lines sampled per Session before blank/chrome filtering and deduplication (2x the per-Session cap ensures dense output still fills the cap) (`PROG-051`).
@@ -908,9 +925,9 @@ impl CockpitShell {
             MultiHostSessionBackend::with_local_backend(local_host.id.clone(), local_backend);
         let mut runtime = CockpitRuntime::new(
             local_host,
-            multi_backend,
+            AppSessionBackend::live(multi_backend),
             initial_size,
-            GhosttyTerminalBackend::new,
+            AppTerminalBackend::new_live,
         );
         runtime.set_extra_telemetry_keywords(extra_telemetry_keywords);
 
@@ -1099,7 +1116,7 @@ impl CockpitShell {
             last_error = Some(err.to_string());
         }
 
-        let mut keep_alive = KeepAliveController::new(MacOsPowerAssertion::new());
+        let mut keep_alive = KeepAliveController::new(AppPowerAssertion::live());
         let keep_alive_error = if app_settings.keep_alive_enabled {
             let err = enable_startup_keep_alive(&mut keep_alive);
             if let Some(ref err_msg) = err {
@@ -1365,7 +1382,7 @@ impl CockpitShell {
             last_error,
             last_toasted_error: None,
             toasts: ToastCenter::new(),
-            bell_player: MacOsBellPlayer::new(),
+            bell_player: AppBellPlayer::live(),
             tickets,
             tickets_was_visible,
             remote_host_configs,
@@ -1412,6 +1429,13 @@ impl CockpitShell {
             file_index_cache: FileIndexCache::new(),
             in_flight_file_index_key: None,
             file_index_task: None,
+            sim_mode: false,
+            #[cfg(any(test, feature = "sim-harness"))]
+            sim_system_metrics: BTreeMap::new(),
+            #[cfg(any(test, feature = "sim-harness"))]
+            sim_epoch_ms: 0,
+            #[cfg(any(test, feature = "sim-harness"))]
+            _sim_artifact_temp_dir: None,
         };
         if shell.keep_alive.is_enabled() {
             shell.sync_keep_alive_power_observer();
@@ -1425,6 +1449,361 @@ impl CockpitShell {
         shell.pty_wakeup_signal.signal();
         shell.refresh_tickets(cx);
         shell
+    }
+
+    /// Initializes a deterministic, zero-side-effect simulated `CockpitShell` from `fixture` (`PROG-045`).
+    ///
+    /// Disables all `$HOME` persistence paths, uses `AssetRegistry::in_memory()`, skips live PTY,
+    /// SSH, GitHub, IOKit, AppKit bell, and background poller side effects (`sim_mode = true`),
+    /// locks the Ambient bar at `fixture.ambient_phase_ms`, and seeds all UI panels from `fixture`.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn new_simulated(
+        fixture: SimFixture,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, CoreError> {
+        let main_window_id = macos_window::cg_window_id_from_window(window);
+        let initial_size = TerminalSize::new_clamped(
+            INITIAL_TERMINAL_COLS,
+            INITIAL_TERMINAL_ROWS,
+            INITIAL_CELL_WIDTH_PX,
+            INITIAL_CELL_HEIGHT_PX,
+        );
+
+        let BuiltSimRuntime {
+            mut runtime,
+            session_ids,
+        } = fixture.build_runtime(initial_size)?;
+
+        match fixture.right_drawer_tab {
+            Some(tab) => {
+                runtime.select_right_drawer_tab(tab)?;
+            }
+            None => {
+                let _ = runtime.set_panel_visible(PanelSlot::Tickets, false);
+                let _ = runtime.set_panel_visible(PanelSlot::Artifact, false);
+            }
+        }
+
+        let mut buddies = BuddiesSliverState::new();
+        let mut app_settings = fixture.app_settings.clone();
+        app_settings.theme_preset = fixture.theme_preset;
+        app_settings.keep_alive_enabled = fixture.keep_alive_enabled;
+        let (theme_preset, theme_colors) =
+            apply_startup_app_settings(&mut runtime, &mut buddies.controller, &app_settings)?;
+
+        let mut tickets_config = TicketsConfig::default();
+        tickets_config
+            .watched_repos
+            .push(fixture.tickets_repo.clone());
+        let mut tickets = TicketsPanelState::new(tickets_config, None);
+        tickets.current_repo = Some(fixture.tickets_repo.clone());
+        tickets.discovered_repos.insert(fixture.tickets_repo.clone());
+        tickets.records = fixture.tickets.clone();
+        tickets.record_repo_synced(&fixture.tickets_repo, fixture.now_ms);
+        tickets.rebuild_grouped(runtime.controller());
+
+        let mut keep_alive = KeepAliveController::new(AppPowerAssertion::sim(
+            fixture.power_environment,
+        ));
+        if fixture.keep_alive_enabled {
+            let _ = keep_alive.enable()?;
+            let _ = keep_alive.apply_probed_environment(fixture.power_environment);
+        }
+        let keep_alive_enabled_since = keep_alive.is_enabled().then(Instant::now);
+
+        let now_instant = Instant::now();
+        let status_bar_usage_by_host: BTreeMap<HostId, CachedHostUsage> = fixture
+            .system_metrics
+            .iter()
+            .map(|(host_id, snapshot)| {
+                (
+                    host_id.clone(),
+                    CachedHostUsage::from_collected(
+                        snapshot.agent_usage.clone(),
+                        snapshot.collected_at_epoch_secs,
+                        now_instant,
+                    ),
+                )
+            })
+            .collect();
+
+        let mut artifact_panel = ArtifactPanelHost::new();
+        artifact_panel.set_visible(runtime.controller().is_panel_visible(PanelSlot::Artifact));
+        let mut artifact_preview_host = ArtifactPanelHost::new();
+        artifact_preview_host.set_visible(false);
+        let tickets_was_visible = runtime.controller().is_panel_visible(PanelSlot::Tickets);
+
+        let mut ambient_sliver = AmbientSliverHost::new(
+            AmbientSliverState::new(fixture.ambient_visible, fixture.ambient_preset),
+            true,
+        );
+        ambient_sliver.set_fixed_phase_ms(fixture.ambient_phase_ms);
+
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window);
+        let window_handle = window.window_handle();
+        let ui_heartbeat = Arc::new(UiHeartbeat::new_now());
+        let (pty_wakeup_signal, _pty_wakeup_rx) = wakeup_channel();
+        let (power_env_wakeup_signal, _power_env_wakeup_rx) = wakeup_channel();
+
+        let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
+            shell.window_is_active = window.is_window_active();
+            cx.notify();
+        });
+
+        let weak_shell = cx.entity().downgrade();
+        let sidebar_view = cx.new(|_| SidebarPanelView {
+            shell: weak_shell.clone(),
+        });
+        let terminal_view = cx.new(|_| TerminalPanelView {
+            shell: weak_shell.clone(),
+        });
+        let ambient_view = cx.new(|_| AmbientPanelView {
+            shell: weak_shell.clone(),
+        });
+        let right_drawer_view = cx.new(|_| RightDrawerPanelView {
+            shell: weak_shell.clone(),
+        });
+        let status_bar_view = cx.new(|_| StatusBarPanelView { shell: weak_shell });
+        let self_notify_subscription = cx.observe_self(|shell, cx| {
+            if shell.pending_scoped_shell_notify {
+                shell.pending_scoped_shell_notify = false;
+                return;
+            }
+            shell.notify_all_cached_panels(cx);
+        });
+        let terminal_focus_subscription = cx.on_focus(&focus_handle, window, |shell, _, cx| {
+            shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
+        });
+        let terminal_blur_subscription = cx.on_blur(&focus_handle, window, |shell, _, cx| {
+            shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
+        });
+
+        let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller());
+        let next_session_label_number = (session_ids.len() as u64).saturating_add(1);
+        let session_history = SessionHistory::from_entries(fixture.session_history.clone());
+        let artifact_temp_dir = fixture.artifact_temp_dir();
+
+        Ok(Self {
+            runtime,
+            buddies,
+            window_is_active: true,
+            keep_alive,
+            keep_alive_enabled_since,
+            keep_alive_error: None,
+            power_env_observer: None,
+            power_env_wakeup_signal,
+            _power_env_wakeup_task: Task::ready(()),
+            power_probe_fallback_next_ms: None,
+            power_probe_in_flight: false,
+            power_probe_requeue: false,
+            sidebar_view,
+            terminal_view,
+            ambient_view,
+            right_drawer_view,
+            status_bar_view,
+            pending_scoped_shell_notify: false,
+            _self_notify_subscription: self_notify_subscription,
+            _terminal_focus_subscription: terminal_focus_subscription,
+            _terminal_blur_subscription: terminal_blur_subscription,
+            focus_handle,
+            cached_snapshot: None,
+            snapshot_dirty: true,
+            cached_cell_width: None,
+            shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
+            terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
+            sidebar_rename: None,
+            sidebar_mode: fixture.sidebar_mode,
+            sidebar_context_menu: None,
+            buddy_picker: None,
+            easter_egg_clicks: EasterEggClickTracker::new(),
+            sidebar_drag: None,
+            sidebar_item_spans: Rc::new(RefCell::new(Vec::new())),
+            sessions_state_path: None,
+            session_history_path: None,
+            session_history,
+            session_history_persist_enabled: false,
+            pending_remote_sessions: Vec::new(),
+            live_saved_session_slots: HashMap::new(),
+            user_reordered_sessions: false,
+            pruned_remote_hosts: HashSet::new(),
+            dismissed_remote_panes: BTreeMap::new(),
+            saved_remote_roster_hosts: HashSet::new(),
+            unadopted_remote_panes: Vec::new(),
+            startup_fallback_shell_pending: false,
+            user_switched_session: false,
+            persisted_on_shutdown: true,
+            persistence_worker: PersistenceWorker::new(),
+            terminal_bridge: None,
+            last_sessions_cwd_hash,
+            sessions_cwd_dirty_since_ms: None,
+            scroll_pixel_remainder: 0.0,
+            next_session_label_number,
+            artifact_panel,
+            artifact_preview_host,
+            artifact_hover_preview: ArtifactHoverPreviewState::new(),
+            artifact_preview_timer_task: None,
+            ambient_sliver,
+            ambient_state_path: None,
+            settings_path: None,
+            host_config_path: None,
+            app_settings,
+            assets: AssetRegistry::in_memory(),
+            custom_palette_id: None,
+            custom_buddy_characters: BTreeMap::new(),
+            local_buddy_packs: Vec::new(),
+            remote_artifact_cache: None,
+            cached_remote_artifacts: HashMap::new(),
+            remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
+            right_drawer_resize: RightPanelResizeState::new(),
+            last_error: None,
+            last_toasted_error: None,
+            toasts: ToastCenter::new(),
+            bell_player: AppBellPlayer::sim(),
+            tickets,
+            tickets_was_visible,
+            remote_host_configs: HashMap::new(),
+            last_active_session_cwd: None,
+            theme_preset,
+            theme_colors,
+            registered_wasm_panels: BTreeMap::new(),
+            active_wasm_panel_id: None,
+            in_flight_dispatches: HashSet::new(),
+            in_flight_coordinated_dispatches: HashSet::new(),
+            next_file_drop_sequence: INITIAL_FILE_DROP_SEQUENCE,
+            in_flight_remote_drops: BTreeMap::new(),
+            pending_terminal_focus: false,
+            window_handle,
+            main_window_id,
+            settings_slot: Rc::new(Cell::new(None)),
+            settings_window_id: Rc::new(Cell::new(None)),
+            ui_heartbeat,
+            control_rx: None,
+            _control_listener: None,
+            started_at: Instant::now(),
+            _activation_subscription: activation_subscription,
+            pty_wakeup_signal,
+            frame_drain_generation: 0,
+            active_frame_drain: None,
+            pty_drain_pending_for_frame: false,
+            scheduled_deadline_ms: None,
+            _pty_wakeup_task: Task::ready(()),
+            _control_wakeup_task: Task::ready(()),
+            deadline_timer_task: None,
+            hot_reload_task: None,
+            command_palette: None,
+            session_tracker: None,
+            kanban_modal: ZoomModalState::Closed,
+            ticket_detail_modal: TicketDetailModalState::default(),
+            close_confirm_modal: None,
+            system_monitor: None,
+            system_monitor_poll_task: None,
+            system_monitor_generation: 0,
+            status_bar_usage_by_host,
+            status_bar_usage_poll_task: None,
+            status_bar_usage_poll_host_id: None,
+            status_bar_usage_poll_generation: 0,
+            file_index_cache: FileIndexCache::new(),
+            in_flight_file_index_key: None,
+            file_index_task: None,
+            sim_mode: true,
+            sim_system_metrics: fixture.system_metrics,
+            sim_epoch_ms: u64::try_from(fixture.epoch_secs)
+                .unwrap_or(0)
+                .saturating_mul(1_000),
+            _sim_artifact_temp_dir: artifact_temp_dir,
+        })
+    }
+
+    /// Returns `true` when this shell was booted in build-time `sim-harness` simulation mode.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub const fn sim_is_simulated(&self) -> bool {
+        self.sim_mode
+    }
+
+    /// Drives any synchronous `UiNavigationTarget` directly in-process and returns the resulting `UiStateSnapshot`.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_navigate_ui(
+        &mut self,
+        target: UiNavigationTarget,
+        cx: &mut Context<Self>,
+    ) -> Result<UiStateSnapshot, ControlError> {
+        let (result, _) = self.execute_sync_navigate_ui(target, cx);
+        result?;
+        Ok(self.ui_state_snapshot(cx))
+    }
+
+    /// Returns the live `UiStateSnapshot` for in-process visual test assertions.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_ui_state(&self, cx: &App) -> UiStateSnapshot {
+        self.ui_state_snapshot(cx)
+    }
+
+    /// Switches the active `ThemePreset` in-process without disk persistence.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_set_theme(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
+        self.set_theme_preset(preset, cx);
+    }
+
+    /// Toggles visibility of a built-in `PanelSlot` in-process for visual state matrix capture.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_toggle_panel(
+        &mut self,
+        slot: PanelSlot,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, CoreError> {
+        let visible = self.runtime.toggle_panel(slot)?;
+        self.sync_right_drawer_side_effects(cx);
+        cx.notify();
+        Ok(visible)
+    }
+
+    /// Focuses `session_id` in-process and invalidates the cached terminal snapshot.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_focus_session(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
+        self.runtime.focus_session(session_id)?;
+        self.cached_snapshot = None;
+        self.snapshot_dirty = true;
+        cx.notify();
+        Ok(())
+    }
+
+    /// Returns the ordered list of live `SessionId`s currently hosted by this simulated shell.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_session_ids(&self) -> Vec<SessionId> {
+        self.runtime
+            .controller()
+            .sessions()
+            .iter()
+            .map(|session| session.id)
+            .collect()
+    }
+
+    /// Returns the ordered list of seeded `TicketId`s currently loaded in `TicketsPanelState`.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_ticket_ids(&self) -> Vec<TicketId> {
+        self.tickets
+            .records
+            .iter()
+            .map(|record| record.id.clone())
+            .collect()
+    }
+
+    /// Returns all discovered artifacts across simulated Sessions in newest-first order.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_discovered_artifacts(&self) -> Vec<DiscoveredArtifact> {
+        self.runtime.all_discovered_artifacts()
+    }
+
+    /// Returns the fixed Ambient bar animation clock in milliseconds.
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub const fn sim_ambient_phase_ms(&self) -> u64 {
+        self.ambient_sliver.phase_ms()
     }
 
     /// Notifies all 5 cached child panel entities without re-notifying `CockpitShell`.
@@ -1465,6 +1844,9 @@ impl CockpitShell {
     /// Starts or tears down `MacOsPowerEnvironmentObserver` to match `keep_alive.is_enabled()`,
     /// logging and activating a slow fallback poll interval only if OS registration fails (`RULE-025`).
     fn sync_keep_alive_power_observer(&mut self) {
+        if self.sim_mode {
+            return;
+        }
         if self.keep_alive.is_enabled() {
             if self.power_env_observer.is_none() {
                 match MacOsPowerEnvironmentObserver::register(self.power_env_wakeup_signal.clone())
@@ -1679,6 +2061,11 @@ impl CockpitShell {
 
     /// Spawns a single sleep-until-deadline timer task waking at `target_deadline_ms` without fixed-rate polling.
     fn arm_deadline_timer(&mut self, now_ms: u64, target_deadline_ms: u64, cx: &mut Context<Self>) {
+        if self.sim_mode {
+            self.scheduled_deadline_ms = None;
+            self.deadline_timer_task = None;
+            return;
+        }
         self.scheduled_deadline_ms = Some(target_deadline_ms);
         let sleep_ms = target_deadline_ms
             .saturating_sub(now_ms)
@@ -1775,6 +2162,10 @@ impl CockpitShell {
 
     /// Starts the 350 ms background Artifact hot-reload task ONLY while a headless local Artifact server is active, cancelling it otherwise.
     fn sync_artifact_hot_reload_task(&mut self, cx: &mut Context<Self>) {
+        if self.sim_mode {
+            self.hot_reload_task = None;
+            return;
+        }
         let has_local_artifact = self.artifact_panel.hot_reload_handle().is_some();
         if !has_local_artifact {
             self.hot_reload_task = None;
@@ -5138,6 +5529,11 @@ impl CockpitShell {
             icon_picker_open: self.buddy_picker.is_some(),
             ambient_picker_open: self.ambient_sliver.is_picker_open(),
             system_monitor_open: self.system_monitor.is_some(),
+            session_tracker_open: self.session_tracker.is_some(),
+            runbook_popover_ticket_id: self
+                .tickets
+                .active_runbook_popover_ticket_id()
+                .cloned(),
             sidebar_mode: self.sidebar_mode,
             right_tab: self.runtime.controller().active_right_drawer_tab(),
         }
@@ -5499,6 +5895,89 @@ impl CockpitShell {
                     self.open_system_monitor_headless(cx);
                 } else {
                     self.close_system_monitor_state(cx);
+                }
+                self.pending_terminal_focus = true;
+                cx.notify();
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
+                (
+                    Ok(serialize_navigate_ui_payload(
+                        target_name,
+                        action_name,
+                        &ui,
+                        &windows,
+                    )),
+                    true,
+                )
+            }
+            UiNavigationTarget::SessionTracker { open } => {
+                if open {
+                    self.open_session_tracker_headless(cx);
+                } else if self.close_session_tracker_state() {
+                    self.reschedule_deadline_timer(cx);
+                }
+                self.pending_terminal_focus = true;
+                cx.notify();
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
+                (
+                    Ok(serialize_navigate_ui_payload(
+                        target_name,
+                        action_name,
+                        &ui,
+                        &windows,
+                    )),
+                    true,
+                )
+            }
+            UiNavigationTarget::RunbookPopover { open, ticket_id } => {
+                if open {
+                    let Some(id) = ticket_id else {
+                        return (
+                            Err(ControlError::InvalidParams {
+                                tool: "navigate_ui".into(),
+                                message: "missing required `ticket_id` for runbook_popover open"
+                                    .into(),
+                            }),
+                            false,
+                        );
+                    };
+                    let Some(record) = self
+                        .tickets
+                        .records
+                        .iter()
+                        .find(|candidate| candidate.id == id)
+                        .or_else(|| {
+                            self.ticket_detail_modal
+                                .resolve_record(&self.tickets.records)
+                                .filter(|candidate| candidate.id == id)
+                        })
+                        .cloned()
+                    else {
+                        return (Err(ControlError::Core(CoreError::UnknownTicket(id))), false);
+                    };
+                    self.sidebar_rename = None;
+                    self.sidebar_drag = None;
+                    self.sidebar_context_menu = None;
+                    self.buddy_picker = None;
+                    self.ambient_sliver.set_picker_open(false);
+                    self.terminal_selection.dismiss_context_menu();
+                    self.dismiss_artifact_hover_preview_internal();
+                    if !self.tickets.open_runbook_popover(
+                        &record,
+                        DEFAULT_RUNBOOK_POPOVER_ANCHOR_X_PX,
+                        DEFAULT_RUNBOOK_POPOVER_ANCHOR_Y_PX,
+                    ) {
+                        return (
+                            Err(ControlError::InvalidParams {
+                                tool: "navigate_ui".into(),
+                                message: format!("ticket `{id}` has no runbook step label"),
+                            }),
+                            false,
+                        );
+                    }
+                } else {
+                    self.tickets.dismiss_runbook_popover();
                 }
                 self.pending_terminal_focus = true;
                 cx.notify();
@@ -6082,6 +6561,11 @@ impl CockpitShell {
 
     /// Starts, retargets, or stops the 10 s Utility-QoS background usage cache poller, guaranteeing 0 Hz when hidden or inactive.
     fn sync_status_bar_usage_poll_task(&mut self, cx: &mut Context<Self>) {
+        if self.sim_mode {
+            self.status_bar_usage_poll_task = None;
+            self.status_bar_usage_poll_host_id = None;
+            return;
+        }
         if !self.status_bar_needs_usage_polling() {
             self.status_bar_usage_poll_task = None;
             self.status_bar_usage_poll_host_id = None;
@@ -7226,6 +7710,9 @@ impl CockpitShell {
 
     /// Triggers a single stale (>60s) Ticket refresh when Tickets is visible, focused, idle, and healthy (paused on errors).
     fn maybe_auto_refresh_stale_tickets(&mut self, cx: &mut Context<Self>) {
+        if self.sim_mode {
+            return;
+        }
         if !self.window_is_active
             || !self.is_tickets_visible()
             || self.tickets.refresh_in_flight
@@ -7248,6 +7735,9 @@ impl CockpitShell {
     /// Runs a staged progressive discovery + per-repo `TicketSource::list_open` sweep inside the owned `Task<()>`,
     /// merging each repo as it completes and cleanly cancelling remaining queued repos when superseded.
     pub(crate) fn refresh_tickets(&mut self, cx: &mut Context<Self>) {
+        if self.sim_mode {
+            return;
+        }
         self.buddy_picker = None;
         self.tickets.refresh_sweep_generation =
             self.tickets.refresh_sweep_generation.wrapping_add(1);
@@ -7703,6 +8193,9 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.last_active_session_cwd = self.active_session_cwd_snapshot();
+        if self.sim_mode {
+            return;
+        }
         self.sync_status_bar_usage_poll_task(cx);
         let local_host_id = self.runtime.local_host_id().clone();
         let fallback_process_cwd = std::env::current_dir()
@@ -7952,6 +8445,9 @@ impl CockpitShell {
     /// Triggered on Keep Alive enable and by event-driven `MacOsPowerEnvironmentObserver` wakeups
     /// (falling back to `POWER_ENV_FALLBACK_POLL_INTERVAL_MS` only if OS registration failed).
     fn trigger_keep_alive_environment_probe(&mut self, cx: &mut Context<Self>) {
+        if self.sim_mode {
+            return;
+        }
         if self.power_env_observer.is_none() && self.keep_alive.is_enabled() {
             let now_ms = self.elapsed_ms();
             self.power_probe_fallback_next_ms =
@@ -11228,6 +11724,16 @@ impl CockpitShell {
     fn restart_system_monitor_poll_task(&mut self, cx: &mut Context<Self>) {
         self.system_monitor_generation = self.system_monitor_generation.wrapping_add(1);
         self.system_monitor_poll_task = None;
+        if self.sim_mode {
+            #[cfg(any(test, feature = "sim-harness"))]
+            if let Some(monitor) = self.system_monitor.as_mut() {
+                let selected_host_id = monitor.selected_host_id().clone();
+                if let Some(snapshot) = self.sim_system_metrics.get(&selected_host_id).cloned() {
+                    monitor.apply_snapshot(snapshot);
+                }
+            }
+            return;
+        }
         let Some(monitor) = self.system_monitor.as_ref() else {
             return;
         };
@@ -11823,6 +12329,9 @@ impl CockpitShell {
 
     /// Runs local or remote workspace file indexing on a `QOS_CLASS_UTILITY` libdispatch queue with generation cancellation.
     fn spawn_workspace_file_index(&mut self, target: FileIndexTarget, cx: &mut Context<Self>) {
+        if self.sim_mode {
+            return;
+        }
         let generation = self.file_index_cache.bump_generation();
         let cache_key = (target.host_id.clone(), target.root_dir.clone());
         self.in_flight_file_index_key = Some(cache_key.clone());
@@ -12533,24 +13042,39 @@ impl CockpitShell {
         }
     }
 
-    /// Opens the searchable `Cmd+Shift+S` Session Tracker & History modal, occluding native `WKWebView`s.
-    pub(crate) fn open_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Returns the Unix epoch millisecond clock used by Session Tracker relative closed-age labels (`RULE-027`).
+    fn session_tracker_epoch_ms(&self) -> u64 {
+        #[cfg(any(test, feature = "sim-harness"))]
+        if self.sim_mode {
+            return self.sim_epoch_ms;
+        }
+        current_epoch_ms()
+    }
+
+    /// Opens the searchable `Cmd+Shift+S` Session Tracker & History modal without requiring a `Window`, occluding native `WKWebView`s (`RULE-027`).
+    pub(crate) fn open_session_tracker_headless(&mut self, cx: &mut Context<Self>) {
         self.command_palette = None;
         let _ = self.prepare_for_full_window_modal();
 
         let live_sessions = self.live_sessions_by_tmux_pane();
         let unattached = self.unattached_live_panes_excluding(&live_sessions);
+        let now_epoch_ms = self.session_tracker_epoch_ms();
         let tracker = SessionTrackerState::new_with_live_sessions(
             &unattached,
             self.session_history.entries(),
             live_sessions,
-            current_epoch_ms(),
+            now_epoch_ms,
         );
         self.session_tracker = Some(tracker);
         self.sync_modal_webview_occlusion();
         self.reschedule_deadline_timer(cx);
-        self.focus_handle.focus(window);
         cx.notify();
+    }
+
+    /// Opens the searchable `Cmd+Shift+S` Session Tracker & History modal, occluding native `WKWebView`s.
+    pub(crate) fn open_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_session_tracker_headless(cx);
+        self.focus_handle.focus(window);
     }
 
     /// Closes the Session Tracker modal state and restores `WKWebView`/ambient occlusion, returning `true` if it was open.
@@ -12728,12 +13252,13 @@ impl CockpitShell {
         }
         let live_sessions = self.live_sessions_by_tmux_pane();
         let unattached = self.unattached_live_panes_excluding(&live_sessions);
+        let now_epoch_ms = self.session_tracker_epoch_ms();
         if let Some(tracker) = self.session_tracker.as_mut() {
             tracker.replace_data_with_live_sessions(
                 &unattached,
                 self.session_history.entries(),
                 live_sessions,
-                current_epoch_ms(),
+                now_epoch_ms,
             );
         }
     }
@@ -14152,7 +14677,7 @@ struct ReconcileDiscoveredOutcome {
 /// entries, and spawns a fallback local shell once all configured `tmux` Hosts settle with zero sessions.
 #[allow(clippy::too_many_arguments)]
 fn reconcile_discovered_panes_into_runtime(
-    runtime: &mut LiveRuntime,
+    runtime: &mut AppRuntime,
     buddies: &mut owo_mux_core::BuddyStateController,
     pending_remote_sessions: &mut Vec<(usize, PersistedSession)>,
     live_saved_session_slots: &mut HashMap<SessionId, usize>,
@@ -14372,7 +14897,7 @@ fn reconcile_discovered_panes_into_runtime(
 /// Attaches a live remote `tmux` pane from `unadopted_remote_panes` into `runtime`, clearing it from
 /// `dismissed_remote_panes` and rolling back both collections cleanly if backend adoption fails (`PROG-064`).
 fn attach_unadopted_remote_pane_in_runtime(
-    runtime: &mut LiveRuntime,
+    runtime: &mut AppRuntime,
     unadopted_remote_panes: &mut Vec<DiscoveredRemotePane>,
     dismissed_remote_panes: &mut BTreeMap<HostId, BTreeSet<String>>,
     host_id: &HostId,
@@ -14452,7 +14977,7 @@ fn resolve_agent_profile_spawn_command(
 /// Restores persisted local Sessions and queues remote/local-tmux metadata for adoption, deferring fallback
 /// shell spawning whenever saved remote Sessions or adopting remote Hosts are pending.
 fn restore_startup_sessions(
-    runtime: &mut LiveRuntime,
+    runtime: &mut AppRuntime,
     buddies: &mut BuddiesSliverState,
     loaded_state: Option<PersistedSessionsState>,
     options: StartupRestoreOptions<'_>,
@@ -16870,9 +17395,9 @@ mod tests {
         let size = TerminalSize::new(80, 24, 8, 16)?;
         let mut runtime = CockpitRuntime::new(
             local_cfg.to_host(),
-            multi,
+            AppSessionBackend::live(multi),
             size,
-            GhosttyTerminalBackend::new,
+            AppTerminalBackend::new_live,
         );
         let mut buddies = BuddiesSliverState::new();
         let mut last_error = None;
@@ -17022,9 +17547,9 @@ mod tests {
         let size = TerminalSize::new(80, 24, 8, 16)?;
         let mut runtime = CockpitRuntime::new(
             Host::local(mbp, "MacBook Pro"),
-            multi,
+            AppSessionBackend::live(multi),
             size,
-            GhosttyTerminalBackend::new,
+            AppTerminalBackend::new_live,
         );
         runtime.register_host(remote_cfg.to_host())?;
         let mut buddies = BuddiesSliverState::new();
@@ -17172,9 +17697,9 @@ mod tests {
         let size = TerminalSize::new(80, 24, 8, 16)?;
         let mut runtime = CockpitRuntime::new(
             Host::local(mbp, "MacBook Pro"),
-            multi,
+            AppSessionBackend::live(multi),
             size,
-            GhosttyTerminalBackend::new,
+            AppTerminalBackend::new_live,
         );
         runtime.register_host(remote_cfg.to_host())?;
         let mut buddies = BuddiesSliverState::new();
@@ -17408,9 +17933,9 @@ mod tests {
         let size = TerminalSize::new(80, 24, 8, 16)?;
         let mut runtime = CockpitRuntime::new(
             Host::local(mbp.clone(), "MacBook Pro"),
-            multi,
+            AppSessionBackend::live(multi),
             size,
-            GhosttyTerminalBackend::new,
+            AppTerminalBackend::new_live,
         );
         runtime.register_host(remote_cfg.to_host())?;
         let mut buddies = BuddiesSliverState::new();
@@ -19262,9 +19787,9 @@ skip_permissions_flag = "--yolo"
         let size = TerminalSize::new(80, 24, 8, 16)?;
         let mut runtime = CockpitRuntime::new(
             Host::local(local_id.clone(), "Local"),
-            multi,
+            AppSessionBackend::live(multi),
             size,
-            GhosttyTerminalBackend::new,
+            AppTerminalBackend::new_live,
         );
         let mut buddies = BuddiesSliverState::new();
         let mut last_error = None;

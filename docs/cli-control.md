@@ -536,7 +536,9 @@ Maps to MCP `send_toast` and `dismiss_toasts` (`CapabilityTier::Customize`, enab
 owo-mux ctl ui settings (open | close)
 owo-mux ctl ui kanban (open | close)
 owo-mux ctl ui system-monitor (open | close)
+owo-mux ctl ui session-tracker (open | close)
 owo-mux ctl ui ticket-detail (open --ticket <ticket_id> | close)
+owo-mux ctl ui runbook-popover (open --ticket <ticket_id> | close)
 owo-mux ctl ui command-palette (open [--query <text>] | close)
 owo-mux ctl ui icon-picker (open [--session <id>] | close)
 owo-mux ctl ui ambient-picker (open | close)
@@ -556,6 +558,8 @@ Maps to MCP `navigate_ui` (`CapabilityTier::Customize`). Every command returns t
     "icon_picker_open": false,
     "kanban_open": false,
     "right_tab": "tickets",
+    "runbook_popover_ticket_id": null,
+    "session_tracker_open": false,
     "settings_open": true,
     "sidebar_mode": "expanded",
     "system_monitor_open": false,

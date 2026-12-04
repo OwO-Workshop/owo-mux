@@ -1753,7 +1753,8 @@ impl SettingsWindow {
                     .child(
                         div()
                             .max_w_full()
-                            .truncate()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_xs()
                             .font_weight(if is_active {
                                 FontWeight::SEMIBOLD
@@ -1847,7 +1848,8 @@ impl SettingsWindow {
                     .child(
                         div()
                             .max_w_full()
-                            .truncate()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_xs()
                             .font_weight(if is_active {
                                 FontWeight::SEMIBOLD
@@ -3555,7 +3557,8 @@ impl SettingsWindow {
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(colors.text_primary))
-                                            .truncate()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .child(host.label.clone()),
                                     )
                                     .child(
@@ -3575,7 +3578,8 @@ impl SettingsWindow {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(colors.text_muted))
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .child(detail_line),
                             ),
                     )
@@ -3740,7 +3744,8 @@ impl SettingsWindow {
                                         } else {
                                             rgb(colors.text_primary)
                                         })
-                                        .truncate()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
                                         .child(display_value),
                                 )
                                 .when(is_focused, |el| {
