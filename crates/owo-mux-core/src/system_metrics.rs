@@ -1140,7 +1140,7 @@ pub enum StatusBarSegmentKind {
     Model,
     /// Active Session context window utilization (`ctx 27%`, `ctx 8% 82k`, or dim `ctx --`).
     ContextWindow,
-    /// Running subagent count (`🤖 2`, omitted when `None` or `0`).
+    /// Running subagent count (`⚡ 2`, omitted when `None` or `0`).
     Subagents,
     /// Five-hour plan quota and optional condensed reset countdown (`5h 32% (3h)`).
     FiveHourQuota,
@@ -1167,7 +1167,7 @@ pub struct StatusBarSegment {
     pub kind: StatusBarSegmentKind,
     /// Leading muted label (for example `"ctx"`, `"5h"`, `"7d"`, `"pace"`), empty for icon/badge segments.
     pub prefix: String,
-    /// Primary colored value text (for example `"27%"`, `"🤖 2"`, `"32%"`, `"+4%"`, `"(stale)"`).
+    /// Primary colored value text (for example `"27%"`, `"⚡ 2"`, `"32%"`, `"+4%"`, `"(stale)"`).
     pub value: String,
     /// Optional dim suffix appended after `value` (for example `"(3h)"`).
     pub suffix: Option<String>,
@@ -1414,7 +1414,7 @@ pub fn project_status_bar_with_context(
         segments.push(StatusBarSegment {
             kind: StatusBarSegmentKind::Subagents,
             prefix: String::new(),
-            value: format!("\u{1f916} {count}"),
+            value: format!("\u{26a1} {count}"),
             suffix: None,
             tone: StatusBarTone::Neutral,
         });

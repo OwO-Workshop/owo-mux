@@ -654,14 +654,14 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
     .ok_or("expected visible status bar view")?;
     assert_eq!(
         full_view.plain_text(),
-        "ctx 27% · 🤖 2 · 5h 32% (3h) · 7d 5% (6d) · pace +4% · CPU 34% · RAM 44% · Disk 50%"
+        "ctx 27% · ⚡ 2 · 5h 32% (3h) · 7d 5% (6d) · pace +4% · CPU 34% · RAM 44% · Disk 50%"
     );
     assert!(!full_view.plain_text().contains('\u{2615}'));
     assert_eq!(full_view.segments.len(), 5);
     assert_eq!(full_view.segments[0].kind, StatusBarSegmentKind::ContextWindow);
     assert_eq!(full_view.segments[0].tone, StatusBarTone::Green);
     assert_eq!(full_view.segments[1].kind, StatusBarSegmentKind::Subagents);
-    assert_eq!(full_view.segments[1].value, "🤖 2");
+    assert_eq!(full_view.segments[1].value, "⚡ 2");
     assert_eq!(full_view.segments[2].kind, StatusBarSegmentKind::FiveHourQuota);
     assert_eq!(full_view.segments[2].tone, StatusBarTone::Green);
     assert_eq!(full_view.segments[3].kind, StatusBarSegmentKind::SevenDayQuota);
