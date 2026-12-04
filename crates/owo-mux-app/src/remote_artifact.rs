@@ -44,6 +44,14 @@ const MAX_SSH_STDERR_BYTES: usize = 8 * 1024;
 const REMOTE_NOT_FOUND_EXIT_CODE: i32 = 44;
 /// Sentinel marker written to remote stderr alongside exit code `44` when no matching file exists.
 const REMOTE_NOT_FOUND_MARKER: &str = "OWO_MUX_REMOTE_ARTIFACT_NOT_FOUND";
+/// Explicit stdout status token emitted by the batched remote existence probe when a target file exists (`PROG-051`).
+const REMOTE_PROBE_EXISTS_TAG: &str = "EXISTS";
+/// Explicit stdout status token emitted by the batched remote existence probe when a target file does not exist (`PROG-051`).
+const REMOTE_PROBE_MISSING_TAG: &str = "MISSING";
+/// Completion sentinel line emitted after every batched remote existence probe so truncated output never triggers pruning (`PROG-051`).
+pub const REMOTE_PROBE_DONE_MARKER: &str = "OWO_MUX_REMOTE_ARTIFACT_PROBE_DONE";
+/// Maximum stdout bytes accepted from a batched remote existence probe (64 KiB covers >128 indexed status lines while bounding memory).
+const MAX_REMOTE_PROBE_STDOUT_BYTES: usize = 64 * 1024;
 /// Owner-only directory permissions (`0o700`) enforced on the local remote-artifact temp cache.
 const CACHE_DIR_MODE: u32 = 0o700;
 /// Owner-only file permissions (`0o600`) enforced on cached remote artifact files.
@@ -471,13 +479,36 @@ pub fn remote_artifact_pull_display_path(title: Option<&str>) -> String {
     format!("~/{rel_path}")
 }
 
-/// Validates `request` and plans the POSIX remote fetch command and local filename before spawning `ssh` (`PROG-064`, `RULE-027`).
-///
-/// Returns `RemoteArtifactError::InvalidRemotePath` if a `RemoteFile` path is empty, oversized,
-/// relative, trailing-slash, contains control characters, or lacks a renderable extension.
-pub fn build_remote_artifact_fetch_command(
+/// Explicit existence outcome reported for one target in a batched remote SSH artifact probe (`#284`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteArtifactExistence {
+    /// Remote shell explicitly confirmed the target artifact file exists (`-f`).
+    Exists,
+    /// Remote shell explicitly confirmed the target artifact file does not exist.
+    Missing,
+}
+
+/// Validated POSIX shell target expression(s) shared by remote fetch and batched existence probes (`RULE-027`).
+enum PlannedRemoteTarget {
+    /// Single remote file expression (`RemoteFile` or untitled `ArtifactPull`).
+    Single {
+        expr: String,
+        local_filename: String,
+        display_target: String,
+    },
+    /// Primary named `artifact.sh` path with `latest.html` fallback (`ArtifactPull` with explicit title).
+    PrimaryWithFallback {
+        primary_expr: String,
+        fallback_expr: String,
+        local_filename: String,
+        display_target: String,
+    },
+}
+
+/// Validates `request` and computes the shared POSIX shell path expression(s) used by fetch and existence probes (`PROG-064`, `RULE-027`).
+fn plan_remote_target(
     request: &RemoteArtifactRequest,
-) -> Result<RemoteFetchCommandPlan, RemoteArtifactError> {
+) -> Result<PlannedRemoteTarget, RemoteArtifactError> {
     match request {
         RemoteArtifactRequest::ArtifactPull { host, title } => {
             let trimmed_host = host.trim();
@@ -486,60 +517,273 @@ pub fn build_remote_artifact_fetch_command(
                 .map(str::trim)
                 .filter(|val| !val.is_empty());
             let (fallback_filename, fallback_rel) = remote_artifact_pull_rel_path(None);
-            let quoted_fallback = shell_single_quote(&fallback_rel);
+            let fallback_expr = format!("\"$HOME\"/{}", shell_single_quote(&fallback_rel));
 
             match trimmed_title {
                 Some(explicit_title) => {
                     let (primary_filename, primary_rel) =
                         remote_artifact_pull_rel_path(Some(explicit_title));
-                    let quoted_primary = shell_single_quote(&primary_rel);
-                    let remote_command = format!(
-                        "p=\"$HOME\"/{quoted_primary}; f=\"$HOME\"/{quoted_fallback}; \
-                         if [ -f \"$p\" ]; then exec cat -- \"$p\"; \
-                         elif [ -f \"$f\" ]; then exec cat -- \"$f\"; \
-                         else printf '%s\\n' '{REMOTE_NOT_FOUND_MARKER}' >&2; exit {REMOTE_NOT_FOUND_EXIT_CODE}; fi"
-                    );
-                    Ok(RemoteFetchCommandPlan {
-                        remote_command,
+                    let primary_expr = format!("\"$HOME\"/{}", shell_single_quote(&primary_rel));
+                    Ok(PlannedRemoteTarget::PrimaryWithFallback {
+                        primary_expr,
+                        fallback_expr,
                         local_filename: primary_filename,
                         display_target: format!("{trimmed_host}:~/{primary_rel}"),
                     })
                 }
-                None => {
-                    let remote_command = format!(
-                        "f=\"$HOME\"/{quoted_fallback}; \
-                         if [ -f \"$f\" ]; then exec cat -- \"$f\"; \
-                         else printf '%s\\n' '{REMOTE_NOT_FOUND_MARKER}' >&2; exit {REMOTE_NOT_FOUND_EXIT_CODE}; fi"
-                    );
-                    Ok(RemoteFetchCommandPlan {
-                        remote_command,
-                        local_filename: fallback_filename,
-                        display_target: format!("{trimmed_host}:~/{fallback_rel}"),
-                    })
-                }
+                None => Ok(PlannedRemoteTarget::Single {
+                    expr: fallback_expr,
+                    local_filename: fallback_filename,
+                    display_target: format!("{trimmed_host}:~/{fallback_rel}"),
+                }),
             }
         }
         RemoteArtifactRequest::RemoteFile { host, remote_path } => {
             let trimmed_host = host.trim();
             let validated_path = validate_remote_artifact_path(remote_path)?;
             let local_filename = sanitize_local_cache_filename(validated_path.as_ref())?;
-            let target_expr = if let Some(home_suffix) = validated_path.strip_prefix("~/") {
+            let expr = if let Some(home_suffix) = validated_path.strip_prefix("~/") {
                 format!("\"$HOME\"/{}", shell_single_quote(home_suffix))
             } else {
                 shell_single_quote(validated_path.as_ref())
             };
+            Ok(PlannedRemoteTarget::Single {
+                expr,
+                local_filename,
+                display_target: format!("{trimmed_host}:{validated_path}"),
+            })
+        }
+    }
+}
+
+/// Validates `request` and plans the POSIX remote fetch command and local filename before spawning `ssh` (`PROG-064`, `RULE-027`).
+///
+/// Returns `RemoteArtifactError::InvalidRemotePath` if a `RemoteFile` path is empty, oversized,
+/// relative, trailing-slash, contains control characters, or lacks a renderable extension.
+pub fn build_remote_artifact_fetch_command(
+    request: &RemoteArtifactRequest,
+) -> Result<RemoteFetchCommandPlan, RemoteArtifactError> {
+    match plan_remote_target(request)? {
+        PlannedRemoteTarget::PrimaryWithFallback {
+            primary_expr,
+            fallback_expr,
+            local_filename,
+            display_target,
+        } => {
             let remote_command = format!(
-                "target={target_expr}; \
+                "p={primary_expr}; f={fallback_expr}; \
+                 if [ -f \"$p\" ]; then exec cat -- \"$p\"; \
+                 elif [ -f \"$f\" ]; then exec cat -- \"$f\"; \
+                 else printf '%s\\n' '{REMOTE_NOT_FOUND_MARKER}' >&2; exit {REMOTE_NOT_FOUND_EXIT_CODE}; fi"
+            );
+            Ok(RemoteFetchCommandPlan {
+                remote_command,
+                local_filename,
+                display_target,
+            })
+        }
+        PlannedRemoteTarget::Single {
+            expr,
+            local_filename,
+            display_target,
+        } => {
+            let remote_command = format!(
+                "target={expr}; \
                  if [ -f \"$target\" ]; then exec cat -- \"$target\"; \
                  else printf '%s\\n' '{REMOTE_NOT_FOUND_MARKER}' >&2; exit {REMOTE_NOT_FOUND_EXIT_CODE}; fi"
             );
             Ok(RemoteFetchCommandPlan {
                 remote_command,
                 local_filename,
-                display_target: format!("{trimmed_host}:{validated_path}"),
+                display_target,
             })
         }
     }
+}
+
+/// Plans one batched POSIX shell existence probe for `requests`, emitting `<index>\tEXISTS` or `<index>\tMISSING` plus `REMOTE_PROBE_DONE_MARKER` (`PROG-064`, `RULE-027`).
+pub fn build_remote_artifact_existence_probe_command(
+    requests: &[RemoteArtifactRequest],
+) -> Result<String, RemoteArtifactError> {
+    let mut parts = Vec::with_capacity(requests.len().saturating_add(1));
+    for (index, request) in requests.iter().enumerate() {
+        let check = match plan_remote_target(request)? {
+            PlannedRemoteTarget::Single { expr, .. } => format!(
+                "if [ -f {expr} ]; then printf '%d\\t{REMOTE_PROBE_EXISTS_TAG}\\n' {index}; \
+                 else printf '%d\\t{REMOTE_PROBE_MISSING_TAG}\\n' {index}; fi"
+            ),
+            PlannedRemoteTarget::PrimaryWithFallback {
+                primary_expr,
+                fallback_expr,
+                ..
+            } => format!(
+                "if [ -f {primary_expr} ] || [ -f {fallback_expr} ]; then \
+                 printf '%d\\t{REMOTE_PROBE_EXISTS_TAG}\\n' {index}; \
+                 else printf '%d\\t{REMOTE_PROBE_MISSING_TAG}\\n' {index}; fi"
+            ),
+        };
+        parts.push(check);
+    }
+    parts.push(format!("printf '%s\\n' '{REMOTE_PROBE_DONE_MARKER}'"));
+    Ok(parts.join("; "))
+}
+
+/// Parses batched remote existence probe stdout, returning `None` for any unconfirmed, ambiguous, or truncated target so failures never prune (`RULE-025`, `#284`).
+pub fn parse_remote_artifact_existence_probe_output(
+    stdout: &str,
+    expected_count: usize,
+) -> Vec<Option<RemoteArtifactExistence>> {
+    if expected_count == 0 {
+        return Vec::new();
+    }
+    let mut results: Vec<Option<RemoteArtifactExistence>> = vec![None; expected_count];
+    let mut conflicted: Vec<bool> = vec![false; expected_count];
+    let mut saw_done_marker = false;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line == REMOTE_PROBE_DONE_MARKER {
+            saw_done_marker = true;
+            break;
+        }
+        let Some((idx_str, tag)) = line.split_once('\t') else {
+            continue;
+        };
+        if idx_str.is_empty() || !idx_str.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(index) = idx_str.parse::<usize>() else {
+            continue;
+        };
+        if index >= expected_count {
+            continue;
+        }
+        let status = match tag {
+            REMOTE_PROBE_EXISTS_TAG => RemoteArtifactExistence::Exists,
+            REMOTE_PROBE_MISSING_TAG => RemoteArtifactExistence::Missing,
+            _ => continue,
+        };
+        if conflicted[index] {
+            continue;
+        }
+        match results[index] {
+            None => results[index] = Some(status),
+            Some(prev) if prev == status => {}
+            Some(_) => {
+                conflicted[index] = true;
+                results[index] = None;
+            }
+        }
+    }
+
+    if !saw_done_marker {
+        return vec![None; expected_count];
+    }
+    results
+}
+
+/// Runs one batched SSH existence probe over `host`'s warm `ControlPersist` socket, returning `Err` on transport failure so callers never prune on SSH errors (`#284`).
+pub fn probe_remote_artifacts_existence(
+    host: &str,
+    requests: &[RemoteArtifactRequest],
+    remote_host_configs: &HashMap<HostId, RemoteHostConfig>,
+) -> Result<Vec<Option<RemoteArtifactExistence>>, RemoteArtifactError> {
+    probe_remote_artifacts_existence_with_executor(
+        host,
+        requests,
+        remote_host_configs,
+        |_config, ssh_args| {
+            let mut cmd = Command::new("ssh");
+            cmd.args(ssh_args);
+            cmd
+        },
+    )
+}
+
+/// Validates allowlist and paths (`PROG-064`), executes one batched probe via `build_command`, and parses explicit `EXISTS`/`MISSING` statuses without pruning on errors (`#284`).
+pub fn probe_remote_artifacts_existence_with_executor<F>(
+    host: &str,
+    requests: &[RemoteArtifactRequest],
+    remote_host_configs: &HashMap<HostId, RemoteHostConfig>,
+    build_command: F,
+) -> Result<Vec<Option<RemoteArtifactExistence>>, RemoteArtifactError>
+where
+    F: FnOnce(&RemoteHostConfig, &[String]) -> Command,
+{
+    let host_config = resolve_allowlisted_remote_host(host, remote_host_configs)?;
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let remote_command = build_remote_artifact_existence_probe_command(requests)?;
+    let ssh_args = build_remote_artifact_ssh_args(host_config, &remote_command);
+    let host_name = host_config.id.as_str().to_string();
+
+    let mut command = build_command(host_config, &ssh_args);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command
+        .spawn()
+        .map_err(|err| RemoteArtifactError::SshSpawn {
+            host: host_name.clone(),
+            message: err.to_string(),
+        })?;
+
+    let Some(stdout) = child.stdout.take() else {
+        terminate_child(&mut child);
+        return Err(RemoteArtifactError::SshSpawn {
+            host: host_name,
+            message: "missing piped stdout handle".into(),
+        });
+    };
+    let Some(stderr) = child.stderr.take() else {
+        terminate_child(&mut child);
+        return Err(RemoteArtifactError::SshSpawn {
+            host: host_name,
+            message: "missing piped stderr handle".into(),
+        });
+    };
+
+    let ((stdout_bytes, stdout_truncated), stderr_bytes) = std::thread::scope(|scope| {
+        let stderr_handle = scope.spawn(move || read_bounded_stderr(stderr, MAX_SSH_STDERR_BYTES));
+        let stdout_outcome = read_bounded_pipe(stdout, MAX_REMOTE_PROBE_STDOUT_BYTES);
+        let collected_stderr = match stderr_handle.join() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                eprintln!("owo-mux remote artifact probe stderr reader thread panicked");
+                Vec::new()
+            }
+        };
+        (stdout_outcome, collected_stderr)
+    });
+
+    let status = child.wait().map_err(|err| RemoteArtifactError::SshSpawn {
+        host: host_name.clone(),
+        message: err.to_string(),
+    })?;
+
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        return Err(RemoteArtifactError::SshFailed {
+            host: host_name,
+            stderr: stderr_text,
+        });
+    }
+
+    if stdout_truncated {
+        return Err(RemoteArtifactError::SshFailed {
+            host: host_name,
+            stderr: "remote existence probe output exceeded byte limit".into(),
+        });
+    }
+
+    let stdout_text = String::from_utf8_lossy(&stdout_bytes);
+    Ok(parse_remote_artifact_existence_probe_output(
+        &stdout_text,
+        requests.len(),
+    ))
 }
 
 /// Builds non-interactive OpenSSH arguments reusing `config`'s warm `ControlPersist` socket (`RULE-027`).
@@ -859,9 +1103,10 @@ fn copy_bounded_stream<R: Read, W: Write>(
     }
 }
 
-/// Reads child stderr up to `limit` bytes while draining any excess so the child process never blocks on a full pipe.
-fn read_bounded_stderr<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+/// Reads child stdout up to `limit` bytes while draining excess, returning `(bytes, was_truncated)` (`RULE-025`).
+fn read_bounded_pipe<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
     let mut captured = Vec::new();
+    let mut truncated = false;
     let mut scratch = [0u8; SSH_STDERR_READ_CHUNK_BYTES];
     loop {
         match reader.read(&mut scratch) {
@@ -869,19 +1114,30 @@ fn read_bounded_stderr<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
             Ok(count) => {
                 if captured.len() < limit {
                     let remaining = limit - captured.len();
-                    captured.extend_from_slice(&scratch[..count.min(remaining)]);
+                    let take = count.min(remaining);
+                    captured.extend_from_slice(&scratch[..take]);
+                    if count > remaining {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
                 }
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => {
                 if err.kind() != ErrorKind::BrokenPipe {
-                    eprintln!("owo-mux remote artifact stderr read failed: {err}");
+                    eprintln!("owo-mux remote artifact pipe read failed: {err}");
                 }
                 break;
             }
         }
     }
-    captured
+    (captured, truncated)
+}
+
+/// Reads child stderr up to `limit` bytes while draining any excess so the child process never blocks on a full pipe.
+fn read_bounded_stderr<R: Read>(reader: R, limit: usize) -> Vec<u8> {
+    read_bounded_pipe(reader, limit).0
 }
 
 /// Terminates and reaps an aborted child process, logging unexpected errors (`RULE-025`).

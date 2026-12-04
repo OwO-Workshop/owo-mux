@@ -1677,6 +1677,47 @@ where
             .map_or(&[], SessionArtifacts::items)
     }
 
+    /// Returns archived missing chat artifacts for `session_id` ordered newest-first.
+    pub fn missing_session_artifacts(&self, session_id: SessionId) -> &[DiscoveredArtifact] {
+        self.discovered_artifacts
+            .get(&session_id)
+            .map_or(&[], SessionArtifacts::missing_items)
+    }
+
+    /// Removes the discovered artifact matching `dedup_key` from `session_id`, returning it if present.
+    pub fn remove_session_artifact(
+        &mut self,
+        session_id: SessionId,
+        dedup_key: &str,
+    ) -> Option<DiscoveredArtifact> {
+        self.discovered_artifacts
+            .get_mut(&session_id)?
+            .remove_by_dedup_key(dedup_key)
+    }
+
+    /// Removes a missing artifact from `session_id`'s visible list and archives it in the bounded missing set for later auto-restore.
+    pub fn prune_missing_session_artifact(
+        &mut self,
+        session_id: SessionId,
+        dedup_key: &str,
+    ) -> Option<DiscoveredArtifact> {
+        let store = self.discovered_artifacts.get_mut(&session_id)?;
+        let removed = store.remove_by_dedup_key(dedup_key)?;
+        store.archive_missing(removed.clone());
+        Some(removed)
+    }
+
+    /// Restores a previously removed artifact into its owning open Session in `last_seen_seq` order without duplicates.
+    pub fn restore_session_artifact(&mut self, artifact: DiscoveredArtifact) -> bool {
+        if self.controller.session(artifact.session_id).is_none() {
+            return false;
+        }
+        self.discovered_artifacts
+            .entry(artifact.session_id)
+            .or_default()
+            .restore_artifact(artifact)
+    }
+
     /// Returns discovered chat artifacts for the currently active Session ordered newest-first.
     pub fn active_session_artifacts(&self) -> &[DiscoveredArtifact] {
         let Some(active_id) = self.controller.active_session_id() else {

@@ -220,6 +220,15 @@ impl ArtifactHoverPreviewState {
         )
     }
 
+    /// Returns `true` when `key` matches either the currently hovered row or the active bottom preview.
+    pub(crate) fn matches_key(&self, key: &ArtifactPreviewKey) -> bool {
+        self.hovered_key.as_ref() == Some(key)
+            || self
+                .active_preview
+                .as_ref()
+                .is_some_and(|preview| &preview.key == key)
+    }
+
     /// Returns `true` when `fetch_generation` and `key` still match the active preview's in-flight pipeline.
     pub(crate) fn is_current_fetch(&self, fetch_generation: u64, key: &ArtifactPreviewKey) -> bool {
         self.fetch_generation == fetch_generation

@@ -7,10 +7,12 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use owo_mux_app::remote_artifact::{
-    MAX_REMOTE_ARTIFACT_BYTES, MAX_REMOTE_ARTIFACT_PATH_BYTES, RemoteArtifactCache,
-    RemoteArtifactError, RemoteArtifactFetchTracker, RemoteArtifactRequest,
+    MAX_REMOTE_ARTIFACT_BYTES, MAX_REMOTE_ARTIFACT_PATH_BYTES, REMOTE_PROBE_DONE_MARKER,
+    RemoteArtifactCache, RemoteArtifactError, RemoteArtifactExistence, RemoteArtifactFetchTracker,
+    RemoteArtifactRequest, build_remote_artifact_existence_probe_command,
     build_remote_artifact_fetch_command, build_remote_artifact_ssh_args,
-    fetch_remote_artifact_with_executor, resolve_allowlisted_remote_host,
+    fetch_remote_artifact_with_executor, parse_remote_artifact_existence_probe_output,
+    probe_remote_artifacts_existence_with_executor, resolve_allowlisted_remote_host,
     resolve_remote_artifact_request, select_auto_open_candidate,
 };
 use owo_mux_core::{
@@ -673,6 +675,174 @@ fn remote_file_normalizes_home_env_vars_and_artifact_pull_resolves_symlinks_and_
     let root = cache.root_dir().to_path_buf();
     cache.cleanup();
     assert!(!root.exists());
+    Ok(())
+}
+
+#[test]
+fn batched_remote_existence_probe_quotes_metacharacters_parses_safely_and_executes_with_sh()
+-> Result<(), Box<dyn std::error::Error>> {
+    let configs = configured_hosts()?;
+    let fake_home = TempDirGuard::new("probe-home")?;
+    let artifact_dir = fake_home.path.join("context/artifacts");
+    let tricky_dir = fake_home.path.join("dir with spaces");
+    fs::create_dir_all(&artifact_dir)?;
+    fs::create_dir_all(&tricky_dir)?;
+
+    let existing_named = artifact_dir.join("q4-audit.html");
+    let latest_file = artifact_dir.join("latest.html");
+    let tricky_file = tricky_dir.join("it's $(touch pwned) `uname`.html");
+    let recreate_target = fake_home.path.join("recreated.html");
+    fs::write(&existing_named, b"<html>Q4</html>")?;
+    fs::write(&tricky_file, b"<html>Safe</html>")?;
+
+    let requests = vec![
+        RemoteArtifactRequest::RemoteFile {
+            host: "devbox".into(),
+            remote_path: "~/dir with spaces/it's $(touch pwned) `uname`.html".into(),
+        },
+        RemoteArtifactRequest::RemoteFile {
+            host: "devbox".into(),
+            remote_path: recreate_target.to_string_lossy().into_owned(),
+        },
+        RemoteArtifactRequest::ArtifactPull {
+            host: "devbox".into(),
+            title: Some("Q4 Audit!".into()),
+        },
+        RemoteArtifactRequest::ArtifactPull {
+            host: "devbox".into(),
+            title: Some("Other Missing Title".into()),
+        },
+        RemoteArtifactRequest::ArtifactPull {
+            host: "devbox".into(),
+            title: None,
+        },
+    ];
+
+    let script = build_remote_artifact_existence_probe_command(&requests)?;
+    assert!(
+        script.contains("'dir with spaces/it'\\''s $(touch pwned) `uname`.html'"),
+        "probe script must POSIX-single-quote metacharacters: {script}"
+    );
+    assert!(script.contains(REMOTE_PROBE_DONE_MARKER));
+
+    let invalid_err = build_remote_artifact_existence_probe_command(&[
+        RemoteArtifactRequest::RemoteFile {
+            host: "devbox".into(),
+            remote_path: "relative/unsafe.html".into(),
+        },
+    ]);
+    assert!(matches!(
+        invalid_err,
+        Err(RemoteArtifactError::InvalidRemotePath { .. })
+    ));
+
+    assert_eq!(
+        parse_remote_artifact_existence_probe_output(
+            &format!("0\tEXISTS\n1\tMISSING\n2\tGARBAGE\n{REMOTE_PROBE_DONE_MARKER}\n"),
+            4,
+        ),
+        vec![
+            Some(RemoteArtifactExistence::Exists),
+            Some(RemoteArtifactExistence::Missing),
+            None,
+            None,
+        ]
+    );
+    assert_eq!(
+        parse_remote_artifact_existence_probe_output("0\tMISSING\n1\tEXISTS\n", 2),
+        vec![None, None],
+        "truncated output without done marker must never mark any target missing"
+    );
+    assert_eq!(
+        parse_remote_artifact_existence_probe_output(
+            &format!("0\tEXISTS\n0\tMISSING\n{REMOTE_PROBE_DONE_MARKER}\n"),
+            1,
+        ),
+        vec![None],
+        "conflicting duplicate index must never mark target missing"
+    );
+    assert_eq!(
+        parse_remote_artifact_existence_probe_output("ssh: connect to host timed out\n", 2),
+        vec![None, None]
+    );
+
+    let run_remote_sh = local_sh_executor(fake_home.path.clone());
+    let first_probe = probe_remote_artifacts_existence_with_executor(
+        "devbox",
+        &requests,
+        &configs,
+        run_remote_sh.clone(),
+    )?;
+    assert!(
+        !fake_home.path.join("pwned").exists(),
+        "shell metacharacters in probe path must never execute"
+    );
+    assert_eq!(
+        first_probe,
+        vec![
+            Some(RemoteArtifactExistence::Exists),
+            Some(RemoteArtifactExistence::Missing),
+            Some(RemoteArtifactExistence::Exists),
+            Some(RemoteArtifactExistence::Missing),
+            Some(RemoteArtifactExistence::Missing),
+        ]
+    );
+
+    fs::write(&recreate_target, b"<html>Back again</html>")?;
+    fs::write(&latest_file, b"<html>Latest</html>")?;
+    let second_probe = probe_remote_artifacts_existence_with_executor(
+        "devbox",
+        &requests,
+        &configs,
+        run_remote_sh,
+    )?;
+    assert_eq!(
+        second_probe,
+        vec![
+            Some(RemoteArtifactExistence::Exists),
+            Some(RemoteArtifactExistence::Exists),
+            Some(RemoteArtifactExistence::Exists),
+            Some(RemoteArtifactExistence::Exists),
+            Some(RemoteArtifactExistence::Exists),
+        ]
+    );
+
+    let ssh_fail = probe_remote_artifacts_existence_with_executor(
+        "devbox",
+        &requests,
+        &configs,
+        |_cfg, _args| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg("printf '0\\tMISSING\\n'; echo 'Connection refused' >&2; exit 255");
+            cmd
+        },
+    );
+    assert_eq!(
+        ssh_fail,
+        Err(RemoteArtifactError::SshFailed {
+            host: "devbox".into(),
+            stderr: "Connection refused".into(),
+        })
+    );
+
+    let spawned_untrusted = AtomicBool::new(false);
+    let untrusted_err = probe_remote_artifacts_existence_with_executor(
+        "evil.example.com",
+        &requests,
+        &configs,
+        |_, _| {
+            spawned_untrusted.store(true, Ordering::SeqCst);
+            Command::new("false")
+        },
+    );
+    assert_eq!(
+        untrusted_err,
+        Err(RemoteArtifactError::UnconfiguredHost {
+            host: "evil.example.com".into(),
+        })
+    );
+    assert!(!spawned_untrusted.load(Ordering::SeqCst));
     Ok(())
 }
 
