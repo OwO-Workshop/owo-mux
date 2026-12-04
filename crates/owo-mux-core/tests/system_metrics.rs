@@ -83,6 +83,7 @@ fn parses_usage_tsv_fresh_stale_malformed_and_candidate_fallback() -> TestResult
             seven_day_percent: 18.0,
             seven_day_reset: "6d5h".into(),
             pace_percent: -7,
+            five_hour_disabled: false,
         }
     );
     assert!(!parsed.is_stale(1300));
@@ -125,6 +126,7 @@ fn parses_usage_tsv_fresh_stale_malformed_and_candidate_fallback() -> TestResult
             seven_day_percent: 15.0,
             seven_day_reset: "5d4h".into(),
             pace_percent: 6,
+            five_hour_disabled: false,
         })
     );
 
@@ -142,6 +144,7 @@ fn parses_usage_tsv_fresh_stale_malformed_and_candidate_fallback() -> TestResult
             seven_day_percent: 21.0,
             seven_day_reset: "6d20h".into(),
             pace_percent: -19,
+            five_hour_disabled: false,
         })
     );
 
@@ -570,6 +573,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         seven_day_percent: f32::NAN,
         seven_day_reset: String::new(),
         pace_percent: 0,
+        five_hour_disabled: false,
     });
     let sanitized_view = project_status_bar(&StatusBarInput {
         settings: StatusBarSettings {
@@ -609,6 +613,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         seven_day_percent: 5.0,
         seven_day_reset: "6d8h".into(),
         pace_percent: 4,
+        five_hour_disabled: false,
     });
     let populated_snapshot = SystemMetricsSnapshot {
         host_id: HostId::new("devbox"),
@@ -900,6 +905,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         seven_day_percent: 31.0,
         seven_day_reset: "<1m".into(),
         pace_percent: 4,
+        five_hour_disabled: false,
     });
     let short_unit_view = project_status_bar(&StatusBarInput {
         settings: StatusBarSettings {
@@ -1091,25 +1097,69 @@ fn parses_agy_transcript_context_with_truncated_head_model_windows_tokens_and_la
 
     assert_eq!(
         agy_context_window_for_model(Some("gemini-4-neon-high")),
-        1_048_576
+        1_000_000
     );
     assert_eq!(
         agy_context_window_for_model(Some("gemini-3-pro")),
-        1_048_576
+        1_000_000
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("gemini-2.5-pro")),
+        1_000_000
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-opus-4-7")),
+        1_000_000
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-opus-4-7-high")),
+        1_000_000
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-opus-4.7")),
+        1_000_000
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-opus-5")),
+        1_000_000
     );
     assert_eq!(
         agy_context_window_for_model(Some("claude-opus-5-5-high")),
         1_000_000
     );
     assert_eq!(
-        agy_context_window_for_model(Some("claude-sonnet-4-5-medium")),
+        agy_context_window_for_model(Some("claude-sonnet-4-6")),
         1_000_000
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-sonnet-4-7-medium")),
+        1_000_000
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-sonnet-5-5")),
+        1_000_000
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-opus-4-5")),
+        200_000
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-sonnet-4-5-medium")),
+        200_000
+    );
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-opus-4-0")),
+        200_000
     );
     assert_eq!(
         agy_context_window_for_model(Some("claude-3-7-sonnet")),
         200_000
     );
-    assert_eq!(agy_context_window_for_model(None), 1_048_576);
+    assert_eq!(
+        agy_context_window_for_model(Some("claude-3-5-sonnet")),
+        200_000
+    );
+    assert_eq!(agy_context_window_for_model(None), 1_000_000);
 
     let truncated_jsonl = "\
 partial-truncated-head-bytes\":\"ignored\"}\n\
@@ -1223,7 +1273,7 @@ fn resolves_agy_conversation_id_and_loads_tail_from_home_with_symlink_matching()
 
     let loaded = load_agy_session_context_from_home(&root, &real_workspace.to_string_lossy())
         .ok_or("expected agy context via canonical symlink match")?;
-    assert_eq!(loaded.context_used_percent, 36);
+    assert_eq!(loaded.context_used_percent, 38);
     assert_eq!(loaded.context_tokens, 378_000);
     assert_eq!(loaded.formatted_tokens, "378k");
     assert_eq!(loaded.model_label.as_deref(), Some("Gemini 4 Neon·high"));
@@ -1246,6 +1296,7 @@ fn agy_usage_throttle_cache_clear_cooldowns_allows_immediate_reprobe_and_preserv
         seven_day_percent: 40.0,
         seven_day_reset: "5d12h".into(),
         pace_percent: 6,
+        five_hour_disabled: false,
     };
     let metrics_b = AgentUsageMetrics {
         epoch_secs: 1_000,
@@ -1254,6 +1305,7 @@ fn agy_usage_throttle_cache_clear_cooldowns_allows_immediate_reprobe_and_preserv
         seven_day_percent: 70.0,
         seven_day_reset: "3d4h".into(),
         pace_percent: -10,
+        five_hour_disabled: false,
     };
 
     assert!(cache.try_begin_probe(&host_a, 1_000));
@@ -1304,6 +1356,7 @@ fn throttles_agy_usage_fallback_per_host_at_60s_boundaries_and_deduplicates_in_f
         seven_day_percent: 49.0,
         seven_day_reset: "6d12h".into(),
         pace_percent: -42,
+        five_hour_disabled: false,
     };
     cache.finish_probe(&host_a, true, Some(sample_a.clone()), 1_000);
     cache.finish_probe(&host_b, false, None, 1_000);
@@ -1414,6 +1467,7 @@ fn projects_status_bar_with_agy_context_tokens_and_model_label_while_preserving_
         seven_day_percent: 49.0,
         seven_day_reset: "6d12h".into(),
         pace_percent: -42,
+        five_hour_disabled: false,
     });
     let agy_ctx = AgySessionContext {
         context_used_percent: 8,
@@ -1614,5 +1668,321 @@ fn executes_remote_usage_and_context_shell_script_end_to_end_across_missing_fres
     assert!(agy_invoked_marker.exists());
 
     fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn parses_agy_disabled_five_hour_window_and_multi_pool_quota_snapshot() -> TestResult {
+    use owo_mux_core::{
+        AgyQuotaPoolKind, QuotaWindowState, parse_agy_usage_json, parse_agy_usage_pools_json,
+        select_agy_quota_pool_for_model,
+    };
+
+    let now_epoch = 1_796_658_800;
+    let payload = r#"{
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": "2026-12-10T15:50:01Z"},
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1, "disabled": true, "reset_time": "1970-01-01T00:00:00Z"}
+                        ]
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.96, "reset_time": "2026-12-11T12:00:00Z"},
+                            {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}
+                        ]
+                    }
+                ]
+            }
+        }
+    }"#;
+
+    let snapshot = parse_agy_usage_pools_json(payload, now_epoch)
+        .ok_or("expected multi-pool agy quota snapshot")?;
+    assert_eq!(snapshot.epoch_secs, now_epoch);
+    assert_eq!(snapshot.pools.len(), 2);
+
+    let gem = select_agy_quota_pool_for_model(&snapshot, Some("gemini-4-neon-high"))
+        .ok_or("expected Gemini pool")?;
+    assert_eq!(gem.kind, AgyQuotaPoolKind::Gemini);
+    assert_eq!(gem.badge(), "Gem");
+    assert_eq!(gem.five_hour_state, QuotaWindowState::Disabled);
+    assert_eq!(gem.seven_day_state, QuotaWindowState::Active(100));
+    assert!(gem.usage.five_hour_disabled);
+    assert_eq!(gem.usage.five_hour_window_state(), QuotaWindowState::Disabled);
+    assert_eq!(gem.usage.five_hour_reset, "");
+    assert!((gem.usage.seven_day_percent - 100.0).abs() < 0.05);
+
+    let third_party = select_agy_quota_pool_for_model(&snapshot, Some("claude-opus-5-5-high"))
+        .ok_or("expected 3P pool for claude")?;
+    assert_eq!(third_party.kind, AgyQuotaPoolKind::ThirdParty);
+    assert_eq!(third_party.badge(), "3P");
+    assert_eq!(third_party.five_hour_state, QuotaWindowState::Active(0));
+    assert_eq!(third_party.seven_day_state, QuotaWindowState::Active(4));
+    assert!(!third_party.usage.five_hour_disabled);
+
+    assert_eq!(
+        select_agy_quota_pool_for_model(&snapshot, Some("Claude Opus 5.5·high")).map(|p| p.kind),
+        Some(AgyQuotaPoolKind::ThirdParty)
+    );
+    assert_eq!(
+        select_agy_quota_pool_for_model(&snapshot, Some("gpt-5-codex")).map(|p| p.kind),
+        Some(AgyQuotaPoolKind::ThirdParty)
+    );
+    assert_eq!(
+        select_agy_quota_pool_for_model(&snapshot, Some("o3-mini")).map(|p| p.kind),
+        Some(AgyQuotaPoolKind::ThirdParty)
+    );
+    assert_eq!(
+        select_agy_quota_pool_for_model(&snapshot, Some("O4 Mini")).map(|p| p.kind),
+        Some(AgyQuotaPoolKind::ThirdParty)
+    );
+    assert_eq!(
+        select_agy_quota_pool_for_model(&snapshot, Some("o1")).map(|p| p.kind),
+        Some(AgyQuotaPoolKind::ThirdParty)
+    );
+    assert_eq!(
+        select_agy_quota_pool_for_model(&snapshot, Some("Gemini 4 Neon·high")).map(|p| p.kind),
+        Some(AgyQuotaPoolKind::Gemini)
+    );
+    assert_eq!(
+        select_agy_quota_pool_for_model(&snapshot, Some("pro1-custom-model")).map(|p| p.kind),
+        Some(AgyQuotaPoolKind::Gemini)
+    );
+    assert_eq!(
+        select_agy_quota_pool_for_model(&snapshot, None).map(|p| p.kind),
+        Some(AgyQuotaPoolKind::Gemini)
+    );
+
+    let single = parse_agy_usage_json(payload, now_epoch).ok_or("expected single pool summary")?;
+    assert!(single.five_hour_disabled);
+    assert_eq!(single.five_hour_window_state(), QuotaWindowState::Disabled);
+    assert!((single.seven_day_percent - 100.0).abs() < 0.05);
+
+    let disabled_without_fraction = r#"{
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.2, "reset_time": "2026-12-10T15:50:01Z"},
+                            {"id": "gemini-5h", "window": "5h", "disabled": true}
+                        ]
+                    }
+                ]
+            }
+        }
+    }"#;
+    let parsed_omitted = parse_agy_usage_pools_json(disabled_without_fraction, now_epoch)
+        .ok_or("expected disabled bucket without remaining_fraction to parse")?;
+    assert_eq!(parsed_omitted.pools[0].five_hour_state, QuotaWindowState::Disabled);
+    assert!(parsed_omitted.pools[0].usage.five_hour_disabled);
+    Ok(())
+}
+
+#[test]
+fn projects_disabled_five_hour_window_as_dim_off_and_renders_inline_pool_badge() -> TestResult {
+    use owo_mux_core::{
+        AgySessionContext, SessionTelemetry, StatusBarInput, StatusBarSegmentKind,
+        StatusBarSettings, StatusBarTone, project_status_bar,
+        project_status_bar_with_context_and_pool,
+    };
+
+    let disabled_usage = UsageCacheState::Available(AgentUsageMetrics {
+        epoch_secs: 1_000,
+        five_hour_percent: 0.0,
+        five_hour_reset: String::new(),
+        seven_day_percent: 100.0,
+        seven_day_reset: "3d4h".into(),
+        pace_percent: -52,
+        five_hour_disabled: true,
+    });
+
+    let plain_view = project_status_bar(&StatusBarInput {
+        settings: StatusBarSettings {
+            show_context_window: false,
+            show_subagents: false,
+            show_system_summary: false,
+            ..StatusBarSettings::default()
+        },
+        telemetry: SessionTelemetry::default(),
+        usage: &disabled_usage,
+        now_epoch_secs: 1_010,
+        keep_alive_enabled: false,
+        active_host_label: None,
+        system_metrics: None,
+    })
+    .ok_or("expected visible disabled 5h view")?;
+    assert_eq!(plain_view.segments[0].kind, StatusBarSegmentKind::FiveHourQuota);
+    assert_eq!(plain_view.segments[0].prefix, "5h");
+    assert_eq!(plain_view.segments[0].value, "off");
+    assert_eq!(plain_view.segments[0].suffix, None);
+    assert_eq!(plain_view.segments[0].tone, StatusBarTone::Dim);
+    assert_eq!(plain_view.plain_text(), "5h off · 7d 100% (3d) · pace -52%");
+
+    let agy_ctx = AgySessionContext {
+        context_used_percent: 12,
+        context_tokens: 120_000,
+        formatted_tokens: "120k".into(),
+        model_label: Some("Gemini 4 Neon·high".into()),
+    };
+    let gem_view = project_status_bar_with_context_and_pool(
+        &StatusBarInput {
+            settings: StatusBarSettings {
+                show_system_summary: false,
+                ..StatusBarSettings::default()
+            },
+            telemetry: SessionTelemetry::default(),
+            usage: &disabled_usage,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        Some(&agy_ctx),
+        Some("Gem"),
+    )
+    .ok_or("expected Gemini pool status bar view")?;
+    assert_eq!(gem_view.segments[2].kind, StatusBarSegmentKind::QuotaPool);
+    assert_eq!(gem_view.segments[2].prefix, "");
+    assert_eq!(gem_view.segments[2].value, "Gem");
+    assert_eq!(gem_view.segments[2].tone, StatusBarTone::Dim);
+    assert_eq!(gem_view.segments[3].kind, StatusBarSegmentKind::FiveHourQuota);
+    assert_eq!(gem_view.segments[3].value, "off");
+    assert_eq!(gem_view.segments[3].tone, StatusBarTone::Dim);
+    assert_eq!(
+        gem_view.plain_text(),
+        "Gemini 4 Neon·high · ctx 12% 120k · Gem · 5h off · 7d 100% (3d) · pace -52%"
+    );
+
+    let missing_view = project_status_bar_with_context_and_pool(
+        &StatusBarInput {
+            settings: StatusBarSettings {
+                show_context_window: false,
+                show_subagents: false,
+                show_system_summary: false,
+                ..StatusBarSettings::default()
+            },
+            telemetry: SessionTelemetry::default(),
+            usage: &UsageCacheState::Missing,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        None,
+        Some("Gem"),
+    )
+    .ok_or("expected plan unavailable view")?;
+    assert_eq!(missing_view.plain_text(), "plan n/a");
+    assert!(missing_view
+        .segments
+        .iter()
+        .all(|seg| seg.kind != StatusBarSegmentKind::QuotaPool));
+    Ok(())
+}
+
+#[test]
+fn maps_agents_to_quota_providers_builds_isolated_remote_scripts_and_caches_snapshots() -> TestResult
+{
+    use owo_mux_core::{
+        AgyQuotaPoolKind, AgyUsageThrottleCache, DetectedAgentKind, QuotaProvider,
+        build_remote_usage_cache_script_for_provider, parse_agy_usage_pools_json,
+        quota_provider_for_agent,
+    };
+
+    assert_eq!(
+        quota_provider_for_agent(DetectedAgentKind::ClaudeCode),
+        QuotaProvider::Claude
+    );
+    assert_eq!(
+        quota_provider_for_agent(DetectedAgentKind::GeminiAntigravity),
+        QuotaProvider::Antigravity
+    );
+    assert_eq!(
+        quota_provider_for_agent(DetectedAgentKind::Codex),
+        QuotaProvider::Codex
+    );
+    assert_eq!(
+        quota_provider_for_agent(DetectedAgentKind::GeminiCli),
+        QuotaProvider::None
+    );
+    assert_eq!(
+        quota_provider_for_agent(DetectedAgentKind::OpenCli),
+        QuotaProvider::None
+    );
+    assert_eq!(
+        quota_provider_for_agent(DetectedAgentKind::Shell),
+        QuotaProvider::None
+    );
+
+    let claude_script =
+        build_remote_usage_cache_script_for_provider(None, QuotaProvider::Claude, true);
+    assert!(claude_script.contains("===USAGE==="));
+    assert!(!claude_script.contains("===AGY_USAGE==="));
+
+    let agy_script = build_remote_usage_cache_script_for_provider(
+        Some("/work/repo"),
+        QuotaProvider::Antigravity,
+        true,
+    );
+    assert!(agy_script.contains("===AGY_USAGE==="));
+    assert!(agy_script.contains("===AGY_CONTEXT==="));
+    assert!(!agy_script.contains("NEED_AGY_USAGE=0"));
+
+    let shell_script = build_remote_usage_cache_script_for_provider(None, QuotaProvider::None, true);
+    assert!(!shell_script.contains("===USAGE==="));
+    assert!(!shell_script.contains("===AGY_USAGE==="));
+
+    let payload = r#"{
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.1, "reset_time": "2026-12-10T15:50:01Z"},
+                            {"id": "gemini-5h", "window": "5h", "disabled": true, "remaining_fraction": 1}
+                        ]
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.95, "reset_time": "2026-12-11T15:50:01Z"},
+                            {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}
+                        ]
+                    }
+                ]
+            }
+        }
+    }"#;
+    let snapshot =
+        parse_agy_usage_pools_json(payload, 1_796_658_800).ok_or("expected multi-pool snapshot")?;
+    let mut cache = AgyUsageThrottleCache::default();
+    let host = HostId::new("local");
+    assert!(cache.try_begin_probe(&host, 5_000));
+    cache.finish_probe_snapshot(&host, true, Some(snapshot.clone()), 5_000);
+    let cached = cache
+        .cached_snapshot(&host)
+        .ok_or("expected cached snapshot")?;
+    assert_eq!(cached.pools.len(), 2);
+    assert_eq!(cached.pools[0].kind, AgyQuotaPoolKind::Gemini);
+    assert_eq!(cached.pools[1].kind, AgyQuotaPoolKind::ThirdParty);
+    assert!(!cache.try_begin_probe(&host, 5_020));
+    cache.clear_all_cooldowns();
+    assert!(cache.cached_snapshot(&host).is_some());
+    assert!(cache.try_begin_probe(&host, 5_020));
     Ok(())
 }

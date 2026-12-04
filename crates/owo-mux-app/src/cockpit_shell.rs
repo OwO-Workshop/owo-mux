@@ -19,7 +19,8 @@ use gpui::{
 };
 use owo_mux_core::{
     ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction, AgentRegistry,
-    AgySessionContext, AmbientPreset, AmbientSliverState, AppSettings, ArtifactError,
+    AgyQuotaSnapshot, AgySessionContext, AmbientPreset, AmbientSliverState, AppSettings,
+    ArtifactError,
     ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate,
     BridgesConfig,
     BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
@@ -36,7 +37,8 @@ use owo_mux_core::{
     McpPolicy, NotificationSettingsUpdate, OwOAddonId, OwoMuxConfig, PaletteActionKind,
     PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
     PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion,
-    PumpOutcome, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact, RightDrawerTab,
+    PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact,
+    RightDrawerTab,
     SPEAK_BG_PROBE_INTERVAL_MS, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
     SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow, SessionBackend, SessionHistory,
     SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
@@ -71,13 +73,15 @@ use owo_mux_core::{
     load_session_history, load_sessions_state, match_configured_repo_for_dir,
     merge_repo_ticket_records, normalize_html_artifact_path, parse_local_pack_character_id,
     persisted_adoption_target_index, plan_worktree_dispatch_with_registry,
-    probe_speak_store_fingerprint, project_status_bar_with_context, record_dismissed_remote_pane,
+    probe_speak_store_fingerprint, project_status_bar_with_context_and_pool,
+    quota_provider_for_agent, record_dismissed_remote_pane,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
     resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_lifecycle_command,
     resolve_and_parse_ghostty_import,
     resolve_relative_artifact_path, resolve_restored_working_directory, resolve_cmd_hover_link,
     resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
-    resolve_target_session_id, sanitize_speak_terminal_insert_text, serialize_ambient_state, serialize_ambients_list_payload,
+    resolve_target_session_id, sanitize_speak_terminal_insert_text,
+    select_agy_quota_pool_for_model, serialize_ambient_state, serialize_ambients_list_payload,
     serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
     serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
     serialize_dismiss_toasts_payload, serialize_dispatch_launcher_payload,
@@ -155,8 +159,10 @@ use crate::sidebar_rename::{InlineSidebarRename, InlineSidebarRenameOutcome, Sid
 #[cfg(any(test, feature = "sim-harness"))]
 use crate::sim_fixture::{BuiltSimRuntime, SimFixture, SimTempArtifactDir};
 use crate::system_metrics::{
-    MetricsHostTarget, collect_metrics_for_host_with_override, collect_status_bar_metrics_for_host,
-    collect_usage_and_agy_context_for_host_with_override, current_epoch_secs,
+    FullRefreshMetricsResult, MetricsHostTarget, ProviderQuotaResult,
+    collect_full_refresh_metrics_for_host, collect_metrics_for_host_with_override,
+    collect_provider_usage_and_agy_context_for_host,
+    collect_status_bar_metrics_for_host_and_provider, current_epoch_secs,
     invalidate_all_agy_usage_caches, local_usage_cache_file_present,
     read_local_agy_session_context,
 };
@@ -254,36 +260,52 @@ struct PendingControlRequest {
     timed_out: Arc<AtomicBool>,
 }
 
-/// Cached per-Host agent usage TSV reading, poll throttle timestamp, and staleness tracking powering the Bottom Status Bar.
+/// Provider-isolated quota payload stored per `(HostId, QuotaProvider)` in the Bottom Status Bar cache.
+#[derive(Debug, Clone, PartialEq)]
+enum CachedQuotaPayload {
+    /// Single-pool TSV usage cache (`QuotaProvider::Claude` or `QuotaProvider::Codex`).
+    Single(UsageCacheState),
+    /// Multi-pool `agy usage --json` snapshot (`QuotaProvider::Antigravity`).
+    Antigravity(Option<AgyQuotaSnapshot>),
+}
+
+/// Cached per-`(HostId, QuotaProvider)` agent usage reading, poll throttle timestamp, and staleness tracking powering the Bottom Status Bar.
 struct CachedHostUsage {
-    /// Latest parsed usage cache state for this Host (retained across transient SSH errors).
-    state: UsageCacheState,
-    /// Host wall-clock Unix epoch seconds observed when `state` was last collected.
+    /// Latest provider-isolated quota payload (retained across transient SSH errors).
+    payload: CachedQuotaPayload,
+    /// Host wall-clock Unix epoch seconds observed when `payload` was last collected.
     collected_at_epoch_secs: i64,
-    /// Monotonic local instant when `state` was last fetched so elapsed age advances without local/remote clock skew.
+    /// Monotonic local instant when `payload` was last fetched so elapsed age advances without local/remote clock skew.
     fetched_at: Instant,
     /// Monotonic local instant of the most recent poll attempt (success or failure) enforcing the 10 s minimum cadence.
     last_attempt_at: Instant,
-    /// Whether the most recently rendered/notified state for this Host was stale (`> 5m`).
+    /// Whether the most recently rendered/notified state for this key was stale (`> 5m`).
     last_notified_stale: bool,
-    /// Last logged probe error string for this Host so persistent SSH outages log once instead of every 10 s.
+    /// Last logged probe error string for this key so persistent SSH outages log once instead of every 10 s.
     last_error: Option<String>,
 }
 
 impl CachedHostUsage {
-    /// Returns whether `state` is stale (`> 5m`) at `epoch_secs`.
-    const fn is_state_stale(state: &UsageCacheState, epoch_secs: i64) -> bool {
-        match state {
-            UsageCacheState::Available(usage) => usage.is_stale(epoch_secs),
-            UsageCacheState::Missing | UsageCacheState::Unreadable => false,
+    /// Returns whether `payload` is stale (`> 5m`) at `epoch_secs`.
+    const fn is_payload_stale(payload: &CachedQuotaPayload, epoch_secs: i64) -> bool {
+        match payload {
+            CachedQuotaPayload::Single(UsageCacheState::Available(usage)) => {
+                usage.is_stale(epoch_secs)
+            }
+            CachedQuotaPayload::Single(UsageCacheState::Missing | UsageCacheState::Unreadable) => {
+                false
+            }
+            CachedQuotaPayload::Antigravity(Some(snapshot)) => snapshot.is_stale(epoch_secs),
+            CachedQuotaPayload::Antigravity(None) => false,
         }
     }
 
-    /// Creates a fresh cache entry from a successful usage collection at `now`.
+    /// Creates a fresh single-pool cache entry from a successful usage collection at `now`.
     fn from_collected(state: UsageCacheState, collected_at_epoch_secs: i64, now: Instant) -> Self {
-        let last_notified_stale = Self::is_state_stale(&state, collected_at_epoch_secs);
+        let payload = CachedQuotaPayload::Single(state);
+        let last_notified_stale = Self::is_payload_stale(&payload, collected_at_epoch_secs);
         Self {
-            state,
+            payload,
             collected_at_epoch_secs,
             fetched_at: now,
             last_attempt_at: now,
@@ -309,25 +331,25 @@ impl CachedHostUsage {
         interval.checked_sub(now.saturating_duration_since(self.last_attempt_at))
     }
 
-    /// Records a successful usage poll into `cache` for `host_id`, returning `true` when the rendered bar changed (`RULE-027`).
-    fn record_success(
-        cache: &mut BTreeMap<HostId, Self>,
-        host_id: HostId,
-        next_state: UsageCacheState,
+    /// Records a successful payload poll into `cache` for `(host_id, provider)`, returning `true` when the rendered bar changed (`RULE-027`).
+    fn record_payload_success(
+        cache: &mut BTreeMap<(HostId, QuotaProvider), Self>,
+        key: (HostId, QuotaProvider),
+        next_payload: CachedQuotaPayload,
         next_epoch_secs: i64,
         now: Instant,
     ) -> bool {
-        let next_stale = Self::is_state_stale(&next_state, next_epoch_secs);
-        let changed = match cache.get(&host_id) {
+        let next_stale = Self::is_payload_stale(&next_payload, next_epoch_secs);
+        let changed = match cache.get(&key) {
             None => true,
             Some(existing) => {
-                existing.state != next_state || existing.last_notified_stale != next_stale
+                existing.payload != next_payload || existing.last_notified_stale != next_stale
             }
         };
         cache.insert(
-            host_id,
+            key,
             Self {
-                state: next_state,
+                payload: next_payload,
                 collected_at_epoch_secs: next_epoch_secs,
                 fetched_at: now,
                 last_attempt_at: now,
@@ -338,16 +360,50 @@ impl CachedHostUsage {
         changed
     }
 
-    /// Records a failed usage poll into `cache` for `host_id` (`RULE-025`), preserving any prior snapshot,
+    /// Records a successful single-pool usage poll (`QuotaProvider::Claude` / `Codex`) into `cache`.
+    fn record_success(
+        cache: &mut BTreeMap<(HostId, QuotaProvider), Self>,
+        key: (HostId, QuotaProvider),
+        next_state: UsageCacheState,
+        next_epoch_secs: i64,
+        now: Instant,
+    ) -> bool {
+        Self::record_payload_success(
+            cache,
+            key,
+            CachedQuotaPayload::Single(next_state),
+            next_epoch_secs,
+            now,
+        )
+    }
+
+    /// Records a successful multi-pool Antigravity quota poll into `(host_id, QuotaProvider::Antigravity)`.
+    fn record_agy_success(
+        cache: &mut BTreeMap<(HostId, QuotaProvider), Self>,
+        host_id: HostId,
+        next_snapshot: Option<AgyQuotaSnapshot>,
+        next_epoch_secs: i64,
+        now: Instant,
+    ) -> bool {
+        Self::record_payload_success(
+            cache,
+            (host_id, QuotaProvider::Antigravity),
+            CachedQuotaPayload::Antigravity(next_snapshot),
+            next_epoch_secs,
+            now,
+        )
+    }
+
+    /// Records a failed usage poll into `cache` for `key` (`RULE-025`), preserving any prior snapshot,
     /// enforcing the 10 s throttle floor, and returning `(should_notify, Option<new_error_to_log>)`.
     fn record_failure(
-        cache: &mut BTreeMap<HostId, Self>,
-        host_id: HostId,
+        cache: &mut BTreeMap<(HostId, QuotaProvider), Self>,
+        key: (HostId, QuotaProvider),
         error: String,
         fallback_epoch_secs: i64,
         now: Instant,
     ) -> (bool, Option<String>) {
-        match cache.get_mut(&host_id) {
+        match cache.get_mut(&key) {
             Some(existing) => {
                 existing.last_attempt_at = now;
                 let log_error = if existing.last_error.as_deref() != Some(error.as_str()) {
@@ -357,7 +413,7 @@ impl CachedHostUsage {
                     None
                 };
                 let estimated_now = existing.estimated_now_epoch_secs_at(now);
-                let now_stale = Self::is_state_stale(&existing.state, estimated_now);
+                let now_stale = Self::is_payload_stale(&existing.payload, estimated_now);
                 let changed = existing.last_notified_stale != now_stale;
                 if changed {
                     existing.last_notified_stale = now_stale;
@@ -365,10 +421,16 @@ impl CachedHostUsage {
                 (changed, log_error)
             }
             None => {
+                let empty_payload = match key.1 {
+                    QuotaProvider::Antigravity => CachedQuotaPayload::Antigravity(None),
+                    QuotaProvider::Claude | QuotaProvider::Codex | QuotaProvider::None => {
+                        CachedQuotaPayload::Single(UsageCacheState::Missing)
+                    }
+                };
                 cache.insert(
-                    host_id,
+                    key,
                     Self {
-                        state: UsageCacheState::Missing,
+                        payload: empty_payload,
                         collected_at_epoch_secs: fallback_epoch_secs,
                         fetched_at: now,
                         last_attempt_at: now,
@@ -377,6 +439,63 @@ impl CachedHostUsage {
                     },
                 );
                 (false, Some(error))
+            }
+        }
+    }
+}
+
+/// Resolves the active Status Bar `(UsageCacheState, now_epoch_secs, optional_pool_badge)` strictly
+/// from the `(host_id, provider)` namespace without ever bleeding quota across providers.
+fn resolve_status_bar_quota(
+    cache: &BTreeMap<(HostId, QuotaProvider), CachedHostUsage>,
+    host_id: &HostId,
+    provider: QuotaProvider,
+    active_agy_model: Option<&str>,
+    fallback_now_epoch_secs: i64,
+) -> (UsageCacheState, i64, Option<&'static str>) {
+    match provider {
+        QuotaProvider::None => (UsageCacheState::Missing, fallback_now_epoch_secs, None),
+        QuotaProvider::Claude | QuotaProvider::Codex => {
+            match cache.get(&(host_id.clone(), provider)) {
+                Some(cached) => match &cached.payload {
+                    CachedQuotaPayload::Single(state) => {
+                        (state.clone(), cached.estimated_now_epoch_secs(), None)
+                    }
+                    CachedQuotaPayload::Antigravity(_) => {
+                        (UsageCacheState::Missing, cached.estimated_now_epoch_secs(), None)
+                    }
+                },
+                None => (UsageCacheState::Missing, fallback_now_epoch_secs, None),
+            }
+        }
+        QuotaProvider::Antigravity => {
+            match cache.get(&(host_id.clone(), QuotaProvider::Antigravity)) {
+                Some(cached) => match &cached.payload {
+                    CachedQuotaPayload::Antigravity(Some(snapshot)) => {
+                        match select_agy_quota_pool_for_model(snapshot, active_agy_model) {
+                            Some(pool) => {
+                                let badge = (snapshot.pools.len() > 1 && !pool.badge().is_empty())
+                                    .then_some(pool.badge());
+                                (
+                                    UsageCacheState::Available(pool.usage.clone()),
+                                    cached.estimated_now_epoch_secs(),
+                                    badge,
+                                )
+                            }
+                            None => (
+                                UsageCacheState::Missing,
+                                cached.estimated_now_epoch_secs(),
+                                None,
+                            ),
+                        }
+                    }
+                    CachedQuotaPayload::Antigravity(None) | CachedQuotaPayload::Single(_) => (
+                        UsageCacheState::Missing,
+                        cached.estimated_now_epoch_secs(),
+                        None,
+                    ),
+                },
+                None => (UsageCacheState::Missing, fallback_now_epoch_secs, None),
             }
         }
     }
@@ -878,8 +997,8 @@ pub struct CockpitShell {
     system_monitor_poll_task: Option<Task<()>>,
     /// Monotonic generation counter invalidating in-flight System Monitor samples on Host switch or modal close.
     system_monitor_generation: u64,
-    /// Per-Host cached agent usage TSV state powering the Bottom Status Bar without blocking the UI thread.
-    status_bar_usage_by_host: BTreeMap<HostId, CachedHostUsage>,
+    /// Per-`(HostId, QuotaProvider)` cached plan usage state powering the Bottom Status Bar without cross-provider bleed.
+    status_bar_usage_by_host: BTreeMap<(HostId, QuotaProvider), CachedHostUsage>,
     /// Per-Host latest `SystemMetricsSnapshot` powering Bottom Status Bar CPU/RAM/Disk stats and instant `⌘S` System Monitor opens.
     last_system_metrics_by_host: BTreeMap<HostId, owo_mux_core::SystemMetricsSnapshot>,
     /// Per-Session cached direct `agy` transcript context (`ctx%`, tokens, model label) powering fallback telemetry.
@@ -888,6 +1007,8 @@ pub struct CockpitShell {
     status_bar_usage_poll_task: Option<Task<()>>,
     /// Host identifier currently targeted by `status_bar_usage_poll_task`, if running.
     status_bar_usage_poll_host_id: Option<HostId>,
+    /// Quota provider namespace currently targeted by `status_bar_usage_poll_task`, if running.
+    status_bar_usage_poll_provider: Option<QuotaProvider>,
     /// Monotonic generation counter invalidating stale Bottom Status Bar usage refreshes on Host switch, hide, or blur.
     status_bar_usage_poll_generation: u64,
     /// Owned one-shot background Utility-QoS task running immediate `⌘R` metrics, plan usage, and `agy` transcript probes.
@@ -948,7 +1069,7 @@ struct PreparedSimulatedShell {
     artifacts_was_visible: bool,
     keep_alive: KeepAliveController<AppPowerAssertion>,
     keep_alive_enabled_since: Option<Instant>,
-    status_bar_usage_by_host: BTreeMap<HostId, CachedHostUsage>,
+    status_bar_usage_by_host: BTreeMap<(HostId, QuotaProvider), CachedHostUsage>,
     artifact_panel: ArtifactPanelHost,
     artifact_preview_host: ArtifactPanelHost,
     ambient_sliver: AmbientSliverHost,
@@ -1610,6 +1731,7 @@ impl CockpitShell {
             status_bar_agy_context_by_session: HashMap::new(),
             status_bar_usage_poll_task: None,
             status_bar_usage_poll_host_id: None,
+            status_bar_usage_poll_provider: None,
             status_bar_usage_poll_generation: 0,
             manual_refresh_task: None,
             manual_refresh_generation: 0,
@@ -1750,12 +1872,12 @@ impl CockpitShell {
         let keep_alive_enabled_since = keep_alive.is_enabled().then(Instant::now);
 
         let now_instant = Instant::now();
-        let status_bar_usage_by_host: BTreeMap<HostId, CachedHostUsage> = fixture
+        let status_bar_usage_by_host: BTreeMap<(HostId, QuotaProvider), CachedHostUsage> = fixture
             .system_metrics
             .iter()
             .map(|(host_id, snapshot)| {
                 (
-                    host_id.clone(),
+                    (host_id.clone(), QuotaProvider::Claude),
                     CachedHostUsage::from_collected(
                         snapshot.agent_usage.clone(),
                         snapshot.collected_at_epoch_secs,
@@ -2029,6 +2151,7 @@ impl CockpitShell {
             status_bar_agy_context_by_session: HashMap::new(),
             status_bar_usage_poll_task: None,
             status_bar_usage_poll_host_id: None,
+            status_bar_usage_poll_provider: None,
             status_bar_usage_poll_generation: 0,
             manual_refresh_task: None,
             manual_refresh_generation: 0,
@@ -7210,11 +7333,12 @@ impl CockpitShell {
 
         let usage_override = self.bridges_config.usage_tsv_path.clone();
         let collect_usage = self.bridges_config.usage_pill_enabled;
+        let active_provider = self.active_status_bar_quota_provider();
 
         self.manual_refresh_task = Some(cx.spawn(async move |this, cx| {
             let agy_cwd = active_agy_target.as_ref().map(|(_, cwd)| cwd.clone());
             let result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                let (snapshot, active_agy_context) = collect_status_bar_metrics_for_host(
+                let refreshed = collect_full_refresh_metrics_for_host(
                     &target,
                     prev_cpu_ticks.as_ref(),
                     collect_usage,
@@ -7229,7 +7353,7 @@ impl CockpitShell {
                             (session_id, cwd, ctx)
                         })
                         .collect();
-                Ok::<_, CoreError>((snapshot, active_agy_context, extra_contexts))
+                Ok::<_, CoreError>((refreshed, extra_contexts))
             })
             .await;
 
@@ -7254,11 +7378,20 @@ impl CockpitShell {
                         shell.runtime.controller().session(*session_id).is_some()
                     });
                 match result {
-                    Ok((snapshot, active_agy_context, extra_contexts)) => {
+                    Ok((
+                        FullRefreshMetricsResult {
+                            snapshot,
+                            claude_usage,
+                            agy_quota,
+                            agy_context: active_agy_context,
+                        },
+                        extra_contexts,
+                    )) => {
                         let metrics_changed = Self::status_bar_system_metrics_changed(
                             shell.last_system_metrics_by_host.get(&active_host_id),
                             &snapshot,
                         );
+                        let collected_at_epoch_secs = snapshot.collected_at_epoch_secs;
                         shell
                             .last_system_metrics_by_host
                             .insert(active_host_id.clone(), snapshot.clone());
@@ -7266,20 +7399,28 @@ impl CockpitShell {
                         if let Some(monitor) = shell.system_monitor.as_mut()
                             && monitor.selected_host_id() == &active_host_id
                         {
-                            monitor.apply_snapshot(snapshot.clone());
+                            monitor.apply_snapshot(snapshot);
                             modal_updated = true;
                         }
-                        let usage_changed = if shell.bridges_config.usage_pill_enabled {
-                            CachedHostUsage::record_success(
+                        let mut usage_changed = false;
+                        if shell.bridges_config.usage_pill_enabled {
+                            if let Some(claude_state) = claude_usage {
+                                usage_changed |= CachedHostUsage::record_success(
+                                    &mut shell.status_bar_usage_by_host,
+                                    (active_host_id.clone(), QuotaProvider::Claude),
+                                    claude_state,
+                                    collected_at_epoch_secs,
+                                    poll_now,
+                                );
+                            }
+                            usage_changed |= CachedHostUsage::record_agy_success(
                                 &mut shell.status_bar_usage_by_host,
                                 active_host_id.clone(),
-                                snapshot.agent_usage,
-                                snapshot.collected_at_epoch_secs,
+                                agy_quota,
+                                collected_at_epoch_secs,
                                 poll_now,
-                            )
-                        } else {
-                            false
-                        };
+                            );
+                        }
                         let mut context_changed = false;
                         let mut telemetry_changed = false;
                         if let Some((session_id, polled_cwd)) = active_agy_target {
@@ -7322,10 +7463,14 @@ impl CockpitShell {
                         }
                     }
                     Err(err) => {
-                        let changed = if shell.bridges_config.usage_pill_enabled {
+                        let changed = if shell.bridges_config.usage_pill_enabled
+                            && matches!(
+                                active_provider,
+                                QuotaProvider::Claude | QuotaProvider::Antigravity
+                            ) {
                             let (usage_changed, log_error) = CachedHostUsage::record_failure(
                                 &mut shell.status_bar_usage_by_host,
-                                active_host_id.clone(),
+                                (active_host_id.clone(), active_provider),
                                 err.to_string(),
                                 current_epoch_secs(),
                                 poll_now,
@@ -7685,17 +7830,38 @@ impl CockpitShell {
             && self.app_settings.status_bar.show_system_summary
     }
 
-    /// Returns `true` when the Bottom Status Bar should refresh plan usage cache rows for `target_host_id`.
-    fn status_bar_needs_plan_usage_polling(&self, target_host_id: &HostId) -> bool {
+    /// Returns the isolated `QuotaProvider` namespace for the active Session (`QuotaProvider::None` when idle or no Session is active).
+    fn active_status_bar_quota_provider(&self) -> QuotaProvider {
+        let controller = self.runtime.controller();
+        controller
+            .active_session_id()
+            .and_then(|id| controller.session(id))
+            .map(|session| quota_provider_for_agent(session.detected_agent))
+            .unwrap_or(QuotaProvider::None)
+    }
+
+    /// Returns `true` when the Bottom Status Bar should refresh plan usage for `(target_host_id, provider)`.
+    fn status_bar_needs_plan_usage_polling(
+        &self,
+        target_host_id: &HostId,
+        provider: QuotaProvider,
+    ) -> bool {
         if !self.bridges_config.usage_pill_enabled
             || !self.app_settings.status_bar.needs_usage_cache()
         {
             return false;
         }
-        if target_host_id == self.runtime.local_host_id() {
-            return local_usage_cache_file_present(self.bridges_config.usage_tsv_path.as_deref());
+        match provider {
+            QuotaProvider::Claude => {
+                if target_host_id == self.runtime.local_host_id() {
+                    local_usage_cache_file_present(self.bridges_config.usage_tsv_path.as_deref())
+                } else {
+                    true
+                }
+            }
+            QuotaProvider::Antigravity => true,
+            QuotaProvider::Codex | QuotaProvider::None => false,
         }
-        true
     }
 
     /// Returns `true` while the `⌘S` System Monitor modal is actively polling `host_id` at 1 Hz.
@@ -7742,7 +7908,8 @@ impl CockpitShell {
             return true;
         }
         let target_host_id = self.active_status_bar_host_id();
-        self.status_bar_needs_plan_usage_polling(&target_host_id)
+        let target_provider = self.active_status_bar_quota_provider();
+        self.status_bar_needs_plan_usage_polling(&target_host_id, target_provider)
     }
 
     /// Returns the Host ID of the currently active Session, falling back to the local Host when no Session is active.
@@ -7781,27 +7948,38 @@ impl CockpitShell {
         if self.sim_mode {
             self.status_bar_usage_poll_task = None;
             self.status_bar_usage_poll_host_id = None;
+            self.status_bar_usage_poll_provider = None;
             return;
         }
         if !self.status_bar_needs_usage_polling() {
             self.status_bar_usage_poll_task = None;
             self.status_bar_usage_poll_host_id = None;
+            self.status_bar_usage_poll_provider = None;
             self.status_bar_usage_poll_generation =
                 self.status_bar_usage_poll_generation.wrapping_add(1);
             return;
         }
         let target_host_id = self.active_status_bar_host_id();
+        let target_provider = self.active_status_bar_quota_provider();
         let needs_initial_metrics = self.app_settings.status_bar.show_system_summary
             && !self.last_system_metrics_by_host.contains_key(&target_host_id);
+        let needs_initial_usage = self
+            .status_bar_needs_plan_usage_polling(&target_host_id, target_provider)
+            && !self
+                .status_bar_usage_by_host
+                .contains_key(&(target_host_id.clone(), target_provider));
         if self.status_bar_usage_poll_task.is_some()
             && self.status_bar_usage_poll_host_id.as_ref() == Some(&target_host_id)
+            && self.status_bar_usage_poll_provider == Some(target_provider)
             && !needs_initial_metrics
+            && !needs_initial_usage
         {
             return;
         }
         let Some(target) = self.build_metrics_host_target(&target_host_id) else {
             self.status_bar_usage_poll_task = None;
             self.status_bar_usage_poll_host_id = None;
+            self.status_bar_usage_poll_provider = None;
             self.status_bar_usage_poll_generation =
                 self.status_bar_usage_poll_generation.wrapping_add(1);
             return;
@@ -7811,14 +7989,15 @@ impl CockpitShell {
             self.status_bar_usage_poll_generation.wrapping_add(1);
         let generation = self.status_bar_usage_poll_generation;
         self.status_bar_usage_poll_host_id = Some(target_host_id.clone());
+        self.status_bar_usage_poll_provider = Some(target_provider);
 
         let interval = Duration::from_millis(STATUS_BAR_USAGE_REFRESH_INTERVAL_MS);
         let now = Instant::now();
-        let initial_delay = if needs_initial_metrics {
+        let initial_delay = if needs_initial_metrics || needs_initial_usage {
             None
         } else {
             self.status_bar_usage_by_host
-                .get(&target_host_id)
+                .get(&(target_host_id.clone(), target_provider))
                 .and_then(|cached| cached.remaining_throttle_delay(interval, now))
         };
 
@@ -7831,19 +8010,25 @@ impl CockpitShell {
             }
             loop {
                 let target_for_poll = target.clone();
-                let Ok((active_agy_target, need_metrics, need_usage, prev_cpu_ticks)) =
-                    this.read_with(cx, |shell, _| {
-                        let agy_target = shell.active_agy_context_session();
-                        let want_metrics = shell.status_bar_needs_system_metrics_polling()
-                            && !shell.is_system_monitor_polling_host(&target_host_id);
-                        let want_usage = agy_target.is_some()
-                            || shell.status_bar_needs_plan_usage_polling(&target_host_id);
-                        let prev_ticks = shell
-                            .last_system_metrics_by_host
-                            .get(&target_host_id)
-                            .and_then(|snap| snap.raw_cpu_ticks.clone());
-                        (agy_target, want_metrics, want_usage, prev_ticks)
-                    })
+                let Ok((
+                    poll_provider,
+                    active_agy_target,
+                    need_metrics,
+                    need_usage,
+                    prev_cpu_ticks,
+                )) = this.read_with(cx, |shell, _| {
+                    let provider = shell.active_status_bar_quota_provider();
+                    let agy_target = shell.active_agy_context_session();
+                    let want_metrics = shell.status_bar_needs_system_metrics_polling()
+                        && !shell.is_system_monitor_polling_host(&target_host_id);
+                    let want_usage =
+                        shell.status_bar_needs_plan_usage_polling(&target_host_id, provider);
+                    let prev_ticks = shell
+                        .last_system_metrics_by_host
+                        .get(&target_host_id)
+                        .and_then(|snap| snap.raw_cpu_ticks.clone());
+                    (provider, agy_target, want_metrics, want_usage, prev_ticks)
+                })
                 else {
                     break;
                 };
@@ -7851,38 +8036,41 @@ impl CockpitShell {
                 let override_for_poll = usage_override.clone();
                 struct StatusBarPollOutcome {
                     snapshot: Option<owo_mux_core::SystemMetricsSnapshot>,
-                    usage: Option<(UsageCacheState, i64)>,
+                    quota: Option<(ProviderQuotaResult, i64)>,
                     agy_context: Option<AgySessionContext>,
                 }
                 let result: Result<StatusBarPollOutcome, CoreError> = if need_metrics {
                     spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                        let (snapshot, agy_context) = collect_status_bar_metrics_for_host(
-                            &target_for_poll,
-                            prev_cpu_ticks.as_ref(),
-                            need_usage,
-                            agy_cwd_for_poll.as_deref(),
-                            override_for_poll.as_deref(),
-                        )?;
-                        let usage = need_usage
-                            .then(|| (snapshot.agent_usage.clone(), snapshot.collected_at_epoch_secs));
+                        let (snapshot, quota, agy_context) =
+                            collect_status_bar_metrics_for_host_and_provider(
+                                &target_for_poll,
+                                prev_cpu_ticks.as_ref(),
+                                poll_provider,
+                                need_usage,
+                                agy_cwd_for_poll.as_deref(),
+                                override_for_poll.as_deref(),
+                            )?;
+                        let epoch = snapshot.collected_at_epoch_secs;
                         Ok(StatusBarPollOutcome {
                             snapshot: Some(snapshot),
-                            usage,
+                            quota: need_usage.then_some((quota, epoch)),
                             agy_context,
                         })
                     })
                     .await
-                } else if need_usage {
+                } else if need_usage || agy_cwd_for_poll.is_some() {
                     spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                        let (usage, epoch, agy_context) =
-                            collect_usage_and_agy_context_for_host_with_override(
+                        let (quota, epoch, agy_context) =
+                            collect_provider_usage_and_agy_context_for_host(
                                 &target_for_poll,
+                                poll_provider,
+                                need_usage,
                                 agy_cwd_for_poll.as_deref(),
                                 override_for_poll.as_deref(),
                             )?;
                         Ok(StatusBarPollOutcome {
                             snapshot: None,
-                            usage: Some((usage, epoch)),
+                            quota: need_usage.then_some((quota, epoch)),
                             agy_context,
                         })
                     })
@@ -7890,7 +8078,7 @@ impl CockpitShell {
                 } else {
                     Ok(StatusBarPollOutcome {
                         snapshot: None,
-                        usage: None,
+                        quota: None,
                         agy_context: None,
                     })
                 };
@@ -7902,21 +8090,7 @@ impl CockpitShell {
                     if !shell.status_bar_needs_usage_polling() {
                         shell.status_bar_usage_poll_task = None;
                         shell.status_bar_usage_poll_host_id = None;
-                        if CachedHostUsage::record_success(
-                            &mut shell.status_bar_usage_by_host,
-                            target_host_id.clone(),
-                            UsageCacheState::Missing,
-                            current_epoch_secs(),
-                            Instant::now(),
-                        ) {
-                            shell.notify_panels(
-                                route_panel_dirty_mask(FrameDirtyInputs {
-                                    status_bar_changed: true,
-                                    ..Default::default()
-                                }),
-                                cx,
-                            );
-                        }
+                        shell.status_bar_usage_poll_provider = None;
                         return false;
                     }
                     let poll_now = Instant::now();
@@ -7928,7 +8102,7 @@ impl CockpitShell {
                     match result {
                         Ok(StatusBarPollOutcome {
                             snapshot: maybe_snapshot,
-                            usage: maybe_usage,
+                            quota: maybe_quota,
                             agy_context: next_agy_context,
                         }) => {
                             let mut metrics_changed = false;
@@ -7941,17 +8115,29 @@ impl CockpitShell {
                                     .last_system_metrics_by_host
                                     .insert(target_host_id.clone(), snapshot);
                             }
-                            let usage_changed = match maybe_usage {
-                                Some((next_state, next_epoch_secs)) => {
+                            let usage_changed = match maybe_quota {
+                                Some((ProviderQuotaResult::Claude(next_state), next_epoch_secs)) => {
                                     CachedHostUsage::record_success(
                                         &mut shell.status_bar_usage_by_host,
-                                        target_host_id.clone(),
+                                        (target_host_id.clone(), QuotaProvider::Claude),
                                         next_state,
                                         next_epoch_secs,
                                         poll_now,
                                     )
                                 }
+                                Some((
+                                    ProviderQuotaResult::Antigravity(next_snapshot),
+                                    next_epoch_secs,
+                                )) => CachedHostUsage::record_agy_success(
+                                    &mut shell.status_bar_usage_by_host,
+                                    target_host_id.clone(),
+                                    next_snapshot,
+                                    next_epoch_secs,
+                                    poll_now,
+                                ),
+                                Some((ProviderQuotaResult::None, _)) => false,
                                 None if !need_usage
+                                    && poll_provider == QuotaProvider::Claude
                                     && target_host_id == *shell.runtime.local_host_id()
                                     && shell.bridges_config.usage_pill_enabled
                                     && shell.app_settings.status_bar.needs_usage_cache()
@@ -7959,7 +8145,7 @@ impl CockpitShell {
                                 {
                                     CachedHostUsage::record_success(
                                         &mut shell.status_bar_usage_by_host,
-                                        target_host_id.clone(),
+                                        (target_host_id.clone(), QuotaProvider::Claude),
                                         UsageCacheState::Missing,
                                         current_epoch_secs(),
                                         poll_now,
@@ -8033,13 +8219,20 @@ impl CockpitShell {
                             }
                         }
                         Err(err) => {
-                            let (changed, log_error) = CachedHostUsage::record_failure(
-                                &mut shell.status_bar_usage_by_host,
-                                target_host_id.clone(),
-                                err.to_string(),
-                                current_epoch_secs(),
-                                poll_now,
-                            );
+                            let (changed, log_error) = if matches!(
+                                poll_provider,
+                                QuotaProvider::Claude | QuotaProvider::Antigravity
+                            ) {
+                                CachedHostUsage::record_failure(
+                                    &mut shell.status_bar_usage_by_host,
+                                    (target_host_id.clone(), poll_provider),
+                                    err.to_string(),
+                                    current_epoch_secs(),
+                                    poll_now,
+                                )
+                            } else {
+                                (false, Some(err.to_string()))
+                            };
                             if let Some(message) = log_error {
                                 eprintln!(
                                     "owo-mux status bar usage probe failed for `{target_host_id}`: {message}"
@@ -8462,7 +8655,8 @@ impl CockpitShell {
             .map_err(|err| err.to_string())?;
 
         self.remote_host_configs.remove(host_id);
-        self.status_bar_usage_by_host.remove(host_id);
+        self.status_bar_usage_by_host
+            .retain(|(cached_host, _), _| cached_host != host_id);
         self.last_system_metrics_by_host.remove(host_id);
         self.pruned_remote_hosts.remove(host_id);
         self.saved_remote_roster_hosts.remove(host_id);
@@ -14589,7 +14783,7 @@ impl CockpitShell {
                             prev_ticks = snapshot.raw_cpu_ticks.clone();
                             if shell.bridges_config.usage_pill_enabled {
                                 shell.status_bar_usage_by_host.insert(
-                                    snapshot.host_id.clone(),
+                                    (snapshot.host_id.clone(), QuotaProvider::Claude),
                                     CachedHostUsage::from_collected(
                                         snapshot.agent_usage.clone(),
                                         snapshot.collected_at_epoch_secs,
@@ -16609,11 +16803,20 @@ impl CockpitShell {
         let telemetry = active_session
             .map(|session| session.telemetry.clone())
             .unwrap_or_default();
-        let (usage_state, usage_now_epoch_secs) =
-            match self.status_bar_usage_by_host.get(&active_host_id) {
-                Some(cached) => (&cached.state, cached.estimated_now_epoch_secs()),
-                None => (&UsageCacheState::Missing, current_epoch_secs()),
-            };
+        let active_provider = active_session
+            .map(|session| quota_provider_for_agent(session.detected_agent))
+            .unwrap_or(QuotaProvider::None);
+        let active_agy_model = active_session
+            .filter(|session| session.detected_agent == DetectedAgentKind::GeminiAntigravity)
+            .and_then(|session| self.status_bar_agy_context_by_session.get(&session.id))
+            .and_then(|ctx| ctx.model_label.as_deref());
+        let (usage_state, usage_now_epoch_secs, quota_pool_badge) = resolve_status_bar_quota(
+            &self.status_bar_usage_by_host,
+            &active_host_id,
+            active_provider,
+            active_agy_model,
+            current_epoch_secs(),
+        );
         let mut effective_status_bar = self.app_settings.status_bar;
         if !self.bridges_config.usage_pill_enabled {
             effective_status_bar.show_5h_quota = false;
@@ -16630,17 +16833,18 @@ impl CockpitShell {
             }
         });
         let system_metrics = self.last_system_metrics_by_host.get(&active_host_id);
-        project_status_bar_with_context(
+        project_status_bar_with_context_and_pool(
             &StatusBarInput {
                 settings: effective_status_bar,
                 telemetry,
-                usage: usage_state,
+                usage: &usage_state,
                 now_epoch_secs: usage_now_epoch_secs,
                 keep_alive_enabled: self.keep_alive.is_enabled(),
                 active_host_label,
                 system_metrics,
             },
             agy_context,
+            quota_pool_badge,
         )
     }
 
@@ -23327,8 +23531,8 @@ command = "true"
     fn cached_host_usage_detects_idle_stale_transition_and_throttles_offline_errors() {
         use owo_mux_core::AgentUsageMetrics;
 
-        let mut cache: BTreeMap<HostId, CachedHostUsage> = BTreeMap::new();
-        let host = HostId::new("devbox");
+        let mut cache: BTreeMap<(HostId, QuotaProvider), CachedHostUsage> = BTreeMap::new();
+        let key = (HostId::new("devbox"), QuotaProvider::Claude);
         let t0 = Instant::now();
         let sample = UsageCacheState::Available(AgentUsageMetrics {
             epoch_secs: 1_000,
@@ -23337,59 +23541,63 @@ command = "true"
             seven_day_percent: 5.0,
             seven_day_reset: "6d8h".into(),
             pace_percent: 4,
+            five_hour_disabled: false,
         });
 
         assert!(CachedHostUsage::record_success(
             &mut cache,
-            host.clone(),
+            key.clone(),
             sample.clone(),
             1_295,
             t0,
         ));
-        assert!(!cache[&host].last_notified_stale);
+        assert!(!cache[&key].last_notified_stale);
 
         let t1 = t0 + Duration::from_secs(10);
         assert!(CachedHostUsage::record_success(
             &mut cache,
-            host.clone(),
+            key.clone(),
             sample.clone(),
             1_305,
             t1,
         ));
-        assert!(cache[&host].last_notified_stale);
+        assert!(cache[&key].last_notified_stale);
 
         let t2 = t1 + Duration::from_secs(10);
         assert!(!CachedHostUsage::record_success(
             &mut cache,
-            host.clone(),
+            key.clone(),
             sample.clone(),
             1_315,
             t2,
         ));
 
-        let mut offline_cache: BTreeMap<HostId, CachedHostUsage> = BTreeMap::new();
+        let mut offline_cache: BTreeMap<(HostId, QuotaProvider), CachedHostUsage> = BTreeMap::new();
         assert!(CachedHostUsage::record_success(
             &mut offline_cache,
-            host.clone(),
+            key.clone(),
             sample.clone(),
             1_295,
             t0,
         ));
         let (changed_offline, first_log) = CachedHostUsage::record_failure(
             &mut offline_cache,
-            host.clone(),
+            key.clone(),
             "ssh timed out".into(),
             1_305,
             t1,
         );
         assert!(changed_offline);
         assert_eq!(first_log.as_deref(), Some("ssh timed out"));
-        assert_eq!(offline_cache[&host].state, sample);
-        assert!(offline_cache[&host].last_notified_stale);
+        assert_eq!(
+            offline_cache[&key].payload,
+            CachedQuotaPayload::Single(sample)
+        );
+        assert!(offline_cache[&key].last_notified_stale);
 
         let (changed_again, dup_log) = CachedHostUsage::record_failure(
             &mut offline_cache,
-            host.clone(),
+            key.clone(),
             "ssh timed out".into(),
             1_315,
             t1 + Duration::from_secs(2),
@@ -23397,11 +23605,121 @@ command = "true"
         assert!(!changed_again);
         assert!(dup_log.is_none());
 
-        let delay = offline_cache[&host].remaining_throttle_delay(
+        let delay = offline_cache[&key].remaining_throttle_delay(
             Duration::from_millis(STATUS_BAR_USAGE_REFRESH_INTERVAL_MS),
             t1 + Duration::from_secs(3),
         );
         assert_eq!(delay, Some(Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn status_bar_quota_cache_isolates_providers_and_selects_active_agy_model_pool() {
+        use owo_mux_core::{
+            AgentUsageMetrics, AgyQuotaPool, AgyQuotaPoolKind, QuotaWindowState,
+        };
+
+        let mut cache: BTreeMap<(HostId, QuotaProvider), CachedHostUsage> = BTreeMap::new();
+        let host = HostId::new("local");
+        let now = Instant::now();
+
+        let claude_usage = AgentUsageMetrics {
+            epoch_secs: 1_000,
+            five_hour_percent: 22.0,
+            five_hour_reset: "3h".into(),
+            seven_day_percent: 18.0,
+            seven_day_reset: "5d".into(),
+            pace_percent: 8,
+            five_hour_disabled: false,
+        };
+        let gem_usage = AgentUsageMetrics {
+            epoch_secs: 1_000,
+            five_hour_percent: 0.0,
+            five_hour_reset: String::new(),
+            seven_day_percent: 100.0,
+            seven_day_reset: "3d".into(),
+            pace_percent: -52,
+            five_hour_disabled: true,
+        };
+        let third_party_usage = AgentUsageMetrics {
+            epoch_secs: 1_000,
+            five_hour_percent: 0.0,
+            five_hour_reset: String::new(),
+            seven_day_percent: 4.0,
+            seven_day_reset: "6d".into(),
+            pace_percent: 12,
+            five_hour_disabled: false,
+        };
+        let agy_snapshot = AgyQuotaSnapshot {
+            epoch_secs: 1_000,
+            pools: vec![
+                AgyQuotaPool {
+                    kind: AgyQuotaPoolKind::Gemini,
+                    name: "Gemini Models".into(),
+                    five_hour_state: QuotaWindowState::Disabled,
+                    seven_day_state: QuotaWindowState::Active(100),
+                    usage: gem_usage.clone(),
+                    has_real_reset: true,
+                },
+                AgyQuotaPool {
+                    kind: AgyQuotaPoolKind::ThirdParty,
+                    name: "Claude and GPT models".into(),
+                    five_hour_state: QuotaWindowState::Active(0),
+                    seven_day_state: QuotaWindowState::Active(4),
+                    usage: third_party_usage.clone(),
+                    has_real_reset: true,
+                },
+            ],
+        };
+
+        assert!(CachedHostUsage::record_success(
+            &mut cache,
+            (host.clone(), QuotaProvider::Claude),
+            UsageCacheState::Available(claude_usage.clone()),
+            1_010,
+            now,
+        ));
+        assert!(CachedHostUsage::record_agy_success(
+            &mut cache,
+            host.clone(),
+            Some(agy_snapshot),
+            1_010,
+            now,
+        ));
+
+        let (claude_state, _, claude_badge) =
+            resolve_status_bar_quota(&cache, &host, QuotaProvider::Claude, None, 1_010);
+        assert_eq!(claude_state, UsageCacheState::Available(claude_usage));
+        assert_eq!(claude_badge, None);
+
+        let (agy_gem_state, _, agy_gem_badge) = resolve_status_bar_quota(
+            &cache,
+            &host,
+            QuotaProvider::Antigravity,
+            Some("Gemini 4 Neon·high"),
+            1_010,
+        );
+        assert_eq!(agy_gem_state, UsageCacheState::Available(gem_usage));
+        assert_eq!(agy_gem_badge, Some("Gem"));
+
+        let (agy_3p_state, _, agy_3p_badge) = resolve_status_bar_quota(
+            &cache,
+            &host,
+            QuotaProvider::Antigravity,
+            Some("Claude Opus 5.5·high"),
+            1_010,
+        );
+        assert_eq!(agy_3p_state, UsageCacheState::Available(third_party_usage));
+        assert_eq!(agy_3p_badge, Some("3P"));
+
+        let (codex_state, _, codex_badge) =
+            resolve_status_bar_quota(&cache, &host, QuotaProvider::Codex, None, 1_010);
+        assert_eq!(codex_state, UsageCacheState::Missing);
+        assert_eq!(codex_badge, None);
+
+        let (shell_state, _, shell_badge) =
+            resolve_status_bar_quota(&cache, &host, QuotaProvider::None, None, 1_010);
+        assert_eq!(shell_state, UsageCacheState::Missing);
+        assert_eq!(shell_badge, None);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
+use crate::agent_detect::DetectedAgentKind;
 use crate::domain::{HostId, SessionTelemetry};
 use crate::error::CoreError;
 use crate::input::shell_single_quote;
@@ -104,9 +105,9 @@ pub const AGY_TRANSCRIPT_TAIL_BYTES: usize = 65_536;
 const SECS_PER_WEEK: i64 = 604_800;
 /// Minimum Unix epoch timestamp treated as a real `agy` quota reset time (`1970-01-02T00:00:00Z`, excluding unused `1970-01-01T00:00:00Z` buckets) (`PROG-051`).
 const AGY_USAGE_EPOCH_MIN_VALID_SECS: i64 = 86_400;
-/// Default context window size in tokens for Gemini 2.5/3/4/Pro and unknown `agy` models (`1 Mi` tokens) (`PROG-051`).
-const AGY_CONTEXT_WINDOW_DEFAULT: u64 = 1_048_576;
-/// Context window size in tokens for 1M-context Claude 4.5 / 4.6 / 5.x models (`PROG-051`).
+/// Default context window size in tokens for Gemini 2.5/3/4/Pro and unknown `agy` models (`1M` tokens) (`PROG-051`).
+const AGY_CONTEXT_WINDOW_DEFAULT: u64 = 1_000_000;
+/// Context window size in tokens for 1M-context Claude 4.6+ / 5.x models (`PROG-051`).
 const AGY_CONTEXT_WINDOW_CLAUDE_1M: u64 = 1_000_000;
 /// Context window size in tokens for legacy 200k-context Claude models (`PROG-051`).
 const AGY_CONTEXT_WINDOW_CLAUDE_200K: u64 = 200_000;
@@ -326,7 +327,43 @@ impl StorageVolume {
     }
 }
 
-/// Parsed 6-field agent plan usage cache entry written by the statusline hook.
+/// Plan-quota provider namespace isolating per-Host usage caches across distinct coding agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum QuotaProvider {
+    /// Anthropic Claude Code subscription quota (`usage.txt` cache).
+    Claude,
+    /// Google Antigravity (`agy`) multi-pool subscription quota (`agy usage --json`).
+    Antigravity,
+    /// OpenAI Codex subscription quota.
+    Codex,
+    /// No subscription plan quota (interactive shells and API-billed agents).
+    None,
+}
+
+/// Maps a detected Session agent to its isolated `QuotaProvider` namespace (`RULE-027`).
+pub const fn quota_provider_for_agent(agent: DetectedAgentKind) -> QuotaProvider {
+    match agent {
+        DetectedAgentKind::ClaudeCode => QuotaProvider::Claude,
+        DetectedAgentKind::GeminiAntigravity => QuotaProvider::Antigravity,
+        DetectedAgentKind::Codex => QuotaProvider::Codex,
+        DetectedAgentKind::GeminiCli | DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => {
+            QuotaProvider::None
+        }
+    }
+}
+
+/// Explicit availability state for a rolling plan quota window (`5h` or `7d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuotaWindowState {
+    /// Active quota window with normalized whole-percent utilization (`0..=100`).
+    Active(u8),
+    /// Provider explicitly marked this window disabled (`"disabled": true`); renders dim `off`.
+    Disabled,
+    /// Window omitted or unavailable in the provider payload.
+    Unavailable,
+}
+
+/// Parsed 6-field agent plan usage cache entry written by the statusline hook or `agy usage --json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentUsageMetrics {
     /// Unix timestamp in seconds when the cache row was written.
@@ -341,6 +378,8 @@ pub struct AgentUsageMetrics {
     pub seven_day_reset: String,
     /// Signed pace delta percentage relative to even burn across the 7-day window.
     pub pace_percent: i32,
+    /// `true` when the provider explicitly marked the 5-hour rolling window disabled (`"disabled": true`).
+    pub five_hour_disabled: bool,
 }
 
 impl AgentUsageMetrics {
@@ -358,6 +397,79 @@ impl AgentUsageMetrics {
     /// Returns the qualitative `PaceMood` for `self.pace_percent`.
     pub const fn pace_mood(&self) -> PaceMood {
         classify_pace_mood(self.pace_percent)
+    }
+
+    /// Returns the explicit `QuotaWindowState` for the 5-hour rolling window.
+    pub fn five_hour_window_state(&self) -> QuotaWindowState {
+        if self.five_hour_disabled {
+            QuotaWindowState::Disabled
+        } else {
+            QuotaWindowState::Active(normalize_plan_percent(self.five_hour_percent))
+        }
+    }
+}
+
+/// Classified quota pool family returned by `agy usage --json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgyQuotaPoolKind {
+    /// First-party Gemini models quota pool (`"Gem"`).
+    Gemini,
+    /// Third-party Claude / GPT / OpenAI models quota pool (`"3P"`).
+    ThirdParty,
+    /// Future or unrecognized quota pool family.
+    Other,
+}
+
+impl AgyQuotaPoolKind {
+    /// Returns the crisp inline Status Bar pool badge (`"Gem"`, `"3P"`, or `""`).
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Gemini => "Gem",
+            Self::ThirdParty => "3P",
+            Self::Other => "",
+        }
+    }
+}
+
+/// One parsed quota pool from `agy usage --json` (for example `"Gemini Models"` or `"Claude and GPT models"`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgyQuotaPool {
+    /// Classified pool family (`Gemini`, `ThirdParty`, or `Other`).
+    pub kind: AgyQuotaPoolKind,
+    /// Raw group display name from `agy usage --json`.
+    pub name: String,
+    /// Explicit 5-hour rolling window state (`Active(pct)`, `Disabled`, or `Unavailable`).
+    pub five_hour_state: QuotaWindowState,
+    /// Explicit 7-day rolling window state (`Active(pct)`, `Disabled`, or `Unavailable`).
+    pub seven_day_state: QuotaWindowState,
+    /// Normalized plan usage metrics for this pool (`five_hour_disabled` mirrors `five_hour_state == Disabled`).
+    pub usage: AgentUsageMetrics,
+    /// `true` when at least one active bucket carries a real non-epoch reset timestamp (`> 1970-01-02`).
+    pub has_real_reset: bool,
+}
+
+impl AgyQuotaPool {
+    /// Returns the short inline Status Bar badge (`"Gem"`, `"3P"`, or `""`).
+    pub const fn badge(&self) -> &'static str {
+        self.kind.badge()
+    }
+}
+
+/// Complete multi-pool quota snapshot parsed from one `agy usage --json` invocation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgyQuotaSnapshot {
+    /// Wall-clock Unix epoch seconds when this snapshot was parsed.
+    pub epoch_secs: i64,
+    /// All parsed quota pools in payload order.
+    pub pools: Vec<AgyQuotaPool>,
+}
+
+impl AgyQuotaSnapshot {
+    /// Returns `true` when this snapshot is older than `USAGE_STALE_THRESHOLD_SECS` (`> 5m`).
+    pub const fn is_stale(&self, now_epoch_secs: i64) -> bool {
+        let delta = now_epoch_secs.saturating_sub(self.epoch_secs);
+        let age = if delta < 0 { 0 } else { delta };
+        age > USAGE_STALE_THRESHOLD_SECS
     }
 }
 
@@ -594,6 +706,7 @@ pub fn parse_usage_tsv(raw: &str) -> Option<AgentUsageMetrics> {
         seven_day_percent: seven_day_percent.clamp(0.0, 100.0),
         seven_day_reset: sanitize_usage_reset_field(fields[4]),
         pace_percent,
+        five_hour_disabled: false,
     })
 }
 
@@ -1142,7 +1255,9 @@ pub enum StatusBarSegmentKind {
     ContextWindow,
     /// Running subagent count (`⚡ 2`, omitted when `None` or `0`).
     Subagents,
-    /// Five-hour plan quota and optional condensed reset countdown (`5h 32% (3h)`).
+    /// Subtle inline quota pool label (`Gem` or `3P`) rendered dim for multi-pool `agy` quotas.
+    QuotaPool,
+    /// Five-hour plan quota and optional condensed reset countdown (`5h 32% (3h)` or dim `5h off`).
     FiveHourQuota,
     /// Seven-day plan quota and optional condensed reset countdown (`7d 5% (6d)`).
     SevenDayQuota,
@@ -1338,7 +1453,7 @@ fn format_plan_reset_suffix(raw_reset: &str) -> Option<String> {
 
 /// Projects `StatusBarInput` into a `StatusBarView`, returning `None` when `settings.visible == false`.
 pub fn project_status_bar(input: &StatusBarInput<'_>) -> Option<StatusBarView> {
-    project_status_bar_with_context(input, None)
+    project_status_bar_with_context_and_pool(input, None, None)
 }
 
 /// Projects `StatusBarInput` and optional direct `AgySessionContext` metadata into a `StatusBarView`,
@@ -1350,6 +1465,16 @@ pub fn project_status_bar(input: &StatusBarInput<'_>) -> Option<StatusBarView> {
 pub fn project_status_bar_with_context(
     input: &StatusBarInput<'_>,
     agy_context: Option<&AgySessionContext>,
+) -> Option<StatusBarView> {
+    project_status_bar_with_context_and_pool(input, agy_context, None)
+}
+
+/// Projects `StatusBarInput`, optional `AgySessionContext`, and an optional inline multi-pool quota
+/// badge (`"Gem"` / `"3P"`) into a `StatusBarView`, returning `None` when `settings.visible == false`.
+pub fn project_status_bar_with_context_and_pool(
+    input: &StatusBarInput<'_>,
+    agy_context: Option<&AgySessionContext>,
+    quota_pool_badge: Option<&str>,
 ) -> Option<StatusBarView> {
     if !input.settings.visible {
         return None;
@@ -1423,15 +1548,48 @@ pub fn project_status_bar_with_context(
     if input.settings.needs_usage_cache() {
         match input.usage {
             UsageCacheState::Available(usage) => {
-                if input.settings.show_5h_quota {
-                    let pct = normalize_plan_percent(usage.five_hour_percent);
+                if let Some(badge) = quota_pool_badge
+                    .map(str::trim)
+                    .filter(|label| !label.is_empty())
+                {
                     segments.push(StatusBarSegment {
-                        kind: StatusBarSegmentKind::FiveHourQuota,
-                        prefix: "5h".to_string(),
-                        value: format!("{pct}%"),
-                        suffix: format_plan_reset_suffix(&usage.five_hour_reset),
-                        tone: classify_status_bar_plan_tone(usage.five_hour_percent),
+                        kind: StatusBarSegmentKind::QuotaPool,
+                        prefix: String::new(),
+                        value: badge.to_string(),
+                        suffix: None,
+                        tone: StatusBarTone::Dim,
                     });
+                }
+                if input.settings.show_5h_quota {
+                    match usage.five_hour_window_state() {
+                        QuotaWindowState::Active(pct) => {
+                            segments.push(StatusBarSegment {
+                                kind: StatusBarSegmentKind::FiveHourQuota,
+                                prefix: "5h".to_string(),
+                                value: format!("{pct}%"),
+                                suffix: format_plan_reset_suffix(&usage.five_hour_reset),
+                                tone: classify_status_bar_plan_tone(usage.five_hour_percent),
+                            });
+                        }
+                        QuotaWindowState::Disabled => {
+                            segments.push(StatusBarSegment {
+                                kind: StatusBarSegmentKind::FiveHourQuota,
+                                prefix: "5h".to_string(),
+                                value: "off".to_string(),
+                                suffix: None,
+                                tone: StatusBarTone::Dim,
+                            });
+                        }
+                        QuotaWindowState::Unavailable => {
+                            segments.push(StatusBarSegment {
+                                kind: StatusBarSegmentKind::FiveHourQuota,
+                                prefix: "5h".to_string(),
+                                value: "--".to_string(),
+                                suffix: None,
+                                tone: StatusBarTone::Dim,
+                            });
+                        }
+                    }
                 }
                 if input.settings.show_7d_quota {
                     let pct = normalize_plan_percent(usage.seven_day_percent);
@@ -1651,6 +1809,20 @@ for line in reversed(tail.splitlines()):
     )
 }
 
+/// Shared POSIX shell fragment unconditionally emitting `===AGY_USAGE===` via `agy usage --json`.
+fn remote_agy_usage_unconditional_shell_snippet() -> String {
+    format!(
+        "echo '{REMOTE_METRICS_SECTION_AGY_USAGE}'; \
+        AGY_BIN=$(command -v agy 2>/dev/null || true); \
+        if [ -z \"$AGY_BIN\" ]; then \
+            for cand in \"$HOME/.local/bin/agy\" \"$HOME/.gemini/antigravity-cli/bin/agy\" /opt/homebrew/bin/agy /usr/local/bin/agy; do \
+                if [ -x \"$cand\" ]; then AGY_BIN=\"$cand\"; break; fi; \
+            done; \
+        fi; \
+        if [ -n \"$AGY_BIN\" ]; then \"$AGY_BIN\" usage --json 2>/dev/null || true; fi"
+    )
+}
+
 /// Builds a minimal POSIX shell script executed over SSH to read only remote wall-clock epoch and `usage.txt`.
 pub fn build_remote_usage_cache_script() -> String {
     build_remote_usage_cache_script_with_options(None, false)
@@ -1669,6 +1841,37 @@ pub fn build_remote_usage_cache_script_with_options(
     if let Some(cwd) = active_cwd.map(str::trim).filter(|dir| !dir.is_empty()) {
         script.push_str("; ");
         script.push_str(&remote_agy_context_shell_snippet(cwd));
+    }
+    script
+}
+
+/// Builds a provider-isolated remote POSIX shell probe reading strictly the requested `QuotaProvider`.
+///
+/// `QuotaProvider::Claude` reads only `usage.txt`; `QuotaProvider::Antigravity` queries `agy usage --json`
+/// unconditionally (never suppressed by a fresh Claude `usage.txt`) plus optional transcript context;
+/// `QuotaProvider::Codex` and `QuotaProvider::None` emit only the Host wall-clock epoch.
+pub fn build_remote_usage_cache_script_for_provider(
+    active_cwd: Option<&str>,
+    provider: QuotaProvider,
+    include_agy_usage: bool,
+) -> String {
+    let mut script = format!("echo '{REMOTE_METRICS_SECTION_EPOCH}'; date +%s 2>/dev/null");
+    match provider {
+        QuotaProvider::Claude => {
+            script.push_str("; ");
+            script.push_str(&remote_usage_cache_shell_snippet(false));
+        }
+        QuotaProvider::Antigravity => {
+            if include_agy_usage {
+                script.push_str("; ");
+                script.push_str(&remote_agy_usage_unconditional_shell_snippet());
+            }
+            if let Some(cwd) = active_cwd.map(str::trim).filter(|dir| !dir.is_empty()) {
+                script.push_str("; ");
+                script.push_str(&remote_agy_context_shell_snippet(cwd));
+            }
+        }
+        QuotaProvider::Codex | QuotaProvider::None => {}
     }
     script
 }
@@ -1694,10 +1897,17 @@ fn parse_usage_cache_section(sections: &BTreeMap<&str, String>) -> UsageCacheSta
 fn parse_remote_agy_usage_section(
     sections: &BTreeMap<&str, String>,
     epoch_secs: i64,
-) -> (bool, Option<AgentUsageMetrics>) {
+) -> (bool, Option<AgentUsageMetrics>, Option<AgyQuotaSnapshot>) {
     match sections.get(REMOTE_METRICS_SECTION_AGY_USAGE) {
-        None => (false, None),
-        Some(body) => (true, parse_agy_usage_json(body, epoch_secs)),
+        None => (false, None, None),
+        Some(body) => {
+            let snapshot = parse_agy_usage_pools_json(body, epoch_secs);
+            let default_usage = snapshot
+                .as_ref()
+                .and_then(select_default_agy_quota_pool)
+                .map(|pool| pool.usage.clone());
+            (true, default_usage, snapshot)
+        }
     }
 }
 
@@ -1710,8 +1920,10 @@ pub struct RemoteUsageProbeResult {
     pub epoch_secs: i64,
     /// `true` when the remote shell emitted `===AGY_USAGE===` (so the 60 s per-Host throttle records an attempt).
     pub agy_usage_attempted: bool,
-    /// Parsed `agy usage --json` metrics when `===AGY_USAGE===` contained a valid quota payload.
+    /// Parsed default-pool `agy usage --json` metrics when `===AGY_USAGE===` contained a valid quota payload.
     pub agy_usage: Option<AgentUsageMetrics>,
+    /// Parsed multi-pool `agy usage --json` snapshot when `===AGY_USAGE===` contained a valid quota payload.
+    pub agy_quota: Option<AgyQuotaSnapshot>,
     /// Parsed direct `agy` session transcript context from `===AGY_CONTEXT===`, when available.
     pub agy_context: Option<AgySessionContext>,
 }
@@ -1723,8 +1935,10 @@ pub struct RemoteMetricsProbeResult {
     pub snapshot: SystemMetricsSnapshot,
     /// `true` when the remote shell emitted `===AGY_USAGE===` (so the 60 s per-Host throttle records an attempt).
     pub agy_usage_attempted: bool,
-    /// Parsed `agy usage --json` metrics when `===AGY_USAGE===` contained a valid quota payload.
+    /// Parsed default-pool `agy usage --json` metrics when `===AGY_USAGE===` contained a valid quota payload.
     pub agy_usage: Option<AgentUsageMetrics>,
+    /// Parsed multi-pool `agy usage --json` snapshot when `===AGY_USAGE===` contained a valid quota payload.
+    pub agy_quota: Option<AgyQuotaSnapshot>,
 }
 
 /// Parses the lightweight `build_remote_usage_cache_script` output into `(UsageCacheState, epoch_secs)`.
@@ -1744,7 +1958,8 @@ pub fn parse_collected_usage_and_context_output(
         .and_then(|body| body.trim().parse::<i64>().ok())
         .unwrap_or(fallback_epoch_secs);
     let usage_cache = parse_usage_cache_section(&sections);
-    let (agy_usage_attempted, agy_usage) = parse_remote_agy_usage_section(&sections, epoch_secs);
+    let (agy_usage_attempted, agy_usage, agy_quota) =
+        parse_remote_agy_usage_section(&sections, epoch_secs);
     let agy_context = sections
         .get(REMOTE_METRICS_SECTION_AGY_CONTEXT)
         .and_then(|body| parse_agy_transcript_context(body));
@@ -1753,6 +1968,7 @@ pub fn parse_collected_usage_and_context_output(
         epoch_secs,
         agy_usage_attempted,
         agy_usage,
+        agy_quota,
         agy_context,
     }
 }
@@ -1771,6 +1987,29 @@ pub fn build_remote_metrics_collection_script_with_agy(
     include_cpu_delta: bool,
     include_agy_usage_fallback: bool,
 ) -> String {
+    build_remote_metrics_collection_script_with_agy_mode(
+        include_cpu_delta,
+        include_agy_usage_fallback,
+        false,
+    )
+}
+
+/// Builds the batched System Monitor remote shell script with optional unconditional `agy usage --json` collection
+/// so `⌘R` and `Antigravity` sessions refresh both Claude `usage.txt` and Antigravity pools independently.
+pub fn build_remote_metrics_collection_script_with_agy_mode(
+    include_cpu_delta: bool,
+    include_agy_usage: bool,
+    unconditional_agy_usage: bool,
+) -> String {
+    let usage_snippet = if include_agy_usage && unconditional_agy_usage {
+        format!(
+            "{}; {}",
+            remote_usage_cache_shell_snippet(false),
+            remote_agy_usage_unconditional_shell_snippet()
+        )
+    } else {
+        remote_usage_cache_shell_snippet(include_agy_usage)
+    };
     let sleep_secs = format!(
         "{:.3}",
         SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS as f64 / 1_000.0
@@ -1818,8 +2057,7 @@ n=min(ncpu.value,cnt.value//4) if kr==0 and info else 0; \
         fi; \
         echo '{REMOTE_METRICS_SECTION_PS}'; ps -axo rss=,comm= 2>/dev/null; \
         echo '{REMOTE_METRICS_SECTION_DF}'; df -Pk 2>/dev/null; \
-        {usage_snippet}",
-        usage_snippet = remote_usage_cache_shell_snippet(include_agy_usage_fallback)
+        {usage_snippet}"
     )
 }
 
@@ -1957,7 +2195,7 @@ pub fn parse_collected_metrics_output_with_agy(
     let storage = parse_df_storage(section_str(REMOTE_METRICS_SECTION_DF));
 
     let agent_usage = parse_usage_cache_section(&sections);
-    let (agy_usage_attempted, agy_usage) =
+    let (agy_usage_attempted, agy_usage, agy_quota) =
         parse_remote_agy_usage_section(&sections, collected_at_epoch_secs);
 
     Ok(RemoteMetricsProbeResult {
@@ -1973,6 +2211,7 @@ pub fn parse_collected_metrics_output_with_agy(
         },
         agy_usage_attempted,
         agy_usage,
+        agy_quota,
     })
 }
 
@@ -2129,25 +2368,132 @@ pub fn format_reset_countdown(reset_epoch_secs: Option<i64>, now_epoch_secs: i64
     }
 }
 
-/// Parsed candidate quota group extracted from `agy usage --json`.
-struct ParsedAgyQuotaGroup {
-    /// Remaining fraction (`0.0..=1.0`) for the 5-hour rolling window.
-    five_hour_remaining: f64,
-    /// Optional parsed UTC reset epoch for the 5-hour window.
-    five_hour_reset_epoch: Option<i64>,
-    /// Remaining fraction (`0.0..=1.0`) for the weekly rolling window.
-    seven_day_remaining: f64,
-    /// Optional parsed UTC reset epoch for the weekly window.
-    seven_day_reset_epoch: Option<i64>,
-    /// `true` when at least one bucket carries a real non-epoch reset timestamp (`> 1970-01-02`).
-    has_real_reset: bool,
+/// Parsed single quota window bucket extracted from an `agy usage --json` group.
+enum ParsedAgyBucket {
+    /// Active bucket with clamped `remaining_fraction` (`0.0..=1.0`) and optional reset UTC epoch.
+    Active {
+        /// Remaining fraction (`0.0..=1.0`).
+        remaining: f64,
+        /// Optional parsed UTC reset epoch.
+        reset_epoch: Option<i64>,
+    },
+    /// Bucket explicitly marked `"disabled": true` by the provider.
+    Disabled,
 }
 
-/// Parses `agy usage --json` stdout into `AgentUsageMetrics` relative to `now_epoch_secs`.
+/// Classifies an `agy usage --json` group into `AgyQuotaPoolKind` using group name and bucket IDs.
+fn classify_agy_quota_pool(group_name: &str, bucket_ids: &[&str]) -> AgyQuotaPoolKind {
+    let lower_name = group_name.to_ascii_lowercase();
+    let is_third_party = lower_name.contains("claude")
+        || lower_name.contains("gpt")
+        || lower_name.contains("3p")
+        || lower_name.contains("openai")
+        || bucket_ids.iter().any(|id| {
+            let lower = id.to_ascii_lowercase();
+            lower.contains("3p") || lower.contains("claude") || lower.contains("gpt")
+        });
+    if is_third_party {
+        return AgyQuotaPoolKind::ThirdParty;
+    }
+    let is_gemini = lower_name.contains("gemini")
+        || bucket_ids
+            .iter()
+            .any(|id| id.to_ascii_lowercase().contains("gemini"));
+    if is_gemini {
+        return AgyQuotaPoolKind::Gemini;
+    }
+    AgyQuotaPoolKind::Other
+}
+
+/// Classifies an `agy` model identifier or formatted display label into its expected `AgyQuotaPoolKind`.
+fn classify_agy_model_pool_kind(active_model: &str) -> Option<AgyQuotaPoolKind> {
+    let lower = active_model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let is_openai_reasoning = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| matches!(token, "o1" | "o3" | "o4"));
+    if lower.contains("claude")
+        || lower.contains("gpt")
+        || lower.contains("openai")
+        || is_openai_reasoning
+    {
+        return Some(AgyQuotaPoolKind::ThirdParty);
+    }
+    if lower.contains("gemini") {
+        return Some(AgyQuotaPoolKind::Gemini);
+    }
+    None
+}
+
+/// Computes the lowest active remaining fraction (`0.0..=1.0`) for default-pool ranking, ignoring disabled windows.
+fn pool_min_active_remaining(pool: &AgyQuotaPool) -> f64 {
+    let seven_day_rem = (1.0 - (f64::from(pool.usage.seven_day_percent) / 100.0)).clamp(0.0, 1.0);
+    if pool.usage.five_hour_disabled {
+        seven_day_rem
+    } else {
+        let five_hour_rem =
+            (1.0 - (f64::from(pool.usage.five_hour_percent) / 100.0)).clamp(0.0, 1.0);
+        five_hour_rem.min(seven_day_rem)
+    }
+}
+
+/// Selects the default single pool from `snapshot` when no active model hint is known
+/// (prefers real non-epoch reset timestamps and highest active utilization).
+fn select_default_agy_quota_pool(snapshot: &AgyQuotaSnapshot) -> Option<&AgyQuotaPool> {
+    let mut best: Option<&AgyQuotaPool> = None;
+    for candidate in &snapshot.pools {
+        let should_replace = match best {
+            None => true,
+            Some(current) => {
+                if candidate.has_real_reset != current.has_real_reset {
+                    candidate.has_real_reset
+                } else {
+                    let cand_min = pool_min_active_remaining(candidate);
+                    let curr_min = pool_min_active_remaining(current);
+                    cand_min < curr_min
+                        || (cand_min == curr_min
+                            && candidate.usage.seven_day_percent > current.usage.seven_day_percent)
+                }
+            }
+        };
+        if should_replace {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+/// Selects the `AgyQuotaPool` matching `active_model` (`Claude`/`GPT`/`o1`/`o3`/`o4` -> `3P`,
+/// `Gemini` -> `Gem`), falling back to `Gemini` or the first pool when unknown.
+pub fn select_agy_quota_pool_for_model<'a>(
+    snapshot: &'a AgyQuotaSnapshot,
+    active_model: Option<&str>,
+) -> Option<&'a AgyQuotaPool> {
+    if snapshot.pools.is_empty() {
+        return None;
+    }
+    if let Some(target_kind) = active_model.and_then(classify_agy_model_pool_kind)
+        && let Some(matched) = snapshot.pools.iter().find(|pool| pool.kind == target_kind)
+    {
+        return Some(matched);
+    }
+    snapshot
+        .pools
+        .iter()
+        .find(|pool| pool.kind == AgyQuotaPoolKind::Gemini)
+        .or_else(|| snapshot.pools.first())
+}
+
+/// Parses `agy usage --json` stdout into a multi-pool `AgyQuotaSnapshot` relative to `now_epoch_secs`.
 ///
-/// Prefers the active quota group whose buckets carry real non-epoch `reset_time` timestamps and
-/// lowest `remaining_fraction`, falling back to the first valid group when all groups are unused.
-pub fn parse_agy_usage_json(raw_json: &str, now_epoch_secs: i64) -> Option<AgentUsageMetrics> {
+/// Preserves every quota pool (`Gemini`, `ThirdParty`, etc.) and explicitly records `"disabled": true`
+/// buckets as `QuotaWindowState::Disabled` without synthesizing `0%` used.
+pub fn parse_agy_usage_pools_json(
+    raw_json: &str,
+    now_epoch_secs: i64,
+) -> Option<AgyQuotaSnapshot> {
     let trimmed = raw_json.trim();
     if trimmed.is_empty() {
         return None;
@@ -2164,92 +2510,170 @@ pub fn parse_agy_usage_json(raw_json: &str, now_epoch_secs: i64) -> Option<Agent
         .get("groups")?
         .as_array()?;
 
-    let mut best_group: Option<ParsedAgyQuotaGroup> = None;
+    let mut pools = Vec::new();
     for group in groups {
         let Some(buckets) = group.get("buckets").and_then(JsonValue::as_array) else {
             continue;
         };
-        let mut five_hour: Option<(f64, Option<i64>)> = None;
-        let mut weekly: Option<(f64, Option<i64>)> = None;
+        let group_name = group
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut bucket_ids: Vec<&str> = Vec::new();
+        let mut five_hour: Option<ParsedAgyBucket> = None;
+        let mut weekly: Option<ParsedAgyBucket> = None;
+
         for bucket in buckets {
+            if let Some(id) = bucket.get("id").and_then(JsonValue::as_str) {
+                bucket_ids.push(id);
+            }
             let Some(window) = bucket.get("window").and_then(JsonValue::as_str) else {
                 continue;
             };
-            let Some(remaining) = bucket.get("remaining_fraction").and_then(JsonValue::as_f64)
-            else {
-                continue;
+            let disabled = bucket
+                .get("disabled")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let parsed_bucket = if disabled {
+                ParsedAgyBucket::Disabled
+            } else {
+                let Some(remaining) = bucket.get("remaining_fraction").and_then(JsonValue::as_f64)
+                else {
+                    continue;
+                };
+                let reset_epoch = bucket
+                    .get("reset_time")
+                    .and_then(JsonValue::as_str)
+                    .and_then(parse_rfc3339_utc_epoch);
+                ParsedAgyBucket::Active {
+                    remaining: remaining.clamp(0.0, 1.0),
+                    reset_epoch,
+                }
             };
-            let reset_epoch = bucket
-                .get("reset_time")
-                .and_then(JsonValue::as_str)
-                .and_then(parse_rfc3339_utc_epoch);
             match window {
-                "5h" => five_hour = Some((remaining.clamp(0.0, 1.0), reset_epoch)),
-                "weekly" => weekly = Some((remaining.clamp(0.0, 1.0), reset_epoch)),
+                "5h" => five_hour = Some(parsed_bucket),
+                "weekly" => weekly = Some(parsed_bucket),
                 _ => {}
             }
         }
-        let (Some((rem_5h, reset_5h)), Some((rem_7d, reset_7d))) = (five_hour, weekly) else {
+
+        let Some(weekly_bucket) = weekly else {
             continue;
         };
-        let has_real_reset = reset_5h.is_some_and(|ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS)
-            || reset_7d.is_some_and(|ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS);
-        let candidate = ParsedAgyQuotaGroup {
-            five_hour_remaining: rem_5h,
-            five_hour_reset_epoch: reset_5h,
-            seven_day_remaining: rem_7d,
-            seven_day_reset_epoch: reset_7d,
-            has_real_reset,
-        };
-        let should_replace = match &best_group {
-            None => true,
-            Some(current) => {
-                if candidate.has_real_reset != current.has_real_reset {
-                    candidate.has_real_reset
-                } else {
-                    let cand_min = candidate
-                        .five_hour_remaining
-                        .min(candidate.seven_day_remaining);
-                    let curr_min = current.five_hour_remaining.min(current.seven_day_remaining);
-                    cand_min < curr_min
-                        || (cand_min == curr_min
-                            && candidate.seven_day_remaining < current.seven_day_remaining)
-                }
+        let (seven_day_used, seven_day_reset_epoch, seven_day_state) = match weekly_bucket {
+            ParsedAgyBucket::Active {
+                remaining,
+                reset_epoch,
+            } => {
+                let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0);
+                (
+                    used,
+                    reset_epoch,
+                    QuotaWindowState::Active(normalize_plan_percent(used as f32)),
+                )
             }
+            ParsedAgyBucket::Disabled => (0.0, None, QuotaWindowState::Disabled),
         };
-        if should_replace {
-            best_group = Some(candidate);
-        }
+        let (five_hour_used, five_hour_reset_epoch, five_hour_disabled, five_hour_state) =
+            match five_hour {
+                Some(ParsedAgyBucket::Active {
+                    remaining,
+                    reset_epoch,
+                }) => {
+                    let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0);
+                    (
+                        used,
+                        reset_epoch,
+                        false,
+                        QuotaWindowState::Active(normalize_plan_percent(used as f32)),
+                    )
+                }
+                Some(ParsedAgyBucket::Disabled) => (0.0, None, true, QuotaWindowState::Disabled),
+                None => (0.0, None, true, QuotaWindowState::Unavailable),
+            };
+
+        let has_real_reset = five_hour_reset_epoch
+            .is_some_and(|ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS)
+            || seven_day_reset_epoch.is_some_and(|ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS);
+        let five_hour_reset = format_reset_countdown(five_hour_reset_epoch, now_epoch_secs);
+        let seven_day_reset = format_reset_countdown(seven_day_reset_epoch, now_epoch_secs);
+        let pace_percent = match seven_day_reset_epoch
+            .filter(|&ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS)
+        {
+            Some(reset_7d_epoch) => {
+                let remaining_secs = reset_7d_epoch.saturating_sub(now_epoch_secs);
+                let elapsed_secs = SECS_PER_WEEK
+                    .saturating_sub(remaining_secs)
+                    .clamp(0, SECS_PER_WEEK);
+                let expected_used = (elapsed_secs as f64 / SECS_PER_WEEK as f64) * 100.0;
+                (expected_used - seven_day_used).round() as i32
+            }
+            None => 0,
+        };
+        let kind = classify_agy_quota_pool(&group_name, &bucket_ids);
+        pools.push(AgyQuotaPool {
+            kind,
+            name: group_name,
+            five_hour_state,
+            seven_day_state,
+            usage: AgentUsageMetrics {
+                epoch_secs: now_epoch_secs,
+                five_hour_percent: five_hour_used as f32,
+                five_hour_reset,
+                seven_day_percent: seven_day_used as f32,
+                seven_day_reset,
+                pace_percent,
+                five_hour_disabled,
+            },
+            has_real_reset,
+        });
     }
 
-    let selected = best_group?;
-    let five_hour_used = ((1.0 - selected.five_hour_remaining) * 100.0).clamp(0.0, 100.0);
-    let seven_day_used = ((1.0 - selected.seven_day_remaining) * 100.0).clamp(0.0, 100.0);
-    let five_hour_reset = format_reset_countdown(selected.five_hour_reset_epoch, now_epoch_secs);
-    let seven_day_reset = format_reset_countdown(selected.seven_day_reset_epoch, now_epoch_secs);
-    let pace_percent = match selected
-        .seven_day_reset_epoch
-        .filter(|&ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS)
-    {
-        Some(reset_7d_epoch) => {
-            let remaining_secs = reset_7d_epoch.saturating_sub(now_epoch_secs);
-            let elapsed_secs = SECS_PER_WEEK
-                .saturating_sub(remaining_secs)
-                .clamp(0, SECS_PER_WEEK);
-            let expected_used = (elapsed_secs as f64 / SECS_PER_WEEK as f64) * 100.0;
-            (expected_used - seven_day_used).round() as i32
-        }
-        None => 0,
-    };
-
-    Some(AgentUsageMetrics {
+    if pools.is_empty() {
+        return None;
+    }
+    Some(AgyQuotaSnapshot {
         epoch_secs: now_epoch_secs,
-        five_hour_percent: five_hour_used as f32,
-        five_hour_reset,
-        seven_day_percent: seven_day_used as f32,
-        seven_day_reset,
-        pace_percent,
+        pools,
     })
+}
+
+/// Parses `agy usage --json` stdout into `AgentUsageMetrics` relative to `now_epoch_secs`.
+///
+/// Prefers the active quota group whose buckets carry real non-epoch `reset_time` timestamps and
+/// lowest active `remaining_fraction`, falling back to the first valid group when all groups are unused.
+pub fn parse_agy_usage_json(raw_json: &str, now_epoch_secs: i64) -> Option<AgentUsageMetrics> {
+    let snapshot = parse_agy_usage_pools_json(raw_json, now_epoch_secs)?;
+    select_default_agy_quota_pool(&snapshot).map(|pool| pool.usage.clone())
+}
+
+/// Parses leading `(major, minor)` version numbers separated by `-` or `.` from a model suffix.
+fn parse_model_major_minor(suffix: &str) -> Option<(u32, u32)> {
+    let bytes = suffix.as_bytes();
+    let major_end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if major_end == 0 {
+        return None;
+    }
+    let major: u32 = suffix.get(0..major_end)?.parse().ok()?;
+    let minor = match bytes.get(major_end) {
+        Some(b'-' | b'.') => {
+            let rest = suffix.get(major_end + 1..)?;
+            let minor_end = rest
+                .as_bytes()
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if minor_end > 0 {
+                rest.get(0..minor_end)?.parse().ok().unwrap_or(0)
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    };
+    Some((major, minor))
 }
 
 /// Returns the model context window size in tokens for an `agy` transcript `model` identifier.
@@ -2258,23 +2682,18 @@ pub fn agy_context_window_for_model(model: Option<&str>) -> u64 {
         return AGY_CONTEXT_WINDOW_DEFAULT;
     };
     let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("gemini-4-")
-        || lower.starts_with("gemini-pro-")
-        || lower.starts_with("gemini-2.5-")
-        || lower.starts_with("gemini-3-")
-    {
+    if lower.starts_with("gemini-") {
         return AGY_CONTEXT_WINDOW_DEFAULT;
     }
-    if lower.starts_with("claude-opus-5-")
-        || lower.starts_with("claude-sonnet-5-")
-        || lower.starts_with("claude-opus-4-5")
-        || lower.starts_with("claude-sonnet-4-5")
-        || lower.starts_with("claude-opus-4.5")
-        || lower.starts_with("claude-sonnet-4.5")
-        || lower.starts_with("claude-opus-4-6")
-        || lower.starts_with("claude-sonnet-4-6")
+    if let Some(version_suffix) = lower
+        .strip_prefix("claude-opus-")
+        .or_else(|| lower.strip_prefix("claude-sonnet-"))
+        && let Some((major, minor)) = parse_model_major_minor(version_suffix)
     {
-        return AGY_CONTEXT_WINDOW_CLAUDE_1M;
+        if major >= 5 || (major == 4 && minor >= 6) {
+            return AGY_CONTEXT_WINDOW_CLAUDE_1M;
+        }
+        return AGY_CONTEXT_WINDOW_CLAUDE_200K;
     }
     if lower.starts_with("claude-") {
         return AGY_CONTEXT_WINDOW_CLAUDE_200K;
@@ -2514,8 +2933,10 @@ pub fn load_agy_session_context_from_home(home_dir: &Path, cwd: &str) -> Option<
 struct CachedAgyUsageEntry {
     /// Local wall-clock epoch seconds when `agy usage --json` was last attempted on this Host.
     last_attempt_epoch_secs: Option<i64>,
-    /// Most recently parsed `AgentUsageMetrics` from `agy usage --json` on this Host.
+    /// Most recently parsed single-pool `AgentUsageMetrics` from `agy usage --json` on this Host.
     metrics: Option<AgentUsageMetrics>,
+    /// Most recently parsed multi-pool `AgyQuotaSnapshot` from `agy usage --json` on this Host.
+    snapshot: Option<AgyQuotaSnapshot>,
     /// `true` while a background thread is actively running an `agy usage --json` probe for this Host.
     in_flight: bool,
 }
@@ -2567,6 +2988,27 @@ impl AgyUsageThrottleCache {
         }
     }
 
+    /// Completes an in-flight probe slot on `host_id` with a multi-pool `AgyQuotaSnapshot`.
+    pub fn finish_probe_snapshot(
+        &mut self,
+        host_id: &HostId,
+        agy_attempted: bool,
+        snapshot: Option<AgyQuotaSnapshot>,
+        now_epoch_secs: i64,
+    ) {
+        let entry = self.by_host.entry(host_id.clone()).or_default();
+        entry.in_flight = false;
+        if agy_attempted {
+            entry.last_attempt_epoch_secs = Some(now_epoch_secs);
+            if let Some(parsed) = snapshot {
+                if let Some(default_pool) = select_default_agy_quota_pool(&parsed) {
+                    entry.metrics = Some(default_pool.usage.clone());
+                }
+                entry.snapshot = Some(parsed);
+            }
+        }
+    }
+
     /// Releases an in-flight probe slot without recording a cooldown attempt (used on early exit or SSH error).
     pub fn cancel_probe(&mut self, host_id: &HostId) {
         if let Some(entry) = self.by_host.get_mut(host_id) {
@@ -2579,6 +3021,13 @@ impl AgyUsageThrottleCache {
         self.by_host
             .get(host_id)
             .and_then(|entry| entry.metrics.as_ref())
+    }
+
+    /// Returns the most recently cached multi-pool `AgyQuotaSnapshot` obtained from `agy usage --json` for `host_id`.
+    pub fn cached_snapshot(&self, host_id: &HostId) -> Option<&AgyQuotaSnapshot> {
+        self.by_host
+            .get(host_id)
+            .and_then(|entry| entry.snapshot.as_ref())
     }
 
     /// Clears the 60 s fallback probe cooldown for `host_id` so the next manual refresh can re-probe `agy usage --json` immediately,
