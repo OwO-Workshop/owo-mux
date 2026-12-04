@@ -788,3 +788,90 @@ fn footer_parser_counts_stacked_agy_agent_tray_rows_and_respects_14_row_tail() {
         );
     }
 }
+
+#[test]
+fn runtime_fallback_context_percent_defers_to_osc_and_footer_and_clears_on_idle_shell()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("agy".into(), None)?;
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+
+    assert!(!runtime.has_primary_context_telemetry(session_id));
+    assert!(runtime.set_session_fallback_context_percent(session_id, Some(36), 1_000)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|session| session.telemetry),
+        Some(SessionTelemetry {
+            context_used_percent: Some(36),
+            active_subagents: None,
+        })
+    );
+
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"agy \xc2\xb7 ctx 51% \xc2\xb7 main\r\n".to_vec(),
+    )?;
+    runtime.pump_events_at(1_500)?;
+    assert!(runtime.has_primary_context_telemetry(session_id));
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|session| session.telemetry.context_used_percent),
+        Some(Some(51))
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b[2J\x1b[Hready\r\n".to_vec())?;
+    runtime.pump_events_at(2_100)?;
+    assert!(!runtime.has_primary_context_telemetry(session_id));
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|session| session.telemetry.context_used_percent),
+        Some(Some(36))
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]7501;ctx=72\x07".to_vec())?;
+    runtime.pump_events_at(2_200)?;
+    assert!(runtime.has_primary_context_telemetry(session_id));
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|session| session.telemetry.context_used_percent),
+        Some(Some(72))
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]133;D;0\x07$ ".to_vec())?;
+    runtime.pump_events_at(2_600)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|session| session.telemetry),
+        Some(SessionTelemetry::default())
+    );
+    assert!(!runtime.set_session_fallback_context_percent(session_id, Some(40), 2_700)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|session| session.telemetry),
+        Some(SessionTelemetry::default())
+    );
+    Ok(())
+}

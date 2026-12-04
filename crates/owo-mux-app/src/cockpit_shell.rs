@@ -18,13 +18,14 @@ use gpui::{
     prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
-    ActiveAssetSelections, ActiveRepoResolution, AgentRegistry, AmbientPreset, AmbientSliverState,
-    AppSettings, ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry,
-    AttentionColorUpdate, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController,
-    CockpitRuntime, CockpitStateSnapshot, ControlCommand, ControlError, CoreError,
-    CustomAmbientSpec, CustomBuddyCharacter, CycleDirection, DEFAULT_AGENT_FALLBACK,
+    ActiveAssetSelections, ActiveRepoResolution, AgentRegistry, AgySessionContext, AmbientPreset,
+    AmbientSliverState, AppSettings, ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget,
+    AssetRegistry, AttentionColorUpdate, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger,
+    CockpitController, CockpitRuntime, CockpitStateSnapshot, ControlCommand, ControlError,
+    CoreError, CustomAmbientSpec, CustomBuddyCharacter, CycleDirection, DEFAULT_AGENT_FALLBACK,
     DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode,
-    DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan,
+    DetectedAgentKind, DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot,
+    DispatchPlan,
     DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, FocusTarget, Host,
     HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
     KeyModifiers, LayoutPreset, LocalBuddyPack, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
@@ -60,7 +61,8 @@ use owo_mux_core::{
     is_valid_agent_command, load_ambient_state, load_app_settings_or_default, load_session_history,
     load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
     normalize_html_artifact_path, parse_local_pack_character_id, persisted_adoption_target_index,
-    plan_worktree_dispatch_with_registry, project_status_bar, record_dismissed_remote_pane,
+    plan_worktree_dispatch_with_registry, project_status_bar_with_context,
+    record_dismissed_remote_pane,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
     resolve_active_session_repo, resolve_relative_artifact_path,
     resolve_restored_working_directory, resolve_session_tracker_action, resolve_smart_copy_target,
@@ -130,7 +132,8 @@ use crate::sidebar_rename::{InlineSidebarRename, InlineSidebarRenameOutcome, Sid
 #[cfg(any(test, feature = "sim-harness"))]
 use crate::sim_fixture::{BuiltSimRuntime, SimFixture, SimTempArtifactDir};
 use crate::system_metrics::{
-    MetricsHostTarget, collect_metrics_for_host, collect_usage_cache_for_host, current_epoch_secs,
+    MetricsHostTarget, collect_metrics_for_host, collect_usage_and_agy_context_for_host,
+    current_epoch_secs,
 };
 use crate::terminal_bridge::TerminalBridgeController;
 use crate::terminal_canvas::{
@@ -799,6 +802,8 @@ pub struct CockpitShell {
     system_monitor_generation: u64,
     /// Per-Host cached agent usage TSV state powering the Bottom Status Bar without blocking the UI thread.
     status_bar_usage_by_host: BTreeMap<HostId, CachedHostUsage>,
+    /// Per-Session cached direct `agy` transcript context (`ctx%`, tokens, model label) powering fallback telemetry.
+    status_bar_agy_context_by_session: HashMap<SessionId, AgySessionContext>,
     /// Background 10 s Utility-QoS usage refresh task active strictly while visible, window active, and plan segments enabled (0 Hz otherwise).
     status_bar_usage_poll_task: Option<Task<()>>,
     /// Host identifier currently targeted by `status_bar_usage_poll_task`, if running.
@@ -1423,6 +1428,7 @@ impl CockpitShell {
             system_monitor_poll_task: None,
             system_monitor_generation: 0,
             status_bar_usage_by_host: BTreeMap::new(),
+            status_bar_agy_context_by_session: HashMap::new(),
             status_bar_usage_poll_task: None,
             status_bar_usage_poll_host_id: None,
             status_bar_usage_poll_generation: 0,
@@ -1701,6 +1707,7 @@ impl CockpitShell {
             system_monitor_poll_task: None,
             system_monitor_generation: 0,
             status_bar_usage_by_host,
+            status_bar_agy_context_by_session: HashMap::new(),
             status_bar_usage_poll_task: None,
             status_bar_usage_poll_host_id: None,
             status_bar_usage_poll_generation: 0,
@@ -6542,11 +6549,12 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Returns `true` strictly when the Bottom Status Bar should run its 10 s background usage cache refresher (0 Hz otherwise).
+    /// Returns `true` strictly when the Bottom Status Bar should run its 10 s background usage/context refresher (0 Hz otherwise).
     const fn status_bar_needs_usage_polling(&self) -> bool {
         self.window_is_active
             && self.app_settings.status_bar.visible
-            && self.app_settings.status_bar.needs_usage_cache()
+            && (self.app_settings.status_bar.needs_usage_cache()
+                || self.app_settings.status_bar.show_context_window)
     }
 
     /// Returns the Host ID of the currently active Session, falling back to the local Host when no Session is active.
@@ -6557,6 +6565,27 @@ impl CockpitShell {
             .and_then(|id| controller.session(id))
             .map(|session| session.host_id.clone())
             .unwrap_or_else(|| self.runtime.local_host_id().clone())
+    }
+
+    /// Returns `(session_id, cwd)` for the active Session when it is running `agy` (`GeminiAntigravity`)
+    /// with a known working directory, eligible for direct `transcript.jsonl` context reads.
+    fn active_agy_context_session(&self) -> Option<(SessionId, String)> {
+        if !self.app_settings.status_bar.show_context_window {
+            return None;
+        }
+        let controller = self.runtime.controller();
+        let session = controller
+            .active_session_id()
+            .and_then(|id| controller.session(id))?;
+        if session.detected_agent != DetectedAgentKind::GeminiAntigravity {
+            return None;
+        }
+        let cwd = session
+            .working_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())?;
+        Some((session.id, cwd.to_string()))
     }
 
     /// Starts, retargets, or stops the 10 s Utility-QoS background usage cache poller, guaranteeing 0 Hz when hidden or inactive.
@@ -6607,8 +6636,16 @@ impl CockpitShell {
             }
             loop {
                 let target_for_poll = target.clone();
+                let active_agy_target = this
+                    .read_with(cx, |shell, _| shell.active_agy_context_session())
+                    .ok()
+                    .flatten();
+                let agy_cwd_for_poll = active_agy_target.as_ref().map(|(_, cwd)| cwd.clone());
                 let result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                    collect_usage_cache_for_host(&target_for_poll)
+                    collect_usage_and_agy_context_for_host(
+                        &target_for_poll,
+                        agy_cwd_for_poll.as_deref(),
+                    )
                 })
                 .await;
 
@@ -6619,17 +6656,77 @@ impl CockpitShell {
                         return false;
                     }
                     let poll_now = Instant::now();
+                    shell
+                        .status_bar_agy_context_by_session
+                        .retain(|session_id, _| {
+                            shell.runtime.controller().session(*session_id).is_some()
+                        });
                     match result {
-                        Ok((next_state, next_epoch_secs)) => {
-                            if CachedHostUsage::record_success(
+                        Ok((next_state, next_epoch_secs, next_agy_context)) => {
+                            let usage_changed = CachedHostUsage::record_success(
                                 &mut shell.status_bar_usage_by_host,
                                 target_host_id.clone(),
                                 next_state,
                                 next_epoch_secs,
                                 poll_now,
-                            ) {
+                            );
+                            let mut context_changed = false;
+                            let mut telemetry_changed = false;
+                            if let Some((polled_session_id, polled_cwd)) = active_agy_target {
+                                let still_matching = shell
+                                    .runtime
+                                    .controller()
+                                    .session(polled_session_id)
+                                    .is_some_and(|session| {
+                                        session.detected_agent
+                                            == DetectedAgentKind::GeminiAntigravity
+                                            && session
+                                                .working_directory
+                                                .as_deref()
+                                                .map(str::trim)
+                                                == Some(polled_cwd.as_str())
+                                    });
+                                if still_matching {
+                                    let prev_ctx = shell
+                                        .status_bar_agy_context_by_session
+                                        .get(&polled_session_id);
+                                    if prev_ctx != next_agy_context.as_ref() {
+                                        context_changed = true;
+                                        match &next_agy_context {
+                                            Some(ctx) => {
+                                                shell
+                                                    .status_bar_agy_context_by_session
+                                                    .insert(polled_session_id, ctx.clone());
+                                            }
+                                            None => {
+                                                shell
+                                                    .status_bar_agy_context_by_session
+                                                    .remove(&polled_session_id);
+                                            }
+                                        }
+                                    }
+                                    let fallback_pct = next_agy_context
+                                        .as_ref()
+                                        .map(|ctx| ctx.context_used_percent);
+                                    let now_ms = shell.elapsed_ms();
+                                    match shell.runtime.set_session_fallback_context_percent(
+                                        polled_session_id,
+                                        fallback_pct,
+                                        now_ms,
+                                    ) {
+                                        Ok(changed) => telemetry_changed = changed,
+                                        Err(err) => {
+                                            eprintln!(
+                                                "owo-mux failed to apply agy fallback context for {polled_session_id}: {err}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if usage_changed || context_changed || telemetry_changed {
                                 shell.notify_panels(
                                     route_panel_dirty_mask(FrameDirtyInputs {
+                                        chrome_dirty: telemetry_changed,
                                         status_bar_changed: true,
                                         ..Default::default()
                                     }),
@@ -13748,14 +13845,26 @@ impl CockpitShell {
                 Some(cached) => (&cached.state, cached.estimated_now_epoch_secs()),
                 None => (&UsageCacheState::Missing, current_epoch_secs()),
             };
-        project_status_bar(&StatusBarInput {
-            settings: self.app_settings.status_bar,
-            telemetry,
-            usage: usage_state,
-            now_epoch_secs: usage_now_epoch_secs,
-            keep_alive_enabled: self.keep_alive.is_enabled(),
-            active_host_label,
-        })
+        let agy_context = active_session.and_then(|session| {
+            if session.detected_agent == DetectedAgentKind::GeminiAntigravity
+                && !self.runtime.has_primary_context_telemetry(session.id)
+            {
+                self.status_bar_agy_context_by_session.get(&session.id)
+            } else {
+                None
+            }
+        });
+        project_status_bar_with_context(
+            &StatusBarInput {
+                settings: self.app_settings.status_bar,
+                telemetry,
+                usage: usage_state,
+                now_epoch_secs: usage_now_epoch_secs,
+                keep_alive_enabled: self.keep_alive.is_enabled(),
+                active_host_label,
+            },
+            agy_context,
+        )
     }
 
     /// Renders the Bottom Status Bar inside `StatusBarPanelView` for `AnyView::cached` isolation.
