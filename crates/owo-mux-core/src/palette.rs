@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::domain::{HostId, SessionId, SessionStatus, TicketId};
@@ -7,14 +8,28 @@ use crate::session_history::{
     format_relative_closed_age, format_unattached_pane_subtitle, history_entry_keywords,
 };
 use crate::simd;
+use crate::terminal::TerminalSnapshot;
 use crate::theme::ThemePreset;
 
 /// Base `default_priority` offset placing unattached live `tmux` panes after already-open Sessions in `Cmd+K` (10,000 leaves room for any realistic live session count) (`PROG-051`).
 const UNATTACHED_PANE_PRIORITY_OFFSET: u32 = 10_000;
 /// Base `default_priority` offset placing closed Session history items after live panes under `@ Sessions` (20,000 separates live panes from history cleanly) (`PROG-051`).
 const REOPEN_HISTORY_PRIORITY_OFFSET: u32 = 20_000;
+/// Base `default_priority` offset placing live Session terminal text snapshots after History on score ties (`PROG-051`).
+const TERMINAL_TEXT_PRIORITY_OFFSET: u32 = 30_000;
 /// Ranking penalty subtracted from `PaletteCategory::History` matches in `Cmd+K` (equals `TITLE_MATCH_BONUS` so generic tokens like `"open"` keep Actions/Sessions/Files above `"Reopen: "` history rows) (`PROG-051`).
 const HISTORY_CATEGORY_SCORE_PENALTY: i64 = TITLE_MATCH_BONUS;
+/// Mild ranking penalty subtracted from `PaletteCategory::TerminalText` matches so exact Session/File/Action titles outrank incidental terminal lines on the same word while unique output lines rank first (`PROG-051`).
+const TERMINAL_TEXT_CATEGORY_SCORE_PENALTY: i64 = TITLE_MATCH_BONUS / 2;
+
+/// Maximum deduplicated recent terminal lines indexed per open Session when opening `Cmd+K` (`PROG-051`).
+pub const MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION: usize = 100;
+/// Global cap on `PaletteCategory::TerminalText` items across all open Sessions so `Cmd+K` opens in `< 5 ms` (`PROG-051`).
+pub const MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS: usize = 1_000;
+/// Maximum Unicode scalar count kept per indexed terminal line snippet (`140` fits wide errors/paths without bloating DP alignment) (`PROG-051`).
+pub const MAX_TERMINAL_SNAPSHOT_LINE_CHARS: usize = 140;
+/// Minimum non-whitespace character count required for a terminal line to be indexed (`3` filters out single prompt glyphs and tiny fragments) (`PROG-051`).
+const MIN_TERMINAL_SNAPSHOT_LINE_CHARS: usize = 3;
 
 /// Default maximum number of ranked results shown in the Command Palette list (`PROG-051`).
 pub const DEFAULT_MAX_PALETTE_RESULTS: usize = 50;
@@ -725,6 +740,8 @@ pub enum PaletteCategory {
     Session,
     /// A recently closed Session persisted in `session-history.json`.
     History,
+    /// A recent visible or scrollback text line captured from an open Session's terminal buffer.
+    TerminalText,
     /// A file inside the active Session's local or remote workspace.
     File,
     /// An open GitHub Issue synced into the Tickets Panel.
@@ -741,6 +758,7 @@ impl PaletteCategory {
         match self {
             Self::Session => "Session",
             Self::History => "History",
+            Self::TerminalText => "Text",
             Self::File => "File",
             Self::Ticket => "Ticket",
             Self::Artifact => "Artifact",
@@ -757,11 +775,12 @@ impl PaletteCategory {
             Self::Ticket => 3,
             Self::File => 4,
             Self::History => 5,
+            Self::TerminalText => 6,
         }
     }
 }
 
-/// Optional category filter parsed from a leading prefix character (`>`, `#`, `@`, `/`).
+/// Optional category filter parsed from a leading prefix character (`>`, `#`, `@`, `/`, `$`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PalettePrefixFilter {
     /// Search across every category (empty query shows open Sessions + top Quick Actions).
@@ -775,6 +794,8 @@ pub enum PalettePrefixFilter {
     Sessions,
     /// `/` — restrict results to active workspace Files.
     Files,
+    /// `$` — restrict results to live Session terminal text snapshots.
+    TerminalText,
 }
 
 impl PalettePrefixFilter {
@@ -789,6 +810,7 @@ impl PalettePrefixFilter {
                 PaletteCategory::Session | PaletteCategory::History
             ),
             Self::Files => matches!(category, PaletteCategory::File),
+            Self::TerminalText => matches!(category, PaletteCategory::TerminalText),
         }
     }
 
@@ -800,6 +822,7 @@ impl PalettePrefixFilter {
             Self::Tickets => Some("# Tickets"),
             Self::Sessions => Some("@ Sessions"),
             Self::Files => Some("/ Files"),
+            Self::TerminalText => Some("$ Text"),
         }
     }
 }
@@ -813,7 +836,7 @@ pub struct ParsedPaletteQuery<'a> {
     pub terms: &'a str,
 }
 
-/// Parses optional prefix filters (`>` Commands, `#` Tickets, `@` Sessions, `/` Files) from `raw`.
+/// Parses optional prefix filters (`>` Commands, `#` Tickets, `@` Sessions, `/` Files, `$` Text) from `raw`.
 pub fn parse_palette_query(raw: &str) -> ParsedPaletteQuery<'_> {
     let trimmed = raw.trim();
     let mut chars = trimmed.chars();
@@ -829,6 +852,7 @@ pub fn parse_palette_query(raw: &str) -> ParsedPaletteQuery<'_> {
         '#' => PalettePrefixFilter::Tickets,
         '@' => PalettePrefixFilter::Sessions,
         '/' => PalettePrefixFilter::Files,
+        '$' => PalettePrefixFilter::TerminalText,
         _ => {
             return ParsedPaletteQuery {
                 filter: PalettePrefixFilter::All,
@@ -917,6 +941,11 @@ pub enum PaletteItemKind {
         status: SessionStatus,
         /// Whether this Session is currently active in the center Terminal.
         is_active: bool,
+    },
+    /// Focuses the live Session whose terminal viewport or recent scrollback matched a text line.
+    TerminalText {
+        /// Live Session identifier owning the matched terminal text snippet.
+        session_id: SessionId,
     },
     /// Attaches a live unattached `tmux` pane without spawning a duplicate Session.
     AttachUnattachedPane(UnattachedPaneItem),
@@ -1018,6 +1047,260 @@ pub fn build_reopen_session_palette_item(
             .saturating_add(u32::try_from(index).unwrap_or(u32::MAX)),
         kind: PaletteItemKind::ReopenSession(entry.clone()),
     }
+}
+
+/// Captured recent terminal lines for one open Session ready for Command Palette indexing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTerminalTextSnapshot {
+    /// Live Session owning these terminal lines.
+    pub session_id: SessionId,
+    /// Sidebar display title of the Session.
+    pub session_title: String,
+    /// Human-readable Host label (for example `"local"` or a remote Host label).
+    pub host_label: String,
+    /// Raw recent terminal lines ordered oldest-to-newest (scrollback + viewport).
+    pub raw_lines: Vec<String>,
+}
+
+/// Strips ANSI CSI/OSC/DCS escape sequences and non-whitespace control characters from `raw`.
+fn strip_ansi_escape_sequences(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('P' | '_' | '^') => {
+                    let _ = chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')' | '*' | '+') => {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                }
+                Some(_) => {
+                    let _ = chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\t' {
+            cleaned.push(' ');
+        } else if !ch.is_control() {
+            cleaned.push(ch);
+        }
+    }
+    cleaned
+}
+
+/// Normalizes one raw terminal line into a bounded Command Palette snippet, returning `None` for noise lines.
+fn normalize_terminal_snapshot_line(raw: &str) -> Option<String> {
+    let stripped = if raw.bytes().any(|b| b == 0x1B || (b < 0x20 && b != b' ')) {
+        strip_ansi_escape_sequences(raw)
+    } else {
+        raw.to_string()
+    };
+
+    let mut normalized = String::new();
+    let mut non_ws_chars = 0usize;
+    let mut has_alnum = false;
+    for word in stripped.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        for ch in word.chars() {
+            if !ch.is_control() {
+                normalized.push(ch);
+                non_ws_chars = non_ws_chars.saturating_add(1);
+                if ch.is_alphanumeric() {
+                    has_alnum = true;
+                }
+            }
+        }
+    }
+
+    if non_ws_chars < MIN_TERMINAL_SNAPSHOT_LINE_CHARS || !has_alnum {
+        return None;
+    }
+
+    if normalized.chars().count() > MAX_TERMINAL_SNAPSHOT_LINE_CHARS {
+        let bounded: String = normalized
+            .chars()
+            .take(MAX_TERMINAL_SNAPSHOT_LINE_CHARS)
+            .collect();
+        let trimmed = bounded.trim_end().to_string();
+        if trimmed
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .count()
+            < MIN_TERMINAL_SNAPSHOT_LINE_CHARS
+        {
+            return None;
+        }
+        return Some(trimmed);
+    }
+
+    Some(normalized)
+}
+
+/// Extracts bounded, normalized, deduplicated terminal snippets (most-recent-first) from oldest-to-newest `raw_lines` (`RULE-027`).
+pub fn extract_terminal_snapshot_lines_from_raw(
+    raw_lines: &[String],
+    max_lines: usize,
+) -> Vec<String> {
+    if max_lines == 0 || raw_lines.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: HashSet<String> = HashSet::with_capacity(max_lines.min(raw_lines.len()));
+    let mut extracted: Vec<String> = Vec::with_capacity(max_lines.min(raw_lines.len()));
+    for raw in raw_lines.iter().rev() {
+        let Some(normalized) = normalize_terminal_snapshot_line(raw) else {
+            continue;
+        };
+        if seen.insert(normalized.clone()) {
+            extracted.push(normalized);
+            if extracted.len() >= max_lines {
+                break;
+            }
+        }
+    }
+    extracted
+}
+
+/// Extracts bounded, deduplicated searchable lines (most-recent-first) from a live `TerminalSnapshot`, unwrapping soft-wrapped rows (`RULE-027`).
+pub fn extract_terminal_snapshot_palette_lines(
+    snapshot: &TerminalSnapshot,
+    max_lines_per_session: usize,
+) -> Vec<String> {
+    if max_lines_per_session == 0 || snapshot.row_count() == 0 {
+        return Vec::new();
+    }
+    let mut logical_lines: Vec<String> = Vec::with_capacity(snapshot.row_count());
+    let mut row_idx = 0usize;
+    while row_idx < snapshot.row_count() {
+        let mut line = snapshot.row_text_trimmed(row_idx);
+        while snapshot
+            .row_meta(row_idx)
+            .is_some_and(|meta| meta.wrapped)
+            && row_idx + 1 < snapshot.row_count()
+        {
+            row_idx += 1;
+            line.push_str(&snapshot.row_text_trimmed(row_idx));
+        }
+        logical_lines.push(line);
+        row_idx += 1;
+    }
+    extract_terminal_snapshot_lines_from_raw(&logical_lines, max_lines_per_session)
+}
+
+/// Builds bounded `PaletteCategory::TerminalText` items across all open Sessions with fair round-robin capping (`RULE-027`).
+pub fn build_terminal_text_palette_items(
+    sessions: &[SessionTerminalTextSnapshot],
+    max_lines_per_session: usize,
+    max_total_items: usize,
+) -> Vec<PaletteItem> {
+    if sessions.is_empty() || max_lines_per_session == 0 || max_total_items == 0 {
+        return Vec::new();
+    }
+
+    let extracted_per_session: Vec<Vec<String>> = sessions
+        .iter()
+        .map(|session| {
+            extract_terminal_snapshot_lines_from_raw(&session.raw_lines, max_lines_per_session)
+        })
+        .collect();
+
+    let total_available: usize = extracted_per_session.iter().map(Vec::len).sum();
+    if total_available == 0 {
+        return Vec::new();
+    }
+
+    let mut per_session_take: Vec<usize> = if total_available <= max_total_items {
+        extracted_per_session.iter().map(Vec::len).collect()
+    } else {
+        vec![0; sessions.len()]
+    };
+
+    if total_available > max_total_items {
+        let mut remaining = max_total_items;
+        while remaining > 0 {
+            let mut progressed = false;
+            for (idx, lines) in extracted_per_session.iter().enumerate() {
+                if per_session_take[idx] < lines.len() {
+                    per_session_take[idx] = per_session_take[idx].saturating_add(1);
+                    remaining = remaining.saturating_sub(1);
+                    progressed = true;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    let total_items: usize = per_session_take.iter().sum();
+    let mut items = Vec::with_capacity(total_items);
+    let mut global_priority: u32 = 0;
+
+    for ((session, lines), take_count) in sessions
+        .iter()
+        .zip(extracted_per_session)
+        .zip(per_session_take)
+    {
+        if take_count == 0 {
+            continue;
+        }
+        let subtitle = format!("{} · {}", session.session_title, session.host_label);
+        let keywords = format!(
+            "terminal text output {} {}",
+            session.session_title, session.host_label
+        );
+        for (line_idx, line) in lines.into_iter().take(take_count).enumerate() {
+            items.push(PaletteItem {
+                id: format!("term-text:{}:{line_idx}", session.session_id.raw()),
+                category: PaletteCategory::TerminalText,
+                title: line,
+                subtitle: subtitle.clone(),
+                keywords: keywords.clone(),
+                shortcut: None,
+                default_priority: TERMINAL_TEXT_PRIORITY_OFFSET.saturating_add(global_priority),
+                kind: PaletteItemKind::TerminalText {
+                    session_id: session.session_id,
+                },
+            });
+            global_priority = global_priority.saturating_add(1);
+        }
+    }
+
+    items
 }
 
 /// Ranked Command Palette candidate paired with its score and character highlight indices.
@@ -1162,6 +1445,10 @@ fn score_palette_item_score_only(
     if item.category == PaletteCategory::History {
         score = score
             .saturating_sub(HISTORY_CATEGORY_SCORE_PENALTY)
+            .max(MIN_POSITIVE_TOKEN_SCORE);
+    } else if item.category == PaletteCategory::TerminalText {
+        score = score
+            .saturating_sub(TERMINAL_TEXT_CATEGORY_SCORE_PENALTY)
             .max(MIN_POSITIVE_TOKEN_SCORE);
     }
     Some(score)

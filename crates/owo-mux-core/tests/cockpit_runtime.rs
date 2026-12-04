@@ -2025,3 +2025,56 @@ fn dirty_tracking_backend_skips_clean_idle_metadata_sweeps_and_reads_single_snap
     assert_eq!(runtime.session_backend().snapshot_calls.get(), 1);
     Ok(())
 }
+
+#[test]
+fn snapshot_all_session_recent_lines_captures_scrollback_and_viewport_for_every_session()
+-> Result<(), CoreError> {
+    let local_host = Host::local(HostId::new("local"), "Local");
+    let size = TerminalSize::new(40, 4, 8, 16)?;
+    let mut runtime =
+        CockpitRuntime::new(local_host, SimSessionBackend::new(), size, build_sim_terminal);
+
+    let first_id = runtime.spawn_local_session("Build Session".into(), None)?;
+    let second_id = runtime.spawn_local_session("Server Session".into(), None)?;
+
+    runtime.session_backend_mut().push_output(
+        first_id,
+        b"scrollback-error-01\r\nscrollback-error-02\r\nscrollback-error-03\r\nviewport-line-04\r\nviewport-line-05\r\nviewport-line-06"
+            .to_vec(),
+    )?;
+    runtime.session_backend_mut().push_output(
+        second_id,
+        b"listening on 127.0.0.1:8080\r\nready for connections".to_vec(),
+    )?;
+    let _ = runtime.pump_events_detailed_at(100)?;
+
+    let snapshots = runtime.snapshot_all_session_recent_lines(20);
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0].0, first_id);
+    assert!(
+        snapshots[0]
+            .1
+            .iter()
+            .any(|line| line.contains("scrollback-error-01")),
+        "recent lines must include lines scrolled above the 4-row viewport: {:?}",
+        snapshots[0].1
+    );
+    assert!(
+        snapshots[0]
+            .1
+            .iter()
+            .any(|line| line.contains("viewport-line-06")),
+        "recent lines must include live viewport lines: {:?}",
+        snapshots[0].1
+    );
+    assert_eq!(snapshots[1].0, second_id);
+    assert!(
+        snapshots[1]
+            .1
+            .iter()
+            .any(|line| line.contains("127.0.0.1:8080")),
+        "recent lines must include every open Session: {:?}",
+        snapshots[1].1
+    );
+    Ok(())
+}

@@ -176,11 +176,15 @@ pub use notifications::{
     notification_category_enabled, resolve_toast_accent_color, serialize_toast_payload,
 };
 pub use palette::{
-    DEFAULT_MAX_PALETTE_RESULTS, FuzzyMatch, MAX_PALETTE_QUERY_CHARS, PaletteActionKind,
-    PaletteArtifactAction, PaletteCategory, PaletteInputState, PaletteItem, PaletteItemKind,
-    PaletteKeyAction, PalettePrefixFilter, ParsedPaletteQuery, RankedPaletteItem,
-    build_attach_pane_palette_item, build_reopen_session_palette_item, char_indices_to_byte_ranges,
-    fuzzy_match, parse_palette_query, rank_palette_items,
+    DEFAULT_MAX_PALETTE_RESULTS, FuzzyMatch, MAX_PALETTE_QUERY_CHARS,
+    MAX_TERMINAL_SNAPSHOT_LINE_CHARS, MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION,
+    MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, PaletteActionKind, PaletteArtifactAction, PaletteCategory,
+    PaletteInputState, PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter,
+    ParsedPaletteQuery, RankedPaletteItem, SessionTerminalTextSnapshot,
+    build_attach_pane_palette_item, build_reopen_session_palette_item,
+    build_terminal_text_palette_items, char_indices_to_byte_ranges,
+    extract_terminal_snapshot_lines_from_raw, extract_terminal_snapshot_palette_lines, fuzzy_match,
+    parse_palette_query, rank_palette_items,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use power::SimPowerAssertion;

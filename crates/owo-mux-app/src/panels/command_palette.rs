@@ -38,7 +38,7 @@ const PALETTE_TRUNCATED_CAP_LABEL: &str = "10k file cap";
 struct PrefixFilterChip {
     /// Stable GPUI element identifier.
     id: &'static str,
-    /// Prefix glyph inserted into the query input (`@`, `/`, `#`, `>`).
+    /// Prefix glyph inserted into the query input (`@`, `$`, `/`, `#`, `>`).
     prefix: &'static str,
     /// Compact label displayed inside the chip.
     label: &'static str,
@@ -47,12 +47,18 @@ struct PrefixFilterChip {
 }
 
 /// Ordered prefix filter chips offered in the Command Palette header strip.
-const PREFIX_FILTER_CHIPS: [PrefixFilterChip; 4] = [
+const PREFIX_FILTER_CHIPS: [PrefixFilterChip; 5] = [
     PrefixFilterChip {
         id: "palette-filter-sessions",
         prefix: "@ ",
         label: "@ Sessions",
         filter: PalettePrefixFilter::Sessions,
+    },
+    PrefixFilterChip {
+        id: "palette-filter-terminal-text",
+        prefix: "$ ",
+        label: "$ Text",
+        filter: PalettePrefixFilter::TerminalText,
     },
     PrefixFilterChip {
         id: "palette-filter-files",
@@ -172,7 +178,7 @@ impl CommandPaletteState {
         }
     }
 
-    /// Toggles a leading prefix filter (`@ `, `/ `, `# `, `> `) while preserving any already-typed terms.
+    /// Toggles a leading prefix filter (`@ `, `$ `, `/ `, `# `, `> `) while preserving any already-typed terms.
     pub(crate) fn toggle_prefix_filter(&mut self, prefix: &str, filter: PalettePrefixFilter) {
         let parsed = self.input.parsed_query();
         let terms = parsed.terms.to_string();
@@ -250,6 +256,9 @@ pub(crate) fn footer_action_hint(selected: Option<&RankedPaletteItem>) -> &'stat
             ..
         } => "↵ Open Dispatch   ⌘C Copy   ↑↓ Navigate   Esc Close",
         PaletteItemKind::Session { .. } => "↵ Focus Session   ↑↓ / ^N^P Navigate   Esc Close",
+        PaletteItemKind::TerminalText { .. } => {
+            "↵ Focus Session   ⌘C Copy line   ↑↓ / ^N^P Navigate   Esc Close"
+        }
         PaletteItemKind::AttachUnattachedPane(_) => {
             "↵ Attach Live Pane   ↑↓ / ^N^P Navigate   Esc Close"
         }
@@ -264,6 +273,7 @@ const fn category_badge_color(category: PaletteCategory, colors: ThemeColors) ->
     match category {
         PaletteCategory::Session => colors.status_running,
         PaletteCategory::History => colors.context_warn,
+        PaletteCategory::TerminalText => colors.terminal_fg,
         PaletteCategory::File => colors.border_accent,
         PaletteCategory::Ticket => colors.status_attention,
         PaletteCategory::Artifact => colors.accent_primary,
@@ -284,7 +294,9 @@ pub(crate) fn render_command_palette(
     let query_text = state.input.query().to_string();
     let query_is_empty = query_text.is_empty();
     let selected_all = state.input.is_all_selected();
-    let parsed_filter = state.input.parsed_query().filter;
+    let parsed_query = state.input.parsed_query();
+    let parsed_filter = parsed_query.filter;
+    let parsed_terms_empty = parsed_query.terms.is_empty();
     let selected_idx = state.input.selected_index();
     let hint_text = footer_action_hint(state.selected_item());
 
@@ -386,6 +398,8 @@ pub(crate) fn render_command_palette(
             && parsed_filter == PalettePrefixFilter::Files
         {
             format!("File indexing unavailable: {err}")
+        } else if parsed_filter == PalettePrefixFilter::TerminalText && parsed_terms_empty {
+            "No captured terminal text in open Sessions.".to_string()
         } else if query_is_empty {
             "No items available.".to_string()
         } else {
@@ -639,7 +653,7 @@ pub(crate) fn render_command_palette(
                                     rgb(colors.text_primary)
                                 })
                                 .child(if query_is_empty {
-                                    "Search Sessions, files, Tickets, Artifacts, or actions…"
+                                    "Search Sessions, terminal text, files, Tickets, Artifacts, or actions…"
                                         .to_string()
                                 } else {
                                     query_text
@@ -833,5 +847,71 @@ mod tests {
             subtitle_matched_indices: Vec::new(),
         }));
         assert!(ticket_hint.contains("Open Dispatch"));
+    }
+
+    #[test]
+    fn palette_state_supports_terminal_text_filter_chip_empty_gating_and_footer_hint() {
+        let static_items = vec![
+            PaletteItem {
+                id: "action:new".into(),
+                category: PaletteCategory::Action,
+                title: "New Session".into(),
+                subtitle: "Quick Action".into(),
+                keywords: String::new(),
+                shortcut: Some("⌘N"),
+                default_priority: 0,
+                kind: PaletteItemKind::Action(PaletteActionKind::NewSession),
+            },
+            PaletteItem {
+                id: "term-text:7:0".into(),
+                category: PaletteCategory::TerminalText,
+                title: "error[E0308]: mismatched types".into(),
+                subtitle: "Build Tab · local".into(),
+                keywords: "terminal text output Build Tab local".into(),
+                shortcut: None,
+                default_priority: 30_000,
+                kind: PaletteItemKind::TerminalText {
+                    session_id: owo_mux_core::SessionId::new(7),
+                },
+            },
+        ];
+
+        assert!(
+            super::PREFIX_FILTER_CHIPS
+                .iter()
+                .any(|chip| chip.filter == PalettePrefixFilter::TerminalText && chip.label == "$ Text"),
+            "command palette header must expose the `$ Text` filter chip"
+        );
+
+        let mut state = CommandPaletteState::new(static_items, Vec::new(), None, None, false, false);
+        assert_eq!(
+            state.ranked_results().len(),
+            1,
+            "empty All mode must keep TerminalText hidden"
+        );
+        assert_eq!(state.ranked_results()[0].item.category, PaletteCategory::Action);
+
+        state.toggle_prefix_filter("$ ", PalettePrefixFilter::TerminalText);
+        assert_eq!(state.input.query(), "$ ");
+        assert_eq!(state.ranked_results().len(), 1);
+        assert_eq!(
+            state.ranked_results()[0].item.category,
+            PaletteCategory::TerminalText
+        );
+        assert!(footer_action_hint(state.selected_item()).contains("Focus Session"));
+        assert!(footer_action_hint(state.selected_item()).contains("Copy line"));
+
+        state.toggle_prefix_filter("$ ", PalettePrefixFilter::TerminalText);
+        assert_eq!(state.input.query(), "");
+
+        state.input.set_query("E0308");
+        state.refresh_ranking();
+        assert_eq!(state.ranked_results().len(), 1);
+        assert_eq!(
+            state.ranked_results()[0].item.kind,
+            PaletteItemKind::TerminalText {
+                session_id: owo_mux_core::SessionId::new(7),
+            }
+        );
     }
 }
