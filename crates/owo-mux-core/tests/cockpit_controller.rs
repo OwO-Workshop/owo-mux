@@ -701,6 +701,12 @@ fn session_agent_profile_validates_id_and_empty_folders_remain_collapsible_until
         controller.folder(&folder.id).map(|f| f.name.as_str()),
         Some("Core Agents")
     );
+    let padded_after_ctrl = format!("\u{0000}{}Work", " ".repeat(70));
+    controller.rename_folder(&folder.id, padded_after_ctrl)?;
+    assert_eq!(
+        controller.folder(&folder.id).map(|f| f.name.as_str()),
+        Some("Work")
+    );
 
     assert!(controller.set_session_folder(s1, None)?);
     assert!(controller.set_session_folder(s2, None)?);

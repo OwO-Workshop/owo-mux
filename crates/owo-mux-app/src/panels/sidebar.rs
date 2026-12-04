@@ -236,7 +236,9 @@ impl SessionDragReorderState {
 
     /// Returns the active `SidebarDropTarget` when dragging is active, or `None` if threshold was never met.
     pub fn active_drop_target(&self) -> Option<&SidebarDropTarget> {
-        self.is_dragging.then_some(self.drop_target.as_ref()).flatten()
+        self.is_dragging
+            .then_some(self.drop_target.as_ref())
+            .flatten()
     }
 
     /// Returns `true` when `session_id` is currently being actively dragged past the threshold.
@@ -337,8 +339,7 @@ pub(crate) fn compute_sidebar_folder_drop_target(
         .iter()
         .find_map(|group| {
             let midpoint_y = (group.top_y_px + group.bottom_y_px) * 0.5;
-            (pointer_y_px < midpoint_y)
-                .then_some((group.header_display_index, group.folder_index))
+            (pointer_y_px < midpoint_y).then_some((group.header_display_index, group.folder_index))
         })
         .unwrap_or((
             last_group.after_display_index,
@@ -606,7 +607,9 @@ pub(crate) fn aggregate_folder_status(
 }
 
 /// Projects folders (with expanded children) followed by unfoldered root Sessions in display order (`RULE-024`, `RULE-027`).
-pub(crate) fn build_sidebar_display_items(controller: &CockpitController) -> Vec<SidebarDisplayItem> {
+pub(crate) fn build_sidebar_display_items(
+    controller: &CockpitController,
+) -> Vec<SidebarDisplayItem> {
     let sessions = controller.sessions();
     let folders = controller.folders();
     let mut items = Vec::with_capacity(folders.len().saturating_add(sessions.len()));
@@ -1582,150 +1585,149 @@ fn render_condensed_sidebar_panel(
 
     let total_display_items = display_items.len();
     let insertion_display_slot = drop_insertion_display_slot(active_drop_target);
-    let build_condensed_session_tile =
-        |display_index: usize,
-         session_id: SessionId,
-         session_index: usize,
-         folder_id: &Option<String>,
-         buddies_state: &mut BuddiesSliverState,
-         cx: &mut Context<CockpitShell>|
-         -> Option<AnyElement> {
-            let session = sessions.get(session_index)?;
-            let show_drop_before = insertion_display_slot == Some(display_index);
-            let show_drop_after = insertion_display_slot.is_some_and(|display_slot| {
-                display_index + 1 == total_display_items && display_slot >= total_display_items
-            });
-            let is_active = active_id == Some(session_id);
-            let is_picker_target = active_picker_session_id == Some(session_id);
-            let is_dragged_item =
-                active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
-            let is_group_target = matches!(
-                active_drop_target,
-                Some(SidebarDropTarget::GroupWithSession(target_id)) if *target_id == session_id
-            );
-            let palette = resolve_session_item_palette(
-                is_active,
-                session.unread_attention,
-                session.status,
-                is_picker_target,
-                colors,
-            );
-            let effective_border = if is_group_target {
-                Some(colors.border_accent)
-            } else {
-                palette.border_color
-            };
-            let effective_bg = if is_group_target {
-                colors.bg_surface_active
-            } else {
-                palette.bg_color
-            };
+    let build_condensed_session_tile = |display_index: usize,
+                                        session_id: SessionId,
+                                        session_index: usize,
+                                        folder_id: &Option<String>,
+                                        buddies_state: &mut BuddiesSliverState,
+                                        cx: &mut Context<CockpitShell>|
+     -> Option<AnyElement> {
+        let session = sessions.get(session_index)?;
+        let show_drop_before = insertion_display_slot == Some(display_index);
+        let show_drop_after = insertion_display_slot.is_some_and(|display_slot| {
+            display_index + 1 == total_display_items && display_slot >= total_display_items
+        });
+        let is_active = active_id == Some(session_id);
+        let is_picker_target = active_picker_session_id == Some(session_id);
+        let is_dragged_item =
+            active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
+        let is_group_target = matches!(
+            active_drop_target,
+            Some(SidebarDropTarget::GroupWithSession(target_id)) if *target_id == session_id
+        );
+        let palette = resolve_session_item_palette(
+            is_active,
+            session.unread_attention,
+            session.status,
+            is_picker_target,
+            colors,
+        );
+        let effective_border = if is_group_target {
+            Some(colors.border_accent)
+        } else {
+            palette.border_color
+        };
+        let effective_bg = if is_group_target {
+            colors.bg_surface_active
+        } else {
+            palette.bg_color
+        };
 
-            let matching_buddy = projected_buddies
-                .get(session_index)
-                .filter(|buddy| buddy.session_id == session_id);
+        let matching_buddy = projected_buddies
+            .get(session_index)
+            .filter(|buddy| buddy.session_id == session_id);
 
-            let tile_content: AnyElement = if let Some(buddy) = matching_buddy {
-                let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
-                let sprite_element = match sprite_source {
-                    Some(source) => img(source)
-                        .size(px(BUDDY_SPRITE_LOGICAL_PX))
-                        .into_any_element(),
-                    None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
-                };
-                div()
-                    .relative()
+        let tile_content: AnyElement = if let Some(buddy) = matching_buddy {
+            let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
+            let sprite_element = match sprite_source {
+                Some(source) => img(source)
                     .size(px(BUDDY_SPRITE_LOGICAL_PX))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(sprite_element)
-                    .child(render_buddy_status_dot(
-                        session_id,
-                        session.status,
-                        effective_bg,
-                        colors,
-                    ))
-                    .into_any_element()
-            } else {
-                render_status_ring(session_id, session.status, colors)
+                    .into_any_element(),
+                None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
             };
-
-            let tooltip = format_condensed_session_tooltip(
-                &session.title,
-                session.status,
-                session.host_id.as_str(),
-                session.telemetry.context_used_percent,
-                session.telemetry.active_subagents,
-                colors,
-            );
-
-            let mut tile = div()
-                .id(SharedString::from(format!(
-                    "sidebar-session-{}",
-                    session_id.raw()
-                )))
+            div()
                 .relative()
-                .flex_shrink_0()
-                .size(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-                .rounded_md()
-                .cursor_pointer()
+                .size(px(BUDDY_SPRITE_LOGICAL_PX))
                 .flex()
                 .items_center()
                 .justify_center()
-                .border_2()
-                .bg(rgb(effective_bg))
-                .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
-                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                .tooltip(simple_tooltip_builder(tooltip, colors))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        shell.handle_sidebar_session_mouse_down(
-                            session_id,
-                            session_index,
-                            f32::from(event.position.y),
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        shell.open_sidebar_context_menu(
-                            SidebarContextMenuTarget::Session(session_id),
-                            event.position,
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .child(render_item_span_recorder(
-                    display_index,
-                    SidebarSpanKind::SessionRow {
+                .child(sprite_element)
+                .child(render_buddy_status_dot(
+                    session_id,
+                    session.status,
+                    effective_bg,
+                    colors,
+                ))
+                .into_any_element()
+        } else {
+            render_status_ring(session_id, session.status, colors)
+        };
+
+        let tooltip = format_condensed_session_tooltip(
+            &session.title,
+            session.status,
+            session.host_id.as_str(),
+            session.telemetry.context_used_percent,
+            session.telemetry.active_subagents,
+            colors,
+        );
+
+        let mut tile = div()
+            .id(SharedString::from(format!(
+                "sidebar-session-{}",
+                session_id.raw()
+            )))
+            .relative()
+            .flex_shrink_0()
+            .size(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
+            .rounded_md()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_2()
+            .bg(rgb(effective_bg))
+            .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
+            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+            .tooltip(simple_tooltip_builder(tooltip, colors))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    shell.handle_sidebar_session_mouse_down(
                         session_id,
                         session_index,
-                        folder_id: folder_id.clone(),
-                    },
-                    Rc::clone(item_spans),
-                ))
-                .child(tile_content)
-                .when(show_drop_before, |el| {
-                    el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
-                })
-                .when(show_drop_after, |el| {
-                    el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
-                });
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    shell.open_sidebar_context_menu(
+                        SidebarContextMenuTarget::Session(session_id),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .child(render_item_span_recorder(
+                display_index,
+                SidebarSpanKind::SessionRow {
+                    session_id,
+                    session_index,
+                    folder_id: folder_id.clone(),
+                },
+                Rc::clone(item_spans),
+            ))
+            .child(tile_content)
+            .when(show_drop_before, |el| {
+                el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
+            })
+            .when(show_drop_after, |el| {
+                el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
+            });
 
-            tile = match effective_border {
-                Some(hex) => tile.border_color(rgb(hex)),
-                None => tile.border_color(rgba(TRANSPARENT_RGBA)),
-            };
-            Some(tile.into_any_element())
+        tile = match effective_border {
+            Some(hex) => tile.border_color(rgb(hex)),
+            None => tile.border_color(rgba(TRANSPARENT_RGBA)),
         };
+        Some(tile.into_any_element())
+    };
 
     for group in group_sidebar_display_items(display_items) {
         match group {
@@ -2131,263 +2133,262 @@ pub(crate) fn render_sidebar_panel(
 
     let total_display_items = display_items.len();
     let insertion_display_slot = drop_insertion_display_slot(active_drop_target);
-    let build_expanded_session_row =
-        |display_index: usize,
-         session_id: SessionId,
-         session_index: usize,
-         folder_id: &Option<String>,
-         buddies_state: &mut BuddiesSliverState,
-         cx: &mut Context<CockpitShell>|
-         -> Option<AnyElement> {
-            let session = sessions.get(session_index)?;
-            let show_drop_before = insertion_display_slot == Some(display_index);
-            let show_drop_after = insertion_display_slot.is_some_and(|display_slot| {
-                display_index + 1 == total_display_items && display_slot >= total_display_items
-            });
-            let is_active = active_id == Some(session_id);
-            let session_host = hosts.iter().find(|host| host.id == session.host_id);
-            let host_is_remote =
-                session_host.is_some_and(|host| matches!(host.kind, HostKind::RemoteSsh { .. }));
-            let host_badge = session.host_id.to_string();
-            let host_badge_bg = resolve_host_badge_bg_color(is_active, host_is_remote, colors);
-            let is_group_target = matches!(
-                active_drop_target,
-                Some(SidebarDropTarget::GroupWithSession(target_id)) if *target_id == session_id
-            );
+    let build_expanded_session_row = |display_index: usize,
+                                      session_id: SessionId,
+                                      session_index: usize,
+                                      folder_id: &Option<String>,
+                                      buddies_state: &mut BuddiesSliverState,
+                                      cx: &mut Context<CockpitShell>|
+     -> Option<AnyElement> {
+        let session = sessions.get(session_index)?;
+        let show_drop_before = insertion_display_slot == Some(display_index);
+        let show_drop_after = insertion_display_slot.is_some_and(|display_slot| {
+            display_index + 1 == total_display_items && display_slot >= total_display_items
+        });
+        let is_active = active_id == Some(session_id);
+        let session_host = hosts.iter().find(|host| host.id == session.host_id);
+        let host_is_remote =
+            session_host.is_some_and(|host| matches!(host.kind, HostKind::RemoteSsh { .. }));
+        let host_badge = session.host_id.to_string();
+        let host_badge_bg = resolve_host_badge_bg_color(is_active, host_is_remote, colors);
+        let is_group_target = matches!(
+            active_drop_target,
+            Some(SidebarDropTarget::GroupWithSession(target_id)) if *target_id == session_id
+        );
 
-            let palette = resolve_session_item_palette(
-                is_active,
-                session.unread_attention,
+        let palette = resolve_session_item_palette(
+            is_active,
+            session.unread_attention,
+            session.status,
+            false,
+            colors,
+        );
+        let row_border_color = if is_group_target {
+            colors.border_accent
+        } else {
+            palette.border_color.unwrap_or(colors.bg_panel)
+        };
+        let row_bg_hex = if is_group_target {
+            colors.bg_surface_active
+        } else {
+            palette.bg_color
+        };
+
+        let title_color = if session.status == SessionStatus::Stopped {
+            colors.text_muted
+        } else {
+            colors.text_primary
+        };
+
+        let matching_buddy = projected_buddies
+            .get(session_index)
+            .filter(|buddy| buddy.session_id == session_id);
+
+        let leading_indicator = if let Some(buddy) = matching_buddy {
+            let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
+            render_inline_buddy_sprite(
+                session_id,
                 session.status,
-                false,
+                sprite_source,
+                row_bg_hex,
+                active_picker_session_id == Some(session_id),
                 colors,
-            );
-            let row_border_color = if is_group_target {
-                colors.border_accent
-            } else {
-                palette.border_color.unwrap_or(colors.bg_panel)
-            };
-            let row_bg_hex = if is_group_target {
-                colors.bg_surface_active
-            } else {
-                palette.bg_color
-            };
+                cx,
+            )
+        } else {
+            render_status_ring(session_id, session.status, colors)
+        };
 
-            let title_color = if session.status == SessionStatus::Stopped {
-                colors.text_muted
-            } else {
-                colors.text_primary
-            };
+        let buddy_note = matching_buddy.and_then(|buddy| buddy.note.as_deref());
+        let subtitle = build_sidebar_row_subtitle(
+            session.status,
+            session.telemetry.context_used_percent,
+            session.telemetry.active_subagents,
+            buddy_note,
+            colors,
+        );
+        let row_rename = active_rename.filter(|state| state.session_id() == Some(session_id));
 
-            let matching_buddy = projected_buddies
-                .get(session_index)
-                .filter(|buddy| buddy.session_id == session_id);
-
-            let leading_indicator = if let Some(buddy) = matching_buddy {
-                let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
-                render_inline_buddy_sprite(
-                    session_id,
-                    session.status,
-                    sprite_source,
-                    row_bg_hex,
-                    active_picker_session_id == Some(session_id),
-                    colors,
-                    cx,
-                )
-            } else {
-                render_status_ring(session_id, session.status, colors)
-            };
-
-            let buddy_note = matching_buddy.and_then(|buddy| buddy.note.as_deref());
-            let subtitle = build_sidebar_row_subtitle(
-                session.status,
-                session.telemetry.context_used_percent,
-                session.telemetry.active_subagents,
-                buddy_note,
+        let title_element: AnyElement = if let Some(rename_state) = row_rename {
+            render_inline_rename_input(
+                format!("sidebar-rename-input-{}", session_id.raw()),
+                rename_state,
                 colors,
-            );
-            let row_rename = active_rename.filter(|state| state.session_id() == Some(session_id));
-
-            let title_element: AnyElement = if let Some(rename_state) = row_rename {
-                render_inline_rename_input(
-                    format!("sidebar-rename-input-{}", session_id.raw()),
-                    rename_state,
-                    colors,
-                    cx,
-                )
-            } else {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(px(SIDEBAR_TITLE_FONT_PX))
-                    .line_height(px(SIDEBAR_TITLE_LINE_HEIGHT_PX))
-                    .text_color(rgb(title_color))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(session.title.clone())
-                    .into_any_element()
-            };
-
-            let title_column = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .child(title_element)
-                .child(render_sidebar_row_subtitle(subtitle, colors));
-
-            let is_dragged_item =
-                active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
-
-            let row = div()
-                .id(SharedString::from(format!(
-                    "sidebar-session-{}",
-                    session_id.raw()
-                )))
-                .relative()
+                cx,
+            )
+        } else {
+            div()
                 .w_full()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_1p5()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .border_2()
-                .border_color(rgb(row_border_color))
-                .bg(rgb(row_bg_hex))
-                .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
-                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        if event.click_count >= DOUBLE_CLICK_COUNT {
-                            shell.start_session_rename(session_id, window, cx);
-                        } else {
-                            shell.handle_sidebar_session_mouse_down(
-                                session_id,
-                                session_index,
-                                f32::from(event.position.y),
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        shell.open_sidebar_context_menu(
-                            SidebarContextMenuTarget::Session(session_id),
-                            event.position,
+                .min_w_0()
+                .text_size(px(SIDEBAR_TITLE_FONT_PX))
+                .line_height(px(SIDEBAR_TITLE_LINE_HEIGHT_PX))
+                .text_color(rgb(title_color))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(session.title.clone())
+                .into_any_element()
+        };
+
+        let title_column = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(title_element)
+            .child(render_sidebar_row_subtitle(subtitle, colors));
+
+        let is_dragged_item =
+            active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
+
+        let row = div()
+            .id(SharedString::from(format!(
+                "sidebar-session-{}",
+                session_id.raw()
+            )))
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .border_2()
+            .border_color(rgb(row_border_color))
+            .bg(rgb(row_bg_hex))
+            .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
+            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= DOUBLE_CLICK_COUNT {
+                        shell.start_session_rename(session_id, window, cx);
+                    } else {
+                        shell.handle_sidebar_session_mouse_down(
+                            session_id,
+                            session_index,
+                            f32::from(event.position.y),
                             window,
                             cx,
                         );
-                    }),
-                )
-                .child(render_item_span_recorder(
-                    display_index,
-                    SidebarSpanKind::SessionRow {
-                        session_id,
-                        session_index,
-                        folder_id: folder_id.clone(),
-                    },
-                    Rc::clone(item_spans),
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(leading_indicator)
-                        .child(title_column),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .when(has_remote_hosts, |el| {
-                            el.child(
-                                div()
-                                    .max_w(px(HOST_BADGE_MAX_WIDTH_PX))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(host_badge_bg))
-                                    .when(is_active, |el| {
-                                        el.border_1().border_color(rgb(colors.border_subtle))
-                                    })
-                                    .text_xs()
-                                    .text_color(rgb(if host_is_remote {
-                                        colors.border_accent
-                                    } else {
-                                        colors.text_secondary
-                                    }))
-                                    .child(host_badge),
-                            )
-                        })
-                        .child(
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    shell.open_sidebar_context_menu(
+                        SidebarContextMenuTarget::Session(session_id),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .child(render_item_span_recorder(
+                display_index,
+                SidebarSpanKind::SessionRow {
+                    session_id,
+                    session_index,
+                    folder_id: folder_id.clone(),
+                },
+                Rc::clone(item_spans),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(leading_indicator)
+                    .child(title_column),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .when(has_remote_hosts, |el| {
+                        el.child(
                             div()
-                                .id(SharedString::from(format!(
-                                    "close-session-{}",
-                                    session_id.raw()
-                                )))
-                                .px_1()
+                                .max_w(px(HOST_BADGE_MAX_WIDTH_PX))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .px_1p5()
+                                .py_0p5()
                                 .rounded_sm()
-                                .text_xs()
-                                .text_color(rgb(colors.text_muted))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgb(colors.bg_surface))
-                                        .text_color(rgb(colors.text_primary))
+                                .bg(rgb(host_badge_bg))
+                                .when(is_active, |el| {
+                                    el.border_1().border_color(rgb(colors.border_subtle))
                                 })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |shell, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        shell.close_session_by_id(session_id, cx);
-                                    }),
-                                )
-                                .child("×"),
-                        ),
-                )
-                .when(is_group_target, |el| {
-                    el.child(
+                                .text_xs()
+                                .text_color(rgb(if host_is_remote {
+                                    colors.border_accent
+                                } else {
+                                    colors.text_secondary
+                                }))
+                                .child(host_badge),
+                        )
+                    })
+                    .child(
                         div()
-                            .absolute()
-                            .right_1p5()
-                            .top_0p5()
-                            .px_1p5()
-                            .py_0p5()
+                            .id(SharedString::from(format!(
+                                "close-session-{}",
+                                session_id.raw()
+                            )))
+                            .px_1()
                             .rounded_sm()
-                            .bg(rgb(colors.accent_primary))
-                            .text_size(px(theme::SIDEBAR_META_FONT_PX))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(accent_foreground))
-                            .child(GROUP_INTO_FOLDER_BADGE_LABEL),
-                    )
-                })
-                .when(show_drop_before, |el| {
-                    el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
-                })
-                .when(show_drop_after, |el| {
-                    el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
-                });
+                            .text_xs()
+                            .text_color(rgb(colors.text_muted))
+                            .hover(|style| {
+                                style
+                                    .bg(rgb(colors.bg_surface))
+                                    .text_color(rgb(colors.text_primary))
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    shell.close_session_by_id(session_id, cx);
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            )
+            .when(is_group_target, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right_1p5()
+                        .top_0p5()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(colors.accent_primary))
+                        .text_size(px(theme::SIDEBAR_META_FONT_PX))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(accent_foreground))
+                        .child(GROUP_INTO_FOLDER_BADGE_LABEL),
+                )
+            })
+            .when(show_drop_before, |el| {
+                el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
+            })
+            .when(show_drop_after, |el| {
+                el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
+            });
 
-            Some(row.into_any_element())
-        };
+        Some(row.into_any_element())
+    };
 
     for group in group_sidebar_display_items(&display_items) {
         match group {
@@ -2527,7 +2528,13 @@ pub(crate) fn render_sidebar_panel(
                                     .text_color(rgb(colors.text_secondary))
                                     .child(chevron),
                             )
-                            .child(div().flex_1().min_w_0().overflow_hidden().child(name_element)),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(name_element),
+                            ),
                     )
                     .child(
                         div()
@@ -3550,14 +3557,8 @@ mod tests {
     #[test]
     fn folder_drag_reorder_requires_five_pixel_threshold_and_suppresses_adjacent_noops()
     -> Result<(), String> {
-        assert_eq!(
-            SessionDragReorderState::begin_folder("", 0, 120.0),
-            None
-        );
-        assert_eq!(
-            SessionDragReorderState::begin_folder("   ", 0, 120.0),
-            None
-        );
+        assert_eq!(SessionDragReorderState::begin_folder("", 0, 120.0), None);
+        assert_eq!(SessionDragReorderState::begin_folder("   ", 0, 120.0), None);
         assert_eq!(
             SessionDragReorderState::begin_folder("folder-1", 0, f32::NAN),
             None
@@ -3810,7 +3811,11 @@ mod tests {
         assert_eq!(collapsed.len(), 2);
         assert!(matches!(
             &collapsed[0],
-            SidebarDisplayItem::FolderHeader { collapsed: true, child_count: 2, .. }
+            SidebarDisplayItem::FolderHeader {
+                collapsed: true,
+                child_count: 2,
+                ..
+            }
         ));
         assert!(matches!(
             &collapsed[1],
@@ -3847,9 +3852,9 @@ mod tests {
             "unread-attention-badge must not use rounded_full()"
         );
 
-        let folder_title_idx = sidebar_prod.find(".child(name.clone())").ok_or_else(|| {
-            owo_mux_core::CoreError::backend("test", "missing folder title node")
-        })?;
+        let folder_title_idx = sidebar_prod
+            .find(".child(name.clone())")
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing folder title node"))?;
         let folder_window = &sidebar_prod[folder_title_idx.saturating_sub(140)..folder_title_idx];
         assert!(
             folder_window.contains(".overflow_hidden()")
@@ -3886,7 +3891,8 @@ mod tests {
         let condensed_window =
             &sliver_prod[condensed_idx..(condensed_idx + 240).min(sliver_prod.len())];
         assert!(
-            condensed_window.contains(".rounded_sm()") || condensed_window.contains(".rounded_md()"),
+            condensed_window.contains(".rounded_sm()")
+                || condensed_window.contains(".rounded_md()"),
             "condensed-unread-attention-badge must use rounded_sm/rounded_md"
         );
         assert!(
@@ -3955,9 +3961,11 @@ mod tests {
             "session title_element must use explicit w_full + min_w_0 + compact 13/17 px line box"
         );
 
-        let title_col_idx = sidebar_prod.find("let title_column = div()").ok_or_else(|| {
-            owo_mux_core::CoreError::backend("test", "missing title_column definition")
-        })?;
+        let title_col_idx = sidebar_prod
+            .find("let title_column = div()")
+            .ok_or_else(|| {
+                owo_mux_core::CoreError::backend("test", "missing title_column definition")
+            })?;
         let title_col_window =
             &sidebar_prod[title_col_idx..(title_col_idx + 220).min(sidebar_prod.len())];
         assert!(
@@ -3965,9 +3973,12 @@ mod tests {
             "title_column must clip horizontal overflow cleanly"
         );
 
-        let folder_header_idx = sidebar_prod.find("let folder_header = div()").ok_or_else(|| {
-            owo_mux_core::CoreError::backend("test", "missing folder_header definition")
-        })?;
+        let folder_header_idx =
+            sidebar_prod
+                .find("let folder_header = div()")
+                .ok_or_else(|| {
+                    owo_mux_core::CoreError::backend("test", "missing folder_header definition")
+                })?;
         let folder_header_window =
             &sidebar_prod[folder_header_idx..(folder_header_idx + 260).min(sidebar_prod.len())];
         assert!(
@@ -4022,7 +4033,10 @@ mod tests {
         let condensed_group_idx = sidebar_prod
             .find(".children(folder_child_tiles)")
             .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing condensed folder_child_tiles mount")
+                owo_mux_core::CoreError::backend(
+                    "test",
+                    "missing condensed folder_child_tiles mount",
+                )
             })?;
         let condensed_group_start = sidebar_prod[..condensed_group_idx]
             .rfind("div()")
@@ -4075,7 +4089,7 @@ mod tests {
 
     #[test]
     fn group_sidebar_display_items_groups_consecutive_folder_children_and_preserves_display_indices()
-    {
+     {
         assert!(group_sidebar_display_items(&[]).is_empty());
 
         let items = vec![

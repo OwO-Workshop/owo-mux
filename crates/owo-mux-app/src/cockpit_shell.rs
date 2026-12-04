@@ -141,8 +141,8 @@ use crate::theme::{
 };
 use crate::wakeup::{WakeupSignal, wakeup_channel};
 use crate::worktree_dispatch::{
-    build_dispatch_spawn_command, discover_git_repo_from_dir, discover_remote_git_repo_from_dir,
-    prepare_worktree_for_host,
+    DispatchSpawnCommand, build_agent_spawn_command, build_dispatch_spawn_command,
+    discover_git_repo_from_dir, discover_remote_git_repo_from_dir, prepare_worktree_for_host,
 };
 use crate::{
     LaunchOptions, ResetLayout, ToggleCommandPalette, ToggleSystemMonitor, ToggleTicketsKanban,
@@ -3855,9 +3855,15 @@ impl CockpitShell {
             spawn_command.args,
             spawn_command.working_directory,
         )?;
-        if let Err(err) = self
-            .runtime
-            .set_session_agent_profile(session_id, Some(effective_plan.agent_profile.clone()))
+        if let Some(canonical_profile_id) = self
+            .tickets
+            .config
+            .agents
+            .resolve_profile(&effective_plan.agent_profile)
+            .map(|profile| profile.id.clone())
+            && let Err(err) = self
+                .runtime
+                .set_session_agent_profile(session_id, Some(canonical_profile_id))
         {
             eprintln!("owo-mux failed to record agent profile for dispatched {session_id}: {err}");
         }
@@ -4402,6 +4408,17 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Assigns a newly spawned Session into `folder_id` and expands that folder, logging any controller error (`RULE-027`).
+    fn attach_spawned_session_to_folder(&mut self, session_id: SessionId, folder_id: &str) {
+        if let Err(err) = self.runtime.set_session_folder(session_id, Some(folder_id)) {
+            eprintln!(
+                "owo-mux failed to assign spawned session {session_id} to folder {folder_id}: {err}"
+            );
+        } else if let Err(err) = self.runtime.set_folder_collapsed(folder_id, false) {
+            eprintln!("owo-mux failed to expand folder {folder_id}: {err}");
+        }
+    }
+
     /// Spawns a new interactive Session on the active/default Host and assigns it directly into `folder_id`.
     pub(crate) fn spawn_new_session_in_folder(
         &mut self,
@@ -4427,19 +4444,14 @@ impl CockpitShell {
             }
         };
         if let Ok(session_id) = result {
-            if let Err(err) = self.runtime.set_session_folder(session_id, Some(folder_id)) {
-                eprintln!(
-                    "owo-mux failed to assign spawned session {session_id} to folder {folder_id}: {err}"
-                );
-            } else if let Err(err) = self.runtime.set_folder_collapsed(folder_id, false) {
-                eprintln!("owo-mux failed to expand folder {folder_id}: {err}");
-            }
+            self.attach_spawned_session_to_folder(session_id, folder_id);
         }
         self.finish_session_spawn(result, window, cx);
     }
 
-    /// Spawns a new coding agent Session from `[agents.<profile_id>]` on the active/default Host,
-    /// optionally assigning it directly into `folder_id`, recording its `agent_profile`, and persisting `sessions.json`.
+    /// Spawns a new coding agent Session from `[agents.<profile_id>]` on the active/default Host
+    /// through the login-shell `PATH`-bootstrapped wrapper, optionally assigning it directly into `folder_id`,
+    /// recording its canonical `agent_profile`, and persisting `sessions.json`.
     pub(crate) fn spawn_new_agent_session(
         &mut self,
         profile_id: &str,
@@ -4452,33 +4464,46 @@ impl CockpitShell {
         {
             return;
         }
-        let Some((program, args)) = resolve_agent_profile_spawn_command(
+        let target_host_id = crate::panels::resolve_default_spawn_host(self.runtime.controller())
+            .unwrap_or_else(|| self.runtime.local_host_id().clone());
+        let Some(target_host) = self
+            .runtime
+            .controller()
+            .hosts()
+            .iter()
+            .find(|host| host.id == target_host_id)
+            .cloned()
+        else {
+            self.last_error = Some(format!("unknown host `{target_host_id}`"));
+            cx.notify();
+            return;
+        };
+        let login_shell = LocalPtySessionBackend::default_login_shell();
+        let Some((canonical_profile_id, spawn_command)) = resolve_agent_profile_spawn_command(
             &self.tickets.config.agents,
             profile_id,
             self.app_settings.dangerously_skip_permissions,
+            None,
+            &target_host,
+            &login_shell,
         ) else {
             self.last_error = Some(format!("unknown agent profile `{profile_id}`"));
             cx.notify();
             return;
         };
-        let canonical_profile_id = self
-            .tickets
-            .config
-            .agents
-            .get(profile_id)
-            .map_or_else(|| profile_id.to_string(), |profile| profile.id.clone());
-        let target_host = crate::panels::resolve_default_spawn_host(self.runtime.controller());
-        let local_host_id = self.runtime.local_host_id().clone();
         let label_number = self.next_session_label_number;
-        let title = if program.is_none() {
+        let title = if spawn_command.program.is_none() {
             format!("{} #{label_number}", default_shell_label())
         } else {
             format!("{canonical_profile_id} #{label_number}")
         };
-        let host_id = target_host.unwrap_or(local_host_id);
-        let result = self
-            .runtime
-            .spawn_session(&host_id, title, program, args, None);
+        let result = self.runtime.spawn_session(
+            &target_host.id,
+            title,
+            spawn_command.program,
+            spawn_command.args,
+            spawn_command.working_directory,
+        );
         if let Ok(session_id) = result {
             if let Err(err) = self
                 .runtime
@@ -4487,17 +4512,7 @@ impl CockpitShell {
                 eprintln!("owo-mux failed to record agent profile for {session_id}: {err}");
             }
             if let Some(target_folder_id) = folder_id {
-                if let Err(err) = self
-                    .runtime
-                    .set_session_folder(session_id, Some(target_folder_id))
-                {
-                    eprintln!(
-                        "owo-mux failed to assign spawned agent {session_id} to folder {target_folder_id}: {err}"
-                    );
-                } else if let Err(err) = self.runtime.set_folder_collapsed(target_folder_id, false)
-                {
-                    eprintln!("owo-mux failed to expand folder {target_folder_id}: {err}");
-                }
+                self.attach_spawned_session_to_folder(session_id, target_folder_id);
             }
         }
         self.finish_session_spawn(result, window, cx);
@@ -6691,11 +6706,19 @@ impl CockpitShell {
 
     /// Cycles the Left Sidebar (`Expanded` / `Condensed`) and Right Drawer (open / collapsed sliver)
     /// across all 4 panel layout states (`Cmd+B`), persisting `sidebar_mode` and syncing drawer side effects.
-    pub(crate) fn cycle_panel_layout_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cycle_panel_layout_panels(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.close_confirm_modal.is_some() {
             return;
         }
-        let currently_open = self.runtime.controller().active_right_drawer_tab().is_some();
+        let currently_open = self
+            .runtime
+            .controller()
+            .active_right_drawer_tab()
+            .is_some();
         let (next_sidebar_mode, next_right_open) =
             cycle_panel_layout(self.sidebar_mode, currently_open);
         let sidebar_ok = if next_sidebar_mode != self.sidebar_mode {
@@ -14215,8 +14238,6 @@ fn attach_unadopted_remote_pane_in_runtime(
     Ok(session_id)
 }
 
-/// Restores persisted local Sessions in order on startup (or queues tmux metadata for adoption),
-/// restores persisted `SidebarMode` and dismissed remote pane markers, and defers fallback local
 /// Borrowed startup configuration inputs passed to `restore_startup_sessions`.
 struct StartupRestoreOptions<'a> {
     /// User `$HOME` directory used to validate and fall back persisted working directories.
@@ -14229,19 +14250,27 @@ struct StartupRestoreOptions<'a> {
     dangerously_skip_permissions: bool,
 }
 
-/// Resolves `(program, args)` for spawning or restoring a configured `[agents.<id>]` profile without shell interpolation (`RULE-024`, `RULE-027`).
+/// Resolves `(canonical_profile_id, DispatchSpawnCommand)` for spawning or restoring a configured `[agents.<id>]`
+/// profile through the shared login-shell `PATH`-bootstrapped wrapper (`RULE-024`, `RULE-027`).
 fn resolve_agent_profile_spawn_command(
     agents: &AgentRegistry,
     profile_id: &str,
     dangerously_skip_permissions: bool,
-) -> Option<(Option<String>, Vec<String>)> {
-    let profile = agents.get(profile_id)?;
-    if profile.id == DEFAULT_AGENT_FALLBACK && profile.command == DEFAULT_AGENT_FALLBACK {
-        return Some((None, Vec::new()));
-    }
+    working_directory: Option<String>,
+    host: &Host,
+    login_shell: &str,
+) -> Option<(String, DispatchSpawnCommand)> {
+    let profile = agents.resolve_profile(profile_id)?;
     let args =
         agents.apply_skip_permissions_flag(&profile.id, Vec::new(), dangerously_skip_permissions);
-    Some((Some(profile.command.clone()), args))
+    let spawn = build_agent_spawn_command(
+        &profile.command,
+        &args,
+        working_directory,
+        host,
+        login_shell,
+    );
+    Some((profile.id.clone(), spawn))
 }
 
 /// Restores persisted local Sessions and queues remote/local-tmux metadata for adoption, deferring fallback
@@ -14328,20 +14357,31 @@ fn restore_startup_sessions(
                 }
             }
 
+            let login_shell = LocalPtySessionBackend::default_login_shell();
+            let local_host = runtime
+                .controller()
+                .hosts()
+                .iter()
+                .find(|host| host.id == local_host_id)
+                .cloned()
+                .unwrap_or_else(|| Host::local(local_host_id.clone(), local_host_id.as_str()));
             let spawn_result = match entry.agent_profile.as_deref().and_then(|profile_id| {
                 resolve_agent_profile_spawn_command(
                     agents,
                     profile_id,
                     dangerously_skip_permissions,
+                    resolved_dir.clone(),
+                    &local_host,
+                    &login_shell,
                 )
             }) {
-                Some((Some(program), args)) => {
+                Some((_, spawn_command)) if spawn_command.program.is_some() => {
                     match runtime.spawn_session(
                         &local_host_id,
                         entry.title.clone(),
-                        Some(program),
-                        args,
-                        resolved_dir.clone(),
+                        spawn_command.program,
+                        spawn_command.args,
+                        spawn_command.working_directory,
                     ) {
                         Ok(session_id) => Ok(session_id),
                         Err(err) => {
@@ -15516,7 +15556,7 @@ fn build_sidebar_context_menu_entries(
     installed_agents: &HashSet<String>,
 ) -> Vec<SidebarContextMenuEntry> {
     let resolved_default_agent = agents
-        .get(default_agent_id)
+        .resolve_profile(default_agent_id)
         .map_or(DEFAULT_AGENT_FALLBACK, |profile| profile.id.as_str());
     match target {
         SidebarContextMenuTarget::PanelBackground => {
@@ -18953,29 +18993,190 @@ command = "mybot"
 skip_permissions_flag = "--yolo"
 "#,
         )?;
-        assert_eq!(
-            resolve_agent_profile_spawn_command(&agents, "claude", false),
-            Some((Some("claude".to_string()), Vec::new()))
+        let local_host = Host::local(HostId::new("local"), "Local");
+        let remote_host = Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox");
+
+        let (claude_id, claude_cmd) = resolve_agent_profile_spawn_command(
+            &agents,
+            "/opt/homebrew/bin/claude",
+            false,
+            Some("/work/repo".into()),
+            &local_host,
+            "/bin/zsh",
+        )
+        .ok_or_else(|| CoreError::backend("test", "expected claude spawn command"))?;
+        assert_eq!(claude_id, "claude");
+        assert_eq!(claude_cmd.program.as_deref(), Some("/bin/zsh"));
+        assert_eq!(claude_cmd.working_directory.as_deref(), Some("/work/repo"));
+        assert!(
+            claude_cmd.args.len() == 3 && claude_cmd.args[0] == "-l" && claude_cmd.args[1] == "-c"
         );
+        assert!(claude_cmd.args[2].contains("/opt/homebrew/bin"));
+        assert!(claude_cmd.args[2].contains("'claude'"));
+        assert!(claude_cmd.args[2].contains("exec '/bin/zsh' -l"));
+
+        let (skip_id, skip_cmd) = resolve_agent_profile_spawn_command(
+            &agents,
+            "mybot",
+            true,
+            None,
+            &remote_host,
+            "/bin/zsh",
+        )
+        .ok_or_else(|| CoreError::backend("test", "expected mybot spawn command"))?;
+        assert_eq!(skip_id, "mybot");
+        assert_eq!(skip_cmd.program.as_deref(), Some("/bin/zsh"));
+        assert!(skip_cmd.args[2].contains("'mybot' '--yolo'"));
+        assert!(skip_cmd.args[2].contains("exec ${SHELL:-/bin/zsh} -l"));
+
+        let (zsh_id, zsh_cmd) = resolve_agent_profile_spawn_command(
+            &agents,
+            "zsh",
+            true,
+            None,
+            &local_host,
+            "/bin/zsh",
+        )
+        .ok_or_else(|| CoreError::backend("test", "expected zsh spawn command"))?;
+        assert_eq!(zsh_id, "zsh");
+        assert_eq!(zsh_cmd.program, None);
+        assert!(zsh_cmd.args.is_empty());
+
         assert_eq!(
-            resolve_agent_profile_spawn_command(&agents, "claude", true),
-            Some((
-                Some("claude".to_string()),
-                vec!["--dangerously-skip-permissions".to_string()]
-            ))
-        );
-        assert_eq!(
-            resolve_agent_profile_spawn_command(&agents, "mybot", true),
-            Some((Some("mybot".to_string()), vec!["--yolo".to_string()]))
-        );
-        assert_eq!(
-            resolve_agent_profile_spawn_command(&agents, "zsh", true),
-            Some((None, Vec::new()))
-        );
-        assert_eq!(
-            resolve_agent_profile_spawn_command(&agents, "nonexistent", false),
+            resolve_agent_profile_spawn_command(
+                &agents,
+                "nonexistent",
+                false,
+                None,
+                &local_host,
+                "/bin/zsh",
+            ),
             None
         );
+
+        let controller = CockpitController::new(local_host);
+        let path_default_entries = build_sidebar_context_menu_entries(
+            &SidebarContextMenuTarget::PanelBackground,
+            &controller,
+            &agents,
+            "/opt/homebrew/bin/claude",
+            &HashSet::new(),
+        );
+        assert!(matches!(
+            &path_default_entries[1],
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::CreateAgent { profile_id, folder_id: None },
+                ..
+            } if label == "New Agent (claude)" && profile_id == "claude"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_startup_sessions_restores_folders_empty_folders_and_agent_profiles_with_fallback()
+    -> Result<(), CoreError> {
+        let local_id = HostId::new("local");
+        let multi = MultiHostSessionBackend::new(
+            local_id.clone(),
+            crate::local_pty::LocalPtySessionBackend::new(),
+        );
+        let size = TerminalSize::new(80, 24, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(local_id.clone(), "Local"),
+            multi,
+            size,
+            GhosttyTerminalBackend::new,
+        );
+        let mut buddies = BuddiesSliverState::new();
+        let mut last_error = None;
+
+        let agents = AgentRegistry::parse_toml(
+            r#"
+[agents.echo_agent]
+command = "true"
+"#,
+        )?;
+        let saved_state = PersistedSessionsState {
+            sessions: vec![
+                PersistedSession {
+                    host_id: local_id.clone(),
+                    title: "echo_agent #1".into(),
+                    working_directory: Some("/tmp".into()),
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    custom_buddy_id: None,
+                    buddy_note: None,
+                    active: true,
+                    tmux_pane_id: None,
+                    folder_id: Some("folder-1".into()),
+                    agent_profile: Some("echo_agent".into()),
+                },
+                PersistedSession {
+                    host_id: local_id.clone(),
+                    title: "removed_profile #2".into(),
+                    working_directory: Some("/tmp".into()),
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    custom_buddy_id: None,
+                    buddy_note: None,
+                    active: false,
+                    tmux_pane_id: None,
+                    folder_id: None,
+                    agent_profile: Some("removed_agent".into()),
+                },
+            ],
+            folders: vec![
+                owo_mux_core::SessionFolder {
+                    id: "folder-1".into(),
+                    name: "Agents".into(),
+                    collapsed: false,
+                },
+                owo_mux_core::SessionFolder {
+                    id: "folder-2".into(),
+                    name: "Empty Folder".into(),
+                    collapsed: true,
+                },
+            ],
+            sidebar_mode: SidebarMode::Expanded,
+            dismissed_remote_panes: BTreeMap::new(),
+        };
+
+        let _restored = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            Some(saved_state),
+            StartupRestoreOptions {
+                home_dir: Some("/tmp"),
+                default_sidebar_mode: SidebarMode::Expanded,
+                agents: &agents,
+                dangerously_skip_permissions: false,
+            },
+            &mut last_error,
+        );
+
+        assert_eq!(last_error, None);
+        assert_eq!(runtime.controller().folders().len(), 2);
+        assert_eq!(runtime.controller().folders()[1].name, "Empty Folder");
+        assert!(runtime.controller().folders()[1].collapsed);
+        let sessions = runtime.controller().sessions();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].title, "echo_agent #1");
+        assert_eq!(sessions[0].folder_id.as_deref(), Some("folder-1"));
+        assert_eq!(sessions[0].agent_profile.as_deref(), Some("echo_agent"));
+        assert_eq!(sessions[1].title, "removed_profile #2");
+        assert_eq!(sessions[1].folder_id, None);
+        assert_eq!(sessions[1].agent_profile.as_deref(), Some("removed_agent"));
+        assert_eq!(
+            runtime.controller().active_session_id(),
+            Some(sessions[0].id)
+        );
+
+        for session_id in sessions.iter().map(|s| s.id).collect::<Vec<_>>() {
+            let _ = runtime.close_session(session_id);
+        }
         Ok(())
     }
 

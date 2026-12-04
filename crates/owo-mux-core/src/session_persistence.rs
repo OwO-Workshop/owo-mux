@@ -38,6 +38,9 @@ pub const MAX_FOLDER_ID_BYTES: usize = 64;
 /// macOS `<sys/fcntl.h>` `O_NOFOLLOW` flag refusing to follow symlinks atomically on `open(2)` (`PROG-051`).
 #[cfg(target_os = "macos")]
 const MACOS_O_NOFOLLOW: i32 = 0x0000_0100;
+/// macOS `<sys/fcntl.h>` `O_NONBLOCK` flag preventing `open(2)` from blocking if a state path is swapped to a FIFO (`PROG-051`).
+#[cfg(target_os = "macos")]
+const MACOS_O_NONBLOCK: i32 = 0x0000_0004;
 /// Owner-only directory permissions (`0o700`) applied when creating new private config/runtime directories on Unix.
 #[cfg(unix)]
 const PRIVATE_DIR_MODE: u32 = 0o700;
@@ -431,7 +434,7 @@ pub fn load_sessions_state(
     open_options.read(true);
     #[cfg(target_os = "macos")]
     {
-        open_options.custom_flags(MACOS_O_NOFOLLOW);
+        open_options.custom_flags(MACOS_O_NOFOLLOW | MACOS_O_NONBLOCK);
     }
     let file = match open_options.open(path) {
         Ok(file) => file,
@@ -443,6 +446,23 @@ pub fn load_sessions_state(
             ));
         }
     };
+    let opened_meta = file
+        .metadata()
+        .map_err(|err| SessionPersistenceError::io(format!("fstat {}", path.display()), &err))?;
+    if !opened_meta.file_type().is_file() {
+        return Err(SessionPersistenceError::io(
+            format!("fstat {}", path.display()),
+            &std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "sessions.json must be a regular file",
+            ),
+        ));
+    }
+    if opened_meta.len() > MAX_SESSIONS_STATE_BYTES as u64 {
+        return Err(SessionPersistenceError::Parse(format!(
+            "sessions.json exceeds maximum {MAX_SESSIONS_STATE_BYTES} bytes"
+        )));
+    }
 
     let read_limit = (MAX_SESSIONS_STATE_BYTES as u64).saturating_add(1);
     let mut bytes = Vec::new();
@@ -519,10 +539,13 @@ pub(crate) fn write_bytes_file_atomic(
         })?;
     ensure_private_parent_dir(parent)?;
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
             return Err((
                 format!("stat {}", path.display()),
-                std::io::Error::new(ErrorKind::InvalidInput, "refusing to overwrite symlink"),
+                std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "refusing to overwrite symlink or non-regular target",
+                ),
             ));
         }
         Ok(_) => {}
@@ -538,10 +561,6 @@ pub(crate) fn write_bytes_file_atomic(
     #[cfg(unix)]
     {
         open_options.mode(SESSIONS_FILE_MODE);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        open_options.custom_flags(MACOS_O_NOFOLLOW);
     }
     let mut file = open_options
         .open(&tmp_path)
