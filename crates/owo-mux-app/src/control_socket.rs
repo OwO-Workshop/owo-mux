@@ -64,7 +64,7 @@ const SOCKET_CLIENT_REQUEST_ID: i64 = 1;
 const MAX_EOL_BYTES: usize = 2;
 /// Environment variable overriding the macOS `screencapture` executable path for deterministic offline tests.
 const SCREENCAPTURE_BIN_ENV: &str = "OWO_MUX_SCREENCAPTURE_BIN";
-/// Canonical macOS system screenshot utility executed client-side so Screen Recording TCC attributes to the calling terminal/agent.
+/// Canonical macOS system screenshot utility used as fallback or when `OWO_MUX_SCREENCAPTURE_BIN` is set.
 const DEFAULT_SCREENCAPTURE_BIN: &str = "/usr/sbin/screencapture";
 /// Relative cache directory under `$HOME` used for default screenshots when `--output` is omitted.
 const DEFAULT_SCREENSHOT_RELATIVE_DIR: &str = "Library/Caches/owo-mux/screenshots";

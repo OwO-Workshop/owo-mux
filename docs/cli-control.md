@@ -33,7 +33,7 @@ allow_orchestrate = false
 OwO Mux separates local CLI automation from untrusted agent MCP sessions on the same `0o600` socket:
 
 - **`owo-mux health`** sends JSON-RPC `"health"`, answered directly from a lock-free `UiHeartbeat` (plus a dedicated 4-slot overflow pool) without touching or blocking on the GPUI main thread (`PROG-013`).
-- **`owo-mux ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 47-command CLI allowlist with full parameter validation before any mutation (`PROG-064`), plus client-side `owo-mux ctl screenshot` backed by `get_state` / `navigate_ui` and macOS `/usr/sbin/screencapture`. On macOS, `control.sock` verifies peer effective UID via `getpeereid()` and inspects connecting peer process ancestry (`LOCAL_PEERPID` + `PROC_PIDTBSDINFO`) against OwO Mux's own PTY / isolated local `tmux` PIDs: external human terminals and `OwO Helper.app` (`3-key Claude`) work out of the box without `--allow-orchestrate`, while `ctl/call` orchestrate-tier mutations (`send_keys`, `read_terminal`, `create_session`, `close_session`, `dispatch_ticket`, `quit`, `update_settings.dangerously_skip_permissions`) originating from inside an active OwO Mux PTY are rejected fail-closed unless `allow_orchestrate = true`.
+- **`owo-mux ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 47-command CLI allowlist with full parameter validation before any mutation (`PROG-064`), including `owo-mux ctl screenshot` backed by in-process macOS Metal `CAMetalLayer` capture (with `OWO_MUX_SCREENCAPTURE_BIN` override / `/usr/sbin/screencapture` fallback). On macOS, `control.sock` verifies peer effective UID via `getpeereid()` and inspects connecting peer process ancestry (`LOCAL_PEERPID` + `PROC_PIDTBSDINFO`) against OwO Mux's own PTY / isolated local `tmux` PIDs: external human terminals and `OwO Helper.app` (`3-key Claude`) work out of the box without `--allow-orchestrate`, while `ctl/call` orchestrate-tier mutations (`send_keys`, `read_terminal`, `create_session`, `close_session`, `dispatch_ticket`, `quit`, `update_settings.dangerously_skip_permissions`) originating from inside an active OwO Mux PTY are rejected fail-closed unless `allow_orchestrate = true`.
 - **`owo-mux mcp`** sends JSON-RPC `"tools/call"`, strictly enforcing `McpPolicy` fail-closed:
   - **Default (`read` + `customize`, 39 tools):** `get_state`, `get_settings`, `update_settings`, `send_toast`, `dismiss_toasts`, `navigate_ui`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `create_palette`, `list_palettes`, `delete_palette`, `create_ambient`, `list_ambients`, `delete_ambient`, `create_buddy_sprite`, `list_buddy_sprites`, `delete_buddy_sprite`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
   - **Opt-in (`orchestrate`, 12 tools — disabled by default):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `capture_screenshot`, `quit`. Enabling requires `[mcp] allow_orchestrate = true` (or `--allow-orchestrate` on both `owo-mux` and `owo-mux mcp`).
@@ -576,16 +576,19 @@ owo-mux ctl screenshot [--window main|settings] [--open] [--output <path>]
 
 Also available via MCP `capture_screenshot` (`CapabilityTier::Orchestrate`, requiring `--allow-orchestrate`).
 
-- Queries the running desktop app over `control.sock` for the target window's macOS `CGWindowID` (`windows.main_window_id` or `windows.settings_window_id`).
-- If `--window settings` is requested while Settings is closed: fails cleanly with `execution_failed` unless `--open` is passed, in which case the CLI opens Settings first and waits briefly for `settings_window_id`.
-- Runs `/usr/sbin/screencapture -l <window_id> -x -o <path>` **client-side** in the calling CLI/MCP process so macOS Screen Recording TCC attributes to the calling terminal/agent rather than breaking across app rebuilds (override binary path via `OWO_MUX_SCREENCAPTURE_BIN` for offline tests).
+- By default (when `OWO_MUX_SCREENCAPTURE_BIN` is unset), renders and captures the target GPUI window in-process via macOS Metal `CAMetalLayer` readback (`backend: "metal"`) — requiring zero macOS Screen Recording TCC permissions, zero window popup/focus steal, and working even when the window is occluded or headless — and writes the RGBA PNG atomically with `0o600` permissions.
+- If `--window settings` is requested while Settings is closed: fails cleanly with `execution_failed` unless `--open` is passed, in which case Settings is opened first before capturing.
+- When `OWO_MUX_SCREENCAPTURE_BIN` is set (for deterministic offline tests) or in-process Metal capture is unavailable, falls back to client-side `/usr/sbin/screencapture -l <window_id> -x -o <path>`.
 - Defaults `--output` to `~/Library/Caches/owo-mux/screenshots/owo-mux-<window>-<epoch_ms>.png` (`0o700` directory).
-- Validates exit status, non-empty output, and the 8-byte PNG signature (`\x89PNG\r\n\x1a\n`), returning an actionable Screen Recording permission hint (*System Settings -> Privacy & Security -> Screen & System Audio Recording*) on TCC denial:
+- Returns verified PNG metadata (plus `width`, `height`, and `backend: "metal"` for in-process Metal captures):
 
 ```json
 {
+  "backend": "metal",
   "bytes": 184320,
+  "height": 1800,
   "path": "~/Library/Caches/owo-mux/screenshots/owo-mux-main-1764734000000.png",
+  "width": 2880,
   "window": "main",
   "window_id": 4242
 }

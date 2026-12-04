@@ -659,29 +659,27 @@ mod macos_ffi {
         let next_hook_fn: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
             hooked_next_drawable;
         let next_hook_imp = next_hook_fn as *const c_void;
-        // SAFETY: Reading the existing IMP and publishing it before `method_setImplementation` ensures concurrent callers always observe a valid original IMP.
+        let wait_hook_fn: unsafe extern "C" fn(*mut c_void, *const c_void) =
+            hooked_wait_until_scheduled;
+        let wait_hook_imp = wait_hook_fn as *const c_void;
+
+        // SAFETY: Reading both existing IMPs before mutating either method ensures all checks pass before any side effect (`PROG-064`) and concurrent callers always observe a valid original IMP.
         unsafe {
             let orig_next = method_getImplementation(next_drawable_method);
             if orig_next.is_null() {
                 return Err("CAMetalLayer.nextDrawable IMP is null".into());
             }
+            let orig_wait = method_getImplementation(wait_scheduled_method);
+            if orig_wait.is_null() {
+                return Err("MTLCommandBuffer.waitUntilScheduled IMP is null".into());
+            }
+
             if orig_next != next_hook_imp {
                 ORIG_NEXT_DRAWABLE.store(orig_next.cast_mut(), Ordering::Release);
                 let prev = method_setImplementation(next_drawable_method, next_hook_imp);
                 if !prev.is_null() && prev != next_hook_imp && prev != orig_next {
                     ORIG_NEXT_DRAWABLE.store(prev.cast_mut(), Ordering::Release);
                 }
-            }
-        }
-
-        let wait_hook_fn: unsafe extern "C" fn(*mut c_void, *const c_void) =
-            hooked_wait_until_scheduled;
-        let wait_hook_imp = wait_hook_fn as *const c_void;
-        // SAFETY: Reading the existing IMP and publishing it before `method_setImplementation` ensures concurrent callers always observe a valid original IMP.
-        unsafe {
-            let orig_wait = method_getImplementation(wait_scheduled_method);
-            if orig_wait.is_null() {
-                return Err("MTLCommandBuffer.waitUntilScheduled IMP is null".into());
             }
             if orig_wait != wait_hook_imp {
                 ORIG_WAIT_UNTIL_SCHEDULED.store(orig_wait.cast_mut(), Ordering::Release);
