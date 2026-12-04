@@ -41,7 +41,7 @@ const SETTINGS_THEME_SWATCH_HEIGHT_PX: f32 = 28.0;
 const SETTINGS_THEME_SWATCH_SIDEBAR_PX: f32 = 14.0;
 /// Diameter in logical pixels of the miniature status dots inside each Theme preset preview swatch (6 px keeps 3 dots legible inside a 28 px tall swatch).
 const SETTINGS_THEME_SWATCH_DOT_PX: f32 = 6.0;
-/// Diameter in logical pixels of each circular Needs-Attention color swatch button in Settings (18 px is easy to click while keeping all swatches on one compact row).
+/// Size in logical pixels of each rounded-square Needs-Attention color swatch button in Settings (18 px is easy to click while keeping all swatches on one compact row).
 const SETTINGS_ATTENTION_SWATCH_PX: f32 = 18.0;
 
 /// Curated Needs-Attention border highlight swatch offered inside the Settings window (`RULE-027`).
@@ -98,13 +98,13 @@ pub const ATTENTION_COLOR_SWATCHES: [AttentionColorSwatch; 8] = [
         color: Some(0x18181B),
     },
 ];
-/// Width in logical pixels of the pill toggle switch track (38 px matches standard macOS compact switch width).
+/// Width in logical pixels of the rounded toggle switch track (38 px matches standard macOS compact switch width).
 const SETTINGS_TOGGLE_TRACK_WIDTH_PX: f32 = 38.0;
-/// Height in logical pixels of the pill toggle switch track (20 px aligns vertically with single-line `text_sm` row titles).
+/// Height in logical pixels of the rounded toggle switch track (20 px aligns vertically with single-line `text_sm` row titles).
 const SETTINGS_TOGGLE_TRACK_HEIGHT_PX: f32 = 20.0;
-/// Diameter in logical pixels of the circular knob inside the pill toggle switch (14 px leaves a 3 px inset inside the 20 px track).
+/// Diameter in logical pixels of the circular knob inside the toggle switch (14 px leaves a 3 px inset inside the 20 px track).
 const SETTINGS_TOGGLE_KNOB_PX: f32 = 14.0;
-/// Width in logical pixels of the terminal font-size readout pill inside the Settings `INTERFACE` row (`46 px` holds `28 px` cleanly without layout jitter).
+/// Width in logical pixels of the terminal font-size readout box inside the Settings `INTERFACE` row (`46 px` holds `28 px` cleanly without layout jitter).
 const SETTINGS_FONT_SIZE_READOUT_WIDTH_PX: f32 = 46.0;
 /// Width and height in logical pixels of the compact `-` / `+` font-size stepper buttons.
 const SETTINGS_STEPPER_BUTTON_SIZE_PX: f32 = 22.0;
@@ -114,9 +114,9 @@ const SETTINGS_ANIMATION_INTERVAL: Duration = Duration::from_millis(TYPING_FRAME
 const MAX_HOST_FORM_FIELD_CHARS: usize = 256;
 /// Maximum character count accepted in an inline `#RRGGBB` toast color hex input (`#` + 6 hex digits = 7 chars).
 const MAX_TOAST_HEX_INPUT_CHARS: usize = 7;
-/// Diameter in logical pixels of each circular toast accent color swatch in Settings.
+/// Size in logical pixels of each rounded-square toast accent color swatch in Settings.
 const SETTINGS_TOAST_SWATCH_PX: f32 = 16.0;
-/// Logical width in pixels of the inline `#RRGGBB` hex input pill per toast category.
+/// Logical width in pixels of the inline `#RRGGBB` hex input box per toast category.
 const SETTINGS_TOAST_HEX_INPUT_WIDTH_PX: f32 = 84.0;
 /// Logical height in pixels of the inline visual Ambient preview banner inside Settings' `AMBIENT BAR` card.
 pub const SETTINGS_AMBIENT_PREVIEW_HEIGHT_PX: f32 = 42.0;
@@ -1420,7 +1420,7 @@ impl SettingsWindow {
                                     div()
                                         .px_2()
                                         .py_0p5()
-                                        .rounded_full()
+                                        .rounded_sm()
                                         .bg(rgb(colors.bg_window))
                                         .border_1()
                                         .border_color(rgb(colors.border_accent))
@@ -1722,7 +1722,7 @@ impl SettingsWindow {
                         swatch.slug
                     )))
                     .p_0p5()
-                    .rounded_full()
+                    .rounded_md()
                     .cursor_pointer()
                     .border_2()
                     .border_color(if is_selected {
@@ -1746,7 +1746,7 @@ impl SettingsWindow {
                     .child(
                         div()
                             .size(px(SETTINGS_ATTENTION_SWATCH_PX))
-                            .rounded_full()
+                            .rounded_sm()
                             .bg(rgb(fill_color))
                             .border_1()
                             .border_color(rgb(colors.border_subtle))
@@ -2756,7 +2756,7 @@ impl SettingsWindow {
                             swatch.slug
                         )))
                         .p_0p5()
-                        .rounded_full()
+                        .rounded_md()
                         .cursor_pointer()
                         .border_2()
                         .border_color(if is_selected {
@@ -2782,7 +2782,7 @@ impl SettingsWindow {
                         .child(
                             div()
                                 .size(px(SETTINGS_TOAST_SWATCH_PX))
-                                .rounded_full()
+                                .rounded_sm()
                                 .bg(rgb(fill_color))
                                 .border_1()
                                 .border_color(rgb(colors.border_subtle)),
@@ -4042,7 +4042,7 @@ fn render_dismiss_mode_pill(
         .child(label)
 }
 
-/// Renders a shared 38×20 pill toggle switch control inside Settings rows (`RULE-027`).
+/// Renders a shared 38×20 rounded toggle switch control with circular thumb inside Settings rows (`RULE-027`).
 fn render_toggle_switch(
     id: &'static str,
     enabled: bool,
@@ -4057,7 +4057,7 @@ fn render_toggle_switch(
         .w(px(SETTINGS_TOGGLE_TRACK_WIDTH_PX))
         .h(px(SETTINGS_TOGGLE_TRACK_HEIGHT_PX))
         .px_0p5()
-        .rounded_full()
+        .rounded_md()
         .cursor_pointer()
         .border_1()
         .border_color(if enabled {

@@ -12,14 +12,14 @@ use owo_mux_core::{
     AgentRegistry, BUILTIN_AGENT_IDS, CockpitController, ContextUsageLevel, DispatchPlan,
     DispatchRequest, GroupedTicket, GroupedTickets, HostId, HostKind, KanbanBoardColumns,
     KanbanTicket, NEEDS_INFO_LABEL, NEEDS_TRIAGE_LABEL, READY_FOR_AGENT_LABEL,
-    READY_FOR_HUMAN_LABEL, RelativeSyncAgeBucket, RepoSlug, RunbookProgressPopoverView,
-    RunbookStepProgress, RunbookStepStatus, Session, SessionId, SessionStatus,
-    TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter, TicketId, TicketRecord,
-    TicketSource, TicketStageTone, TicketSyncPhase, TicketsConfig, TicketsStatusBarInput,
-    TicketsStatusTone, group_tickets, is_safe_openable_url, merge_watched_repos,
-    parse_runbook_step_label, plan_worktree_dispatch_with_registry, project_kanban_columns,
-    project_runbook_progress_popover, project_ticket_status_bar, project_tickets_status_bar,
-    relative_sync_age_bucket, resolve_default_agent,
+    READY_FOR_HUMAN_LABEL, RelativeSyncAgeBucket, RepoSlug, RunbookPopoverStep,
+    RunbookProgressPopoverView, RunbookStepProgress, RunbookStepStatus, Session, SessionId,
+    SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter, TicketId,
+    TicketRecord, TicketSource, TicketStageTone, TicketSyncPhase, TicketsConfig,
+    TicketsStatusBarInput, TicketsStatusTone, group_tickets, is_safe_openable_url,
+    merge_watched_repos, parse_runbook_step_label, plan_worktree_dispatch_with_registry,
+    project_kanban_columns, project_runbook_progress_popover, project_ticket_status_bar,
+    project_tickets_status_bar, relative_sync_age_bucket, resolve_default_agent,
 };
 
 use crate::cockpit_shell::CockpitShell;
@@ -210,7 +210,7 @@ const RUNBOOK_POPOVER_MAX_HEIGHT_PX: f32 = 360.0;
 /// Minimum logical pixel margin keeping the runbook step-progress popover inside the viewport edges (`PROG-051`).
 const RUNBOOK_POPOVER_EDGE_MARGIN_PX: f32 = 12.0;
 
-/// Vertical offset in logical pixels placing the runbook step-progress popover cleanly beneath the clicked pill (`PROG-051`).
+/// Vertical offset in logical pixels placing the runbook step-progress popover cleanly beneath the clicked subtext (`PROG-051`).
 const RUNBOOK_POPOVER_VERTICAL_OFFSET_PX: f32 = 14.0;
 
 /// Maximum viewport-height ratio used to cap the zoom anchor top inset on very short windows (`PROG-051`).
@@ -814,7 +814,7 @@ fn compute_runbook_popover_anchor(
     }
 }
 
-/// Transient UI state for the clickable runbook step-progress popover anchored near the clicked pill.
+/// Transient UI state for the clickable runbook step-progress popover anchored near the clicked subtext.
 ///
 /// Stores the pre-projected `RunbookProgressPopoverView` so 120 Hz renders never re-parse Ticket markdown
 /// bodies and background syncs that remove `runbook:*` labels prune the popover immediately.
@@ -996,7 +996,7 @@ pub(crate) struct TicketsPanelState {
     pub dispatch_notice: Option<String>,
     /// Open Enter-to-go Dispatch confirmation launcher, opened via Command Palette or MCP/CLI.
     pub dispatch_launcher: Option<DispatchLauncherState>,
-    /// Open clickable runbook step-progress popover, present only while a `runbook:*` pill is toggled open.
+    /// Open clickable runbook step-progress popover, present only while a `runbook:*` subtext entry is toggled open.
     pub runbook_popover: Option<RunbookPopoverState>,
     /// Wrapping generation counter incremented on launch/cancel so cancelled worktree tasks are ignored on completion.
     pub dispatch_generation: u64,
@@ -1269,7 +1269,7 @@ impl TicketsPanelState {
         }
     }
 
-    /// Rebuilds the cached Frontier / Active / Blocked sections, per-Ticket runbook pill cache,
+    /// Rebuilds the cached Frontier / Active / Blocked sections, per-Ticket runbook step cache,
     /// and live runbook popover state so 120 Hz renders stay allocation-free.
     pub(crate) fn rebuild_grouped(&mut self, controller: &CockpitController) {
         let linked = controller.linked_sessions_by_ticket();
@@ -1291,24 +1291,14 @@ impl TicketsPanelState {
         self.records_generation = self.records_generation.wrapping_add(1);
     }
 
-    /// Returns the cached 4-column Kanban projection alongside read-only borrows of the runbook pill cache
-    /// and open popover Ticket id so callers avoid cloning while holding the projection borrow.
+    /// Returns the cached 4-column Kanban projection alongside a read-only borrow of the runbook step cache
+    /// so callers avoid cloning while holding the projection borrow.
     fn kanban_columns_with_runbook_state(
         &mut self,
         controller: &CockpitController,
-    ) -> (
-        &KanbanBoardColumns,
-        &HashMap<TicketId, RunbookStepProgress>,
-        Option<&TicketId>,
-    ) {
+    ) -> (&KanbanBoardColumns, &HashMap<TicketId, RunbookStepProgress>) {
         let _ = self.kanban_columns(controller);
-        (
-            &self.cached_kanban,
-            &self.cached_runbook_steps,
-            self.runbook_popover
-                .as_ref()
-                .map(|popover| &popover.ticket_id),
-        )
+        (&self.cached_kanban, &self.cached_runbook_steps)
     }
 
     /// Returns the cached 4-column Kanban projection, rebuilding only when Tickets, scope, links, or a linked Session's live status changed.
@@ -1419,7 +1409,6 @@ pub(crate) fn render_tickets_tab_content(
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let grouped = &state.cached_grouped;
-    let active_runbook_ticket_id = state.active_runbook_popover_ticket_id();
     let watched_repos = state.watched_repos();
     let effective_filter = state.effective_filter();
     let show_repo_badge = effective_filter != TicketFilter::CurrentRepo && watched_repos.len() > 1;
@@ -1508,7 +1497,6 @@ pub(crate) fn render_tickets_tab_content(
                     show_repo_badge,
                     kind: SectionKind::Frontier,
                     cached_runbook_steps: &state.cached_runbook_steps,
-                    active_runbook_ticket_id,
                     colors,
                 },
                 &grouped.frontier,
@@ -1522,7 +1510,6 @@ pub(crate) fn render_tickets_tab_content(
                     show_repo_badge,
                     kind: SectionKind::Active,
                     cached_runbook_steps: &state.cached_runbook_steps,
-                    active_runbook_ticket_id,
                     colors,
                 },
                 &grouped.active,
@@ -1536,7 +1523,6 @@ pub(crate) fn render_tickets_tab_content(
                     show_repo_badge,
                     kind: SectionKind::Blocked,
                     cached_runbook_steps: &state.cached_runbook_steps,
-                    active_runbook_ticket_id,
                     colors,
                 },
                 &grouped.blocked,
@@ -1568,7 +1554,8 @@ pub(crate) fn render_tickets_tab_content(
                         .id("tickets-header-repo-title")
                         .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
@@ -1597,7 +1584,7 @@ pub(crate) fn render_tickets_tab_content(
                                         .border_color(rgb(colors.border_accent))
                                 })
                                 .tooltip(simple_tooltip_builder(
-                                    "Open Tickets Kanban Board (⌘⇧K)",
+                                    "Open Tickets Kanban Board (⌘B)",
                                     colors,
                                 ))
                                 .text_xs()
@@ -1717,7 +1704,8 @@ fn render_tickets_sync_status_parts(
                 .min_w_0()
                 .text_xs()
                 .text_color(rgb(text_color))
-                .truncate()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .child(status.label),
         )
         .into_any_element();
@@ -1917,16 +1905,224 @@ struct SectionDisplay<'a> {
     kind: SectionKind,
     /// Pre-parsed `RunbookStepProgress` cache keyed by `TicketId`.
     cached_runbook_steps: &'a HashMap<TicketId, RunbookStepProgress>,
-    /// Currently open runbook step-progress popover Ticket id, if any, for active pill styling.
-    active_runbook_ticket_id: Option<&'a TicketId>,
     /// Active theme palette for borders, surfaces, and text.
     colors: ThemeColors,
 }
 
-/// Renders the shared opt-in clickable runbook step pill (`Step 3/13 · Implement` or `Step N · <name>`)
-/// across Drawer rows, Kanban tiles, and the Ticket Detail modal (`RULE-027`).
-fn render_runbook_step_pill(
-    id_prefix: &'static str,
+/// Visual tone for one unboxed inline subtext segment on Ticket Drawer rows and Kanban cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketSubtextTone {
+    /// Highlighted accent color for runbook step and deploy subtext (`Step 3/13 · Implement`, `Deploy`).
+    Accent,
+    /// Healthy emerald color for `ready` status subtext.
+    Ready,
+    /// Attention amber color for human-triage and blocker subtext (`ready-for-human`, `2 blocked`).
+    Attention,
+    /// Secondary neutral color for sub-issue counters.
+    Secondary,
+    /// Muted neutral color for issue numbers, repository names, and parent references.
+    Muted,
+}
+
+/// One inline dot-separated metadata segment rendered as clean unboxed subtext on Ticket rows and Kanban cards (`RULE-027`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TicketSubtextSegment {
+    /// Compact display copy for this segment.
+    text: String,
+    /// Theme foreground tone applied without borders or pill backgrounds.
+    tone: TicketSubtextTone,
+    /// Applies medium/semibold weight when emphasizing issue numbers or active runbook steps.
+    emphasized: bool,
+}
+
+/// Action routed when clicking a Ticket Drawer row, Kanban card, or its inline runbook/deploy subtext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketCardClickTarget {
+    /// Opens the Ticket Detail zoom modal showing full runbook steps, status, blockers, labels, and description.
+    OpenDetailModal,
+}
+
+/// Resolves the click routing target for Ticket cards and their inline subtext across surfaces (`RULE-024`).
+const fn ticket_card_click_target(surface: TicketUiSurface) -> TicketCardClickTarget {
+    match surface {
+        TicketUiSurface::DrawerRow
+        | TicketUiSurface::KanbanTile
+        | TicketUiSurface::DetailModalFooter => TicketCardClickTarget::OpenDetailModal,
+    }
+}
+
+/// Formats a non-runbook GitHub deploy label (`"deploy"`, `"deploy:prod"`, `"deploy-staging"`) into concise subtext.
+fn format_deploy_status_label(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    if trimmed.eq_ignore_ascii_case("deploy") {
+        return Some("Deploy".to_string());
+    }
+    let prefix_len = "deploy".len();
+    if trimmed.len() <= prefix_len
+        || !trimmed
+            .as_bytes()
+            .get(..prefix_len)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"deploy"))
+    {
+        return None;
+    }
+    let remainder = &trimmed[prefix_len..];
+    let suffix = remainder
+        .strip_prefix(':')
+        .or_else(|| remainder.strip_prefix('-'))?
+        .trim();
+    if suffix.is_empty() {
+        None
+    } else {
+        Some(format!("Deploy: {suffix}"))
+    }
+}
+
+/// Builds the unboxed inline header metadata segments (`#219 · repo · 2/5 sub · ↳ #200`) shared by Drawer rows and Kanban cards (`RULE-027`).
+fn build_ticket_header_meta_segments(
+    record: &TicketRecord,
+    show_repo_badge: bool,
+) -> Vec<TicketSubtextSegment> {
+    let mut segments = Vec::with_capacity(4);
+    segments.push(TicketSubtextSegment {
+        text: format!("#{}", record.number),
+        tone: TicketSubtextTone::Muted,
+        emphasized: true,
+    });
+    if show_repo_badge {
+        segments.push(TicketSubtextSegment {
+            text: record.repository.name().to_string(),
+            tone: TicketSubtextTone::Muted,
+            emphasized: false,
+        });
+    }
+    if record.sub_issue_total > 0 {
+        segments.push(TicketSubtextSegment {
+            text: format!(
+                "{}/{} sub",
+                record.sub_issue_completed, record.sub_issue_total
+            ),
+            tone: TicketSubtextTone::Secondary,
+            emphasized: false,
+        });
+    }
+    if let Some(parent) = record.parent_number {
+        segments.push(TicketSubtextSegment {
+            text: format!("↳ #{parent}"),
+            tone: TicketSubtextTone::Muted,
+            emphasized: false,
+        });
+    }
+    segments
+}
+
+/// Builds the unboxed clickable subtext segments (`Step 3/13 · Implement · Deploy · ready · 2 blocked`)
+/// shared by Drawer rows and Kanban cards without capsule pills or boxed chips (`RULE-024`, `RULE-027`).
+fn build_ticket_subtext_segments(
+    record: &TicketRecord,
+    runbook_step: Option<&RunbookStepProgress>,
+    is_ready_for_agent: bool,
+    triage_label: Option<&'static str>,
+    blocked_count: u32,
+) -> Vec<TicketSubtextSegment> {
+    let mut segments = Vec::new();
+    let runbook_mentions_deploy =
+        runbook_step.is_some_and(|step| step.step_name.eq_ignore_ascii_case("deploy"));
+
+    if let Some(runbook) = runbook_step {
+        segments.push(TicketSubtextSegment {
+            text: runbook.pill_label(),
+            tone: TicketSubtextTone::Accent,
+            emphasized: true,
+        });
+    }
+
+    for label in &record.labels {
+        if parse_runbook_step_label(label).is_some() {
+            continue;
+        }
+        if let Some(deploy_text) = format_deploy_status_label(label) {
+            if runbook_mentions_deploy && deploy_text.eq_ignore_ascii_case("deploy") {
+                continue;
+            }
+            if !segments
+                .iter()
+                .any(|existing| existing.text.eq_ignore_ascii_case(&deploy_text))
+            {
+                segments.push(TicketSubtextSegment {
+                    text: deploy_text,
+                    tone: TicketSubtextTone::Accent,
+                    emphasized: false,
+                });
+            }
+        }
+    }
+
+    if is_ready_for_agent {
+        segments.push(TicketSubtextSegment {
+            text: "ready".to_string(),
+            tone: TicketSubtextTone::Ready,
+            emphasized: false,
+        });
+    }
+
+    if let Some(triage) = triage_label {
+        segments.push(TicketSubtextSegment {
+            text: triage.to_string(),
+            tone: TicketSubtextTone::Attention,
+            emphasized: false,
+        });
+    }
+
+    if blocked_count > 0 {
+        segments.push(TicketSubtextSegment {
+            text: format!("{blocked_count} blocked"),
+            tone: TicketSubtextTone::Attention,
+            emphasized: false,
+        });
+    }
+
+    segments
+}
+
+/// Maps `TicketSubtextTone` to its themed foreground RGB color.
+const fn ticket_subtext_tone_color(tone: TicketSubtextTone, colors: ThemeColors) -> u32 {
+    match tone {
+        TicketSubtextTone::Accent => colors.border_accent,
+        TicketSubtextTone::Ready => colors.status_running,
+        TicketSubtextTone::Attention => colors.status_attention,
+        TicketSubtextTone::Secondary => colors.text_secondary,
+        TicketSubtextTone::Muted => colors.text_muted,
+    }
+}
+
+/// Renders an unboxed dot-separated (`·`) inline subtext row shared across Ticket Drawer rows and Kanban cards (`RULE-027`).
+fn render_ticket_subtext_row(segments: &[TicketSubtextSegment], colors: ThemeColors) -> Div {
+    let mut row = div().flex().items_center().flex_wrap().gap_1();
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(colors.text_muted))
+                    .child("·"),
+            );
+        }
+        let color = ticket_subtext_tone_color(segment.tone, colors);
+        row = row.child(
+            div()
+                .min_w_0()
+                .text_xs()
+                .when(segment.emphasized, |el| el.font_weight(FontWeight::MEDIUM))
+                .text_color(rgb(color))
+                .child(segment.text.clone()),
+        );
+    }
+    row
+}
+
+/// Renders clean unboxed clickable runbook progress subtext inside the Ticket Detail status bar (`RULE-027`).
+fn render_detail_runbook_subtext(
     ticket_id: &TicketId,
     runbook: &RunbookStepProgress,
     is_active: bool,
@@ -1934,34 +2130,29 @@ fn render_runbook_step_pill(
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let pill_label = runbook.pill_label();
+    let label = runbook.pill_label();
 
     div()
         .id(SharedString::from(format!(
-            "{id_prefix}-{}",
+            "detail-runbook-subtext-{}",
             ticket_id.as_str()
         )))
         .min_w_0()
         .max_w_full()
-        .truncate()
-        .px_1p5()
-        .py_0p5()
-        .rounded_full()
-        .border_1()
-        .border_color(rgb(colors.border_accent))
-        .bg(if is_active {
-            rgb(colors.bg_surface_active)
-        } else {
-            rgb(colors.bg_panel)
-        })
+        .overflow_hidden()
+        .whitespace_nowrap()
         .text_xs()
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(if is_active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
         .text_color(rgb(colors.border_accent))
-        .when(interactive, |pill| {
+        .when(interactive, |el| {
             let click_ticket_id = ticket_id.clone();
-            let tooltip_copy = format!("{} — click for step progress", runbook.raw_label);
-            pill.cursor_pointer()
-                .hover(|style| style.bg(rgb(colors.bg_surface_active)))
+            let tooltip_copy = format!("{} — click for quick step popover", runbook.raw_label);
+            el.cursor_pointer()
+                .hover(|style| style.text_color(rgb(colors.text_primary)))
                 .tooltip(simple_tooltip_builder(tooltip_copy, colors))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1977,7 +2168,97 @@ fn render_runbook_step_pill(
                     }),
                 )
         })
-        .child(pill_label)
+        .child(label)
+}
+
+/// Appends ordered runbook checklist rows (`✓`, `● current`, `○`, `– n/a`) into `container` for both Ticket Detail and the quick step popover (`RULE-027`).
+fn append_runbook_step_rows<E: ParentElement>(
+    mut container: E,
+    steps: &[RunbookPopoverStep],
+    colors: ThemeColors,
+) -> E {
+    for step in steps {
+        let (icon, icon_color, text_color) = match step.status {
+            RunbookStepStatus::Completed => ("✓", colors.status_running, colors.text_secondary),
+            RunbookStepStatus::Current => ("●", colors.border_accent, colors.text_primary),
+            RunbookStepStatus::Remaining => ("○", colors.text_muted, colors.text_muted),
+            RunbookStepStatus::Skipped => ("–", colors.text_muted, colors.text_muted),
+        };
+        let is_current = step.status == RunbookStepStatus::Current;
+        let is_skipped = step.status == RunbookStepStatus::Skipped;
+
+        container = container.child(
+            div()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .when(is_current, |row| {
+                    row.bg(rgb(colors.bg_surface_active))
+                        .border_1()
+                        .border_color(rgb(colors.border_accent))
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(icon_color))
+                                .child(icon),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(rgb(colors.text_muted))
+                                .child(format!("{:02}", step.step_number)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .when(is_current, |el| el.font_weight(FontWeight::SEMIBOLD))
+                                .text_color(rgb(text_color))
+                                .child(step.label.clone()),
+                        ),
+                )
+                .when(is_current, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(rgb(colors.bg_panel))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.border_accent))
+                            .child("current"),
+                    )
+                })
+                .when(is_skipped, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(colors.text_muted))
+                            .child("n/a"),
+                    )
+                }),
+        );
+    }
+    container
 }
 
 /// Renders a titled Tickets Panel section (`Frontier`, `Active`, or `Blocked`) or a muted `None` placeholder.
@@ -1993,7 +2274,6 @@ fn render_section(
         show_repo_badge,
         kind,
         cached_runbook_steps,
-        active_runbook_ticket_id,
         colors,
     } = display;
     let mut section = div().flex().flex_col().gap_1p5().child(
@@ -2042,7 +2322,6 @@ fn render_section(
             show_repo_badge,
             kind,
             cached_runbook_steps.get(&ticket.record.id),
-            active_runbook_ticket_id,
             colors,
             cx,
         ));
@@ -2051,15 +2330,13 @@ fn render_section(
     section
 }
 
-/// Renders one Ticket row with issue number, badges, optional clickable runbook step pill, title, click-to-open Ticket Detail modal, and linked-Session `Focus` button.
-#[allow(clippy::too_many_arguments)]
+/// Renders one Ticket row with unboxed inline metadata, title, clickable runbook/deploy/status subtext opening Ticket Detail, and linked-Session `Focus` button.
 fn render_ticket_row(
     ticket: &GroupedTicket,
     controller: &CockpitController,
     show_repo_badge: bool,
     kind: SectionKind,
     runbook_step: Option<&RunbookStepProgress>,
-    active_runbook_ticket_id: Option<&TicketId>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -2069,87 +2346,24 @@ fn render_ticket_row(
         .linked_session_id
         .and_then(|session_id| controller.session(session_id));
 
-    let mut meta_row = div().flex().items_center().flex_wrap().gap_1().child(
-        div()
-            .text_xs()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(rgb(colors.text_muted))
-            .child(format!("#{}", record.number)),
+    let header_segments = build_ticket_header_meta_segments(record, show_repo_badge);
+    let subtext_segments = build_ticket_subtext_segments(
+        record,
+        runbook_step,
+        record.is_ready_for_agent() && kind == SectionKind::Frontier,
+        linked_session
+            .is_none()
+            .then(|| human_triage_badge_label(record))
+            .flatten(),
+        if kind == SectionKind::Blocked {
+            ticket.active_blocker_count
+        } else {
+            0
+        },
     );
 
-    if show_repo_badge {
-        meta_row = meta_row.child(
-            div()
-                .px_1()
-                .rounded_sm()
-                .bg(rgb(colors.bg_panel))
-                .text_xs()
-                .text_color(rgb(colors.text_muted))
-                .child(record.repository.name().to_string()),
-        );
-    }
-
-    if record.is_ready_for_agent() && kind == SectionKind::Frontier {
-        meta_row = meta_row.child(
-            div()
-                .px_1()
-                .rounded_sm()
-                .bg(rgb(colors.bg_surface_active))
-                .text_xs()
-                .text_color(rgb(colors.status_running))
-                .child("ready"),
-        );
-    }
-
-    if record.sub_issue_total > 0 {
-        meta_row = meta_row.child(
-            div()
-                .px_1()
-                .rounded_sm()
-                .bg(rgb(colors.bg_panel))
-                .text_xs()
-                .text_color(rgb(colors.text_secondary))
-                .child(format!(
-                    "{}/{} sub",
-                    record.sub_issue_completed, record.sub_issue_total
-                )),
-        );
-    }
-
-    if let Some(parent) = record.parent_number {
-        meta_row = meta_row.child(
-            div()
-                .text_xs()
-                .text_color(rgb(colors.text_muted))
-                .child(format!("↳ #{parent}")),
-        );
-    }
-
-    if kind == SectionKind::Blocked {
-        meta_row = meta_row.child(
-            div()
-                .px_1()
-                .rounded_sm()
-                .bg(rgb(colors.bg_panel))
-                .text_xs()
-                .text_color(rgb(colors.status_attention))
-                .child(format!("{} blocked", ticket.active_blocker_count)),
-        );
-    }
-
-    if let Some(runbook) = runbook_step {
-        meta_row = meta_row.child(render_runbook_step_pill(
-            "drawer-runbook-pill",
-            &record.id,
-            runbook,
-            active_runbook_ticket_id == Some(&record.id),
-            true,
-            colors,
-            cx,
-        ));
-    }
-
     let detail_record = record.clone();
+    let click_target = ticket_card_click_target(TicketUiSurface::DrawerRow);
     let mut row = div()
         .id(SharedString::from(format!(
             "ticket-row-{}",
@@ -2170,19 +2384,27 @@ fn render_ticket_row(
             MouseButton::Left,
             cx.listener(move |shell, _, window, cx| {
                 cx.stop_propagation();
-                shell.open_ticket_detail(detail_record.clone(), window, cx);
+                match click_target {
+                    TicketCardClickTarget::OpenDetailModal => {
+                        shell.open_ticket_detail(detail_record.clone(), window, cx);
+                    }
+                }
             }),
         )
         .flex()
         .flex_col()
         .gap_1()
-        .child(meta_row)
+        .child(render_ticket_subtext_row(&header_segments, colors))
         .child(
             div()
                 .text_xs()
                 .text_color(rgb(colors.text_primary))
                 .child(record.display_title()),
         );
+
+    if !subtext_segments.is_empty() {
+        row = row.child(render_ticket_subtext_row(&subtext_segments, colors));
+    }
 
     let row_actions =
         resolve_ticket_surface_actions(TicketUiSurface::DrawerRow, linked_session.is_some(), false);
@@ -2237,7 +2459,8 @@ fn render_ticket_row(
                                 .min_w_0()
                                 .text_xs()
                                 .text_color(rgb(colors.text_secondary))
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .child(format!("Focus {}", session.title)),
                         ),
                 ),
@@ -2438,14 +2661,16 @@ fn render_dispatch_launcher(
                         div()
                             .text_xs()
                             .text_color(rgb(colors.text_secondary))
-                            .truncate()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .child(format!("Branch: {}", plan.branch_name)),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(colors.text_muted))
-                            .truncate()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .child(format!("Worktree: {}", plan.worktree_path)),
                     ),
             );
@@ -2545,8 +2770,6 @@ struct KanbanColumnDisplay<'a> {
     buddy_sprites: &'a HashMap<SessionId, ImageSource>,
     /// Pre-parsed `RunbookStepProgress` cache keyed by `TicketId`.
     cached_runbook_steps: &'a HashMap<TicketId, RunbookStepProgress>,
-    /// Currently open runbook step-progress popover Ticket id, if any, for active pill styling.
-    active_runbook_ticket_id: Option<&'a TicketId>,
 }
 
 /// Returns the highest-priority human-triage label badge present on `record`, if any.
@@ -2652,8 +2875,7 @@ pub(crate) fn render_tickets_kanban_modal(
         has_top_banners = true;
     }
 
-    let (columns, cached_runbook_steps, active_runbook_ticket_id) =
-        state.kanban_columns_with_runbook_state(controller);
+    let (columns, cached_runbook_steps) = state.kanban_columns_with_runbook_state(controller);
     let total_count = columns.total_count();
 
     let header = div()
@@ -2693,7 +2915,8 @@ pub(crate) fn render_tickets_kanban_modal(
                             .bg(rgb(colors.bg_surface))
                             .border_1()
                             .border_color(rgb(colors.border_subtle))
-                            .truncate()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(colors.text_secondary))
@@ -2705,7 +2928,7 @@ pub(crate) fn render_tickets_kanban_modal(
                         .flex_shrink_0()
                         .px_1p5()
                         .py_0p5()
-                        .rounded_full()
+                        .rounded_sm()
                         .bg(rgb(colors.bg_surface))
                         .border_1()
                         .border_color(rgb(colors.border_subtle))
@@ -2820,7 +3043,6 @@ pub(crate) fn render_tickets_kanban_modal(
                 colors,
                 buddy_sprites: &buddy_sprites,
                 cached_runbook_steps,
-                active_runbook_ticket_id,
             },
             &columns.frontier,
             controller,
@@ -2837,7 +3059,6 @@ pub(crate) fn render_tickets_kanban_modal(
                 colors,
                 buddy_sprites: &buddy_sprites,
                 cached_runbook_steps,
-                active_runbook_ticket_id,
             },
             &columns.active,
             controller,
@@ -2854,7 +3075,6 @@ pub(crate) fn render_tickets_kanban_modal(
                 colors,
                 buddy_sprites: &buddy_sprites,
                 cached_runbook_steps,
-                active_runbook_ticket_id,
             },
             &columns.needs_human,
             controller,
@@ -2871,7 +3091,6 @@ pub(crate) fn render_tickets_kanban_modal(
                 colors,
                 buddy_sprites: &buddy_sprites,
                 cached_runbook_steps,
-                active_runbook_ticket_id,
             },
             &columns.blocked,
             controller,
@@ -2945,7 +3164,7 @@ pub(crate) fn render_tickets_kanban_modal(
         .child(sheet)
 }
 
-/// Renders one scrollable Kanban column container with header dot, title, count pill, and stacked Tickets.
+/// Renders one scrollable Kanban column container with header dot, title, count badge, and stacked Tickets.
 fn render_kanban_column(
     display: KanbanColumnDisplay<'_>,
     tickets: &[KanbanTicket],
@@ -3041,7 +3260,7 @@ fn render_kanban_column(
                     div()
                         .px_1p5()
                         .py_0p5()
-                        .rounded_full()
+                        .rounded_sm()
                         .bg(rgb(colors.bg_surface))
                         .text_xs()
                         .text_color(rgb(colors.text_muted))
@@ -3097,7 +3316,8 @@ fn render_linked_session_summary(
 
     let title_div = div()
         .min_w_0()
-        .truncate()
+        .overflow_hidden()
+        .whitespace_nowrap()
         .text_xs()
         .when(emphasize_title, |el| {
             el.font_weight(FontWeight::MEDIUM)
@@ -3147,8 +3367,8 @@ fn render_linked_session_summary(
         )
 }
 
-/// Renders one Kanban Ticket tile with metadata badges, optional clickable runbook step pill,
-/// live linked-Session Buddy/telemetry row, upstream `#n` blocker chips, and `Focus` / safe `GitHub ↗` action buttons.
+/// Renders one Kanban Ticket tile with unboxed inline metadata and runbook/deploy/status subtext,
+/// live linked-Session Buddy/telemetry row, upstream `#n` blocker subtext, and `Focus` / safe `GitHub ↗` action buttons.
 fn render_kanban_ticket(
     ticket: &KanbanTicket,
     linked_session: Option<&Session>,
@@ -3162,90 +3382,19 @@ fn render_kanban_ticket(
     let record = &ticket.grouped.record;
     let ticket_id = record.id.clone();
 
-    let mut meta_row = div().flex().items_center().flex_wrap().gap_1().child(
-        div()
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(colors.text_muted))
-            .child(format!("#{}", record.number)),
+    let header_segments = build_ticket_header_meta_segments(record, show_repo_badge);
+    let subtext_segments = build_ticket_subtext_segments(
+        record,
+        display.cached_runbook_steps.get(&record.id),
+        record.is_ready_for_agent()
+            && linked_session.is_none()
+            && ticket.grouped.active_blocker_count == 0,
+        linked_session
+            .is_none()
+            .then(|| human_triage_badge_label(record))
+            .flatten(),
+        0,
     );
-
-    if show_repo_badge {
-        meta_row = meta_row.child(
-            div()
-                .px_1()
-                .rounded_sm()
-                .bg(rgb(colors.bg_panel))
-                .text_xs()
-                .text_color(rgb(colors.text_muted))
-                .child(record.repository.name().to_string()),
-        );
-    }
-
-    if record.is_ready_for_agent()
-        && linked_session.is_none()
-        && ticket.grouped.active_blocker_count == 0
-    {
-        meta_row = meta_row.child(
-            div()
-                .px_1()
-                .rounded_sm()
-                .bg(rgb(colors.bg_surface_active))
-                .text_xs()
-                .text_color(rgb(colors.status_running))
-                .child("ready"),
-        );
-    }
-
-    if let Some(triage_label) = human_triage_badge_label(record)
-        && linked_session.is_none()
-    {
-        meta_row = meta_row.child(
-            div()
-                .px_1()
-                .rounded_sm()
-                .bg(rgb(colors.bg_panel))
-                .text_xs()
-                .text_color(rgb(colors.status_attention))
-                .child(triage_label),
-        );
-    }
-
-    if record.sub_issue_total > 0 {
-        meta_row = meta_row.child(
-            div()
-                .px_1()
-                .rounded_sm()
-                .bg(rgb(colors.bg_panel))
-                .text_xs()
-                .text_color(rgb(colors.text_secondary))
-                .child(format!(
-                    "{}/{} sub",
-                    record.sub_issue_completed, record.sub_issue_total
-                )),
-        );
-    }
-
-    if let Some(parent) = record.parent_number {
-        meta_row = meta_row.child(
-            div()
-                .text_xs()
-                .text_color(rgb(colors.text_muted))
-                .child(format!("↳ #{parent}")),
-        );
-    }
-
-    if let Some(runbook) = display.cached_runbook_steps.get(&record.id) {
-        meta_row = meta_row.child(render_runbook_step_pill(
-            "kanban-runbook-pill",
-            &record.id,
-            runbook,
-            display.active_runbook_ticket_id == Some(&record.id),
-            interactive,
-            colors,
-            cx,
-        ));
-    }
 
     let ticket_border = match linked_session.map(|session| session.status) {
         Some(SessionStatus::NeedsAttention) => colors.status_attention,
@@ -3255,6 +3404,7 @@ fn render_kanban_ticket(
     };
 
     let detail_record = record.clone();
+    let click_target = ticket_card_click_target(TicketUiSurface::KanbanTile);
     let mut ticket_element = div()
         .id(SharedString::from(format!(
             "kanban-ticket-{}",
@@ -3272,14 +3422,18 @@ fn render_kanban_ticket(
                     MouseButton::Left,
                     cx.listener(move |shell, _, window, cx| {
                         cx.stop_propagation();
-                        shell.open_ticket_detail(detail_record.clone(), window, cx);
+                        match click_target {
+                            TicketCardClickTarget::OpenDetailModal => {
+                                shell.open_ticket_detail(detail_record.clone(), window, cx);
+                            }
+                        }
                     }),
                 )
         })
         .flex()
         .flex_col()
         .gap_1p5()
-        .child(meta_row)
+        .child(render_ticket_subtext_row(&header_segments, colors))
         .child(
             div()
                 .text_xs()
@@ -3287,6 +3441,10 @@ fn render_kanban_ticket(
                 .text_color(rgb(colors.text_primary))
                 .child(record.display_title()),
         );
+
+    if !subtext_segments.is_empty() {
+        ticket_element = ticket_element.child(render_ticket_subtext_row(&subtext_segments, colors));
+    }
 
     if let Some(session) = linked_session {
         ticket_element = ticket_element.child(
@@ -3309,21 +3467,15 @@ fn render_kanban_ticket(
     }
 
     if !ticket.open_blocker_numbers.is_empty() || ticket.grouped.active_blocker_count > 0 {
-        let mut blocker_row = div().flex().items_center().flex_wrap().gap_1();
-        for &blocker_number in &ticket.open_blocker_numbers {
-            blocker_row = blocker_row.child(
-                div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .bg(rgb(colors.bg_panel))
-                    .border_1()
-                    .border_color(rgb(colors.border_subtle))
-                    .text_xs()
-                    .text_color(rgb(colors.status_attention))
-                    .child(format!("blocked by #{blocker_number}")),
-            );
-        }
+        let mut blocker_segments: Vec<TicketSubtextSegment> = ticket
+            .open_blocker_numbers
+            .iter()
+            .map(|blocker_number| TicketSubtextSegment {
+                text: format!("blocked by #{blocker_number}"),
+                tone: TicketSubtextTone::Attention,
+                emphasized: false,
+            })
+            .collect();
         let shown = u32::try_from(ticket.open_blocker_numbers.len()).unwrap_or(u32::MAX);
         if ticket.grouped.active_blocker_count > shown {
             let remaining = ticket.grouped.active_blocker_count.saturating_sub(shown);
@@ -3332,20 +3484,13 @@ fn render_kanban_ticket(
             } else {
                 format!("+{remaining} blocked")
             };
-            blocker_row = blocker_row.child(
-                div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .bg(rgb(colors.bg_panel))
-                    .border_1()
-                    .border_color(rgb(colors.border_subtle))
-                    .text_xs()
-                    .text_color(rgb(colors.status_attention))
-                    .child(label),
-            );
+            blocker_segments.push(TicketSubtextSegment {
+                text: label,
+                tone: TicketSubtextTone::Attention,
+                emphasized: false,
+            });
         }
-        ticket_element = ticket_element.child(blocker_row);
+        ticket_element = ticket_element.child(render_ticket_subtext_row(&blocker_segments, colors));
     }
 
     let safe_url = is_safe_openable_url(&record.url).then(|| record.url.clone());
@@ -3651,7 +3796,7 @@ pub(crate) fn render_ticket_detail_modal(
                     div()
                         .px_2()
                         .py_0p5()
-                        .rounded_full()
+                        .rounded_sm()
                         .bg(rgb(colors.bg_panel))
                         .border_1()
                         .border_color(rgb(stage_color))
@@ -3677,7 +3822,7 @@ pub(crate) fn render_ticket_detail_modal(
                         div()
                             .px_2()
                             .py_0p5()
-                            .rounded_full()
+                            .rounded_sm()
                             .bg(rgb(colors.bg_panel))
                             .border_1()
                             .border_color(rgb(colors.border_subtle))
@@ -3688,9 +3833,13 @@ pub(crate) fn render_ticket_detail_modal(
                 }),
         );
 
+    let runbook_breakdown = project_runbook_progress_popover(record);
     if let Some(runbook) = &status_bar.runbook_step {
         let active_runbook_popover = state.active_runbook_popover_ticket_id() == Some(&record.id);
-        let progress_fraction = runbook.progress_fraction();
+        let progress_fraction = runbook_breakdown
+            .as_ref()
+            .and_then(RunbookProgressPopoverView::progress_fraction)
+            .or_else(|| runbook.progress_fraction());
         status_bar_section = status_bar_section.child(
             div()
                 .flex()
@@ -3702,8 +3851,7 @@ pub(crate) fn render_ticket_detail_modal(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(render_runbook_step_pill(
-                            "detail-runbook-pill",
+                        .child(render_detail_runbook_subtext(
                             &record.id,
                             runbook,
                             active_runbook_popover,
@@ -3725,14 +3873,14 @@ pub(crate) fn render_ticket_detail_modal(
                         div()
                             .w_full()
                             .h(px(DETAIL_PROGRESS_BAR_HEIGHT_PX))
-                            .rounded_full()
+                            .rounded_sm()
                             .bg(rgb(colors.bg_window))
                             .overflow_hidden()
                             .child(
                                 div()
                                     .w(relative(fraction))
                                     .h_full()
-                                    .rounded_full()
+                                    .rounded_sm()
                                     .bg(rgb(colors.border_accent)),
                             ),
                     )
@@ -3873,6 +4021,60 @@ pub(crate) fn render_ticket_detail_modal(
                         })
                         .child("Focus"),
                 ),
+        );
+    }
+
+    if let Some(view) = &runbook_breakdown {
+        let step_summary = if view.from_checklist {
+            format!(
+                "{}/{} checklist done",
+                view.completed_count,
+                view.steps.len()
+            )
+        } else if let Some(total) = view.progress.total_steps {
+            format!("{}/{} complete", view.completed_count, total)
+        } else {
+            view.progress.raw_label.clone()
+        };
+        let steps_box = append_runbook_step_rows(
+            div()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(colors.bg_window))
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .flex()
+                .flex_col()
+                .gap_1(),
+            &view.steps,
+            colors,
+        );
+        body_scroll = body_scroll.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.text_muted))
+                                .child("RUNBOOK PROGRESS"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(colors.text_muted))
+                                .child(step_summary),
+                        ),
+                )
+                .child(steps_box),
         );
     }
 
@@ -4112,96 +4314,19 @@ pub(crate) fn render_runbook_step_popover(
         view.progress.raw_label.clone()
     };
 
-    let mut steps_list = div()
-        .id("runbook-popover-steps-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_1();
-
-    for step in &view.steps {
-        let (icon, icon_color, text_color) = match step.status {
-            RunbookStepStatus::Completed => ("✓", colors.status_running, colors.text_secondary),
-            RunbookStepStatus::Current => ("●", colors.border_accent, colors.text_primary),
-            RunbookStepStatus::Remaining => ("○", colors.text_muted, colors.text_muted),
-            RunbookStepStatus::Skipped => ("–", colors.text_muted, colors.text_muted),
-        };
-        let is_current = step.status == RunbookStepStatus::Current;
-        let is_skipped = step.status == RunbookStepStatus::Skipped;
-
-        steps_list = steps_list.child(
-            div()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .when(is_current, |row| {
-                    row.bg(rgb(colors.bg_surface_active))
-                        .border_1()
-                        .border_color(rgb(colors.border_accent))
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(icon_color))
-                                .child(icon),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(rgb(colors.text_muted))
-                                .child(format!("{:02}", step.step_number)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .when(is_current, |el| el.font_weight(FontWeight::SEMIBOLD))
-                                .text_color(rgb(text_color))
-                                .child(step.label.clone()),
-                        ),
-                )
-                .when(is_current, |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .px_1()
-                            .rounded_sm()
-                            .bg(rgb(colors.bg_panel))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(colors.border_accent))
-                            .child("current"),
-                    )
-                })
-                .when(is_skipped, |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgb(colors.text_muted))
-                            .child("n/a"),
-                    )
-                }),
-        );
-    }
+    let steps_list = append_runbook_step_rows(
+        div()
+            .id("runbook-popover-steps-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1(),
+        &view.steps,
+        colors,
+    );
 
     let card = div()
         .id("runbook-step-popover")
@@ -4252,7 +4377,8 @@ pub(crate) fn render_runbook_step_popover(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(colors.text_primary))
@@ -4301,7 +4427,8 @@ pub(crate) fn render_runbook_step_popover(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .text_color(rgb(colors.text_muted))
                                 .child(summary_text),
@@ -4320,14 +4447,14 @@ pub(crate) fn render_runbook_step_popover(
                         div()
                             .w_full()
                             .h(px(DETAIL_PROGRESS_BAR_HEIGHT_PX))
-                            .rounded_full()
+                            .rounded_sm()
                             .bg(rgb(colors.bg_surface))
                             .overflow_hidden()
                             .child(
                                 div()
                                     .w(relative(fraction))
                                     .h_full()
-                                    .rounded_full()
+                                    .rounded_sm()
                                     .bg(rgb(colors.border_accent)),
                             ),
                     )
@@ -5200,5 +5327,258 @@ prompt_args = ["--work", "{prompt}"]
         assert_eq!(plan.agent_args[0], "--work");
         assert!(plan.agent_args[1].contains("Agent-agnostic profiles"));
         Ok(())
+    }
+
+    #[test]
+    fn ticket_subtext_projects_runbook_deploy_ready_triage_and_blocked_without_duplicates()
+    -> Result<(), owo_mux_core::CoreError> {
+        use super::{
+            TicketSubtextSegment, TicketSubtextTone, build_ticket_header_meta_segments,
+            build_ticket_subtext_segments, format_deploy_status_label,
+        };
+        use owo_mux_core::TicketRecord;
+
+        assert_eq!(format_deploy_status_label("deploy"), Some("Deploy".into()));
+        assert_eq!(
+            format_deploy_status_label("deploy:staging"),
+            Some("Deploy: staging".into())
+        );
+        assert_eq!(
+            format_deploy_status_label("DEPLOY-prod"),
+            Some("Deploy: prod".into())
+        );
+        assert_eq!(format_deploy_status_label("deploy:"), None);
+        assert_eq!(format_deploy_status_label("ready-for-agent"), None);
+
+        let repo = RepoSlug::parse("OwO-Workshop/owo-mux")?;
+        let mut record = TicketRecord {
+            id: repo.ticket_id(219),
+            repository: repo.clone(),
+            number: 219,
+            title: "Replace pills with subtext".into(),
+            url: "https://github.com/OwO-Workshop/owo-mux/issues/219".into(),
+            body: String::new(),
+            labels: vec![
+                "runbook:03-implement".into(),
+                "deploy".into(),
+                "ready-for-agent".into(),
+            ],
+            assignees: Vec::new(),
+            is_open: true,
+            parent_number: Some(200),
+            sub_issue_total: 4,
+            sub_issue_completed: 2,
+            open_blocker_count: 2,
+            blocked_by_numbers: vec![198, 199],
+            updated_at: None,
+            author: None,
+            comment_count: 0,
+        };
+
+        let header = build_ticket_header_meta_segments(&record, true);
+        assert_eq!(
+            header,
+            vec![
+                TicketSubtextSegment {
+                    text: "#219".into(),
+                    tone: TicketSubtextTone::Muted,
+                    emphasized: true,
+                },
+                TicketSubtextSegment {
+                    text: "owo-mux".into(),
+                    tone: TicketSubtextTone::Muted,
+                    emphasized: false,
+                },
+                TicketSubtextSegment {
+                    text: "2/4 sub".into(),
+                    tone: TicketSubtextTone::Secondary,
+                    emphasized: false,
+                },
+                TicketSubtextSegment {
+                    text: "↳ #200".into(),
+                    tone: TicketSubtextTone::Muted,
+                    emphasized: false,
+                },
+            ]
+        );
+
+        let runbook = record.runbook_step_progress();
+        let subtext = build_ticket_subtext_segments(
+            &record,
+            runbook.as_ref(),
+            true,
+            Some("ready-for-human"),
+            2,
+        );
+        assert_eq!(
+            subtext,
+            vec![
+                TicketSubtextSegment {
+                    text: "Step 3/13 · Implement".into(),
+                    tone: TicketSubtextTone::Accent,
+                    emphasized: true,
+                },
+                TicketSubtextSegment {
+                    text: "Deploy".into(),
+                    tone: TicketSubtextTone::Accent,
+                    emphasized: false,
+                },
+                TicketSubtextSegment {
+                    text: "ready".into(),
+                    tone: TicketSubtextTone::Ready,
+                    emphasized: false,
+                },
+                TicketSubtextSegment {
+                    text: "ready-for-human".into(),
+                    tone: TicketSubtextTone::Attention,
+                    emphasized: false,
+                },
+                TicketSubtextSegment {
+                    text: "2 blocked".into(),
+                    tone: TicketSubtextTone::Attention,
+                    emphasized: false,
+                },
+            ]
+        );
+
+        record.labels = vec!["runbook:09-deploy".into(), "deploy".into()];
+        let deploy_runbook = record.runbook_step_progress();
+        let deduped =
+            build_ticket_subtext_segments(&record, deploy_runbook.as_ref(), false, None, 0);
+        assert_eq!(
+            deduped,
+            vec![TicketSubtextSegment {
+                text: "Step 9/13 · Deploy".into(),
+                tone: TicketSubtextTone::Accent,
+                emphasized: true,
+            }]
+        );
+
+        record.labels.clear();
+        let empty = build_ticket_subtext_segments(&record, None, false, None, 0);
+        assert!(empty.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_row_and_subtext_click_routes_to_ticket_detail_with_runbook_breakdown()
+    -> Result<(), owo_mux_core::CoreError> {
+        use super::{
+            TicketCardClickTarget, TicketDetailModalState, TicketUiSurface,
+            ticket_card_click_target,
+        };
+        use owo_mux_core::{TicketRecord, project_runbook_progress_popover};
+
+        assert_eq!(
+            ticket_card_click_target(TicketUiSurface::DrawerRow),
+            TicketCardClickTarget::OpenDetailModal
+        );
+        assert_eq!(
+            ticket_card_click_target(TicketUiSurface::KanbanTile),
+            TicketCardClickTarget::OpenDetailModal
+        );
+
+        let repo = RepoSlug::parse("OwO-Workshop/owo-mux")?;
+        let record = TicketRecord {
+            id: repo.ticket_id(219),
+            repository: repo,
+            number: 219,
+            title: "Click subtext opens Ticket Detail".into(),
+            url: "https://github.com/OwO-Workshop/owo-mux/issues/219".into(),
+            body: "## Rollout\n- [x] 1. Plan\n- [x] 2. Workspace\n- [ ] 3. Implement\n".into(),
+            labels: vec!["runbook:03-implement".into()],
+            assignees: Vec::new(),
+            is_open: true,
+            parent_number: None,
+            sub_issue_total: 0,
+            sub_issue_completed: 0,
+            open_blocker_count: 0,
+            blocked_by_numbers: Vec::new(),
+            updated_at: None,
+            author: None,
+            comment_count: 0,
+        };
+
+        let mut detail = TicketDetailModalState::default();
+        detail.open(record.clone(), 100);
+        let resolved = detail
+            .resolve_record(std::slice::from_ref(&record))
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "detail record missing"))?;
+        assert_eq!(resolved.number, 219);
+
+        let breakdown = project_runbook_progress_popover(resolved).ok_or_else(|| {
+            owo_mux_core::CoreError::backend("test", "missing inline runbook breakdown")
+        })?;
+        assert_eq!(breakdown.progress.pill_label(), "Step 3/3 · Implement");
+        assert_eq!(breakdown.completed_count, 2);
+        assert_eq!(breakdown.steps.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn no_capsule_pills_or_truncate_remain_in_audited_ui_sources() {
+        let allowed_dot_or_thumb_tokens = [
+            "TICKET_STATUS_DOT_PX",
+            "FOLDER_STATUS_DOT_PX",
+            "SIDEBAR_STATUS_RING_PX",
+            "SIDEBAR_STATUS_CORE_PX",
+            "SIDEBAR_BUDDY_STATUS_DOT_PX",
+            "MONITOR_HOST_DOT_PX",
+            "SETTINGS_THEME_SWATCH_DOT_PX",
+            "SETTINGS_TOGGLE_KNOB_PX",
+        ];
+        let sources: [(&str, &str); 5] = [
+            ("panels/tickets.rs", include_str!("tickets.rs")),
+            ("panels/sidebar.rs", include_str!("sidebar.rs")),
+            (
+                "panels/buddies_sliver.rs",
+                include_str!("buddies_sliver.rs"),
+            ),
+            (
+                "panels/system_monitor.rs",
+                include_str!("system_monitor.rs"),
+            ),
+            ("settings_window.rs", include_str!("../settings_window.rs")),
+        ];
+
+        let mut violations = Vec::new();
+        for (path, source) in sources {
+            let prod_source = source
+                .split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(source);
+            let lines: Vec<&str> = prod_source.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                if !line.contains(".rounded_full()") {
+                    continue;
+                }
+                let start = index.saturating_sub(3);
+                let window = lines[start..=index].join("\n");
+                let allowed = allowed_dot_or_thumb_tokens
+                    .iter()
+                    .any(|token| window.contains(token));
+                if !allowed {
+                    violations.push(format!("{path}:{}: {}", index + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "Found non-dot/non-thumb `.rounded_full()` capsule pills:\n{}",
+            violations.join("\n")
+        );
+
+        let tickets_prod = include_str!("tickets.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or("");
+        assert!(
+            !tickets_prod.contains(".truncate()"),
+            "tickets.rs production UI must use `.overflow_hidden().whitespace_nowrap()` instead of `.truncate()`"
+        );
+        assert!(
+            !tickets_prod.contains("fn render_runbook_step_pill"),
+            "tickets.rs must replace `render_runbook_step_pill` with inline clickable subtext"
+        );
     }
 }
