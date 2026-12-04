@@ -2,22 +2,23 @@ use std::collections::{BTreeMap, HashSet};
 #[cfg(target_os = "macos")]
 use std::ffi::{c_int, c_void};
 use std::fmt;
-use std::fs::{self, Permissions};
+use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(target_os = "macos")]
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use owo_mux_core::{
     AmbientPreset, AttentionColorUpdate, BuddySpriteCommand, ControlCommand, ControlError,
-    ControlPeerOrigin, ControlServer, CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
+    ControlPeerOrigin, ControlServer, CoreError, CycleDirection,
+    DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
     DefaultSidebarMode, FocusTarget, HealthReport, HealthStatus, HostId, IconPackId,
     JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset,
     MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, McpConfig, McpPolicy,
@@ -70,6 +71,11 @@ const DEFAULT_SCREENSHOT_RELATIVE_DIR: &str = "Library/Caches/owo-mux/screenshot
 /// Owner-only directory mode (`0o700`) enforced on default screenshot cache directories.
 #[cfg(unix)]
 const DEFAULT_SCREENSHOT_DIR_MODE: u32 = 0o700;
+/// Owner-only file mode (`0o600`) enforced on atomically written screenshot PNG files (`PROG-051`).
+#[cfg(unix)]
+const SCREENSHOT_FILE_MODE: u32 = 0o600;
+/// Monotonic counter generating collision-free sibling temp filenames for atomic PNG writes.
+static SCREENSHOT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Standard 8-byte PNG file signature validated on every captured screenshot.
 const PNG_MAGIC_HEADER: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 /// Maximum number of `get_state` polls waiting for a newly opened Settings window's macOS `CGWindowID`.
@@ -4038,8 +4044,9 @@ impl UnixControlClient {
         self.send_command_with(command, encode_control_ctl_request)
     }
 
-    /// Queries the running desktop app for the target window's macOS `CGWindowID` and captures it
-    /// client-side via `/usr/sbin/screencapture -l <window_id> -x -o <path>` (`RULE-027`).
+    /// Captures a target OwO Mux window PNG, preferring in-process macOS Metal capture over `control.sock`
+    /// when `OWO_MUX_SCREENCAPTURE_BIN` is unset and falling back to `screencapture` only when overridden
+    /// or when in-process capture is unavailable (`RULE-027`).
     fn execute_client_screenshot(
         &mut self,
         window: ScreenshotWindow,
@@ -4052,6 +4059,28 @@ impl UnixControlClient {
         } else {
             encode_control_socket_request
         };
+
+        let screencapture_override =
+            std::env::var_os(SCREENCAPTURE_BIN_ENV).filter(|val| !val.is_empty());
+
+        if screencapture_override.is_none() {
+            let server_output = match output.as_deref() {
+                Some(raw) => Some(resolve_client_screenshot_output_for_server(window, raw)?),
+                None => None,
+            };
+            match self.send_command_with(
+                ControlCommand::CaptureScreenshot {
+                    window,
+                    open,
+                    output: server_output,
+                },
+                encode,
+            ) {
+                Ok(payload) => return Ok(payload),
+                Err(err) if !should_fallback_to_screencapture(&err) => return Err(err),
+                Err(_) => {}
+            }
+        }
 
         if !use_ctl_channel {
             let health = probe_control_socket_health(&self.socket_path);
@@ -4101,9 +4130,10 @@ impl UnixControlClient {
             ))
         })?;
 
-        let output_path = resolve_screenshot_output_path(window, output.as_deref())?;
-        let screencapture_bin = std::env::var_os(SCREENCAPTURE_BIN_ENV)
-            .filter(|val| !val.is_empty())
+        let resolved = plan_screenshot_output_path(window, output.as_deref())?;
+        prepare_screenshot_parent_dir(&resolved)?;
+        let output_path = resolved.path;
+        let screencapture_bin = screencapture_override
             .map_or_else(|| PathBuf::from(DEFAULT_SCREENCAPTURE_BIN), PathBuf::from);
 
         let command_output = Command::new(&screencapture_bin)
@@ -4463,11 +4493,61 @@ fn extract_window_id_from_payload(payload: &JsonValue, window: ScreenshotWindow)
     u32::try_from(raw).ok().filter(|&id| id > 0)
 }
 
-/// Resolves and prepares the output PNG path for `owo-mux ctl screenshot`, defaulting under `~/Library/Caches/owo-mux/screenshots/`.
-fn resolve_screenshot_output_path(
+/// Validated screenshot destination path and whether it targets the default `0o700` cache directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedScreenshotPath {
+    /// Destination PNG file path.
+    pub(crate) path: PathBuf,
+    /// `true` when resolved under `~/Library/Caches/owo-mux/screenshots/`.
+    pub(crate) is_default_dir: bool,
+}
+
+/// Returns `true` only when a server screenshot failure indicates in-process Metal capture is unavailable
+/// and falling back to `/usr/sbin/screencapture` is appropriate.
+fn should_fallback_to_screencapture(err: &ControlError) -> bool {
+    match err {
+        ControlError::Core(CoreError::BackendFailure { context, .. }) => {
+            context == "macos_capture"
+        }
+        ControlError::ExecutionFailed(message) => {
+            message.contains("capture_screenshot must be executed client-side")
+                || message.contains("macos_capture")
+        }
+        _ => false,
+    }
+}
+
+/// Validates an explicit client `--output` path without creating directories (`PROG-064`) and absolutizes
+/// relative paths against the client's working directory before sending to the desktop server.
+fn resolve_client_screenshot_output_for_server(
+    window: ScreenshotWindow,
+    raw_output: &str,
+) -> Result<String, ControlError> {
+    let planned = plan_screenshot_output_path(window, Some(raw_output))?;
+    let absolute = if planned.path.is_relative() {
+        std::env::current_dir()
+            .map_err(|err| ControlError::Io {
+                context: "resolve current directory for screenshot output".into(),
+                message: err.to_string(),
+            })?
+            .join(&planned.path)
+    } else {
+        planned.path
+    };
+    absolute
+        .into_os_string()
+        .into_string()
+        .map_err(|_| ControlError::InvalidParams {
+            tool: "capture_screenshot".into(),
+            message: "screenshot output path must be valid UTF-8".into(),
+        })
+}
+
+/// Validates and resolves the destination PNG path for `capture_screenshot` without touching the filesystem (`PROG-064`).
+pub(crate) fn plan_screenshot_output_path(
     window: ScreenshotWindow,
     explicit_output: Option<&str>,
-) -> Result<PathBuf, ControlError> {
+) -> Result<ResolvedScreenshotPath, ControlError> {
     let mut is_default_dir = false;
     let target_path = if let Some(raw_output) = explicit_output {
         let expanded =
@@ -4514,7 +4594,17 @@ fn resolve_screenshot_output_path(
         });
     }
 
-    if let Some(parent) = target_path.parent()
+    Ok(ResolvedScreenshotPath {
+        path: target_path,
+        is_default_dir,
+    })
+}
+
+/// Ensures the parent directory of `resolved` exists and enforces `0o700` on the default screenshot cache directory.
+pub(crate) fn prepare_screenshot_parent_dir(
+    resolved: &ResolvedScreenshotPath,
+) -> Result<(), ControlError> {
+    if let Some(parent) = resolved.path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|err| ControlError::Io {
@@ -4522,7 +4612,7 @@ fn resolve_screenshot_output_path(
             message: err.to_string(),
         })?;
         #[cfg(unix)]
-        if is_default_dir {
+        if resolved.is_default_dir {
             fs::set_permissions(
                 parent,
                 fs::Permissions::from_mode(DEFAULT_SCREENSHOT_DIR_MODE),
@@ -4536,8 +4626,71 @@ fn resolve_screenshot_output_path(
             })?;
         }
     }
+    Ok(())
+}
 
-    Ok(target_path)
+/// Atomically writes validated PNG bytes to `resolved.path` via a `0o600` sibling temp file and rename (`PROG-064`).
+pub(crate) fn write_captured_png_atomically(
+    resolved: &ResolvedScreenshotPath,
+    png_bytes: &[u8],
+) -> Result<u64, ControlError> {
+    if png_bytes.len() < PNG_MAGIC_HEADER.len() || !png_bytes.starts_with(&PNG_MAGIC_HEADER) {
+        return Err(ControlError::ExecutionFailed(
+            "captured screenshot bytes are not a valid PNG image (missing PNG header)".into(),
+        ));
+    }
+    prepare_screenshot_parent_dir(resolved)?;
+    let parent = resolved
+        .path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = resolved
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| ControlError::InvalidParams {
+            tool: "capture_screenshot".into(),
+            message: format!(
+                "screenshot output path {} has no valid filename",
+                resolved.path.display()
+            ),
+        })?;
+    let seq = SCREENSHOT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    open_opts.mode(SCREENSHOT_FILE_MODE);
+    let mut file = open_opts.open(&tmp_path).map_err(|err| ControlError::Io {
+        context: format!("create temporary screenshot {}", tmp_path.display()),
+        message: err.to_string(),
+    })?;
+
+    let write_result = file.write_all(png_bytes).and_then(|()| file.flush());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ControlError::Io {
+            context: format!("write temporary screenshot {}", tmp_path.display()),
+            message: err.to_string(),
+        });
+    }
+    if let Err(err) = fs::rename(&tmp_path, &resolved.path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ControlError::Io {
+            context: format!(
+                "rename temporary screenshot {} to {}",
+                tmp_path.display(),
+                resolved.path.display()
+            ),
+            message: err.to_string(),
+        });
+    }
+    u64::try_from(png_bytes.len()).map_err(|_| {
+        ControlError::ExecutionFailed("captured PNG byte length overflowed u64".into())
+    })
 }
 
 /// Verifies that `output_path` exists, is non-empty, and starts with the 8-byte PNG magic header, returning its byte length.
@@ -4788,5 +4941,97 @@ mod tests {
     #[test]
     fn verify_peer_euid_raw_fd_fails_closed_on_invalid_fd() {
         assert!(verify_peer_euid_raw_fd(-1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    use owo_mux_core::{CapabilityTier, ControlError, CoreError};
+
+    use super::{
+        PNG_MAGIC_HEADER, ResolvedScreenshotPath, should_fallback_to_screencapture,
+        write_captured_png_atomically,
+    };
+
+    #[test]
+    fn should_fallback_to_screencapture_matches_only_unavailable_in_process_errors() {
+        assert!(should_fallback_to_screencapture(&ControlError::Core(
+            CoreError::backend("macos_capture", "headless Metal capture unavailable")
+        )));
+        assert!(should_fallback_to_screencapture(
+            &ControlError::ExecutionFailed("macos_capture: CAMetalLayer missing".into())
+        ));
+        assert!(should_fallback_to_screencapture(
+            &ControlError::ExecutionFailed(
+                "capture_screenshot must be executed client-side via `owo-mux ctl screenshot`"
+                    .into()
+            )
+        ));
+
+        assert!(!should_fallback_to_screencapture(
+            &ControlError::CapabilityDenied {
+                tool: "capture_screenshot".into(),
+                tier: CapabilityTier::Orchestrate,
+                reason: "orchestrate disabled".into(),
+            }
+        ));
+        assert!(!should_fallback_to_screencapture(
+            &ControlError::InvalidParams {
+                tool: "capture_screenshot".into(),
+                message: "path starts with '-'".into(),
+            }
+        ));
+        assert!(!should_fallback_to_screencapture(
+            &ControlError::ExecutionFailed(
+                "Settings window is not open; pass `--open` first".into()
+            )
+        ));
+    }
+
+    #[test]
+    fn write_captured_png_atomically_enforces_png_header_and_0600_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = std::env::temp_dir().join(format!(
+            "owo-mux-atomic-png-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let rejected_dir = base.join("never-created");
+        let rejected = ResolvedScreenshotPath {
+            path: rejected_dir.join("bad.png"),
+            is_default_dir: false,
+        };
+        let bad_err = match write_captured_png_atomically(&rejected, b"NOT_PNG") {
+            Ok(_) => return Err("expected invalid PNG header rejection".into()),
+            Err(err) => err,
+        };
+        assert!(bad_err.to_string().contains("PNG"), "{bad_err}");
+        assert!(!rejected_dir.exists());
+
+        let valid_dir = base.join("shots");
+        let valid_path = valid_dir.join("main.png");
+        let resolved = ResolvedScreenshotPath {
+            path: valid_path.clone(),
+            is_default_dir: false,
+        };
+        let mut payload = PNG_MAGIC_HEADER.to_vec();
+        payload.extend_from_slice(b"PAYLOAD");
+        let written = write_captured_png_atomically(&resolved, &payload)?;
+        assert_eq!(written, payload.len() as u64);
+        let on_disk = fs::read(&valid_path)?;
+        assert_eq!(on_disk, payload);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&valid_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let entries: Vec<_> = fs::read_dir(&valid_dir)?.filter_map(Result::ok).collect();
+        assert_eq!(entries.len(), 1);
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
     }
 }

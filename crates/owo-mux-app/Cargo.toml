@@ -9,6 +9,10 @@ publish.workspace = true
 name = "owo-mux"
 path = "src/main.rs"
 
+[[test]]
+name = "macos_capture_headless"
+harness = false
+
 [[bench]]
 name = "vt_pipeline"
 harness = false

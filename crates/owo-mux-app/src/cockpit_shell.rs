@@ -33,7 +33,8 @@ use owo_mux_core::{
     PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter,
     PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion, PumpOutcome,
     RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab,
-    STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS, SessionBackend,
+    STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow,
+    SessionBackend,
     SessionHistory, SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
     SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot,
     SidebarMode, SmartCopyTarget,
@@ -79,7 +80,9 @@ use owo_mux_core::{
 };
 
 use crate::buddy_sprites::{decode_pack_strip_png, decode_rgba_png};
-use crate::control_socket::{PtyPidProvider, UnixControlListener};
+use crate::control_socket::{
+    self, PtyPidProvider, UnixControlListener,
+};
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::file_index::{
     FileCacheStatus, FileIndexCache, FileIndexTarget, RemoteFileIndexTarget, WorkspaceFileIndex,
@@ -88,6 +91,7 @@ use crate::file_index::{
 use crate::gh_tickets::{GhTicketSource, load_tickets_config};
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
+use crate::macos_capture;
 use crate::macos_power::{
     MacOsPowerAssertion, MacOsPowerEnvironmentObserver, probe_macos_power_environment,
 };
@@ -195,6 +199,8 @@ const CONTROL_COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 const SESSIONS_CWD_SAVE_DEBOUNCE_MS: u64 = 1_000;
 /// Brief delay after replying to `quit` so the control socket flushes the JSON response before `[NSApp terminate:]` runs (`PROG-051`).
 const CONTROL_QUIT_FLUSH_DELAY: Duration = Duration::from_millis(50);
+/// Brief delay after opening Settings on demand during `capture_screenshot --open` so AppKit realizes its backing layer (`PROG-051`).
+const SETTINGS_CAPTURE_READY_DELAY: Duration = Duration::from_millis(50);
 /// Brief delay between bracketed paste and Enter (`\r`) during coordinated Ticket Dispatch so TUI harnesses flush paste buffers before submitting (`PROG-051`).
 #[expect(
     dead_code,
@@ -2154,7 +2160,7 @@ impl CockpitShell {
         ui_changed
     }
 
-    /// Routes one validated `ControlCommand` to async (`dispatch_ticket`, `confirm_ticket_launcher`, `quit`) or synchronous handling.
+    /// Routes one validated `ControlCommand` to async (`dispatch_ticket`, `confirm_ticket_launcher`, `capture_screenshot`, `quit`) or synchronous handling.
     fn execute_control_command(
         &mut self,
         command: ControlCommand,
@@ -2175,6 +2181,14 @@ impl CockpitShell {
             }
             ControlCommand::ConfirmTicketLauncher => {
                 self.execute_control_confirm_launcher(reply, timed_out, cx)
+            }
+            ControlCommand::CaptureScreenshot {
+                window,
+                open,
+                output,
+            } => {
+                self.execute_control_capture_screenshot(window, open, output, reply, timed_out, cx);
+                false
             }
             ControlCommand::NavigateUi {
                 target: UiNavigationTarget::Settings { open },
@@ -2497,8 +2511,7 @@ impl CockpitShell {
             ControlCommand::NavigateUi { target } => self.execute_sync_navigate_ui(target, cx),
             ControlCommand::CaptureScreenshot { .. } => (
                 Err(ControlError::ExecutionFailed(
-                    "capture_screenshot must be executed client-side via `owo-mux ctl screenshot` or `owo-mux mcp`"
-                        .into(),
+                    "capture_screenshot must run on the async control dispatcher".into(),
                 )),
                 false,
             ),
@@ -5040,6 +5053,156 @@ impl CockpitShell {
             sidebar_mode: self.sidebar_mode,
             right_tab: self.runtime.controller().active_right_drawer_tab(),
         }
+    }
+
+    /// Captures the target GPUI window in-process via macOS Metal (`CAMetalLayer`) outside any active `AppCell` borrow
+    /// and writes the resulting PNG atomically with `0o600` permissions (`PROG-064`).
+    fn execute_control_capture_screenshot(
+        &mut self,
+        window_target: ScreenshotWindow,
+        open: bool,
+        output: Option<String>,
+        reply: mpsc::SyncSender<Result<JsonValue, ControlError>>,
+        timed_out: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let main_window_handle = self.window_handle;
+        let settings_slot = Rc::clone(&self.settings_slot);
+        let settings_window_id = Rc::clone(&self.settings_window_id);
+        cx.spawn(async move |this, cx| {
+            if timed_out.load(Ordering::SeqCst) {
+                return;
+            }
+            let resolved_path = match control_socket::plan_screenshot_output_path(
+                window_target,
+                output.as_deref(),
+            ) {
+                Ok(path) => path,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
+
+            let mut opened_settings_now = false;
+            if window_target == ScreenshotWindow::Settings {
+                let needs_open =
+                    match this.update(cx, |shell, cx| !shell.is_settings_window_open(cx)) {
+                        Ok(needs) => needs,
+                        Err(err) => {
+                            let _ = reply.send(Err(ControlError::ExecutionFailed(format!(
+                                "cockpit shell unavailable during screenshot capture: {err}"
+                            ))));
+                            return;
+                        }
+                    };
+                if needs_open {
+                    if !open {
+                        let _ = reply.send(Err(ControlError::ExecutionFailed(
+                            "Settings window is not open; pass `--open` (or `open: true`) or run `owo-mux ctl ui settings open` first".into(),
+                        )));
+                        return;
+                    }
+                    let _ = cx.update(|cx| {
+                        if let Some(cockpit) = this.upgrade() {
+                            settings_window::open_or_focus_settings_window(
+                                &cockpit,
+                                &settings_slot,
+                                &settings_window_id,
+                                cx,
+                            );
+                        }
+                    });
+                    opened_settings_now = true;
+                }
+            }
+
+            if opened_settings_now {
+                cx.background_executor()
+                    .timer(SETTINGS_CAPTURE_READY_DELAY)
+                    .await;
+                if timed_out.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+
+            let target_info: Result<(*mut std::ffi::c_void, Option<u32>), ControlError> = cx
+                .update(|cx| {
+                    let target_handle: AnyWindowHandle = match window_target {
+                        ScreenshotWindow::Main => main_window_handle,
+                        ScreenshotWindow::Settings => {
+                            settings_slot.get().map(Into::into).ok_or_else(|| {
+                                ControlError::ExecutionFailed(
+                                    "Settings window is unavailable for capture".into(),
+                                )
+                            })?
+                        }
+                    };
+                    let inner = target_handle
+                        .update(cx, |_, window, _| {
+                            window.refresh();
+                            let ns_view = macos_capture::extract_ns_view_ptr(window)?;
+                            let cg_window_id = macos_window::cg_window_id_from_window(window);
+                            Ok::<_, CoreError>((ns_view, cg_window_id))
+                        })
+                        .map_err(|err| {
+                            ControlError::ExecutionFailed(format!(
+                                "failed to access `{}` window for capture: {err}",
+                                window_target.as_str()
+                            ))
+                        })?;
+                    inner.map_err(ControlError::Core)
+                })
+                .unwrap_or_else(|err| {
+                    Err(ControlError::ExecutionFailed(format!(
+                        "GPUI app context unavailable during screenshot capture: {err}"
+                    )))
+                });
+
+            let result = match target_info {
+                Ok((ns_view, cg_window_id)) => match macos_capture::capture_ns_view_png(ns_view) {
+                    Ok(captured) => control_socket::write_captured_png_atomically(
+                        &resolved_path,
+                        &captured.png_bytes,
+                    )
+                    .map(|bytes| {
+                        let mut out = BTreeMap::new();
+                        out.insert(
+                            "window".into(),
+                            JsonValue::String(window_target.as_str().into()),
+                        );
+                        out.insert(
+                            "window_id".into(),
+                            cg_window_id
+                                .map(|id| JsonValue::Integer(i64::from(id)))
+                                .unwrap_or(JsonValue::Null),
+                        );
+                        out.insert(
+                            "path".into(),
+                            JsonValue::String(resolved_path.path.display().to_string()),
+                        );
+                        out.insert(
+                            "bytes".into(),
+                            JsonValue::Integer(i64::try_from(bytes).unwrap_or(i64::MAX)),
+                        );
+                        out.insert(
+                            "width".into(),
+                            JsonValue::Integer(i64::from(captured.width)),
+                        );
+                        out.insert(
+                            "height".into(),
+                            JsonValue::Integer(i64::from(captured.height)),
+                        );
+                        out.insert("backend".into(), JsonValue::String("metal".into()));
+                        JsonValue::Object(out)
+                    }),
+                    Err(err) => Err(ControlError::Core(err)),
+                },
+                Err(err) => Err(err),
+            };
+            let _ = reply.send(result);
+        })
+        .detach();
     }
 
     /// Projects realized macOS `CGWindowID`s for the main cockpit and open Settings windows (`RULE-027`).
