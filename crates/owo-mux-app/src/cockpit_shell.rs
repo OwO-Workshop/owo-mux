@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, AnyView, AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle,
-    DispatchPhase, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent,
-    Size, StyleRefinement, Subscription, Task, WeakEntity, Window, WindowHandle, canvas, div,
-    prelude::*, px, rgb, rgba,
+    DispatchPhase, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollDelta, ScrollWheelEvent, Size, StyleRefinement, Subscription, Task, WeakEntity,
+    Window, WindowHandle, canvas, div, prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
     ActiveAssetSelections, ActiveRepoResolution, AddonHandoffAction, AgentRegistry,
@@ -45,8 +45,9 @@ use owo_mux_core::{
     SpeakRefreshDecision, SpeakStoreFingerprint, SpeakTabMode, StatusBarInput,
     StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalCursor,
-    TerminalKeyInput, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
-    TerminalScroll, TerminalSettings, TerminalSettingsUpdate, TerminalSize, TerminalSnapshot, ThemeColors,
+    TerminalKeyInput, TerminalLinkSpan, TerminalMouseAction, TerminalMouseButton,
+    TerminalMouseEvent, TerminalScroll, TerminalSettings, TerminalSettingsUpdate, TerminalSize,
+    TerminalSnapshot, ThemeColors,
     ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase,
     TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, ToastActionButton, ToastCenter,
     ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest, UiHeartbeat,
@@ -73,7 +74,7 @@ use owo_mux_core::{
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
     resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_handoff,
     resolve_and_parse_ghostty_import,
-    resolve_relative_artifact_path, resolve_restored_working_directory,
+    resolve_relative_artifact_path, resolve_restored_working_directory, resolve_cmd_hover_link,
     resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
     resolve_target_session_id, sanitize_speak_terminal_insert_text, serialize_ambient_state, serialize_ambients_list_payload,
     serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
@@ -162,7 +163,7 @@ use crate::terminal_canvas::{
     ShapedRowCache, TerminalContextMenuState, TerminalRenderConfig, TerminalSelectionState,
     clamp_menu_origin, compute_terminal_size_from_pixels_with_padding,
     estimate_terminal_context_menu_height, measure_cell_width_with_config, paint_terminal_snapshot,
-    resolve_cmd_click_open_url, resolve_cmd_shift_c_copy_text, resolve_selected_copy_text,
+    resolve_cmd_shift_c_copy_text, resolve_selected_copy_text,
 };
 use crate::theme::{
     ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_WIDTH_PX,
@@ -197,6 +198,8 @@ const INITIAL_CELL_WIDTH_PX: u32 = 8;
 const INITIAL_CELL_HEIGHT_PX: u32 = 19;
 /// Half-period in milliseconds for optional terminal cursor blinking (~530 ms standard macOS caret cadence).
 const CURSOR_BLINK_HALF_PERIOD_MS: u64 = 530;
+/// Maximum logical width in pixels for the floating bottom-left `Cmd`-hovered URL preview chip.
+const TERMINAL_LINK_PREVIEW_MAX_WIDTH_PX: f32 = 520.0;
 /// Maximum lines scrolled per wheel event to keep viewport updates bounded and overflow-safe.
 const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 /// Maximum mouse wheel button reports (`64`/`65`) sent per wheel event to prevent PTY flooding during fast trackpad flicks.
@@ -666,6 +669,10 @@ pub struct CockpitShell {
     shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
     /// Cached terminal geometry, drag/click selection state, and right-click context menu anchor.
     terminal_selection: TerminalSelectionState,
+    /// Latest window-coordinate pointer position recorded while hovering inside the terminal surface.
+    last_terminal_pointer_position: Option<Point<Pixels>>,
+    /// Currently `Cmd`-hovered safe terminal URL and its viewport cell underline spans, if any.
+    hovered_terminal_link: Option<TerminalLinkSpan>,
     /// Active inline rename editor state for a Sidebar Session row or Folder header, if any.
     sidebar_rename: Option<InlineSidebarRename>,
     /// Current 2-state display mode of the Left Sessions Sidebar (`Expanded` or `Condensed`).
@@ -1450,6 +1457,8 @@ impl CockpitShell {
             shell.cursor_blink_next_toggle_ms = None;
             shell.cursor_blink_visible = true;
             shell.mouse_hidden_while_typing = false;
+            shell.hovered_terminal_link = None;
+            shell.last_terminal_pointer_position = None;
             shell.reschedule_deadline_timer(cx);
             shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
         });
@@ -1486,6 +1495,8 @@ impl CockpitShell {
             mouse_hidden_while_typing: false,
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
+            last_terminal_pointer_position: None,
+            hovered_terminal_link: None,
             sidebar_rename: None,
             sidebar_mode,
             sidebar_context_menu: None,
@@ -1853,6 +1864,8 @@ impl CockpitShell {
             shell.cursor_blink_next_toggle_ms = None;
             shell.cursor_blink_visible = true;
             shell.mouse_hidden_while_typing = false;
+            shell.hovered_terminal_link = None;
+            shell.last_terminal_pointer_position = None;
             shell.reschedule_deadline_timer(cx);
             shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
         });
@@ -1889,6 +1902,8 @@ impl CockpitShell {
             mouse_hidden_while_typing: false,
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
+            last_terminal_pointer_position: None,
+            hovered_terminal_link: None,
             sidebar_rename: None,
             sidebar_mode,
             sidebar_context_menu: None,
@@ -2761,6 +2776,7 @@ impl CockpitShell {
             eprintln!("owo-mux failed to focus reattached remote session {session_id}: {err}");
         }
         self.dismiss_transient_overlays();
+        self.last_terminal_pointer_position = None;
         self.last_error = None;
         self.last_toasted_error = None;
         if let Some(active_id) = self.runtime.controller().active_session_id()
@@ -5206,6 +5222,7 @@ impl CockpitShell {
         self.sidebar_drag = None;
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
+        self.hovered_terminal_link = None;
         self.tickets.dismiss_runbook_popover();
         self.addons_panel.dismiss_all();
         self.dismiss_artifact_hover_preview_internal();
@@ -5299,6 +5316,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_transient_overlays();
+        self.last_terminal_pointer_position = None;
         self.last_error = None;
         self.last_toasted_error = None;
         if let Some(active_id) = self.runtime.controller().active_session_id()
@@ -5751,6 +5769,7 @@ impl CockpitShell {
         self.sidebar_drag = None;
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
+        self.hovered_terminal_link = None;
         self.tickets.dismiss_runbook_popover();
         self.dismiss_artifact_hover_preview_internal();
         let initial_pack = active_builtin_icon_for_session(
@@ -12027,34 +12046,15 @@ impl CockpitShell {
             cx.notify();
             return;
         };
-        if is_cmd_click_open_url_gesture(
-            event.click_count,
-            KeyModifiers {
-                control: event.modifiers.control,
-                alt: event.modifiers.alt,
-                shift: event.modifiers.shift,
-                platform: event.modifiers.platform,
-            },
-        ) {
+        if is_cmd_click_open_url_gesture(event.click_count, to_key_modifiers(event.modifiers)) {
+            self.terminal_selection.clear();
             if !had_open_overlay
-                && self.ensure_fresh_snapshot()
-                && let Some(snapshot) = self.cached_snapshot.as_ref()
-                && let Some(cell) = self.terminal_selection.hit_test(event.position, snapshot)
+                && let Some(link) = self.resolve_terminal_link_at(event.position)
             {
-                let osc8_hyperlink = match self.runtime.active_hyperlink_at(cell.col, cell.row) {
-                    Ok(uri) => uri,
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
-                        None
-                    }
-                };
-                if let Some(url) =
-                    resolve_cmd_click_open_url(snapshot, cell, osc8_hyperlink.as_deref())
-                {
-                    self.last_error = None;
-                    cx.open_url(&url);
-                }
+                self.last_error = None;
+                cx.open_url(&link.url);
             }
+            self.hovered_terminal_link = None;
             cx.notify();
             return;
         }
@@ -12149,6 +12149,7 @@ impl CockpitShell {
         let had_open_overlay = self.has_open_overlay(active_id);
         self.focus_terminal_from_pointer(window, cx);
         self.terminal_selection.dismiss_context_menu();
+        self.hovered_terminal_link = None;
         if let Some(active_id) = active_id {
             if !had_open_overlay && self.query_active_mouse_tracking(cx) && !event.modifiers.shift {
                 self.forward_terminal_mouse_press(active_id, TerminalMouseButton::Right, event, cx);
@@ -12337,6 +12338,92 @@ impl CockpitShell {
         true
     }
 
+    /// Resolves a safe browser-openable terminal link and its viewport cell underline spans at `position`.
+    fn resolve_terminal_link_at(&mut self, position: Point<Pixels>) -> Option<TerminalLinkSpan> {
+        let active_id = self.runtime.controller().active_session_id()?;
+        if self.has_open_overlay(Some(active_id))
+            || !self.terminal_selection.contains_point(position)
+            || !self.ensure_fresh_snapshot()
+        {
+            return None;
+        }
+        let snapshot = Arc::clone(self.cached_snapshot.as_ref()?);
+        let cell = self.terminal_selection.hit_test(position, &snapshot)?;
+        resolve_cmd_hover_link(&snapshot, cell, |col, row| {
+            match self.runtime.active_hyperlink_at(col, row) {
+                Ok(uri) => uri,
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    None
+                }
+            }
+        })
+    }
+
+    /// Recomputes `hovered_terminal_link` for `(position, modifiers)`, notifying only the terminal panel when it changes.
+    fn update_hovered_terminal_link(
+        &mut self,
+        position: Option<Point<Pixels>>,
+        modifiers: KeyModifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let next_link = if is_cmd_link_modifier_active(modifiers)
+            && !self.terminal_selection.is_dragging()
+            && !self.right_drawer_resize.is_dragging()
+            && self.sidebar_drag.is_none()
+            && !cx.has_active_drag()
+        {
+            position.and_then(|pos| self.resolve_terminal_link_at(pos))
+        } else {
+            None
+        };
+        if self.hovered_terminal_link != next_link {
+            self.hovered_terminal_link = next_link;
+            self.notify_panels(PanelDirtyMask::TERMINAL, cx);
+        }
+    }
+
+    /// Clears `hovered_terminal_link` (and optionally `last_terminal_pointer_position`), notifying only on state change.
+    fn clear_hovered_terminal_link(&mut self, clear_pointer_pos: bool, cx: &mut Context<Self>) {
+        if clear_pointer_pos {
+            self.last_terminal_pointer_position = None;
+        }
+        if self.hovered_terminal_link.take().is_some() {
+            self.notify_panels(PanelDirtyMask::TERMINAL, cx);
+        }
+    }
+
+    /// Tracks the latest pointer coordinate over the terminal canvas and refreshes `Cmd`-hovered link state.
+    fn handle_terminal_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_terminal_pointer_position = Some(event.position);
+        self.update_hovered_terminal_link(
+            Some(event.position),
+            to_key_modifiers(event.modifiers),
+            cx,
+        );
+    }
+
+    /// Refreshes or clears `Cmd`-hovered terminal link underlines and preview immediately when modifier keys change.
+    fn handle_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = to_key_modifiers(event.modifiers);
+        if !is_cmd_link_modifier_active(modifiers) {
+            self.clear_hovered_terminal_link(false, cx);
+            return;
+        }
+        let pointer_pos = self.last_terminal_pointer_position;
+        self.update_hovered_terminal_link(pointer_pos, modifiers, cx);
+    }
+
     /// Routes root pointer movement to active right-drawer resize drags and Sidebar Session/Folder drags first, falling back to terminal text selection drags.
     fn handle_root_mouse_move(
         &mut self,
@@ -12349,18 +12436,22 @@ impl CockpitShell {
             self.notify_panels(PanelDirtyMask::TERMINAL, cx);
         }
         if self.right_drawer_resize.is_dragging() {
+            self.clear_hovered_terminal_link(true, cx);
             self.handle_resize_drag_mouse_move(event, window, cx);
             return;
         }
         if self.handle_sidebar_drag_mouse_move(event, cx) {
+            self.clear_hovered_terminal_link(true, cx);
             return;
         }
         if cx.has_active_drag() {
+            self.clear_hovered_terminal_link(true, cx);
             self.terminal_selection.end_drag();
             return;
         }
         let active_id = self.runtime.controller().active_session_id();
         if self.terminal_selection.is_dragging() {
+            self.clear_hovered_terminal_link(false, cx);
             if self.terminal_selection.handle_mouse_drag(
                 active_id,
                 event.position,
@@ -12370,6 +12461,9 @@ impl CockpitShell {
                 cx.notify();
             }
             return;
+        }
+        if !self.terminal_selection.contains_point(event.position) {
+            self.clear_hovered_terminal_link(true, cx);
         }
 
         if let Some(button) = self.terminal_selection.reported_button_for(active_id) {
@@ -13324,6 +13418,7 @@ impl CockpitShell {
         if inverted_delta == 0 {
             return;
         }
+        self.clear_hovered_terminal_link(false, cx);
 
         let mouse_tracking = self.query_active_mouse_tracking(cx);
         if mouse_tracking && !event.modifiers.shift {
@@ -13414,7 +13509,13 @@ impl CockpitShell {
         let mouse_hidden_while_typing = self.mouse_hidden_while_typing;
         let ambient_visible = self.ambient_sliver.is_visible();
         let shell_entity = cx.entity().clone();
-        let has_active_session = self.runtime.controller().active_session_id().is_some();
+        let active_session_id = self.runtime.controller().active_session_id();
+        let has_active_session = active_session_id.is_some();
+        let hovered_link = (!self.has_open_overlay(active_session_id))
+            .then(|| self.hovered_terminal_link.clone())
+            .flatten();
+        let hovered_link_for_paint = hovered_link.clone();
+        let hovered_link_active = hovered_link.is_some();
         let active_drop_hosts: Vec<&str> = self
             .in_flight_remote_drops
             .values()
@@ -13446,6 +13547,7 @@ impl CockpitShell {
                         cell_width,
                         is_focused,
                         selection.map(|active| (active, selection_colors)),
+                        hovered_link_for_paint.as_ref(),
                         active_cache,
                         window,
                         cx,
@@ -13503,9 +13605,17 @@ impl CockpitShell {
                     })
                     .cursor(if mouse_hidden_while_typing {
                         CursorStyle::None
+                    } else if hovered_link_active {
+                        CursorStyle::PointingHand
                     } else {
                         CursorStyle::IBeam
                     })
+                    .on_hover(cx.listener(|shell, hovered: &bool, _window, cx| {
+                        if !*hovered {
+                            shell.clear_hovered_terminal_link(true, cx);
+                        }
+                    }))
+                    .on_mouse_move(cx.listener(Self::handle_terminal_mouse_move))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(Self::handle_terminal_mouse_down),
@@ -13531,6 +13641,27 @@ impl CockpitShell {
                     .text_sm()
                     .text_color(rgb(colors.text_secondary))
                     .child("Press ⌘N to start a local interactive Terminal Session.")
+            })
+            .when_some(hovered_link, |el, link| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_2()
+                        .left_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(colors.bg_panel))
+                        .border_1()
+                        .border_color(rgb(colors.border_accent))
+                        .shadow_md()
+                        .max_w(px(TERMINAL_LINK_PREVIEW_MAX_WIDTH_PX))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(rgb(colors.text_primary))
+                        .child(format!("⌘ Click · {}", link.url)),
+                )
             })
             .when_some(drop_status_banner, |el, status_msg| {
                 el.child(
@@ -16679,6 +16810,7 @@ impl Render for CockpitShell {
             .on_action(cx.listener(Self::handle_toggle_tickets_kanban))
             .on_action(cx.listener(Self::handle_toggle_system_monitor))
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, _window, cx| {
@@ -18609,13 +18741,14 @@ fn is_copy_visible_screen_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
         && key.eq_ignore_ascii_case("c")
 }
 
-/// Returns `true` when a left mouse-down event is a plain single `Cmd+Click` gesture for opening URLs.
+/// Returns `true` when `Cmd` alone is held (without `Ctrl`, `Alt`, or `Shift`) for terminal link hover and open.
+const fn is_cmd_link_modifier_active(modifiers: KeyModifiers) -> bool {
+    modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift
+}
+
+/// Returns `true` when a left mouse-down event is a plain `Cmd+Click` gesture for opening URLs.
 const fn is_cmd_click_open_url_gesture(click_count: usize, modifiers: KeyModifiers) -> bool {
-    click_count == 1
-        && modifiers.platform
-        && !modifiers.control
-        && !modifiers.alt
-        && !modifiers.shift
+    click_count >= 1 && is_cmd_link_modifier_active(modifiers)
 }
 
 /// Enables default lid-safe Keep Alive on startup, returning any OS assertion error message without crashing (`RULE-025`).
@@ -20701,10 +20834,25 @@ mod tests {
     }
 
     #[test]
-    fn cmd_click_open_url_gesture_requires_plain_single_cmd_click() {
+    fn cmd_click_open_url_gesture_requires_plain_cmd_click() {
         let cmd_only = key_modifiers(true, false, false, false);
+        assert!(is_cmd_link_modifier_active(cmd_only));
+        assert!(!is_cmd_link_modifier_active(key_modifiers(
+            false, false, false, false
+        )));
+        assert!(!is_cmd_link_modifier_active(key_modifiers(
+            true, false, false, true
+        )));
+        assert!(!is_cmd_link_modifier_active(key_modifiers(
+            true, false, true, false
+        )));
+        assert!(!is_cmd_link_modifier_active(key_modifiers(
+            true, true, false, false
+        )));
+
+        assert!(!is_cmd_click_open_url_gesture(0, cmd_only));
         assert!(is_cmd_click_open_url_gesture(1, cmd_only));
-        assert!(!is_cmd_click_open_url_gesture(2, cmd_only));
+        assert!(is_cmd_click_open_url_gesture(2, cmd_only));
         assert!(!is_cmd_click_open_url_gesture(
             1,
             key_modifiers(false, false, false, false)

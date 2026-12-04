@@ -4,10 +4,11 @@ use owo_mux_core::{
     CellGlyph, CockpitRuntime, CoreError, Host, HostId, MAX_OSC52_CLIPBOARD_BYTES,
     SimSessionBackend, SimTerminalBackend, SmartCopyTarget, TerminalBackend, TerminalCell,
     TerminalCellPoint, TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalGridGeometry,
-    TerminalPalette, TerminalRowMeta, TerminalScroll, TerminalSelection, TerminalSelectionMode,
-    TerminalSize, TerminalSnapshot, extract_logical_line_at, extract_selected_text,
+    TerminalLinkRowSpan, TerminalLinkSpan, TerminalPalette, TerminalRowMeta, TerminalScroll,
+    TerminalSelection, TerminalSelectionMode, TerminalSize, TerminalSnapshot,
+    extract_logical_line_at, extract_openable_url_span_at, extract_selected_text,
     extract_smart_target_at, extract_word_at, hit_test_terminal_cell, is_safe_openable_url,
-    resolve_smart_copy_target,
+    resolve_cmd_hover_link, resolve_smart_copy_target,
 };
 
 fn make_snapshot_from_rows(rows: Vec<(&str, bool)>, cols: usize) -> TerminalSnapshot {
@@ -921,4 +922,318 @@ fn cockpit_runtime_delegates_active_hyperlink_and_output_block_queries() -> Resu
     assert_eq!(sim_terminal.output_block_at(None)?, None);
 
     Ok(())
+}
+
+#[test]
+fn extract_openable_url_span_handles_http_https_www_wrapping_punctuation_wide_glyphs_and_rejects_unsafe()
+{
+    let snapshot = make_snapshot_from_rows(
+        vec![
+            ("see (https://example.com/a?x=1&y=2).", false),
+            (
+                "[docs](https://en.wikipedia.org/wiki/Rust_(lang)), ok",
+                false,
+            ),
+            ("visit www.example.com/docs/intro. and http://127.0.0.1:8080/ok!", false),
+            ("bad file:///etc/passwd javascript:alert(1) data:text/html,hi", false),
+            ("no foo.www.example.com a_www.example.com /www.example.com www.rs", false),
+        ],
+        66,
+    );
+
+    assert_eq!(
+        extract_openable_url_span_at(&snapshot, TerminalCellPoint { col: 10, row: 0 }),
+        Some(TerminalLinkSpan {
+            url: "https://example.com/a?x=1&y=2".to_string(),
+            segments: vec![TerminalLinkRowSpan {
+                row: 0,
+                start_col: 5,
+                end_col: 33,
+            }],
+        })
+    );
+    assert_eq!(
+        extract_openable_url_span_at(&snapshot, TerminalCellPoint { col: 4, row: 0 }),
+        None
+    );
+    assert_eq!(
+        extract_openable_url_span_at(&snapshot, TerminalCellPoint { col: 34, row: 0 }),
+        None
+    );
+
+    assert_eq!(
+        extract_openable_url_span_at(&snapshot, TerminalCellPoint { col: 15, row: 1 }),
+        Some(TerminalLinkSpan {
+            url: "https://en.wikipedia.org/wiki/Rust_(lang)".to_string(),
+            segments: vec![TerminalLinkRowSpan {
+                row: 1,
+                start_col: 7,
+                end_col: 47,
+            }],
+        })
+    );
+
+    assert_eq!(
+        extract_openable_url_span_at(&snapshot, TerminalCellPoint { col: 10, row: 2 }),
+        Some(TerminalLinkSpan {
+            url: "https://www.example.com/docs/intro".to_string(),
+            segments: vec![TerminalLinkRowSpan {
+                row: 2,
+                start_col: 6,
+                end_col: 31,
+            }],
+        })
+    );
+    assert_eq!(
+        extract_smart_target_at(&snapshot, TerminalCellPoint { col: 10, row: 2 }),
+        Some(SmartCopyTarget::Url(
+            "https://www.example.com/docs/intro".to_string()
+        ))
+    );
+    assert_eq!(
+        extract_openable_url_span_at(&snapshot, TerminalCellPoint { col: 42, row: 2 }),
+        Some(TerminalLinkSpan {
+            url: "http://127.0.0.1:8080/ok".to_string(),
+            segments: vec![TerminalLinkRowSpan {
+                row: 2,
+                start_col: 38,
+                end_col: 61,
+            }],
+        })
+    );
+
+    for col in [6u16, 28, 48] {
+        assert_eq!(
+            extract_openable_url_span_at(&snapshot, TerminalCellPoint { col, row: 3 }),
+            None,
+            "unsafe URL scheme must be rejected at col {col}"
+        );
+    }
+    for col in [8u16, 27, 45, 60] {
+        assert_eq!(
+            extract_openable_url_span_at(&snapshot, TerminalCellPoint { col, row: 4 }),
+            None,
+            "invalid bare www boundary must be rejected at col {col}"
+        );
+    }
+
+    let wrapped = make_snapshot_from_rows(
+        vec![
+            ("prefix www.exampl", true),
+            ("e.com/a_(b). ok", false),
+        ],
+        17,
+    );
+    let expected_wrapped = TerminalLinkSpan {
+        url: "https://www.example.com/a_(b)".to_string(),
+        segments: vec![
+            TerminalLinkRowSpan {
+                row: 0,
+                start_col: 7,
+                end_col: 16,
+            },
+            TerminalLinkRowSpan {
+                row: 1,
+                start_col: 0,
+                end_col: 10,
+            },
+        ],
+    };
+    assert_eq!(
+        extract_openable_url_span_at(&wrapped, TerminalCellPoint { col: 8, row: 0 }),
+        Some(expected_wrapped.clone())
+    );
+    assert_eq!(
+        extract_openable_url_span_at(&wrapped, TerminalCellPoint { col: 5, row: 1 }),
+        Some(expected_wrapped)
+    );
+
+    let mut wide_cells = vec![
+        TerminalCell::from_char('見', TerminalCellStyle::default(), 2),
+        TerminalCell {
+            glyph: CellGlyph::EMPTY,
+            style: TerminalCellStyle::default(),
+            display_width: 0,
+            ..TerminalCell::blank()
+        },
+        TerminalCell::from_char(' ', TerminalCellStyle::default(), 1),
+    ];
+    for ch in "https://example.com/".chars() {
+        wide_cells.push(TerminalCell::from_char(ch, TerminalCellStyle::default(), 1));
+    }
+    wide_cells.push(TerminalCell::from_char('漢', TerminalCellStyle::default(), 2));
+    wide_cells.push(TerminalCell {
+        glyph: CellGlyph::EMPTY,
+        style: TerminalCellStyle::default(),
+        display_width: 0,
+        ..TerminalCell::blank()
+    });
+    wide_cells.push(TerminalCell::from_char('a', TerminalCellStyle::default(), 1));
+    wide_cells.push(TerminalCell::blank());
+    let wide_cols = wide_cells.len() as u16;
+    let wide_snapshot = TerminalSnapshot {
+        cols: wide_cols,
+        rows: 1,
+        cells: wide_cells,
+        row_meta: vec![TerminalRowMeta::default()],
+        graphemes: Vec::new(),
+        cursor: TerminalCursor::new(0, 0, true),
+        palette: TerminalPalette::default(),
+    };
+    let expected_wide = TerminalLinkSpan {
+        url: "https://example.com/漢a".to_string(),
+        segments: vec![TerminalLinkRowSpan {
+            row: 0,
+            start_col: 3,
+            end_col: 25,
+        }],
+    };
+    assert_eq!(
+        extract_openable_url_span_at(&wide_snapshot, TerminalCellPoint { col: 24, row: 0 }),
+        Some(expected_wide)
+    );
+
+    let extra_www = make_snapshot_from_rows(
+        vec![
+            ("url=\"www.example.com:8080/p\" bad www.example.com:99999/x", false),
+        ],
+        60,
+    );
+    assert_eq!(
+        extract_openable_url_span_at(&extra_www, TerminalCellPoint { col: 10, row: 0 }),
+        Some(TerminalLinkSpan {
+            url: "https://www.example.com:8080/p".to_string(),
+            segments: vec![TerminalLinkRowSpan {
+                row: 0,
+                start_col: 5,
+                end_col: 26,
+            }],
+        })
+    );
+    assert_eq!(
+        extract_openable_url_span_at(&extra_www, TerminalCellPoint { col: 40, row: 0 }),
+        None
+    );
+}
+
+#[test]
+fn resolve_cmd_hover_link_prefers_safe_osc8_spans_across_wraps_and_blocks_unsafe_osc8() {
+    let snapshot = make_snapshot_from_rows(
+        vec![
+            ("012345678901234567 Open ", true),
+            ("Docs now", false),
+            ("https://example.com/safe", false),
+        ],
+        24,
+    );
+
+    let osc8_lookup = |col: u16, row: u16| -> Option<String> {
+        let on_first_link = (row == 0 && (19..=23).contains(&col))
+            || (row == 1 && (0..=3).contains(&col));
+        if on_first_link {
+            Some("https://example.com/docs".to_string())
+        } else if row == 1 && (5..=7).contains(&col) {
+            Some("https://example.com/other".to_string())
+        } else {
+            None
+        }
+    };
+
+    let expected_osc8 = TerminalLinkSpan {
+        url: "https://example.com/docs".to_string(),
+        segments: vec![
+            TerminalLinkRowSpan {
+                row: 0,
+                start_col: 19,
+                end_col: 23,
+            },
+            TerminalLinkRowSpan {
+                row: 1,
+                start_col: 0,
+                end_col: 3,
+            },
+        ],
+    };
+    assert_eq!(
+        resolve_cmd_hover_link(&snapshot, TerminalCellPoint { col: 1, row: 1 }, osc8_lookup),
+        Some(expected_osc8)
+    );
+
+    assert_eq!(
+        resolve_cmd_hover_link(&snapshot, TerminalCellPoint { col: 2, row: 2 }, |_, _| {
+            Some("javascript:alert(1)".to_string())
+        }),
+        None
+    );
+    assert_eq!(
+        resolve_cmd_hover_link(&snapshot, TerminalCellPoint { col: 2, row: 2 }, |_, _| {
+            Some("file:///etc/passwd".to_string())
+        }),
+        None
+    );
+    assert_eq!(
+        resolve_cmd_hover_link(&snapshot, TerminalCellPoint { col: 2, row: 2 }, |_, _| None),
+        Some(TerminalLinkSpan {
+            url: "https://example.com/safe".to_string(),
+            segments: vec![TerminalLinkRowSpan {
+                row: 2,
+                start_col: 0,
+                end_col: 23,
+            }],
+        })
+    );
+    assert_eq!(
+        resolve_cmd_hover_link(&snapshot, TerminalCellPoint { col: 2, row: 2 }, |_, _| {
+            Some("   ".to_string())
+        }),
+        Some(TerminalLinkSpan {
+            url: "https://example.com/safe".to_string(),
+            segments: vec![TerminalLinkRowSpan {
+                row: 2,
+                start_col: 0,
+                end_col: 23,
+            }],
+        })
+    );
+
+    let wide_osc8 = TerminalSnapshot {
+        cols: 6,
+        rows: 1,
+        cells: vec![
+            TerminalCell::from_char(' ', TerminalCellStyle::default(), 1),
+            TerminalCell::from_char('漢', TerminalCellStyle::default(), 2),
+            TerminalCell {
+                glyph: CellGlyph::EMPTY,
+                style: TerminalCellStyle::default(),
+                display_width: 0,
+                ..TerminalCell::blank()
+            },
+            TerminalCell::from_char('字', TerminalCellStyle::default(), 2),
+            TerminalCell {
+                glyph: CellGlyph::EMPTY,
+                style: TerminalCellStyle::default(),
+                display_width: 0,
+                ..TerminalCell::blank()
+            },
+            TerminalCell::from_char(' ', TerminalCellStyle::default(), 1),
+        ],
+        row_meta: vec![TerminalRowMeta::default()],
+        graphemes: Vec::new(),
+        cursor: TerminalCursor::new(0, 0, true),
+        palette: TerminalPalette::default(),
+    };
+    assert_eq!(
+        resolve_cmd_hover_link(&wide_osc8, TerminalCellPoint { col: 2, row: 0 }, |col, row| {
+            (row == 0 && (col == 1 || col == 3))
+                .then(|| "https://example.com/cjk".to_string())
+        }),
+        Some(TerminalLinkSpan {
+            url: "https://example.com/cjk".to_string(),
+            segments: vec![TerminalLinkRowSpan {
+                row: 0,
+                start_col: 1,
+                end_col: 4,
+            }],
+        })
+    );
 }

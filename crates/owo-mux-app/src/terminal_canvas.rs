@@ -11,12 +11,13 @@ use owo_mux_core::{
     ABSENT_ROW_ID, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG,
     DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TERMINAL_LINE_HEIGHT_PX, MAX_TERMINAL_PADDING_PX,
     SessionId, SmartCopyTarget, TerminalCell, TerminalCellPoint, TerminalCellStyle,
-    TerminalCursorStyle, TerminalGridGeometry, TerminalMouseButton, TerminalMouseSurface,
-    TerminalPalette, TerminalPalettePreset, TerminalRgb, TerminalRowMeta, TerminalSelection,
-    TerminalSelectionMode, TerminalSettings, TerminalSize, TerminalSnapshot, ThemeColors,
-    extract_selected_text, hit_test_terminal_cell, is_safe_openable_url,
-    resolve_smart_copy_target,
+    TerminalCursorStyle, TerminalGridGeometry, TerminalLinkSpan, TerminalMouseButton,
+    TerminalMouseSurface, TerminalPalette, TerminalPalettePreset, TerminalRgb, TerminalRowMeta,
+    TerminalSelection, TerminalSelectionMode, TerminalSettings, TerminalSize, TerminalSnapshot,
+    ThemeColors, extract_selected_text, hit_test_terminal_cell,
 };
+#[cfg(test)]
+use owo_mux_core::{is_safe_openable_url, resolve_smart_copy_target};
 
 use crate::theme::{
     TERMINAL_CONTEXT_MENU_HEIGHT_PX, TERMINAL_CONTEXT_MENU_MARGIN_PX,
@@ -77,6 +78,8 @@ const PURE_WHITE_RGB: TerminalRgb = TerminalRgb {
 };
 /// Underline stroke thickness in logical pixels.
 const UNDERLINE_THICKNESS_PX: f32 = 1.0;
+/// Accent underline stroke thickness in logical pixels for a `Cmd`-hovered terminal link.
+const HOVERED_LINK_UNDERLINE_THICKNESS_PX: f32 = 1.5;
 /// Maximum cached shaped terminal rows retained across frames and Session switches (~8x a 65-row 4K viewport).
 pub const MAX_SHAPED_ROW_CACHE_ENTRIES: usize = 512;
 /// First printable non-space ASCII byte cached in the L1-resident direct-glyph table (`'!'`).
@@ -1877,6 +1880,7 @@ pub fn resolve_cmd_shift_c_copy_text<E>(
 
 /// Resolves a safe browser-openable `http(s)://` URL under `cell` for `Cmd+Click`, preferring
 /// native OSC 8 hyperlinks and blocking non-HTTP(S) schemes such as `file://` or `javascript:`.
+#[cfg(test)]
 pub fn resolve_cmd_click_open_url(
     snapshot: &TerminalSnapshot,
     cell: TerminalCellPoint,
@@ -1948,6 +1952,7 @@ pub fn paint_terminal_snapshot(
     cell_width: Pixels,
     is_focused: bool,
     selection: Option<(TerminalSelection, TerminalSelectionColors)>,
+    hovered_link: Option<&TerminalLinkSpan>,
     shaped_cache: &mut ShapedRowCache,
     window: &mut Window,
     _cx: &mut App,
@@ -1962,6 +1967,7 @@ pub fn paint_terminal_snapshot(
             cell_width,
             is_focused,
             selection,
+            hovered_link,
             shaped_cache,
             window,
         );
@@ -2010,6 +2016,7 @@ pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
     cell_width: Pixels,
     is_focused: bool,
     selection: Option<(TerminalSelection, TerminalSelectionColors)>,
+    hovered_link: Option<&TerminalLinkSpan>,
     shaped_cache: &mut ShapedRowCache<S::Line>,
     surface: &mut S,
 ) {
@@ -2146,6 +2153,18 @@ pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
                     );
                 }
             }
+            if let Some(link) = hovered_link {
+                paint_hovered_link_underlines(
+                    frame,
+                    origin_y,
+                    visible_rows,
+                    snapshot.cols,
+                    link,
+                    theme_colors.border_accent,
+                    shaped_cache,
+                    surface,
+                );
+            }
         });
     }
 
@@ -2158,6 +2177,54 @@ pub fn paint_terminal_snapshot_to_surface<S: TerminalPaintSurface>(
         shaped_cache,
         surface,
     );
+}
+
+/// Paints crisp accent underlines beneath every visible `TerminalLinkRowSpan` of a `Cmd`-hovered URL.
+#[allow(clippy::too_many_arguments)]
+fn paint_hovered_link_underlines<S: TerminalPaintSurface>(
+    frame: FrameRenderContext<'_>,
+    origin_y: Pixels,
+    visible_rows: usize,
+    snapshot_cols: u16,
+    link: &TerminalLinkSpan,
+    accent_color_rgb: u32,
+    shaped_cache: &ShapedRowCache<S::Line>,
+    surface: &mut S,
+) {
+    let Some(max_col) = snapshot_cols.checked_sub(1) else {
+        return;
+    };
+    let (ascent, descent) = shaped_cache
+        .ascii_table()
+        .and_then(|table| table.regular_metrics())
+        .unwrap_or((
+            frame.metrics.font_size * FALLBACK_ASCENT_RATIO,
+            frame.metrics.font_size * FALLBACK_DESCENT_RATIO,
+        ));
+    let style = UnderlineStyle {
+        color: Some(to_hsla(rgb_from_u32(accent_color_rgb))),
+        thickness: px(HOVERED_LINK_UNDERLINE_THICKNESS_PX),
+        wavy: false,
+    };
+
+    for segment in &link.segments {
+        let row_index = usize::from(segment.row);
+        if row_index >= visible_rows || segment.start_col > max_col {
+            continue;
+        }
+        let end_col = segment.end_col.min(max_col);
+        if end_col < segment.start_col {
+            continue;
+        }
+        let span_cols = usize::from(end_col - segment.start_col) + 1;
+        let row_y = origin_y + frame.metrics.line_height * (row_index as f32);
+        let underline_y = underline_y_for_row(row_y, frame.metrics.line_height, ascent, descent);
+        let origin = Point::new(
+            frame.metrics.origin_x + frame.metrics.cell_width * f32::from(segment.start_col),
+            underline_y,
+        );
+        surface.paint_underline(origin, frame.metrics.cell_width * (span_cols as f32), &style);
+    }
 }
 
 /// Paints the active terminal cursor across all 4 cursor shapes, honoring blink visibility, wide-cell span, opacity, and opaque block text repainting.
@@ -3788,6 +3855,26 @@ mod tests {
             resolve_cmd_click_open_url(&snapshot, TerminalCellPoint { col: 1, row: 0 }, None),
             None
         );
+
+        let www_line = "open www.example.com/docs/intro.";
+        let www_cells: Vec<TerminalCell> = www_line
+            .chars()
+            .map(|ch| TerminalCell::from_char(ch, TerminalCellStyle::default(), 1))
+            .collect();
+        let www_snapshot = TerminalSnapshot {
+            cols: www_cells.len() as u16,
+            rows: 1,
+            cells: www_cells,
+            row_meta: vec![TerminalRowMeta::default()],
+            graphemes: Vec::new(),
+            cursor: owo_mux_core::TerminalCursor::hidden(),
+            palette: TerminalPalette::default(),
+        };
+        assert_eq!(
+            resolve_cmd_click_open_url(&www_snapshot, TerminalCellPoint { col: 8, row: 0 }, None)
+                .as_deref(),
+            Some("https://www.example.com/docs/intro")
+        );
     }
 
     #[test]
@@ -4590,6 +4677,7 @@ mod tests {
             cell_width,
             true,
             None,
+            None,
             &mut cache,
             &mut surface,
         );
@@ -4637,6 +4725,7 @@ mod tests {
             cell_width,
             false,
             None,
+            None,
             &mut cache,
             &mut surface,
         );
@@ -4657,6 +4746,7 @@ mod tests {
             &render_config,
             cell_width,
             false,
+            None,
             None,
             &mut cache,
             &mut surface,
@@ -4951,6 +5041,7 @@ mod tests {
             cell_width,
             false,
             None,
+            None,
             &mut direct_cache,
             &mut direct_surface,
         );
@@ -4965,6 +5056,7 @@ mod tests {
             &render_config,
             cell_width,
             false,
+            None,
             None,
             &mut fallback_cache,
             &mut fallback_surface,
@@ -5025,6 +5117,7 @@ mod tests {
             &render_config,
             cell_width,
             false,
+            None,
             None,
             &mut grapheme_cache,
             &mut grapheme_surface,
@@ -5211,6 +5304,7 @@ mod tests {
             cell_width,
             true,
             None,
+            None,
             &mut cache,
             &mut surface,
         );
@@ -5245,6 +5339,7 @@ mod tests {
             cell_width,
             true,
             None,
+            None,
             &mut cache,
             &mut surface,
         );
@@ -5272,6 +5367,7 @@ mod tests {
             &underline_cfg,
             cell_width,
             true,
+            None,
             None,
             &mut cache,
             &mut surface,
@@ -5307,6 +5403,7 @@ mod tests {
             cell_width,
             true,
             None,
+            None,
             &mut cache,
             &mut surface,
         );
@@ -5329,6 +5426,7 @@ mod tests {
             &blink_off_cfg,
             cell_width,
             true,
+            None,
             None,
             &mut cache,
             &mut surface,
@@ -5602,6 +5700,7 @@ mod tests {
             px(8.0),
             false,
             None,
+            None,
             &mut cache,
             &mut surface,
         );
@@ -5632,6 +5731,7 @@ mod tests {
             px(8.0),
             false,
             None,
+            None,
             &mut cache,
             &mut surface,
         );
@@ -5639,5 +5739,146 @@ mod tests {
             surface.recorded_runs.borrow().is_empty(),
             "second steady-state frame with ligatures must hit RowId ShapedRowCache with 0 shape_line calls"
         );
+    }
+
+    #[test]
+    fn paint_hovered_link_underlines_renders_accent_strokes_across_wrapped_rows() {
+        use owo_mux_core::{TerminalLinkRowSpan, ThemePreset};
+
+        struct LinkUnderlineSurface {
+            underlines: Vec<(Point<Pixels>, Pixels, UnderlineStyle)>,
+            layer_count: usize,
+        }
+
+        impl TerminalPaintSurface for LinkUnderlineSurface {
+            type Line = MockShapedLine;
+
+            fn scale_factor(&self) -> f32 {
+                2.0
+            }
+
+            fn resolve_font(&self, _font: &Font) -> FontId {
+                FontId(1)
+            }
+
+            fn shape_line(
+                &self,
+                text: SharedString,
+                font_size: Pixels,
+                _runs: &[TextRun],
+                _force_width: Option<Pixels>,
+            ) -> Self::Line {
+                MockShapedLine {
+                    text,
+                    font_size,
+                    ascent: px(11.0),
+                    descent: px(3.0),
+                    glyphs: Vec::new(),
+                }
+            }
+
+            fn paint_layer<R>(&mut self, _bounds: Bounds<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R {
+                self.layer_count += 1;
+                f(self)
+            }
+
+            fn paint_quad(&mut self, _quad: PaintQuad) {}
+
+            fn paint_glyph(
+                &mut self,
+                _origin: Point<Pixels>,
+                _font_id: FontId,
+                _glyph_id: u32,
+                _font_size: Pixels,
+                _color: Hsla,
+            ) -> gpui::Result<()> {
+                Ok(())
+            }
+
+            fn paint_emoji(
+                &mut self,
+                _origin: Point<Pixels>,
+                _font_id: FontId,
+                _glyph_id: u32,
+                _font_size: Pixels,
+            ) -> gpui::Result<()> {
+                Ok(())
+            }
+
+            fn paint_underline(
+                &mut self,
+                origin: Point<Pixels>,
+                width: Pixels,
+                style: &UnderlineStyle,
+            ) {
+                self.underlines.push((origin, width, *style));
+            }
+        }
+
+        let snapshot = TerminalSnapshot::blank(20, 2);
+        let bounds = Bounds::new(
+            Point::new(px(0.0), px(0.0)),
+            Size::new(px(240.0), px(80.0)),
+        );
+        let theme = ThemeColors::from_preset(ThemePreset::MonochromeDark);
+        let render_config = TerminalRenderConfig::default();
+        let cell_width = px(8.0);
+        let hovered_link = TerminalLinkSpan {
+            url: "https://www.example.com/wrapped".to_string(),
+            segments: vec![
+                TerminalLinkRowSpan {
+                    row: 0,
+                    start_col: 4,
+                    end_col: 19,
+                },
+                TerminalLinkRowSpan {
+                    row: 1,
+                    start_col: 0,
+                    end_col: 5,
+                },
+                TerminalLinkRowSpan {
+                    row: 9,
+                    start_col: 0,
+                    end_col: 4,
+                },
+            ],
+        };
+        let mut cache = ShapedRowCache::<MockShapedLine>::default();
+        let mut surface = LinkUnderlineSurface {
+            underlines: Vec::new(),
+            layer_count: 0,
+        };
+
+        paint_terminal_snapshot_to_surface(
+            bounds,
+            Some(SessionId::new(1)),
+            &snapshot,
+            theme,
+            &render_config,
+            cell_width,
+            true,
+            None,
+            Some(&hovered_link),
+            &mut cache,
+            &mut surface,
+        );
+
+        assert_eq!(surface.layer_count, 2);
+        assert_eq!(surface.underlines.len(), 2);
+        let expected_color = Some(to_hsla(rgb_from_u32(theme.border_accent)));
+        assert_eq!(surface.underlines[0].0.x, px(TERMINAL_PADDING_PX + 32.0));
+        assert_eq!(surface.underlines[0].1, px(16.0 * 8.0));
+        assert_eq!(
+            surface.underlines[0].2.thickness,
+            px(HOVERED_LINK_UNDERLINE_THICKNESS_PX)
+        );
+        assert_eq!(surface.underlines[0].2.color, expected_color);
+        assert_eq!(surface.underlines[1].0.x, px(TERMINAL_PADDING_PX));
+        assert_eq!(surface.underlines[1].1, px(6.0 * 8.0));
+        assert_eq!(
+            surface.underlines[1].2.thickness,
+            px(HOVERED_LINK_UNDERLINE_THICKNESS_PX)
+        );
+        assert_eq!(surface.underlines[1].2.color, expected_color);
     }
 }

@@ -574,6 +574,7 @@ fn bench_scenario(label: &str, mut snapshot: TerminalSnapshot, dirty_pct: usize)
         cell_width,
         true,
         None,
+        None,
         &mut cache,
         &mut surface,
     );
@@ -593,6 +594,7 @@ fn bench_scenario(label: &str, mut snapshot: TerminalSnapshot, dirty_pct: usize)
             &render_config,
             cell_width,
             true,
+            None,
             None,
             &mut cache,
             &mut surface,
@@ -617,6 +619,7 @@ fn bench_scenario(label: &str, mut snapshot: TerminalSnapshot, dirty_pct: usize)
         &render_config,
         cell_width,
         true,
+        None,
         None,
         &mut cache,
         &mut surface,
