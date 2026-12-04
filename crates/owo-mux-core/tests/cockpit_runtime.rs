@@ -1134,7 +1134,7 @@ fn runtime_keeps_session_running_during_active_subagents_and_viewport_work_indic
             .controller()
             .session(agent_subagents)
             .map(|s| s.status),
-        Some(SessionStatus::NeedsAttention)
+        Some(SessionStatus::Stopped)
     );
     runtime.focus_session(agent_subagents)?;
     assert_eq!(
@@ -1214,7 +1214,7 @@ fn runtime_osc7501_deferred_subagent_completion_survives_pty_output_and_foregrou
     runtime.pump_events_at(4_000)?;
     assert_eq!(
         runtime.controller().session(deferred_osc).map(|s| s.status),
-        Some(SessionStatus::NeedsAttention)
+        Some(SessionStatus::Stopped)
     );
 
     runtime.session_backend_mut().push_output(
@@ -1232,7 +1232,7 @@ fn runtime_osc7501_deferred_subagent_completion_survives_pty_output_and_foregrou
     runtime.pump_events_at(6_000)?;
     assert_eq!(
         runtime.controller().session(deferred_osc).map(|s| s.status),
-        Some(SessionStatus::NeedsAttention)
+        Some(SessionStatus::Stopped)
     );
 
     runtime.session_backend_mut().set_liveness(
@@ -1247,7 +1247,7 @@ fn runtime_osc7501_deferred_subagent_completion_survives_pty_output_and_foregrou
             .controller()
             .session(exit_deferred)
             .map(|s| s.status),
-        Some(SessionStatus::NeedsAttention)
+        Some(SessionStatus::Stopped)
     );
 
     runtime
@@ -1260,10 +1260,10 @@ fn runtime_osc7501_deferred_subagent_completion_survives_pty_output_and_foregrou
         runtime.controller().session(footer_agent).map(|s| s.status),
         Some(SessionStatus::Running)
     );
-    runtime.pump_events_at(footer_cleared_at + owo_mux_core::SILENCE_DEBOUNCE_MS)?;
+    runtime.pump_events_at(footer_cleared_at + owo_mux_core::IDLE_PROMPT_SETTLE_MS)?;
     assert_eq!(
         runtime.controller().session(footer_agent).map(|s| s.status),
-        Some(SessionStatus::NeedsAttention)
+        Some(SessionStatus::Stopped)
     );
     Ok(())
 }
@@ -2192,30 +2192,30 @@ fn runtime_agy_subagent_tray_stays_running_settles_idle_and_ignores_focus_out_re
         Some(None)
     );
 
-    let settled_at = done_at + owo_mux_core::SILENCE_DEBOUNCE_MS;
+    let settled_at = done_at + owo_mux_core::IDLE_PROMPT_SETTLE_MS;
     runtime.pump_events_at(settled_at)?;
     assert_eq!(
         runtime.controller().session(session_a).map(|s| s.status),
-        Some(SessionStatus::NeedsAttention)
+        Some(SessionStatus::Stopped)
     );
     assert_eq!(
         runtime
             .controller()
             .session(session_a)
             .map(|s| s.unread_attention),
-        Some(true)
+        Some(false)
     );
 
     let mut toast_center = owo_mux_core::ToastCenter::new();
     let mut bell = owo_mux_core::SimBellPlayer::new();
     let settings = owo_mux_core::NotificationSettings::default();
-    assert!(toast_center.sync_session_attention_transitions(
+    assert!(!toast_center.sync_session_attention_transitions(
         runtime.controller().sessions(),
         &settings,
         settled_at,
         &mut bell,
     ));
-    assert_eq!(bell.played_kinds().len(), 1);
+    assert_eq!(bell.played_kinds().len(), 0);
 
     runtime.set_timestamp_ms(settled_at + 1_000);
     runtime.focus_session(session_a)?;
@@ -2276,6 +2276,213 @@ fn runtime_agy_subagent_tray_stays_running_settles_idle_and_ignores_focus_out_re
         switch_back_at + 60_000,
         &mut bell,
     ));
-    assert_eq!(bell.played_kinds().len(), 1);
+    assert_eq!(bell.played_kinds().len(), 0);
+    Ok(())
+}
+
+#[test]
+fn runtime_settles_adopted_idle_pane_in_2s_through_redraws_and_flags_visible_error_prompt()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let active_shell = runtime.spawn_local_session("Focused".into(), None)?;
+    let local_host_id = runtime.local_host_id().clone();
+
+    let adopted_idle = runtime.adopt_session(&local_host_id, "Idle Agent".into(), None)?;
+    let adopted_error = runtime.adopt_session(&local_host_id, "Error Agent".into(), None)?;
+    let adopted_active = runtime.adopt_session(&local_host_id, "Active Agent".into(), None)?;
+    assert_eq!(runtime.controller().active_session_id(), Some(active_shell));
+
+    let viewport_size = runtime.viewport_size();
+    for session_id in [adopted_idle, adopted_error, adopted_active] {
+        runtime
+            .session_backend_mut()
+            .spawn_session(owo_mux_core::SessionSpawnConfig {
+                session_id,
+                host_id: local_host_id.clone(),
+                title: None,
+                program: None,
+                args: Vec::new(),
+                working_directory: None,
+                initial_size: viewport_size,
+            })?;
+        runtime.session_backend_mut().set_liveness(
+            session_id,
+            Some(owo_mux_core::SessionProcessLiveness {
+                foreground_job_active: true,
+            }),
+        )?;
+    }
+
+    let calm_idle_screen = concat!(
+        "\x1b[2J\x1b[H",
+        "Fixed the error handling in parser.rs.\r\n",
+        "────────────────────────────────────────\r\n",
+        ">\r\n",
+        "────────────────────────────────────────\r\n",
+        "agy · ctx 18% · ? for shortcuts\r\n",
+    );
+    let statusline_error_screen = concat!(
+        "\x1b[2J\x1b[H",
+        "⚠ Statusline Error\r\n",
+        "⎿  ⚠ Statusline error: command failed: exit status 127\r\n",
+        "   Full logs at: /var/log/agent/statusline.log\r\n",
+        "────────────────────────────────────────\r\n",
+        ">\r\n",
+        "────────────────────────────────────────\r\n",
+        "agy · ctx 24% · ? for shortcuts\r\n",
+    );
+    let active_work_screen = concat!(
+        "\x1b[2J\x1b[H",
+        "⠋ Thinking… (esc to interrupt · 4s)\r\n",
+        "────────────────────────────────────────\r\n",
+        ">\r\n",
+        "────────────────────────────────────────\r\n",
+        "agy · ctx 28% · main\r\n",
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(adopted_idle, calm_idle_screen.as_bytes().to_vec())?;
+    runtime
+        .session_backend_mut()
+        .push_output(adopted_error, statusline_error_screen.as_bytes().to_vec())?;
+    runtime
+        .session_backend_mut()
+        .push_output(adopted_active, active_work_screen.as_bytes().to_vec())?;
+    runtime.pump_events_at(1_000)?;
+
+    assert_eq!(
+        runtime.controller().session(adopted_idle).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    assert_eq!(
+        runtime.controller().session(adopted_error).map(|s| s.status),
+        Some(SessionStatus::Error)
+    );
+    assert_eq!(
+        runtime.controller().session(adopted_active).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(adopted_idle, calm_idle_screen.as_bytes().to_vec())?;
+    runtime
+        .session_backend_mut()
+        .push_output(adopted_error, statusline_error_screen.as_bytes().to_vec())?;
+    runtime.pump_events_at(2_000)?;
+    assert_eq!(
+        runtime.controller().session(adopted_idle).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    assert_eq!(
+        runtime.controller().session(adopted_error).map(|s| s.status),
+        Some(SessionStatus::Error)
+    );
+
+    let settle_at = 1_000 + owo_mux_core::IDLE_PROMPT_SETTLE_MS;
+    runtime.pump_events_at(settle_at)?;
+    assert_eq!(
+        runtime.controller().session(adopted_idle).map(|s| s.status),
+        Some(SessionStatus::Stopped)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_idle)
+            .map(|s| s.unread_attention),
+        Some(false)
+    );
+
+    for redraw_at in [settle_at + 10_000, settle_at + 20_000] {
+        runtime
+            .session_backend_mut()
+            .push_output(adopted_idle, calm_idle_screen.as_bytes().to_vec())?;
+        runtime
+            .session_backend_mut()
+            .push_output(adopted_error, statusline_error_screen.as_bytes().to_vec())?;
+        runtime.pump_events_at(redraw_at)?;
+        assert_eq!(
+            runtime.controller().session(adopted_idle).map(|s| s.status),
+            Some(SessionStatus::Stopped)
+        );
+        assert_eq!(
+            runtime.controller().session(adopted_error).map(|s| s.status),
+            Some(SessionStatus::Error)
+        );
+    }
+
+    let retry_at = settle_at + 25_000;
+    runtime.set_timestamp_ms(retry_at);
+    runtime.send_raw_input(adopted_error, b"retry\r")?;
+    assert_eq!(
+        runtime.controller().session(adopted_error).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    runtime
+        .session_backend_mut()
+        .push_output(adopted_error, active_work_screen.as_bytes().to_vec())?;
+    runtime.pump_events_at(retry_at + 1_000)?;
+    assert_eq!(
+        runtime.controller().session(adopted_error).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    let active_done_at = retry_at + 2_000;
+    runtime
+        .session_backend_mut()
+        .push_output(adopted_active, calm_idle_screen.as_bytes().to_vec())?;
+    runtime.pump_events_at(active_done_at)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_active)
+            .map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    runtime.pump_events_at(active_done_at + owo_mux_core::IDLE_PROMPT_SETTLE_MS)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_active)
+            .map(|s| s.status),
+        Some(SessionStatus::Stopped)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_active)
+            .map(|s| s.unread_attention),
+        Some(false)
+    );
+
+    let interactive_question_screen = concat!(
+        "\x1b[2J\x1b[H",
+        "Which deployment target should I use?\r\n",
+        "────────────────────────────────────────\r\n",
+        ">\r\n",
+        "────────────────────────────────────────\r\n",
+        "agy · ctx 29% · ? for shortcuts\r\n",
+    );
+    let prompt_at = active_done_at + owo_mux_core::IDLE_PROMPT_SETTLE_MS + 1_000;
+    runtime.session_backend_mut().push_output(
+        adopted_active,
+        interactive_question_screen.as_bytes().to_vec(),
+    )?;
+    runtime.pump_events_at(prompt_at)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_active)
+            .map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_active)
+            .map(|s| s.unread_attention),
+        Some(true)
+    );
     Ok(())
 }
