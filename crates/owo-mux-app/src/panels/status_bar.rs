@@ -12,6 +12,8 @@ const STATUS_BAR_FONT_SIZE_PX: f32 = 10.5;
 const STATUS_BAR_LINE_HEIGHT_PX: f32 = 13.0;
 /// Compact height in logical pixels of the right-hand clickable System Monitor stats control inside the 24 px bar.
 const STATUS_BAR_PILL_HEIGHT_PX: f32 = 16.0;
+/// Maximum logical width in pixels for the leading active Host name inside the telemetry pill so narrow viewports never clip CPU / RAM / Disk.
+const STATUS_BAR_HOST_LABEL_MAX_WIDTH_PX: f32 = 112.0;
 
 /// Maps a semantic `StatusBarTone` to its active `ThemeColors` 24-bit RGB hex value.
 pub(crate) const fn status_bar_tone_color(tone: StatusBarTone, colors: ThemeColors) -> u32 {
@@ -89,6 +91,7 @@ pub(crate) fn render_status_bar(
         let mut container = div()
             .id("status-bar-system-pill")
             .flex_shrink_0()
+            .overflow_hidden()
             .whitespace_nowrap()
             .h(px(STATUS_BAR_PILL_HEIGHT_PX))
             .px_1p5()
@@ -126,6 +129,31 @@ pub(crate) fn render_status_bar(
                     .child(pill.label.clone()),
             );
         } else {
+            if let Some(host_label) = pill
+                .host_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+            {
+                container = container
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(STATUS_BAR_HOST_LABEL_MAX_WIDTH_PX))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text_secondary))
+                            .child(host_label.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(rgb(colors.text_muted))
+                            .child("\u{00b7}"),
+                    );
+            }
             for (idx, metric) in pill.metrics.iter().enumerate() {
                 if idx > 0 {
                     container = container.child(
@@ -270,7 +298,8 @@ mod tests {
         assert!(!view.plain_text().contains('\u{2615}'));
         assert!(!pill.label.contains('\u{2615}'));
         assert!(!pill.tooltip.contains('\u{2615}'));
-        assert_eq!(pill.label, "CPU 34% · RAM 70% · Disk 90%");
+        assert_eq!(pill.host_label.as_deref(), Some("Local"));
+        assert_eq!(pill.label, "Local · CPU 34% · RAM 70% · Disk 90%");
         assert_eq!(pill.metrics.len(), 3);
         assert_eq!(pill.metrics[0].kind, StatusBarSegmentKind::SystemCpu);
         assert_eq!(
@@ -289,7 +318,7 @@ mod tests {
         );
         assert_eq!(
             pill.tooltip,
-            "System Monitor (⌘S) · Local · Keep Alive On"
+            "Local · Click to open System Monitor (⌘S) · Keep Alive On"
         );
 
         let missing = project_status_bar(&StatusBarInput {
@@ -306,6 +335,7 @@ mod tests {
             .system_pill
             .as_ref()
             .ok_or("expected fallback system stats")?;
+        assert_eq!(missing_pill.host_label, None);
         assert_eq!(missing_pill.label, "CPU -- · RAM -- · Disk --");
         for metric in &missing_pill.metrics {
             assert_eq!(
@@ -315,7 +345,7 @@ mod tests {
         }
         assert_eq!(
             missing_pill.tooltip,
-            "System Monitor (⌘S) · Keep Alive Off"
+            "Click to open System Monitor (⌘S) · Keep Alive Off"
         );
         Ok(())
     }
@@ -352,7 +382,7 @@ mod tests {
         )
         .ok_or("expected quiet shell view")?;
         assert!(shell_view.segments.is_empty());
-        assert_eq!(shell_view.plain_text(), "CPU -- · RAM -- · Disk --");
+        assert_eq!(shell_view.plain_text(), "Local · CPU -- · RAM -- · Disk --");
 
         let open_cli_view = project_status_bar_for_agent(
             &StatusBarInput {
@@ -416,6 +446,131 @@ mod tests {
             .find(|seg| seg.kind == StatusBarSegmentKind::QuotaPool)
             .ok_or("expected pool segment")?;
         assert_eq!(status_bar_tone_color(pool_seg.tone, colors), colors.text_muted);
+        Ok(())
+    }
+
+    #[test]
+    fn status_bar_system_pill_displays_local_and_remote_host_names_and_falls_back_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let local_snapshot = SystemMetricsSnapshot {
+            host_id: HostId::new("local"),
+            collected_at_epoch_secs: 1_000,
+            cpu: CpuMetrics {
+                global_percent: 11.0,
+                per_core_percent: vec![11.0],
+            },
+            memory: MemoryMetrics {
+                ram_used_bytes: 81,
+                ram_total_bytes: 100,
+                swap_used_bytes: 0,
+                swap_total_bytes: 0,
+            },
+            top_processes: Vec::new(),
+            storage: vec![StorageVolume {
+                mount_point: "/".into(),
+                used_bytes: 89,
+                total_bytes: 100,
+            }],
+            agent_usage: UsageCacheState::Missing,
+            raw_cpu_ticks: None,
+        };
+        let local_view = project_status_bar(&StatusBarInput {
+            settings: StatusBarSettings::default(),
+            telemetry: SessionTelemetry::default(),
+            usage: &UsageCacheState::Missing,
+            now_epoch_secs: 1_000,
+            keep_alive_enabled: true,
+            active_host_label: Some("Local"),
+            system_metrics: Some(&local_snapshot),
+        })
+        .ok_or("expected local status bar view")?;
+        let local_pill = local_view
+            .system_pill
+            .as_ref()
+            .ok_or("expected local system pill")?;
+        assert_eq!(local_pill.host_label.as_deref(), Some("Local"));
+        assert_eq!(local_pill.label, "Local · CPU 11% · RAM 81% · Disk 89%");
+        assert_eq!(
+            local_pill.tooltip,
+            "Local · Click to open System Monitor (⌘S) · Keep Alive On"
+        );
+        assert!(
+            local_view
+                .plain_text()
+                .ends_with("Local · CPU 11% · RAM 81% · Disk 89%")
+        );
+
+        let remote_snapshot = SystemMetricsSnapshot {
+            host_id: HostId::new("devbox"),
+            collected_at_epoch_secs: 1_000,
+            cpu: CpuMetrics {
+                global_percent: 34.0,
+                per_core_percent: vec![34.0],
+            },
+            memory: MemoryMetrics {
+                ram_used_bytes: 44,
+                ram_total_bytes: 100,
+                swap_used_bytes: 0,
+                swap_total_bytes: 0,
+            },
+            top_processes: Vec::new(),
+            storage: vec![StorageVolume {
+                mount_point: "/".into(),
+                used_bytes: 50,
+                total_bytes: 100,
+            }],
+            agent_usage: UsageCacheState::Missing,
+            raw_cpu_ticks: None,
+        };
+        let remote_view = project_status_bar(&StatusBarInput {
+            settings: StatusBarSettings::default(),
+            telemetry: SessionTelemetry::default(),
+            usage: &UsageCacheState::Missing,
+            now_epoch_secs: 1_000,
+            keep_alive_enabled: false,
+            active_host_label: Some("  devbox  "),
+            system_metrics: Some(&remote_snapshot),
+        })
+        .ok_or("expected remote status bar view")?;
+        let remote_pill = remote_view
+            .system_pill
+            .as_ref()
+            .ok_or("expected remote system pill")?;
+        assert_eq!(remote_pill.host_label.as_deref(), Some("devbox"));
+        assert_eq!(remote_pill.label, "devbox · CPU 34% · RAM 44% · Disk 50%");
+        assert_eq!(
+            remote_pill.tooltip,
+            "devbox · Click to open System Monitor (⌘S) · Keep Alive Off"
+        );
+        assert!(
+            remote_view
+                .plain_text()
+                .ends_with("devbox · CPU 34% · RAM 44% · Disk 50%")
+        );
+
+        for empty_host in [None, Some(""), Some("   ")] {
+            let view = project_status_bar(&StatusBarInput {
+                settings: StatusBarSettings::default(),
+                telemetry: SessionTelemetry::default(),
+                usage: &UsageCacheState::Missing,
+                now_epoch_secs: 1_000,
+                keep_alive_enabled: false,
+                active_host_label: empty_host,
+                system_metrics: Some(&remote_snapshot),
+            })
+            .ok_or("expected fallback status bar view")?;
+            let pill = view
+                .system_pill
+                .as_ref()
+                .ok_or("expected fallback system pill")?;
+            assert_eq!(pill.host_label, None);
+            assert_eq!(pill.label, "CPU 34% · RAM 44% · Disk 50%");
+            assert!(!pill.label.starts_with('\u{00b7}'));
+            assert_eq!(
+                pill.tooltip,
+                "Click to open System Monitor (⌘S) · Keep Alive Off"
+            );
+        }
         Ok(())
     }
 }

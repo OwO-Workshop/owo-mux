@@ -1343,11 +1343,13 @@ impl StatusBarSegment {
 /// Right-hand clickable System Monitor live stats group projected onto the Bottom Status Bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusBarSystemPill {
-    /// Joined compact summary text (`"CPU 34% · RAM 44% · Disk 50%"` or `"CPU -- · RAM -- · Disk --"`).
+    /// Trimmed display name of the active Session's Host when available (`"Local"`, `"devbox"`, etc.).
+    pub host_label: Option<String>,
+    /// Joined compact summary text (`"Local · CPU 34% · RAM 44% · Disk 50%"` or `"CPU -- · RAM -- · Disk --"`).
     pub label: String,
     /// Individual color-coded CPU, RAM, and primary Disk segments rendered inside the clickable control.
     pub metrics: Vec<StatusBarSegment>,
-    /// Hover tooltip describing the click action (`⌘S`), active Host context, and Keep Alive state.
+    /// Hover tooltip describing the active Host context, click action (`⌘S`), and Keep Alive state.
     pub tooltip: String,
     /// Highest severity tone across `metrics` (`Red` > `Yellow` > `Green`, or `Dim` when unavailable).
     pub tone: StatusBarTone,
@@ -1366,7 +1368,7 @@ pub struct StatusBarInput<'a> {
     pub now_epoch_secs: i64,
     /// Whether macOS Keep Alive ("Caffeine") is currently enabled.
     pub keep_alive_enabled: bool,
-    /// Optional display label of the active Session's Host for System Monitor tooltip clarity.
+    /// Optional display label of the active Session's Host rendered in the telemetry box and tooltip.
     pub active_host_label: Option<&'a str>,
     /// Optional latest system metrics snapshot for the active Session's Host (`CPU %`, `RAM %`, `Disk %`).
     pub system_metrics: Option<&'a SystemMetricsSnapshot>,
@@ -1760,31 +1762,36 @@ pub fn project_status_bar_for_agent(
             build_system_metric_segment(StatusBarSegmentKind::SystemRam, "RAM", ram_percent),
             build_system_metric_segment(StatusBarSegmentKind::SystemDisk, "Disk", disk_percent),
         ];
-        let label = metrics
+        let host_label = input
+            .active_host_label
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(ToString::to_string);
+        let label = host_label
             .iter()
-            .map(StatusBarSegment::display_text)
+            .cloned()
+            .chain(metrics.iter().map(StatusBarSegment::display_text))
             .collect::<Vec<_>>()
             .join(STATUS_BAR_SEGMENT_SEPARATOR);
         let tone = metrics.iter().fold(StatusBarTone::Dim, |acc, seg| {
             max_status_bar_tone(acc, seg.tone)
         });
 
-        let host_segment = input
-            .active_host_label
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
-            .map(|label| format!(" \u{00b7} {label}"))
-            .unwrap_or_default();
         let keep_alive_label = if input.keep_alive_enabled {
             "Keep Alive On"
         } else {
             "Keep Alive Off"
         };
-        let tooltip = format!(
-            "System Monitor (\u{2318}S){host_segment} \u{00b7} {keep_alive_label}"
-        );
+        let mut tooltip_parts = Vec::with_capacity(3);
+        if let Some(host) = host_label.as_deref() {
+            tooltip_parts.push(host);
+        }
+        tooltip_parts.push("Click to open System Monitor (\u{2318}S)");
+        tooltip_parts.push(keep_alive_label);
+        let tooltip = tooltip_parts.join(STATUS_BAR_SEGMENT_SEPARATOR);
 
         StatusBarSystemPill {
+            host_label,
             label,
             metrics,
             tooltip,
