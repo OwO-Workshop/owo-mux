@@ -214,9 +214,10 @@ fn format_plugin_tile_tooltip(
 
 /// Projects the deterministic ordered list of Context Drawer plugin tiles from pure drawer state.
 pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<ContextPluginTile> {
+    let show_control = inputs.control_visible && inputs.control_installed;
     let mut tiles = Vec::with_capacity(
         2 + usize::from(inputs.dictation_visible)
-            + usize::from(inputs.control_visible)
+            + usize::from(show_control)
             + inputs.wasm_plugins.len(),
     );
 
@@ -319,7 +320,7 @@ pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<C
         });
     }
 
-    if inputs.control_visible {
+    if show_control {
         let control_selected = *inputs.active_plugin == ContextPluginId::Control;
         let busy = inputs
             .control_busy_label
@@ -330,13 +331,11 @@ pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<C
                 busy_label.to_string(),
                 Some(ContextPluginStatusDot::Syncing),
             )
-        } else if inputs.control_installed {
+        } else {
             (
                 "Settings Hub".to_string(),
                 Some(ContextPluginStatusDot::Active),
             )
-        } else {
-            ("Install OwO Control".to_string(), None)
         };
         tiles.push(ContextPluginTile {
             id: ContextPluginId::Control,

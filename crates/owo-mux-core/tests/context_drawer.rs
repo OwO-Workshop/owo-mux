@@ -173,26 +173,38 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
         wasm_plugins: &[],
     };
 
-    let four_uninstalled = build_context_plugin_tiles(&uninstalled_base);
-    assert_eq!(four_uninstalled.len(), 4);
-    assert_eq!(context_tile_grid_columns(four_uninstalled.len(), 300.0), 2);
-    assert_eq!(context_tile_row_ranges(four_uninstalled.len(), 2), vec![0..2, 2..4]);
+    let three_uninstalled = build_context_plugin_tiles(&uninstalled_base);
+    assert_eq!(three_uninstalled.len(), 3);
+    assert_eq!(context_tile_grid_columns(three_uninstalled.len(), 300.0), 3);
+    assert_eq!(
+        context_tile_row_ranges(three_uninstalled.len(), 3),
+        vec![0..3]
+    );
+    assert!(
+        three_uninstalled
+            .iter()
+            .all(|tile| tile.id != ContextPluginId::Control)
+    );
 
-    assert_eq!(four_uninstalled[2].id, ContextPluginId::Dictation);
-    assert_eq!(four_uninstalled[2].title, "Dictation");
-    assert_eq!(four_uninstalled[2].subtitle, "Install OwO Speak");
-    assert_eq!(four_uninstalled[2].glyph, "◎");
-    assert_eq!(four_uninstalled[2].kind, ContextPluginKind::SiblingApp);
-    assert_eq!(four_uninstalled[2].count, None);
-    assert_eq!(four_uninstalled[2].status_dot, None);
+    assert_eq!(three_uninstalled[2].id, ContextPluginId::Dictation);
+    assert_eq!(three_uninstalled[2].title, "Dictation");
+    assert_eq!(three_uninstalled[2].subtitle, "Install OwO Speak");
+    assert_eq!(three_uninstalled[2].glyph, "◎");
+    assert_eq!(three_uninstalled[2].kind, ContextPluginKind::SiblingApp);
+    assert_eq!(three_uninstalled[2].count, None);
+    assert_eq!(three_uninstalled[2].status_dot, None);
 
-    assert_eq!(four_uninstalled[3].id, ContextPluginId::Control);
-    assert_eq!(four_uninstalled[3].title, "OwO Control");
-    assert_eq!(four_uninstalled[3].subtitle, "Install OwO Control");
-    assert_eq!(four_uninstalled[3].glyph, "◈");
-    assert_eq!(four_uninstalled[3].kind, ContextPluginKind::SiblingApp);
-    assert_eq!(four_uninstalled[3].count, None);
-    assert_eq!(four_uninstalled[3].status_dot, None);
+    let hidden_installed = build_context_plugin_tiles(&ContextDrawerTileInputs {
+        control_visible: false,
+        control_installed: true,
+        ..uninstalled_base
+    });
+    assert_eq!(hidden_installed.len(), 3);
+    assert!(
+        hidden_installed
+            .iter()
+            .all(|tile| tile.id != ContextPluginId::Control)
+    );
 
     let busy_tiles = build_context_plugin_tiles(&ContextDrawerTileInputs {
         dictation_busy_label: Some("Installing…"),
@@ -200,9 +212,14 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
         control_installed: true,
         ..uninstalled_base
     });
+    assert_eq!(busy_tiles.len(), 4);
     assert_eq!(busy_tiles[2].subtitle, "Installing…");
     assert_eq!(busy_tiles[2].status_dot, Some(ContextPluginStatusDot::Syncing));
     assert_eq!(busy_tiles[2].count, None);
+    assert_eq!(busy_tiles[3].id, ContextPluginId::Control);
+    assert_eq!(busy_tiles[3].title, "OwO Control");
+    assert_eq!(busy_tiles[3].glyph, "◈");
+    assert_eq!(busy_tiles[3].kind, ContextPluginKind::SiblingApp);
     assert_eq!(busy_tiles[3].subtitle, "Uninstalling…");
     assert_eq!(busy_tiles[3].status_dot, Some(ContextPluginStatusDot::Syncing));
 
@@ -217,10 +234,13 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
     };
 
     let connected = build_context_plugin_tiles(&installed_base);
+    assert_eq!(connected.len(), 4);
     assert_eq!(connected[2].subtitle, "OwO Speak");
     assert_eq!(connected[2].count, Some(4));
     assert_eq!(connected[2].status_dot, Some(ContextPluginStatusDot::Active));
     assert!(connected[2].selected);
+    assert_eq!(connected[3].id, ContextPluginId::Control);
+    assert_eq!(connected[3].title, "OwO Control");
     assert_eq!(connected[3].subtitle, "Settings Hub");
     assert_eq!(connected[3].status_dot, Some(ContextPluginStatusDot::Active));
     assert!(!connected[3].selected);
@@ -283,25 +303,25 @@ fn build_context_plugin_tiles_appends_registered_wasm_panels_and_tracks_selectio
         wasm_plugins: &wasm_plugins,
     });
 
-    assert_eq!(tiles.len(), 6);
+    assert_eq!(tiles.len(), 5);
+    assert!(tiles.iter().all(|tile| tile.id != ContextPluginId::Control));
     assert!(!tiles[0].selected);
     assert!(!tiles[1].selected);
     assert!(!tiles[2].selected);
-    assert!(!tiles[3].selected);
 
-    assert_eq!(tiles[4].id, ContextPluginId::Wasm("perf-hud".into()));
-    assert_eq!(tiles[4].title, "Perf HUD");
-    assert_eq!(tiles[4].subtitle, "WASM plugin");
-    assert_eq!(tiles[4].glyph, "◈");
-    assert_eq!(tiles[4].kind, ContextPluginKind::WasmPanel);
-    assert_eq!(tiles[4].shortcut_hint, None);
-    assert_eq!(tiles[4].count, None);
-    assert_eq!(tiles[4].status_dot, Some(ContextPluginStatusDot::Active));
-    assert!(tiles[4].selected);
+    assert_eq!(tiles[3].id, ContextPluginId::Wasm("perf-hud".into()));
+    assert_eq!(tiles[3].title, "Perf HUD");
+    assert_eq!(tiles[3].subtitle, "WASM plugin");
+    assert_eq!(tiles[3].glyph, "◈");
+    assert_eq!(tiles[3].kind, ContextPluginKind::WasmPanel);
+    assert_eq!(tiles[3].shortcut_hint, None);
+    assert_eq!(tiles[3].count, None);
+    assert_eq!(tiles[3].status_dot, Some(ContextPluginStatusDot::Active));
+    assert!(tiles[3].selected);
 
-    assert_eq!(tiles[5].id, ContextPluginId::Wasm("trace-map".into()));
-    assert_eq!(tiles[5].title, "trace-map");
-    assert!(!tiles[5].selected);
+    assert_eq!(tiles[4].id, ContextPluginId::Wasm("trace-map".into()));
+    assert_eq!(tiles[4].title, "trace-map");
+    assert!(!tiles[4].selected);
 
     let perf_override = ContextPluginId::Wasm("perf-hud".into());
     let missing_override = ContextPluginId::Wasm("missing".into());
