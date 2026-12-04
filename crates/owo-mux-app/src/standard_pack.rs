@@ -8,7 +8,7 @@ use crate::buddy_sprites::{RgbaSpriteBuffer, SpriteError, decode_rgba_png_with_l
 pub const STANDARD_SPRITE_PIXEL_DIM: u32 = 64;
 /// Exact width of the embedded `owo-buddies-sheet.png` master atlas (`8` frames x `64` px).
 pub const OWO_SHEET_WIDTH: u32 = STANDARD_SPRITE_PIXEL_DIM * STANDARD_BUDDY_FRAME_COUNT as u32;
-/// Exact height of the embedded `owo-buddies-sheet.png` master atlas (`8` chars x `4` poses x `64` px).
+/// Exact height of the embedded `owo-buddies-sheet.png` master atlas (`16` chars x `4` poses x `64` px = `4096` px).
 pub const OWO_SHEET_HEIGHT: u32 =
     STANDARD_SPRITE_PIXEL_DIM * (StandardBuddy::ALL.len() * BuddyPose::ALL.len()) as u32;
 /// Edge length in pixels of one marker cell in `markers.png`.
@@ -24,14 +24,16 @@ pub const OWO_SNOOZING_LUMA_SCALE: f32 = 0.62;
 /// Number of bytes per RGBA/BGRA pixel.
 const BYTES_PER_PIXEL: usize = 4;
 
-/// Embedded clean-room Apache-2.0 OwO Buddy master sprite atlas (`512x2048` transparent RGBA).
-const OWO_BUDDIES_SHEET_PNG: &[u8] = include_bytes!("../assets/owo-buddies/owo-buddies-sheet.png");
-/// Embedded clean-room Apache-2.0 OwO Buddy pose marker badge strip (`192x32` transparent RGBA).
-const OWO_BUDDIES_MARKERS_PNG: &[u8] = include_bytes!("../assets/owo-buddies/markers.png");
+/// Embedded clean-room Apache-2.0 OwO Buddy master sprite atlas (`512x4096` transparent RGBA) from `.owo-spec/assets/owo-buddies/`.
+const OWO_BUDDIES_SHEET_PNG: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/owo-buddies/owo-buddies-sheet.png");
+/// Embedded clean-room Apache-2.0 OwO Buddy pose marker badge strip (`192x32` transparent RGBA) from `.owo-spec/assets/owo-buddies/`.
+const OWO_BUDDIES_MARKERS_PNG: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/owo-buddies/markers.png");
 
 /// Decoded built-in OwO Standard PNG sprite sheets cached once per process.
 struct OwOBuddySheets {
-    /// Decoded `owo-buddies-sheet.png` (`512x2048`, 8 chars x 4 poses x 8 frames @ `64x64`).
+    /// Decoded `owo-buddies-sheet.png` (`512x4096`, 16 chars x 4 poses x 8 frames @ `64x64`).
     sheet: RgbaSpriteBuffer,
     /// Decoded `markers.png` (`192x32`, 6 marker badges @ `32x32`).
     markers: RgbaSpriteBuffer,

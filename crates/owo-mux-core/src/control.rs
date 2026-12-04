@@ -8714,10 +8714,9 @@ enum SchemaType {
 }
 
 /// Shared MCP schema description listing all built-in OwO Standard Buddy character slugs.
-const BUILTIN_SPECIES_SCHEMA_HELP: &str =
-    "Built-in OwO Standard species: pincer, owo_bot, neko, clack, pip, hex, spark, wisp";
+const BUILTIN_SPECIES_SCHEMA_HELP: &str = "Built-in OwO Standard species: pincer, owo_bot, neko, clack, pip, hex, spark, wisp, hoot, squid, sprout, byte, moth, bolt, shell, cloud";
 /// Shared MCP schema description for cross-pack `"<pack>:<slug>"` Buddy icon identifiers.
-const BUILTIN_ICON_SCHEMA_HELP: &str = "Cross-pack icon id \"<pack>:<slug>\" (packs: owo_standard, agent; owo_standard slugs: pincer, owo_bot, neko, clack, pip, hex, spark, wisp; agent slugs: claude_code, gemini_antigravity, codex, open_cli, shell)";
+const BUILTIN_ICON_SCHEMA_HELP: &str = "Cross-pack icon id \"<pack>:<slug>\" (packs: owo_standard, agent; owo_standard slugs: pincer, owo_bot, neko, clack, pip, hex, spark, wisp, hoot, squid, sprout, byte, moth, bolt, shell, cloud; agent slugs: claude_code, gemini_antigravity, codex, open_cli, shell)";
 
 /// Extracts and validates the required `species` field against built-in OwO Standard character slugs and aliases.
 fn require_buddy_species(

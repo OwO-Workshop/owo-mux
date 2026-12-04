@@ -15,6 +15,14 @@ const OWO_STANDARD_ICONS: [BuddyIconId; StandardBuddy::ALL.len()] = [
     BuddyIconId::OwOStandard(StandardBuddy::Hex),
     BuddyIconId::OwOStandard(StandardBuddy::Spark),
     BuddyIconId::OwOStandard(StandardBuddy::Wisp),
+    BuddyIconId::OwOStandard(StandardBuddy::Hoot),
+    BuddyIconId::OwOStandard(StandardBuddy::Squid),
+    BuddyIconId::OwOStandard(StandardBuddy::Sprout),
+    BuddyIconId::OwOStandard(StandardBuddy::Byte),
+    BuddyIconId::OwOStandard(StandardBuddy::Moth),
+    BuddyIconId::OwOStandard(StandardBuddy::Bolt),
+    BuddyIconId::OwOStandard(StandardBuddy::Shell),
+    BuddyIconId::OwOStandard(StandardBuddy::Cloud),
 ];
 
 /// Built-in Agent (Auto) icons exposed via `IconPackId::Agent::icons()`.
@@ -49,7 +57,7 @@ impl<'a> SessionIconContext<'a> {
 /// Registered animated Buddy icon packs selectable across the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum IconPackId {
-    /// Clean-room 8-character minimal 2-color OwO Standard pixel companion kit (`pincer` #1 flagship).
+    /// Clean-room 16-character minimal 2-color OwO Standard pixel companion kit (`pincer` #1 flagship).
     #[default]
     OwOStandard,
     /// Context-driven pack that morphs live to match the coding agent running in each Session.
@@ -126,7 +134,7 @@ impl IconPackId {
     }
 }
 
-/// Eight clean-room 2-color Pincer-family pixel companions shipping in `IconPackId::OwOStandard`.
+/// Sixteen clean-room 2-color Pincer-family pixel companions shipping in `IconPackId::OwOStandard`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StandardBuddy {
     /// Flagship blocky pixel crab with raised claws and 4 legs (`#FF6A5C`, "Pincer").
@@ -145,11 +153,27 @@ pub enum StandardBuddy {
     Spark,
     /// Blocky 3-bump wavy pixel ghost (`#949494`, "Wisp").
     Wisp,
+    /// Blocky pixel owl with twin ear-tufts, flapping side wings, and 2 talon-feet (`#C8A86B`, "Hoot").
+    Hoot,
+    /// Blocky pixel squid/octo with domed mantle, tiny side fins, and 4 wiggly tentacles (`#39C5CF`, "Squid").
+    Squid,
+    /// Blocky pixel seedling/radish critter with 2-leaf top sprout and 2 stubby feet (`#56D364`, "Sprout").
+    Sprout,
+    /// Blocky pixel mini-dino/chomper with dorsal spikes, tiny tail, and 2 stomping feet (`#FF6A5C`, "Byte").
+    Byte,
+    /// Blocky pixel moth/bat critter with feathery twin antennae and wide flapping wings (`#7C5CFF`, "Moth").
+    Moth,
+    /// Blocky pixel zap-fox with tall pointed ears, lightning tail, and 2 quick feet (`#E3B341`, "Bolt").
+    Bolt,
+    /// Blocky pixel turtle/shell-bot with ridged dome shell and 3 stubby feet (`#8DB4FF`, "Shell").
+    Shell,
+    /// Blocky pixel cumulus/puff critter with 3-lobe cloud crown and floating rain-drop feet (`#949494`, "Cloud").
+    Cloud,
 }
 
 impl StandardBuddy {
-    /// Complete ordered roster of all 8 `OwOStandard` companions (`pincer` #1 flagship).
-    pub const ALL: [Self; 8] = [
+    /// Complete ordered roster of all 16 `OwOStandard` companions (`pincer` #1 flagship).
+    pub const ALL: [Self; 16] = [
         Self::Pincer,
         Self::OwoBot,
         Self::Neko,
@@ -158,6 +182,14 @@ impl StandardBuddy {
         Self::Hex,
         Self::Spark,
         Self::Wisp,
+        Self::Hoot,
+        Self::Squid,
+        Self::Sprout,
+        Self::Byte,
+        Self::Moth,
+        Self::Bolt,
+        Self::Shell,
+        Self::Cloud,
     ];
 
     /// Picks a deterministic default companion for a zero-based sequence index.
@@ -176,6 +208,14 @@ impl StandardBuddy {
             Self::Hex => 5,
             Self::Spark => 6,
             Self::Wisp => 7,
+            Self::Hoot => 8,
+            Self::Squid => 9,
+            Self::Sprout => 10,
+            Self::Byte => 11,
+            Self::Moth => 12,
+            Self::Bolt => 13,
+            Self::Shell => 14,
+            Self::Cloud => 15,
         }
     }
 
@@ -196,6 +236,14 @@ impl StandardBuddy {
             Self::Hex => "Hex",
             Self::Spark => "Spark",
             Self::Wisp => "Wisp",
+            Self::Hoot => "Hoot",
+            Self::Squid => "Squid",
+            Self::Sprout => "Sprout",
+            Self::Byte => "Byte",
+            Self::Moth => "Moth",
+            Self::Bolt => "Bolt",
+            Self::Shell => "Shell",
+            Self::Cloud => "Cloud",
         }
     }
 
@@ -210,6 +258,14 @@ impl StandardBuddy {
             Self::Hex => "hex",
             Self::Spark => "spark",
             Self::Wisp => "wisp",
+            Self::Hoot => "hoot",
+            Self::Squid => "squid",
+            Self::Sprout => "sprout",
+            Self::Byte => "byte",
+            Self::Moth => "moth",
+            Self::Bolt => "bolt",
+            Self::Shell => "shell",
+            Self::Cloud => "cloud",
         }
     }
 
@@ -224,6 +280,14 @@ impl StandardBuddy {
             Self::Hex => [0x39, 0xC5, 0xCF],
             Self::Spark => [0xE3, 0xB3, 0x41],
             Self::Wisp => [0x94, 0x94, 0x94],
+            Self::Hoot => [0xC8, 0xA8, 0x6B],
+            Self::Squid => [0x39, 0xC5, 0xCF],
+            Self::Sprout => [0x56, 0xD3, 0x64],
+            Self::Byte => [0xFF, 0x6A, 0x5C],
+            Self::Moth => [0x7C, 0x5C, 0xFF],
+            Self::Bolt => [0xE3, 0xB3, 0x41],
+            Self::Shell => [0x8D, 0xB4, 0xFF],
+            Self::Cloud => [0x94, 0x94, 0x94],
         }
     }
 
@@ -241,6 +305,14 @@ impl StandardBuddy {
             "hex" | "chip" => Ok(Self::Hex),
             "spark" | "axolotl" => Ok(Self::Spark),
             "wisp" | "ghost" => Ok(Self::Wisp),
+            "hoot" | "owl" => Ok(Self::Hoot),
+            "squid" | "octo" | "octopus" => Ok(Self::Squid),
+            "sprout" | "seedling" | "radish" => Ok(Self::Sprout),
+            "byte" | "dino" => Ok(Self::Byte),
+            "moth" | "bat" => Ok(Self::Moth),
+            "bolt" | "fox" => Ok(Self::Bolt),
+            "shell" | "turtle" => Ok(Self::Shell),
+            "cloud" | "puff" => Ok(Self::Cloud),
             _ => Err(BuddyError::UnknownIconId(raw.trim().to_string())),
         }
     }

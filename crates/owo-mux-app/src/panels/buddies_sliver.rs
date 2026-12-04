@@ -15,7 +15,7 @@ use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
 use crate::theme;
 
-/// Number of character columns in the floating Buddy character picker grid (4 columns lay out all 8 OwO Standard characters across 2 compact rows).
+/// Number of character columns in the floating Buddy character picker grid (4 columns lay out all 16 OwO Standard characters across 4 compact rows).
 const BUDDY_PICKER_COLUMNS: usize = 4;
 /// Width in logical pixels of the floating Buddy character picker (fits 4 animated Buddy columns comfortably).
 const BUDDY_PICKER_WIDTH_PX: f32 = 344.0;
@@ -2113,13 +2113,13 @@ mod tests {
     }
 
     #[test]
-    fn buddy_character_picker_state_transitions_and_all_8_characters_selection() -> TestResult {
+    fn buddy_character_picker_state_transitions_and_all_16_characters_selection() -> TestResult {
         let mut controller = build_controller_with_local_and_remote_hosts()?;
         let mut buddies = BuddiesSliverState::new();
         let s1 = controller.create_session(&HostId::new("local"), "one".to_string(), None)?;
         let s2 = controller.create_session(&HostId::new("devbox"), "two".to_string(), None)?;
 
-        assert_eq!(BuddySpecies::ALL.len(), 8);
+        assert_eq!(BuddySpecies::ALL.len(), 16);
         let mut picker: Option<BuddyCharacterPickerState> = None;
 
         assert!(toggle_buddy_character_picker(
@@ -2498,9 +2498,12 @@ mod tests {
         ))?;
         assert_eq!(
             decoded.sessions[0].buddy_icon,
-            Some(BuddyIconId::OwOStandard(StandardBuddy::Wisp))
+            Some(BuddyIconId::OwOStandard(StandardBuddy::Cloud))
         );
-        assert_eq!(decoded.sessions[0].buddy_species, Some(StandardBuddy::Wisp));
+        assert_eq!(
+            decoded.sessions[0].buddy_species,
+            Some(StandardBuddy::Cloud)
+        );
 
         let mut restored_runtime = owo_mux_core::CockpitRuntime::new(
             Host::local(HostId::new("local"), "Local"),
@@ -2522,7 +2525,7 @@ mod tests {
                 &restored_buddies.controller,
                 restored_s1
             ),
-            Some(BuddyIconId::OwOStandard(StandardBuddy::Wisp))
+            Some(BuddyIconId::OwOStandard(StandardBuddy::Cloud))
         );
 
         buddies.controller.set_active_pack(IconPackId::OwOStandard);
@@ -2532,7 +2535,7 @@ mod tests {
         );
         assert_eq!(
             active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s1),
-            Some(BuddyIconId::OwOStandard(StandardBuddy::Wisp))
+            Some(BuddyIconId::OwOStandard(StandardBuddy::Cloud))
         );
 
         assert!(toggle_buddy_character_picker(
@@ -2707,14 +2710,16 @@ mod tests {
     }
 
     #[test]
-    fn owo_standard_picker_shows_all_8_characters_and_use_for_all_visibility_tracks_overrides() {
+    fn owo_standard_picker_shows_all_16_characters_and_use_for_all_visibility_tracks_overrides() {
         let icons = IconPackId::OwOStandard.icons();
-        assert_eq!(icons.len(), 8);
+        assert_eq!(icons.len(), 16);
         assert_eq!(icons[0], BuddyIconId::OwOStandard(StandardBuddy::Pincer));
+        assert_eq!(icons[8], BuddyIconId::OwOStandard(StandardBuddy::Hoot));
+        assert_eq!(icons[15], BuddyIconId::OwOStandard(StandardBuddy::Cloud));
 
         let strip = crate::settings_window::pack_preview_strip(IconPackId::OwOStandard);
         assert_eq!(strip.icons.len(), 8);
-        assert_eq!(strip.overflow_count, 0);
+        assert_eq!(strip.overflow_count, 8);
 
         assert!(buddy_picker_show_use_for_all(
             IconPackId::Agent,

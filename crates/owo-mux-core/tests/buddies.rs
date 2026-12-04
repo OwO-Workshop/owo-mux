@@ -182,14 +182,24 @@ fn species_parser_handles_owo_standard_names_aliases_and_rejects_unknown() {
             BuddySpecies::Hex,
             BuddySpecies::Spark,
             BuddySpecies::Wisp,
+            BuddySpecies::Hoot,
+            BuddySpecies::Squid,
+            BuddySpecies::Sprout,
+            BuddySpecies::Byte,
+            BuddySpecies::Moth,
+            BuddySpecies::Bolt,
+            BuddySpecies::Shell,
+            BuddySpecies::Cloud,
         ]
     );
-    assert_eq!(BuddySpecies::ALL.len(), 8);
+    assert_eq!(BuddySpecies::ALL.len(), 16);
     assert_eq!(BuddySpecies::from_sequence(0), BuddySpecies::Pincer);
     assert_eq!(BuddySpecies::from_sequence(1), BuddySpecies::OwoBot);
     assert_eq!(BuddySpecies::from_sequence(2), BuddySpecies::Neko);
     assert_eq!(BuddySpecies::from_sequence(7), BuddySpecies::Wisp);
-    assert_eq!(BuddySpecies::from_sequence(8), BuddySpecies::Pincer);
+    assert_eq!(BuddySpecies::from_sequence(8), BuddySpecies::Hoot);
+    assert_eq!(BuddySpecies::from_sequence(15), BuddySpecies::Cloud);
+    assert_eq!(BuddySpecies::from_sequence(16), BuddySpecies::Pincer);
 
     assert_eq!(parse_species_name("crab"), Ok(BuddySpecies::Pincer));
     assert_eq!(parse_species_name("owo-bot"), Ok(BuddySpecies::OwoBot));
@@ -199,6 +209,14 @@ fn species_parser_handles_owo_standard_names_aliases_and_rejects_unknown() {
     assert_eq!(parse_species_name("chip"), Ok(BuddySpecies::Hex));
     assert_eq!(parse_species_name("axolotl"), Ok(BuddySpecies::Spark));
     assert_eq!(parse_species_name("ghost"), Ok(BuddySpecies::Wisp));
+    assert_eq!(parse_species_name("owl"), Ok(BuddySpecies::Hoot));
+    assert_eq!(parse_species_name("octo"), Ok(BuddySpecies::Squid));
+    assert_eq!(parse_species_name("seedling"), Ok(BuddySpecies::Sprout));
+    assert_eq!(parse_species_name("dino"), Ok(BuddySpecies::Byte));
+    assert_eq!(parse_species_name("bat"), Ok(BuddySpecies::Moth));
+    assert_eq!(parse_species_name("fox"), Ok(BuddySpecies::Bolt));
+    assert_eq!(parse_species_name("turtle"), Ok(BuddySpecies::Shell));
+    assert_eq!(parse_species_name("puff"), Ok(BuddySpecies::Cloud));
 
     assert_eq!(
         parse_species_name("dragon"),
