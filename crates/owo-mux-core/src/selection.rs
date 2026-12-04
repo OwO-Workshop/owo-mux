@@ -288,6 +288,24 @@ pub enum SmartCopyTarget {
     Path(String),
 }
 
+/// Inclusive cell column range covered by a hovered or detected terminal link on one viewport row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TerminalLinkRowSpan {
+    pub row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+}
+
+/// Resolved browser-openable terminal URL paired with its exact viewport cell underline spans.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TerminalLinkSpan {
+    pub url: String,
+    pub segments: Vec<TerminalLinkRowSpan>,
+}
+
+/// Maximum contiguous cells scanned in each direction when expanding an OSC 8 hyperlink span.
+const MAX_OSC8_LINK_SCAN_CELLS: usize = 4_096;
+
 /// Maximum ASCII file extension length recognized for path classification (12 covers `.webmanifest`/`.applescript` while rejecting dot-separated identifiers).
 const MAX_PATH_EXTENSION_LEN: usize = 12;
 /// Minimum slash-separated segments required to classify a relative token as a file path (at least `dir/file`).
@@ -444,6 +462,133 @@ pub fn extract_smart_target_at(
     extract_path_in_token(token, rel_offset).map(SmartCopyTarget::Path)
 }
 
+/// Extracts a safe browser-openable `http://`, `https://`, or bare `www.<host>` URL covering `cell`
+/// across its soft-wrapped logical line, returning the normalized destination URL and exact per-row
+/// inclusive viewport cell spans for underline rendering.
+pub fn extract_openable_url_span_at(
+    snapshot: &TerminalSnapshot,
+    cell: TerminalCellPoint,
+) -> Option<TerminalLinkSpan> {
+    let (line_text, clicked_byte_offset, cell_ranges) =
+        flatten_logical_line_with_cells(snapshot, cell)?;
+    let clicked_char = line_text.get(clicked_byte_offset..)?.chars().next()?;
+    if clicked_char.is_whitespace() || clicked_char.is_control() {
+        return None;
+    }
+
+    let (token_start, token_end) = whitespace_token_span(&line_text, clicked_byte_offset);
+    let token = line_text.get(token_start..token_end)?;
+    let rel_offset = clicked_byte_offset.checked_sub(token_start)?;
+    let matched = extract_url_match_in_token(token, rel_offset, false)?;
+
+    let abs_start = token_start + matched.start;
+    let abs_end = token_start + matched.end;
+    let mut segments: Vec<TerminalLinkRowSpan> = Vec::new();
+    for range in cell_ranges {
+        if range.byte_end <= abs_start {
+            continue;
+        }
+        if range.byte_start >= abs_end {
+            break;
+        }
+        push_merged_link_row_span(&mut segments, range.row, range.start_col, range.end_col);
+    }
+
+    (!segments.is_empty()).then_some(TerminalLinkSpan {
+        url: matched.url,
+        segments,
+    })
+}
+
+/// Resolves a safe browser-openable `http(s)://` link and its exact viewport cell underline spans at `cell`.
+///
+/// Prefers a native OSC 8 hyperlink reported by `hyperlink_at` (scanning contiguous cells along the
+/// soft-wrapped logical line sharing the identical URI, fail-closed on unsafe schemes) before falling
+/// back to `extract_openable_url_span_at`.
+pub fn resolve_cmd_hover_link<F>(
+    snapshot: &TerminalSnapshot,
+    cell: TerminalCellPoint,
+    mut hyperlink_at: F,
+) -> Option<TerminalLinkSpan>
+where
+    F: FnMut(u16, u16) -> Option<String>,
+{
+    let row_index = usize::from(cell.row);
+    let (top_row, bottom_row) = logical_line_row_bounds(snapshot, row_index);
+    let snapped = snap_logical_line_point(snapshot, cell, bottom_row)?;
+    let raw_uri = hyperlink_at(cell.col, cell.row).or_else(|| {
+        (snapped != cell)
+            .then(|| hyperlink_at(snapped.col, snapped.row))
+            .flatten()
+    });
+
+    if let Some(raw_uri) = raw_uri {
+        let trimmed = raw_uri.trim();
+        if !trimmed.is_empty() {
+            if !is_safe_openable_url(trimmed) {
+                return None;
+            }
+            let anchor_cells = snapshot.row_cells(usize::from(snapped.row))?;
+            let anchor_end_col = wide_cell_end_col(anchor_cells, usize::from(snapped.col));
+
+            let mut left_cells: Vec<(u16, u16, u16)> = Vec::new();
+            let mut cursor_row = snapped.row;
+            let mut cursor_col = snapped.col;
+            for _ in 0..MAX_OSC8_LINK_SCAN_CELLS {
+                let Some((prev_row, prev_start, prev_end)) =
+                    step_prev_non_spacer_cell(snapshot, top_row, cursor_row, cursor_col)
+                else {
+                    break;
+                };
+                let matches_uri = hyperlink_at(prev_start, prev_row)
+                    .as_deref()
+                    .is_some_and(|uri| uri.trim() == trimmed);
+                if !matches_uri {
+                    break;
+                }
+                left_cells.push((prev_row, prev_start, prev_end));
+                cursor_row = prev_row;
+                cursor_col = prev_start;
+            }
+
+            let mut right_cells: Vec<(u16, u16, u16)> = Vec::new();
+            let mut cursor_row = snapped.row;
+            let mut cursor_end_col = anchor_end_col;
+            for _ in 0..MAX_OSC8_LINK_SCAN_CELLS {
+                let Some((next_row, next_start, next_end)) =
+                    step_next_non_spacer_cell(snapshot, bottom_row, cursor_row, cursor_end_col)
+                else {
+                    break;
+                };
+                let matches_uri = hyperlink_at(next_start, next_row)
+                    .as_deref()
+                    .is_some_and(|uri| uri.trim() == trimmed);
+                if !matches_uri {
+                    break;
+                }
+                right_cells.push((next_row, next_start, next_end));
+                cursor_row = next_row;
+                cursor_end_col = next_end;
+            }
+
+            let mut segments: Vec<TerminalLinkRowSpan> = Vec::new();
+            for (r, s, e) in left_cells.into_iter().rev() {
+                push_merged_link_row_span(&mut segments, r, s, e);
+            }
+            push_merged_link_row_span(&mut segments, snapped.row, snapped.col, anchor_end_col);
+            for (r, s, e) in right_cells {
+                push_merged_link_row_span(&mut segments, r, s, e);
+            }
+            return Some(TerminalLinkSpan {
+                url: trimmed.to_string(),
+                segments,
+            });
+        }
+    }
+
+    extract_openable_url_span_at(snapshot, cell)
+}
+
 /// Extracts clipboard text covering pre-validated inclusive `(start, end)` bounds (`RULE-027`).
 fn extract_text_for_bounds(
     snapshot: &TerminalSnapshot,
@@ -498,12 +643,32 @@ fn is_point_in_bounds(snapshot: &TerminalSnapshot, point: TerminalCellPoint) -> 
         .is_some()
 }
 
+/// Byte range emitted by one visible non-spacer cell while flattening a soft-wrapped logical line.
+#[derive(Debug, Clone, Copy)]
+struct FlattenedCellRange {
+    byte_start: usize,
+    byte_end: usize,
+    row: u16,
+    start_col: u16,
+    end_col: u16,
+}
+
 /// Flattens the logical soft-wrapped line containing `cell` into a plain UTF-8 string and returns
 /// the byte offset corresponding to `cell`, snapping wide-glyph spacers onto their lead cell.
 fn flatten_logical_line_with_offset(
     snapshot: &TerminalSnapshot,
     cell: TerminalCellPoint,
 ) -> Option<(String, usize)> {
+    let (text, offset, _) = flatten_logical_line_with_cells(snapshot, cell)?;
+    Some((text, offset))
+}
+
+/// Flattens the logical soft-wrapped line containing `cell`, recording exact viewport cell bounds
+/// for every emitted UTF-8 byte range while snapping wide-glyph spacers onto their lead cell.
+fn flatten_logical_line_with_cells(
+    snapshot: &TerminalSnapshot,
+    cell: TerminalCellPoint,
+) -> Option<(String, usize, Vec<FlattenedCellRange>)> {
     let row_index = usize::from(cell.row);
     let (top_row, bottom_row) = logical_line_row_bounds(snapshot, row_index);
     let target = snap_logical_line_point(snapshot, cell, bottom_row)?;
@@ -511,24 +676,142 @@ fn flatten_logical_line_with_offset(
     let target_col = usize::from(target.col);
 
     let mut text = String::new();
+    let mut cell_ranges: Vec<FlattenedCellRange> = Vec::new();
     let mut clicked_offset: Option<usize> = None;
 
     for r in top_row..=bottom_row {
         let Some(cells) = snapshot.row_cells(r) else {
             continue;
         };
+        let Ok(row_u16) = u16::try_from(r) else {
+            continue;
+        };
         for (c, entry) in cells.iter().enumerate() {
             if entry.display_width == 0 {
                 continue;
             }
+            let Ok(start_col) = u16::try_from(c) else {
+                continue;
+            };
+            let end_col = wide_cell_end_col(cells, c);
+            let byte_start = text.len();
             if r == target_row && c == target_col {
-                clicked_offset = Some(text.len());
+                clicked_offset = Some(byte_start);
             }
             snapshot.push_cell_text(entry, &mut text);
+            let byte_end = text.len();
+            cell_ranges.push(FlattenedCellRange {
+                byte_start,
+                byte_end,
+                row: row_u16,
+                start_col,
+                end_col,
+            });
         }
     }
 
-    clicked_offset.map(|offset| (text, offset))
+    clicked_offset.map(|offset| (text, offset, cell_ranges))
+}
+
+/// Returns the inclusive end column for a non-spacer cell at `col_index`, extending onto a trailing wide spacer.
+fn wide_cell_end_col(cells: &[TerminalCell], col_index: usize) -> u16 {
+    let end = if cells
+        .get(col_index)
+        .is_some_and(|cell| cell.display_width == 2)
+        && cells
+            .get(col_index + 1)
+            .is_some_and(|spacer| spacer.display_width == 0)
+    {
+        col_index + 1
+    } else {
+        col_index
+    };
+    u16::try_from(end).unwrap_or(u16::MAX)
+}
+
+/// Appends or merges an inclusive `(row, start_col..=end_col)` span into reading-order `segments`.
+fn push_merged_link_row_span(
+    segments: &mut Vec<TerminalLinkRowSpan>,
+    row: u16,
+    start_col: u16,
+    end_col: u16,
+) {
+    if let Some(last) = segments.last_mut()
+        && last.row == row
+        && start_col <= last.end_col.saturating_add(1)
+    {
+        last.end_col = last.end_col.max(end_col);
+    } else {
+        segments.push(TerminalLinkRowSpan {
+            row,
+            start_col,
+            end_col,
+        });
+    }
+}
+
+/// Steps backward to the previous non-spacer cell `(row, start_col, end_col)` within `top_row..=row`.
+fn step_prev_non_spacer_cell(
+    snapshot: &TerminalSnapshot,
+    top_row: usize,
+    row: u16,
+    col: u16,
+) -> Option<(u16, u16, u16)> {
+    let mut r = usize::from(row);
+    let mut next_col = usize::from(col);
+    loop {
+        if next_col > 0 {
+            next_col -= 1;
+        } else if r > top_row {
+            r -= 1;
+            let cells = snapshot.row_cells(r)?;
+            next_col = cells.len().checked_sub(1)?;
+        } else {
+            return None;
+        }
+        let cells = snapshot.row_cells(r)?;
+        if cells
+            .get(next_col)
+            .is_some_and(|cell| cell.display_width > 0)
+        {
+            let row_u16 = u16::try_from(r).ok()?;
+            let start_u16 = u16::try_from(next_col).ok()?;
+            let end_u16 = wide_cell_end_col(cells, next_col);
+            return Some((row_u16, start_u16, end_u16));
+        }
+    }
+}
+
+/// Steps forward to the next non-spacer cell `(row, start_col, end_col)` within `row..=bottom_row`.
+fn step_next_non_spacer_cell(
+    snapshot: &TerminalSnapshot,
+    bottom_row: usize,
+    row: u16,
+    end_col: u16,
+) -> Option<(u16, u16, u16)> {
+    let mut r = usize::from(row);
+    let mut next_col = usize::from(end_col).checked_add(1)?;
+    loop {
+        let cells = snapshot.row_cells(r)?;
+        while next_col < cells.len() {
+            if cells
+                .get(next_col)
+                .is_some_and(|cell| cell.display_width > 0)
+            {
+                let row_u16 = u16::try_from(r).ok()?;
+                let start_u16 = u16::try_from(next_col).ok()?;
+                let end_u16 = wide_cell_end_col(cells, next_col);
+                return Some((row_u16, start_u16, end_u16));
+            }
+            next_col += 1;
+        }
+        if r < bottom_row {
+            r += 1;
+            next_col = 0;
+        } else {
+            return None;
+        }
+    }
 }
 
 /// Finds the contiguous non-whitespace byte span `[start, end)` containing `offset`.
@@ -555,28 +838,138 @@ fn whitespace_token_span(line: &str, offset: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// Extracts an embedded `https://`, `http://`, or `file://` URL covering `rel_offset` inside `token`,
-/// respecting balanced parentheses/brackets and trimming trailing sentence punctuation.
+/// Kind of URL candidate matched inside a whitespace-delimited terminal token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlCandidateKind {
+    ExplicitScheme,
+    BareWww,
+}
+
+/// Matched URL text and its byte range `[start, end)` within the enclosing whitespace token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtractedUrlMatch {
+    url: String,
+    start: usize,
+    end: usize,
+}
+
+/// Extracts an embedded `https://`, `http://`, `file://`, or bare `www.<host>` URL covering `rel_offset`
+/// inside `token`, respecting balanced parentheses/brackets and trimming trailing sentence punctuation.
 fn extract_url_in_token(token: &str, rel_offset: usize) -> Option<String> {
+    extract_url_match_in_token(token, rel_offset, true).map(|matched| matched.url)
+}
+
+/// Extracts a validated URL and its exact byte span `[start, end)` inside `token` covering `rel_offset`.
+fn extract_url_match_in_token(
+    token: &str,
+    rel_offset: usize,
+    allow_file_scheme: bool,
+) -> Option<ExtractedUrlMatch> {
     let mut search_from = 0usize;
     while search_from <= rel_offset && search_from < token.len() {
-        let Some(scheme_start) = find_next_url_scheme(token, search_from) else {
+        let Some((cand_start, kind)) =
+            find_next_url_candidate(token, search_from, allow_file_scheme)
+        else {
             break;
         };
-        if scheme_start > rel_offset {
+        if cand_start > rel_offset {
             break;
         }
-        let candidate_slice = token.get(scheme_start..)?;
+        let candidate_slice = token.get(cand_start..)?;
         let raw_end_rel = scan_url_end(candidate_slice);
-        let trimmed_url = trim_trailing_url_punctuation(candidate_slice.get(..raw_end_rel)?);
-        let url_end = scheme_start + trimmed_url.len();
-        if rel_offset >= scheme_start && rel_offset < url_end && is_valid_extracted_url(trimmed_url)
-        {
-            return Some(trimmed_url.to_string());
+        let trimmed_raw = trim_trailing_url_punctuation(candidate_slice.get(..raw_end_rel)?);
+        let url_end = cand_start + trimmed_raw.len();
+        if rel_offset >= cand_start && rel_offset < url_end {
+            match kind {
+                UrlCandidateKind::ExplicitScheme => {
+                    let valid = if allow_file_scheme {
+                        is_valid_extracted_url(trimmed_raw)
+                    } else {
+                        is_safe_openable_url(trimmed_raw)
+                    };
+                    if valid {
+                        return Some(ExtractedUrlMatch {
+                            url: trimmed_raw.to_string(),
+                            start: cand_start,
+                            end: url_end,
+                        });
+                    }
+                }
+                UrlCandidateKind::BareWww => {
+                    if let Some(normalized) = normalize_bare_www_url(trimmed_raw) {
+                        return Some(ExtractedUrlMatch {
+                            url: normalized,
+                            start: cand_start,
+                            end: url_end,
+                        });
+                    }
+                }
+            }
         }
-        search_from = scheme_start + 1;
+        let step = token
+            .get(cand_start..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        search_from = cand_start.saturating_add(step);
     }
     None
+}
+
+/// Finds the earliest standalone URL candidate (`https://`, `http://`, optional `file://`, or `www.`)
+/// at or after `start_from` in `token`, enforcing clean left-side token boundaries.
+fn find_next_url_candidate(
+    token: &str,
+    start_from: usize,
+    allow_file_scheme: bool,
+) -> Option<(usize, UrlCandidateKind)> {
+    let slice = token.get(start_from..)?;
+    slice.char_indices().find_map(|(rel_idx, _)| {
+        let abs_idx = start_from + rel_idx;
+        let tail = token.get(abs_idx..)?;
+        let prev_char = token
+            .get(..abs_idx)
+            .and_then(|prefix| prefix.chars().next_back());
+
+        let starts_scheme = strip_http_scheme_prefix(tail).is_some()
+            || (allow_file_scheme && strip_ascii_prefix_ignore_case(tail, "file://").is_some());
+        if starts_scheme {
+            let valid_boundary = prev_char.is_none_or(|ch| {
+                !ch.is_ascii_alphanumeric() && !matches!(ch, '+' | '-' | '.' | '_')
+            });
+            return valid_boundary.then_some((abs_idx, UrlCandidateKind::ExplicitScheme));
+        }
+
+        if strip_ascii_prefix_ignore_case(tail, "www.").is_some() {
+            let valid_boundary = prev_char.is_none_or(|ch| {
+                !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-' | '.' | '/' | ':')
+            });
+            return valid_boundary.then_some((abs_idx, UrlCandidateKind::BareWww));
+        }
+
+        None
+    })
+}
+
+/// Validates a bare `www.<host>...` token and normalizes it to `https://www.<host>...` when safe.
+fn normalize_bare_www_url(candidate: &str) -> Option<String> {
+    let after_www = strip_ascii_prefix_ignore_case(candidate, "www.")?;
+    let authority = after_www.split(['/', '?', '#']).next().unwrap_or("");
+    let host_part = authority.split_once(':').map_or(authority, |(host, _)| host);
+    if !host_part.contains('.') {
+        return None;
+    }
+    let valid_labels = host_part.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+            && label.chars().any(|ch| ch.is_ascii_alphanumeric())
+    });
+    if !valid_labels {
+        return None;
+    }
+    let normalized = format!("https://{candidate}");
+    is_safe_openable_url(&normalized).then_some(normalized)
 }
 
 /// Returns the byte offset of the earliest standalone `https://`, `http://`, or `file://` scheme
