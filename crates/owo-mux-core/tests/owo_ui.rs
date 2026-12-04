@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use owo_mux_core::{
-    CenterStageView, CoreError, OWO_UI_MAX_POST_BODY_BYTES, OWO_UI_STRICT_CSP, OwOUiSurface,
-    SidebarMenuInstalledProducts, SidebarMenuTarget, ThemeColors, ThemePreset,
-    build_owo_artifact_uri, build_sidebar_menu_items, default_owo_ui_socket_path_from,
-    fetch_owo_ui_unix_socket, format_owo_ui_http_request, is_owo_ui_socket_unavailable_error,
+    CenterStageView, CoreError, OWO_UI_MAX_POST_BODY_BYTES, OWO_UI_STRICT_CSP, OpenCenterTabList,
+    OwOUiSurface, SidebarMenuTarget, ThemeColors, ThemePreset, build_owo_artifact_uri,
+    build_sidebar_menu_items, default_owo_ui_socket_path_from, fetch_owo_ui_unix_socket,
+    format_owo_ui_http_request, is_owo_ui_socket_unavailable_error,
     parse_owo_artifact_request_path, parse_owo_ui_http_response, parse_owo_ui_request_target,
     render_owo_ui_offline_fallback_html, resolve_owo_cli_binary_in, resolve_scoped_artifact_file,
 };
@@ -436,51 +436,90 @@ fn offline_fallback_html_is_self_contained_theme_matched_and_escaped() {
 }
 
 #[test]
-fn sidebar_menu_items_include_settings_detected_products_and_active_artifact() {
-    let minimal = build_sidebar_menu_items(
-        SidebarMenuInstalledProducts::default(),
-        &CenterStageView::Terminal,
-    );
-    assert_eq!(minimal.len(), 1);
-    assert_eq!(minimal[0].label, "Settings");
-    assert_eq!(minimal[0].target, SidebarMenuTarget::OwOUi(OwOUiSurface::Mux));
-    assert!(!minimal[0].active);
+fn open_center_tabs_lifecycle_and_ephemeral_sidebar_menu_items() {
+    let mut tabs = OpenCenterTabList::new();
+    assert!(tabs.is_empty());
+    assert_eq!(tabs.len(), 0);
+    assert!(build_sidebar_menu_items(tabs.tabs(), &CenterStageView::Terminal).is_empty());
 
-    let active_mux = build_sidebar_menu_items(
-        SidebarMenuInstalledProducts {
-            owo_cli: true,
-            speak: true,
-            hardware: false,
-            harness: true,
-        },
-        &CenterStageView::OwOUi {
-            surface: OwOUiSurface::Mux,
-        },
-    );
-    let labels: Vec<&str> = active_mux.iter().map(|i| i.label.as_str()).collect();
+    assert!(!tabs.open(CenterStageView::Terminal));
+    assert!(tabs.is_empty());
+
+    let settings_view = CenterStageView::OwOUi {
+        surface: OwOUiSurface::Mux,
+    };
+    assert!(tabs.open(settings_view.clone()));
+    assert!(!tabs.open(settings_view.clone()));
+    assert_eq!(tabs.len(), 1);
+
+    let with_settings = build_sidebar_menu_items(tabs.tabs(), &settings_view);
+    assert_eq!(with_settings.len(), 1);
+    assert_eq!(with_settings[0].label, "Settings");
     assert_eq!(
-        labels,
-        vec![
-            "Settings",
-            "OwO Control",
-            "OwO Speak",
-            "OwO Harness",
-            "Approvals"
-        ]
+        with_settings[0].target,
+        SidebarMenuTarget::OwOUi(OwOUiSurface::Mux)
     );
-    assert!(active_mux[0].active);
-    assert!(!active_mux[1].active);
+    assert!(with_settings[0].target.is_closable_tab());
+    assert!(with_settings[0].active);
 
-    let with_artifact = build_sidebar_menu_items(
-        SidebarMenuInstalledProducts::default(),
-        &CenterStageView::Artifact {
-            path: PathBuf::from("/workspace/plan.html"),
-            title: "Plan Preview".to_string(),
-        },
-    );
-    assert_eq!(with_artifact.len(), 2);
-    assert_eq!(with_artifact[1].label, "Plan Preview");
-    assert!(with_artifact[1].active);
+    let speak_view = CenterStageView::OwOUi {
+        surface: OwOUiSurface::Speak,
+    };
+    assert!(tabs.open(speak_view.clone()));
+    assert_eq!(tabs.len(), 2);
+
+    let with_speak_active = build_sidebar_menu_items(tabs.tabs(), &speak_view);
+    let labels: Vec<&str> = with_speak_active.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, vec!["Settings", "OwO Speak"]);
+    assert!(!with_speak_active[0].active);
+    assert!(with_speak_active[1].active);
+
+    let while_on_terminal = build_sidebar_menu_items(tabs.tabs(), &CenterStageView::Terminal);
+    assert_eq!(while_on_terminal.len(), 2);
+    assert!(!while_on_terminal[0].active);
+    assert!(!while_on_terminal[1].active);
+
+    let artifact_a = CenterStageView::Artifact {
+        path: PathBuf::from("/workspace/plan.html"),
+        title: "Plan Preview".to_string(),
+    };
+    let artifact_b = CenterStageView::Artifact {
+        path: PathBuf::from("/workspace/report.html"),
+        title: "Audit Report".to_string(),
+    };
+    assert!(tabs.open(artifact_a.clone()));
+    assert!(tabs.open(artifact_b.clone()));
+    assert!(!tabs.open(CenterStageView::Artifact {
+        path: PathBuf::from("/workspace/plan.html"),
+        title: "Plan Preview v2".to_string(),
+    }));
+    assert_eq!(tabs.len(), 4);
+
+    let with_artifacts = build_sidebar_menu_items(tabs.tabs(), &artifact_b);
+    assert_eq!(with_artifacts.len(), 4);
+    assert_eq!(with_artifacts[2].label, "Plan Preview v2");
+    assert_eq!(with_artifacts[3].label, "Audit Report");
+    assert_ne!(with_artifacts[2].id, with_artifacts[3].id);
+    assert!(!with_artifacts[2].active);
+    assert!(with_artifacts[3].active);
+    assert!(with_artifacts[2].target.is_closable_tab());
+    assert!(!SidebarMenuTarget::ConfiguredApp {
+        app_id: "viewer".into()
+    }
+    .is_closable_tab());
+
+    assert!(tabs.close_target(&SidebarMenuTarget::OwOUi(OwOUiSurface::Speak)));
+    assert!(!tabs.close_target(&SidebarMenuTarget::OwOUi(OwOUiSurface::Speak)));
+    assert!(!tabs.close_target(&SidebarMenuTarget::ConfiguredApp {
+        app_id: "viewer".into()
+    }));
+    assert_eq!(tabs.len(), 3);
+
+    assert!(tabs.close_artifacts());
+    assert_eq!(tabs.len(), 1);
+    assert!(tabs.close_view(&settings_view));
+    assert!(tabs.is_empty());
+    assert!(build_sidebar_menu_items(tabs.tabs(), &CenterStageView::Terminal).is_empty());
 }
 
 #[test]

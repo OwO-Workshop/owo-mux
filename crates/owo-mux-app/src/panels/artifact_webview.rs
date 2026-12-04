@@ -801,9 +801,12 @@ pub(crate) fn render_artifact_tab_content(
                                             .text_color(rgb(colors.text_primary))
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(move |shell, _, _, cx| {
+                                                cx.listener(move |shell, _, window, cx| {
                                                     cx.stop_propagation();
-                                                    shell.open_settings_window(cx);
+                                                    shell.open_settings_in_center_stage(
+                                                        Some(window),
+                                                        cx,
+                                                    );
                                                 }),
                                             )
                                             .child("Configure"),

@@ -51,7 +51,7 @@ use owo_mux_core::{
     SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow, SessionBackend, SessionHistory,
     SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
     SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot,
-    SettingsTab, SidebarMenuInstalledProducts, SidebarMenuTarget, SidebarMode, SmartCopyTarget,
+    SettingsTab, SidebarMenuTarget, SidebarMode, SmartCopyTarget,
     SpeakBridgeError, SpeakBridgePort,
     SpeakRefreshDecision, SpeakStoreFingerprint, SpeakTabMode, StatusBarAuditPill, StatusBarInput,
     StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
@@ -2408,10 +2408,10 @@ impl CockpitShell {
         Ok(())
     }
 
-    /// Returns Center Stage to `CenterStageView::Terminal` in headless simulation mode (`PROG-045`).
+    /// Closes and removes the active Center Stage tab, returning to `CenterStageView::Terminal` in headless simulation mode (`PROG-045`).
     #[cfg(any(test, feature = "sim-harness"))]
     pub fn sim_close_center_view(&mut self, cx: &mut Context<Self>) {
-        if self.center_webview.close_to_terminal() {
+        if self.center_webview.close_active_tab() {
             self.notify_panels(PanelDirtyMask::SIDEBAR
                 .union(PanelDirtyMask::TERMINAL)
                 .union(PanelDirtyMask::SHELL_CHROME), cx);
@@ -2419,7 +2419,7 @@ impl CockpitShell {
         }
     }
 
-    /// Focuses `session_id` in-process and invalidates the cached terminal snapshot.
+    /// Focuses `session_id` in-process, switching Center Stage back to Terminal (keeping open menu tabs) and invalidating the cached terminal snapshot.
     #[cfg(any(test, feature = "sim-harness"))]
     pub fn sim_focus_session(
         &mut self,
@@ -2427,6 +2427,14 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> Result<(), CoreError> {
         self.runtime.focus_session(session_id)?;
+        if self.center_webview.show_terminal() {
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR
+                    .union(PanelDirtyMask::TERMINAL)
+                    .union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
+        }
         self.cached_snapshot = None;
         self.snapshot_dirty = true;
         cx.notify();
@@ -4147,8 +4155,13 @@ impl CockpitShell {
                     || self.remote_artifact_fetch.in_flight_label().is_some()
                     || self.active_wasm_panel_id.is_some();
                 self.artifact_panel.close();
-                if self.center_webview.active_view().artifact_path().is_some() {
-                    self.center_webview.close_to_terminal();
+                if self.center_webview.close_artifact_tabs() {
+                    self.notify_panels(
+                        PanelDirtyMask::SIDEBAR
+                            .union(PanelDirtyMask::TERMINAL)
+                            .union(PanelDirtyMask::SHELL_CHROME),
+                        cx,
+                    );
                 }
                 self.remote_artifact_fetch.invalidate();
                 self.sync_artifact_hot_reload_task(cx);
@@ -4232,7 +4245,7 @@ impl CockpitShell {
                 }
             }
             ControlCommand::CloseCenterView => {
-                let had_active_view = self.center_webview.close_to_terminal();
+                let had_active_view = self.center_webview.close_active_tab();
                 self.pending_terminal_focus = true;
                 self.notify_panels(PanelDirtyMask::SIDEBAR
                 .union(PanelDirtyMask::TERMINAL)
@@ -6199,7 +6212,7 @@ impl CockpitShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.center_webview.close_to_terminal() {
+        if self.center_webview.show_terminal() {
             self.notify_panels(PanelDirtyMask::SIDEBAR
                 .union(PanelDirtyMask::TERMINAL)
                 .union(PanelDirtyMask::SHELL_CHROME), cx);
@@ -9578,7 +9591,7 @@ impl CockpitShell {
                 self.focus_session_by_id(session_id, window, cx);
             }
             ToastClickOutcome::OpenSettings => {
-                self.open_settings_window(cx);
+                self.open_settings_in_center_stage(Some(window), cx);
             }
         }
     }
@@ -12752,24 +12765,20 @@ impl CockpitShell {
         .detach();
     }
 
-    /// Opens or focuses the single-instance Settings window so the user can configure remote Hosts (`#169`).
-    pub(crate) fn open_settings_window(&mut self, cx: &mut Context<Self>) {
+    /// Opens OwO Mux Settings (`owo-ui://mux/`) inside Center Stage and adds its closable tab to the Left Sidebar (`#335`).
+    pub(crate) fn open_settings_in_center_stage(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.refresh_local_addon_statuses(cx);
-        let slot = Rc::clone(&self.settings_slot);
-        let settings_window_id = Rc::clone(&self.settings_window_id);
-        cx.spawn(async move |this, cx| {
-            let _ = cx.update(|cx| {
-                if let Some(cockpit) = this.upgrade() {
-                    settings_window::open_or_focus_settings_window(
-                        &cockpit,
-                        &slot,
-                        &settings_window_id,
-                        cx,
-                    );
-                }
-            });
-        })
-        .detach();
+        if let Err(err) = self.open_center_ui_surface_internal(OwOUiSurface::Mux, cx) {
+            self.last_error = Some(err.to_string());
+        }
+        if let Some(window) = window {
+            self.focus_handle.focus(window);
+        }
+        cx.notify();
     }
 
     /// Opens an allowlisted `owo-ui://<surface>/` surface inside the Center Stage `WKWebView`.
@@ -12887,7 +12896,7 @@ impl CockpitShell {
                 });
             if reusable {
                 self.dismiss_transient_overlays();
-                self.center_webview.close_to_terminal();
+                self.center_webview.show_terminal();
                 let previous_active = self.runtime.controller().active_session_id();
                 self.runtime.set_timestamp_ms(self.elapsed_ms());
                 self.runtime.focus_session(existing_id)?;
@@ -12951,7 +12960,7 @@ impl CockpitShell {
             .set_session_status_with_subtitle(session_id, SessionStatus::Running, None);
 
         self.dismiss_transient_overlays();
-        self.center_webview.close_to_terminal();
+        self.center_webview.show_terminal();
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         self.runtime.focus_session(session_id)?;
@@ -12974,17 +12983,59 @@ impl CockpitShell {
         Ok((session_id, true, app.dock))
     }
 
-    /// Closes any active Center Stage `WKWebView` and returns focus to the active Terminal session.
-    pub(crate) fn close_center_stage_view(
+    /// Switches Center Stage back to the active Terminal session while keeping open sidebar menu/product/artifact tabs.
+    pub(crate) fn show_terminal_keep_center_tabs(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.center_webview.close_to_terminal() {
+        if self.center_webview.show_terminal() {
             self.snapshot_dirty = true;
-            self.notify_panels(PanelDirtyMask::SIDEBAR
-                .union(PanelDirtyMask::TERMINAL)
-                .union(PanelDirtyMask::SHELL_CHROME), cx);
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR
+                    .union(PanelDirtyMask::TERMINAL)
+                    .union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
+        }
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Closes and removes the currently active Center Stage menu/product/artifact tab and returns focus to Terminal.
+    pub(crate) fn close_active_center_stage_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.center_webview.close_active_tab() {
+            self.snapshot_dirty = true;
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR
+                    .union(PanelDirtyMask::TERMINAL)
+                    .union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
+        }
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Closes and removes the ephemeral sidebar menu/product/artifact tab matching `target`, returning to Terminal if it was active.
+    pub(crate) fn close_sidebar_menu_tab(
+        &mut self,
+        target: SidebarMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.center_webview.close_tab(&target) {
+            self.snapshot_dirty = true;
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR
+                    .union(PanelDirtyMask::TERMINAL)
+                    .union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
         }
         self.focus_handle.focus(window);
         cx.notify();
@@ -15222,11 +15273,18 @@ impl CockpitShell {
                 PlainCommandShortcut::ToggleSystemMonitor => {
                     self.toggle_system_monitor(window, cx);
                 }
-                PlainCommandShortcut::CloseSession => {
-                    if let Some(active_id) = self.runtime.controller().active_session_id() {
+                PlainCommandShortcut::CloseSession => match resolve_cmd_w_target(
+                    self.center_webview.active_view(),
+                    self.runtime.controller().active_session_id(),
+                ) {
+                    CmdWTarget::CloseCenterStageTab => {
+                        self.close_active_center_stage_tab(window, cx);
+                    }
+                    CmdWTarget::CloseSession(active_id) => {
                         self.close_session_by_id(active_id, cx);
                     }
-                }
+                    CmdWTarget::None => {}
+                },
                 PlainCommandShortcut::CyclePanelLayout => {
                     self.cycle_panel_layout_panels(window, cx);
                 }
@@ -17037,6 +17095,14 @@ impl CockpitShell {
                 kind: PaletteActionKind::NewSession,
             },
             QuickActionSpec {
+                id: "action:open-settings",
+                title: "Open Settings",
+                subtitle: "Open OwO Mux Settings inside Center Stage".into(),
+                keywords: "settings preferences config mux options owo ui",
+                shortcut: Some("⌘,"),
+                kind: PaletteActionKind::OpenSettings,
+            },
+            QuickActionSpec {
                 id: "action:session-tracker",
                 title: "Session Tracker / History",
                 subtitle: "Browse and reopen closed Sessions or unattached live panes".into(),
@@ -17206,6 +17272,50 @@ impl CockpitShell {
                 shortcut: spec.shortcut,
                 default_priority: action_priority,
                 kind: PaletteItemKind::Action(spec.kind),
+            });
+            action_priority = action_priority.saturating_add(1);
+        }
+
+        let installed_ui_surfaces: [(bool, OwOUiSurface, &str); 5] = [
+            (
+                self.owo_cli_installed,
+                OwOUiSurface::Config,
+                "owo control config theme preferences ui",
+            ),
+            (
+                self.addons_state.is_installed(OwOAddonId::Speak),
+                OwOUiSurface::Speak,
+                "owo speak dictation voice transcripts vault ui",
+            ),
+            (
+                self.addons_state.is_installed(OwOAddonId::Hardware),
+                OwOUiSurface::Hardware,
+                "owo hardware studio pcb electronics ui",
+            ),
+            (
+                self.addons_state.is_installed(OwOAddonId::Harness),
+                OwOUiSurface::Harness,
+                "owo harness agents audit runbook ui",
+            ),
+            (
+                self.owo_cli_installed,
+                OwOUiSurface::Approve,
+                "owo approvals pending actions review ui",
+            ),
+        ];
+        for (installed, surface, keywords) in installed_ui_surfaces {
+            if !installed {
+                continue;
+            }
+            items.push(PaletteItem {
+                id: format!("action:open-ui-{}", surface.as_str()),
+                category: PaletteCategory::Action,
+                title: format!("Open {}", surface.label()),
+                subtitle: format!("Open {} inside Center Stage ({})", surface.label(), surface.uri()),
+                keywords: keywords.into(),
+                shortcut: None,
+                default_priority: action_priority,
+                kind: PaletteItemKind::Action(PaletteActionKind::OpenUiSurface(surface)),
             });
             action_priority = action_priority.saturating_add(1);
         }
@@ -17532,6 +17642,16 @@ impl CockpitShell {
             },
             PaletteItemKind::Action(action) => match action {
                 PaletteActionKind::NewSession => self.spawn_new_session(window, cx),
+                PaletteActionKind::OpenSettings => {
+                    self.open_settings_in_center_stage(Some(window), cx);
+                }
+                PaletteActionKind::OpenUiSurface(surface) => {
+                    if let Err(err) = self.open_center_ui_surface_internal(surface, cx) {
+                        self.last_error = Some(err.to_string());
+                    }
+                    self.focus_handle.focus(window);
+                    cx.notify();
+                }
                 PaletteActionKind::OpenSessionTracker => self.open_session_tracker(window, cx),
                 PaletteActionKind::ToggleSidebar => self.toggle_sidebar_condensed(window, cx),
                 PaletteActionKind::CyclePanelLayout => self.cycle_panel_layout_panels(window, cx),
@@ -18188,12 +18308,7 @@ impl CockpitShell {
             .as_ref()
             .filter(|drag| is_sidebar_drag_valid(controller, drag));
         let menu_items = build_sidebar_menu_items(
-            SidebarMenuInstalledProducts {
-                owo_cli: self.owo_cli_installed,
-                speak: self.addons_state.is_installed(OwOAddonId::Speak),
-                hardware: self.addons_state.is_installed(OwOAddonId::Hardware),
-                harness: self.addons_state.is_installed(OwOAddonId::Harness),
-            },
+            self.center_webview.open_tabs(),
             self.center_webview.active_view(),
         );
         let app_menu_items = build_sidebar_app_menu_items(
@@ -20343,6 +20458,31 @@ enum PlainCommandShortcut {
     Cut,
     /// Pastes clipboard text into the active terminal (`Cmd+V`).
     Paste,
+}
+
+/// Target closed when pressing `Cmd+W` in the main cockpit window (`RULE-024`, `RULE-027`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmdWTarget {
+    /// Closes the currently active Center Stage menu/product/artifact WebView tab.
+    CloseCenterStageTab,
+    /// Closes the active Terminal Session when Center Stage shows `Terminal`.
+    CloseSession(SessionId),
+    /// Nothing to close when Terminal is active with no Sessions.
+    None,
+}
+
+/// Resolves `Cmd+W` so an active Center Stage menu/product/artifact tab closes before touching any Terminal Session.
+fn resolve_cmd_w_target(
+    center_view: &owo_mux_core::CenterStageView,
+    active_session_id: Option<SessionId>,
+) -> CmdWTarget {
+    if !center_view.is_terminal() {
+        return CmdWTarget::CloseCenterStageTab;
+    }
+    match active_session_id {
+        Some(session_id) => CmdWTarget::CloseSession(session_id),
+        None => CmdWTarget::None,
+    }
 }
 
 /// Resolves plain `Cmd+<key>` cockpit shortcuts while leaving retired `Cmd+1..9` and unrelated chords unhandled.
@@ -23705,6 +23845,36 @@ mod tests {
         assert_eq!(
             resolve_plain_command_shortcut("w", cmd_only),
             Some(PlainCommandShortcut::CloseSession)
+        );
+        assert_eq!(
+            resolve_cmd_w_target(
+                &owo_mux_core::CenterStageView::OwOUi {
+                    surface: OwOUiSurface::Mux,
+                },
+                Some(SessionId::new(7)),
+            ),
+            CmdWTarget::CloseCenterStageTab
+        );
+        assert_eq!(
+            resolve_cmd_w_target(
+                &owo_mux_core::CenterStageView::Artifact {
+                    path: PathBuf::from("/workspace/report.html"),
+                    title: "Report".into(),
+                },
+                Some(SessionId::new(7)),
+            ),
+            CmdWTarget::CloseCenterStageTab
+        );
+        assert_eq!(
+            resolve_cmd_w_target(
+                &owo_mux_core::CenterStageView::Terminal,
+                Some(SessionId::new(7)),
+            ),
+            CmdWTarget::CloseSession(SessionId::new(7))
+        );
+        assert_eq!(
+            resolve_cmd_w_target(&owo_mux_core::CenterStageView::Terminal, None),
+            CmdWTarget::None
         );
         assert_eq!(
             resolve_plain_command_shortcut("b", cmd_only),

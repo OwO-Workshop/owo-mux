@@ -15,8 +15,9 @@ use gpui::{
 };
 use owo_mux_core::{
     CenterStageView, CoreError, OWO_ARTIFACT_SCHEME, OWO_UI_SCHEME, OWO_UI_STRICT_CSP,
-    OwOUiSurface, ThemeColors, WebViewBounds, build_owo_artifact_uri, default_owo_ui_socket_path,
-    fetch_owo_ui_unix_socket, is_owo_ui_socket_unavailable_error, parse_owo_artifact_request_path,
+    OpenCenterTabList, OwOUiSurface, SidebarMenuTarget, ThemeColors, WebViewBounds,
+    build_owo_artifact_uri, default_owo_ui_socket_path, fetch_owo_ui_unix_socket,
+    is_owo_ui_socket_unavailable_error, parse_owo_artifact_request_path,
     parse_owo_ui_request_target, render_owo_ui_offline_fallback_html, resolve_owo_cli_binary,
     resolve_scoped_artifact_file,
 };
@@ -344,6 +345,8 @@ fn handle_owo_artifact_protocol_request(
 pub(crate) struct CenterStageWebViewHost {
     /// Active Center Stage view (`Terminal`, `OwOUi`, or `Artifact`).
     active_view: CenterStageView,
+    /// Ordered deduplicated list of currently open ephemeral menu/product/artifact sidebar tabs.
+    open_tabs: OpenCenterTabList,
     /// Single pooled `wry::WebView` lazily mounted inside the main GPUI window on first non-Terminal open.
     webview: Option<WebView>,
     /// Shared protocol handler state (active theme + authorized local artifact root + spawn cooldown).
@@ -367,6 +370,7 @@ impl CenterStageWebViewHost {
     pub(crate) fn new(theme: ThemeColors, sim_mode: bool) -> Self {
         Self {
             active_view: CenterStageView::Terminal,
+            open_tabs: OpenCenterTabList::new(),
             webview: None,
             protocol_state: Arc::new(CenterWebViewProtocolState::new(theme)),
             active_uri: None,
@@ -381,6 +385,11 @@ impl CenterStageWebViewHost {
     /// Returns the currently active `CenterStageView`.
     pub(crate) fn active_view(&self) -> &CenterStageView {
         &self.active_view
+    }
+
+    /// Returns the ordered slice of currently open ephemeral menu/product/artifact tabs.
+    pub(crate) fn open_tabs(&self) -> &[CenterStageView] {
+        self.open_tabs.tabs()
     }
 
     /// Returns `true` when the active terminal canvas owns Center Stage.
@@ -404,11 +413,13 @@ impl CenterStageWebViewHost {
         self.protocol_state.set_theme(theme);
     }
 
-    /// Opens an allowlisted `owo-ui://<surface>/` surface in Center Stage and navigates the pooled `WKWebView` if mounted.
+    /// Opens an allowlisted `owo-ui://<surface>/` surface in Center Stage, recording its ephemeral sidebar tab.
     pub(crate) fn open_surface(&mut self, surface: OwOUiSurface) -> Result<(), CoreError> {
         let uri = surface.uri();
+        let view = CenterStageView::OwOUi { surface };
         self.protocol_state.set_artifact_root(None);
-        self.active_view = CenterStageView::OwOUi { surface };
+        self.open_tabs.open(view.clone());
+        self.active_view = view;
         self.active_uri = Some(uri.clone());
         self.synced_bounds = None;
         self.last_error = None;
@@ -423,7 +434,7 @@ impl CenterStageWebViewHost {
         Ok(())
     }
 
-    /// Opens a validated local HTML artifact inside Center Stage via scoped `owo-artifact://local/<entry>`.
+    /// Opens a validated local HTML artifact inside Center Stage via scoped `owo-artifact://local/<entry>`, recording its ephemeral sidebar tab.
     pub(crate) fn open_local_artifact(
         &mut self,
         canonical_html_path: PathBuf,
@@ -438,12 +449,15 @@ impl CenterStageWebViewHost {
                 ),
             )
         })?;
-        let root_dir = canonical.parent().ok_or_else(|| {
-            CoreError::backend(
-                "open center artifact",
-                "artifact file must reside inside a directory",
-            )
-        })?;
+        let root_dir = canonical
+            .parent()
+            .ok_or_else(|| {
+                CoreError::backend(
+                    "open center artifact",
+                    "artifact file must reside inside a directory",
+                )
+            })?
+            .to_path_buf();
         let file_name = canonical
             .file_name()
             .and_then(|name| name.to_str())
@@ -454,12 +468,13 @@ impl CenterStageWebViewHost {
                 )
             })?;
         let uri = build_owo_artifact_uri(file_name);
-        self.protocol_state
-            .set_artifact_root(Some(root_dir.to_path_buf()));
-        self.active_view = CenterStageView::Artifact {
+        let view = CenterStageView::Artifact {
             path: canonical,
             title,
         };
+        self.protocol_state.set_artifact_root(Some(root_dir));
+        self.open_tabs.open(view.clone());
+        self.active_view = view;
         self.active_uri = Some(uri.clone());
         self.synced_bounds = None;
         self.last_error = None;
@@ -474,8 +489,8 @@ impl CenterStageWebViewHost {
         Ok(())
     }
 
-    /// Returns Center Stage to `CenterStageView::Terminal` and immediately hides the pooled native `WKWebView`.
-    pub(crate) fn close_to_terminal(&mut self) -> bool {
+    /// Switches Center Stage back to `CenterStageView::Terminal` and hides the native `WKWebView` while keeping open sidebar tabs.
+    pub(crate) fn show_terminal(&mut self) -> bool {
         let was_active = !self.active_view.is_terminal();
         self.active_view = CenterStageView::Terminal;
         self.active_uri = None;
@@ -484,6 +499,47 @@ impl CenterStageWebViewHost {
         self.protocol_state.set_artifact_root(None);
         self.apply_native_visibility();
         was_active
+    }
+
+    /// Closes and removes the currently active Center Stage tab, returning to `Terminal` and releasing the WebView if no tabs remain.
+    pub(crate) fn close_active_tab(&mut self) -> bool {
+        if self.active_view.is_terminal() {
+            return false;
+        }
+        let active = self.active_view.clone();
+        self.open_tabs.close_view(&active);
+        self.show_terminal();
+        self.teardown_webview_if_no_tabs_remain();
+        true
+    }
+
+    /// Closes and removes the open tab matching `target`, switching back to `Terminal` if it was active and releasing the WebView if no tabs remain.
+    pub(crate) fn close_tab(&mut self, target: &SidebarMenuTarget) -> bool {
+        let removed = self.open_tabs.close_target(target);
+        let was_active = target.matches_center_view(&self.active_view);
+        if was_active {
+            self.show_terminal();
+        }
+        self.teardown_webview_if_no_tabs_remain();
+        removed || was_active
+    }
+
+    /// Closes and removes every open local HTML artifact tab, switching to `Terminal` if an artifact was active.
+    pub(crate) fn close_artifact_tabs(&mut self) -> bool {
+        let removed = self.open_tabs.close_artifacts();
+        let was_active_artifact = self.active_view.artifact_path().is_some();
+        if was_active_artifact {
+            self.show_terminal();
+        }
+        self.teardown_webview_if_no_tabs_remain();
+        removed || was_active_artifact
+    }
+
+    fn teardown_webview_if_no_tabs_remain(&mut self) {
+        if self.open_tabs.is_empty() && self.active_view.is_terminal() {
+            self.webview = None;
+            self.webview_hidden = true;
+        }
     }
 
     /// Reloads the currently active Center Stage `WKWebView` page.
@@ -557,9 +613,10 @@ impl CenterStageWebViewHost {
         self.set_mounted_visible(true);
     }
 
-    /// Tears down the native `WKWebView` cleanly on app shutdown.
+    /// Tears down the native `WKWebView` and clears open sidebar tabs cleanly on app shutdown.
     pub(crate) fn shutdown(&mut self) {
         self.webview = None;
+        self.open_tabs.clear();
         self.active_view = CenterStageView::Terminal;
         self.active_uri = None;
         self.synced_bounds = None;
@@ -696,7 +753,7 @@ pub(crate) fn render_center_stage_webview_panel(
                                 .border_color(rgb(colors.border_accent))
                         })
                         .tooltip(simple_tooltip_builder(
-                            "Return to active Terminal session",
+                            "Return to active Terminal session (keeps tab open)",
                             colors,
                         ))
                         .text_xs()
@@ -707,7 +764,7 @@ pub(crate) fn render_center_stage_webview_panel(
                             MouseButton::Left,
                             cx.listener(|shell, _, window, cx| {
                                 cx.stop_propagation();
-                                shell.close_center_stage_view(window, cx);
+                                shell.show_terminal_keep_center_tabs(window, cx);
                             }),
                         )
                         .child("← Back to Terminal"),
@@ -801,7 +858,37 @@ pub(crate) fn render_center_stage_webview_panel(
                             )
                             .child("Open in Browser ↗"),
                     )
-                }),
+                })
+                .child(
+                    div()
+                        .id("center-stage-close-tab")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .border_color(rgb(colors.border_accent))
+                                .text_color(rgb(colors.text_primary))
+                        })
+                        .tooltip(simple_tooltip_builder("Close tab (⌘W)", colors))
+                        .text_xs()
+                        .text_color(rgb(colors.text_secondary))
+                        .whitespace_nowrap()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.close_active_center_stage_tab(window, cx);
+                            }),
+                        )
+                        .child("× Close"),
+                ),
         );
 
     let viewport_placeholder = if sim_mode || error_banner.is_some() {
@@ -913,7 +1000,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use owo_mux_core::{CenterStageView, OWO_UI_STRICT_CSP, OwOUiSurface, ThemeColors, ThemePreset};
+    use owo_mux_core::{
+        CenterStageView, OWO_UI_STRICT_CSP, OwOUiSurface, SidebarMenuTarget, ThemeColors,
+        ThemePreset,
+    };
     use wry::http::Request;
 
     use super::{
@@ -975,6 +1065,7 @@ mod tests {
         let mut host =
             CenterStageWebViewHost::new(ThemeColors::from_preset(ThemePreset::Midnight), false);
         assert!(host.is_terminal());
+        assert!(host.open_tabs().is_empty());
         assert!(!host.should_show_native_webview());
 
         host.open_surface(OwOUiSurface::Mux)?;
@@ -984,8 +1075,19 @@ mod tests {
                 surface: OwOUiSurface::Mux
             }
         );
+        assert_eq!(host.open_tabs().len(), 1);
         assert_eq!(host.active_uri(), Some("owo-ui://mux/"));
         assert!(host.should_show_native_webview());
+
+        host.open_surface(OwOUiSurface::Speak)?;
+        assert_eq!(host.open_tabs().len(), 2);
+        assert!(host.show_terminal());
+        assert!(host.is_terminal());
+        assert_eq!(host.open_tabs().len(), 2);
+        assert!(!host.show_terminal());
+
+        host.open_surface(OwOUiSurface::Mux)?;
+        assert_eq!(host.open_tabs().len(), 2);
 
         host.set_occluded(true);
         assert!(!host.should_show_native_webview());
@@ -994,13 +1096,22 @@ mod tests {
 
         host.open_local_artifact(html_file.clone(), "Summary".to_string())?;
         assert_eq!(host.active_view().kind_str(), "artifact");
+        assert_eq!(host.open_tabs().len(), 3);
         assert_eq!(host.active_uri(), Some("owo-artifact://local/summary.html"));
         assert!(host.should_show_native_webview());
 
-        assert!(host.close_to_terminal());
+        assert!(host.close_tab(&SidebarMenuTarget::OwOUi(OwOUiSurface::Speak)));
+        assert_eq!(host.open_tabs().len(), 2);
+        assert_eq!(host.active_view().kind_str(), "artifact");
+
+        assert!(host.close_active_tab());
         assert!(host.is_terminal());
+        assert_eq!(host.open_tabs().len(), 1);
         assert!(!host.should_show_native_webview());
-        assert!(!host.close_to_terminal());
+        assert!(!host.close_active_tab());
+
+        assert!(host.close_tab(&SidebarMenuTarget::OwOUi(OwOUiSurface::Mux)));
+        assert!(host.open_tabs().is_empty());
         Ok(())
     }
 

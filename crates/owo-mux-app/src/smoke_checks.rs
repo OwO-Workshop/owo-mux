@@ -1203,6 +1203,13 @@ pub fn evaluate_delta_shot_checks(
                 candidate,
                 regions.terminal,
             )?);
+            checks.push(check_region_delta(
+                "center_stage_owo_ui_sidebar_tab_delta",
+                baseline,
+                candidate,
+                regions.sidebar,
+                MIN_TAB_SWITCH_DIFF_RATIO,
+            )?);
             return Ok(checks);
         }
         ShotDeltaKind::DebugF3Hud => {

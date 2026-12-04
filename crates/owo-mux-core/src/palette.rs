@@ -3,6 +3,7 @@ use std::ops::Range;
 
 use crate::domain::{HostId, SessionId, SessionStatus, TicketId};
 use crate::input::KeyModifiers;
+use crate::owo_ui::OwOUiSurface;
 use crate::session_history::{
     SessionHistoryEntry, UnattachedPaneItem, format_history_entry_subtitle,
     format_relative_closed_age, format_unattached_pane_subtitle, history_entry_keywords,
@@ -867,6 +868,10 @@ pub fn parse_palette_query(raw: &str) -> ParsedPaletteQuery<'_> {
 pub enum PaletteActionKind {
     /// Spawns a new local terminal Session (`Cmd+N`).
     NewSession,
+    /// Opens OwO Mux Settings (`owo-ui://mux/`) inside Center Stage (`Cmd+,`).
+    OpenSettings,
+    /// Opens an allowlisted `owo-ui://<surface>/` product surface inside Center Stage.
+    OpenUiSurface(OwOUiSurface),
     /// Opens the searchable Session Tracker & History modal (`Cmd+Shift+S`).
     OpenSessionTracker,
     /// Switches the Left Sessions Sidebar between Expanded and Condensed (`Cmd+\`).

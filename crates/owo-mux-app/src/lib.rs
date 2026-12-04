@@ -199,25 +199,11 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             Ok(window_handle) => {
                 let cockpit_weak: Option<WeakEntity<CockpitShell>> =
                     cockpit_entity.take().map(|entity| entity.downgrade());
-                if let Some(weak_for_action) = cockpit_weak.clone() {
-                    let slot_for_action = Rc::clone(&settings_slot);
-                    let win_id_for_action = Rc::clone(&settings_window_id);
-                    cx.on_action(move |_: &OpenSettings, cx| {
-                        let weak_for_defer = weak_for_action.clone();
-                        let slot_for_defer = Rc::clone(&slot_for_action);
-                        let win_id_for_defer = Rc::clone(&win_id_for_action);
-                        cx.defer(move |cx| {
-                            if let Some(cockpit) = weak_for_defer.upgrade() {
-                                settings_window::open_or_focus_settings_window(
-                                    &cockpit,
-                                    &slot_for_defer,
-                                    &win_id_for_defer,
-                                    cx,
-                                );
-                            }
-                        });
+                cx.on_action(move |_: &OpenSettings, cx| {
+                    let _ = window_handle.update(cx, |shell, window, cx| {
+                        shell.open_settings_in_center_stage(Some(window), cx);
                     });
-                }
+                });
                 let slot_for_close = Rc::clone(&settings_slot);
                 let win_id_for_close = Rc::clone(&settings_window_id);
                 let quitting = Rc::new(Cell::new(false));
