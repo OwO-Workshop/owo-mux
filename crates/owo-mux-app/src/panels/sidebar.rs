@@ -1525,7 +1525,7 @@ fn render_shortcut_strip(
 }
 
 /// Renders the compact 60 px Condensed icon-only Sessions rail with a clean header expand toggle,
-/// dedicated blue `+` launch strip, collapsible folder tiles, centered 44×44 Buddy tiles with rich hover tooltips, and Reload footer.
+/// dedicated blue `+` launch strip, collapsible folder tiles, centered 44×44 Buddy tiles with rich hover tooltips, and stacked icon footer.
 #[allow(clippy::too_many_arguments)]
 fn render_condensed_sidebar_panel(
     controller: &CockpitController,
