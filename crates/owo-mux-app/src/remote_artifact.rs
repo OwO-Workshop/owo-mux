@@ -125,7 +125,7 @@ impl fmt::Display for RemoteArtifactError {
 impl std::error::Error for RemoteArtifactError {}
 
 /// Remote artifact pull request targeting either an `artifact.sh` pull block or a concrete renderable file path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RemoteArtifactRequest {
     /// `artifact pull <host>` block with optional title from `📄 Artifact - <title>`.
     ArtifactPull { host: String, title: Option<String> },
@@ -570,6 +570,16 @@ pub fn fetch_remote_artifact(
             cmd
         },
     )
+}
+
+/// Returns the cached `FetchedRemoteArtifact` for `request` when its local file still exists on disk (`RULE-027`).
+pub fn lookup_cached_remote_artifact<'a>(
+    cache: &'a HashMap<RemoteArtifactRequest, FetchedRemoteArtifact>,
+    request: &RemoteArtifactRequest,
+) -> Option<&'a FetchedRemoteArtifact> {
+    cache
+        .get(request)
+        .filter(|fetched| fetched.local_path.is_file())
 }
 
 /// Validates allowlist and path (`PROG-064`), streams up to `max_bytes` from `build_command`, caches in `0o600`, and resolves via `ArtifactResolver`.

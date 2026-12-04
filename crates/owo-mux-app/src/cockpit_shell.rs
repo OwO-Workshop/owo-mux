@@ -94,14 +94,15 @@ use crate::macos_power::{
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
 use crate::panels::{
-    AmbientSliverHost, ArtifactListProps, ArtifactPanelHost, BuddiesSliverState,
-    BuddyCharacterPickerState, BuddyCharacterPickerViewport, CommandPaletteState,
-    DEFAULT_NEW_FOLDER_NAME, MacOsBellPlayer, MonitorHostPill, RightDrawerProps,
-    RightDrawerSliverProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
-    SessionTrackerState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
-    SidebarItemSpan,
-    SystemMonitorRenderProps, SystemMonitorState, TicketDetailModalState, TicketsPanelState,
-    ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
+    AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps, ArtifactPanelHost,
+    ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState, BuddyCharacterPickerState,
+    BuddyCharacterPickerViewport, CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome,
+    MacOsBellPlayer, MonitorHostPill, PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS,
+    RightDrawerProps, RightDrawerSliverProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX,
+    SessionDragReorderState, SessionTrackerState, SidebarContextMenuTarget, SidebarDragSource,
+    SidebarDropTarget, SidebarItemSpan, SystemMonitorRenderProps, SystemMonitorState,
+    TicketDetailModalState, TicketsPanelState, ZoomModalState, ZoomModalViewport,
+    active_builtin_icon_for_session, apply_buddy_picker_sprite, compute_artifact_preview_layout,
     detect_completed_tickets, detect_installed_agents, drop_slot_to_target_index,
     error_should_offer_configure_hosts, render_ambient_sliver,
     render_ambient_style_popover_overlay, render_buddy_character_picker, render_command_palette,
@@ -112,11 +113,12 @@ use crate::panels::{
     toggle_buddy_character_picker_with_local_pack,
 };
 use crate::persistence_worker::PersistenceWorker;
-use crate::terminal_bridge::TerminalBridgeController;
 use crate::remote_artifact::{
-    RemoteArtifactCache, RemoteArtifactFetchTracker, RemoteArtifactRequest,
-    build_remote_artifact_fetch_command, fetch_remote_artifact, resolve_remote_artifact_request,
+    FetchedRemoteArtifact, RemoteArtifactCache, RemoteArtifactError, RemoteArtifactFetchTracker,
+    RemoteArtifactRequest, build_remote_artifact_fetch_command, fetch_remote_artifact,
+    lookup_cached_remote_artifact, resolve_remote_artifact_request,
 };
+use crate::terminal_bridge::TerminalBridgeController;
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
     RemoteTmuxSessionBackend, upsert_discovered_pane,
@@ -663,6 +665,12 @@ pub struct CockpitShell {
     next_session_label_number: u64,
     /// Docked WKWebView Artifact Panel host managing local HTML/WASM serving and hot-reload.
     artifact_panel: ArtifactPanelHost,
+    /// Dedicated miniature `WKWebView` + loopback `ArtifactServer` host isolated for Artifacts row hover previews (`#236`).
+    artifact_preview_host: ArtifactPanelHost,
+    /// Debounced hover-preview state machine tracking hovered row, grace timers, and remote preview fetches (`#236`).
+    artifact_hover_preview: ArtifactHoverPreviewState,
+    /// Active GPUI timer task driving hover preview debounce (`160 ms`) or leave grace (`120 ms`), cancelled on drop (`#236`).
+    artifact_preview_timer_task: Option<Task<()>>,
     /// Optional top-middle native GPUI ambient visualization bar host.
     ambient_sliver: AmbientSliverHost,
     /// Resolved path to `~/Library/Application Support/owo-mux/ambient.json`, if `$HOME` is set.
@@ -683,6 +691,8 @@ pub struct CockpitShell {
     local_buddy_packs: Vec<Arc<LocalBuddyPack>>,
     /// Lazily initialized `0o700` temp cache retaining remote SSH-pulled HTML files until app quit (`Drop`/`cleanup`).
     remote_artifact_cache: Option<Arc<RemoteArtifactCache>>,
+    /// Session-scoped index of already-pulled remote artifacts keyed by normalized `RemoteArtifactRequest` for instant hover previews (`#236`).
+    cached_remote_artifacts: HashMap<RemoteArtifactRequest, FetchedRemoteArtifact>,
     /// Monotonic generation tracker suppressing stale async remote SSH Artifact pulls.
     remote_artifact_fetch: RemoteArtifactFetchTracker,
     /// Unified user-resized width override and active drag session for the right drawer.
@@ -1118,6 +1128,7 @@ impl CockpitShell {
                 shell.sidebar_context_menu = None;
                 shell.buddy_picker = None;
                 shell.tickets.dismiss_runbook_popover();
+                shell.dismiss_artifact_hover_preview_internal();
                 if shell.right_drawer_resize.end_drag() {
                     shell.artifact_panel.invalidate_bounds();
                 }
@@ -1221,6 +1232,8 @@ impl CockpitShell {
 
         let mut artifact_panel = ArtifactPanelHost::new();
         artifact_panel.set_visible(runtime.controller().is_panel_visible(PanelSlot::Artifact));
+        let mut artifact_preview_host = ArtifactPanelHost::new();
+        artifact_preview_host.set_visible(false);
         let tickets_was_visible = runtime.controller().is_panel_visible(PanelSlot::Tickets);
         let mut ambient_sliver = AmbientSliverHost::new(initial_ambient_state, window_is_active);
         if let Some(spec) = startup_custom_ambient {
@@ -1326,6 +1339,9 @@ impl CockpitShell {
             scroll_pixel_remainder: 0.0,
             next_session_label_number,
             artifact_panel,
+            artifact_preview_host,
+            artifact_hover_preview: ArtifactHoverPreviewState::new(),
+            artifact_preview_timer_task: None,
             ambient_sliver,
             ambient_state_path,
             settings_path,
@@ -1336,6 +1352,7 @@ impl CockpitShell {
             custom_buddy_characters,
             local_buddy_packs,
             remote_artifact_cache: None,
+            cached_remote_artifacts: HashMap::new(),
             remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
             right_drawer_resize: RightPanelResizeState::new(),
             last_error,
@@ -2031,7 +2048,9 @@ impl CockpitShell {
     /// Calls `RemoteArtifactCache::cleanup` explicitly so `[NSApp terminate:]` cannot leak any
     /// retained `fetch-*` directories even when detached background tasks still hold `Arc` clones.
     pub(crate) fn cleanup_remote_artifact_cache(&mut self) {
+        self.dismiss_artifact_hover_preview_internal();
         self.remote_artifact_fetch.invalidate();
+        self.cached_remote_artifacts.clear();
         if let Some(cache) = self.remote_artifact_cache.take() {
             cache.cleanup();
         }
@@ -4162,6 +4181,7 @@ impl CockpitShell {
         self.buddy_picker = None;
         self.sidebar_drag = None;
         self.ambient_sliver.set_picker_open(false);
+        self.dismiss_artifact_hover_preview_internal();
         let cleared_confirm =
             clear_close_confirm_for_session(&mut self.close_confirm_modal, session_id);
         let was_active = self.runtime.controller().active_session_id() == Some(session_id);
@@ -4242,6 +4262,7 @@ impl CockpitShell {
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
         self.tickets.dismiss_runbook_popover();
+        self.dismiss_artifact_hover_preview_internal();
     }
 
     /// Handles interactive UI requests to close `session_id` (Sidebar `×`, `⌘W`, or Sidebar context menu `Close`).
@@ -4702,6 +4723,7 @@ impl CockpitShell {
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
         self.tickets.dismiss_runbook_popover();
+        self.dismiss_artifact_hover_preview_internal();
         let initial_pack = active_builtin_icon_for_session(
             self.runtime.controller(),
             &self.buddies.controller,
@@ -5167,6 +5189,7 @@ impl CockpitShell {
                         custom_tab_selected: false,
                         selected_local_pack_id: None,
                     });
+                    self.dismiss_artifact_hover_preview_internal();
                     self.reschedule_deadline_timer_if_sooner(cx);
                 } else {
                     self.buddy_picker = None;
@@ -7743,12 +7766,388 @@ impl CockpitShell {
     /// Explicitly tears down any headless MCP `ArtifactPanelHost` state and loopback server.
     pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.buddy_picker = None;
+        self.dismiss_artifact_hover_preview_internal();
         self.artifact_panel.close();
         self.remote_artifact_fetch.invalidate();
         self.sync_artifact_hot_reload_task(cx);
         self.active_wasm_panel_id = None;
         self.focus_handle.focus(window);
         cx.notify();
+    }
+
+    /// Returns `true` when the active Artifacts tab is visible, the main window is focused, and no modal or Buddy picker occludes previews (`RULE-027`).
+    fn can_show_artifact_hover_preview(&self) -> bool {
+        should_allow_artifact_hover_preview(
+            self.window_is_active,
+            self.has_open_modal_overlay(),
+            self.buddy_picker.is_some(),
+            self.runtime
+                .controller()
+                .is_panel_visible(PanelSlot::Artifact),
+        )
+    }
+
+    /// Immediately clears hover preview state, cancels pending hover timers, and tears down the miniature `WKWebView` + loopback server (`RULE-025`).
+    fn dismiss_artifact_hover_preview_internal(&mut self) -> bool {
+        let had_state = self.artifact_hover_preview.dismiss();
+        let had_timer = self.artifact_preview_timer_task.take().is_some();
+        let had_host = self.artifact_preview_host.active_url().is_some()
+            || self.artifact_preview_host.error_message().is_some();
+        self.artifact_preview_host.set_visible(false);
+        self.artifact_preview_host.close();
+        had_state || had_timer || had_host
+    }
+
+    /// Starts or resets the debounced hover preview timer when the pointer enters an Artifacts list row (`#236`).
+    pub(crate) fn handle_artifact_row_hover_enter(
+        &mut self,
+        item: DiscoveredArtifact,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_show_artifact_hover_preview() {
+            return;
+        }
+        let Some(generation) = self.artifact_hover_preview.begin_hover(item) else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(PREVIEW_HOVER_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if !shell.can_show_artifact_hover_preview() {
+                    if shell.dismiss_artifact_hover_preview_internal() {
+                        shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                    }
+                    return;
+                }
+                let Some(hovered_item) =
+                    shell.artifact_hover_preview.activate_debounced_hover(generation)
+                else {
+                    return;
+                };
+                shell.activate_debounced_artifact_preview(hovered_item, cx);
+            });
+        });
+        self.artifact_preview_timer_task = Some(task);
+    }
+
+    /// Handles pointer leave on an Artifacts row, ignoring stale leaves after moving onto another row and applying a short leave grace to avoid row-gap flicker (`#236`).
+    pub(crate) fn handle_artifact_row_hover_leave(
+        &mut self,
+        key: ArtifactPreviewKey,
+        cx: &mut Context<Self>,
+    ) {
+        match self.artifact_hover_preview.clear_hover_if_matches(&key) {
+            HoverLeaveOutcome::Ignored => {}
+            HoverLeaveOutcome::DismissedImmediately => {
+                self.artifact_preview_timer_task = None;
+            }
+            HoverLeaveOutcome::ScheduleGrace { generation } => {
+                let task = cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(PREVIEW_HOVER_LEAVE_GRACE_MS))
+                        .await;
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.artifact_hover_preview.finish_leave_grace(generation) {
+                            shell.artifact_preview_timer_task = None;
+                            shell.artifact_preview_host.set_visible(false);
+                            shell.artifact_preview_host.close();
+                            shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                        }
+                    });
+                });
+                self.artifact_preview_timer_task = Some(task);
+            }
+        }
+    }
+
+    /// Synchronizes the miniature hover preview `WKWebView` bounds and zoom factor over the bottom 16:10 canvas slot (`#236`).
+    pub(crate) fn sync_artifact_preview_webview_bounds(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        zoom_factor: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_show_artifact_hover_preview() || !self.artifact_hover_preview.is_ready() {
+            if self.dismiss_artifact_hover_preview_internal() {
+                self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+            }
+            return;
+        }
+        self.artifact_preview_host.set_visible(true);
+        if self
+            .artifact_preview_host
+            .sync_preview_bounds(bounds, zoom_factor, window)
+        {
+            if let Some(err) = self.artifact_preview_host.error_message().map(str::to_owned)
+                && let Some(active) = self.artifact_hover_preview.active_preview().cloned()
+            {
+                self.artifact_hover_preview
+                    .set_preview_error(active.key, active.title, err);
+                self.artifact_preview_host.close();
+            }
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        }
+    }
+
+    /// Builds a normalized `(RemoteArtifactRequest, Option<fallback_host>)` for remote `DiscoveredArtifact` entries (`RULE-027`).
+    fn remote_request_for_discovered_artifact(
+        &self,
+        item: &DiscoveredArtifact,
+    ) -> Option<(RemoteArtifactRequest, Option<String>)> {
+        match &item.target {
+            DiscoveredArtifactTarget::RemotePull { host } => {
+                let explicit_title = item.is_explicit_artifact_block().then(|| item.title.clone());
+                let local_host_id = self.runtime.local_host_id();
+                let fallback_host = self
+                    .runtime
+                    .controller()
+                    .session(item.session_id)
+                    .map(|session| &session.host_id)
+                    .filter(|host_id| *host_id != local_host_id)
+                    .or_else(|| (&item.host_id != local_host_id).then_some(&item.host_id))
+                    .map(|host_id| host_id.as_str().to_string());
+                Some((
+                    RemoteArtifactRequest::ArtifactPull {
+                        host: host.clone(),
+                        title: explicit_title,
+                    },
+                    fallback_host,
+                ))
+            }
+            DiscoveredArtifactTarget::FilePath(path) if item.is_remote_file => {
+                let cwd = self
+                    .runtime
+                    .controller()
+                    .session(item.session_id)
+                    .and_then(|session| session.working_directory.as_deref());
+                let resolved_path = resolve_relative_artifact_path(path, cwd);
+                Some((
+                    RemoteArtifactRequest::RemoteFile {
+                        host: item.host_id.as_str().to_string(),
+                        remote_path: resolved_path,
+                    },
+                    None,
+                ))
+            }
+            DiscoveredArtifactTarget::FilePath(_) | DiscoveredArtifactTarget::Url(_) => None,
+        }
+    }
+
+    /// Returns the shared process-scoped `0o700` remote artifact cache, initializing it lazily on first use (`RULE-027`).
+    fn ensure_remote_artifact_cache(
+        &mut self,
+    ) -> Result<Arc<RemoteArtifactCache>, RemoteArtifactError> {
+        match &self.remote_artifact_cache {
+            Some(existing) => Ok(Arc::clone(existing)),
+            None => {
+                let shared = Arc::new(RemoteArtifactCache::new()?);
+                self.remote_artifact_cache = Some(Arc::clone(&shared));
+                Ok(shared)
+            }
+        }
+    }
+
+    /// Loads a local file, URL, or remote SSH artifact into the isolated bottom hover preview host after debounce fires (`#236`).
+    fn activate_debounced_artifact_preview(
+        &mut self,
+        item: DiscoveredArtifact,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ArtifactPreviewKey::from_artifact(&item);
+        let title = item.title.clone();
+
+        if let Some((request, fallback_host)) = self.remote_request_for_discovered_artifact(&item) {
+            self.start_remote_artifact_preview_fetch(
+                key,
+                title,
+                request,
+                fallback_host.as_deref(),
+                cx,
+            );
+            return;
+        }
+
+        let resolved_result = match &item.target {
+            DiscoveredArtifactTarget::Url(url) => ArtifactResolver::resolve_user_input(url)
+                .map_err(|err| err.to_string()),
+            DiscoveredArtifactTarget::FilePath(path) => {
+                let cwd = self
+                    .runtime
+                    .controller()
+                    .session(item.session_id)
+                    .and_then(|session| session.working_directory.as_deref());
+                let resolved_path = resolve_relative_artifact_path(path, cwd);
+                expand_tilde_path(&resolved_path)
+                    .map_err(|err| err.to_string())
+                    .and_then(|expanded| {
+                        ArtifactResolver::resolve_user_input(&expanded.to_string_lossy())
+                            .map_err(|err| err.to_string())
+                    })
+            }
+            DiscoveredArtifactTarget::RemotePull { .. } => {
+                Err("remote preview request unavailable".into())
+            }
+        };
+
+        match resolved_result {
+            Ok(resolved) => match self.artifact_preview_host.open_artifact(resolved) {
+                Ok(()) => {
+                    self.artifact_preview_host.set_visible(true);
+                    self.artifact_hover_preview.set_preview_ready(key, title);
+                }
+                Err(err) => {
+                    self.artifact_preview_host.close();
+                    self.artifact_hover_preview
+                        .set_preview_error(key, title, err.to_string());
+                }
+            },
+            Err(message) => {
+                self.artifact_preview_host.close();
+                self.artifact_hover_preview
+                    .set_preview_error(key, title, message);
+            }
+        }
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+    }
+
+    /// Resolves a remote HTML artifact from the session cache immediately or pulls it asynchronously for hover preview without opening the external browser (`#236`).
+    fn start_remote_artifact_preview_fetch(
+        &mut self,
+        key: ArtifactPreviewKey,
+        title: String,
+        request: RemoteArtifactRequest,
+        fallback_host: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let (_host_config, resolved_request) = match resolve_remote_artifact_request(
+            &request,
+            fallback_host,
+            &self.remote_host_configs,
+        ) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                self.artifact_preview_host.close();
+                self.artifact_hover_preview
+                    .set_preview_error(key, title, err.to_string());
+                self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                return;
+            }
+        };
+
+        if let Some(cached) =
+            lookup_cached_remote_artifact(&self.cached_remote_artifacts, &resolved_request)
+        {
+            match self
+                .artifact_preview_host
+                .open_artifact(cached.resolved_artifact.clone())
+            {
+                Ok(()) => {
+                    self.artifact_preview_host.set_visible(true);
+                    self.artifact_hover_preview.set_preview_ready(key, title);
+                }
+                Err(err) => {
+                    self.artifact_preview_host.close();
+                    self.artifact_hover_preview
+                        .set_preview_error(key, title, err.to_string());
+                }
+            }
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+            return;
+        }
+
+        if let Err(err) = build_remote_artifact_fetch_command(&resolved_request) {
+            self.artifact_preview_host.close();
+            self.artifact_hover_preview
+                .set_preview_error(key, title, err.to_string());
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+            return;
+        }
+
+        let cache = match self.ensure_remote_artifact_cache() {
+            Ok(cache) => cache,
+            Err(err) => {
+                self.artifact_preview_host.close();
+                self.artifact_hover_preview
+                    .set_preview_error(key, title, err.to_string());
+                self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                return;
+            }
+        };
+
+        self.artifact_preview_host.set_visible(false);
+        self.artifact_preview_host.close();
+        let fetch_generation = self
+            .artifact_hover_preview
+            .set_preview_loading(key.clone(), title.clone());
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+
+        let remote_host_configs = self.remote_host_configs.clone();
+        let cache_for_task = Arc::clone(&cache);
+        let request_for_cache = resolved_request.clone();
+
+        cx.spawn(async move |this, cx| {
+            let fetch_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                fetch_remote_artifact(&resolved_request, &remote_host_configs, &cache_for_task)
+            })
+            .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                match fetch_result {
+                    Ok(fetched) => {
+                        if shell.remote_artifact_cache.is_some() {
+                            shell
+                                .cached_remote_artifacts
+                                .insert(request_for_cache, fetched.clone());
+                        } else {
+                            cache.remove_fetch_dir(&fetched.fetch_dir);
+                            return;
+                        }
+                        if !shell.can_show_artifact_hover_preview() {
+                            return;
+                        }
+                        if !shell
+                            .artifact_hover_preview
+                            .complete_remote_fetch_ready(fetch_generation, &key)
+                        {
+                            return;
+                        }
+                        match shell
+                            .artifact_preview_host
+                            .open_artifact(fetched.resolved_artifact)
+                        {
+                            Ok(()) => {
+                                shell.artifact_preview_host.set_visible(true);
+                            }
+                            Err(err) => {
+                                shell.artifact_preview_host.close();
+                                shell.artifact_hover_preview.set_preview_error(
+                                    key,
+                                    title,
+                                    err.to_string(),
+                                );
+                            }
+                        }
+                        shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                    }
+                    Err(err) => {
+                        if shell.can_show_artifact_hover_preview()
+                            && shell.artifact_hover_preview.complete_remote_fetch_error(
+                                fetch_generation,
+                                &key,
+                                err.to_string(),
+                            )
+                        {
+                            shell.artifact_preview_host.close();
+                            shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Opens or focuses the single-instance Settings window so the user can configure remote Hosts (`#169`).
@@ -7778,29 +8177,14 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.buddy_picker = None;
-        let is_explicit_block = item.is_explicit_artifact_block();
+        self.dismiss_artifact_hover_preview_internal();
+        if let Some((request, fallback_host)) = self.remote_request_for_discovered_artifact(&item) {
+            self.start_remote_artifact_fetch(request, item.title, fallback_host.as_deref(), cx);
+            self.focus_handle.focus(window);
+            cx.notify();
+            return;
+        }
         match item.target {
-            DiscoveredArtifactTarget::RemotePull { host } => {
-                let explicit_title = is_explicit_block.then(|| item.title.clone());
-                let local_host_id = self.runtime.local_host_id();
-                let fallback_host = self
-                    .runtime
-                    .controller()
-                    .session(item.session_id)
-                    .map(|session| &session.host_id)
-                    .filter(|host_id| *host_id != local_host_id)
-                    .or_else(|| (&item.host_id != local_host_id).then_some(&item.host_id))
-                    .map(|host_id| host_id.as_str().to_string());
-                self.start_remote_artifact_fetch(
-                    RemoteArtifactRequest::ArtifactPull {
-                        host,
-                        title: explicit_title,
-                    },
-                    item.title,
-                    fallback_host.as_deref(),
-                    cx,
-                );
-            }
             DiscoveredArtifactTarget::FilePath(path) => {
                 let cwd = self
                     .runtime
@@ -7808,19 +8192,7 @@ impl CockpitShell {
                     .session(item.session_id)
                     .and_then(|session| session.working_directory.as_deref());
                 let resolved_path = resolve_relative_artifact_path(&path, cwd);
-                if item.is_remote_file {
-                    self.start_remote_artifact_fetch(
-                        RemoteArtifactRequest::RemoteFile {
-                            host: item.host_id.as_str().to_string(),
-                            remote_path: resolved_path,
-                        },
-                        item.title,
-                        None,
-                        cx,
-                    );
-                } else {
-                    self.open_local_artifact_path_in_browser(&resolved_path, cx);
-                }
+                self.open_local_artifact_path_in_browser(&resolved_path, cx);
             }
             DiscoveredArtifactTarget::Url(url) => {
                 if is_safe_openable_url(&url) {
@@ -7828,6 +8200,7 @@ impl CockpitShell {
                     cx.open_url(&url);
                 }
             }
+            DiscoveredArtifactTarget::RemotePull { .. } => {}
         }
         self.focus_handle.focus(window);
         cx.notify();
@@ -7890,26 +8263,20 @@ impl CockpitShell {
             host_config.id.as_str()
         );
 
-        let cache = match &self.remote_artifact_cache {
-            Some(existing) => Arc::clone(existing),
-            None => match RemoteArtifactCache::new() {
-                Ok(fresh) => {
-                    let shared = Arc::new(fresh);
-                    self.remote_artifact_cache = Some(Arc::clone(&shared));
-                    shared
-                }
-                Err(err) => {
-                    self.remote_artifact_fetch.invalidate();
-                    self.artifact_panel.set_remote_error(&err);
-                    return;
-                }
-            },
+        let cache = match self.ensure_remote_artifact_cache() {
+            Ok(cache) => cache,
+            Err(err) => {
+                self.remote_artifact_fetch.invalidate();
+                self.artifact_panel.set_remote_error(&err);
+                return;
+            }
         };
 
         let generation = self.remote_artifact_fetch.begin_fetch(loading_label);
         self.artifact_panel.clear_error();
         let remote_host_configs = self.remote_host_configs.clone();
         let cache_for_task = Arc::clone(&cache);
+        let request_for_cache = resolved_request.clone();
 
         cx.spawn(async move |this, cx| {
             let fetch_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
@@ -7926,6 +8293,11 @@ impl CockpitShell {
                 }
                 match fetch_result {
                     Ok(fetched) => {
+                        if shell.remote_artifact_cache.is_some() {
+                            shell
+                                .cached_remote_artifacts
+                                .insert(request_for_cache, fetched.clone());
+                        }
                         shell.artifact_panel.clear_error();
                         shell.open_local_path_in_system_with_banner(
                             &fetched.local_path.to_string_lossy(),
@@ -10434,6 +10806,15 @@ impl CockpitShell {
         if self.artifact_panel.is_visible() != artifact_visible {
             self.artifact_panel.set_visible(artifact_visible);
         }
+        let preview_allowed = self.can_show_artifact_hover_preview();
+        if !preview_allowed {
+            self.dismiss_artifact_hover_preview_internal();
+        } else {
+            let preview_visible = self.artifact_hover_preview.is_ready();
+            if self.artifact_preview_host.is_visible() != preview_visible {
+                self.artifact_preview_host.set_visible(preview_visible);
+            }
+        }
     }
 
     /// GPUI action handler toggling the 4-column Tickets Kanban board pop-up modal (`Cmd+M` / `Cmd+Shift+K` / menu).
@@ -12439,10 +12820,9 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let controller = self.runtime.controller();
         let viewport_width_px = f32::from(window.viewport_size().width);
         let sidebar_width_px = self.current_sidebar_width_px();
-        let active_right_tab = controller.active_right_drawer_tab();
+        let active_right_tab = self.runtime.controller().active_right_drawer_tab();
         let right_layout = resolve_right_drawer_layout_widths(
             &self.right_drawer_resize,
             active_right_tab,
@@ -12452,6 +12832,7 @@ impl CockpitShell {
         let Some((active_tab, drawer_width_px)) =
             active_right_tab.zip(right_layout.open_drawer_width_px)
         else {
+            self.dismiss_artifact_hover_preview_internal();
             return render_right_drawer_sliver(
                 RightDrawerSliverProps {
                     tickets_count: self.tickets.cached_grouped.total_count(),
@@ -12464,7 +12845,43 @@ impl CockpitShell {
             )
             .into_any_element();
         };
+        let viewport_height_px = f32::from(window.viewport_size().height);
+        let status_bar_height_px = if self.app_settings.status_bar.visible {
+            STATUS_BAR_HEIGHT_PX
+        } else {
+            0.0
+        };
+        let drawer_body_width_px =
+            (drawer_width_px - crate::theme::RIGHT_DRAWER_DIVIDER_WIDTH_PX).max(0.0);
+        let drawer_body_height_px =
+            (viewport_height_px - crate::theme::PANEL_HEADER_HEIGHT_PX - status_bar_height_px)
+                .max(0.0);
+        let preview_layout =
+            compute_artifact_preview_layout(drawer_body_width_px, drawer_body_height_px);
+        let active_session_id = self.runtime.controller().active_session_id();
+        let preview_matches_session = self
+            .artifact_hover_preview
+            .active_preview()
+            .is_none_or(|active| active_session_id == Some(active.key.session_id));
+        if active_tab != RightDrawerTab::Artifact
+            || !self.can_show_artifact_hover_preview()
+            || !preview_matches_session
+        {
+            self.dismiss_artifact_hover_preview_internal();
+        } else if preview_layout.preview_width_px < 1.0 || preview_layout.preview_height_px < 1.0 {
+            self.artifact_preview_host.set_visible(false);
+        }
+        let preview = (active_tab == RightDrawerTab::Artifact
+            && self.can_show_artifact_hover_preview())
+        .then(|| self.artifact_hover_preview.active_preview())
+        .flatten()
+        .map(|active| ArtifactPreviewProps {
+            title: active.title.as_str(),
+            status: &active.status,
+            layout: preview_layout,
+        });
         let now_ms = self.elapsed_ms();
+        let controller = self.runtime.controller();
         render_right_drawer(
             controller,
             RightDrawerProps {
@@ -12479,6 +12896,7 @@ impl CockpitShell {
                     loading_status: self.remote_artifact_fetch.in_flight_label(),
                     error_message: self.artifact_panel.error_message(),
                     show_configure_hosts: self.artifact_panel.show_configure_hosts(),
+                    preview,
                 },
             },
             self.theme_colors,
@@ -15336,6 +15754,16 @@ fn resolve_right_drawer_layout_widths(
     }
 }
 
+/// Returns `true` only when the main window is active, no modal or Buddy picker is open, and the Artifacts drawer tab is visible (`RULE-024`, `RULE-027`).
+const fn should_allow_artifact_hover_preview(
+    window_is_active: bool,
+    has_open_modal_overlay: bool,
+    buddy_picker_open: bool,
+    artifact_panel_visible: bool,
+) -> bool {
+    window_is_active && !has_open_modal_overlay && !buddy_picker_open && artifact_panel_visible
+}
+
 #[cfg(test)]
 mod tests {
     use owo_mux_core::{SimSessionBackend, SimTerminalBackend, save_sessions_state_atomic};
@@ -16999,6 +17427,23 @@ mod tests {
         assert!(ambient.should_animate_now());
         assert!(artifact.is_visible());
         Ok(())
+    }
+
+    #[test]
+    fn artifact_hover_preview_occlusion_gate_blocks_modals_picker_blur_and_hidden_tab() {
+        assert!(should_allow_artifact_hover_preview(true, false, false, true));
+        assert!(!should_allow_artifact_hover_preview(
+            false, false, false, true
+        ));
+        assert!(!should_allow_artifact_hover_preview(
+            true, true, false, true
+        ));
+        assert!(!should_allow_artifact_hover_preview(
+            true, false, true, true
+        ));
+        assert!(!should_allow_artifact_hover_preview(
+            true, false, false, false
+        ));
     }
 
     #[test]

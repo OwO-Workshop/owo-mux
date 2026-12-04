@@ -1,24 +1,378 @@
 #[cfg(test)]
 use std::path::Path;
 
-use gpui::{AnyElement, Context, FontWeight, MouseButton, div, prelude::*, rgb};
+use gpui::{
+    AnyElement, Bounds, Context, FontWeight, MouseButton, Pixels, Window, canvas, div, prelude::*,
+    px, rgb,
+};
 #[cfg(test)]
 use owo_mux_core::{ArtifactError, ArtifactResolver, DiscoveredArtifactKind};
 use owo_mux_core::{
-    CoreError, DiscoveredArtifact, DiscoveredArtifactTarget, HostId, ResolvedArtifact, ThemeColors,
-    WebViewBounds, is_degenerate_artifact_title,
+    CoreError, DiscoveredArtifact, DiscoveredArtifactTarget, HostId, ResolvedArtifact, SessionId,
+    ThemeColors, WebViewBounds, is_allowed_navigation_url, is_degenerate_artifact_title,
 };
-use wry::WebView;
+use wry::dpi::{LogicalPosition, LogicalSize};
+use wry::{NewWindowResponse, Rect, WebView, WebViewBuilder};
 
 #[cfg(test)]
 use crate::artifact_server::materialize_sample_wasm_artifact;
 use crate::artifact_server::{ArtifactHotReloadHandle, ArtifactServer};
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
+#[cfg(test)]
+use crate::remote_artifact::{
+    FetchedRemoteArtifact, RemoteArtifactRequest, lookup_cached_remote_artifact,
+};
 use crate::remote_artifact::{RemoteArtifactError, remote_artifact_pull_display_path};
 
 /// Empty-state heading rendered in the Artifacts tab when the active Session has zero valid artifacts (`PROG-051`).
 pub(crate) const EMPTY_ARTIFACTS_HEADING: &str = "No artifacts";
+/// Standard 16:10 browser viewport horizontal ratio numerator for hovered Artifact previews (`PROG-051`).
+pub(crate) const PREVIEW_ASPECT_WIDTH: f32 = 16.0;
+/// Standard 16:10 browser viewport vertical ratio numerator for hovered Artifact previews (`PROG-051`).
+pub(crate) const PREVIEW_ASPECT_HEIGHT: f32 = 10.0;
+/// Virtual desktop browser width in logical pixels scaled into the compact hover preview (`1280x800` matches standard 16:10 viewports).
+pub(crate) const PREVIEW_DESKTOP_VIRTUAL_WIDTH_PX: f32 = 1_280.0;
+/// Total horizontal inset in logical pixels reserved for left and right padding around the hover preview (`8 px` per side).
+pub(crate) const PREVIEW_HORIZONTAL_INSET_PX: f32 = 16.0;
+/// Maximum fraction divisor of the drawer height a hover preview viewport may occupy (`3.0` enforces `<= 1/3` drawer height).
+pub(crate) const PREVIEW_MAX_HEIGHT_DIVISOR: f32 = 3.0;
+/// Lower zoom clamp applied to `WKWebView::zoom` so narrow drawers stay legible (`PROG-051`).
+pub(crate) const PREVIEW_MIN_ZOOM_FACTOR: f64 = 0.18;
+/// Upper zoom clamp applied to `WKWebView::zoom` so wide drawers never upscale past 100% (`PROG-051`).
+pub(crate) const PREVIEW_MAX_ZOOM_FACTOR: f64 = 1.0;
+/// Fixed logical height in pixels of the slim hover preview header bar displaying the hovered artifact title and `"Preview"` label.
+pub(crate) const PREVIEW_HEADER_HEIGHT_PX: f32 = 22.0;
+/// Debounce delay in milliseconds before hovering an artifact row activates WebKit/SSH preview loading (`160 ms` prevents sweep spam).
+pub(crate) const PREVIEW_HOVER_DEBOUNCE_MS: u64 = 160;
+/// Grace delay in milliseconds after leaving an artifact row before dismissing an active preview (`120 ms` prevents gap flicker between rows).
+pub(crate) const PREVIEW_HOVER_LEAVE_GRACE_MS: u64 = 120;
+/// Minimum zoom delta required before issuing another `WKWebView::zoom` call on resize.
+const PREVIEW_ZOOM_EPSILON: f64 = 0.001;
+
+/// Computed browser-aspect-ratio dimensions and `WKWebView` page zoom for the bottom Artifact hover preview.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ArtifactPreviewLayout {
+    /// Available horizontal width of the preview viewport in logical pixels (`(drawer_width - 16).max(0)`).
+    pub(crate) preview_width_px: f32,
+    /// Height of the preview viewport in logical pixels preserving 16:10 while capped at `<= 1/3` drawer height.
+    pub(crate) preview_height_px: f32,
+    /// Page zoom scale factor passed to `WKWebView::zoom` so a `1280 px` desktop page fits crisply inside `preview_width_px`.
+    pub(crate) zoom_factor: f64,
+}
+
+/// Computes the clamped `WKWebView` page zoom factor scaling a `1280 px` virtual browser width into `preview_width_px` (`RULE-027`).
+pub(crate) fn compute_preview_zoom_factor(preview_width_px: f32) -> f64 {
+    if !preview_width_px.is_finite() || preview_width_px <= 0.0 {
+        return PREVIEW_MIN_ZOOM_FACTOR;
+    }
+    (f64::from(preview_width_px) / f64::from(PREVIEW_DESKTOP_VIRTUAL_WIDTH_PX))
+        .clamp(PREVIEW_MIN_ZOOM_FACTOR, PREVIEW_MAX_ZOOM_FACTOR)
+}
+
+/// Computes the bottom-pinned 16:10 hover preview viewport geometry capped at `<= 1/3` of the Artifacts drawer height (`RULE-024`, `RULE-027`).
+pub(crate) fn compute_artifact_preview_layout(
+    drawer_width_px: f32,
+    drawer_height_px: f32,
+) -> ArtifactPreviewLayout {
+    if !drawer_width_px.is_finite()
+        || !drawer_height_px.is_finite()
+        || drawer_width_px <= 0.0
+        || drawer_height_px <= 0.0
+    {
+        return ArtifactPreviewLayout {
+            preview_width_px: 0.0,
+            preview_height_px: 0.0,
+            zoom_factor: PREVIEW_MIN_ZOOM_FACTOR,
+        };
+    }
+    let preview_width_px = (drawer_width_px - PREVIEW_HORIZONTAL_INSET_PX).max(0.0);
+    if preview_width_px <= 0.0 {
+        return ArtifactPreviewLayout {
+            preview_width_px: 0.0,
+            preview_height_px: 0.0,
+            zoom_factor: PREVIEW_MIN_ZOOM_FACTOR,
+        };
+    }
+    let aspect_height_px = preview_width_px * PREVIEW_ASPECT_HEIGHT / PREVIEW_ASPECT_WIDTH;
+    let max_height_px = (drawer_height_px / PREVIEW_MAX_HEIGHT_DIVISOR).max(0.0);
+    let preview_height_px = aspect_height_px.min(max_height_px);
+    let zoom_factor = compute_preview_zoom_factor(preview_width_px);
+    ArtifactPreviewLayout {
+        preview_width_px,
+        preview_height_px,
+        zoom_factor,
+    }
+}
+
+/// Stable identifier tying hover preview state to a specific Session's discovered Artifact across list reorders.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ArtifactPreviewKey {
+    /// Owning Session identifier.
+    pub(crate) session_id: SessionId,
+    /// Normalized deduplication key within the Session's artifact buffer.
+    pub(crate) dedup_key: String,
+}
+
+impl ArtifactPreviewKey {
+    /// Extracts the stable hover preview key for `item`.
+    pub(crate) fn from_artifact(item: &DiscoveredArtifact) -> Self {
+        Self {
+            session_id: item.session_id,
+            dedup_key: item.dedup_key.clone(),
+        }
+    }
+}
+
+/// Render status of the bottom-pinned hover preview slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ArtifactPreviewStatus {
+    /// Remote SSH preview fetch is in flight; render `"Loading preview…"` without mounting `WKWebView`.
+    Loading,
+    /// Local, URL, or cached remote HTML is loaded in `ArtifactPanelHost`; mount/sync `WKWebView` over the canvas.
+    Ready,
+    /// Preview resolution, SSH pull, or WebKit mount failed; display the concise error fallback inside the slot.
+    Error(String),
+}
+
+/// Currently visible bottom-pinned hover preview metadata and status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveArtifactPreview {
+    /// Stable key of the artifact currently displayed in the preview box.
+    pub(crate) key: ArtifactPreviewKey,
+    /// Display title rendered in the 22 px preview header bar.
+    pub(crate) title: String,
+    /// Current loading, ready, or error status for the 16:10 viewport.
+    pub(crate) status: ArtifactPreviewStatus,
+}
+
+/// Result returned when the pointer leaves an artifact row (`ArtifactHoverPreviewState::clear_hover_if_matches`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoverLeaveOutcome {
+    /// Leave belonged to a previously hovered row after the pointer already entered another row.
+    Ignored,
+    /// Pointer left before debounce fired so pending hover state was cleared immediately with zero timer cost.
+    DismissedImmediately,
+    /// An active preview is visible; schedule a short leave-grace timer with `generation` to avoid row-gap flicker.
+    ScheduleGrace { generation: u64 },
+}
+
+/// Pure debounced hover-preview state machine guarding row-switch races, leave grace, occlusion, and stale async fetches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ArtifactHoverPreviewState {
+    /// Currently hovered artifact row key, or `None` when idle.
+    hovered_key: Option<ArtifactPreviewKey>,
+    /// Snapshot of the currently hovered `DiscoveredArtifact` awaiting debounce activation.
+    hovered_item: Option<DiscoveredArtifact>,
+    /// Currently visible bottom preview state, if any.
+    active_preview: Option<ActiveArtifactPreview>,
+    /// `true` while a short leave-grace timer is pending after leaving an active row.
+    leave_grace_pending: bool,
+    /// Monotonic generation token invalidating stale hover debounce and leave-grace timers.
+    hover_generation: u64,
+    /// Monotonic generation token invalidating stale background remote SSH preview fetches.
+    fetch_generation: u64,
+}
+
+impl ArtifactHoverPreviewState {
+    /// Creates an idle hover-preview state machine with zero active preview.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the currently active bottom preview metadata and status, if any.
+    pub(crate) fn active_preview(&self) -> Option<&ActiveArtifactPreview> {
+        self.active_preview.as_ref()
+    }
+
+    /// Returns the currently hovered artifact key, if any.
+    #[cfg(test)]
+    pub(crate) fn hovered_key(&self) -> Option<&ArtifactPreviewKey> {
+        self.hovered_key.as_ref()
+    }
+
+    /// Returns `true` while any bottom preview container (loading, ready, or error) is active.
+    #[cfg(test)]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active_preview.is_some()
+    }
+
+    /// Returns `true` when the active preview is ready to display its native `WKWebView`.
+    pub(crate) fn is_ready(&self) -> bool {
+        matches!(
+            self.active_preview.as_ref().map(|preview| &preview.status),
+            Some(ArtifactPreviewStatus::Ready)
+        )
+    }
+
+    /// Records pointer entry onto `item`, returning `Some(generation)` when the caller should schedule the hover debounce timer.
+    ///
+    /// Saturates `hover_generation` on purpose because `u64` headroom exceeds any app lifetime (`PROG-072`).
+    pub(crate) fn begin_hover(&mut self, item: DiscoveredArtifact) -> Option<u64> {
+        let key = ArtifactPreviewKey::from_artifact(&item);
+        if self.hovered_key.as_ref() == Some(&key) {
+            if self.leave_grace_pending {
+                self.leave_grace_pending = false;
+                self.hovered_item = Some(item);
+                self.hover_generation = self.hover_generation.saturating_add(1);
+                if self
+                    .active_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.key == key)
+                {
+                    return None;
+                }
+                return Some(self.hover_generation);
+            }
+            return None;
+        }
+        self.leave_grace_pending = false;
+        self.hovered_key = Some(key);
+        self.hovered_item = Some(item);
+        self.hover_generation = self.hover_generation.saturating_add(1);
+        Some(self.hover_generation)
+    }
+
+    /// Consumes a fired hover debounce timer for `generation`, returning the hovered artifact only when still current.
+    ///
+    /// Saturates `fetch_generation` on purpose because `u64` headroom exceeds any app lifetime (`PROG-072`).
+    pub(crate) fn activate_debounced_hover(&mut self, generation: u64) -> Option<DiscoveredArtifact> {
+        if self.hover_generation != generation || self.leave_grace_pending {
+            return None;
+        }
+        let item = self.hovered_item.clone()?;
+        self.fetch_generation = self.fetch_generation.saturating_add(1);
+        Some(item)
+    }
+
+    /// Transitions the active preview into `Loading` for a background remote SSH fetch and returns its fetch generation token.
+    ///
+    /// Saturates `fetch_generation` on purpose because `u64` headroom exceeds any app lifetime (`PROG-072`).
+    pub(crate) fn set_preview_loading(&mut self, key: ArtifactPreviewKey, title: String) -> u64 {
+        self.fetch_generation = self.fetch_generation.saturating_add(1);
+        self.active_preview = Some(ActiveArtifactPreview {
+            key,
+            title,
+            status: ArtifactPreviewStatus::Loading,
+        });
+        self.fetch_generation
+    }
+
+    /// Marks `key` ready to mount and display inside the bottom `WKWebView` preview slot.
+    pub(crate) fn set_preview_ready(&mut self, key: ArtifactPreviewKey, title: String) {
+        self.active_preview = Some(ActiveArtifactPreview {
+            key,
+            title,
+            status: ArtifactPreviewStatus::Ready,
+        });
+    }
+
+    /// Marks `key` failed with a concise user-facing fallback error rendered inside the preview box.
+    pub(crate) fn set_preview_error(
+        &mut self,
+        key: ArtifactPreviewKey,
+        title: String,
+        message: String,
+    ) {
+        self.active_preview = Some(ActiveArtifactPreview {
+            key,
+            title,
+            status: ArtifactPreviewStatus::Error(message),
+        });
+    }
+
+    /// Marks an in-flight remote preview fetch ready when `fetch_generation` and `key` still match the active preview.
+    pub(crate) fn complete_remote_fetch_ready(
+        &mut self,
+        fetch_generation: u64,
+        key: &ArtifactPreviewKey,
+    ) -> bool {
+        if self.fetch_generation != fetch_generation {
+            return false;
+        }
+        let Some(active) = self.active_preview.as_mut() else {
+            return false;
+        };
+        if &active.key != key {
+            return false;
+        }
+        active.status = ArtifactPreviewStatus::Ready;
+        true
+    }
+
+    /// Marks an in-flight remote preview fetch failed when `fetch_generation` and `key` still match the active preview.
+    pub(crate) fn complete_remote_fetch_error(
+        &mut self,
+        fetch_generation: u64,
+        key: &ArtifactPreviewKey,
+        message: String,
+    ) -> bool {
+        if self.fetch_generation != fetch_generation {
+            return false;
+        }
+        let Some(active) = self.active_preview.as_mut() else {
+            return false;
+        };
+        if &active.key != key {
+            return false;
+        }
+        active.status = ArtifactPreviewStatus::Error(message);
+        true
+    }
+
+    /// Handles pointer exit from `key`, ignoring stale leaves when another row is already hovered.
+    ///
+    /// Saturates `hover_generation` on purpose because `u64` headroom exceeds any app lifetime (`PROG-072`).
+    pub(crate) fn clear_hover_if_matches(&mut self, key: &ArtifactPreviewKey) -> HoverLeaveOutcome {
+        if self.hovered_key.as_ref() != Some(key) {
+            return HoverLeaveOutcome::Ignored;
+        }
+        self.hover_generation = self.hover_generation.saturating_add(1);
+        if self.active_preview.is_none() {
+            self.hovered_key = None;
+            self.hovered_item = None;
+            self.leave_grace_pending = false;
+            return HoverLeaveOutcome::DismissedImmediately;
+        }
+        self.leave_grace_pending = true;
+        HoverLeaveOutcome::ScheduleGrace {
+            generation: self.hover_generation,
+        }
+    }
+
+    /// Completes a pending leave-grace timer for `generation`, dismissing the preview only if no row was re-entered.
+    pub(crate) fn finish_leave_grace(&mut self, generation: u64) -> bool {
+        if !self.leave_grace_pending || self.hover_generation != generation {
+            return false;
+        }
+        self.dismiss()
+    }
+
+    /// Immediately clears all hover and preview state and invalidates pending debounce, grace, and fetch tokens.
+    ///
+    /// Saturates generations on purpose because `u64` headroom exceeds any app lifetime (`PROG-072`).
+    pub(crate) fn dismiss(&mut self) -> bool {
+        let had_state = self.hovered_key.is_some()
+            || self.hovered_item.is_some()
+            || self.active_preview.is_some()
+            || self.leave_grace_pending;
+        self.hovered_key = None;
+        self.hovered_item = None;
+        self.active_preview = None;
+        self.leave_grace_pending = false;
+        self.hover_generation = self.hover_generation.saturating_add(1);
+        self.fetch_generation = self.fetch_generation.saturating_add(1);
+        had_state
+    }
+}
+
+/// Converts logical `WebViewBounds` into a `wry::Rect` for child `WKWebView` positioning (`RULE-027`).
+fn to_wry_rect(bounds: WebViewBounds) -> Rect {
+    Rect {
+        position: LogicalPosition::new(f64::from(bounds.x), f64::from(bounds.y)).into(),
+        size: LogicalSize::new(f64::from(bounds.width), f64::from(bounds.height)).into(),
+    }
+}
 
 /// Filters out degenerate discovered artifacts whose title is empty, whitespace-only, or dot/ellipsis-only (`RULE-027`).
 pub(crate) fn filter_valid_artifacts(items: &[DiscoveredArtifact]) -> Vec<&DiscoveredArtifact> {
@@ -26,6 +380,17 @@ pub(crate) fn filter_valid_artifacts(items: &[DiscoveredArtifact]) -> Vec<&Disco
         .iter()
         .filter(|item| !is_degenerate_artifact_title(&item.title))
         .collect()
+}
+
+/// Borrowed active hover-preview view model passed into `render_artifact_tab_content`.
+#[derive(Clone, Copy)]
+pub(crate) struct ArtifactPreviewProps<'a> {
+    /// Display title of the currently hovered artifact rendered in the slim 22 px preview header.
+    pub(crate) title: &'a str,
+    /// Current loading, ready, or error state for the 16:10 preview slot.
+    pub(crate) status: &'a ArtifactPreviewStatus,
+    /// Computed 16:10 viewport size and `WKWebView` zoom scale capped at `<= 1/3` drawer height.
+    pub(crate) layout: ArtifactPreviewLayout,
 }
 
 /// Borrowed active-Session HTML artifacts and inline status banners passed into `render_artifact_tab_content`.
@@ -41,13 +406,16 @@ pub(crate) struct ArtifactListProps<'a> {
     pub(crate) error_message: Option<&'a str>,
     /// `true` when `error_message` originated from an unconfigured remote Host so the banner offers `"Configure"`.
     pub(crate) show_configure_hosts: bool,
+    /// Active debounced hover preview pinned to the bottom of the drawer, or `None` when idle.
+    pub(crate) preview: Option<ArtifactPreviewProps<'a>>,
 }
 
-/// Headless Artifact host and loopback asset server manager retained for MCP commands and tests.
+/// Lazily-mounted `wry` (`WKWebView`) host and loopback asset server manager shared by MCP commands and hover previews.
 ///
-/// Field declaration order is load-bearing: `webview` drops before `server` if ever populated.
+/// Field declaration order is load-bearing: `webview` drops before `server` so `WKWebView`
+/// detaches its child `NSView` before the local loopback listener shuts down.
 pub struct ArtifactPanelHost {
-    /// Reserved native `WKWebView` slot (never mounted by the browser-only Artifacts tab UI).
+    /// Lazily mounted native `WKWebView` child attached to the GPUI window while a preview is active.
     webview: Option<WebView>,
     /// Local loopback HTTP server serving local HTML/WASM Artifacts and tracking hot-reload revisions.
     server: Option<ArtifactServer>,
@@ -59,6 +427,8 @@ pub struct ArtifactPanelHost {
     active_url: Option<String>,
     /// Last logical window bounds applied to `WKWebView`, invalidated when re-shown to avoid stale frames.
     synced_bounds: Option<WebViewBounds>,
+    /// Last page zoom factor applied to `WKWebView`, cleared on navigation or teardown so zoom stays locked.
+    synced_zoom: Option<f64>,
     /// URL whose last native `WKWebView` mount attempt failed, latching retries until reload or target change.
     failed_mount_url: Option<String>,
     /// Desired visibility controlled by the right-drawer tab state (`true` when the Artifacts tab is open).
@@ -83,6 +453,7 @@ impl ArtifactPanelHost {
             custom_title: None,
             active_url: None,
             synced_bounds: None,
+            synced_zoom: None,
             failed_mount_url: None,
             desired_visible: true,
             webview_hidden: false,
@@ -254,6 +625,7 @@ impl ArtifactPanelHost {
         self.active_artifact = Some(artifact);
         self.custom_title = None;
         self.active_url = Some(target_url);
+        self.synced_zoom = None;
         self.failed_mount_url = None;
         self.revision = next_revision;
         self.clear_error();
@@ -303,10 +675,125 @@ impl ArtifactPanelHost {
         self.custom_title = None;
         self.active_url = None;
         self.synced_bounds = None;
+        self.synced_zoom = None;
         self.failed_mount_url = None;
         self.webview_hidden = false;
         self.revision = None;
         self.clear_error();
+    }
+
+    /// Lazily mounts, positions, and zooms the child `wry::WebView` over the bottom preview canvas rect.
+    ///
+    /// Returns `true` when mount status or error state changed so the caller can trigger a GPUI repaint.
+    pub fn sync_preview_bounds(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        zoom_factor: f64,
+        window: &mut Window,
+    ) -> bool {
+        if !self.desired_visible {
+            let previous_error = self.error_message.clone();
+            self.set_mounted_webview_visible(false);
+            return self.error_message != previous_error;
+        }
+
+        let Some(url) = self.active_url.clone() else {
+            let was_mounted = self.webview.take().is_some();
+            self.synced_bounds = None;
+            self.synced_zoom = None;
+            return was_mounted;
+        };
+
+        let previous_error = self.error_message.clone();
+        let Some(logical_bounds) = WebViewBounds::from_logical(
+            f32::from(bounds.origin.x),
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        ) else {
+            self.set_mounted_webview_visible(false);
+            return self.error_message != previous_error;
+        };
+
+        let effective_zoom = if zoom_factor.is_finite() {
+            zoom_factor.clamp(PREVIEW_MIN_ZOOM_FACTOR, PREVIEW_MAX_ZOOM_FACTOR)
+        } else {
+            compute_preview_zoom_factor(logical_bounds.width as f32)
+        };
+        let wry_rect = to_wry_rect(logical_bounds);
+
+        if self.webview.is_none() {
+            if self.failed_mount_url.as_deref() == Some(url.as_str()) {
+                return false;
+            }
+            match WebViewBuilder::new()
+                .with_url(&url)
+                .with_bounds(wry_rect)
+                .with_visible(true)
+                .with_focused(false)
+                .with_autoplay(false)
+                .with_hotkeys_zoom(false)
+                .with_navigation_handler(|destination| is_allowed_navigation_url(&destination))
+                .with_new_window_req_handler(|_destination, _features| NewWindowResponse::Deny)
+                .build_as_child(window)
+            {
+                Ok(webview) => {
+                    match webview.zoom(effective_zoom) {
+                        Ok(()) => {
+                            self.synced_zoom = Some(effective_zoom);
+                            self.clear_error();
+                        }
+                        Err(err) => {
+                            self.synced_zoom = None;
+                            self.set_error(format!("failed to zoom preview WebView: {err}"));
+                        }
+                    }
+                    self.webview = Some(webview);
+                    self.webview_hidden = false;
+                    self.synced_bounds = Some(logical_bounds);
+                    self.failed_mount_url = None;
+                    return true;
+                }
+                Err(err) => {
+                    self.failed_mount_url = Some(url);
+                    self.set_error(format!("failed to mount preview WKWebView: {err}"));
+                    return self.error_message != previous_error;
+                }
+            }
+        }
+
+        let mut sync_error: Option<String> = None;
+        if let Some(webview) = &self.webview {
+            if self.synced_bounds != Some(logical_bounds) {
+                match webview.set_bounds(wry_rect) {
+                    Ok(()) => {
+                        self.synced_bounds = Some(logical_bounds);
+                    }
+                    Err(err) => {
+                        sync_error = Some(format!("failed to sync preview WebView bounds: {err}"));
+                    }
+                }
+            }
+            if self
+                .synced_zoom
+                .is_none_or(|prev| (prev - effective_zoom).abs() > PREVIEW_ZOOM_EPSILON)
+            {
+                match webview.zoom(effective_zoom) {
+                    Ok(()) => {
+                        self.synced_zoom = Some(effective_zoom);
+                    }
+                    Err(err) => {
+                        sync_error = Some(format!("failed to zoom preview WebView: {err}"));
+                    }
+                }
+            }
+        }
+        if let Some(err) = sync_error {
+            self.set_error(err);
+        }
+        self.set_mounted_webview_visible(true);
+
+        self.error_message != previous_error
     }
 }
 
@@ -316,8 +803,9 @@ impl Default for ArtifactPanelHost {
     }
 }
 
-/// Renders the active-Session HTML Artifacts list inside the unified right-hand drawer.
+/// Renders the active-Session HTML Artifacts list and optional bottom-pinned 16:10 hover preview inside the unified right-hand drawer.
 ///
+/// Hovering a row renders a debounced miniature `WKWebView` preview pinned to the bottom (`<= 1/3` drawer height).
 /// Clicking any row or its right-side Open in Browser (`↗`) button opens local `.html` files
 /// directly in the system browser or pulls remote HTML files over SSH to the session cache first.
 pub(crate) fn render_artifact_tab_content(
@@ -425,6 +913,138 @@ pub(crate) fn render_artifact_tab_content(
             colors,
             cx,
         ))
+        .when_some(list.preview, |el, preview| {
+            el.child(render_artifact_hover_preview_container(preview, colors, cx))
+        })
+}
+
+/// Renders the bottom-pinned compact 16:10 hover preview card with slim 22 px header and `WKWebView` bounds slot.
+fn render_artifact_hover_preview_container(
+    preview: ArtifactPreviewProps<'_>,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let title = preview.title.to_string();
+    let height_px = preview.layout.preview_height_px;
+    let width_px = preview.layout.preview_width_px;
+    let zoom_factor = preview.layout.zoom_factor;
+
+    let viewport_body = match preview.status {
+        ArtifactPreviewStatus::Ready if width_px >= 1.0 && height_px >= 1.0 => {
+            let shell_entity = cx.entity().clone();
+            canvas(
+                move |bounds, window, cx| {
+                    shell_entity.update(cx, |shell, cx| {
+                        shell.sync_artifact_preview_webview_bounds(
+                            bounds,
+                            zoom_factor,
+                            window,
+                            cx,
+                        );
+                    });
+                },
+                |_bounds, (), _window, _cx| {},
+            )
+            .size_full()
+            .into_any_element()
+        }
+        ArtifactPreviewStatus::Ready | ArtifactPreviewStatus::Loading => div()
+            .id("artifact-hover-preview-loading")
+            .size_full()
+            .px_2()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgb(colors.text_muted))
+                    .child("Loading preview\u{2026}"),
+            )
+            .into_any_element(),
+        ArtifactPreviewStatus::Error(message) => div()
+            .id("artifact-hover-preview-error")
+            .size_full()
+            .px_2()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgb(colors.status_error))
+                    .child(message.clone()),
+            )
+            .into_any_element(),
+    };
+
+    div()
+        .id("artifact-hover-preview-container")
+        .flex_shrink_0()
+        .w_full()
+        .border_t_1()
+        .border_color(rgb(colors.border_subtle))
+        .bg(rgb(colors.bg_panel))
+        .px_2()
+        .pt_1()
+        .pb_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(PREVIEW_HEADER_HEIGHT_PX))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_primary))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .child("Preview"),
+                ),
+        )
+        .child(
+            div()
+                .id("artifact-hover-preview-viewport")
+                .w_full()
+                .h(px(height_px))
+                .rounded_md()
+                .overflow_hidden()
+                .bg(rgb(colors.bg_window))
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .child(viewport_body),
+        )
 }
 
 /// Renders the scrollable list of active-Session HTML artifacts or a clean empty state.
@@ -514,6 +1134,8 @@ fn render_discovered_artifact_row(
     let subtitle_label = artifact_row_subtitle(item, local_host_id);
     let title_label = item.title.clone();
     let item_for_row = item.clone();
+    let item_for_hover = item.clone();
+    let key_for_hover = ArtifactPreviewKey::from_artifact(item);
     let item_for_button = item.clone();
 
     div()
@@ -531,6 +1153,13 @@ fn render_discovered_artifact_row(
         .items_center()
         .justify_between()
         .gap_2()
+        .on_hover(cx.listener(move |shell, hovered: &bool, _window, cx| {
+            if *hovered {
+                shell.handle_artifact_row_hover_enter(item_for_hover.clone(), cx);
+            } else {
+                shell.handle_artifact_row_hover_leave(key_for_hover.clone(), cx);
+            }
+        }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |shell, _, window, cx| {
@@ -944,5 +1573,185 @@ mod tests {
         ];
         assert!(filter_valid_artifacts(&only_degenerate).is_empty());
         assert_eq!(EMPTY_ARTIFACTS_HEADING, "No artifacts");
+    }
+
+    #[test]
+    fn compute_artifact_preview_layout_preserves_16_10_ratio_caps_one_third_height_and_clamps_zoom()
+    {
+        let tall = compute_artifact_preview_layout(296.0, 804.0);
+        assert_eq!(tall.preview_width_px, 280.0);
+        assert_eq!(tall.preview_height_px, 175.0);
+        assert!((tall.preview_width_px / tall.preview_height_px - 1.6).abs() < 0.001);
+        assert!(tall.preview_height_px <= 804.0 / 3.0);
+        assert!((tall.zoom_factor - (280.0 / 1280.0)).abs() < 1e-6);
+
+        let short = compute_artifact_preview_layout(296.0, 360.0);
+        assert_eq!(short.preview_width_px, 280.0);
+        assert_eq!(short.preview_height_px, 120.0);
+        assert!(short.preview_height_px <= 360.0 / 3.0);
+
+        let exact_boundary_height = 175.0 * 3.0;
+        let at_cap = compute_artifact_preview_layout(296.0, exact_boundary_height);
+        assert_eq!(at_cap.preview_height_px, 175.0);
+        let just_below_cap = compute_artifact_preview_layout(296.0, exact_boundary_height - 3.0);
+        assert_eq!(just_below_cap.preview_height_px, 174.0);
+
+        let narrow = compute_artifact_preview_layout(120.0, 900.0);
+        assert_eq!(narrow.preview_width_px, 104.0);
+        assert_eq!(narrow.zoom_factor, PREVIEW_MIN_ZOOM_FACTOR);
+
+        let ultrawide = compute_artifact_preview_layout(1800.0, 3000.0);
+        assert_eq!(ultrawide.preview_width_px, 1784.0);
+        assert_eq!(ultrawide.zoom_factor, PREVIEW_MAX_ZOOM_FACTOR);
+
+        for (w, h) in [
+            (0.0, 800.0),
+            (296.0, 0.0),
+            (-10.0, 800.0),
+            (296.0, -50.0),
+            (16.0, 800.0),
+            (10.0, 800.0),
+            (f32::NAN, 800.0),
+            (296.0, f32::NAN),
+            (f32::INFINITY, 800.0),
+            (296.0, f32::NEG_INFINITY),
+        ] {
+            let layout = compute_artifact_preview_layout(w, h);
+            assert_eq!(layout.preview_width_px, 0.0);
+            assert_eq!(layout.preview_height_px, 0.0);
+            assert_eq!(layout.zoom_factor, PREVIEW_MIN_ZOOM_FACTOR);
+        }
+    }
+
+    #[test]
+    fn hover_preview_state_handles_debounce_row_switch_races_occlusion_and_stale_fetch_tokens()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let make_artifact = |seq: u64, key: &str, title: &str| DiscoveredArtifact {
+            dedup_key: key.into(),
+            session_id: SessionId::new(1),
+            host_id: HostId::new("devbox"),
+            is_remote_file: true,
+            kind: DiscoveredArtifactKind::Html,
+            source: DiscoveredArtifactSource::Text,
+            title: title.into(),
+            target: DiscoveredArtifactTarget::FilePath(format!("/workspace/{key}.html")),
+            last_seen_seq: seq,
+        };
+        let item_a = make_artifact(1, "report-a", "Report A");
+        let item_b = make_artifact(2, "report-b", "Report B");
+        let key_a = ArtifactPreviewKey::from_artifact(&item_a);
+        let key_b = ArtifactPreviewKey::from_artifact(&item_b);
+
+        let mut state = ArtifactHoverPreviewState::new();
+        assert!(!state.is_active());
+
+        let gen_a = state.begin_hover(item_a.clone()).ok_or("expected gen_a")?;
+        assert_eq!(state.begin_hover(item_a.clone()), None);
+        assert_eq!(
+            state.clear_hover_if_matches(&key_a),
+            HoverLeaveOutcome::DismissedImmediately
+        );
+        assert_eq!(state.activate_debounced_hover(gen_a), None);
+
+        let gen_a2 = state.begin_hover(item_a.clone()).ok_or("expected gen_a2")?;
+        assert_eq!(state.activate_debounced_hover(gen_a2), Some(item_a.clone()));
+        let fetch_a = state.set_preview_loading(key_a.clone(), item_a.title.clone());
+        assert_eq!(
+            state.active_preview().map(|p| &p.status),
+            Some(&ArtifactPreviewStatus::Loading)
+        );
+        assert!(state.complete_remote_fetch_ready(fetch_a, &key_a));
+        assert_eq!(
+            state.active_preview().map(|p| &p.status),
+            Some(&ArtifactPreviewStatus::Ready)
+        );
+
+        let gen_b = state.begin_hover(item_b.clone()).ok_or("expected gen_b")?;
+        assert_eq!(
+            state.clear_hover_if_matches(&key_a),
+            HoverLeaveOutcome::Ignored
+        );
+        assert_eq!(state.activate_debounced_hover(gen_b), Some(item_b.clone()));
+        let fetch_b = state.set_preview_loading(key_b.clone(), item_b.title.clone());
+
+        assert!(!state.complete_remote_fetch_ready(fetch_a, &key_a));
+        assert!(!state.complete_remote_fetch_error(fetch_a, &key_a, "stale".into()));
+        assert_eq!(
+            state.active_preview().map(|p| (&p.key, &p.status)),
+            Some((&key_b, &ArtifactPreviewStatus::Loading))
+        );
+
+        let HoverLeaveOutcome::ScheduleGrace {
+            generation: leave_gen,
+        } = state.clear_hover_if_matches(&key_b)
+        else {
+            return Err("expected ScheduleGrace when leaving active preview".into());
+        };
+        assert_eq!(state.begin_hover(item_b.clone()), None);
+        assert!(!state.finish_leave_grace(leave_gen));
+        assert!(state.complete_remote_fetch_ready(fetch_b, &key_b));
+        assert_eq!(
+            state.active_preview().map(|p| &p.status),
+            Some(&ArtifactPreviewStatus::Ready)
+        );
+
+        let HoverLeaveOutcome::ScheduleGrace {
+            generation: final_leave,
+        } = state.clear_hover_if_matches(&key_b)
+        else {
+            return Err("expected ScheduleGrace on final leave".into());
+        };
+        assert!(state.finish_leave_grace(final_leave));
+        assert!(!state.is_active());
+        assert_eq!(state.hovered_key(), None);
+
+        let gen_occ = state
+            .begin_hover(item_a.clone())
+            .ok_or("expected gen_occ")?;
+        let _ = state.activate_debounced_hover(gen_occ);
+        let fetch_occ = state.set_preview_loading(key_a.clone(), item_a.title.clone());
+        assert!(state.dismiss());
+        assert!(!state.is_active());
+        assert!(!state.dismiss());
+        assert!(!state.complete_remote_fetch_ready(fetch_occ, &key_a));
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_cached_remote_artifact_returns_hit_only_when_cached_file_exists_on_disk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = TestFixtureDir::new("remote-preview-cache-hit")?;
+        let cached_html = fixture.path.join("report.html");
+        fs::write(&cached_html, b"<html><body>cached</body></html>")?;
+        let resolved = ArtifactResolver::resolve_user_input(&cached_html.to_string_lossy())?;
+
+        let request = RemoteArtifactRequest::RemoteFile {
+            host: "devbox".into(),
+            remote_path: "~/context/artifacts/report.html".into(),
+        };
+        let other_request = RemoteArtifactRequest::RemoteFile {
+            host: "devbox".into(),
+            remote_path: "~/context/artifacts/other.html".into(),
+        };
+
+        let mut cache = std::collections::HashMap::new();
+        cache.insert(
+            request.clone(),
+            FetchedRemoteArtifact {
+                fetch_dir: fixture.path.clone(),
+                local_path: cached_html.clone(),
+                resolved_artifact: resolved.clone(),
+                display_target: "devbox:~/context/artifacts/report.html".into(),
+                bytes_fetched: 32,
+            },
+        );
+
+        let hit = lookup_cached_remote_artifact(&cache, &request);
+        assert_eq!(hit.map(|entry| &entry.resolved_artifact), Some(&resolved));
+        assert_eq!(lookup_cached_remote_artifact(&cache, &other_request), None);
+
+        fs::remove_file(&cached_html)?;
+        assert_eq!(lookup_cached_remote_artifact(&cache, &request), None);
+        Ok(())
     }
 }
