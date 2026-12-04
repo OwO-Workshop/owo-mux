@@ -617,6 +617,31 @@ pub fn activate_external_app(target: &ExternalAppTarget) -> Result<(), String> {
     }
 }
 
+/// Returns `true` when `pid` refers to a currently live OS process via `kill(pid, 0)`.
+#[cfg(unix)]
+pub fn is_process_alive(pid: u32) -> bool {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid_i32 <= 0 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let result = unsafe { kill(pid_i32, 0) };
+    if result == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// Non-Unix conservative liveness fallback returning `false`.
+#[cfg(not(unix))]
+pub fn is_process_alive(_pid: u32) -> bool {
+    false
+}
+
 /// RAII handle owning macOS `NSWorkspace` and `NSWindow` notification observers that keep `StageRectHub` synced at 0% idle CPU.
 pub struct StageWorkspaceObserver {
     #[cfg(target_os = "macos")]

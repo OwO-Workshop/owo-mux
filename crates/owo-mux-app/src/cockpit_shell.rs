@@ -24,7 +24,8 @@ use owo_mux_core::{
     ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate,
     BridgesConfig,
     BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
-    CockpitStateSnapshot, ContextDrawerWasmPluginSummary, ContextPluginId, ControlCommand,
+    CockpitStateSnapshot, ConfiguredMuxApp, ContextDrawerWasmPluginSummary, ContextPluginId,
+    ControlCommand,
     ControlError, CoreError, CustomAmbientSpec,
     CustomBuddyCharacter, CycleDirection, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
     DEBUG_MODE_REQUIRED_ERROR, DEFAULT_AGENT_FALLBACK, DEFAULT_MOUSE_SCROLL_MULTIPLIER,
@@ -65,7 +66,8 @@ use owo_mux_core::{
     add_remote_host_to_config_path_with_legacy,
     apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
     apply_restored_session_metadata, artifact_kind_wire_name, build_attach_pane_palette_item,
-    build_reopen_session_palette_item, build_sidebar_menu_items, build_terminal_text_palette_items,
+    build_reopen_session_palette_item, build_sidebar_app_menu_items, build_sidebar_menu_items,
+    build_terminal_text_palette_items,
     build_ticket_dispatch_prompt, capture_closed_session_history_entry,
     capture_persisted_sessions_preserving_order, clamp_mouse_scroll_multiplier,
     clamp_terminal_font_size_px, clamp_terminal_padding_px, clear_dismissed_remote_pane,
@@ -76,9 +78,11 @@ use owo_mux_core::{
     detect_owo_speak_installed,
     encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick, execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
     expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
+    find_matching_session_for_configured_app,
     format_dropped_paths, format_shell_path, group_tickets, handle_removed_keep_alive_popover,
     is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command,
-    load_ambient_state, load_app_settings_or_default, load_ghostty_config_file,
+    load_ambient_state, load_app_settings_or_default, load_default_configured_mux_apps,
+    load_ghostty_config_file,
     load_session_history, load_sessions_state, match_configured_repo_for_dir,
     merge_repo_ticket_records, merge_session_telemetry_with_structured, normalize_html_artifact_path,
     parse_local_pack_character_id, persisted_adoption_target_index,
@@ -86,17 +90,18 @@ use owo_mux_core::{
     project_status_bar_for_agent, quota_provider_for_agent, record_dismissed_remote_pane,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
     resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_lifecycle_command,
-    resolve_and_parse_ghostty_import, resolve_owo_cli_binary,
+    resolve_and_parse_ghostty_import, resolve_launch_invocation, resolve_owo_cli_binary,
     resolve_relative_artifact_path, resolve_restored_working_directory, resolve_cmd_hover_link,
     resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
     resolve_target_session_id, run_debug_benchmark_suite, sanitize_speak_terminal_insert_text,
     select_agy_quota_pool_for_model, serialize_ambient_state, serialize_ambients_list_payload,
     serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
-    serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
+    serialize_close_result, serialize_cockpit_state, serialize_configured_apps_payload,
+    serialize_cycle_result,
     serialize_debug_hud_toggle_payload, serialize_dismiss_toasts_payload,
     serialize_dispatch_launcher_payload,
     serialize_dispatch_result, serialize_ghostty_import_payload, serialize_keep_alive_payload,
-    serialize_layout_payload, serialize_navigate_ui_payload, serialize_palettes_list_payload,
+    serialize_launch_configured_app_payload, serialize_layout_payload, serialize_navigate_ui_payload, serialize_palettes_list_payload,
     serialize_panels_payload, serialize_send_toast_payload, serialize_session_history,
     serialize_sessions_state, serialize_settings_state_payload, serialize_terminal_themes_payload,
     serialize_tickets_payload, serialize_tickets_state_payload,
@@ -870,6 +875,8 @@ pub struct CockpitShell {
     center_webview: CenterStageWebViewHost,
     /// Cached passive local detection flag for the `owo` CLI binary (trusted paths only, never `$PATH`).
     owo_cli_installed: bool,
+    /// Declarative `[mux.apps.<id>]` external desktop app launchers loaded from `~/.config/owo/mux.toml`.
+    configured_apps: Vec<ConfiguredMuxApp>,
     /// Isolated loopback `ArtifactServer` host serving local HTML files to the offscreen hover-preview snapshotter (`#236`, `#252`).
     artifact_preview_host: ArtifactPanelHost,
     /// Reusable offscreen `1440×900` macOS `WKWebView` desktop snapshotter initialized lazily on first hover (`#252`).
@@ -1213,6 +1220,15 @@ impl CockpitShell {
                     last_error = Some(err.to_string());
                 }
                 BridgesConfig::default()
+            }
+        };
+        let configured_apps = match load_default_configured_mux_apps() {
+            Ok(apps) => apps,
+            Err(err) => {
+                if last_error.is_none() {
+                    last_error = Some(err.to_string());
+                }
+                Vec::new()
             }
         };
         let scrubbed_env_vars = tickets_config.agents.all_scrub_env_vars();
@@ -1719,6 +1735,7 @@ impl CockpitShell {
             artifact_panel,
             center_webview: CenterStageWebViewHost::new(theme_colors, false),
             owo_cli_installed: resolve_owo_cli_binary().is_some(),
+            configured_apps,
             artifact_preview_host,
             artifact_snapshotter: OffscreenArtifactSnapshotter::new(),
             artifact_snapshot_cache: ArtifactSnapshotCache::default(),
@@ -2163,6 +2180,7 @@ impl CockpitShell {
             artifact_panel,
             center_webview: CenterStageWebViewHost::new(theme_colors, true),
             owo_cli_installed: false,
+            configured_apps: Vec::new(),
             artifact_preview_host,
             artifact_snapshotter: OffscreenArtifactSnapshotter::new(),
             artifact_snapshot_cache: ArtifactSnapshotCache::default(),
@@ -4615,6 +4633,45 @@ impl CockpitShell {
                     );
                 };
                 (Ok(snapshot.to_json()), false)
+            }
+            ControlCommand::ListConfiguredApps => {
+                if !self.sim_mode {
+                    match load_default_configured_mux_apps() {
+                        Ok(apps) => {
+                            if apps != self.configured_apps {
+                                self.configured_apps = apps;
+                                self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                            }
+                        }
+                        Err(err) => return (Err(ControlError::Core(err)), false),
+                    }
+                }
+                (
+                    Ok(serialize_configured_apps_payload(&self.configured_apps)),
+                    false,
+                )
+            }
+            ControlCommand::LaunchConfiguredApp { app_id } => {
+                if !self.sim_mode {
+                    match load_default_configured_mux_apps() {
+                        Ok(apps) => {
+                            if apps != self.configured_apps {
+                                self.configured_apps = apps;
+                                self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                            }
+                        }
+                        Err(err) => return (Err(ControlError::Core(err)), false),
+                    }
+                }
+                match self.launch_or_focus_configured_app(&app_id, None, cx) {
+                    Ok((session_id, launched, dock)) => (
+                        Ok(serialize_launch_configured_app_payload(
+                            &app_id, session_id, launched, dock,
+                        )),
+                        true,
+                    ),
+                    Err(err) => (Err(err), false),
+                }
             }
             ControlCommand::FocusSession { target, activate } => {
                 let resolved_id = match target {
@@ -7731,6 +7788,7 @@ impl CockpitShell {
             self.trigger_full_refresh_background_probes(cx);
             self.reconcile_active_session_artifacts(true, cx);
             self.refresh_local_addon_statuses(cx);
+            self.reload_configured_apps(cx);
             if self.should_probe_speak_bridge() {
                 self.refresh_speak_transcripts_inner(true, true, cx);
             }
@@ -12528,9 +12586,168 @@ impl CockpitShell {
                 .union(PanelDirtyMask::TERMINAL)
                 .union(PanelDirtyMask::SHELL_CHROME), cx);
             }
+            SidebarMenuTarget::ConfiguredApp { app_id } => {
+                if let Err(err) = self.launch_or_focus_configured_app(&app_id, Some(window), cx) {
+                    self.last_error = Some(err.to_string());
+                }
+                cx.notify();
+                return;
+            }
         }
         self.focus_handle.focus(window);
         cx.notify();
+    }
+
+    /// Reloads declarative `[mux.apps.<id>]` launchers from `~/.config/owo/mux.toml` without touching sim state.
+    fn reload_configured_apps(&mut self, cx: &mut Context<Self>) {
+        if self.sim_mode {
+            return;
+        }
+        match load_default_configured_mux_apps() {
+            Ok(apps) => {
+                if apps != self.configured_apps {
+                    self.configured_apps = apps;
+                    self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Launches or focuses a validated `[mux.apps.<id>]` external app via explicit argv (zero shell),
+    /// upserting and focusing its External App Session and notifying `watch-stage` subscribers.
+    pub(crate) fn launch_or_focus_configured_app(
+        &mut self,
+        app_id: &str,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(SessionId, bool, bool), ControlError> {
+        let Some(app) = self
+            .configured_apps
+            .iter()
+            .find(|candidate| candidate.id == app_id)
+            .cloned()
+        else {
+            return Err(ControlError::ExecutionFailed(format!(
+                "configured app `{app_id}` does not exist"
+            )));
+        };
+
+        let home_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .or_else(|| self.sim_mode.then(|| PathBuf::from("/Users/sim")));
+        let (program, args) = resolve_launch_invocation(&app, home_dir.as_deref()).map_err(
+            |err| ControlError::InvalidParams {
+                tool: "launch_configured_app".into(),
+                message: err.to_string(),
+            },
+        )?;
+
+        if let Some(existing_id) =
+            find_matching_session_for_configured_app(self.runtime.controller().sessions(), &app)
+        {
+            let reusable = self
+                .runtime
+                .controller()
+                .session(existing_id)
+                .is_some_and(|session| {
+                    if session.status == SessionStatus::Stopped {
+                        return false;
+                    }
+                    match session.external_app.as_ref().and_then(|ext| ext.pid) {
+                        Some(pid) => self.sim_mode || macos_window::is_process_alive(pid),
+                        None => true,
+                    }
+                });
+            if reusable {
+                self.dismiss_transient_overlays();
+                self.center_webview.close_to_terminal();
+                let previous_active = self.runtime.controller().active_session_id();
+                self.runtime.set_timestamp_ms(self.elapsed_ms());
+                self.runtime.focus_session(existing_id)?;
+                self.finish_session_focus_change(
+                    previous_active != Some(existing_id),
+                    window.as_deref_mut(),
+                    cx,
+                );
+                if let Some(win) = window.as_deref() {
+                    self.sync_stage_rect_from_window(win);
+                }
+                self.activate_external_app_for_session(existing_id);
+                self.notify_panels(
+                    PanelDirtyMask::SIDEBAR
+                        .union(PanelDirtyMask::TERMINAL)
+                        .union(PanelDirtyMask::SHELL_CHROME),
+                    cx,
+                );
+                return Ok((existing_id, false, app.dock));
+            }
+        }
+
+        let spawned_pid = if self.sim_mode {
+            None
+        } else {
+            let is_open_wrapper = program == Path::new("/usr/bin/open");
+            let mut child = Command::new(&program)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|err| {
+                    ControlError::ExecutionFailed(format!(
+                        "failed to launch configured app `{}`: {err}",
+                        app.id
+                    ))
+                })?;
+            let child_pid = (!is_open_wrapper).then(|| child.id()).filter(|&pid| pid > 0);
+            let _ = std::thread::Builder::new()
+                .name(format!("owo-app-reap-{}", app.id))
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            child_pid
+        };
+
+        let target = app
+            .to_external_app_target(spawned_pid)
+            .map_err(|err| ControlError::InvalidParams {
+                tool: "launch_configured_app".into(),
+                message: err.to_string(),
+            })?;
+        let session_id = self.runtime.register_external_app_session(
+            app.title.clone(),
+            target,
+            app.folder.as_deref(),
+        )?;
+        let _ = self
+            .runtime
+            .set_session_status_with_subtitle(session_id, SessionStatus::Running, None);
+
+        self.dismiss_transient_overlays();
+        self.center_webview.close_to_terminal();
+        let previous_active = self.runtime.controller().active_session_id();
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
+        self.runtime.focus_session(session_id)?;
+        self.finish_session_focus_change(
+            previous_active != Some(session_id),
+            window.as_deref_mut(),
+            cx,
+        );
+        if let Some(win) = window.as_deref() {
+            self.sync_stage_rect_from_window(win);
+        }
+        self.sync_stage_rect_sessions();
+        self.reschedule_deadline_timer(cx);
+        self.notify_panels(
+            PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        Ok((session_id, true, app.dock))
     }
 
     /// Closes any active Center Stage `WKWebView` and returns focus to the active Terminal session.
@@ -16808,6 +17025,41 @@ impl CockpitShell {
             }
         }
 
+        for app in &self.configured_apps {
+            let is_running = find_matching_session_for_configured_app(
+                self.runtime.controller().sessions(),
+                app,
+            )
+            .is_some();
+            let base_subtitle = if is_running {
+                "Focus external app"
+            } else {
+                "Launch external app"
+            };
+            let subtitle = match app.folder.as_deref() {
+                Some(folder) => format!("{base_subtitle} · {folder}"),
+                None => base_subtitle.to_string(),
+            };
+            items.push(PaletteItem {
+                id: format!("action:app:{}", app.id),
+                category: PaletteCategory::Action,
+                title: format!("Launch App: {}", app.title),
+                subtitle,
+                keywords: format!(
+                    "app launch external {} {} {}",
+                    app.id,
+                    app.title,
+                    app.folder.as_deref().unwrap_or("")
+                ),
+                shortcut: None,
+                default_priority: action_priority,
+                kind: PaletteItemKind::Action(PaletteActionKind::LaunchConfiguredApp {
+                    app_id: app.id.clone(),
+                }),
+            });
+            action_priority = action_priority.saturating_add(1);
+        }
+
         for preset in ThemePreset::ALL {
             let is_current = self.theme_preset == preset;
             items.push(PaletteItem {
@@ -17082,6 +17334,13 @@ impl CockpitShell {
                 PaletteActionKind::RunDebugBenchmark => self.trigger_debug_benchmark(cx),
                 PaletteActionKind::ToggleBorderlessFullScreen => {
                     self.toggle_borderless_full_screen(window, cx);
+                }
+                PaletteActionKind::LaunchConfiguredApp { app_id } => {
+                    if let Err(err) = self.launch_or_focus_configured_app(&app_id, Some(window), cx)
+                    {
+                        self.last_error = Some(err.to_string());
+                    }
+                    cx.notify();
                 }
             },
         }
@@ -17713,11 +17972,17 @@ impl CockpitShell {
             },
             self.center_webview.active_view(),
         );
+        let app_menu_items = build_sidebar_app_menu_items(
+            &self.configured_apps,
+            controller.sessions(),
+            controller.active_session_id(),
+        );
         render_sidebar_panel(
             controller,
             &mut self.buddies,
             sidebar_mode,
             &menu_items,
+            &app_menu_items,
             active_sidebar_rename,
             active_buddy_picker_session_id,
             active_sidebar_drag,

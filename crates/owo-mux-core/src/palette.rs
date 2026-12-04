@@ -863,7 +863,7 @@ pub fn parse_palette_query(raw: &str) -> ParsedPaletteQuery<'_> {
 }
 
 /// Built-in cockpit Quick Actions exposed inside the Command Palette.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteActionKind {
     /// Spawns a new local terminal Session (`Cmd+N`).
     NewSession,
@@ -909,6 +909,11 @@ pub enum PaletteActionKind {
     RunDebugBenchmark,
     /// Toggles non-native borderless full-screen mode on the current Desktop Space (`Cmd+Shift+F`).
     ToggleBorderlessFullScreen,
+    /// Launches or focuses a declarative `[mux.apps.<id>]` external desktop application.
+    LaunchConfiguredApp {
+        /// Validated `[mux.apps.<id>]` table identifier slug.
+        app_id: String,
+    },
 }
 
 /// Artifact and WASM Panel actions surfaced in the Command Palette.

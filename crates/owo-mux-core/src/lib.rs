@@ -19,6 +19,7 @@ mod host_config;
 mod icon_packs;
 mod input;
 mod json;
+mod mux_apps;
 mod notifications;
 mod owo_ui;
 mod palette;
@@ -168,9 +169,10 @@ pub use control::{
     resolve_and_parse_ghostty_import, resolve_target_session_id, serialize_ambients_list_payload,
     serialize_artifact_state_payload, serialize_attention_result,
     serialize_buddy_sprites_list_payload, serialize_close_result, serialize_cockpit_state,
-    serialize_cycle_result, serialize_debug_hud_toggle_payload, serialize_dismiss_toasts_payload,
-    serialize_dispatch_launcher_payload, serialize_dispatch_result,
-    serialize_ghostty_import_payload, serialize_keep_alive_payload, serialize_layout_payload,
+    serialize_configured_apps_payload, serialize_cycle_result, serialize_debug_hud_toggle_payload,
+    serialize_dismiss_toasts_payload, serialize_dispatch_launcher_payload,
+    serialize_dispatch_result, serialize_ghostty_import_payload, serialize_keep_alive_payload,
+    serialize_launch_configured_app_payload, serialize_layout_payload,
     serialize_navigate_ui_payload, serialize_palettes_list_payload, serialize_panels_payload,
     serialize_send_toast_payload, serialize_session_payload, serialize_settings_state_payload,
     serialize_terminal_themes_payload, serialize_tickets_payload, serialize_tickets_state_payload,
@@ -233,6 +235,13 @@ pub use json::{
     JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, encode_base64,
     parse_json,
 };
+pub use mux_apps::{
+    ConfiguredMuxApp, MAX_MUX_APP_ARG_BYTES, MAX_MUX_APP_ARGS, MAX_MUX_APP_COMMAND_BYTES,
+    MAX_MUX_APP_ID_LEN, MAX_MUX_APP_TITLE_CHARS, MAX_MUX_APPS_CONFIG_BYTES,
+    default_mux_apps_config_path, find_matching_session_for_configured_app, is_app_bundle_path,
+    load_configured_mux_apps_from_path, load_default_configured_mux_apps, parse_mux_apps_toml,
+    resolve_launch_invocation, validate_mux_app_id,
+};
 #[cfg(any(test, feature = "sim"))]
 pub use notifications::SimBellPlayer;
 pub use notifications::{
@@ -248,7 +257,8 @@ pub use owo_ui::{
     OWO_UI_SCHEME, OWO_UI_SOCKET_IO_TIMEOUT_MS, OWO_UI_SOCKET_RELATIVE_PATH,
     OWO_UI_SOCKET_SECURITY_CONTEXT, OWO_UI_SOCKET_UNAVAILABLE_CONTEXT, OWO_UI_STRICT_CSP,
     OwOUiHttpResponse, OwOUiSurface, SidebarMenuInstalledProducts, SidebarMenuItem,
-    SidebarMenuTarget, build_owo_artifact_uri, build_sidebar_menu_items,
+    SidebarMenuTarget, build_owo_artifact_uri, build_sidebar_app_menu_items,
+    build_sidebar_menu_items,
     default_owo_ui_socket_path, default_owo_ui_socket_path_from, fetch_owo_ui_unix_socket,
     format_owo_ui_http_request, is_owo_ui_socket_unavailable_error,
     parse_owo_artifact_request_path, parse_owo_ui_http_response, parse_owo_ui_request_target,

@@ -493,7 +493,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(48)
+            Some(49)
         );
         assert_eq!(
             responses[3]
@@ -597,7 +597,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(60)
+            Some(62)
         );
         assert_eq!(
             responses[1]
@@ -637,7 +637,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(60)
+            Some(62)
         );
         assert_eq!(
             responses[1]
@@ -6108,5 +6108,138 @@ fn control_socket_watch_stage_streams_initial_and_changed_ndjson_and_unsubscribe
         .map_err(|_| "watch-stage client thread panicked")??;
     assert_eq!(streamed_lines.len(), 1);
     assert_eq!(hub.subscriber_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn ctl_app_cli_parsing_and_socket_round_trip() -> TestResult {
+    assert_eq!(
+        parse_cli_args(["owo-mux".into(), "ctl".into(), "app".into(), "list".into()])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ListConfiguredApps,
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args(["owo-mux".into(), "ctl".into(), "apps".into(), "list".into()])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ListConfiguredApps,
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "app".into(),
+            "launch".into(),
+            "--id".into(),
+            "sample_viewer".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::LaunchConfiguredApp {
+                app_id: "sample_viewer".into(),
+            },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "apps".into(),
+            "launch".into(),
+            "sample_viewer".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::LaunchConfiguredApp {
+                app_id: "sample_viewer".into(),
+            },
+            socket_path: None,
+        }
+    );
+    assert!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "app".into(),
+            "launch".into(),
+            "--id".into(),
+            "Bad/Slug".into(),
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "app".into(),
+            "launch".into(),
+        ])
+        .is_err()
+    );
+
+    let temp = ShortTempDir::new("apps324")?;
+    let sock_path = temp.path().join("control.sock");
+    let sock_str = sock_path.to_string_lossy().to_string();
+
+    let apps = owo_mux_core::parse_mux_apps_toml(
+        r#"
+[mux.apps.sample_viewer]
+title = "Sample Viewer"
+command = "/Applications/SampleViewer.app"
+bundle_id = "com.example.sampleviewer"
+folder = "Apps"
+"#,
+    )?;
+
+    let mut sim_inner = SimControlServer::new_with_local_session()?;
+    sim_inner.set_configured_apps(apps);
+    let sim = Arc::new(Mutex::new(sim_inner));
+    let _listener = spawn_sim_listener(sock_path, McpPolicy::default(), Arc::clone(&sim))?;
+
+    let (list_code, list_json) =
+        run_ctl_cli_command(&["ctl", "app", "list", "--socket", &sock_str])?;
+    assert_eq!(list_code, Some(0));
+    let listed = list_json
+        .get("apps")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing apps array")?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].get("id").and_then(JsonValue::as_str),
+        Some("sample_viewer")
+    );
+
+    let (launch_code, launch_json) = run_ctl_cli_command(&[
+        "ctl",
+        "app",
+        "launch",
+        "--id",
+        "sample_viewer",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(launch_code, Some(0));
+    assert_eq!(
+        launch_json.get("launched").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let session_id = launch_json
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing session_id")?;
+
+    let (focus_code, focus_json) =
+        run_ctl_cli_command(&["ctl", "apps", "launch", "sample_viewer", "--socket", &sock_str])?;
+    assert_eq!(focus_code, Some(0));
+    assert_eq!(
+        focus_json.get("session_id").and_then(JsonValue::as_u64),
+        Some(session_id)
+    );
+    assert_eq!(
+        focus_json.get("launched").and_then(JsonValue::as_bool),
+        Some(false)
+    );
     Ok(())
 }

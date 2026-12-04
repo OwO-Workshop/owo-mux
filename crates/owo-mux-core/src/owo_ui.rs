@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 
 use crate::artifacts::{encode_url_path_segments, mime_type_for_path};
 use crate::control::MAX_UNIX_SOCKET_PATH_BYTES;
+use crate::domain::{Session, SessionId};
 use crate::error::CoreError;
+use crate::mux_apps::{ConfiguredMuxApp, find_matching_session_for_configured_app};
 #[cfg(unix)]
 use crate::host_config::current_euid;
 use crate::json::JsonValue;
@@ -1125,6 +1127,11 @@ pub enum SidebarMenuTarget {
         /// Display title for the artifact.
         title: String,
     },
+    /// Launches or focuses a declarative `[mux.apps.<id>]` external desktop application.
+    ConfiguredApp {
+        /// Validated `[mux.apps.<id>]` table identifier slug.
+        app_id: String,
+    },
 }
 
 /// Pure view model for one row in the Left Sidebar `MENUS` section below `SESSIONS`.
@@ -1217,4 +1224,36 @@ pub fn build_sidebar_menu_items(
     }
 
     items
+}
+
+/// Builds Left Sidebar launcher rows for declarative `[mux.apps.<id>]` entries (`RULE-024`, `RULE-027`).
+///
+/// Returns an empty list when no `[mux.apps.*]` entries are configured so default Sidebar UI stays untouched.
+pub fn build_sidebar_app_menu_items(
+    configured_apps: &[ConfiguredMuxApp],
+    sessions: &[Session],
+    active_session_id: Option<SessionId>,
+) -> Vec<SidebarMenuItem> {
+    configured_apps
+        .iter()
+        .map(|app| {
+            let matched_session_id = find_matching_session_for_configured_app(sessions, app);
+            let active = matched_session_id.is_some() && matched_session_id == active_session_id;
+            let tooltip = if matched_session_id.is_some() {
+                format!("Focus App: {} ({})", app.title, app.id)
+            } else {
+                format!("Launch App: {} ({})", app.title, app.id)
+            };
+            SidebarMenuItem {
+                id: format!("sidebar-app-{}", app.id),
+                label: app.title.clone(),
+                glyph: "▸",
+                tooltip,
+                target: SidebarMenuTarget::ConfiguredApp {
+                    app_id: app.id.clone(),
+                },
+                active,
+            }
+        })
+        .collect()
 }
