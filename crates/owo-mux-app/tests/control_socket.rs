@@ -493,7 +493,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(49)
+            Some(50)
         );
         assert_eq!(
             responses[3]
@@ -597,7 +597,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(62)
+            Some(63)
         );
         assert_eq!(
             responses[1]
@@ -637,7 +637,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(62)
+            Some(63)
         );
         assert_eq!(
             responses[1]
@@ -5818,6 +5818,7 @@ fn ctl_session_external_app_flags_and_borderless_fullscreen_parse_strictly() -> 
                 app_name: Some("Render Monitor".into()),
                 pid: Some(4242),
                 folder: Some("Companions".into()),
+                adopt_session_id: None,
             },
             socket_path: None,
         }
@@ -6239,6 +6240,243 @@ folder = "Apps"
     );
     assert_eq!(
         focus_json.get("launched").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    Ok(())
+}
+
+#[test]
+fn adopt_and_release_app_cli_parsing_and_live_socket_peer_ownership() -> TestResult {
+    use std::collections::HashMap;
+    use owo_mux_core::ActivePtyPidSnapshot;
+
+    let adopt_parsed = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "session".into(),
+        "register-app".into(),
+        "--title".into(),
+        "Docked Tool".into(),
+        "--bundle-id".into(),
+        "com.example.docked".into(),
+        "--app-name".into(),
+        "Docked Tool".into(),
+        "--pid".into(),
+        "5150".into(),
+        "--adopt-session".into(),
+        "3".into(),
+    ])?;
+    assert_eq!(
+        adopt_parsed,
+        CliCommand::Ctl {
+            command: ControlCommand::RegisterExternalAppSession {
+                title: "Docked Tool".into(),
+                bundle_id: Some("com.example.docked".into()),
+                app_name: Some("Docked Tool".into()),
+                pid: Some(5150),
+                folder: None,
+                adopt_session_id: Some(SessionId::new(3)),
+            },
+            socket_path: None,
+        }
+    );
+
+    let release_singular = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "session".into(),
+        "release-app".into(),
+        "--id".into(),
+        "3".into(),
+    ])?;
+    assert_eq!(
+        release_singular,
+        CliCommand::Ctl {
+            command: ControlCommand::ReleaseExternalAppSession {
+                session_id: SessionId::new(3),
+            },
+            socket_path: None,
+        }
+    );
+
+    let release_plural = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "sessions".into(),
+        "release-app".into(),
+        "--id".into(),
+        "3".into(),
+    ])?;
+    assert_eq!(release_plural, release_singular);
+
+    assert!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "session".into(),
+            "register-app".into(),
+            "--title".into(),
+            "Bad Adopt".into(),
+            "--pid".into(),
+            "10".into(),
+            "--adopt-session".into(),
+            "0".into(),
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "session".into(),
+            "release-app".into(),
+        ])
+        .is_err()
+    );
+
+    let tmp = ShortTempDir::new("adopt-ownership")?;
+    let pty_socket = tmp.path().join("pty.sock");
+    let current_pid = std::process::id();
+    let s1 = SessionId::new(1);
+    let sim = Arc::new(Mutex::new(SimControlServer::new_with_local_session()?));
+    let s2_raw = {
+        let mut guard = sim.lock().map_err(|_| "sim lock poisoned")?;
+        let created = guard.execute(ControlCommand::CreateSession {
+            host_id: None,
+            title: Some("Other Shell".into()),
+            working_directory: None,
+            program: None,
+            args: Vec::new(),
+            activate: false,
+        })?;
+        created
+            .get("session_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing s2 session_id")?
+    };
+    let s2 = SessionId::new(s2_raw);
+
+    let sim_dispatch = Arc::clone(&sim);
+    let _pty_listener = UnixControlListener::bind_with_heartbeat_pty_sessions_and_stage_hub(
+        pty_socket.clone(),
+        McpPolicy::default(),
+        Arc::new(UiHeartbeat::new_now()),
+        Arc::new(move || {
+            Some(ActivePtyPidSnapshot {
+                root_pids: HashSet::from([current_pid]),
+                session_by_root_pid: HashMap::from([(current_pid, s1)]),
+            })
+        }),
+        None,
+        move |cmd| {
+            let mut guard = sim_dispatch
+                .lock()
+                .map_err(|_| ControlError::ExecutionFailed("sim lock poisoned".into()))?;
+            guard.execute(cmd)
+        },
+    )?;
+
+    let mut pty_client = UnixControlClient::new(pty_socket);
+    let hijack_adopt = pty_client.execute_ctl(ControlCommand::RegisterExternalAppSession {
+        title: "Cross Session".into(),
+        bundle_id: None,
+        app_name: Some("Cross".into()),
+        pid: Some(current_pid),
+        folder: None,
+        adopt_session_id: Some(s2),
+    });
+    assert!(
+        matches!(hijack_adopt, Err(ControlError::CapabilityDenied { .. })),
+        "PTY peer for session 1 must not adopt session 2, got {hijack_adopt:?}"
+    );
+
+    let hijack_status = pty_client.execute_ctl(ControlCommand::SetSessionStatus {
+        session_id: s2,
+        status: SessionStatus::Error,
+        subtitle: None,
+    });
+    assert!(matches!(
+        hijack_status,
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+
+    let hijack_release =
+        pty_client.execute_ctl(ControlCommand::ReleaseExternalAppSession { session_id: s2 });
+    assert!(matches!(
+        hijack_release,
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+
+    let own_adopt = pty_client.execute_ctl(ControlCommand::RegisterExternalAppSession {
+        title: "Own Docked".into(),
+        bundle_id: Some("com.example.own".into()),
+        app_name: Some("Own Docked".into()),
+        pid: Some(current_pid),
+        folder: None,
+        adopt_session_id: Some(s1),
+    })?;
+    assert_eq!(own_adopt.get("session_id").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(own_adopt.get("adopted").and_then(JsonValue::as_bool), Some(true));
+
+    let own_status = pty_client.execute_ctl(ControlCommand::SetSessionStatus {
+        session_id: s1,
+        status: SessionStatus::NeedsAttention,
+        subtitle: Some("Needs check".into()),
+    })?;
+    assert_eq!(
+        own_status.get("status").and_then(JsonValue::as_str),
+        Some("needs_attention")
+    );
+
+    let own_release =
+        pty_client.execute_ctl(ControlCommand::ReleaseExternalAppSession { session_id: s1 })?;
+    assert_eq!(
+        own_release.get("released").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        own_release.get("closed").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let ext_socket = tmp.path().join("ext.sock");
+    let sim_ext = Arc::clone(&sim);
+    let _ext_listener = UnixControlListener::bind_with_heartbeat_pty_sessions_and_stage_hub(
+        ext_socket.clone(),
+        McpPolicy::default(),
+        Arc::new(UiHeartbeat::new_now()),
+        Arc::new(|| Some(ActivePtyPidSnapshot::default())),
+        None,
+        move |cmd| {
+            let mut guard = sim_ext
+                .lock()
+                .map_err(|_| ControlError::ExecutionFailed("sim lock poisoned".into()))?;
+            guard.execute(cmd)
+        },
+    )?;
+    let mut ext_client = UnixControlClient::new(ext_socket);
+    let ext_adopt = ext_client.execute_ctl(ControlCommand::RegisterExternalAppSession {
+        title: "External Adopt".into(),
+        bundle_id: None,
+        app_name: Some("External Tool".into()),
+        pid: Some(9001),
+        folder: None,
+        adopt_session_id: Some(s2),
+    })?;
+    assert_eq!(
+        ext_adopt.get("session_id").and_then(JsonValue::as_u64),
+        Some(s2_raw)
+    );
+    assert_eq!(ext_adopt.get("adopted").and_then(JsonValue::as_bool), Some(true));
+
+    let ext_release =
+        ext_client.execute_ctl(ControlCommand::ReleaseExternalAppSession { session_id: s2 })?;
+    assert_eq!(
+        ext_release.get("released").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        ext_release.get("closed").and_then(JsonValue::as_bool),
         Some(false)
     );
     Ok(())

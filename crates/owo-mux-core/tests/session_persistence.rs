@@ -1438,3 +1438,36 @@ fn sessions_state_fails_closed_on_oversized_excessive_counts_bad_ids_and_symlink
 
     Ok(())
 }
+
+#[test]
+fn adopted_pty_session_persists_with_prior_title_while_pure_external_session_is_omitted()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut runtime = build_sim_runtime()?;
+    let buddies = BuddyStateController::new();
+    let pty_id = runtime.spawn_local_session("Original Shell".into(), Some("/work/app".into()))?;
+    runtime.adopt_external_app_session(
+        pty_id,
+        "Docked GUI".into(),
+        owo_mux_core::ExternalAppTarget::new(
+            Some("com.example.gui".into()),
+            Some("Docked GUI".into()),
+            Some(9100),
+            None,
+        )?,
+        None,
+    )?;
+    let _pure_ext = runtime.register_external_app_session(
+        "Standalone".into(),
+        owo_mux_core::ExternalAppTarget::new(None, Some("Standalone".into()), Some(9101), None)?,
+        None,
+    )?;
+
+    let captured = capture_persisted_sessions(runtime.controller(), &buddies, &[], |_| None);
+    assert_eq!(captured.sessions.len(), 1);
+    assert_eq!(captured.sessions[0].title, "Original Shell");
+    assert_eq!(
+        captured.sessions[0].working_directory.as_deref(),
+        Some("/work/app")
+    );
+    Ok(())
+}

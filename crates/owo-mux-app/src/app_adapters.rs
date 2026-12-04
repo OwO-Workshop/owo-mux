@@ -20,7 +20,7 @@ use owo_mux_core::{
     ToastKind,
 };
 
-use crate::control_socket::PtyPidProvider;
+use crate::control_socket::PtySessionPidProvider;
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::macos_power::MacOsPowerAssertion;
 use crate::panels::MacOsBellPlayer;
@@ -85,12 +85,12 @@ impl AppSessionBackend {
         }
     }
 
-    /// Returns a lock-free snapshot closure listing active local PTY child PIDs for peer-origin auth.
-    pub fn active_pty_pids_provider(&self) -> PtyPidProvider {
+    /// Returns a lock-free snapshot closure listing active local PTY root PIDs and owning `SessionId`s.
+    pub fn active_pty_sessions_provider(&self) -> PtySessionPidProvider {
         match self {
-            Self::Live(backend) => backend.active_pty_pids_provider(),
+            Self::Live(backend) => backend.active_pty_sessions_provider(),
             #[cfg(any(test, feature = "sim-harness"))]
-            Self::Sim { .. } => Arc::new(|| Some(HashSet::new())),
+            Self::Sim { .. } => Arc::new(|| Some(owo_mux_core::ActivePtyPidSnapshot::default())),
         }
     }
 

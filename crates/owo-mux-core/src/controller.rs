@@ -15,6 +15,17 @@ const INITIAL_ENTITY_ID: u64 = 1;
 /// Prefix used for deterministically generated Sidebar Session folder identifiers (`folder-1`, `folder-2`, ...).
 const FOLDER_ID_PREFIX: &str = "folder-";
 
+/// Result returned when releasing an external app attachment from a Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalAppReleaseOutcome {
+    /// Target Session identifier that was processed.
+    pub session_id: SessionId,
+    /// `true` when an external app attachment was detached or closed (`false` for an already-unadopted PTY Session).
+    pub released: bool,
+    /// `true` when a pure non-PTY external app Session was closed (`false` for an adopted PTY Session restored to terminal mode).
+    pub closed: bool,
+}
+
 /// Direction for stepping active Session focus across the Sidebar list.
 #[derive(Debug, Clone, Copy)]
 enum FocusDirection {
@@ -593,6 +604,7 @@ impl CockpitController {
             agent_profile: None,
             folder_id: None,
             external_app: None,
+            adopted_prior_title: None,
         });
         self.buddies.push(Buddy {
             id: buddy_id,
@@ -694,6 +706,7 @@ impl CockpitController {
             agent_profile: None,
             folder_id: resolved_folder_id,
             external_app: Some(validated_target),
+            adopted_prior_title: None,
         });
         self.buddies.push(Buddy {
             id: buddy_id,
@@ -706,6 +719,103 @@ impl CockpitController {
         }
 
         Ok(session_id)
+    }
+
+    /// Adopts an existing Session in-place as a docked External App Session without creating a new row.
+    ///
+    /// Preserves `target_id`'s Sidebar index, `BuddyId`, and existing folder (updating `folder_id`
+    /// only when `folder` is explicitly provided), saves the original terminal title into
+    /// `adopted_prior_title` on first adoption of a PTY Session, sets `status = Running` and
+    /// `unread_attention = false`, and focuses `target_id` cleanly.
+    pub fn adopt_external_app_session(
+        &mut self,
+        target_id: SessionId,
+        title: String,
+        target: ExternalAppTarget,
+        folder: Option<&str>,
+    ) -> Result<SessionId, CoreError> {
+        let trimmed_title = title.trim();
+        if trimmed_title.is_empty() {
+            return Err(CoreError::EmptySessionTitle);
+        }
+        if trimmed_title.chars().any(char::is_control) {
+            return Err(CoreError::InvalidConfig {
+                key: "title".into(),
+                message: "session title cannot contain control characters".into(),
+            });
+        }
+        let validated_target = target.validated()?;
+        let normalized_folder = match folder {
+            Some(raw) => Some(normalize_folder_name(raw)?),
+            None => None,
+        };
+        let index = self
+            .sessions
+            .iter()
+            .position(|candidate| candidate.id == target_id)
+            .ok_or(CoreError::UnknownSession(target_id))?;
+        let resolved_folder_id = match normalized_folder {
+            Some(folder_name_or_id) => Some(self.resolve_or_create_folder_id(&folder_name_or_id)?),
+            None => None,
+        };
+
+        let session = &mut self.sessions[index];
+        if session.external_app.is_none() && session.adopted_prior_title.is_none() {
+            session.adopted_prior_title = Some(session.title.clone());
+        }
+        session.title = trimmed_title.to_string();
+        session.external_app = Some(validated_target);
+        session.status = SessionStatus::Running;
+        session.unread_attention = false;
+        if let Some(folder_id) = resolved_folder_id {
+            session.folder_id = Some(folder_id);
+        }
+        self.focus_session_at_index(index);
+        Ok(target_id)
+    }
+
+    /// Detaches an adopted external app from a PTY Session (restoring `adopted_prior_title` and
+    /// `SessionStatus::Running`), closes a pure non-PTY external app Session cleanly, or returns an
+    /// idempotent no-op for an unadopted PTY Session.
+    pub fn release_external_app_session(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<ExternalAppReleaseOutcome, CoreError> {
+        let index = self
+            .sessions
+            .iter()
+            .position(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+
+        if self.sessions[index].is_adopted_external_app() {
+            let session = &mut self.sessions[index];
+            session.external_app = None;
+            if let Some(prior_title) = session.adopted_prior_title.take() {
+                session.title = prior_title;
+            }
+            session.status = SessionStatus::Running;
+            session.unread_attention = false;
+            return Ok(ExternalAppReleaseOutcome {
+                session_id,
+                released: true,
+                closed: false,
+            });
+        }
+
+        if self.sessions[index].is_external_app() {
+            self.close_session(session_id)?;
+            return Ok(ExternalAppReleaseOutcome {
+                session_id,
+                released: true,
+                closed: true,
+            });
+        }
+
+        Ok(ExternalAppReleaseOutcome {
+            session_id,
+            released: false,
+            closed: false,
+        })
     }
 
     /// Updates a Session's optional custom Sidebar subtitle (stored on `external_app.subtitle` for

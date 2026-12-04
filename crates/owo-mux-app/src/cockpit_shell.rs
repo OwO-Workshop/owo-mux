@@ -114,7 +114,7 @@ use crate::app_adapters::{
     AppBellPlayer, AppPowerAssertion, AppSessionBackend, AppTerminalBackend,
 };
 use crate::buddy_sprites::{decode_pack_strip_png, decode_rgba_png};
-use crate::control_socket::{self, PtyPidProvider, UnixControlListener};
+use crate::control_socket::{self, PtySessionPidProvider, UnixControlListener};
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::artifact_snapshot::{
     ArtifactSnapshotCache, ArtifactSnapshotCacheKey, CapturedArtifactSnapshot,
@@ -260,6 +260,8 @@ const AMBIENT_TERMINAL_TOP_INSET_PX: f32 = 4.0;
 const DEFAULT_RUNBOOK_POPOVER_ANCHOR_X_PX: f32 = 960.0;
 /// Default logical Y coordinate used to anchor the runbook step-progress popover when opened programmatically via `ctl ui runbook-popover` (`PROG-051`).
 const DEFAULT_RUNBOOK_POPOVER_ANCHOR_Y_PX: f32 = 220.0;
+/// Periodic liveness check cadence (ms) active strictly while at least one adopted PTY Session tracks an external app PID (0 Hz when none exist).
+const ADOPTED_EXTERNAL_PID_CHECK_INTERVAL_MS: u64 = 1_000;
 
 /// Active `CockpitRuntime` parameterized by zero-cost compile-time adapter enums (`PROG-045`).
 type AppRuntime = CockpitRuntime<AppSessionBackend, AppTerminalBackend>;
@@ -1001,6 +1003,8 @@ pub struct CockpitShell {
     pty_drain_pending_for_frame: bool,
     /// Currently scheduled monotonic millisecond target of `deadline_timer_task`, if any.
     scheduled_deadline_ms: Option<u64>,
+    /// Next monotonic millisecond deadline for checking PID liveness of adopted PTY external apps (`None` when zero exist).
+    adopted_pid_check_next_ms: Option<u64>,
     /// Event-driven task waking immediately on PTY/tmux output, exit, discovery, or metadata updates.
     _pty_wakeup_task: Task<()>,
     /// Event-driven task waking immediately on `control.sock` JSON-RPC requests.
@@ -1564,7 +1568,9 @@ impl CockpitShell {
                 control_wakeup_rx.wait().await;
                 let keep_running = this.update(cx, |shell, cx| {
                     shell.ui_heartbeat.record_now();
-                    if shell.drain_control_commands(cx) {
+                    let mut changed = shell.drain_control_commands(cx);
+                    changed |= shell.reconcile_dead_adopted_external_apps(cx);
+                    if changed {
                         cx.notify();
                     }
                 });
@@ -1574,7 +1580,10 @@ impl CockpitShell {
             }
         });
 
-        let stage_rect_hub = Arc::new(macos_window::StageRectHub::new(std::process::id()));
+        let stage_rect_hub = Arc::new(macos_window::StageRectHub::new_with_wakeup(
+            std::process::id(),
+            Some(control_wakeup_signal.clone()),
+        ));
         stage_rect_hub.update_window_active(window_is_active);
         stage_rect_hub.update_window_and_frontmost(
             macos_window::query_window_stage_metrics(window),
@@ -1594,7 +1603,7 @@ impl CockpitShell {
         let (control_rx, control_listener, control_error) = start_control_socket_listener(
             &options,
             Arc::clone(&ui_heartbeat),
-            runtime.session_backend().active_pty_pids_provider(),
+            runtime.session_backend().active_pty_sessions_provider(),
             Some(Arc::clone(&stage_rect_hub)),
             control_wakeup_signal,
         );
@@ -1796,6 +1805,7 @@ impl CockpitShell {
             active_frame_drain: None,
             pty_drain_pending_for_frame: false,
             scheduled_deadline_ms: None,
+            adopted_pid_check_next_ms: None,
             _pty_wakeup_task: pty_wakeup_task,
             _control_wakeup_task: control_wakeup_task,
             deadline_timer_task: None,
@@ -2241,6 +2251,7 @@ impl CockpitShell {
             active_frame_drain: None,
             pty_drain_pending_for_frame: false,
             scheduled_deadline_ms: None,
+            adopted_pid_check_next_ms: None,
             _pty_wakeup_task: Task::ready(()),
             _control_wakeup_task: Task::ready(()),
             deadline_timer_task: None,
@@ -2819,6 +2830,14 @@ impl CockpitShell {
         } else {
             with_breathing
         };
+        let with_adopted_pid = if self.has_pid_tracked_adopted_session() {
+            let pid_deadline = self
+                .adopted_pid_check_next_ms
+                .unwrap_or_else(|| now_ms.saturating_add(ADOPTED_EXTERNAL_PID_CHECK_INTERVAL_MS));
+            with_cursor_blink.min(pid_deadline)
+        } else {
+            with_cursor_blink
+        };
         match debug_hud_next_deadline_ms(
             self.app_settings.debug_mode,
             self.debug_hud_open,
@@ -2828,10 +2847,52 @@ impl CockpitShell {
         ) {
             Some(fallback_deadline) => {
                 let hud_deadline = self.debug_hud_next_refresh_ms.unwrap_or(fallback_deadline);
-                with_cursor_blink.min(hud_deadline)
+                with_adopted_pid.min(hud_deadline)
             }
-            None => with_cursor_blink,
+            None => with_adopted_pid,
         }
+    }
+
+    /// Returns `true` when at least one adopted PTY Session tracks an external app OS `pid` (0 Hz check when `false`).
+    fn has_pid_tracked_adopted_session(&self) -> bool {
+        !self.sim_mode
+            && self
+                .runtime
+                .controller()
+                .sessions()
+                .iter()
+                .any(|session| {
+                    session.is_adopted_external_app()
+                        && session
+                            .external_app
+                            .as_ref()
+                            .and_then(|target| target.pid)
+                            .is_some()
+                })
+    }
+
+    /// Checks OS PID liveness for adopted PTY external apps and restores any whose external process exited.
+    fn reconcile_dead_adopted_external_apps(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.has_pid_tracked_adopted_session() {
+            self.adopted_pid_check_next_ms = None;
+            return false;
+        }
+        let released = self
+            .runtime
+            .release_dead_adopted_external_apps(macos_window::is_process_alive);
+        if released.is_empty() {
+            return false;
+        }
+        self.sync_stage_rect_sessions();
+        self.persist_sessions_now();
+        self.notify_panels(
+            PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        self.reschedule_deadline_timer(cx);
+        true
     }
 
     /// Mirrors aggregated cockpit session state to the optional OwO Terminal hardware bridge (no-op when disabled).
@@ -2998,6 +3059,30 @@ impl CockpitShell {
                 self.cursor_blink_visible = true;
                 dirty_mask = dirty_mask.union(PanelDirtyMask::TERMINAL);
             }
+        }
+
+        if self.has_pid_tracked_adopted_session() {
+            match self.adopted_pid_check_next_ms {
+                Some(deadline) if now_ms >= deadline => {
+                    if self.reconcile_dead_adopted_external_apps(cx) {
+                        dirty_mask = dirty_mask.union(
+                            PanelDirtyMask::SIDEBAR
+                                .union(PanelDirtyMask::TERMINAL)
+                                .union(PanelDirtyMask::SHELL_CHROME),
+                        );
+                    }
+                    self.adopted_pid_check_next_ms = self
+                        .has_pid_tracked_adopted_session()
+                        .then(|| now_ms.saturating_add(ADOPTED_EXTERNAL_PID_CHECK_INTERVAL_MS));
+                }
+                None => {
+                    self.adopted_pid_check_next_ms =
+                        Some(now_ms.saturating_add(ADOPTED_EXTERNAL_PID_CHECK_INTERVAL_MS));
+                }
+                Some(_) => {}
+            }
+        } else {
+            self.adopted_pid_check_next_ms = None;
         }
 
         if self.app_settings.debug_mode && self.debug_hud_open && self.window_is_active {
@@ -4566,6 +4651,7 @@ impl CockpitShell {
                 app_name,
                 pid,
                 folder,
+                adopt_session_id,
             } => {
                 let target = match ExternalAppTarget::new(bundle_id, app_name, pid, None) {
                     Ok(valid) => valid,
@@ -4579,16 +4665,62 @@ impl CockpitShell {
                         );
                     }
                 };
-                match self
-                    .runtime
-                    .register_external_app_session(title, target, folder.as_deref())
-                {
+                let (result, adopted) = match adopt_session_id {
+                    Some(target_id) => (
+                        self.runtime.adopt_external_app_session(
+                            target_id,
+                            title,
+                            target,
+                            folder.as_deref(),
+                        ),
+                        true,
+                    ),
+                    None => (
+                        self.runtime
+                            .register_external_app_session(title, target, folder.as_deref()),
+                        false,
+                    ),
+                };
+                match result {
                     Ok(session_id) => {
                         self.sync_stage_rect_sessions();
+                        if adopted {
+                            self.persist_sessions_now();
+                            self.notify_panels(
+                                PanelDirtyMask::SIDEBAR
+                                    .union(PanelDirtyMask::TERMINAL)
+                                    .union(PanelDirtyMask::SHELL_CHROME),
+                                cx,
+                            );
+                        }
                         self.reschedule_deadline_timer(cx);
                         let mut out = BTreeMap::new();
                         out.insert("session_id".into(), session_id_to_json(session_id));
+                        out.insert("adopted".into(), JsonValue::Bool(adopted));
                         (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Core(err)), false),
+                }
+            }
+            ControlCommand::ReleaseExternalAppSession { session_id } => {
+                match self.runtime.release_external_app_session(session_id) {
+                    Ok(outcome) => {
+                        self.sync_stage_rect_sessions();
+                        if outcome.released {
+                            self.persist_sessions_now();
+                            self.notify_panels(
+                                PanelDirtyMask::SIDEBAR
+                                    .union(PanelDirtyMask::TERMINAL)
+                                    .union(PanelDirtyMask::SHELL_CHROME),
+                                cx,
+                            );
+                        }
+                        self.reschedule_deadline_timer(cx);
+                        let mut out = BTreeMap::new();
+                        out.insert("session_id".into(), session_id_to_json(outcome.session_id));
+                        out.insert("released".into(), JsonValue::Bool(outcome.released));
+                        out.insert("closed".into(), JsonValue::Bool(outcome.closed));
+                        (Ok(JsonValue::Object(out)), outcome.released)
                     }
                     Err(err) => (Err(ControlError::Core(err)), false),
                 }
@@ -20398,7 +20530,7 @@ fn arm_next_frame_drain(
 fn start_control_socket_listener(
     options: &LaunchOptions,
     ui_heartbeat: Arc<UiHeartbeat>,
-    pty_pids: PtyPidProvider,
+    pty_sessions: PtySessionPidProvider,
     stage_hub: Option<Arc<macos_window::StageRectHub>>,
     control_wakeup: WakeupSignal,
 ) -> (
@@ -20418,11 +20550,11 @@ fn start_control_socket_listener(
     let policy = McpPolicy::with_orchestrate(options.allow_orchestrate || config.allow_orchestrate);
     let (tx, rx) = mpsc::channel::<PendingControlRequest>();
 
-    match UnixControlListener::bind_with_heartbeat_pty_pids_and_stage_hub(
+    match UnixControlListener::bind_with_heartbeat_pty_sessions_and_stage_hub(
         socket_path,
         policy,
         ui_heartbeat,
-        pty_pids,
+        pty_sessions,
         stage_hub,
         move |command| {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);

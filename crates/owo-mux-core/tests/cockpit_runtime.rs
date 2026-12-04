@@ -2756,3 +2756,106 @@ fn force_refresh_all_session_tracking_updates_focused_and_unfocused_sessions_imm
 
     Ok(())
 }
+
+#[test]
+fn adopted_pty_session_prioritizes_explicit_status_over_pty_heuristics_and_auto_releases_dead_pid()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let pty_session = runtime.spawn_local_session("Local Shell".into(), None)?;
+    let live_adopted = runtime.spawn_local_session("Secondary Shell".into(), None)?;
+    let pure_external = runtime.register_external_app_session(
+        "Standalone Tool".into(),
+        owo_mux_core::ExternalAppTarget::new(
+            Some("com.example.standalone".into()),
+            None,
+            Some(8800),
+            None,
+        )?,
+        None,
+    )?;
+
+    runtime.adopt_external_app_session(
+        pty_session,
+        "Docked Viewer".into(),
+        owo_mux_core::ExternalAppTarget::new(
+            Some("com.example.viewer".into()),
+            Some("Docked Viewer".into()),
+            Some(7700),
+            None,
+        )?,
+        None,
+    )?;
+    runtime.adopt_external_app_session(
+        live_adopted,
+        "Secondary Viewer".into(),
+        owo_mux_core::ExternalAppTarget::new(None, Some("Secondary".into()), Some(7701), None)?,
+        None,
+    )?;
+    runtime.focus_session(live_adopted)?;
+
+    runtime.set_session_status_with_subtitle(
+        pty_session,
+        SessionStatus::NeedsAttention,
+        Some("Approval required"),
+    )?;
+    assert_eq!(
+        runtime.controller().session(pty_session).map(|s| (s.status, s.unread_attention)),
+        Some((SessionStatus::NeedsAttention, true))
+    );
+
+    runtime.session_backend_mut().push_output(
+        pty_session,
+        b"\x1b]0;Clobber Title\x07\x1b]7501;state=working\x07stdout noise\r\n".to_vec(),
+    )?;
+    runtime.pump_events_at(1_000)?;
+    runtime.pump_events_at(20_000)?;
+
+    let still_attention = runtime
+        .controller()
+        .session(pty_session)
+        .ok_or(CoreError::UnknownSession(pty_session))?;
+    assert_eq!(still_attention.status, SessionStatus::NeedsAttention);
+    assert_eq!(still_attention.title, "Docked Viewer");
+
+    runtime.set_session_status_with_subtitle(
+        pty_session,
+        SessionStatus::Error,
+        Some("Render error"),
+    )?;
+    runtime.session_backend_mut().push_output(
+        pty_session,
+        b"\x1b]7501;state=working\x07more output\r\n".to_vec(),
+    )?;
+    runtime.pump_events_at(25_000)?;
+    assert_eq!(
+        runtime.controller().session(pty_session).map(|s| s.status),
+        Some(SessionStatus::Error)
+    );
+
+    let released_ids = runtime.release_dead_adopted_external_apps(|pid| pid == 7701);
+    assert_eq!(released_ids, vec![pty_session]);
+
+    let restored = runtime
+        .controller()
+        .session(pty_session)
+        .ok_or(CoreError::UnknownSession(pty_session))?;
+    assert!(!restored.is_external_app());
+    assert_eq!(restored.title, "Local Shell");
+    assert_eq!(restored.status, SessionStatus::Running);
+
+    let still_live = runtime
+        .controller()
+        .session(live_adopted)
+        .ok_or(CoreError::UnknownSession(live_adopted))?;
+    assert!(still_live.is_adopted_external_app());
+    assert_eq!(still_live.title, "Secondary Viewer");
+
+    let standalone = runtime
+        .controller()
+        .session(pure_external)
+        .ok_or(CoreError::UnknownSession(pure_external))?;
+    assert!(standalone.is_external_app());
+    assert!(!standalone.is_adopted_external_app());
+
+    Ok(())
+}

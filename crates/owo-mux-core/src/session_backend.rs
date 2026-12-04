@@ -8,6 +8,9 @@ use crate::terminal::TerminalSize;
 /// Minimum column or row count required before shrinking by 1 cell during a `SIGWINCH` hard-redraw bounce (`PROG-051`).
 const MIN_REDRAW_BOUNCE_DIMENSION: u16 = 3;
 
+/// Environment variable injected into every local terminal Session exposing its decimal `SessionId`.
+pub const OWO_MUX_SESSION_ID_ENV: &str = "OWO_MUX_SESSION_ID";
+
 /// Computes the temporary 1-cell shrink target used to force a `SIGWINCH` full-screen repaint before restoring `size`.
 ///
 /// Prefers shrinking width (`cols - 1`) when `cols >= 3`, falls back to shrinking height (`rows - 1`)

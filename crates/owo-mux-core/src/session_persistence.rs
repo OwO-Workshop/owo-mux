@@ -693,7 +693,7 @@ where
     let valid_folder_ids: HashSet<&str> = folders.iter().map(|folder| folder.id.as_str()).collect();
 
     for (live_index, session) in controller.sessions().iter().enumerate() {
-        if session.is_external_app() {
+        if session.is_external_app() && !session.is_adopted_external_app() {
             continue;
         }
         let is_active = active_id == Some(session.id);
@@ -732,7 +732,10 @@ where
             sort_key,
             PersistedSession {
                 host_id: session.host_id.clone(),
-                title: session.title.clone(),
+                title: session
+                    .adopted_prior_title
+                    .clone()
+                    .unwrap_or_else(|| session.title.clone()),
                 working_directory: session.working_directory.clone(),
                 linked_ticket_id: session.linked_ticket_id.clone(),
                 buddy_species,

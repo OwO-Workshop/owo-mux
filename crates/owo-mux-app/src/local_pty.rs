@@ -7,13 +7,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_mux_core::{
-    AgentRegistry, CoreError, DEFAULT_FALLBACK_LOGIN_SHELL, INTERACTIVE_SHELL_COMMANDS,
-    SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness,
-    SessionSpawnConfig, TerminalSize, compute_redraw_bounce_size, is_idle_shell_command,
+    ActivePtyPidSnapshot, AgentRegistry, CoreError, DEFAULT_FALLBACK_LOGIN_SHELL,
+    INTERACTIVE_SHELL_COMMANDS, OWO_MUX_SESSION_ID_ENV, SessionBackend, SessionId,
+    SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
+    TerminalSize, compute_redraw_bounce_size, is_idle_shell_command,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::control_socket::PtyPidProvider;
+use crate::control_socket::{PtyPidProvider, PtySessionPidProvider};
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos, sync_thread_qos_for_active};
 use crate::wakeup::WakeupSignal;
 
@@ -225,6 +226,26 @@ impl LocalPtySessionBackend {
         })
     }
 
+    /// Returns a lock-light snapshot callback yielding active local PTY root PIDs and their owning
+    /// `SessionId` mappings for `control.sock` fail-closed peer-session ownership enforcement.
+    pub fn active_pty_sessions_provider(&self) -> PtySessionPidProvider {
+        let probe_state = Arc::clone(&self.probe_state);
+        Arc::new(move || {
+            let (lock, _) = &*probe_state;
+            let guard = lock.lock().ok()?;
+            let mut snapshot = ActivePtyPidSnapshot::default();
+            for target in &guard.targets {
+                if let Some(pid) = target.shell_pid
+                    && pid > 0
+                {
+                    snapshot.root_pids.insert(pid);
+                    snapshot.session_by_root_pid.insert(pid, target.session_id);
+                }
+            }
+            Some(snapshot)
+        })
+    }
+
     /// Lazily starts the background `QOS_CLASS_UTILITY` probe thread once at least one Session exists.
     fn ensure_probe_thread_started(&mut self) {
         if self.probe_thread.is_some() {
@@ -372,6 +393,7 @@ impl SessionBackend for LocalPtySessionBackend {
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", DEFAULT_COLORTERM);
         command.env("TERM_PROGRAM", DEFAULT_TERM_PROGRAM);
+        command.env(OWO_MUX_SESSION_ID_ENV, config.session_id.raw().to_string());
 
         let mut child = pty_pair
             .slave

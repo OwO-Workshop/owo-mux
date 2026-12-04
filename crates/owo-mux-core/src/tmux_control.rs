@@ -718,6 +718,17 @@ pub fn encode_new_window(
     program: Option<&str>,
     args: &[String],
 ) -> Result<String, TmuxProtocolError> {
+    encode_new_window_with_env(title, working_directory, program, args, &[])
+}
+
+/// Encodes `new-window -P -F ...` with optional per-window `-e KEY=VALUE` environment bindings (`tmux >= 3.0`).
+pub fn encode_new_window_with_env(
+    title: Option<&str>,
+    working_directory: Option<&str>,
+    program: Option<&str>,
+    args: &[String],
+    env_vars: &[(&str, &str)],
+) -> Result<String, TmuxProtocolError> {
     let mut command = format!("new-window -P -F \"{TMUX_PANE_FORMAT_STRING}\"");
 
     if let Some(window_title) = title {
@@ -736,6 +747,24 @@ pub fn encode_new_window(
             command.push_str(" -c ");
             command.push_str(&encode_tmux_working_directory(trimmed));
         }
+    }
+
+    for &(key, value) in env_vars {
+        let valid_key = !key.is_empty()
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && !key.as_bytes()[0].is_ascii_digit();
+        if !valid_key {
+            return Err(TmuxProtocolError::InvalidCommandArgument {
+                argument: key.to_string(),
+                reason: "environment variable name must be a valid POSIX identifier".into(),
+            });
+        }
+        validate_no_control_or_tab_chars(value)?;
+        command.push_str(" -e ");
+        let binding = format!("{key}={value}");
+        command.push_str(&quote_tmux_arg(&binding));
     }
 
     if let Some(executable) = program {

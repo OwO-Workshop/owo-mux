@@ -7,7 +7,7 @@ use crate::artifact_discovery::{
     ArtifactStreamScanner, DiscoveredArtifact, DiscoveryContext, RawArtifactCandidate,
     SessionArtifacts, parse_osc8_artifact_candidate, scan_snapshot_wrapped_artifacts,
 };
-use crate::controller::CockpitController;
+use crate::controller::{CockpitController, ExternalAppReleaseOutcome};
 use crate::domain::{
     ExternalAppTarget, Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionStatus,
     SessionTelemetry, Ticket, TicketId,
@@ -438,6 +438,84 @@ where
         let host_id = self.local_host_id.clone();
         self.controller
             .register_external_app_session(&host_id, title, target, folder)
+    }
+
+    /// Adopts an existing Session in-place as a docked External App Session, preserving its Sidebar
+    /// position, Buddy, and folder (unless `folder` is explicitly provided), focusing it cleanly,
+    /// and reconciling DECSET 1004 focus state.
+    pub fn adopt_external_app_session(
+        &mut self,
+        target_id: SessionId,
+        title: String,
+        target: ExternalAppTarget,
+        folder: Option<&str>,
+    ) -> Result<SessionId, CoreError> {
+        let adopted_id =
+            self.controller
+                .adopt_external_app_session(target_id, title, target, folder)?;
+        self.cancel_pending_prompt_edits();
+        self.reconcile_all_focus_deferred();
+        Ok(adopted_id)
+    }
+
+    /// Detaches an external app from an adopted PTY Session (restoring its saved title and PTY
+    /// rendering), closes a pure non-PTY external app Session cleanly, or returns an idempotent
+    /// no-op for an unadopted PTY Session.
+    pub fn release_external_app_session(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<ExternalAppReleaseOutcome, CoreError> {
+        let session = self
+            .controller
+            .session(session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        let is_pure_external = session.is_external_app()
+            && !session.is_adopted_external_app()
+            && !self.terminals.contains_key(&session_id);
+        if is_pure_external {
+            self.close_session(session_id)?;
+            return Ok(ExternalAppReleaseOutcome {
+                session_id,
+                released: true,
+                closed: true,
+            });
+        }
+        let outcome = self.controller.release_external_app_session(session_id)?;
+        if outcome.released {
+            self.cancel_pending_prompt_edits();
+            self.reconcile_all_focus_deferred();
+        }
+        Ok(outcome)
+    }
+
+    /// Automatically releases any adopted PTY Sessions whose tracked external app `pid` is no
+    /// longer alive according to `is_pid_alive`, returning the released `SessionId`s.
+    ///
+    /// Pure non-PTY external app Sessions are left untouched so users do not miss crash/error
+    /// status on standalone external app rows.
+    pub fn release_dead_adopted_external_apps<F>(&mut self, mut is_pid_alive: F) -> Vec<SessionId>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let dead_ids: Vec<SessionId> = self
+            .controller
+            .sessions()
+            .iter()
+            .filter(|session| session.is_adopted_external_app())
+            .filter_map(|session| {
+                let pid = session.external_app.as_ref()?.pid?;
+                (!is_pid_alive(pid)).then_some(session.id)
+            })
+            .collect();
+        let mut released = Vec::new();
+        for session_id in dead_ids {
+            if let Ok(outcome) = self.release_external_app_session(session_id)
+                && outcome.released
+            {
+                released.push(session_id);
+            }
+        }
+        released
     }
 
     /// Explicitly sets a Session's live status and optional custom Sidebar subtitle, updating
@@ -1844,17 +1922,23 @@ where
     }
 
     /// Updates `session_id`'s status and unread-attention badge in `CockpitController`, returning `true` if either changed.
+    ///
+    /// Skips Sessions currently owned by an external app (`external_app.is_some()`) so PTY silence,
+    /// OSC attention, and agent-detector heuristics never overwrite explicit `set-status` states.
     fn sync_session_status(
         &mut self,
         session_id: SessionId,
         new_status: SessionStatus,
     ) -> Result<bool, CoreError> {
+        let Some(session) = self.controller.session(session_id) else {
+            return Ok(false);
+        };
+        if session.is_external_app() {
+            return Ok(false);
+        }
         let effective_focus = self.is_session_effectively_focused(session_id);
         let expected_unread = new_status == SessionStatus::NeedsAttention && !effective_focus;
-        let current = self
-            .controller
-            .session(session_id)
-            .map(|session| (session.status, session.unread_attention));
+        let current = Some((session.status, session.unread_attention));
         if current == Some((new_status, expected_unread)) {
             return Ok(false);
         }
@@ -1863,7 +1947,7 @@ where
             new_status,
             effective_focus,
         ))?;
-        Ok(current.is_some())
+        Ok(true)
     }
 
     /// Reconciles focus state for `session_id` in its detector and sends DECSET 1004 focus-in/out sequences when enabled.
@@ -2303,6 +2387,9 @@ where
         let Some(session) = self.controller.session(session_id) else {
             return Ok(false);
         };
+        if session.is_external_app() {
+            return Ok(false);
+        }
         if filter_bare_hostname {
             let host = self
                 .controller

@@ -443,14 +443,21 @@ pub struct Session {
     pub agent_profile: Option<String>,
     /// Optional Sidebar folder identifier grouping this Session (`None` means root level).
     pub folder_id: Option<String>,
-    /// Optional external desktop app target tracked without a PTY/tmux backend.
+    /// Optional external desktop app target tracked without a PTY/tmux backend or adopted over an existing PTY.
     pub external_app: Option<ExternalAppTarget>,
+    /// Original terminal title saved when an existing PTY Session is adopted in-place by an external app.
+    pub adopted_prior_title: Option<String>,
 }
 
 impl Session {
-    /// Returns `true` when this Session tracks an external local desktop application instead of a PTY.
+    /// Returns `true` when this Session tracks an external local desktop application (standalone or adopted).
     pub const fn is_external_app(&self) -> bool {
         self.external_app.is_some()
+    }
+
+    /// Returns `true` when this Session is an existing PTY Session adopted in-place by an external desktop app.
+    pub const fn is_adopted_external_app(&self) -> bool {
+        self.external_app.is_some() && self.adopted_prior_title.is_some()
     }
 }
 

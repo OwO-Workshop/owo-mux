@@ -448,6 +448,19 @@ fn encoders_produce_valid_tmux_control_commands_and_reject_unsafe_ids()
     assert!(new_win.contains("-c '/workspace'"));
     assert!(new_win.ends_with(" -- '/bin/zsh' '-l'\n"));
 
+    let new_win_env = owo_mux_core::encode_new_window_with_env(
+        Some("local"),
+        Some("/workspace"),
+        None,
+        &[],
+        &[(owo_mux_core::OWO_MUX_SESSION_ID_ENV, "7")],
+    )?;
+    assert!(new_win_env.contains("-e 'OWO_MUX_SESSION_ID=7'"));
+    assert!(
+        owo_mux_core::encode_new_window_with_env(None, None, None, &[], &[("BAD=KEY", "1")])
+            .is_err()
+    );
+
     let single_prog = encode_new_window(None, None, Some("/my path/agent"), &[])?;
     assert!(single_prog.contains(" -- 'exec '\\''/my path/agent'\\'''\n"));
 
