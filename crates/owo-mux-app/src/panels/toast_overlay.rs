@@ -155,7 +155,8 @@ pub(crate) fn render_toast_overlay(
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(colors.text_primary))
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .child(title_text),
                             ),
                     )

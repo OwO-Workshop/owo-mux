@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -430,6 +430,72 @@ impl SessionTrackerItem {
         match self {
             Self::UnattachedPane(pane) => pane.working_directory.as_deref(),
             Self::PreviousSession(entry) => entry.working_directory.as_deref(),
+        }
+    }
+}
+
+/// Concrete cockpit action resolved when activating a Session Tracker or history row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTrackerAction {
+    /// Focuses an already-open live Session in the Sidebar without spawning or re-attaching a duplicate.
+    FocusLiveSession(SessionId),
+    /// Re-attaches an unattached live `tmux` pane into the Sidebar without spawning a new shell.
+    AttachUnattachedPane {
+        /// Live unattached `tmux` pane to adopt.
+        pane: UnattachedPaneItem,
+        /// Optional closed history metadata to restore alongside adoption.
+        restored_metadata: Option<SessionHistoryEntry>,
+    },
+    /// Spawns a fresh Session from a closed history entry when no live pane exists.
+    ReopenClosedSession(SessionHistoryEntry),
+}
+
+/// Returns the already-open live `SessionId` matching `item` by `(host_id, tmux_pane_id)`, if any (`RULE-027`).
+pub fn tracker_item_live_session_id(
+    item: &SessionTrackerItem,
+    live_sessions_by_pane: &HashMap<(HostId, String), SessionId>,
+) -> Option<SessionId> {
+    match item {
+        SessionTrackerItem::UnattachedPane(pane) => live_sessions_by_pane
+            .get(&(pane.host_id.clone(), pane.tmux_pane_id.clone()))
+            .copied(),
+        SessionTrackerItem::PreviousSession(entry) => entry.tmux_pane_id.as_ref().and_then(
+            |pane_id| {
+                live_sessions_by_pane
+                    .get(&(entry.host_id.clone(), pane_id.clone()))
+                    .copied()
+            },
+        ),
+    }
+}
+
+/// Resolves whether activating `item` focuses an already-open live Session, re-attaches a live unattached pane,
+/// or reopens a closed Session (`RULE-027`).
+pub fn resolve_session_tracker_action(
+    item: &SessionTrackerItem,
+    live_sessions_by_pane: &HashMap<(HostId, String), SessionId>,
+    unattached_panes: &[UnattachedPaneItem],
+) -> SessionTrackerAction {
+    if let Some(existing_id) = tracker_item_live_session_id(item, live_sessions_by_pane) {
+        return SessionTrackerAction::FocusLiveSession(existing_id);
+    }
+    match item {
+        SessionTrackerItem::UnattachedPane(pane) => SessionTrackerAction::AttachUnattachedPane {
+            pane: pane.clone(),
+            restored_metadata: None,
+        },
+        SessionTrackerItem::PreviousSession(entry) => {
+            if let Some(pane_id) = entry.tmux_pane_id.as_deref()
+                && let Some(live_pane) = unattached_panes
+                    .iter()
+                    .find(|pane| pane.host_id == entry.host_id && pane.tmux_pane_id == pane_id)
+            {
+                return SessionTrackerAction::AttachUnattachedPane {
+                    pane: live_pane.clone(),
+                    restored_metadata: Some(entry.clone()),
+                };
+            }
+            SessionTrackerAction::ReopenClosedSession(entry.clone())
         }
     }
 }

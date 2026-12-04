@@ -1,11 +1,13 @@
+use std::collections::HashMap;
+
 use gpui::{
     AnyElement, Context, FontWeight, MouseButton, ScrollHandle, SharedString, div, prelude::*, px,
     rgb, rgba,
 };
 use owo_mux_core::{
-    PaletteInputState, RankedSessionTrackerItem, SessionHistoryEntry, SessionTrackerItem,
-    SessionTrackerSection, ThemeColors, UnattachedPaneItem, format_relative_closed_age,
-    rank_session_tracker_items,
+    HostId, PaletteInputState, RankedSessionTrackerItem, SessionHistoryEntry, SessionId,
+    SessionTrackerItem, SessionTrackerSection, ThemeColors, UnattachedPaneItem,
+    format_relative_closed_age, rank_session_tracker_items, tracker_item_live_session_id,
 };
 
 use crate::cockpit_shell::CockpitShell;
@@ -15,6 +17,20 @@ use crate::panels::command_palette::{
 };
 use crate::panels::simple_tooltip_builder;
 use crate::theme;
+
+/// Returns the trailing action badge label (`"Focus"`, `"Attach"`, or `"Reopen"`) for a Session Tracker row.
+pub(crate) const fn tracker_row_action_label(
+    item: &SessionTrackerItem,
+    is_live: bool,
+) -> &'static str {
+    if is_live {
+        return "Focus";
+    }
+    match item {
+        SessionTrackerItem::UnattachedPane(_) => "Attach",
+        SessionTrackerItem::PreviousSession(_) => "Reopen",
+    }
+}
 
 /// Live UI state for the open `Cmd+Shift+S` Session Tracker & History modal.
 pub(crate) struct SessionTrackerState {
@@ -26,6 +42,8 @@ pub(crate) struct SessionTrackerState {
     unattached_panes: Vec<UnattachedPaneItem>,
     /// Snapshot of closed Sessions loaded from `session-history.json` shown in the second section.
     history_entries: Vec<SessionHistoryEntry>,
+    /// Map of currently open live Sessions keyed by `(host_id, tmux_pane_id)` so live rows display `"Focus"`.
+    live_sessions_by_pane: HashMap<(HostId, String), SessionId>,
     /// Filtered and section-ordered rows matching `input.query()`.
     ranked_items: Vec<RankedSessionTrackerItem>,
     /// Wall-clock UNIX epoch timestamp in milliseconds captured when opened or refreshed for relative ages.
@@ -34,9 +52,26 @@ pub(crate) struct SessionTrackerState {
 
 impl SessionTrackerState {
     /// Creates an open Session Tracker modal preloaded with pure `unattached_panes` and `history_entries` slices.
+    #[cfg(test)]
     pub(crate) fn new(
         unattached_panes: &[UnattachedPaneItem],
         history_entries: &[SessionHistoryEntry],
+        opened_at_epoch_ms: u64,
+    ) -> Self {
+        Self::new_with_live_sessions(
+            unattached_panes,
+            history_entries,
+            HashMap::new(),
+            opened_at_epoch_ms,
+        )
+    }
+
+    /// Creates an open Session Tracker modal preloaded with `unattached_panes`, `history_entries`,
+    /// and `live_sessions_by_pane` so rows matching an already-open live Session display `"Focus"`.
+    pub(crate) fn new_with_live_sessions(
+        unattached_panes: &[UnattachedPaneItem],
+        history_entries: &[SessionHistoryEntry],
+        live_sessions_by_pane: HashMap<(HostId, String), SessionId>,
         opened_at_epoch_ms: u64,
     ) -> Self {
         let mut state = Self {
@@ -44,11 +79,17 @@ impl SessionTrackerState {
             scroll_handle: ScrollHandle::new(),
             unattached_panes: unattached_panes.to_vec(),
             history_entries: history_entries.to_vec(),
+            live_sessions_by_pane,
             ranked_items: Vec::new(),
             opened_at_epoch_ms,
         };
         state.refresh_ranking();
         state
+    }
+
+    /// Returns the already-open live `SessionId` matching `item` in this tracker snapshot, if any.
+    pub(crate) fn live_session_id_for_item(&self, item: &SessionTrackerItem) -> Option<SessionId> {
+        tracker_item_live_session_id(item, &self.live_sessions_by_pane)
     }
 
     /// Returns the currently ranked rows in display order (`UnattachedLivePanes` followed by `PreviousSessions`).
@@ -77,14 +118,32 @@ impl SessionTrackerState {
     }
 
     /// Replaces the backing unattached-pane and history snapshots without losing the typed search query.
+    #[cfg(test)]
     pub(crate) fn replace_data(
         &mut self,
         unattached_panes: &[UnattachedPaneItem],
         history_entries: &[SessionHistoryEntry],
         now_epoch_ms: u64,
     ) {
+        self.replace_data_with_live_sessions(
+            unattached_panes,
+            history_entries,
+            HashMap::new(),
+            now_epoch_ms,
+        );
+    }
+
+    /// Replaces the backing unattached-pane, history, and live-session snapshots without losing the search query.
+    pub(crate) fn replace_data_with_live_sessions(
+        &mut self,
+        unattached_panes: &[UnattachedPaneItem],
+        history_entries: &[SessionHistoryEntry],
+        live_sessions_by_pane: HashMap<(HostId, String), SessionId>,
+        now_epoch_ms: u64,
+    ) {
         self.unattached_panes = unattached_panes.to_vec();
         self.history_entries = history_entries.to_vec();
+        self.live_sessions_by_pane = live_sessions_by_pane;
         self.opened_at_epoch_ms = now_epoch_ms;
         self.refresh_ranking();
     }
@@ -139,10 +198,22 @@ pub(crate) fn results_list_scroll_target_index(
 }
 
 /// Returns the contextual keyboard action hint copy for the currently selected Session Tracker row.
+#[cfg(test)]
 pub(crate) fn footer_action_hint(selected: Option<&RankedSessionTrackerItem>) -> &'static str {
+    footer_action_hint_for_live(selected, false)
+}
+
+/// Returns the contextual keyboard action hint copy accounting for whether `selected` matches an already-open live Session.
+pub(crate) fn footer_action_hint_for_live(
+    selected: Option<&RankedSessionTrackerItem>,
+    is_live: bool,
+) -> &'static str {
     let Some(entry) = selected else {
         return "↑↓ / ^N^P Navigate   ⌘⇧S / Esc Close";
     };
+    if is_live {
+        return "↵ Focus Live Session   ↑↓ / ^N^P Navigate   ⌘⇧S / Esc Close";
+    }
     match &entry.item {
         SessionTrackerItem::UnattachedPane(_) => {
             "↵ Attach Live Pane   ↑↓ / ^N^P Navigate   ⌘⇧S / Esc Close"
@@ -196,11 +267,41 @@ fn render_section_header(
         )
 }
 
+/// Renders the green-dot `"Live"` status badge shared by live unattached panes and already-open live history matches (`RULE-027`).
+fn render_live_leading_badge(colors: ThemeColors) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(rgb(colors.bg_surface))
+        .border_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .size(px(PALETTE_STATUS_DOT_PX))
+                .rounded_full()
+                .bg(rgb(colors.status_running)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.status_running))
+                .child("Live"),
+        )
+        .into_any_element()
+}
+
 /// Renders one interactive Session Tracker row sharing layout, selection styling, click execution, and highlighted text (`RULE-027`).
 fn render_tracker_row(
     idx: usize,
     ranked: &RankedSessionTrackerItem,
     is_selected: bool,
+    is_live: bool,
     opened_at_epoch_ms: u64,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
@@ -217,34 +318,11 @@ fn render_tracker_row(
             colors.border_accent,
         )
     });
+    let action_label = tracker_row_action_label(&ranked.item, is_live);
 
     let (leading_badge, trailing_controls): (AnyElement, AnyElement) = match &ranked.item {
         SessionTrackerItem::UnattachedPane(pane) => {
-            let badge = div()
-                .flex_shrink_0()
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .size(px(PALETTE_STATUS_DOT_PX))
-                        .rounded_full()
-                        .bg(rgb(colors.status_running)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.status_running))
-                        .child("Live"),
-                )
-                .into_any_element();
+            let badge = render_live_leading_badge(colors);
 
             let trailing = div()
                 .flex_shrink_0()
@@ -267,7 +345,7 @@ fn render_tracker_row(
                         .border_color(rgb(colors.border_subtle))
                         .text_xs()
                         .text_color(rgb(colors.status_running))
-                        .child("Attach"),
+                        .child(action_label),
                 )
                 .into_any_element();
 
@@ -277,19 +355,23 @@ fn render_tracker_row(
             let age_label = format_relative_closed_age(entry.closed_at_ms, opened_at_epoch_ms);
             let entry_for_delete = entry.clone();
 
-            let badge = div()
-                .flex_shrink_0()
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.context_warn))
-                .child(history_row_badge_label(entry))
-                .into_any_element();
+            let badge = if is_live {
+                render_live_leading_badge(colors)
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.context_warn))
+                    .child(history_row_badge_label(entry))
+                    .into_any_element()
+            };
 
             let trailing = div()
                 .flex_shrink_0()
@@ -301,6 +383,22 @@ fn render_tracker_row(
                         .text_xs()
                         .text_color(rgb(colors.text_muted))
                         .child(age_label),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .text_xs()
+                        .text_color(rgb(if is_live {
+                            colors.status_running
+                        } else {
+                            colors.text_secondary
+                        }))
+                        .child(action_label),
                 )
                 .child(
                     div()
@@ -385,7 +483,8 @@ fn render_tracker_row(
                         .child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_sm()
                                 .font_weight(if is_selected {
                                     FontWeight::MEDIUM
@@ -399,7 +498,8 @@ fn render_tracker_row(
                             el.child(
                                 div()
                                     .min_w_0()
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .text_color(rgb(colors.text_muted))
                                     .child(sub),
@@ -425,7 +525,10 @@ pub(crate) fn render_session_tracker(
     let query_is_empty = query_text.is_empty();
     let selected_all = state.input.is_all_selected();
     let selected_idx = state.input.selected_index();
-    let hint_text = footer_action_hint(state.selected_item());
+    let selected_item = state.selected_item();
+    let selected_is_live = selected_item
+        .is_some_and(|entry| state.live_session_id_for_item(&entry.item).is_some());
+    let hint_text = footer_action_hint_for_live(selected_item, selected_is_live);
     let counts_text = format_tracker_counts(state.unattached_count(), state.history_count());
     let has_history = state.has_history();
 
@@ -482,10 +585,12 @@ pub(crate) fn render_session_tracker(
                 ));
                 rendered_section = Some(section);
             }
+            let row_is_live = state.live_session_id_for_item(&ranked.item).is_some();
             results_list = results_list.child(render_tracker_row(
                 idx,
                 ranked,
                 idx == selected_idx,
+                row_is_live,
                 state.opened_at_epoch_ms,
                 colors,
                 cx,
@@ -561,7 +666,8 @@ pub(crate) fn render_session_tracker(
                         .child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_sm()
                                 .when(selected_all, |el| {
                                     el.px_0p5().rounded_sm().bg(rgb(colors.accent_primary))
@@ -663,7 +769,8 @@ pub(crate) fn render_session_tracker(
                 .child(
                     div()
                         .min_w_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_xs()
                         .text_color(rgb(colors.text_muted))
                         .child(hint_text),
@@ -708,12 +815,14 @@ pub(crate) fn render_session_tracker(
 mod tests {
     use owo_mux_core::{
         BuddyIconId, BuddySpecies, HostId, KeyModifiers, PaletteKeyAction, SessionHistoryEntry,
-        SessionTrackerItem, StandardBuddy, UnattachedPaneItem,
+        SessionTrackerAction, SessionTrackerItem, StandardBuddy, UnattachedPaneItem,
+        resolve_session_tracker_action,
     };
 
     use super::{
-        SessionTrackerState, footer_action_hint, format_tracker_counts, history_row_badge_label,
-        results_list_scroll_target_index,
+        SessionTrackerState, footer_action_hint, footer_action_hint_for_live,
+        format_tracker_counts, history_row_badge_label, results_list_scroll_target_index,
+        tracker_row_action_label,
     };
 
     fn sample_pane(title: &str, pane_id: &str) -> UnattachedPaneItem {
@@ -846,5 +955,151 @@ mod tests {
         assert_eq!(format_tracker_counts(1, 0), "1 live");
         assert_eq!(format_tracker_counts(0, 0), "Empty");
         assert_eq!(format_tracker_counts(2, 5), "2 live · 5 saved");
+    }
+
+    #[test]
+    fn session_tracker_routes_live_sessions_to_focus_instead_of_reopen_or_duplicate_attach() {
+        use std::collections::HashMap;
+        use owo_mux_core::SessionId;
+
+        let local_host = HostId::new("local");
+        let remote_host = HostId::new("devbox");
+
+        let already_live_unattached_pane = sample_pane("live-build", "%3");
+        let genuinely_unattached_pane = sample_pane("detached-worker", "%9");
+
+        let mut live_remote_history = sample_history("Renamed remote session", "devbox", 5_000);
+        live_remote_history.tmux_pane_id = Some("%3".into());
+        live_remote_history.working_directory = Some("/different/dir".into());
+
+        let mut live_local_history = sample_history("Local tmux session", "local", 4_000);
+        live_local_history.tmux_pane_id = Some("%1".into());
+
+        let mut unattached_matching_history = sample_history("Saved worker", "devbox", 3_000);
+        unattached_matching_history.tmux_pane_id = Some("%9".into());
+
+        let closed_history = sample_history("Closed session", "local", 2_000);
+
+        let live_sessions = HashMap::from([
+            ((remote_host.clone(), "%3".to_string()), SessionId::new(42)),
+            ((local_host.clone(), "%1".to_string()), SessionId::new(7)),
+        ]);
+        let unattached = vec![genuinely_unattached_pane.clone()];
+
+        assert_eq!(
+            resolve_session_tracker_action(
+                &SessionTrackerItem::UnattachedPane(already_live_unattached_pane.clone()),
+                &live_sessions,
+                &unattached,
+            ),
+            SessionTrackerAction::FocusLiveSession(SessionId::new(42))
+        );
+        assert_eq!(
+            resolve_session_tracker_action(
+                &SessionTrackerItem::UnattachedPane(genuinely_unattached_pane.clone()),
+                &live_sessions,
+                &unattached,
+            ),
+            SessionTrackerAction::AttachUnattachedPane {
+                pane: genuinely_unattached_pane.clone(),
+                restored_metadata: None,
+            }
+        );
+        assert_eq!(
+            resolve_session_tracker_action(
+                &SessionTrackerItem::PreviousSession(live_remote_history.clone()),
+                &live_sessions,
+                &unattached,
+            ),
+            SessionTrackerAction::FocusLiveSession(SessionId::new(42))
+        );
+        assert_eq!(
+            resolve_session_tracker_action(
+                &SessionTrackerItem::PreviousSession(live_local_history.clone()),
+                &live_sessions,
+                &unattached,
+            ),
+            SessionTrackerAction::FocusLiveSession(SessionId::new(7))
+        );
+        assert_eq!(
+            resolve_session_tracker_action(
+                &SessionTrackerItem::PreviousSession(unattached_matching_history.clone()),
+                &live_sessions,
+                &unattached,
+            ),
+            SessionTrackerAction::AttachUnattachedPane {
+                pane: genuinely_unattached_pane.clone(),
+                restored_metadata: Some(unattached_matching_history.clone()),
+            }
+        );
+        assert_eq!(
+            resolve_session_tracker_action(
+                &SessionTrackerItem::PreviousSession(closed_history.clone()),
+                &live_sessions,
+                &unattached,
+            ),
+            SessionTrackerAction::ReopenClosedSession(closed_history.clone())
+        );
+
+        assert_eq!(
+            tracker_row_action_label(
+                &SessionTrackerItem::UnattachedPane(already_live_unattached_pane),
+                true,
+            ),
+            "Focus"
+        );
+        assert_eq!(
+            tracker_row_action_label(
+                &SessionTrackerItem::UnattachedPane(genuinely_unattached_pane.clone()),
+                false,
+            ),
+            "Attach"
+        );
+        assert_eq!(
+            tracker_row_action_label(
+                &SessionTrackerItem::PreviousSession(live_remote_history.clone()),
+                true,
+            ),
+            "Focus"
+        );
+        assert_eq!(
+            tracker_row_action_label(
+                &SessionTrackerItem::PreviousSession(closed_history.clone()),
+                false,
+            ),
+            "Reopen"
+        );
+
+        let state = SessionTrackerState::new_with_live_sessions(
+            &[genuinely_unattached_pane],
+            &[live_remote_history, closed_history],
+            live_sessions,
+            10_000,
+        );
+        assert_eq!(state.ranked_items().len(), 3);
+        assert_eq!(
+            state.live_session_id_for_item(&state.ranked_items()[0].item),
+            None
+        );
+        assert_eq!(
+            state.live_session_id_for_item(&state.ranked_items()[1].item),
+            Some(SessionId::new(42))
+        );
+        assert_eq!(
+            state.live_session_id_for_item(&state.ranked_items()[2].item),
+            None
+        );
+        assert!(
+            footer_action_hint_for_live(Some(&state.ranked_items()[1]), true)
+                .contains("Focus Live Session")
+        );
+        assert!(
+            footer_action_hint_for_live(Some(&state.ranked_items()[0]), false)
+                .contains("Attach Live Pane")
+        );
+        assert!(
+            footer_action_hint_for_live(Some(&state.ranked_items()[2]), false)
+                .contains("Reopen Session")
+        );
     }
 }

@@ -6,8 +6,8 @@ use owo_mux_core::{
     MAX_ARTIFACTS_PER_SESSION, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, MAX_OSC8_HYPERLINK_BYTES,
     MAX_SAFE_ARTIFACT_FILENAME_CHARS, OscSignalScanner, RawArtifactCandidate, SILENCE_DEBOUNCE_MS,
     SimControlServer, SimSessionBackend, SimTerminalBackend, TELEMETRY_POLL_INTERVAL_MS,
-    TerminalEvent, TerminalSize, line_may_contain_artifact, resolve_relative_artifact_path,
-    safe_artifact_filename,
+    TerminalEvent, TerminalSize, is_degenerate_artifact_title, line_may_contain_artifact,
+    resolve_relative_artifact_path, safe_artifact_filename,
 };
 
 type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
@@ -1180,4 +1180,63 @@ fn stream_scanner_neon_fast_paths_preserve_exact_parity_across_chunk_splits_and_
             String::from_utf8_lossy(line)
         );
     }
+}
+
+#[test]
+fn degenerate_dot_only_and_blank_artifact_titles_fall_back_to_filename_or_are_rejected()
+-> Result<(), CoreError> {
+    assert!(is_degenerate_artifact_title(""));
+    assert!(is_degenerate_artifact_title("   \t  "));
+    assert!(is_degenerate_artifact_title("."));
+    assert!(is_degenerate_artifact_title("..."));
+    assert!(is_degenerate_artifact_title("......"));
+    assert!(is_degenerate_artifact_title("\u{2026}"));
+    assert!(is_degenerate_artifact_title("\u{2026}\u{2026}"));
+    assert!(is_degenerate_artifact_title("\u{00B7}"));
+    assert!(is_degenerate_artifact_title("... \u{00B7} \u{2026}"));
+
+    assert!(!is_degenerate_artifact_title("report"));
+    assert!(!is_degenerate_artifact_title("v1.2"));
+    assert!(!is_degenerate_artifact_title("....html"));
+
+    let mut runtime = build_sim_runtime(100, 24)?;
+    let session = runtime.spawn_local_session("degenerate-test".into(), None)?;
+    runtime.focus_session(session)?;
+    runtime.session_backend_mut().push_output(
+        session,
+        concat!(
+            "\u{1F4C4} Artifact - ...\r\n",
+            "   open /workspace/reports/clean-audit.html\r\n",
+            "\u{1F4C4} Artifact - \u{2026}\r\n",
+            "   open /workspace/reports/second-report.html\r\n",
+            "Saved /workspace/reports/..html\r\n",
+            "Ignored /workspace/reports/....html\r\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100)?;
+
+    let items = runtime.session_artifacts(session);
+    assert_eq!(items.len(), 3, "unexpected discovered artifacts: {items:?}");
+    let titles: Vec<&str> = items.iter().map(|item| item.title.as_str()).collect();
+    assert!(
+        titles.contains(&"clean-audit"),
+        "dot-only explicit title must fall back to filename stem: {titles:?}"
+    );
+    assert!(
+        titles.contains(&"second-report"),
+        "ellipsis-only explicit title must fall back to filename stem: {titles:?}"
+    );
+    assert!(
+        titles.contains(&"..html"),
+        "dot-only file stem must fall back to full filename: {titles:?}"
+    );
+    for item in items {
+        assert!(
+            !is_degenerate_artifact_title(&item.title),
+            "recorded artifact had degenerate title: {item:?}"
+        );
+    }
+    Ok(())
 }

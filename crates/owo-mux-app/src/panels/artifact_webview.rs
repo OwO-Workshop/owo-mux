@@ -6,7 +6,7 @@ use gpui::{AnyElement, Context, FontWeight, MouseButton, div, prelude::*, rgb};
 use owo_mux_core::{ArtifactError, ArtifactResolver, DiscoveredArtifactKind};
 use owo_mux_core::{
     CoreError, DiscoveredArtifact, DiscoveredArtifactTarget, HostId, ResolvedArtifact, ThemeColors,
-    WebViewBounds,
+    WebViewBounds, is_degenerate_artifact_title,
 };
 use wry::WebView;
 
@@ -16,6 +16,17 @@ use crate::artifact_server::{ArtifactHotReloadHandle, ArtifactServer};
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
 use crate::remote_artifact::{RemoteArtifactError, remote_artifact_pull_display_path};
+
+/// Empty-state heading rendered in the Artifacts tab when the active Session has zero valid artifacts (`PROG-051`).
+pub(crate) const EMPTY_ARTIFACTS_HEADING: &str = "No artifacts";
+
+/// Filters out degenerate discovered artifacts whose title is empty, whitespace-only, or dot/ellipsis-only (`RULE-027`).
+pub(crate) fn filter_valid_artifacts(items: &[DiscoveredArtifact]) -> Vec<&DiscoveredArtifact> {
+    items
+        .iter()
+        .filter(|item| !is_degenerate_artifact_title(&item.title))
+        .collect()
+}
 
 /// Borrowed active-Session HTML artifacts and inline status banners passed into `render_artifact_tab_content`.
 #[derive(Clone, Copy)]
@@ -348,8 +359,10 @@ pub(crate) fn render_artifact_tab_content(
                                 .bg(rgb(colors.bg_surface_active))
                                 .border_1()
                                 .border_color(rgb(colors.border_accent))
+                                .min_w_0()
                                 .text_xs()
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_color(rgb(colors.text_primary))
                                 .child(message),
                         )
@@ -421,7 +434,8 @@ fn render_discovered_items_scroll_region(
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    if items.is_empty() {
+    let valid_items = filter_valid_artifacts(items);
+    if valid_items.is_empty() {
         return div()
             .id("artifact-discovered-full-scroll")
             .flex_1()
@@ -439,7 +453,7 @@ fn render_discovered_items_scroll_region(
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(colors.text_primary))
-                    .child("No HTML artifacts yet"),
+                    .child(EMPTY_ARTIFACTS_HEADING),
             )
             .child(div().text_xs().text_color(rgb(colors.text_muted)).child(
                 "HTML files and artifact.sh blocks from this Session appear here automatically.",
@@ -447,8 +461,8 @@ fn render_discovered_items_scroll_region(
             .into_any_element();
     }
 
-    let rows: Vec<AnyElement> = items
-        .iter()
+    let rows: Vec<AnyElement> = valid_items
+        .into_iter()
         .enumerate()
         .map(|(idx, item)| {
             render_discovered_artifact_row(idx, item, local_host_id, colors, cx).into_any_element()
@@ -534,7 +548,8 @@ fn render_discovered_artifact_row(
                 .child(
                     div()
                         .min_w_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(colors.text_primary))
@@ -543,7 +558,8 @@ fn render_discovered_artifact_row(
                 .child(
                     div()
                         .min_w_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_xs()
                         .text_color(rgb(colors.text_muted))
                         .child(subtitle_label),
@@ -894,5 +910,39 @@ mod tests {
         host.clear_error();
         assert_eq!(host.error_message(), None);
         assert!(!host.show_configure_hosts());
+    }
+
+    #[test]
+    fn filter_valid_artifacts_drops_blank_and_dot_only_titles_and_uses_crisp_empty_copy() {
+        let make_item = |seq: u64, title: &str| DiscoveredArtifact {
+            dedup_key: format!("file:/workspace/report-{seq}.html"),
+            session_id: SessionId::new(1),
+            host_id: HostId::new("local"),
+            is_remote_file: false,
+            kind: DiscoveredArtifactKind::Html,
+            source: DiscoveredArtifactSource::Text,
+            title: title.into(),
+            target: DiscoveredArtifactTarget::FilePath(format!("/workspace/report-{seq}.html")),
+            last_seen_seq: seq,
+        };
+
+        let mixed = vec![
+            make_item(5, "Audit Report"),
+            make_item(4, ""),
+            make_item(3, "   \t "),
+            make_item(2, "..."),
+            make_item(1, "\u{2026}\u{2026}"),
+        ];
+        let filtered = filter_valid_artifacts(&mixed);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Audit Report");
+
+        let only_degenerate = vec![
+            make_item(3, ""),
+            make_item(2, "......"),
+            make_item(1, "\u{2026} \u{00B7} \u{2026}"),
+        ];
+        assert!(filter_valid_artifacts(&only_degenerate).is_empty());
+        assert_eq!(EMPTY_ARTIFACTS_HEADING, "No artifacts");
     }
 }

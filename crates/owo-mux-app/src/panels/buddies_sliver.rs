@@ -762,7 +762,8 @@ pub(crate) fn render_buddy_character_picker(
                             .child(
                                 div()
                                     .max_w_full()
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(px(BUDDY_META_FONT_PX))
                                     .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
                                     .font_weight(if is_selected {
@@ -980,7 +981,8 @@ pub(crate) fn render_buddy_character_picker(
                     .child(
                         div()
                             .max_w_full()
-                            .truncate()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(BUDDY_META_FONT_PX))
                             .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
                             .font_weight(if is_selected {
@@ -1049,7 +1051,8 @@ pub(crate) fn render_buddy_character_picker(
                         .child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .text_color(rgb(colors.text_muted))
                                 .child(if has_custom_sprite {

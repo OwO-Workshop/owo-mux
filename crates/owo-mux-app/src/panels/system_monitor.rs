@@ -474,7 +474,8 @@ fn render_processes_card(snapshot: &SystemMetricsSnapshot, colors: ThemeColors) 
                     div()
                         .w(px(132.0))
                         .flex_shrink_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_xs()
                         .text_color(rgb(colors.text_primary))
                         .child(entry.name.clone()),
@@ -535,7 +536,8 @@ fn render_storage_card(snapshot: &SystemMetricsSnapshot, colors: ThemeColors) ->
                         .child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(colors.text_primary))
                                 .child(volume.mount_point.clone()),
@@ -1081,7 +1083,8 @@ pub(crate) fn render_system_monitor_modal(
                 .child(
                     div()
                         .min_w_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_xs()
                         .text_color(rgb(colors.text_muted))
                         .child("←→ / Tab Switch Host · ⌘S / Esc Close · 1s live refresh (0 Hz when closed)"),

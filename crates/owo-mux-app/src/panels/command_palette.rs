@@ -513,7 +513,8 @@ pub(crate) fn render_command_palette(
                                 .child(
                                     div()
                                         .min_w_0()
-                                        .truncate()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
                                         .text_sm()
                                         .font_weight(if is_selected {
                                             FontWeight::MEDIUM
@@ -527,7 +528,8 @@ pub(crate) fn render_command_palette(
                                     el.child(
                                         div()
                                             .min_w_0()
-                                            .truncate()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .text_xs()
                                             .text_color(rgb(colors.text_muted))
                                             .child(sub),
@@ -625,7 +627,8 @@ pub(crate) fn render_command_palette(
                         .child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_sm()
                                 .when(selected_all, |el| {
                                     el.px_0p5().rounded_sm().bg(rgb(colors.accent_primary))
@@ -694,7 +697,8 @@ pub(crate) fn render_command_palette(
                 .child(
                     div()
                         .min_w_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_xs()
                         .text_color(rgb(colors.text_muted))
                         .child(hint_text),
