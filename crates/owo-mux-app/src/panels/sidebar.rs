@@ -1610,9 +1610,86 @@ fn render_shortcut_strip(
     strip
 }
 
-/// Renders the Left Sidebar `MENUS` section below `SESSIONS` in Expanded mode (always above the `24 px` shortcut footer).
+/// Renders one clickable Left Sidebar `MENUS` or `APPS` row in Expanded mode.
+fn render_expanded_sidebar_menu_row(
+    item: &SidebarMenuItem,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> AnyElement {
+    let target = item.target.clone();
+    let active = item.active;
+    div()
+        .id(SharedString::from(item.id.clone()))
+        .w_full()
+        .flex_shrink_0()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if active {
+            rgb(colors.border_accent)
+        } else {
+            rgba(TRANSPARENT_RGBA)
+        })
+        .bg(if active {
+            rgb(colors.bg_surface_active)
+        } else {
+            rgb(colors.bg_panel)
+        })
+        .hover(|style| {
+            style
+                .bg(rgb(colors.bg_surface_hover))
+                .text_color(rgb(colors.text_primary))
+        })
+        .tooltip(simple_tooltip_builder(item.tooltip.clone(), colors))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.activate_sidebar_menu_target(target.clone(), window, cx);
+            }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(if active {
+                    rgb(colors.accent_primary)
+                } else {
+                    rgb(colors.text_muted)
+                })
+                .child(item.glyph),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    rgb(colors.text_primary)
+                } else {
+                    rgb(colors.text_secondary)
+                })
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(item.label.clone()),
+        )
+        .into_any_element()
+}
+
+/// Renders the Left Sidebar `MENUS` section (and optional `APPS` launchers when configured) below `SESSIONS` in Expanded mode (always above the `24 px` shortcut footer).
 fn render_expanded_sidebar_menus(
     menu_items: &[SidebarMenuItem],
+    app_menu_items: &[SidebarMenuItem],
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
@@ -1639,82 +1716,32 @@ fn render_expanded_sidebar_menus(
         );
 
     for item in menu_items {
-        let target = item.target.clone();
-        let active = item.active;
-        let menu_row = div()
-            .id(SharedString::from(item.id.clone()))
-            .w_full()
-            .flex_shrink_0()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .border_1()
-            .border_color(if active {
-                rgb(colors.border_accent)
-            } else {
-                rgba(TRANSPARENT_RGBA)
-            })
-            .bg(if active {
-                rgb(colors.bg_surface_active)
-            } else {
-                rgb(colors.bg_panel)
-            })
-            .hover(|style| {
-                style
-                    .bg(rgb(colors.bg_surface_hover))
-                    .text_color(rgb(colors.text_primary))
-            })
-            .tooltip(simple_tooltip_builder(item.tooltip.clone(), colors))
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |shell, _, window, cx| {
-                    cx.stop_propagation();
-                    shell.activate_sidebar_menu_target(target.clone(), window, cx);
-                }),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_xs()
-                    .text_color(if active {
-                        rgb(colors.accent_primary)
-                    } else {
-                        rgb(colors.text_muted)
-                    })
-                    .child(item.glyph),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if active {
-                        rgb(colors.text_primary)
-                    } else {
-                        rgb(colors.text_secondary)
-                    })
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(item.label.clone()),
-            );
-        section = section.child(menu_row);
+        section = section.child(render_expanded_sidebar_menu_row(item, colors, cx));
+    }
+
+    if !app_menu_items.is_empty() {
+        section = section.child(
+            div()
+                .px_1()
+                .pt_1()
+                .pb_0p5()
+                .text_size(px(theme::SIDEBAR_META_FONT_PX))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.text_muted))
+                .child("APPS"),
+        );
+        for item in app_menu_items {
+            section = section.child(render_expanded_sidebar_menu_row(item, colors, cx));
+        }
     }
 
     section.into_any_element()
 }
 
-/// Renders compact icon-only `MENUS` buttons in Condensed rail mode right above the bottom footer controls.
+/// Renders compact icon-only `MENUS` and configured `APPS` buttons in Condensed rail mode right above the bottom footer controls.
 fn render_condensed_sidebar_menus(
     menu_items: &[SidebarMenuItem],
+    app_menu_items: &[SidebarMenuItem],
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
@@ -1731,7 +1758,7 @@ fn render_condensed_sidebar_menus(
         .items_center()
         .gap_1();
 
-    for item in menu_items {
+    for item in menu_items.iter().chain(app_menu_items.iter()) {
         let target = item.target.clone();
         let active = item.active;
         let btn = div()
@@ -1789,6 +1816,7 @@ fn render_condensed_sidebar_panel(
     buddies_state: &mut BuddiesSliverState,
     display_items: &[SidebarDisplayItem],
     menu_items: &[SidebarMenuItem],
+    app_menu_items: &[SidebarMenuItem],
     active_picker_session_id: Option<SessionId>,
     active_drag: Option<&SessionDragReorderState>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
@@ -2278,8 +2306,13 @@ fn render_condensed_sidebar_panel(
                 ),
         )
         .child(session_list)
-        .when(!menu_items.is_empty(), |el| {
-            el.child(render_condensed_sidebar_menus(menu_items, colors, cx))
+        .when(!menu_items.is_empty() || !app_menu_items.is_empty(), |el| {
+            el.child(render_condensed_sidebar_menus(
+                menu_items,
+                app_menu_items,
+                colors,
+                cx,
+            ))
         })
         .child(footer_controls);
 
@@ -2317,6 +2350,7 @@ pub(crate) fn render_sidebar_panel(
     buddies_state: &mut BuddiesSliverState,
     sidebar_mode: SidebarMode,
     menu_items: &[SidebarMenuItem],
+    app_menu_items: &[SidebarMenuItem],
     active_rename: Option<&InlineSidebarRename>,
     active_picker_session_id: Option<SessionId>,
     active_drag: Option<&SessionDragReorderState>,
@@ -2351,6 +2385,7 @@ pub(crate) fn render_sidebar_panel(
             buddies_state,
             &display_items,
             menu_items,
+            app_menu_items,
             active_picker_session_id,
             active_drag,
             item_spans,
@@ -3134,8 +3169,13 @@ pub(crate) fn render_sidebar_panel(
                 ),
         )
         .child(session_list)
-        .when(!menu_items.is_empty(), |el| {
-            el.child(render_expanded_sidebar_menus(menu_items, colors, cx))
+        .when(!menu_items.is_empty() || !app_menu_items.is_empty(), |el| {
+            el.child(render_expanded_sidebar_menus(
+                menu_items,
+                app_menu_items,
+                colors,
+                cx,
+            ))
         })
         .child(render_shortcut_strip(
             right_drawer_hidden,

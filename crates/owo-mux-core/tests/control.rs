@@ -290,7 +290,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 48);
+    assert_eq!(tool_names.len(), 49);
     for expected in [
         "get_state",
         "get_settings",
@@ -333,6 +333,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "register_external_app_session",
         "set_session_status",
         "get_session_stage_rect",
+        "list_configured_apps",
         "focus_session",
         "cycle_session",
         "focus_next_attention",
@@ -358,6 +359,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "close_session",
         "read_terminal",
         "capture_screenshot",
+        "launch_configured_app",
         "quit",
     ] {
         assert!(
@@ -380,7 +382,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 60);
+    assert_eq!(opt_in_names.len(), 62);
     for orchestrate_tool in [
         "create_session",
         "dispatch_ticket",
@@ -6618,5 +6620,163 @@ fn external_app_session_mcp_round_trip_status_transitions_and_stage_rect_contrac
         ControlCommand::from_tool_call("navigate_ui", &borderless_cmd.to_wire_params())?;
     assert_eq!(borderless_cmd, borderless_rt);
 
+    Ok(())
+}
+
+#[test]
+fn configured_mux_apps_mcp_list_and_launch_enforce_tiers_and_focus_without_duplicate()
+-> TestResult {
+    let apps = owo_mux_core::parse_mux_apps_toml(
+        r#"
+[mux.apps.demo_viewer]
+title = "Demo Viewer"
+command = "/Applications/DemoViewer.app"
+bundle_id = "com.example.demoviewer"
+app_name = "Demo Viewer"
+folder = "Apps"
+dock = true
+"#,
+    )?;
+
+    let mut sim_default = SimControlServer::new_with_local_session()?;
+    sim_default.set_configured_apps(apps.clone());
+    let mut default_server = McpServer::new(McpPolicy::default(), sim_default);
+
+    let listed = extract_tool_payload(&call_mcp(
+        &mut default_server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_configured_apps","arguments":{}}}"#,
+    )?)?;
+    let listed_apps = listed
+        .get("apps")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing apps array")?;
+    assert_eq!(listed_apps.len(), 1);
+    assert_eq!(
+        listed_apps[0].get("id").and_then(JsonValue::as_str),
+        Some("demo_viewer")
+    );
+
+    let denied = call_mcp(
+        &mut default_server,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"launch_configured_app","arguments":{"app_id":"demo_viewer"}}}"#,
+    )?;
+    assert_eq!(
+        denied
+            .get("error")
+            .and_then(|err| err.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    let mut sim_ctl = SimControlServer::new_with_local_session()?;
+    sim_ctl.set_configured_apps(apps.clone());
+    let ctl_req = owo_mux_core::encode_control_ctl_request(
+        1,
+        &ControlCommand::LaunchConfiguredApp {
+            app_id: "demo_viewer".into(),
+        },
+    );
+    let inside_pty_resp = owo_mux_core::handle_control_socket_line_with_health_and_origin(
+        &ctl_req,
+        McpPolicy::default(),
+        owo_mux_core::ControlPeerOrigin::InsidePty {
+            peer_pid: 400,
+            pty_pid: 300,
+        },
+        || JsonValue::Null,
+        |cmd| sim_ctl.execute(cmd),
+    );
+    let parsed_denied = parse_json(&inside_pty_resp)?;
+    assert_eq!(
+        parsed_denied
+            .get("error")
+            .and_then(|err| err.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    let external_resp = owo_mux_core::handle_control_socket_line_with_health_and_origin(
+        &ctl_req,
+        McpPolicy::default(),
+        owo_mux_core::ControlPeerOrigin::External,
+        || JsonValue::Null,
+        |cmd| sim_ctl.execute(cmd),
+    );
+    let parsed_ok = owo_mux_core::decode_control_socket_response(
+        1,
+        "launch_configured_app",
+        CapabilityTier::Orchestrate,
+        &external_resp,
+    )?;
+    let first_session_id = parsed_ok
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing session_id")?;
+    assert_eq!(
+        parsed_ok.get("app_id").and_then(JsonValue::as_str),
+        Some("demo_viewer")
+    );
+    assert_eq!(
+        parsed_ok.get("launched").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let second_resp = owo_mux_core::handle_control_socket_line_with_health_and_origin(
+        &ctl_req,
+        McpPolicy::default(),
+        owo_mux_core::ControlPeerOrigin::External,
+        || JsonValue::Null,
+        |cmd| sim_ctl.execute(cmd),
+    );
+    let parsed_focus = owo_mux_core::decode_control_socket_response(
+        1,
+        "launch_configured_app",
+        CapabilityTier::Orchestrate,
+        &second_resp,
+    )?;
+    assert_eq!(
+        parsed_focus.get("session_id").and_then(JsonValue::as_u64),
+        Some(first_session_id)
+    );
+    assert_eq!(
+        parsed_focus.get("launched").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut sim_opt_in = SimControlServer::new_with_local_session()?;
+    sim_opt_in.set_configured_apps(apps);
+    let mut opt_in_server = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt_in);
+    let launched = extract_tool_payload(&call_mcp(
+        &mut opt_in_server,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"launch_configured_app","arguments":{"app_id":"demo_viewer"}}}"#,
+    )?)?;
+    assert_eq!(
+        launched.get("launched").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let unknown = call_mcp(
+        &mut opt_in_server,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"launch_configured_app","arguments":{"app_id":"missing_app"}}}"#,
+    )?;
+    assert_eq!(
+        unknown
+            .get("result")
+            .and_then(|res| res.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let invalid = call_mcp(
+        &mut opt_in_server,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"launch_configured_app","arguments":{"app_id":"Bad/Id"}}}"#,
+    )?;
+    assert_eq!(
+        invalid
+            .get("error")
+            .and_then(|err| err.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
     Ok(())
 }

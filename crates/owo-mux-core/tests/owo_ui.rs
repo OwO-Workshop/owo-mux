@@ -482,3 +482,51 @@ fn sidebar_menu_items_include_settings_detected_products_and_active_artifact() {
     assert_eq!(with_artifact[1].label, "Plan Preview");
     assert!(with_artifact[1].active);
 }
+
+#[test]
+fn sidebar_app_menu_items_are_empty_by_default_and_track_active_external_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let empty = owo_mux_core::build_sidebar_app_menu_items(&[], &[], None);
+    assert!(empty.is_empty());
+
+    let apps = owo_mux_core::parse_mux_apps_toml(
+        r#"
+[mux.apps.viewer]
+title = "Sample Viewer"
+command = "/Applications/SampleViewer.app"
+bundle_id = "com.example.viewer"
+"#,
+    )?;
+    let local_id = owo_mux_core::HostId::new("local");
+    let mut controller =
+        owo_mux_core::CockpitController::new(owo_mux_core::Host::local(local_id.clone(), "Local"));
+    let items_idle = owo_mux_core::build_sidebar_app_menu_items(&apps, controller.sessions(), None);
+    assert_eq!(items_idle.len(), 1);
+    assert_eq!(items_idle[0].label, "Sample Viewer");
+    assert_eq!(
+        items_idle[0].target,
+        SidebarMenuTarget::ConfiguredApp {
+            app_id: "viewer".into()
+        }
+    );
+    assert!(!items_idle[0].active);
+    assert!(items_idle[0].tooltip.contains("Launch App"));
+
+    let target = owo_mux_core::ExternalAppTarget::new(
+        Some("com.example.viewer".into()),
+        None,
+        None,
+        None,
+    )?;
+    let ext_id = controller.register_external_app_session(
+        &local_id,
+        "Sample Viewer".into(),
+        target,
+        None,
+    )?;
+    let items_active =
+        owo_mux_core::build_sidebar_app_menu_items(&apps, controller.sessions(), Some(ext_id));
+    assert!(items_active[0].active);
+    assert!(items_active[0].tooltip.contains("Focus App"));
+    Ok(())
+}

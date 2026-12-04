@@ -41,6 +41,9 @@ use crate::icon_packs::{BuddyIconId, IconPackId};
 use crate::input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
 use crate::json::{JsonValue, decode_base64, parse_json};
 #[cfg(any(test, feature = "sim"))]
+use crate::mux_apps::{find_matching_session_for_configured_app, resolve_launch_invocation};
+use crate::mux_apps::{ConfiguredMuxApp, validate_mux_app_id};
+#[cfg(any(test, feature = "sim"))]
 use crate::notifications::SimBellPlayer;
 use crate::notifications::{
     MAX_TOAST_ACTION_LABEL_CHARS, MAX_TOAST_BODY_CHARS, MAX_TOAST_TITLE_CHARS, Toast, ToastAction,
@@ -346,6 +349,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "list_sessions"
         | "get_session_status"
         | "get_session_stage_rect"
+        | "list_configured_apps"
         | "focus_session"
         | "cycle_session"
         | "focus_next_attention"
@@ -397,6 +401,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "send_keys"
         | "read_terminal"
         | "capture_screenshot"
+        | "launch_configured_app"
         | "quit" => Some(CapabilityTier::Orchestrate),
         _ => None,
     }
@@ -1949,6 +1954,13 @@ pub enum ControlCommand {
         /// Target Session ID to query.
         session_id: SessionId,
     },
+    /// Lists declarative `[mux.apps.<id>]` external app launchers configured in `~/.config/owo/mux.toml`.
+    ListConfiguredApps,
+    /// Launches or focuses a configured `[mux.apps.<id>]` external app and registers/focuses its External App Session.
+    LaunchConfiguredApp {
+        /// Validated `[mux.apps.<id>]` identifier slug.
+        app_id: String,
+    },
     /// Focuses a Session by stable ID or 1-based Sidebar index, optionally foregrounding the app window.
     FocusSession {
         /// Session selector (`SessionId` or 1-based Sidebar `Index`).
@@ -2071,6 +2083,7 @@ impl ControlCommand {
             | Self::ListSessions { .. }
             | Self::GetSessionStatus { .. }
             | Self::GetSessionStageRect { .. }
+            | Self::ListConfiguredApps
             | Self::FocusSession { .. }
             | Self::CycleSession { .. }
             | Self::FocusNextAttention { .. }
@@ -2128,6 +2141,7 @@ impl ControlCommand {
             | Self::SendKeys { .. }
             | Self::ReadTerminal { .. }
             | Self::CaptureScreenshot { .. }
+            | Self::LaunchConfiguredApp { .. }
             | Self::Quit => CapabilityTier::Orchestrate,
         }
     }
@@ -2176,6 +2190,8 @@ impl ControlCommand {
             Self::RegisterExternalAppSession { .. } => "register_external_app_session",
             Self::SetSessionStatus { .. } => "set_session_status",
             Self::GetSessionStageRect { .. } => "get_session_stage_rect",
+            Self::ListConfiguredApps => "list_configured_apps",
+            Self::LaunchConfiguredApp { .. } => "launch_configured_app",
             Self::FocusSession { .. } => "focus_session",
             Self::CycleSession { .. } => "cycle_session",
             Self::FocusNextAttention { .. } => "focus_next_attention",
@@ -3367,6 +3383,21 @@ impl ControlCommand {
                 let session_id = require_session_id(name, args)?;
                 Ok(Self::GetSessionStageRect { session_id })
             }
+            "list_configured_apps" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ListConfiguredApps)
+            }
+            "launch_configured_app" => {
+                reject_unknown_keys(name, args, &["app_id"])?;
+                let raw_id = require_non_empty_string(name, args, "app_id")?;
+                let app_id = validate_mux_app_id(&raw_id).map_err(|err| {
+                    ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: err.to_string(),
+                    }
+                })?;
+                Ok(Self::LaunchConfiguredApp { app_id })
+            }
             "focus_session" => {
                 reject_unknown_keys(name, args, &["session_id", "index", "activate"])?;
                 let has_session_id =
@@ -4149,6 +4180,10 @@ impl ControlCommand {
             }
             Self::GetSessionStageRect { session_id } => {
                 map.insert("session_id".into(), session_id_to_json(*session_id));
+            }
+            Self::ListConfiguredApps => {}
+            Self::LaunchConfiguredApp { app_id } => {
+                map.insert("app_id".into(), JsonValue::String(app_id.clone()));
             }
             Self::FocusSession { target, activate } => {
                 match target {
@@ -6565,6 +6600,31 @@ pub fn serialize_session_payload(
     JsonValue::Object(obj)
 }
 
+/// Serializes declarative `[mux.apps.<id>]` launchers for `list_configured_apps` responses.
+pub fn serialize_configured_apps_payload(apps: &[ConfiguredMuxApp]) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert(
+        "apps".into(),
+        JsonValue::Array(apps.iter().map(ConfiguredMuxApp::to_json).collect()),
+    );
+    JsonValue::Object(out)
+}
+
+/// Serializes the launch-or-focus result for `launch_configured_app` responses.
+pub fn serialize_launch_configured_app_payload(
+    app_id: &str,
+    session_id: SessionId,
+    launched: bool,
+    dock: bool,
+) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("app_id".into(), JsonValue::String(app_id.to_string()));
+    out.insert("session_id".into(), session_id_to_json(session_id));
+    out.insert("launched".into(), JsonValue::Bool(launched));
+    out.insert("dock".into(), JsonValue::Bool(dock));
+    JsonValue::Object(out)
+}
+
 /// Shared serializer for `list_palettes` responses (`RULE-027`).
 pub fn serialize_palettes_list_payload(
     registry: &AssetRegistry,
@@ -7082,6 +7142,8 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
             | "register_external_app_session"
             | "set_session_status"
             | "get_session_stage_rect"
+            | "list_configured_apps"
+            | "launch_configured_app"
             | "focus_session"
             | "cycle_session"
             | "focus_next_attention"
@@ -8940,6 +9002,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             ),
         ),
         tool_descriptor(
+            "list_configured_apps",
+            "List declarative [mux.apps.<id>] external desktop app launchers configured in ~/.config/owo/mux.toml.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
             "focus_session",
             "Switch active cockpit focus to a Session by session_id or 1-based Sidebar index, clear its unread attention badge, and optionally bring the macOS window to the foreground (default true).",
             json_object_schema(
@@ -9234,6 +9301,18 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     ),
                 ],
                 &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "launch_configured_app",
+            "[orchestrate] Launch or focus a declarative [mux.apps.<id>] external desktop app via explicit argv (zero shell) and register/focus its External App Session.",
+            json_object_schema(
+                &[(
+                    "app_id",
+                    SchemaType::Scalar("string"),
+                    "Validated [mux.apps.<id>] table slug",
+                )],
+                &["app_id"],
             ),
         ));
         tools.push(tool_descriptor(
@@ -9540,6 +9619,8 @@ pub struct SimControlServer {
     dispatch_launcher: Option<SimDispatchLauncher>,
     /// Declarative built-in and custom `[agents.*]` profiles backing simulated dispatch.
     agent_registry: AgentRegistry,
+    /// Declarative `[mux.apps.<id>]` launchers exposed to `list_configured_apps` and `launch_configured_app`.
+    configured_apps: Vec<ConfiguredMuxApp>,
     /// Latest simulated top-level cockpit error banner, if any.
     last_error: Option<String>,
     /// Simulated bottom-right toast queue backing `send_toast` and `dismiss_toasts`.
@@ -9621,6 +9702,7 @@ impl SimControlServer {
             tickets_last_synced_at_ms: None,
             dispatch_launcher: None,
             agent_registry: AgentRegistry::builtin(),
+            configured_apps: Vec::new(),
             last_error: None,
             toasts: ToastCenter::new(),
             bell: SimBellPlayer::new(),
@@ -9668,6 +9750,11 @@ impl SimControlServer {
     /// Replaces the simulated `[agents.*]` profile registry used by dispatch commands and launcher previews.
     pub fn set_agent_registry(&mut self, registry: AgentRegistry) {
         self.agent_registry = registry;
+    }
+
+    /// Replaces the simulated `[mux.apps.<id>]` launchers exposed by `list_configured_apps` and `launch_configured_app`.
+    pub fn set_configured_apps(&mut self, apps: Vec<ConfiguredMuxApp>) {
+        self.configured_apps = apps;
     }
 
     /// Returns how many times a control command requested foreground window activation.
@@ -11067,6 +11154,54 @@ impl ControlServer for SimControlServer {
                     height: 720,
                 };
                 Ok(snapshot.to_json())
+            }
+            ControlCommand::ListConfiguredApps => {
+                Ok(serialize_configured_apps_payload(&self.configured_apps))
+            }
+            ControlCommand::LaunchConfiguredApp { app_id } => {
+                let Some(app) = self
+                    .configured_apps
+                    .iter()
+                    .find(|candidate| candidate.id == app_id)
+                    .cloned()
+                else {
+                    return Err(ControlError::ExecutionFailed(format!(
+                        "configured app `{app_id}` does not exist"
+                    )));
+                };
+                resolve_launch_invocation(&app, Some(Path::new("/Users/sim"))).map_err(|err| {
+                    ControlError::InvalidParams {
+                        tool: "launch_configured_app".into(),
+                        message: err.to_string(),
+                    }
+                })?;
+                if let Some(existing_id) = find_matching_session_for_configured_app(
+                    self.runtime.controller().sessions(),
+                    &app,
+                ) {
+                    self.runtime.focus_session(existing_id)?;
+                    return Ok(serialize_launch_configured_app_payload(
+                        &app.id,
+                        existing_id,
+                        false,
+                        app.dock,
+                    ));
+                }
+                let target =
+                    app.to_external_app_target(None)
+                        .map_err(|err| ControlError::InvalidParams {
+                            tool: "launch_configured_app".into(),
+                            message: err.to_string(),
+                        })?;
+                let session_id = self.runtime.register_external_app_session(
+                    app.title.clone(),
+                    target,
+                    app.folder.as_deref(),
+                )?;
+                self.runtime.focus_session(session_id)?;
+                Ok(serialize_launch_configured_app_payload(
+                    &app.id, session_id, true, app.dock,
+                ))
             }
             ControlCommand::FocusSession { target, activate } => {
                 let focused_id = match target {

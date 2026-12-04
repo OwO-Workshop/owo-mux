@@ -42,7 +42,8 @@ use owo_mux_core::{
     parse_terminal_settings_update_strict, parse_theme_or_custom_palette_arg, parse_ticket_filter,
     parse_ticket_state, parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64,
     session_id_to_json, validate_asset_id, validate_custom_ambient_id, validate_custom_palette_id,
-    validate_external_app_subtitle, validate_font_family, validate_unix_socket_path,
+    validate_external_app_subtitle, validate_font_family, validate_mux_app_id,
+    validate_unix_socket_path,
     validate_wasm_panel_id,
 };
 
@@ -180,6 +181,8 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl session set-status --id <session_id> --status <running|needs_attention|error|stopped> [--subtitle <text>]
   owo-mux ctl session stage-rect --id <session_id>
   owo-mux ctl session watch-stage --id <session_id>
+  owo-mux ctl app list
+  owo-mux ctl app launch (--id <app_id> | <app_id>)
   owo-mux ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
   owo-mux ctl read [--session <id>]
   owo-mux ctl panels list
@@ -391,6 +394,7 @@ fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
             socket_path,
         ),
         "session" | "sessions" => parse_ctl_sessions_args(cursor, socket_path),
+        "app" | "apps" => parse_ctl_apps_args(cursor, socket_path),
         "send" => parse_ctl_send_args(cursor, socket_path),
         "read" => parse_ctl_read_args(cursor, socket_path),
         "panels" => parse_ctl_panels_args(cursor, socket_path),
@@ -435,6 +439,81 @@ fn parse_ctl_no_arg_command(
     }
     Ok(CliCommand::Ctl {
         command,
+        socket_path,
+    })
+}
+
+/// Parses `owo-mux ctl app[s] <list|launch> ...`.
+fn parse_ctl_apps_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action = match consume_subcommand_token("owo-mux ctl app", &mut cursor, &mut socket_path)? {
+        SubcommandScan::Help => return Ok(CliCommand::Help),
+        SubcommandScan::Token(token) => token,
+    };
+
+    match action.as_str() {
+        "list" => parse_ctl_no_arg_command(
+            "owo-mux ctl app list",
+            ControlCommand::ListConfiguredApps,
+            cursor,
+            socket_path,
+        ),
+        "launch" => parse_ctl_app_launch(cursor, socket_path),
+        _ => Err(CliError::UnknownArgument {
+            command: "owo-mux ctl app",
+            argument: action,
+        }),
+    }
+}
+
+/// Parses `owo-mux ctl app launch (--id <app_id> | <app_id>)`.
+fn parse_ctl_app_launch(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut app_id: Option<String> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--id", &mut cursor)? {
+            reject_duplicate_option(&app_id, "--id")?;
+            let validated = validate_mux_app_id(&value).map_err(|err| CliError::InvalidValue {
+                flag: "--id",
+                message: err.to_string(),
+            })?;
+            app_id = Some(validated);
+            continue;
+        }
+        if !arg.starts_with('-') {
+            if app_id.is_some() {
+                return Err(CliError::UnknownArgument {
+                    command: "owo-mux ctl app launch",
+                    argument: arg,
+                });
+            }
+            let validated = validate_mux_app_id(&arg).map_err(|err| CliError::InvalidValue {
+                flag: "--id",
+                message: err.to_string(),
+            })?;
+            app_id = Some(validated);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "owo-mux ctl app launch",
+            argument: arg,
+        });
+    }
+
+    let app_id = app_id.ok_or(CliError::MissingValue("--id"))?;
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::LaunchConfiguredApp { app_id },
         socket_path,
     })
 }
