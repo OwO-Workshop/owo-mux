@@ -33,7 +33,8 @@ use owo_mux_core::{
     HostKind, IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
     LocalBuddyPack, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig,
-    McpPolicy, NotificationSettingsUpdate, OwOAddonId, OwoMuxConfig, PaletteActionKind,
+    McpPolicy, NotificationSettingsUpdate, OwOAddonId, OwOUiSurface, OwoMuxConfig,
+    PaletteActionKind,
     PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
     PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion,
     PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact,
@@ -42,7 +43,8 @@ use owo_mux_core::{
     SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow, SessionBackend, SessionHistory,
     SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
     SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot,
-    SettingsTab, SidebarMode, SmartCopyTarget, SpeakBridgeError, SpeakBridgePort,
+    SettingsTab, SidebarMenuInstalledProducts, SidebarMenuTarget, SidebarMode, SmartCopyTarget,
+    SpeakBridgeError, SpeakBridgePort,
     SpeakRefreshDecision, SpeakStoreFingerprint, SpeakTabMode, StatusBarInput,
     StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalCursor,
@@ -53,10 +55,11 @@ use owo_mux_core::{
     TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, ToastActionButton, ToastCenter,
     ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest, UiHeartbeat,
     UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UnixSpeakBridgeClient,
-    UsageCacheState, WindowsStateSnapshot, add_remote_host_to_config_path_with_legacy,
+    UsageCacheState, WebViewBounds, WindowsStateSnapshot,
+    add_remote_host_to_config_path_with_legacy,
     apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
     apply_restored_session_metadata, artifact_kind_wire_name, build_attach_pane_palette_item,
-    build_reopen_session_palette_item, build_terminal_text_palette_items,
+    build_reopen_session_palette_item, build_sidebar_menu_items, build_terminal_text_palette_items,
     build_ticket_dispatch_prompt, capture_closed_session_history_entry,
     capture_persisted_sessions_preserving_order, clamp_mouse_scroll_multiplier,
     clamp_terminal_font_size_px, clamp_terminal_padding_px, clear_dismissed_remote_pane,
@@ -76,7 +79,7 @@ use owo_mux_core::{
     project_status_bar_for_agent, quota_provider_for_agent, record_dismissed_remote_pane,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
     resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_lifecycle_command,
-    resolve_and_parse_ghostty_import,
+    resolve_and_parse_ghostty_import, resolve_owo_cli_binary,
     resolve_relative_artifact_path, resolve_restored_working_directory, resolve_cmd_hover_link,
     resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
     resolve_target_session_id, sanitize_speak_terminal_insert_text,
@@ -118,7 +121,7 @@ use crate::panels::ArtifactPreviewStatus;
 use crate::panels::{
     AddonLifecycleState, AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps,
     ArtifactPanelHost, ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
-    CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome, MonitorHostPill,
+    CenterStageWebViewHost, CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome, MonitorHostPill,
     PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
     RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
     SessionTrackerState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
@@ -128,8 +131,8 @@ use crate::panels::{
     active_builtin_icon_for_session, apply_buddy_picker_sprite, artifact_row_subtitle,
     compute_artifact_preview_layout, detect_completed_tickets, detect_installed_agents,
     drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
-    render_ambient_sliver, render_ambient_style_popover_overlay,
-    render_buddy_character_picker, render_command_palette, render_right_drawer,
+    render_ambient_sliver, render_ambient_style_popover_overlay, render_buddy_character_picker,
+    render_center_stage_webview_panel, render_command_palette, render_right_drawer,
     render_runbook_step_popover, render_session_tracker,
     render_sidebar_panel, render_status_bar, render_system_monitor_modal,
     render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
@@ -854,6 +857,10 @@ pub struct CockpitShell {
     next_session_label_number: u64,
     /// Docked WKWebView Artifact Panel host managing local HTML/WASM serving and hot-reload.
     artifact_panel: ArtifactPanelHost,
+    /// Pooled Center Stage native `WKWebView` host rendering `owo-ui://` over `0600` `AF_UNIX` and scoped local HTML artifacts (`#298`).
+    center_webview: CenterStageWebViewHost,
+    /// Cached passive local detection flag for the `owo` CLI binary (trusted paths only, never `$PATH`).
+    owo_cli_installed: bool,
     /// Isolated loopback `ArtifactServer` host serving local HTML files to the offscreen hover-preview snapshotter (`#236`, `#252`).
     artifact_preview_host: ArtifactPanelHost,
     /// Reusable offscreen `1440×900` macOS `WKWebView` desktop snapshotter initialized lazily on first hover (`#252`).
@@ -1651,6 +1658,8 @@ impl CockpitShell {
             scroll_pixel_remainder: 0.0,
             next_session_label_number,
             artifact_panel,
+            center_webview: CenterStageWebViewHost::new(theme_colors, false),
+            owo_cli_installed: resolve_owo_cli_binary().is_some(),
             artifact_preview_host,
             artifact_snapshotter: OffscreenArtifactSnapshotter::new(),
             artifact_snapshot_cache: ArtifactSnapshotCache::default(),
@@ -2069,6 +2078,8 @@ impl CockpitShell {
             scroll_pixel_remainder: 0.0,
             next_session_label_number,
             artifact_panel,
+            center_webview: CenterStageWebViewHost::new(theme_colors, true),
+            owo_cli_installed: false,
             artifact_preview_host,
             artifact_snapshotter: OffscreenArtifactSnapshotter::new(),
             artifact_snapshot_cache: ArtifactSnapshotCache::default(),
@@ -2206,6 +2217,32 @@ impl CockpitShell {
         self.sync_right_drawer_side_effects(cx);
         cx.notify();
         Ok(visible)
+    }
+
+    /// Opens a validated `owo-ui://<surface>/` view inside Center Stage in headless simulation mode (`PROG-045`).
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_open_ui_surface(
+        &mut self,
+        surface: OwOUiSurface,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
+        self.center_webview.open_surface(surface)?;
+        self.notify_panels(PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SHELL_CHROME), cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Returns Center Stage to `CenterStageView::Terminal` in headless simulation mode (`PROG-045`).
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_close_center_view(&mut self, cx: &mut Context<Self>) {
+        if self.center_webview.close_to_terminal() {
+            self.notify_panels(PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SHELL_CHROME), cx);
+            cx.notify();
+        }
     }
 
     /// Focuses `session_id` in-process and invalidates the cached terminal snapshot.
@@ -3070,6 +3107,11 @@ impl CockpitShell {
             .shutdown_all_tmux_clients();
     }
 
+    /// Tears down the pooled Center Stage `WKWebView` cleanly during application shutdown.
+    pub(crate) fn shutdown_center_webview(&mut self) {
+        self.center_webview.shutdown();
+    }
+
     /// Explicitly stops the `0o600` control socket listener and unlinks `control.sock` before app exit.
     pub(crate) fn shutdown_control_socket(&mut self) {
         self.control_rx = None;
@@ -3351,6 +3393,7 @@ impl CockpitShell {
                     keep_alive_popover_open: false,
                     keep_alive_error: self.keep_alive_error.as_deref(),
                     artifact: &artifact,
+                    center_view: self.center_webview.active_view(),
                     tickets: &tickets,
                     last_error: self.last_error.as_deref(),
                 };
@@ -3661,6 +3704,9 @@ impl CockpitShell {
                     || self.remote_artifact_fetch.in_flight_label().is_some()
                     || self.active_wasm_panel_id.is_some();
                 self.artifact_panel.close();
+                if self.center_webview.active_view().artifact_path().is_some() {
+                    self.center_webview.close_to_terminal();
+                }
                 self.remote_artifact_fetch.invalidate();
                 self.sync_artifact_hot_reload_task(cx);
                 self.active_wasm_panel_id = None;
@@ -3679,11 +3725,21 @@ impl CockpitShell {
                 };
                 let kind = resolved.kind();
                 let display_title = title.clone().unwrap_or_else(|| resolved.display_label());
+                let center_artifact_path =
+                    match (resolved.root_dir(), resolved.entry_relative_path()) {
+                        (Some(root), Some(entry)) => Some(root.join(entry)),
+                        _ => None,
+                    };
                 // Open Artifact BEFORE flipping panel visibility so failures leave layout unchanged (`PROG-064`).
                 self.remote_artifact_fetch.invalidate();
                 if let Err(err) = self.artifact_panel.open_artifact(resolved) {
                     self.artifact_panel.set_error(err.to_string());
                     return (Err(ControlError::Core(err)), true);
+                }
+                if let Some(local_html) = center_artifact_path {
+                    let _ = self
+                        .center_webview
+                        .open_local_artifact(local_html, display_title.clone());
                 }
                 self.sync_artifact_hot_reload_task(cx);
                 self.artifact_panel.set_custom_title(title);
@@ -3715,6 +3771,37 @@ impl CockpitShell {
                     },
                 );
                 (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::OpenUiSurface { surface } => {
+                match self.open_center_ui_surface_internal(surface, cx) {
+                    Ok(()) => {
+                        let mut out = BTreeMap::new();
+                        out.insert("opened".into(), JsonValue::Bool(true));
+                        out.insert("surface".into(), surface.to_json());
+                        out.insert("uri".into(), JsonValue::String(surface.uri()));
+                        out.insert(
+                            "center_view".into(),
+                            self.center_webview.active_view().to_json(),
+                        );
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Core(err)), true),
+                }
+            }
+            ControlCommand::CloseCenterView => {
+                let had_active_view = self.center_webview.close_to_terminal();
+                self.pending_terminal_focus = true;
+                self.notify_panels(PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SHELL_CHROME), cx);
+                let mut out = BTreeMap::new();
+                out.insert("closed".into(), JsonValue::Bool(true));
+                out.insert("had_active_view".into(), JsonValue::Bool(had_active_view));
+                out.insert(
+                    "center_view".into(),
+                    self.center_webview.active_view().to_json(),
+                );
+                (Ok(JsonValue::Object(out)), had_active_view)
             }
             ControlCommand::RegisterWasmPanel {
                 id,
@@ -5498,6 +5585,11 @@ impl CockpitShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if self.center_webview.close_to_terminal() {
+            self.notify_panels(PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SHELL_CHROME), cx);
+        }
         self.dismiss_transient_overlays();
         self.last_terminal_pointer_position = None;
         self.last_error = None;
@@ -7579,6 +7671,7 @@ impl CockpitShell {
             }
             self.app_settings.attention_color = target_attention;
             self.theme_colors = next_colors;
+            self.center_webview.set_theme(next_colors);
             self.sync_terminal_vt_config();
             self.cached_snapshot = None;
             self.snapshot_dirty = true;
@@ -7608,6 +7701,7 @@ impl CockpitShell {
                     next_colors = next_colors.with_overrides(ov);
                 }
                 self.theme_colors = next_colors;
+                self.center_webview.set_theme(next_colors);
                 self.sync_terminal_vt_config();
                 self.cached_snapshot = None;
                 self.snapshot_dirty = true;
@@ -7620,6 +7714,7 @@ impl CockpitShell {
         };
         self.theme_preset = transition.preset;
         self.theme_colors = transition.colors;
+        self.center_webview.set_theme(transition.colors);
         self.app_settings.theme_preset = transition.preset;
         self.app_settings.attention_color = transition.attention_color;
         self.sync_terminal_vt_config();
@@ -9106,6 +9201,8 @@ impl CockpitShell {
         let home = std::env::var("HOME").ok().map(PathBuf::from);
         let current_exe = std::env::current_exe().ok();
         let prev_flags = self.addons_state.installed_flags;
+        let prev_owo_cli = self.owo_cli_installed;
+        self.owo_cli_installed = resolve_owo_cli_binary().is_some();
         self.addons_state.refresh_installed_statuses(
             home.as_deref(),
             current_exe.as_deref(),
@@ -9114,8 +9211,9 @@ impl CockpitShell {
         self.speak_last_install_probe_ms = Some(self.elapsed_ms());
         let speak_now = self.addons_state.is_installed(OwOAddonId::Speak);
         self.reconcile_speak_installed(speak_now, cx);
-        if self.addons_state.installed_flags != prev_flags {
-            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        if self.addons_state.installed_flags != prev_flags || self.owo_cli_installed != prev_owo_cli
+        {
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SIDEBAR), cx);
         }
     }
 
@@ -11715,6 +11813,182 @@ impl CockpitShell {
         .detach();
     }
 
+    /// Opens an allowlisted `owo-ui://<surface>/` surface inside the Center Stage `WKWebView`.
+    fn open_center_ui_surface_internal(
+        &mut self,
+        surface: OwOUiSurface,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
+        self.dismiss_transient_overlays();
+        self.center_webview.open_surface(surface)?;
+        self.sync_modal_webview_occlusion();
+        self.notify_panels(PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SHELL_CHROME), cx);
+        Ok(())
+    }
+
+    /// Activates an item clicked in the Left Sidebar `MENUS` section.
+    pub(crate) fn activate_sidebar_menu_target(
+        &mut self,
+        target: SidebarMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_transient_overlays();
+        match target {
+            SidebarMenuTarget::OwOUi(surface) => {
+                if let Err(err) = self.open_center_ui_surface_internal(surface, cx) {
+                    self.last_error = Some(err.to_string());
+                }
+            }
+            SidebarMenuTarget::ActiveArtifact { path, title } => {
+                if let Err(err) = self.center_webview.open_local_artifact(path, title) {
+                    self.last_error = Some(err.to_string());
+                }
+                self.sync_modal_webview_occlusion();
+                self.notify_panels(PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SHELL_CHROME), cx);
+            }
+        }
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Closes any active Center Stage `WKWebView` and returns focus to the active Terminal session.
+    pub(crate) fn close_center_stage_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.center_webview.close_to_terminal() {
+            self.snapshot_dirty = true;
+            self.notify_panels(PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SHELL_CHROME), cx);
+        }
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Reloads the active Center Stage `WKWebView` surface or local HTML artifact.
+    pub(crate) fn reload_center_stage_view(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.center_webview.reload() {
+            self.last_error = Some(err.to_string());
+        }
+        cx.notify();
+    }
+
+    /// Opens the currently active Center Stage local HTML artifact in the external system browser.
+    pub(crate) fn open_center_artifact_in_external_browser(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_local_path_in_system_with_banner(&path.to_string_lossy(), true, cx);
+        cx.notify();
+    }
+
+    /// Syncs GPUI Center Stage viewport slot bounds into the pooled native `WKWebView`.
+    pub(crate) fn sync_center_stage_webview_bounds(
+        &mut self,
+        bounds: WebViewBounds,
+        window: &Window,
+    ) {
+        self.center_webview.sync_bounds(bounds, window);
+    }
+
+    /// Opens a chat-discovered HTML Artifact directly inside the Center Stage `WKWebView`
+    /// (pulling remote-Host HTML artifacts to the local session cache first), falling back
+    /// to external browser strictly for remote `http(s)://` URLs.
+    pub(crate) fn open_discovered_artifact_in_center_stage(
+        &mut self,
+        item: DiscoveredArtifact,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.buddy_picker = None;
+        self.dismiss_artifact_hover_preview_internal();
+        if let Some((request, fallback_host)) = self.remote_request_for_discovered_artifact(&item) {
+            let artifact_origin = (ArtifactPreviewKey::from_artifact(&item), item.last_seen_seq);
+            self.start_remote_artifact_fetch(
+                request,
+                item.title,
+                fallback_host.as_deref(),
+                Some(artifact_origin),
+                true,
+                cx,
+            );
+            self.focus_handle.focus(window);
+            cx.notify();
+            return;
+        }
+        match item.target {
+            DiscoveredArtifactTarget::FilePath(path) => {
+                let cwd = self
+                    .runtime
+                    .controller()
+                    .session(item.session_id)
+                    .and_then(|session| session.working_directory.as_deref());
+                let resolved_path = resolve_relative_artifact_path(&path, cwd);
+                self.remote_artifact_fetch.invalidate();
+                match ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlFile(
+                    resolved_path.clone(),
+                )) {
+                    Ok(resolved) => {
+                        let open_path = match (resolved.root_dir(), resolved.entry_relative_path())
+                        {
+                            (Some(root), Some(entry)) => root.join(entry),
+                            _ => PathBuf::from(&resolved_path),
+                        };
+                        self.artifact_panel.clear_error();
+                        if let Err(err) = self
+                            .center_webview
+                            .open_local_artifact(open_path, item.title.clone())
+                        {
+                            let message = err.to_string();
+                            self.artifact_panel.set_error(message.clone());
+                            self.last_error = Some(message);
+                        } else {
+                            self.sync_modal_webview_occlusion();
+                            self.notify_panels(
+                                PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SHELL_CHROME),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(ArtifactError::PathNotFound { .. }) => {
+                        self.artifact_panel.clear_error();
+                        self.prune_missing_discovered_artifact(
+                            item.session_id,
+                            &item.dedup_key,
+                            Some(item.last_seen_seq),
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        self.artifact_panel.set_error(message.clone());
+                        self.last_error = Some(message);
+                    }
+                }
+            }
+            DiscoveredArtifactTarget::Url(url) => {
+                if is_safe_openable_url(&url) {
+                    self.artifact_panel.clear_error();
+                    cx.open_url(&url);
+                }
+            }
+            DiscoveredArtifactTarget::RemotePull { .. } => {}
+        }
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
     /// Opens a chat-discovered HTML Artifact in the system browser, pulling remote-Host items over SSH `ControlPersist` (`#104`, `#133`, `#169`).
     pub(crate) fn open_discovered_artifact(
         &mut self,
@@ -11731,6 +12005,7 @@ impl CockpitShell {
                 item.title,
                 fallback_host.as_deref(),
                 Some(artifact_origin),
+                false,
                 cx,
             );
             self.focus_handle.focus(window);
@@ -11816,6 +12091,7 @@ impl CockpitShell {
         display_title: String,
         fallback_host: Option<&str>,
         artifact_origin: Option<(ArtifactPreviewKey, u64)>,
+        open_in_center_stage: bool,
         cx: &mut Context<Self>,
     ) {
         let (host_config, resolved_request) = match resolve_remote_artifact_request(
@@ -11861,6 +12137,7 @@ impl CockpitShell {
         let remote_host_configs = self.remote_host_configs.clone();
         let cache_for_task = Arc::clone(&cache);
         let request_for_cache = resolved_request.clone();
+        let title_for_center = display_title;
 
         cx.spawn(async move |this, cx| {
             let fetch_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
@@ -11894,11 +12171,30 @@ impl CockpitShell {
                                 .insert(request_for_cache, fetched.clone());
                         }
                         shell.artifact_panel.clear_error();
-                        shell.open_local_path_in_system_with_banner(
-                            &fetched.local_path.to_string_lossy(),
-                            true,
-                            cx,
-                        );
+                        if open_in_center_stage {
+                            if let Err(err) = shell
+                                .center_webview
+                                .open_local_artifact(fetched.local_path.clone(), title_for_center)
+                            {
+                                let message = err.to_string();
+                                shell.artifact_panel.set_error(message.clone());
+                                shell.last_error = Some(message);
+                            } else {
+                                shell.sync_modal_webview_occlusion();
+                                shell.notify_panels(
+                                    PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SHELL_CHROME),
+                                    cx,
+                                );
+                            }
+                        } else {
+                            shell.open_local_path_in_system_with_banner(
+                                &fetched.local_path.to_string_lossy(),
+                                true,
+                                cx,
+                            );
+                        }
                     }
                     Err(err) => {
                         if matches!(err, RemoteArtifactError::RemoteNotFound { .. })
@@ -11975,6 +12271,7 @@ impl CockpitShell {
                 display_title,
                 None,
                 None,
+                false,
                 cx,
             );
             return;
@@ -14610,6 +14907,12 @@ impl CockpitShell {
         if self.artifact_panel.is_visible() != artifact_visible {
             self.artifact_panel.set_visible(artifact_visible);
         }
+        let center_occluded = occluded
+            || self.ambient_sliver.is_picker_open()
+            || self.buddy_picker.is_some()
+            || self.sidebar_context_menu.is_some()
+            || self.tickets.has_open_runbook_popover();
+        self.center_webview.set_occluded(center_occluded);
         if !self.can_show_artifact_hover_preview() {
             self.dismiss_artifact_hover_preview_internal();
         }
@@ -16521,10 +16824,20 @@ impl CockpitShell {
             .sidebar_drag
             .as_ref()
             .filter(|drag| is_sidebar_drag_valid(controller, drag));
+        let menu_items = build_sidebar_menu_items(
+            SidebarMenuInstalledProducts {
+                owo_cli: self.owo_cli_installed,
+                speak: self.addons_state.is_installed(OwOAddonId::Speak),
+                hardware: self.addons_state.is_installed(OwOAddonId::Hardware),
+                harness: self.addons_state.is_installed(OwOAddonId::Harness),
+            },
+            self.center_webview.active_view(),
+        );
         render_sidebar_panel(
             controller,
             &mut self.buddies,
             sidebar_mode,
+            &menu_items,
             active_sidebar_rename,
             active_buddy_picker_session_id,
             active_sidebar_drag,
@@ -17002,6 +17315,17 @@ impl Render for CockpitShell {
             .min_h_0();
         let terminal_panel =
             AnyView::from(self.terminal_view.clone()).cached(terminal_cached_style);
+        let center_stage_panel: AnyElement = if self.center_webview.is_terminal() {
+            terminal_panel.into_any_element()
+        } else {
+            render_center_stage_webview_panel(
+                self.center_webview.active_view(),
+                self.center_webview.last_error(),
+                self.sim_mode,
+                colors,
+                cx,
+            )
+        };
         let ambient_panel = ambient_visible.then(|| {
             let ambient_cached_style = StyleRefinement::default()
                 .absolute()
@@ -17234,7 +17558,7 @@ impl Render for CockpitShell {
                                         .h(px(crate::theme::AMBIENT_SLIVER_HEIGHT_PX)),
                                 )
                             })
-                            .child(terminal_panel)
+                            .child(center_stage_panel)
                             .when_some(status_bar_element, |el, bar| el.child(bar))
                             .when_some(ambient_panel, |el, sliver| el.child(sliver))
                             .when_some(ambient_popover_overlay, |el, popover| el.child(popover)),

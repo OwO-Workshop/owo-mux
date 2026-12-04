@@ -1057,7 +1057,7 @@ fn render_discovered_artifact_row(
             MouseButton::Left,
             cx.listener(move |shell, _, window, cx| {
                 cx.stop_propagation();
-                shell.open_discovered_artifact(item_for_row.clone(), window, cx);
+                shell.open_discovered_artifact_in_center_stage(item_for_row.clone(), window, cx);
             }),
         )
         .child(

@@ -700,6 +700,7 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         keep_alive_popover_open: false,
         keep_alive_error: None,
         artifact: &artifact_state,
+        center_view: &owo_mux_core::CenterStageView::Terminal,
         tickets: &tickets_state,
         last_error: None,
     });

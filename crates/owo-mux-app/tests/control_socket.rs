@@ -493,7 +493,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(41)
+            Some(43)
         );
         assert_eq!(
             responses[3]
@@ -597,7 +597,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(53)
+            Some(55)
         );
         assert_eq!(
             responses[1]
@@ -637,7 +637,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(53)
+            Some(55)
         );
         assert_eq!(
             responses[1]
@@ -5473,5 +5473,77 @@ fn ctl_terminal_settings_themes_ghostty_import_and_settings_tab_round_trip_over_
         Some("terminal")
     );
 
+    Ok(())
+}
+
+#[test]
+fn ctl_ui_open_and_close_parse_strict_surface_allowlist() -> TestResult {
+    for surface in owo_mux_core::OwOUiSurface::ALL {
+        let with_flag = parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "ui".into(),
+            "open".into(),
+            "--surface".into(),
+            surface.as_str().into(),
+        ])?;
+        assert_eq!(
+            with_flag,
+            CliCommand::Ctl {
+                command: ControlCommand::OpenUiSurface { surface },
+                socket_path: None,
+            }
+        );
+
+        let with_positional = parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "ui".into(),
+            "open".into(),
+            surface.as_str().into(),
+        ])?;
+        assert_eq!(
+            with_positional,
+            CliCommand::Ctl {
+                command: ControlCommand::OpenUiSurface { surface },
+                socket_path: None,
+            }
+        );
+    }
+
+    let closed = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "ui".into(),
+        "close".into(),
+    ])?;
+    assert_eq!(
+        closed,
+        CliCommand::Ctl {
+            command: ControlCommand::CloseCenterView,
+            socket_path: None,
+        }
+    );
+
+    assert!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "ui".into(),
+            "open".into(),
+            "--surface".into(),
+            "https://evil.example".into(),
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "ui".into(),
+            "open".into(),
+        ])
+        .is_err()
+    );
     Ok(())
 }

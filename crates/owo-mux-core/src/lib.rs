@@ -19,6 +19,7 @@ mod icon_packs;
 mod input;
 mod json;
 mod notifications;
+mod owo_ui;
 mod palette;
 mod power;
 mod prompt_edit;
@@ -226,6 +227,20 @@ pub use notifications::{
     MAX_VISIBLE_TOASTS, TOAST_MS_PER_SECOND, Toast, ToastAction, ToastActionButton, ToastCenter,
     ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest,
     notification_category_enabled, resolve_toast_accent_color, serialize_toast_payload,
+};
+#[cfg(unix)]
+pub use owo_ui::validate_owo_ui_socket_path_before_connect;
+pub use owo_ui::{
+    CenterStageView, OWO_ARTIFACT_SCHEME, OWO_UI_MAX_POST_BODY_BYTES, OWO_UI_MAX_RESPONSE_BYTES,
+    OWO_UI_SCHEME, OWO_UI_SOCKET_IO_TIMEOUT_MS, OWO_UI_SOCKET_RELATIVE_PATH,
+    OWO_UI_SOCKET_SECURITY_CONTEXT, OWO_UI_SOCKET_UNAVAILABLE_CONTEXT, OWO_UI_STRICT_CSP,
+    OwOUiHttpResponse, OwOUiSurface, SidebarMenuInstalledProducts, SidebarMenuItem,
+    SidebarMenuTarget, build_owo_artifact_uri, build_sidebar_menu_items,
+    default_owo_ui_socket_path, default_owo_ui_socket_path_from, fetch_owo_ui_unix_socket,
+    format_owo_ui_http_request, is_owo_ui_socket_unavailable_error,
+    parse_owo_artifact_request_path, parse_owo_ui_http_response, parse_owo_ui_request_target,
+    render_owo_ui_offline_fallback_html, resolve_owo_cli_binary, resolve_owo_cli_binary_in,
+    resolve_scoped_artifact_file,
 };
 pub use palette::{
     DEFAULT_MAX_PALETTE_RESULTS, FuzzyMatch, MAX_PALETTE_QUERY_CHARS,

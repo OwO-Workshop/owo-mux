@@ -46,6 +46,7 @@ use crate::notifications::{
     ToastActionButton, ToastCenter, ToastId, ToastKind, ToastPushOutcome, ToastRequest,
     resolve_toast_accent_color, serialize_toast_payload,
 };
+use crate::owo_ui::{CenterStageView, OwOUiSurface};
 use crate::power::KeepAliveSummary;
 #[cfg(any(test, feature = "sim"))]
 use crate::power::{KeepAliveController, PowerEnvironment, SimPowerAssertion};
@@ -358,6 +359,8 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "reset_layout"
         | "open_artifact"
         | "close_artifact"
+        | "open_ui_surface"
+        | "close_center_view"
         | "register_wasm_panel"
         | "reload_panel"
         | "set_layout"
@@ -1713,6 +1716,13 @@ pub enum ControlCommand {
     },
     /// Tears down the active Artifact `WKWebView` and loopback asset server cleanly.
     CloseArtifact,
+    /// Opens a validated `owo-ui://<surface>/` product surface inside the Center Stage `WKWebView`.
+    OpenUiSurface {
+        /// Compile-time allowlisted OwO product surface (`config|mux|speak|hardware|harness|install|approve`).
+        surface: OwOUiSurface,
+    },
+    /// Closes any active Center Stage `WKWebView` (`owo-ui` or local HTML artifact) and returns to the active Terminal.
+    CloseCenterView,
     /// Registers a local Rust -> WASM Panel bundle and optionally opens it immediately.
     RegisterWasmPanel {
         /// Unique identifier for referencing or reloading this WASM Panel.
@@ -1979,6 +1989,8 @@ impl ControlCommand {
             | Self::ResetLayout
             | Self::OpenArtifact { .. }
             | Self::CloseArtifact
+            | Self::OpenUiSurface { .. }
+            | Self::CloseCenterView
             | Self::RegisterWasmPanel { .. }
             | Self::ReloadPanel { .. }
             | Self::SetLayout { .. }
@@ -2029,6 +2041,8 @@ impl ControlCommand {
             Self::ResetLayout => "reset_layout",
             Self::OpenArtifact { .. } => "open_artifact",
             Self::CloseArtifact => "close_artifact",
+            Self::OpenUiSurface { .. } => "open_ui_surface",
+            Self::CloseCenterView => "close_center_view",
             Self::RegisterWasmPanel { .. } => "register_wasm_panel",
             Self::ReloadPanel { .. } => "reload_panel",
             Self::SetLayout { .. } => "set_layout",
@@ -2753,6 +2767,23 @@ impl ControlCommand {
                 reject_unknown_keys(name, args, &[])?;
                 Ok(Self::CloseArtifact)
             }
+            "open_ui_surface" => {
+                reject_unknown_keys(name, args, &["surface"])?;
+                let raw_surface = require_non_empty_string(name, args, "surface")?;
+                let surface = OwOUiSurface::parse(&raw_surface).ok_or_else(|| {
+                    ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: format!(
+                            "unknown surface `{raw_surface}` (expected config, mux, speak, hardware, harness, install, or approve)"
+                        ),
+                    }
+                })?;
+                Ok(Self::OpenUiSurface { surface })
+            }
+            "close_center_view" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::CloseCenterView)
+            }
             "register_wasm_panel" => {
                 reject_unknown_keys(name, args, &["id", "path", "title", "open"])?;
                 let id = require_non_empty_string(name, args, "id")?;
@@ -3338,6 +3369,7 @@ impl ControlCommand {
             | Self::ListPanels
             | Self::ResetLayout
             | Self::CloseArtifact
+            | Self::CloseCenterView
             | Self::GetKeepAliveStatus
             | Self::ToggleKeepAlive
             | Self::ConfirmTicketLauncher
@@ -3664,6 +3696,9 @@ impl ControlCommand {
                 if let Some(title) = title {
                     map.insert("title".into(), JsonValue::String(title.clone()));
                 }
+            }
+            Self::OpenUiSurface { surface } => {
+                map.insert("surface".into(), surface.to_json());
             }
             Self::RegisterWasmPanel {
                 id,
@@ -5299,6 +5334,8 @@ pub struct CockpitStateSnapshot<'a> {
     pub keep_alive_error: Option<&'a str>,
     /// Active Artifact / WASM Panel metadata snapshot.
     pub artifact: &'a ArtifactStateSnapshot,
+    /// Active Center Stage view (`terminal`, `owo_ui`, or `artifact`).
+    pub center_view: &'a CenterStageView,
     /// Tickets Panel filter, sync, list, and Dispatch launcher snapshot.
     pub tickets: &'a TicketsStateSnapshot,
     /// Latest top-level cockpit runtime or startup error banner, if any.
@@ -5765,6 +5802,7 @@ pub fn serialize_cockpit_state(snapshot: &CockpitStateSnapshot<'_>) -> JsonValue
         "artifact".into(),
         serialize_artifact_state_payload(snapshot.artifact),
     );
+    out.insert("center_view".into(), snapshot.center_view.to_json());
     out.insert(
         "tickets".into(),
         serialize_tickets_state_payload(snapshot.tickets),
@@ -6720,6 +6758,8 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
             | "open_artifact"
             | "reload_panel"
             | "close_artifact"
+            | "open_ui_surface"
+            | "close_center_view"
             | "register_wasm_panel"
             | "list_tickets"
             | "set_ticket_filter"
@@ -8001,6 +8041,25 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
+            "open_ui_surface",
+            "Open a validated owo-ui://<surface>/ surface over the local 0600 Unix socket inside the Center Stage WKWebView.",
+            json_object_schema(
+                &[(
+                    "surface",
+                    SchemaType::StringEnum(&[
+                        "config", "mux", "speak", "hardware", "harness", "install", "approve",
+                    ]),
+                    "Allowlisted OwO UI surface slug (config|mux|speak|hardware|harness|install|approve)",
+                )],
+                &["surface"],
+            ),
+        ),
+        tool_descriptor(
+            "close_center_view",
+            "Close any active Center Stage WKWebView (owo-ui or local HTML artifact) and return to the active Terminal.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
             "register_wasm_panel",
             "Register a validated Rust -> WASM visualization directory (index.html + .wasm) as a reloadable Panel.",
             json_object_schema(
@@ -8711,6 +8770,8 @@ enum SchemaType {
     NullableString,
     /// Array-of-strings schema `{ "type": "array", "items": { "type": "string" } }`.
     StringArray,
+    /// Restricted string enum schema `{ "type": "string", "enum": [...] }`.
+    StringEnum(&'static [&'static str]),
 }
 
 /// Shared MCP schema description listing all built-in OwO Standard Buddy character slugs.
@@ -8762,6 +8823,18 @@ fn json_object_schema(properties: &[(&str, SchemaType, &str)], required: &[&str]
                 let mut item_schema = BTreeMap::new();
                 item_schema.insert("type".into(), JsonValue::String("string".into()));
                 prop.insert("items".into(), JsonValue::Object(item_schema));
+            }
+            SchemaType::StringEnum(variants) => {
+                prop.insert("type".into(), JsonValue::String("string".into()));
+                prop.insert(
+                    "enum".into(),
+                    JsonValue::Array(
+                        variants
+                            .iter()
+                            .map(|variant| JsonValue::String((*variant).into()))
+                            .collect(),
+                    ),
+                );
             }
         }
         prop.insert(
@@ -8956,6 +9029,8 @@ pub struct SimControlServer {
     active_wasm_id: Option<String>,
     /// Currently loaded simulated Artifact metadata, or `None` when closed.
     active_artifact: Option<SimActiveArtifact>,
+    /// Active simulated Center Stage view (`Terminal`, `OwOUi`, or `Artifact`).
+    center_view: CenterStageView,
     /// Latest simulated Artifact error banner message, if any.
     artifact_error: Option<String>,
     /// Monotonic counter incremented on each local/WASM Artifact open or reload for test assertions.
@@ -9045,6 +9120,7 @@ impl SimControlServer {
             wasm_panels: BTreeMap::new(),
             active_wasm_id: None,
             active_artifact: None,
+            center_view: CenterStageView::Terminal,
             artifact_error: None,
             artifact_revision: 0,
             ticket_records: Vec::new(),
@@ -9496,6 +9572,7 @@ impl ControlServer for SimControlServer {
                     keep_alive_popover_open: false,
                     keep_alive_error: self.keep_alive_error.as_deref(),
                     artifact: &artifact,
+                    center_view: &self.center_view,
                     tickets: &tickets,
                     last_error: self.last_error.as_deref(),
                 };
@@ -10013,6 +10090,14 @@ impl ControlServer for SimControlServer {
                 let display_title = title.unwrap_or_else(|| resolved.display_label());
                 let (resolved_url, revision) =
                     self.record_sim_opened_artifact(&resolved, display_title.clone(), None)?;
+                if let (Some(root), Some(entry)) =
+                    (resolved.root_dir(), resolved.entry_relative_path())
+                {
+                    self.center_view = CenterStageView::Artifact {
+                        path: root.join(entry),
+                        title: display_title.clone(),
+                    };
+                }
                 let mut out = BTreeMap::new();
                 out.insert("opened".into(), JsonValue::Bool(true));
                 out.insert(
@@ -10035,12 +10120,33 @@ impl ControlServer for SimControlServer {
                 let had_active_artifact = self.active_artifact.take().is_some();
                 self.active_wasm_id = None;
                 self.artifact_error = None;
+                if matches!(self.center_view, CenterStageView::Artifact { .. }) {
+                    self.center_view = CenterStageView::Terminal;
+                }
                 let mut out = BTreeMap::new();
                 out.insert("closed".into(), JsonValue::Bool(true));
                 out.insert(
                     "had_active_artifact".into(),
                     JsonValue::Bool(had_active_artifact),
                 );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::OpenUiSurface { surface } => {
+                self.center_view = CenterStageView::OwOUi { surface };
+                let mut out = BTreeMap::new();
+                out.insert("opened".into(), JsonValue::Bool(true));
+                out.insert("surface".into(), surface.to_json());
+                out.insert("uri".into(), JsonValue::String(surface.uri()));
+                out.insert("center_view".into(), self.center_view.to_json());
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::CloseCenterView => {
+                let had_active_view = !self.center_view.is_terminal();
+                self.center_view = CenterStageView::Terminal;
+                let mut out = BTreeMap::new();
+                out.insert("closed".into(), JsonValue::Bool(true));
+                out.insert("had_active_view".into(), JsonValue::Bool(had_active_view));
+                out.insert("center_view".into(), self.center_view.to_json());
                 Ok(JsonValue::Object(out))
             }
             ControlCommand::RegisterWasmPanel {

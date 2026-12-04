@@ -4009,12 +4009,15 @@ impl SettingsWindow {
                                     .w_full()
                                     .min_w_0()
                                     .flex()
-                                    .flex_wrap()
+                                    .flex_nowrap()
                                     .items_center()
                                     .gap_2()
                                     .child(
                                         div()
+                                            .flex_1()
                                             .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(colors.text_primary))
@@ -4023,6 +4026,7 @@ impl SettingsWindow {
                                     .child(
                                         div()
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .px_1p5()
                                             .py_0p5()
                                             .rounded_sm()
@@ -4038,6 +4042,8 @@ impl SettingsWindow {
                                 div()
                                     .w_full()
                                     .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .text_color(rgb(colors.text_muted))
                                     .child(detail_line),

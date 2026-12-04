@@ -290,7 +290,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 41);
+    assert_eq!(tool_names.len(), 43);
     for expected in [
         "get_state",
         "get_settings",
@@ -305,6 +305,8 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "reset_layout",
         "open_artifact",
         "close_artifact",
+        "open_ui_surface",
+        "close_center_view",
         "register_wasm_panel",
         "reload_panel",
         "set_layout",
@@ -373,7 +375,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 53);
+    assert_eq!(opt_in_names.len(), 55);
     for orchestrate_tool in [
         "create_session",
         "dispatch_ticket",
@@ -6016,6 +6018,110 @@ fn mcp_navigate_ui_settings_tab_and_validation() -> TestResult {
     };
     let round_tripped = ControlCommand::from_tool_call("navigate_ui", &cmd.to_wire_params())?;
     assert_eq!(cmd, round_tripped);
+
+    Ok(())
+}
+
+#[test]
+fn open_ui_surface_and_close_center_view_enforce_enum_allowlist_and_report_state() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let initial_state = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_state","arguments":{}}}"#,
+    )?)?;
+    assert_eq!(
+        initial_state
+            .get("center_view")
+            .and_then(|c| c.get("kind"))
+            .and_then(JsonValue::as_str),
+        Some("terminal")
+    );
+
+    let opened = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_ui_surface","arguments":{"surface":"mux"}}}"#,
+    )?)?;
+    assert_eq!(
+        opened.get("opened").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        opened.get("surface").and_then(JsonValue::as_str),
+        Some("mux")
+    );
+    assert_eq!(
+        opened.get("uri").and_then(JsonValue::as_str),
+        Some("owo-ui://mux/")
+    );
+
+    let state_after_open = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_state","arguments":{}}}"#,
+    )?)?;
+    assert_eq!(
+        state_after_open
+            .get("center_view")
+            .and_then(|c| c.get("kind"))
+            .and_then(JsonValue::as_str),
+        Some("owo_ui")
+    );
+    assert_eq!(
+        state_after_open
+            .get("center_view")
+            .and_then(|c| c.get("surface"))
+            .and_then(JsonValue::as_str),
+        Some("mux")
+    );
+
+    for bad_args in [
+        r#"{"surface":"https://evil.example"}"#,
+        r#"{"surface":"unknown"}"#,
+        r#"{}"#,
+        r#"{"surface":"mux","extra":true}"#,
+    ] {
+        let resp = call_mcp(
+            &mut server,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"open_ui_surface","arguments":{bad_args}}}}}"#
+            ),
+        )?;
+        assert_eq!(
+            resp.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(JSONRPC_INVALID_PARAMS),
+            "expected INVALID_PARAMS for {bad_args}"
+        );
+    }
+
+    let closed = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"close_center_view","arguments":{}}}"#,
+    )?)?;
+    assert_eq!(
+        closed.get("had_active_view").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        closed
+            .get("center_view")
+            .and_then(|c| c.get("kind"))
+            .and_then(JsonValue::as_str),
+        Some("terminal")
+    );
+
+    for surface in owo_mux_core::OwOUiSurface::ALL {
+        let cmd = ControlCommand::OpenUiSurface { surface };
+        let rt = ControlCommand::from_tool_call("open_ui_surface", &cmd.to_wire_params())?;
+        assert_eq!(cmd, rt);
+    }
+    let close_rt = ControlCommand::from_tool_call(
+        "close_center_view",
+        &ControlCommand::CloseCenterView.to_wire_params(),
+    )?;
+    assert_eq!(close_rt, ControlCommand::CloseCenterView);
 
     Ok(())
 }

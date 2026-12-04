@@ -268,6 +268,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                     let flushed_via_window = window_handle
                         .update(cx, |shell, _window, _cx| {
                             shell.persist_sessions_on_quit();
+                            shell.shutdown_center_webview();
                             shell.shutdown_sessions();
                             shell.shutdown_control_socket();
                             shell.shutdown_keep_alive();
@@ -279,6 +280,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                     {
                         cockpit.update(cx, |shell, _cx| {
                             shell.persist_sessions_on_quit();
+                            shell.shutdown_center_webview();
                             shell.shutdown_sessions();
                             shell.shutdown_control_socket();
                             shell.shutdown_keep_alive();
