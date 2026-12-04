@@ -25,7 +25,9 @@ pub(crate) use ambient_sliver::{
     render_ambient_style_popover_overlay,
 };
 pub(crate) use artifact_webview::{
-    ArtifactListProps, ArtifactPanelHost, render_artifact_tab_content,
+    ArtifactHoverPreviewState, ArtifactListProps, ArtifactPanelHost, ArtifactPreviewKey,
+    ArtifactPreviewProps, HoverLeaveOutcome, PREVIEW_HOVER_DEBOUNCE_MS,
+    PREVIEW_HOVER_LEAVE_GRACE_MS, compute_artifact_preview_layout, render_artifact_tab_content,
 };
 pub(crate) use buddies_sliver::{
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
