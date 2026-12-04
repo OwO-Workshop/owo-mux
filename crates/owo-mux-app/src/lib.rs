@@ -21,6 +21,7 @@ pub mod settings_window;
 mod sidebar_rename;
 pub mod standard_pack;
 pub mod system_metrics;
+mod terminal_bridge;
 mod terminal_canvas;
 mod theme;
 pub mod wakeup;

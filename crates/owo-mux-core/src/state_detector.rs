@@ -679,6 +679,7 @@ pub struct SessionStateDetector {
     activity_window_start_ms: u64,
     activity_window_bytes: usize,
     enter_grace_until_ms: Option<u64>,
+    awaiting_post_enter_burst: bool,
 }
 
 impl SessionStateDetector {
@@ -703,6 +704,7 @@ impl SessionStateDetector {
             activity_window_start_ms: 0,
             activity_window_bytes: 0,
             enter_grace_until_ms: None,
+            awaiting_post_enter_burst: false,
         }
     }
 
@@ -719,6 +721,14 @@ impl SessionStateDetector {
     /// Returns `true` when Layer 1 (`OSC 7501` or `OSC 9;4`) currently owns lifecycle status.
     pub const fn is_layer1_status_owned(&self) -> bool {
         self.osc7501_active || self.progress_active
+    }
+
+    /// Returns `true` when this Session is `Running` inside post-Enter grace awaiting its first output burst.
+    pub fn is_thinking_grace(&self, now_ms: u64) -> bool {
+        let in_grace = self
+            .enter_grace_until_ms
+            .is_some_and(|until| now_ms < until);
+        self.status == SessionStatus::Running && self.awaiting_post_enter_burst && in_grace
     }
 
     /// Returns `true` when bottom visible viewport rows display an active working/thinking/interrupt indicator
@@ -902,6 +912,7 @@ impl SessionStateDetector {
 
         if self.activity_window_bytes >= OUTPUT_BURST_THRESHOLD_BYTES && !idle_shell_prompt {
             self.had_work = true;
+            self.awaiting_post_enter_burst = false;
             if !self.is_layer1_status_owned()
                 && !matches!(
                     self.status,
@@ -924,6 +935,9 @@ impl SessionStateDetector {
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             // Clamp deadline at u64::MAX so extreme monotonic timestamps never wrap.
             self.enter_grace_until_ms = Some(now_ms.saturating_add(POST_ENTER_GRACE_MS));
+            self.awaiting_post_enter_burst = true;
+            self.activity_window_start_ms = now_ms;
+            self.activity_window_bytes = 0;
             self.last_output_ms = Some(now_ms);
             self.had_work = true;
             self.shell_at_prompt = false;
@@ -972,6 +986,7 @@ impl SessionStateDetector {
                 self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = true;
                 self.enter_grace_until_ms = None;
+                self.awaiting_post_enter_burst = false;
                 self.attention_from_silence = false;
                 if self.status != SessionStatus::Error {
                     self.finish_cleanly();
@@ -1002,6 +1017,7 @@ impl SessionStateDetector {
         self.attention_from_silence = false;
         self.had_work = false;
         self.enter_grace_until_ms = None;
+        self.awaiting_post_enter_burst = false;
         self.status = status_for_exit_code(exit_code);
         self.status
     }
@@ -1016,6 +1032,7 @@ impl SessionStateDetector {
         self.pending_completion_on_subagents_idle = false;
         self.unread_completion = false;
         self.attention_from_silence = false;
+        self.awaiting_post_enter_burst = false;
         self.status = SessionStatus::Error;
         self.status
     }
@@ -1315,6 +1332,7 @@ impl SessionStateDetector {
         let had_active_work =
             self.status == SessionStatus::Running || self.had_work || self.unread_completion;
         self.had_work = false;
+        self.awaiting_post_enter_burst = false;
         self.attention_from_silence = false;
         if !self.is_focused && had_active_work {
             self.unread_completion = true;
