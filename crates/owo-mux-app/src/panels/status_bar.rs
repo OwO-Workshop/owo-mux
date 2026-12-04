@@ -1,8 +1,9 @@
 use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
-use owo_mux_core::{StatusBarSegment, StatusBarTone, StatusBarView, ThemeColors};
+use owo_mux_core::{AuditUrgency, StatusBarSegment, StatusBarTone, StatusBarView, ThemeColors};
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
+use crate::theme;
 
 /// Fixed height in logical pixels of the condensed Bottom Status Bar (24 px aligns flush with the Left Sidebar shortcut strip and Right Tickets footer).
 pub const STATUS_BAR_HEIGHT_PX: f32 = 24.0;
@@ -18,6 +19,41 @@ const STATUS_BAR_HOST_LABEL_MAX_WIDTH_PX: f32 = 112.0;
 /// Returns the crisp `DEBUG` status-bar indicator label only when `debug_mode` is active (zero elements when off).
 pub(crate) const fn status_bar_debug_badge_label(debug_mode: bool) -> Option<&'static str> {
     if debug_mode { Some("DEBUG") } else { None }
+}
+
+/// Smoothly breathing border, surface, and label RGB colors for the Daily Audit status-bar button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AuditPillBreathingColors {
+    /// Border outline breathing toward the urgency accent color.
+    pub(crate) border: u32,
+    /// Subtle surface tint breathing between `bg_surface` and the urgency accent color.
+    pub(crate) bg: u32,
+    /// Label text breathing toward the urgency accent color.
+    pub(crate) text: u32,
+    /// Hover border accent color.
+    pub(crate) accent: u32,
+}
+
+/// Computes smoothly breathing border, surface, and label RGB colors for the Daily Audit status-bar button (`RULE-024`).
+///
+/// Maps `AuditUrgency::DueSoon` to `colors.context_warn` (yellow) and `AuditUrgency::Overdue` to `colors.status_error` (red).
+pub(crate) fn resolve_audit_pill_breathing_colors(
+    urgency: AuditUrgency,
+    now_ms: u64,
+    colors: ThemeColors,
+) -> AuditPillBreathingColors {
+    let accent = match urgency {
+        AuditUrgency::DueSoon => colors.context_warn,
+        AuditUrgency::Overdue => colors.status_error,
+        AuditUrgency::UpToDate => colors.text_muted,
+    };
+    let breath = theme::smooth_breathing_intensity(now_ms, theme::CMD_B_BREATH_PERIOD_MS);
+    AuditPillBreathingColors {
+        border: theme::blend_rgb(colors.border_subtle, accent, 0.35 + 0.65 * breath),
+        bg: theme::blend_rgb(colors.bg_surface, accent, 0.06 + 0.18 * breath),
+        text: theme::blend_rgb(colors.text_secondary, accent, 0.55 + 0.45 * breath),
+        accent,
+    }
 }
 
 /// Maps a semantic `StatusBarTone` to its active `ThemeColors` 24-bit RGB hex value.
@@ -63,12 +99,14 @@ fn render_status_bar_segment(segment: &StatusBarSegment, colors: ThemeColors) ->
 
 /// Renders the condensed 24 px Bottom Status Bar strictly beneath the center Terminal column.
 ///
-/// Clicking any of the right-hand CPU / RAM / Disk stats toggles the `⌘S` System Monitor overlay.
+/// Clicking the optional breathing Daily Audit button nudges the active agent Session to run
+/// the next due audit; clicking any of the right-hand CPU / RAM / Disk stats toggles `⌘S`.
 pub(crate) fn render_status_bar(
     view: &StatusBarView,
     colors: ThemeColors,
     debug_mode: bool,
     debug_hud_open: bool,
+    breathing_now_ms: u64,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
     let mut left_strip = div()
@@ -204,6 +242,40 @@ pub(crate) fn render_status_bar(
         container
     });
 
+    let audit_pill = view.audit_pill.as_ref().map(|pill| {
+        let palette = resolve_audit_pill_breathing_colors(pill.urgency, breathing_now_ms, colors);
+        let hover_bg = theme::blend_rgb(colors.bg_surface_hover, palette.accent, 0.28);
+        let tooltip = pill.tooltip.clone();
+        div()
+            .id("status-bar-daily-audit-button")
+            .flex_shrink_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .h(px(STATUS_BAR_PILL_HEIGHT_PX))
+            .px_1p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .border_1()
+            .border_color(rgb(palette.border))
+            .bg(rgb(palette.bg))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.text))
+            .hover(move |style| style.bg(rgb(hover_bg)).border_color(rgb(palette.accent)))
+            .tooltip(simple_tooltip_builder(tooltip, colors))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, window, cx| {
+                    cx.stop_propagation();
+                    shell.nudge_active_session_daily_audit(window, cx);
+                }),
+            )
+            .child(pill.label.clone())
+    });
+
     let debug_badge = status_bar_debug_badge_label(debug_mode).map(|label| {
         let badge_label = if debug_hud_open { "DEBUG · F3" } else { label };
         div()
@@ -266,6 +338,7 @@ pub(crate) fn render_status_bar(
         .justify_between()
         .gap_1p5()
         .child(left_strip)
+        .when_some(audit_pill, |el, pill| el.child(pill))
         .when_some(debug_badge, |el, badge| el.child(badge))
         .when_some(system_pill, |el, pill| el.child(pill))
 }
@@ -273,12 +346,38 @@ pub(crate) fn render_status_bar(
 #[cfg(test)]
 mod tests {
     use owo_mux_core::{
-        CpuMetrics, HostId, MemoryMetrics, SessionTelemetry, StatusBarInput, StatusBarSegmentKind,
-        StatusBarSettings, StatusBarTone, StorageVolume, SystemMetricsSnapshot, ThemeColors,
-        ThemePreset, UsageCacheState, project_status_bar,
+        AuditUrgency, CpuMetrics, HostId, MemoryMetrics, SessionTelemetry, StatusBarInput,
+        StatusBarSegmentKind, StatusBarSettings, StatusBarTone, StorageVolume,
+        SystemMetricsSnapshot, ThemeColors, ThemePreset, UsageCacheState, project_status_bar,
     };
 
-    use super::{STATUS_BAR_HEIGHT_PX, status_bar_debug_badge_label, status_bar_tone_color};
+    use super::{
+        STATUS_BAR_HEIGHT_PX, resolve_audit_pill_breathing_colors, status_bar_debug_badge_label,
+        status_bar_tone_color,
+    };
+
+    #[test]
+    fn audit_pill_breathing_colors_use_warn_yellow_and_error_red_and_pulse_smoothly() {
+        let colors = ThemeColors::from_preset(ThemePreset::Midnight);
+        let peak_ms = crate::theme::CMD_B_BREATH_PERIOD_MS / 2;
+
+        let due_trough = resolve_audit_pill_breathing_colors(AuditUrgency::DueSoon, 0, colors);
+        let due_peak = resolve_audit_pill_breathing_colors(AuditUrgency::DueSoon, peak_ms, colors);
+        assert_eq!(due_trough.accent, colors.context_warn);
+        assert_eq!(due_peak.border, colors.context_warn);
+        assert_eq!(due_peak.text, colors.context_warn);
+        assert_ne!(due_trough.border, due_peak.border);
+        assert_ne!(due_trough.bg, due_peak.bg);
+
+        let overdue_trough = resolve_audit_pill_breathing_colors(AuditUrgency::Overdue, 0, colors);
+        let overdue_peak =
+            resolve_audit_pill_breathing_colors(AuditUrgency::Overdue, peak_ms, colors);
+        assert_eq!(overdue_trough.accent, colors.status_error);
+        assert_eq!(overdue_peak.border, colors.status_error);
+        assert_eq!(overdue_peak.text, colors.status_error);
+        assert_ne!(overdue_trough.border, overdue_peak.border);
+        assert_ne!(overdue_peak.border, due_peak.border);
+    }
 
     #[test]
     fn status_bar_height_and_tone_colors_match_contract() {

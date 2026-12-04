@@ -11,6 +11,7 @@ mod buddies;
 mod context_drawer;
 mod control;
 mod controller;
+mod daily_audit;
 mod debug_perf;
 mod domain;
 mod error;
@@ -181,6 +182,17 @@ pub use control::{
     tool_tier_by_name, validate_unix_socket_path, validate_wasm_panel_id,
 };
 pub use controller::{CockpitController, ExternalAppReleaseOutcome};
+pub use daily_audit::{
+    AuditLogReadOutcome, AuditUrgency, DAILY_AUDIT_OVERDUE_THRESHOLD_DAYS,
+    DAILY_AUDIT_REFRESH_INTERVAL_MS, DAILY_AUDIT_STRATEGIES, DailyAuditStatus,
+    MAX_AUDIT_LOG_FILE_BYTES, RemoteDailyAuditProbe, StatusBarAuditPill, audit_log_candidate_paths,
+    audit_log_candidate_slugs, build_daily_audit_nudge_prompt, build_remote_daily_audit_script,
+    build_remote_daily_audit_script_for_cwd, civil_date_to_days_since_epoch,
+    classify_audit_urgency, days_since_epoch_to_civil_date, format_iso_ymd, is_valid_audit_slug,
+    is_valid_civil_date, parse_daily_audit_log, parse_iso_ymd, parse_remote_daily_audit_output,
+    project_status_bar_audit_pill, read_local_audit_log_from_env, resolve_audit_log_path,
+    sanitize_audit_slug,
+};
 pub use debug_perf::{
     DEBUG_FRAME_RING_CAPACITY, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
     DEBUG_MODE_REQUIRED_ERROR, DebugBenchmarkMetric, DebugBenchmarkSuiteReport, DebugHudSnapshot,
