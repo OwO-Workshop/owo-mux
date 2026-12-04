@@ -1,11 +1,12 @@
 #![cfg(feature = "sim")]
 
 use owo_mux_core::{
-    CockpitRuntime, CoreError, FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, Host, HostId, KeyModifiers,
-    OSC_7501_CAPABILITY_RESPONSE, OscSignalScanner, POST_ENTER_GRACE_MS, ProgramStatusEvent,
-    ProgramStatusState, SILENCE_DEBOUNCE_MS, SessionProcessLiveness, SessionStateDetector,
-    SessionStatus, ShellIntegrationEvent, SimSessionBackend, SimTerminalBackend, TerminalBackend,
-    TerminalEvent, TerminalKeyInput, TerminalProgressState, TerminalSize,
+    CockpitRuntime, CoreError, FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, FOCUS_REDRAW_SUPPRESSION_MS,
+    Host, HostId, KeyModifiers, OSC_7501_CAPABILITY_RESPONSE, OscSignalScanner,
+    POST_ENTER_GRACE_MS, ProgramStatusEvent, ProgramStatusState, SILENCE_DEBOUNCE_MS,
+    SessionProcessLiveness, SessionStateDetector, SessionStatus, ShellIntegrationEvent,
+    SimSessionBackend, SimTerminalBackend, TerminalBackend, TerminalEvent, TerminalKeyInput,
+    TerminalProgressState, TerminalSize, ViewportActivity,
 };
 
 fn build_sim_runtime() -> Result<CockpitRuntime<SimSessionBackend, SimTerminalBackend>, CoreError> {
@@ -1041,5 +1042,199 @@ fn detector_viewport_active_work_indicators_suppress_silence_and_allow_permissio
     assert_eq!(
         detector.on_tick(cleared_at + SILENCE_DEBOUNCE_MS),
         SessionStatus::NeedsAttention
+    );
+}
+
+#[test]
+fn detector_classifies_viewport_3_way_promotes_interactive_prompts_and_settles_idle_prompts() {
+    let to_lines = |slice: &[&str]| -> Vec<String> { slice.iter().map(|s| (*s).into()).collect() };
+
+    assert_eq!(
+        SessionStateDetector::classify_viewport_activity(&to_lines(&[
+            "Should I run tests?",
+            "────────────────────────────────────────",
+            "● Agent(self: Ticket #42 Worker) · Model X  Reading file · 4m52s",
+            "────────────────────────────────────────",
+            ">",
+            "agy · ctx 35% · main",
+        ])),
+        ViewportActivity::ActiveWork
+    );
+    assert_eq!(
+        SessionStateDetector::classify_viewport_activity(&to_lines(&[
+            "● Running command · 12s",
+            "ctrl+c to stop",
+        ])),
+        ViewportActivity::ActiveWork
+    );
+    assert_eq!(
+        SessionStateDetector::classify_viewport_activity(&to_lines(&[
+            "Run command: cargo test --workspace",
+            "> 1. Yes, run command",
+            "  2. Always allow",
+            "↑/↓ Navigate · tab Amend",
+        ])),
+        ViewportActivity::InteractivePrompt
+    );
+    assert_eq!(
+        SessionStateDetector::classify_viewport_activity(&to_lines(&[
+            "I found two config files in this repository.",
+            "Which one should I edit?",
+            "────────────────────────────────────────",
+            ">",
+            "────────────────────────────────────────",
+            "agy · ctx 22% · ? for shortcuts",
+        ])),
+        ViewportActivity::InteractivePrompt
+    );
+    assert_eq!(
+        SessionStateDetector::classify_viewport_activity(&to_lines(&[
+            "All unit tests pass and the diff is clean.",
+            "────────────────────────────────────────",
+            ">",
+            "────────────────────────────────────────",
+            "agy · ctx 22% · ? for shortcuts",
+        ])),
+        ViewportActivity::IdlePrompt
+    );
+    assert_eq!(
+        SessionStateDetector::classify_viewport_activity(&to_lines(&[
+            "PR #42 is ready for you to approve and merge.",
+            "────────────────────────────────────────",
+            "›",
+        ])),
+        ViewportActivity::IdlePrompt
+    );
+
+    let mut focused_prompt = SessionStateDetector::new(true);
+    focused_prompt.on_process_liveness(
+        SessionProcessLiveness {
+            foreground_job_active: true,
+        },
+        1_000,
+    );
+    assert_eq!(
+        focused_prompt.on_viewport_activity_changed(ViewportActivity::InteractivePrompt, 1_500),
+        SessionStatus::NeedsAttention
+    );
+    assert_eq!(
+        focused_prompt.on_focus_changed_at(true, 1_600),
+        SessionStatus::NeedsAttention
+    );
+    assert_eq!(
+        focused_prompt.on_user_input(b"\r", 2_000),
+        SessionStatus::Running
+    );
+
+    let mut focused_idle = SessionStateDetector::new(true);
+    focused_idle.on_process_liveness(
+        SessionProcessLiveness {
+            foreground_job_active: true,
+        },
+        1_000,
+    );
+    focused_idle.on_output_bytes(120, 1_100);
+    assert_eq!(
+        focused_idle.on_viewport_activity_changed(ViewportActivity::IdlePrompt, 1_500),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        focused_idle.on_tick(1_500 + SILENCE_DEBOUNCE_MS),
+        SessionStatus::Stopped
+    );
+    assert_eq!(focused_idle.next_tick_deadline_ms(), None);
+
+    let mut unfocused_idle = SessionStateDetector::new(false);
+    unfocused_idle.on_process_liveness(
+        SessionProcessLiveness {
+            foreground_job_active: true,
+        },
+        1_000,
+    );
+    unfocused_idle.on_output_bytes(120, 1_100);
+    unfocused_idle.on_viewport_activity_changed(ViewportActivity::IdlePrompt, 1_500);
+    assert_eq!(
+        unfocused_idle.on_tick(1_500 + SILENCE_DEBOUNCE_MS),
+        SessionStatus::NeedsAttention
+    );
+    assert_eq!(
+        unfocused_idle.on_focus_changed_at(true, 1_500 + SILENCE_DEBOUNCE_MS + 100),
+        SessionStatus::Stopped
+    );
+    assert_eq!(
+        unfocused_idle.on_tick(1_500 + SILENCE_DEBOUNCE_MS * 3),
+        SessionStatus::Stopped
+    );
+}
+
+#[test]
+fn detector_focus_clears_silence_attention_and_suppresses_focus_redraw_bursts() {
+    let mut detector = SessionStateDetector::new(false);
+    detector.on_process_liveness(
+        SessionProcessLiveness {
+            foreground_job_active: true,
+        },
+        1_000,
+    );
+    detector.on_output_bytes(64, 1_000);
+    assert_eq!(
+        detector.on_tick(1_000 + SILENCE_DEBOUNCE_MS),
+        SessionStatus::NeedsAttention
+    );
+    let focused_at = 1_000 + SILENCE_DEBOUNCE_MS + 500;
+    assert_eq!(
+        detector.on_focus_changed_at(true, focused_at),
+        SessionStatus::Stopped
+    );
+
+    let blurred_at = focused_at + 2_000;
+    assert_eq!(
+        detector.on_focus_changed_at(false, blurred_at),
+        SessionStatus::Stopped
+    );
+    assert_eq!(
+        detector.on_output_bytes(400, blurred_at + 200),
+        SessionStatus::Stopped
+    );
+    assert_eq!(
+        detector.on_output_bytes(400, blurred_at + FOCUS_REDRAW_SUPPRESSION_MS - 1),
+        SessionStatus::Stopped
+    );
+    assert_eq!(detector.next_tick_deadline_ms(), None);
+    assert_eq!(
+        detector.on_tick(blurred_at + 60_000),
+        SessionStatus::Stopped
+    );
+
+    detector.on_terminal_redraw(blurred_at + 70_000);
+    assert_eq!(
+        detector.on_output_bytes(512, blurred_at + 70_000 + FOCUS_REDRAW_SUPPRESSION_MS - 1),
+        SessionStatus::Stopped
+    );
+    assert_eq!(
+        detector.on_output_bytes(64, blurred_at + 70_000 + FOCUS_REDRAW_SUPPRESSION_MS),
+        SessionStatus::Running
+    );
+
+    let mut prompt_wakeup = SessionStateDetector::new(true);
+    prompt_wakeup.on_process_liveness(
+        SessionProcessLiveness {
+            foreground_job_active: true,
+        },
+        1_000,
+    );
+    prompt_wakeup.on_viewport_activity_changed(ViewportActivity::IdlePrompt, 1_100);
+    assert_eq!(
+        prompt_wakeup.on_tick(1_100 + SILENCE_DEBOUNCE_MS),
+        SessionStatus::Stopped
+    );
+    let switch_at = 1_100 + SILENCE_DEBOUNCE_MS + 500;
+    assert_eq!(
+        prompt_wakeup.on_focus_changed_at(false, switch_at),
+        SessionStatus::Stopped
+    );
+    assert_eq!(
+        prompt_wakeup.on_viewport_activity_changed(ViewportActivity::ActiveWork, switch_at + 100),
+        SessionStatus::Running
     );
 }

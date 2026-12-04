@@ -1,8 +1,8 @@
 use crate::agent_detect::{DetectedAgentKind, classify_statusline_footer_line};
 use crate::domain::SessionTelemetry;
 
-/// Number of bottom visible terminal rows scanned for Layer 2 footer telemetry (8 rows covers multi-line TUI footers without reaching deep scrollback).
-pub const FOOTER_TELEMETRY_TAIL_ROWS: usize = 8;
+/// Number of bottom visible terminal rows scanned for Layer 2 footer telemetry (14 rows covers stacked subagent tray lines, dividers, input box, and status bar without reaching deep scrollback).
+pub const FOOTER_TELEMETRY_TAIL_ROWS: usize = 14;
 /// Minimum interval in milliseconds between throttled Layer 2 footer telemetry scans (500 ms matches Layer 2 liveness cadence while capping FFI overhead).
 pub const TELEMETRY_POLL_INTERVAL_MS: u64 = 500;
 
@@ -15,6 +15,10 @@ const ROUND_HALF_UP_DIGIT: u8 = b'5';
 
 /// Subagent qualifier words accepted immediately before `agent(s)` or `subagent(s)` on TUI footers.
 const SUBAGENT_QUALIFIERS: &[&str] = &["local", "task", "background", "running", "active"];
+/// Bullet glyphs marking live `agy` active subagent tray rows (`● Agent(...)`, `• Agent(...)`, `◉ Agent(...)`) (`PROG-051`).
+const AGY_SUBAGENT_TRAY_BULLETS: [char; 3] = ['●', '•', '◉'];
+/// Case-sensitive token immediately following bullet + whitespace on live `agy` subagent tray rows (`PROG-051`).
+const AGY_SUBAGENT_TRAY_PREFIX: &str = "Agent(";
 
 /// Case-insensitive keywords identifying an AI agent statusline row for bare `<N>% used` / `<N>% left` / `<N> agent(s)`.
 const STATUSLINE_KEYWORDS: &[&str] = &[
@@ -49,7 +53,36 @@ pub fn is_builtin_statusline_keyword(keyword: &str) -> bool {
         .any(|builtin| builtin.eq_ignore_ascii_case(keyword))
 }
 
-/// Combined Layer 2 footer scan output extracted from a single `tail_visible_lines(8)` pass.
+/// Returns `true` when `trimmed` is a live `agy` active subagent tray row (`● Agent(...)`, `• Agent(...)`, or `◉ Agent(...)`),
+/// rejecting empty `Agent()` tokens and plural prose such as `• Agent(s)` (`RULE-027`).
+pub(crate) fn is_agy_subagent_tray_line(trimmed: &str) -> bool {
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !AGY_SUBAGENT_TRAY_BULLETS.contains(&first) {
+        return false;
+    }
+    let after_bullet = chars.as_str();
+    let after_space = after_bullet.trim_start_matches([' ', '\t']);
+    if after_space.len() == after_bullet.len() {
+        return false;
+    }
+    let Some(inside_agent) = after_space.strip_prefix(AGY_SUBAGENT_TRAY_PREFIX) else {
+        return false;
+    };
+    let trimmed_inside = inside_agent.trim_start();
+    if trimmed_inside.is_empty() || trimmed_inside.starts_with(')') {
+        return false;
+    }
+    let is_plural_prose = trimmed_inside
+        .strip_prefix('s')
+        .or_else(|| trimmed_inside.strip_prefix('S'))
+        .is_some_and(|rest| rest.starts_with(')'));
+    !is_plural_prose
+}
+
+/// Combined Layer 2 footer scan output extracted from a single `tail_visible_lines(FOOTER_TELEMETRY_TAIL_ROWS)` pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FooterScanResult {
     /// Parsed context window utilization % and active subagent count.
@@ -90,11 +123,16 @@ pub fn parse_footer_telemetry_and_agent_with_keywords(
     extra_keywords: &[String],
 ) -> FooterScanResult {
     let mut result = FooterScanResult::default();
+    let mut explicit_subagents: Option<u16> = None;
+    let mut agent_tray_count: u16 = 0;
 
     for line in lines.iter().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if is_agy_subagent_tray_line(trimmed) {
+            agent_tray_count = agent_tray_count.saturating_add(1);
         }
         let lower = trimmed.to_ascii_lowercase();
         let statusline_row = is_statusline_row(&lower, extra_keywords);
@@ -102,20 +140,22 @@ pub fn parse_footer_telemetry_and_agent_with_keywords(
             result.telemetry.context_used_percent =
                 parse_context_used_percent_line(&lower, statusline_row);
         }
-        if result.telemetry.active_subagents.is_none() {
-            result.telemetry.active_subagents = parse_active_subagents_line(&lower, statusline_row);
+        if explicit_subagents.is_none() {
+            explicit_subagents = parse_active_subagents_line(&lower, statusline_row);
         }
         if result.detected_agent.is_none() && statusline_row {
             result.detected_agent = classify_statusline_footer_line(&lower);
         }
         if result.telemetry.context_used_percent.is_some()
-            && result.telemetry.active_subagents.is_some()
+            && explicit_subagents.is_some()
             && result.detected_agent.is_some()
         {
             break;
         }
     }
 
+    result.telemetry.active_subagents =
+        explicit_subagents.or_else(|| (agent_tray_count > 0).then_some(agent_tray_count));
     result
 }
 

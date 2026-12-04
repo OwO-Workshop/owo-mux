@@ -1139,6 +1139,7 @@ impl CockpitShell {
                     shell.pty_wakeup_signal.signal();
                 }
             }
+            shell.runtime.set_timestamp_ms(shell.elapsed_ms());
             if let Err(err) = shell.runtime.set_window_focused(is_active) {
                 shell.last_error = Some(err.to_string());
             }
@@ -3111,6 +3112,7 @@ impl CockpitShell {
                     return (Err(err), false);
                 }
                 let previous_active = self.runtime.controller().active_session_id();
+                self.runtime.set_timestamp_ms(self.elapsed_ms());
                 if let Err(err) = self.runtime.focus_session(resolved_id) {
                     return (Err(ControlError::Core(err)), false);
                 }
@@ -3144,6 +3146,7 @@ impl CockpitShell {
                     return (Err(err), false);
                 }
                 let previous_active = self.runtime.controller().active_session_id();
+                self.runtime.set_timestamp_ms(self.elapsed_ms());
                 let focused_id = match direction {
                     CycleDirection::Next => self.runtime.focus_next_session(),
                     CycleDirection::Prev => self.runtime.focus_previous_session(),
@@ -3196,6 +3199,7 @@ impl CockpitShell {
                     return (Err(err), false);
                 }
                 let previous_active = self.runtime.controller().active_session_id();
+                self.runtime.set_timestamp_ms(self.elapsed_ms());
                 let focused_id = self.runtime.focus_next_attention_session();
                 if let Some(id) = focused_id
                     && let Err(err) = self.finish_control_focus_transition(
@@ -3267,6 +3271,7 @@ impl CockpitShell {
                     return (Err(err), false);
                 }
                 let previous_active = self.runtime.controller().active_session_id();
+                self.runtime.set_timestamp_ms(self.elapsed_ms());
                 match self.runtime.focus_ticket_session(&ticket_id) {
                     Ok(target_id) => {
                         self.tickets.status_error = None;
@@ -4384,6 +4389,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let previous_active = self.runtime.controller().active_session_id();
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Err(err) = self.runtime.focus_session(session_id) {
             self.sidebar_rename = None;
             self.sidebar_context_menu = None;
@@ -5500,6 +5506,7 @@ impl CockpitShell {
         self.terminal_selection.dismiss_context_menu();
         self.cached_snapshot = None;
         self.snapshot_dirty = true;
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Err(err) = self.runtime.hard_redraw_active_session() {
             self.last_error = Some(err.to_string());
         }
@@ -6537,6 +6544,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let previous_active = self.runtime.controller().active_session_id();
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Some(target_id) = self.runtime.focus_next_attention_session() {
             self.finish_session_focus_change(previous_active != Some(target_id), Some(window), cx);
             cx.notify();
@@ -6852,6 +6860,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let previous_active = self.runtime.controller().active_session_id();
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
         match self.runtime.focus_ticket_session(ticket_id) {
             Ok(target_id) => {
                 self.tickets.status_error = None;
@@ -8610,6 +8619,7 @@ impl CockpitShell {
                 return (None, None, None);
             }
             let previous_size = self.runtime.viewport_size();
+            self.runtime.set_timestamp_ms(self.elapsed_ms());
             match self.runtime.resize_viewport(target_size) {
                 Ok(()) => {
                     if target_size != previous_size {
@@ -9891,6 +9901,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let previous_active = self.runtime.controller().active_session_id();
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Some(target_id) = apply_session_switch_direction(&mut self.runtime, direction) {
             self.finish_session_focus_change(previous_active != Some(target_id), Some(window), cx);
             cx.notify();

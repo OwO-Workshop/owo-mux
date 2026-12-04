@@ -2896,7 +2896,7 @@ mod tests {
         assert_eq!(session_status_label(SessionStatus::NeedsAttention), None);
         assert_eq!(
             session_status_label(SessionStatus::Stopped),
-            Some("stopped")
+            Some("idle")
         );
         assert_eq!(session_status_label(SessionStatus::Error), Some("error"));
     }
@@ -2951,7 +2951,7 @@ mod tests {
             .iter()
             .map(|seg| seg.text.as_ref())
             .collect();
-        assert_eq!(low_texts, vec!["stopped", "15%"]);
+        assert_eq!(low_texts, vec!["idle", "15%"]);
         assert_eq!(low_context.segments[0].color, colors.text_muted);
         assert_eq!(low_context.segments[1].color, colors.status_running);
 
@@ -3213,7 +3213,7 @@ mod tests {
                 Some(0),
                 colors,
             ),
-            "Finished Build\nstopped · local · 15%"
+            "Finished Build\nidle · local · 15%"
         );
         let broken_remote = format_condensed_session_tooltip(
             "Broken Runner",

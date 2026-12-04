@@ -131,7 +131,7 @@ pub const fn session_status_label(status: SessionStatus) -> Option<&'static str>
     match status {
         SessionStatus::Running => Some("working"),
         SessionStatus::NeedsAttention => None,
-        SessionStatus::Stopped => Some("stopped"),
+        SessionStatus::Stopped => Some("idle"),
         SessionStatus::Error => Some("error"),
     }
 }

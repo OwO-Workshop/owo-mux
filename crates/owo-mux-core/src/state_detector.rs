@@ -21,6 +21,8 @@ pub const POST_ENTER_GRACE_MS: u64 = 60_000;
 pub const OUTPUT_ACTIVITY_WINDOW_MS: u64 = 1_000;
 /// Minimum output bytes inside `OUTPUT_ACTIVITY_WINDOW_MS` to mark a Session as actively working.
 pub const OUTPUT_BURST_THRESHOLD_BYTES: usize = 16;
+/// Redraw-suppression window in milliseconds after focus or resize/redraw transitions so DECSET 1004 / SIGWINCH repaints on idle Sessions never masquerade as active work (`PROG-051`).
+pub const FOCUS_REDRAW_SUPPRESSION_MS: u64 = 1_500;
 /// Maximum byte length accepted for a discovered OSC 8 hyperlink URI (4 KiB covers long signed URLs while bounding untrusted payloads).
 pub const MAX_OSC8_HYPERLINK_BYTES: usize = 4_096;
 
@@ -65,8 +67,17 @@ const ACTIVE_INTERRUPT_HINTS: &[&str] = &[
     "esc to interrupt",
     "ctrl+c to interrupt",
     "ctrl-c to interrupt",
+    "ctrl+c to stop",
+    "ctrl-c to stop",
     "ctrl+c to cancel",
     "ctrl-c to cancel",
+];
+/// Case-insensitive active status verbs rendered on live coding-agent progress rows (`PROG-051`).
+const ACTIVE_WORK_STATUS_VERBS: &[&str] = &[
+    "reading file",
+    "running command",
+    "writing file",
+    "editing file",
 ];
 /// Ambiguous cancel hint treated as active work only when no interactive prompt cue appears in the tail rows (`PROG-051`).
 const ESC_TO_CANCEL_HINT: &str = "esc to cancel";
@@ -77,10 +88,22 @@ const INTERACTIVE_PROMPT_CUES: &[&str] = &[
     "enter to submit",
     "enter to approve",
     "tab to amend",
+    "tab amend",
     "to navigate",
+    "↑/↓ navigate",
+    "↑↓ navigate",
     "do you want to ",
+    "yes, run command",
     "allow once",
     "allow always",
+    "always allow",
+    "allow for this session",
+    "approve once",
+    "approve always",
+    "approve command",
+    "approve edit",
+    "y to approve",
+    "[a]pprove",
     "yes, and don't ask again",
     "(y/n)",
     "[y/n]",
@@ -88,6 +111,31 @@ const INTERACTIVE_PROMPT_CUES: &[&str] = &[
     "(yes/no)",
     "yes/no",
 ];
+/// Prompt glyphs marking bare coding-agent input boxes (`>` / `›` / `❯`) (`PROG-051`).
+const BARE_TUI_PROMPT_GLYPHS: [&str; 3] = [">", "›", "❯"];
+/// Numbered/selected approval choice prefixes distinguishing live option menus from prose (`PROG-051`).
+const INTERACTIVE_MENU_OPTION_PREFIXES: &[&str] = &[
+    "> 1. yes",
+    "❯ 1. yes",
+    "› 1. yes",
+    "> 1. approve",
+    "❯ 1. approve",
+    "› 1. approve",
+];
+
+/// 3-way (+ `Unknown`) activity classification derived from bottom visible terminal rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewportActivity {
+    /// Active coding-agent execution (`● Agent(...)` tray rows, braille spinner, interrupt hints, or active status verbs).
+    ActiveWork,
+    /// Explicit interactive permission/choice UI or an unanswered question directly above a bare input prompt.
+    InteractivePrompt,
+    /// Calm bare input box (`>` / `›` / `❯` or shell prompt) with zero active work and no interactive prompt.
+    IdlePrompt,
+    /// Tail rows do not match a recognizable active work, interactive prompt, or idle prompt pattern.
+    #[default]
+    Unknown,
+}
 
 /// Byte-level state machine for `OscSignalScanner` across chunk boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -666,8 +714,8 @@ pub struct SessionStateDetector {
     explicitly_blocked: bool,
     /// `true` when OSC 7501 or Layer 2 footer telemetry currently reports `active_subagents > 0`.
     active_subagents: bool,
-    /// `true` when bottom visible viewport rows display an active working/thinking/interrupt indicator.
-    viewport_active_work: bool,
+    /// Latest 3-way (+ `Unknown`) activity classification observed in bottom visible viewport rows.
+    viewport_activity: ViewportActivity,
     /// `true` when an OSC 7501 `Done` or `Idle` completion was deferred while `active_subagents` was `true`.
     pending_completion_on_subagents_idle: bool,
     shell_at_prompt: bool,
@@ -680,6 +728,7 @@ pub struct SessionStateDetector {
     activity_window_bytes: usize,
     enter_grace_until_ms: Option<u64>,
     awaiting_post_enter_burst: bool,
+    suppress_redraw_output_until_ms: Option<u64>,
 }
 
 impl SessionStateDetector {
@@ -693,7 +742,7 @@ impl SessionStateDetector {
             progress_active: false,
             explicitly_blocked: false,
             active_subagents: false,
-            viewport_active_work: false,
+            viewport_activity: ViewportActivity::Unknown,
             pending_completion_on_subagents_idle: false,
             shell_at_prompt: false,
             unread_completion: false,
@@ -705,6 +754,7 @@ impl SessionStateDetector {
             activity_window_bytes: 0,
             enter_grace_until_ms: None,
             awaiting_post_enter_burst: false,
+            suppress_redraw_output_until_ms: None,
         }
     }
 
@@ -731,45 +781,77 @@ impl SessionStateDetector {
         self.status == SessionStatus::Running && self.awaiting_post_enter_burst && in_grace
     }
 
-    /// Returns `true` when bottom visible viewport rows display an active working/thinking/interrupt indicator
-    /// and do not show an interactive permission/confirmation dialog.
+    /// Classifies bottom visible terminal rows into `ActiveWork`, `InteractivePrompt`, `IdlePrompt`, or `Unknown`.
     ///
-    /// Scans bottom-up so the most recent visible status row takes precedence over older answered prompts,
-    /// while requiring `"esc to cancel"` to have no interactive prompt cue anywhere in the tail rows.
-    pub fn has_active_work_indicator(lines: &[String]) -> bool {
+    /// Scans bottom-up so the lowest (most recent) active work or permission UI takes precedence over
+    /// older answered prompts, requires `"esc to cancel"` to appear without any interactive prompt cue,
+    /// and promotes a direct trailing `?` question immediately above a bare input box when no work is active.
+    pub fn classify_viewport_activity(lines: &[String]) -> ViewportActivity {
         let mut saw_esc_to_cancel = false;
+        let mut bare_prompt_index: Option<usize> = None;
 
-        for line in lines.iter().rev() {
+        for (index, line) in lines.iter().enumerate().rev() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let lower = trimmed.to_ascii_lowercase();
-            if INTERACTIVE_PROMPT_CUES
-                .iter()
-                .any(|cue| lower.contains(cue))
-            {
-                return false;
+            if line_has_interactive_prompt_cue(&lower) {
+                return ViewportActivity::InteractivePrompt;
             }
-            if ACTIVE_INTERRUPT_HINTS
-                .iter()
-                .any(|hint| lower.contains(hint))
+            if crate::telemetry::is_agy_subagent_tray_line(trimmed)
+                || ACTIVE_INTERRUPT_HINTS
+                    .iter()
+                    .any(|hint| lower.contains(hint))
                 || line_has_braille_spinner(trimmed)
                 || line_has_active_work_status(&lower)
             {
-                return true;
+                return ViewportActivity::ActiveWork;
             }
             if lower.contains(ESC_TO_CANCEL_HINT) {
                 saw_esc_to_cancel = true;
             }
+            if bare_prompt_index.is_none()
+                && (is_bare_tui_prompt_line(trimmed) || is_bare_shell_prompt_line(trimmed))
+            {
+                bare_prompt_index = Some(index);
+            }
         }
 
-        saw_esc_to_cancel
+        if saw_esc_to_cancel {
+            return ViewportActivity::ActiveWork;
+        }
+
+        if let Some(prompt_index) = bare_prompt_index {
+            if is_bare_tui_prompt_line(lines[prompt_index].trim())
+                && let Some(above_line) = lines[..prompt_index]
+                    .iter()
+                    .rev()
+                    .map(|line| line.trim())
+                    .find(|trimmed| !trimmed.is_empty() && !is_divider_or_border_line(trimmed))
+                && line_is_direct_question(above_line)
+            {
+                return ViewportActivity::InteractivePrompt;
+            }
+            return ViewportActivity::IdlePrompt;
+        }
+
+        ViewportActivity::Unknown
+    }
+
+    /// Returns `true` when bottom visible viewport rows display an active working/thinking/interrupt indicator
+    /// and do not show an interactive permission/confirmation dialog (`RULE-027`).
+    pub fn has_active_work_indicator(lines: &[String]) -> bool {
+        matches!(
+            Self::classify_viewport_activity(lines),
+            ViewportActivity::ActiveWork
+        )
     }
 
     /// Updates whether background subagents are actively running (`count > 0`) from OSC 7501 or footer telemetry.
     ///
-    /// While `count > 0`, the Session stays `Running` unless explicitly `Exited`, `Error`, or Layer 1 `Blocked`/`Pause`.
+    /// While `count > 0`, the Session stays `Running` unless explicitly `Exited`, `Error`, Layer 1 `Blocked`/`Pause`,
+    /// or waiting on a visible `InteractivePrompt`.
     pub fn on_active_subagents_changed(&mut self, count: u16, now_ms: u64) -> SessionStatus {
         if self.exited {
             return self.status;
@@ -791,7 +873,11 @@ impl SessionStateDetector {
             self.had_work = true;
             self.shell_at_prompt = false;
             self.last_output_ms = Some(now_ms);
-            if self.status != SessionStatus::Error && !self.explicitly_blocked {
+            self.suppress_redraw_output_until_ms = None;
+            if self.status != SessionStatus::Error
+                && !self.explicitly_blocked
+                && !self.is_viewport_interactive_prompt()
+            {
                 self.unread_completion = false;
                 self.attention_from_silence = false;
                 self.status = SessionStatus::Running;
@@ -809,33 +895,99 @@ impl SessionStateDetector {
         self.status
     }
 
-    /// Updates whether the bottom visible viewport rows currently show active working/thinking/interrupt indicators.
+    /// Applies a 3-way viewport activity classification observed from bottom visible terminal rows.
     ///
-    /// Suppresses Layer 3 silence alerts while active and immediately clears `attention_from_silence` back to `Running`.
-    pub fn on_viewport_active_work_changed(
+    /// - `ActiveWork` keeps `Running` and clears stale silence or completion attention.
+    /// - `InteractivePrompt` immediately promotes to `NeedsAttention` (even while focused) unless `Exited`, `Error`, or Layer 1 `Working`.
+    /// - `IdlePrompt` clears interactive prompt state and settles stale silence/focused-completion alerts cleanly to `Stopped`.
+    pub fn on_viewport_activity_changed(
         &mut self,
-        active_work: bool,
+        activity: ViewportActivity,
         now_ms: u64,
     ) -> SessionStatus {
         if self.exited {
             return self.status;
         }
 
-        let was_active = self.viewport_active_work;
-        self.viewport_active_work = active_work;
+        let previous = self.viewport_activity;
+        let was_active = previous == ViewportActivity::ActiveWork;
+        let was_interactive = previous == ViewportActivity::InteractivePrompt;
+        self.viewport_activity = activity;
 
-        if active_work {
-            self.had_work = true;
-            self.last_output_ms = Some(now_ms);
-            if self.attention_from_silence && !self.is_layer1_status_owned() {
-                self.attention_from_silence = false;
-                self.status = SessionStatus::Running;
+        match activity {
+            ViewportActivity::ActiveWork => {
+                self.had_work = true;
+                self.shell_at_prompt = false;
+                self.last_output_ms = Some(now_ms);
+                self.suppress_redraw_output_until_ms = None;
+                if self.status != SessionStatus::Error
+                    && !self.explicitly_blocked
+                    && !self.is_layer1_status_owned()
+                {
+                    self.attention_from_silence = false;
+                    self.unread_completion = false;
+                    self.status = SessionStatus::Running;
+                }
             }
-        } else if was_active {
-            self.last_output_ms = Some(now_ms);
+            ViewportActivity::InteractivePrompt => {
+                self.attention_from_silence = false;
+                self.unread_completion = false;
+                self.awaiting_post_enter_burst = false;
+                self.enter_grace_until_ms = None;
+                let layer1_working =
+                    self.is_layer1_status_owned() && self.status == SessionStatus::Running;
+                if self.status != SessionStatus::Error && !layer1_working {
+                    self.status = SessionStatus::NeedsAttention;
+                }
+            }
+            ViewportActivity::IdlePrompt => {
+                if was_active {
+                    self.last_output_ms = Some(now_ms);
+                }
+                if !self.is_layer1_status_owned()
+                    && !self.explicitly_blocked
+                    && (self.attention_from_silence
+                        || (self.is_focused && self.unread_completion)
+                        || (was_interactive && self.status == SessionStatus::NeedsAttention))
+                {
+                    self.unread_completion = false;
+                    self.attention_from_silence = false;
+                    self.had_work = false;
+                    self.awaiting_post_enter_burst = false;
+                    self.status = SessionStatus::Stopped;
+                }
+            }
+            ViewportActivity::Unknown => {
+                if was_active {
+                    self.last_output_ms = Some(now_ms);
+                }
+                if was_interactive
+                    && self.status == SessionStatus::NeedsAttention
+                    && !self.explicitly_blocked
+                    && !self.is_layer1_status_owned()
+                {
+                    self.had_work = true;
+                    self.last_output_ms = Some(now_ms);
+                    self.status = SessionStatus::Running;
+                }
+            }
         }
 
         self.status
+    }
+
+    /// Updates whether the bottom visible viewport rows currently show active working/thinking/interrupt indicators (`RULE-027`).
+    pub fn on_viewport_active_work_changed(
+        &mut self,
+        active_work: bool,
+        now_ms: u64,
+    ) -> SessionStatus {
+        let activity = if active_work {
+            ViewportActivity::ActiveWork
+        } else {
+            ViewportActivity::Unknown
+        };
+        self.on_viewport_activity_changed(activity, now_ms)
     }
 
     /// Applies a Layer 1 terminal event and returns the resulting Session status.
@@ -889,6 +1041,16 @@ impl SessionStateDetector {
             return self.status;
         }
 
+        if let Some(suppress_until) = self.suppress_redraw_output_until_ms {
+            if now_ms < suppress_until {
+                if self.status != SessionStatus::Running {
+                    return self.status;
+                }
+            } else {
+                self.suppress_redraw_output_until_ms = None;
+            }
+        }
+
         self.last_output_ms = Some(now_ms);
         // Clamp elapsed time at zero if callers pass a non-advancing timestamp.
         if now_ms.saturating_sub(self.activity_window_start_ms) >= OUTPUT_ACTIVITY_WINDOW_MS {
@@ -931,6 +1093,8 @@ impl SessionStateDetector {
         if self.exited || bytes.is_empty() {
             return self.status;
         }
+
+        self.suppress_redraw_output_until_ms = None;
 
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             // Clamp deadline at u64::MAX so extreme monotonic timestamps never wrap.
@@ -982,11 +1146,12 @@ impl SessionStateDetector {
                 self.progress_active = false;
                 self.explicitly_blocked = false;
                 self.active_subagents = false;
-                self.viewport_active_work = false;
+                self.viewport_activity = ViewportActivity::Unknown;
                 self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = true;
                 self.enter_grace_until_ms = None;
                 self.awaiting_post_enter_burst = false;
+                self.suppress_redraw_output_until_ms = None;
                 self.attention_from_silence = false;
                 if self.status != SessionStatus::Error {
                     self.finish_cleanly();
@@ -1010,7 +1175,7 @@ impl SessionStateDetector {
         self.progress_active = false;
         self.explicitly_blocked = false;
         self.active_subagents = false;
-        self.viewport_active_work = false;
+        self.viewport_activity = ViewportActivity::Unknown;
         self.pending_completion_on_subagents_idle = false;
         self.shell_at_prompt = false;
         self.unread_completion = false;
@@ -1018,6 +1183,7 @@ impl SessionStateDetector {
         self.had_work = false;
         self.enter_grace_until_ms = None;
         self.awaiting_post_enter_burst = false;
+        self.suppress_redraw_output_until_ms = None;
         self.status = status_for_exit_code(exit_code);
         self.status
     }
@@ -1028,21 +1194,59 @@ impl SessionStateDetector {
         self.progress_active = false;
         self.explicitly_blocked = false;
         self.active_subagents = false;
-        self.viewport_active_work = false;
+        self.viewport_activity = ViewportActivity::Unknown;
         self.pending_completion_on_subagents_idle = false;
         self.unread_completion = false;
         self.attention_from_silence = false;
         self.awaiting_post_enter_burst = false;
+        self.suppress_redraw_output_until_ms = None;
         self.status = SessionStatus::Error;
         self.status
     }
 
-    /// Updates effective focus state, acknowledging unread completions when the user focuses the Session.
+    /// Arms a short redraw-suppression window starting at `now_ms` so focus/resize TUI repaints on calm Sessions do not trigger false `Running` transitions.
+    pub fn on_terminal_redraw(&mut self, now_ms: u64) {
+        if self.exited {
+            return;
+        }
+        let next_until = now_ms.saturating_add(FOCUS_REDRAW_SUPPRESSION_MS);
+        self.suppress_redraw_output_until_ms = Some(match self.suppress_redraw_output_until_ms {
+            Some(existing) => existing.max(next_until),
+            None => next_until,
+        });
+    }
+
+    /// Updates effective focus state, acknowledging completion or silence alerts when the user focuses the Session.
     pub fn on_focus_changed(&mut self, is_focused: bool) -> SessionStatus {
+        self.apply_focus_change(is_focused, None)
+    }
+
+    /// Updates effective focus state at monotonic timestamp `now_ms`, acknowledging completion or silence alerts
+    /// on focus and arming `FOCUS_REDRAW_SUPPRESSION_MS` whenever focus transitions.
+    pub fn on_focus_changed_at(&mut self, is_focused: bool, now_ms: u64) -> SessionStatus {
+        self.apply_focus_change(is_focused, Some(now_ms))
+    }
+
+    /// Applies a focus transition, optionally arming redraw suppression when focus actually changed (`RULE-027`).
+    fn apply_focus_change(&mut self, is_focused: bool, now_ms: Option<u64>) -> SessionStatus {
+        let was_focused = self.is_focused;
+        let focus_changed = was_focused != is_focused;
         self.is_focused = is_focused;
-        if is_focused && self.unread_completion && self.status == SessionStatus::NeedsAttention {
+        if focus_changed && let Some(timestamp_ms) = now_ms {
+            self.on_terminal_redraw(timestamp_ms);
+        }
+        let acknowledge_on_focus =
+            is_focused && (self.unread_completion || self.attention_from_silence);
+        let dismiss_seen_silence_on_blur = was_focused && !is_focused && self.attention_from_silence;
+        if (acknowledge_on_focus || dismiss_seen_silence_on_blur)
+            && !self.explicitly_blocked
+            && !self.is_viewport_interactive_prompt()
+            && self.status == SessionStatus::NeedsAttention
+        {
             self.unread_completion = false;
             self.attention_from_silence = false;
+            self.had_work = false;
+            self.awaiting_post_enter_burst = false;
             self.status = SessionStatus::Stopped;
         }
         self.status
@@ -1105,6 +1309,7 @@ impl SessionStateDetector {
             || self
                 .last_liveness
                 .is_some_and(|liveness| !liveness.foreground_job_active)
+            || self.viewport_activity == ViewportActivity::IdlePrompt
         {
             self.finish_cleanly();
         } else {
@@ -1117,7 +1322,12 @@ impl SessionStateDetector {
 
     /// Returns `true` when either active subagents or viewport working indicators confirm active execution.
     const fn has_active_work_signal(&self) -> bool {
-        self.active_subagents || self.viewport_active_work
+        self.active_subagents || matches!(self.viewport_activity, ViewportActivity::ActiveWork)
+    }
+
+    /// Returns `true` when bottom visible viewport rows currently show an interactive permission/question prompt.
+    const fn is_viewport_interactive_prompt(&self) -> bool {
+        matches!(self.viewport_activity, ViewportActivity::InteractivePrompt)
     }
 
     /// Clears stale attention/progress flags when active work resumes, optionally releasing non-running OSC 7501 ownership.
@@ -1127,6 +1337,9 @@ impl SessionStateDetector {
         self.progress_active = false;
         self.explicitly_blocked = false;
         self.pending_completion_on_subagents_idle = false;
+        if self.is_viewport_interactive_prompt() {
+            self.viewport_activity = ViewportActivity::Unknown;
+        }
         if clear_osc7501_if_not_running
             && self.osc7501_active
             && self.status != SessionStatus::Running
@@ -1147,6 +1360,7 @@ impl SessionStateDetector {
                 self.attention_from_silence = false;
                 self.had_work = true;
                 self.last_output_ms = Some(now_ms);
+                self.suppress_redraw_output_until_ms = None;
                 self.status = SessionStatus::Running;
             }
             ProgramStatusState::Blocked => {
@@ -1209,7 +1423,7 @@ impl SessionStateDetector {
                 self.osc7501_active = false;
                 self.explicitly_blocked = false;
                 self.active_subagents = false;
-                self.viewport_active_work = false;
+                self.viewport_activity = ViewportActivity::Unknown;
                 self.pending_completion_on_subagents_idle = false;
                 self.unread_completion = false;
                 self.attention_from_silence = false;
@@ -1243,6 +1457,7 @@ impl SessionStateDetector {
                 self.attention_from_silence = false;
                 self.had_work = true;
                 self.last_output_ms = Some(now_ms);
+                self.suppress_redraw_output_until_ms = None;
                 self.status = SessionStatus::Running;
             }
             TerminalProgressState::Pause => {
@@ -1272,7 +1487,7 @@ impl SessionStateDetector {
                     self.had_work = true;
                     self.status = SessionStatus::Running;
                 } else {
-                    self.viewport_active_work = false;
+                    self.viewport_activity = ViewportActivity::Unknown;
                     if matches!(
                         self.status,
                         SessionStatus::Running
@@ -1294,13 +1509,14 @@ impl SessionStateDetector {
                 self.progress_active = false;
                 self.explicitly_blocked = false;
                 self.active_subagents = false;
-                self.viewport_active_work = false;
+                self.viewport_activity = ViewportActivity::Unknown;
                 self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = false;
                 self.unread_completion = false;
                 self.attention_from_silence = false;
                 self.had_work = true;
                 self.last_output_ms = Some(now_ms);
+                self.suppress_redraw_output_until_ms = None;
                 self.status = SessionStatus::Running;
             }
             ShellIntegrationEvent::CommandFinished { exit_code } => {
@@ -1308,7 +1524,7 @@ impl SessionStateDetector {
                 self.progress_active = false;
                 self.explicitly_blocked = false;
                 self.active_subagents = false;
-                self.viewport_active_work = false;
+                self.viewport_activity = ViewportActivity::Unknown;
                 self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = true;
                 self.enter_grace_until_ms = None;
@@ -1344,6 +1560,67 @@ impl SessionStateDetector {
     }
 }
 
+/// Returns `true` when `lower` matches an explicit interactive permission, confirmation, or menu cue.
+fn line_has_interactive_prompt_cue(lower: &str) -> bool {
+    INTERACTIVE_PROMPT_CUES.iter().any(|cue| lower.contains(cue))
+        || INTERACTIVE_MENU_OPTION_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Returns `true` when `trimmed` is a bare coding-agent input box (`>`, `›`, or `❯`, optionally inside box borders).
+fn is_bare_tui_prompt_line(trimmed: &str) -> bool {
+    let inner = trimmed.trim_matches(['│', '┃']).trim();
+    BARE_TUI_PROMPT_GLYPHS.contains(&inner)
+}
+
+/// Returns `true` when `trimmed` is an idle POSIX shell prompt ending with `%` or `$`.
+fn is_bare_shell_prompt_line(trimmed: &str) -> bool {
+    if matches!(trimmed, "$" | "%") {
+        return true;
+    }
+    (trimmed.ends_with(" %") || trimmed.ends_with(" $"))
+        && !trimmed.contains('│')
+        && (trimmed.contains('@') || trimmed.contains('~') || trimmed.contains('/'))
+}
+
+/// Returns `true` when `trimmed` consists solely of horizontal rule / box-drawing chrome and whitespace.
+fn is_divider_or_border_line(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed.chars().all(|ch| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '─' | '━'
+                        | '═'
+                        | '-'
+                        | '_'
+                        | '╭'
+                        | '╮'
+                        | '╰'
+                        | '╯'
+                        | '┌'
+                        | '┐'
+                        | '└'
+                        | '┘'
+                        | '├'
+                        | '┤'
+                        | '┬'
+                        | '┴'
+                        | '┼'
+                        | '│'
+                        | '┃'
+                )
+        })
+}
+
+/// Returns `true` when `trimmed` is a direct prose question ending with `?` above an input prompt.
+fn line_is_direct_question(trimmed: &str) -> bool {
+    trimmed.ends_with('?')
+        && !trimmed.contains('│')
+        && trimmed.chars().any(char::is_alphabetic)
+}
+
 /// Returns `true` when any status segment in `trimmed` begins with a Unicode braille spinner frame.
 fn line_has_braille_spinner(trimmed: &str) -> bool {
     trimmed.split(STATUS_SEGMENT_DELIMITERS).any(|segment| {
@@ -1355,14 +1632,18 @@ fn line_has_braille_spinner(trimmed: &str) -> bool {
     })
 }
 
-/// Returns `true` when `lower` contains an active coding-agent `thinking…` / `working…` / timed `working (` indicator.
+/// Returns `true` when `lower` contains an active coding-agent `thinking…` / `working…` / timed `working (` / active verb indicator.
 fn line_has_active_work_status(lower: &str) -> bool {
     if lower.contains("· thinking)") || lower.contains("(thinking)") {
         return true;
     }
     lower.split(STATUS_SEGMENT_DELIMITERS).any(|segment| {
-        let cleaned = segment
-            .trim()
+        let raw_trimmed = segment.trim();
+        let had_leading_symbol = raw_trimmed
+            .chars()
+            .next()
+            .is_some_and(|ch| ACTIVE_STATUS_LEADING_SYMBOLS.contains(&ch));
+        let cleaned = raw_trimmed
             .trim_start_matches(|ch: char| {
                 ch.is_whitespace() || ACTIVE_STATUS_LEADING_SYMBOLS.contains(&ch)
             })
@@ -1379,8 +1660,24 @@ fn line_has_active_work_status(lower: &str) -> bool {
         let timed_paren_rest = cleaned
             .strip_prefix("working (")
             .or_else(|| cleaned.strip_prefix("thinking ("));
-        timed_paren_rest
+        if timed_paren_rest
             .and_then(|rest| rest.as_bytes().first())
             .is_some_and(u8::is_ascii_digit)
+        {
+            return true;
+        }
+        ACTIVE_WORK_STATUS_VERBS.iter().any(|verb| {
+            let Some(rest) = cleaned.strip_prefix(verb) else {
+                return false;
+            };
+            let rest_trimmed = rest.trim_start();
+            if rest_trimmed.is_empty()
+                || rest_trimmed.starts_with('\u{2026}')
+                || rest_trimmed.starts_with("...")
+            {
+                return true;
+            }
+            had_leading_symbol && (rest.starts_with(' ') || rest.starts_with(':'))
+        })
     })
 }
