@@ -10,6 +10,7 @@ pub mod file_index;
 mod gh_tickets;
 mod ghostty_backend;
 mod local_pty;
+pub mod macos_capture;
 mod macos_power;
 pub mod macos_qos;
 pub mod macos_window;
