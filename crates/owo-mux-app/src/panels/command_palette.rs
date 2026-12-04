@@ -3,9 +3,9 @@ use gpui::{
     prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
-    DEFAULT_MAX_PALETTE_RESULTS, HostId, PaletteCategory, PaletteInputState, PaletteItem,
-    PaletteItemKind, PalettePrefixFilter, RankedPaletteItem, ThemeColors,
-    char_indices_to_byte_ranges, rank_palette_items,
+    DEFAULT_MAX_PALETTE_RESULTS, PaletteCategory, PaletteInputState, PaletteItem, PaletteItemKind,
+    PalettePrefixFilter, RankedPaletteItem, ThemeColors, char_indices_to_byte_ranges,
+    rank_palette_items,
 };
 
 use crate::cockpit_shell::CockpitShell;
@@ -30,15 +30,13 @@ const PALETTE_FLOOR_HEIGHT_PX: f32 = 140.0;
 const PALETTE_VERTICAL_CHROME_RESERVE_PX: f32 = 104.0;
 /// Diameter in logical pixels of the live Session status dot rendered on Session rows inside search modals.
 pub(crate) const PALETTE_STATUS_DOT_PX: f32 = 7.0;
-/// Compact header badge text shown when workspace file indexing hits the 10,000-file / 1 MiB safety cap.
-const PALETTE_TRUNCATED_CAP_LABEL: &str = "10k file cap";
 
 /// Clickable prefix filter chip rendered beneath the Command Palette search input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PrefixFilterChip {
     /// Stable GPUI element identifier.
     id: &'static str,
-    /// Prefix glyph inserted into the query input (`@`, `$`, `/`, `#`, `>`).
+    /// Prefix glyph inserted into the query input (`>`, `@`, `#`, `$`).
     prefix: &'static str,
     /// Compact label displayed inside the chip.
     label: &'static str,
@@ -47,24 +45,18 @@ struct PrefixFilterChip {
 }
 
 /// Ordered prefix filter chips offered in the Command Palette header strip.
-const PREFIX_FILTER_CHIPS: [PrefixFilterChip; 5] = [
+const PREFIX_FILTER_CHIPS: [PrefixFilterChip; 4] = [
+    PrefixFilterChip {
+        id: "palette-filter-commands",
+        prefix: "> ",
+        label: "> Commands",
+        filter: PalettePrefixFilter::Commands,
+    },
     PrefixFilterChip {
         id: "palette-filter-sessions",
         prefix: "@ ",
         label: "@ Sessions",
         filter: PalettePrefixFilter::Sessions,
-    },
-    PrefixFilterChip {
-        id: "palette-filter-terminal-text",
-        prefix: "$ ",
-        label: "$ Text",
-        filter: PalettePrefixFilter::TerminalText,
-    },
-    PrefixFilterChip {
-        id: "palette-filter-files",
-        prefix: "/ ",
-        label: "/ Files",
-        filter: PalettePrefixFilter::Files,
     },
     PrefixFilterChip {
         id: "palette-filter-tickets",
@@ -73,10 +65,10 @@ const PREFIX_FILTER_CHIPS: [PrefixFilterChip; 5] = [
         filter: PalettePrefixFilter::Tickets,
     },
     PrefixFilterChip {
-        id: "palette-filter-commands",
-        prefix: "> ",
-        label: "> Commands",
-        filter: PalettePrefixFilter::Commands,
+        id: "palette-filter-terminal-text",
+        prefix: "$ ",
+        label: "$ Text",
+        filter: PalettePrefixFilter::TerminalText,
     },
 ];
 
@@ -86,55 +78,23 @@ pub(crate) struct CommandPaletteState {
     pub(crate) input: PaletteInputState,
     /// GPUI scroll handle keeping the highlighted result row scrolled into view during keyboard navigation.
     pub(crate) scroll_handle: ScrollHandle,
-    /// Contiguous candidate buffer holding static items in `0..static_item_count` and workspace files afterward (zero clone per keystroke).
+    /// Candidate buffer holding Commands, Sessions, Artifacts, Tickets, History, and TerminalText snapshots.
     items: Vec<PaletteItem>,
-    /// Number of leading static items (Sessions, Tickets, Artifacts, Quick Actions) preserved when replacing workspace files.
-    static_item_count: usize,
-    /// Cached ranked result list matching `input.query()`, updated only when query or file items change.
+    /// Cached ranked result list matching `input.query()`, updated only when the query changes.
     ranked_results: Vec<RankedPaletteItem>,
-    /// Active `(HostId, root_dir)` workspace key expected by this open palette, if any.
-    file_target_key: Option<(HostId, String)>,
-    /// Human-readable active workspace indicator shown in the palette footer (for example `"devbox · owo-mux"`).
-    file_target_label: Option<String>,
-    /// `true` while an off-thread local or remote workspace file scan is still running.
-    files_loading: bool,
-    /// `true` when the workspace file list hit the 10,000-file / 1 MiB safety cap.
-    files_truncated: bool,
-    /// Optional non-fatal error returned by local or remote file indexing.
-    file_error: Option<String>,
 }
 
 impl CommandPaletteState {
-    /// Creates an open Command Palette preloaded with `static_items` and any cached `initial_files`.
-    pub(crate) fn new(
-        mut static_items: Vec<PaletteItem>,
-        initial_files: Vec<PaletteItem>,
-        file_target_key: Option<(HostId, String)>,
-        file_target_label: Option<String>,
-        files_loading: bool,
-        files_truncated: bool,
-    ) -> Self {
-        let static_item_count = static_items.len();
-        static_items.extend(initial_files);
+    /// Creates an open Command Palette preloaded with `items`.
+    pub(crate) fn new(items: Vec<PaletteItem>) -> Self {
         let mut state = Self {
             input: PaletteInputState::new(),
             scroll_handle: ScrollHandle::new(),
-            items: static_items,
-            static_item_count,
+            items,
             ranked_results: Vec::new(),
-            file_target_key,
-            file_target_label,
-            files_loading,
-            files_truncated,
-            file_error: None,
         };
         state.refresh_ranking();
         state
-    }
-
-    /// Returns the workspace `(HostId, root_dir)` key targeted by this open palette, if any.
-    pub(crate) fn file_target_key(&self) -> Option<&(HostId, String)> {
-        self.file_target_key.as_ref()
     }
 
     /// Returns the currently ranked palette rows ready for rendering or execution.
@@ -145,22 +105,6 @@ impl CommandPaletteState {
     /// Returns the currently highlighted `RankedPaletteItem`, if any.
     pub(crate) fn selected_item(&self) -> Option<&RankedPaletteItem> {
         self.ranked_results.get(self.input.selected_index())
-    }
-
-    /// Replaces indexed workspace files when background scanning finishes and re-ranks without disturbing typed query text.
-    pub(crate) fn apply_file_index_result(
-        &mut self,
-        files: Option<(Vec<PaletteItem>, bool)>,
-        error: Option<String>,
-    ) {
-        self.files_loading = false;
-        self.file_error = error;
-        if let Some((file_items, truncated)) = files {
-            self.items.truncate(self.static_item_count);
-            self.items.extend(file_items);
-            self.files_truncated = truncated;
-        }
-        self.refresh_ranking();
     }
 
     /// Recomputes `ranked_results` from `self.items` for the active query without cloning unselected items.
@@ -178,7 +122,7 @@ impl CommandPaletteState {
         }
     }
 
-    /// Toggles a leading prefix filter (`@ `, `$ `, `/ `, `# `, `> `) while preserving any already-typed terms.
+    /// Toggles a leading prefix filter (`> `, `@ `, `# `, `$ `) while preserving any already-typed terms.
     pub(crate) fn toggle_prefix_filter(&mut self, prefix: &str, filter: PalettePrefixFilter) {
         let parsed = self.input.parsed_query();
         let terms = parsed.terms.to_string();
@@ -362,23 +306,7 @@ pub(crate) fn render_command_palette(
         );
     }
 
-    let status_pill: Option<String> = if state.files_loading {
-        Some("Indexing files…".to_string())
-    } else if state.files_truncated {
-        Some(PALETTE_TRUNCATED_CAP_LABEL.to_string())
-    } else {
-        None
-    };
-
-    chip_row = chip_row.child(chips).when_some(status_pill, |el, text| {
-        el.child(
-            div()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(rgb(colors.text_muted))
-                .child(text),
-        )
-    });
+    chip_row = chip_row.child(chips);
 
     let mut results_list = div()
         .id("command-palette-results")
@@ -392,16 +320,11 @@ pub(crate) fn render_command_palette(
         .gap_0p5();
 
     if state.ranked_results.is_empty() {
-        let empty_copy = if state.files_loading && parsed_filter == PalettePrefixFilter::Files {
-            "Indexing workspace files…".to_string()
-        } else if let Some(err) = state.file_error.as_deref()
-            && parsed_filter == PalettePrefixFilter::Files
+        let empty_copy = if parsed_filter == PalettePrefixFilter::TerminalText && parsed_terms_empty
         {
-            format!("File indexing unavailable: {err}")
-        } else if parsed_filter == PalettePrefixFilter::TerminalText && parsed_terms_empty {
             "No captured terminal text in open Sessions.".to_string()
         } else if query_is_empty {
-            "No items available.".to_string()
+            "No Commands, Sessions, or Artifacts available.".to_string()
         } else {
             format!("No matches for \"{query_text}\"")
         };
@@ -571,8 +494,6 @@ pub(crate) fn render_command_palette(
         }
     }
 
-    let workspace_footer_label = state.file_target_label.clone();
-
     let modal_card = div()
         .id("command-palette-modal")
         .w(px(modal_width_px))
@@ -653,7 +574,7 @@ pub(crate) fn render_command_palette(
                                     rgb(colors.text_primary)
                                 })
                                 .child(if query_is_empty {
-                                    "Search Sessions, terminal text, files, Tickets, Artifacts, or actions…"
+                                    "Search Commands, Sessions, Artifacts, Tickets, or terminal text…"
                                         .to_string()
                                 } else {
                                     query_text
@@ -716,16 +637,7 @@ pub(crate) fn render_command_palette(
                         .text_xs()
                         .text_color(rgb(colors.text_muted))
                         .child(hint_text),
-                )
-                .when_some(workspace_footer_label, |el, label| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgb(colors.text_secondary))
-                            .child(label),
-                    )
-                }),
+                ),
         );
 
     div()
@@ -758,11 +670,13 @@ pub(crate) fn render_command_palette(
 #[cfg(test)]
 mod tests {
     use owo_mux_core::{
-        HostId, PaletteActionKind, PaletteCategory, PaletteItem, PaletteItemKind,
-        PalettePrefixFilter, TicketId,
+        HostId, PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem,
+        PaletteItemKind, PalettePrefixFilter, SessionId, SessionStatus, TicketId,
     };
 
-    use super::{CommandPaletteState, compute_palette_dimensions, footer_action_hint};
+    use super::{
+        CommandPaletteState, PREFIX_FILTER_CHIPS, compute_palette_dimensions, footer_action_hint,
+    };
     use crate::theme;
 
     #[test]
@@ -781,52 +695,113 @@ mod tests {
     }
 
     #[test]
-    fn palette_state_updates_file_results_and_toggles_prefix_chips_without_losing_query() {
-        let static_items = vec![PaletteItem {
-            id: "action:new".into(),
-            category: PaletteCategory::Action,
-            title: "New Session".into(),
-            subtitle: "Quick Action".into(),
-            keywords: String::new(),
-            shortcut: Some("⌘N"),
-            default_priority: 0,
-            kind: PaletteItemKind::Action(PaletteActionKind::NewSession),
-        }];
-        let mut state = CommandPaletteState::new(
-            static_items,
-            Vec::new(),
-            Some((HostId::new("local"), "/repo".into())),
-            Some("local · repo".into()),
-            true,
-            false,
+    fn palette_chips_match_priority_order_without_files_and_state_ranks_commands_sessions_artifacts()
+    {
+        let chip_labels: Vec<&str> = PREFIX_FILTER_CHIPS.iter().map(|chip| chip.label).collect();
+        assert_eq!(
+            chip_labels,
+            vec!["> Commands", "@ Sessions", "# Tickets", "$ Text"],
+            "header chips must match priority order and exclude `/ Files`"
         );
-        assert_eq!(state.ranked_results().len(), 1);
 
-        state.toggle_prefix_filter("/ ", PalettePrefixFilter::Files);
-        assert_eq!(state.input.query(), "/ ");
-        assert!(state.ranked_results().is_empty());
-
-        let file_item = PaletteItem {
-            id: "file:a".into(),
-            category: PaletteCategory::File,
-            title: "src/lib.rs".into(),
-            subtitle: "local · repo".into(),
-            keywords: String::new(),
-            shortcut: None,
-            default_priority: 0,
-            kind: PaletteItemKind::File {
-                host_id: HostId::new("local"),
-                root_dir: "/repo".into(),
-                relative_path: "src/lib.rs".into(),
-                is_remote: false,
+        let items = vec![
+            PaletteItem {
+                id: "file:ignored".into(),
+                category: PaletteCategory::File,
+                title: "src/lib.rs".into(),
+                subtitle: "local · repo".into(),
+                keywords: "audit".into(),
+                shortcut: None,
+                default_priority: 0,
+                kind: PaletteItemKind::File {
+                    host_id: HostId::new("local"),
+                    root_dir: "/repo".into(),
+                    relative_path: "src/lib.rs".into(),
+                    is_remote: false,
+                },
             },
-        };
-        state.apply_file_index_result(Some((vec![file_item], false)), None);
-        assert_eq!(state.ranked_results().len(), 1);
-        assert!(footer_action_hint(state.selected_item()).contains("⇧↵ Open in System"));
+            PaletteItem {
+                id: "artifact:discovered".into(),
+                category: PaletteCategory::Artifact,
+                title: "Audit Report".into(),
+                subtitle: "local · /workspace/audit.html".into(),
+                keywords: "artifact html".into(),
+                shortcut: None,
+                default_priority: 0,
+                kind: PaletteItemKind::Artifact(PaletteArtifactAction::OpenDiscovered {
+                    session_id: SessionId::new(1),
+                    dedup_key: "file:/workspace/audit.html".into(),
+                }),
+            },
+            PaletteItem {
+                id: "session:1".into(),
+                category: PaletteCategory::Session,
+                title: "audit-worker".into(),
+                subtitle: "local · working".into(),
+                keywords: "session".into(),
+                shortcut: None,
+                default_priority: 0,
+                kind: PaletteItemKind::Session {
+                    session_id: SessionId::new(1),
+                    status: SessionStatus::Running,
+                    is_active: true,
+                },
+            },
+            PaletteItem {
+                id: "action:new".into(),
+                category: PaletteCategory::Action,
+                title: "New Session".into(),
+                subtitle: "Quick Action".into(),
+                keywords: "audit".into(),
+                shortcut: Some("⌘N"),
+                default_priority: 0,
+                kind: PaletteItemKind::Action(PaletteActionKind::NewSession),
+            },
+        ];
 
-        state.toggle_prefix_filter("/ ", PalettePrefixFilter::Files);
-        assert_eq!(state.input.query(), "");
+        let mut state = CommandPaletteState::new(items);
+        let default_categories: Vec<PaletteCategory> = state
+            .ranked_results()
+            .iter()
+            .map(|entry| entry.item.category)
+            .collect();
+        assert_eq!(
+            default_categories,
+            vec![
+                PaletteCategory::Action,
+                PaletteCategory::Session,
+                PaletteCategory::Artifact,
+            ],
+            "empty query must rank Commands -> Sessions -> Artifacts and exclude Files"
+        );
+
+        state.input.set_query("audit");
+        state.refresh_ranking();
+        let search_categories: Vec<PaletteCategory> = state
+            .ranked_results()
+            .iter()
+            .map(|entry| entry.item.category)
+            .collect();
+        assert_eq!(
+            search_categories,
+            vec![
+                PaletteCategory::Action,
+                PaletteCategory::Session,
+                PaletteCategory::Artifact,
+            ]
+        );
+        assert!(footer_action_hint(state.ranked_results().get(2)).contains("Open Artifact"));
+
+        state.toggle_prefix_filter("@ ", PalettePrefixFilter::Sessions);
+        assert_eq!(state.input.query(), "@ audit");
+        assert_eq!(state.ranked_results().len(), 1);
+        assert_eq!(
+            state.ranked_results()[0].item.category,
+            PaletteCategory::Session
+        );
+
+        state.toggle_prefix_filter("@ ", PalettePrefixFilter::Sessions);
+        assert_eq!(state.input.query(), "audit");
 
         let ticket_hint = footer_action_hint(Some(&owo_mux_core::RankedPaletteItem {
             item: PaletteItem {
@@ -871,19 +846,19 @@ mod tests {
                 shortcut: None,
                 default_priority: 30_000,
                 kind: PaletteItemKind::TerminalText {
-                    session_id: owo_mux_core::SessionId::new(7),
+                    session_id: SessionId::new(7),
                 },
             },
         ];
 
         assert!(
-            super::PREFIX_FILTER_CHIPS
+            PREFIX_FILTER_CHIPS
                 .iter()
                 .any(|chip| chip.filter == PalettePrefixFilter::TerminalText && chip.label == "$ Text"),
             "command palette header must expose the `$ Text` filter chip"
         );
 
-        let mut state = CommandPaletteState::new(static_items, Vec::new(), None, None, false, false);
+        let mut state = CommandPaletteState::new(static_items);
         assert_eq!(
             state.ranked_results().len(),
             1,
@@ -910,7 +885,7 @@ mod tests {
         assert_eq!(
             state.ranked_results()[0].item.kind,
             PaletteItemKind::TerminalText {
-                session_id: owo_mux_core::SessionId::new(7),
+                session_id: SessionId::new(7),
             }
         );
     }

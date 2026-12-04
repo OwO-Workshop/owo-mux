@@ -17,9 +17,9 @@ const UNATTACHED_PANE_PRIORITY_OFFSET: u32 = 10_000;
 const REOPEN_HISTORY_PRIORITY_OFFSET: u32 = 20_000;
 /// Base `default_priority` offset placing live Session terminal text snapshots after History on score ties (`PROG-051`).
 const TERMINAL_TEXT_PRIORITY_OFFSET: u32 = 30_000;
-/// Ranking penalty subtracted from `PaletteCategory::History` matches in `Cmd+K` (equals `TITLE_MATCH_BONUS` so generic tokens like `"open"` keep Actions/Sessions/Files above `"Reopen: "` history rows) (`PROG-051`).
+/// Ranking penalty subtracted from `PaletteCategory::History` matches in `Cmd+K` (`PROG-051`).
 const HISTORY_CATEGORY_SCORE_PENALTY: i64 = TITLE_MATCH_BONUS;
-/// Mild ranking penalty subtracted from `PaletteCategory::TerminalText` matches so exact Session/File/Action titles outrank incidental terminal lines on the same word while unique output lines rank first (`PROG-051`).
+/// Mild ranking penalty subtracted from `PaletteCategory::TerminalText` matches (`PROG-051`).
 const TERMINAL_TEXT_CATEGORY_SCORE_PENALTY: i64 = TITLE_MATCH_BONUS / 2;
 
 /// Maximum deduplicated recent terminal lines indexed per open Session when opening `Cmd+K` (`PROG-051`).
@@ -766,24 +766,24 @@ impl PaletteCategory {
         }
     }
 
-    /// Ordering key used when displaying default items for an empty query.
-    const fn empty_query_rank(self) -> u8 {
+    /// Strict category priority tier for both empty-query and non-empty Command Palette ranking.
+    const fn priority_rank(self) -> u8 {
         match self {
-            Self::Session => 0,
-            Self::Action => 1,
+            Self::Action => 0,
+            Self::Session => 1,
             Self::Artifact => 2,
             Self::Ticket => 3,
-            Self::File => 4,
-            Self::History => 5,
-            Self::TerminalText => 6,
+            Self::History => 4,
+            Self::TerminalText => 5,
+            Self::File => 6,
         }
     }
 }
 
-/// Optional category filter parsed from a leading prefix character (`>`, `#`, `@`, `/`, `$`).
+/// Optional category filter parsed from a leading prefix character (`>`, `@`, `#`, `$`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PalettePrefixFilter {
-    /// Search across every category (empty query shows open Sessions + top Quick Actions).
+    /// Search across every non-file category (empty query surfaces Commands -> Sessions -> Artifacts).
     #[default]
     All,
     /// `>` — restrict results to Quick Actions (Commands).
@@ -792,24 +792,21 @@ pub enum PalettePrefixFilter {
     Tickets,
     /// `@` — restrict results to open Sessions, unattached live panes, and closed Session history.
     Sessions,
-    /// `/` — restrict results to active workspace Files.
-    Files,
     /// `$` — restrict results to live Session terminal text snapshots.
     TerminalText,
 }
 
 impl PalettePrefixFilter {
-    /// Returns `true` when `category` is included by this filter.
+    /// Returns `true` when `category` is included by this filter (never includes `PaletteCategory::File`).
     pub const fn matches_category(self, category: PaletteCategory) -> bool {
         match self {
-            Self::All => true,
+            Self::All => !matches!(category, PaletteCategory::File),
             Self::Commands => matches!(category, PaletteCategory::Action),
             Self::Tickets => matches!(category, PaletteCategory::Ticket),
             Self::Sessions => matches!(
                 category,
                 PaletteCategory::Session | PaletteCategory::History
             ),
-            Self::Files => matches!(category, PaletteCategory::File),
             Self::TerminalText => matches!(category, PaletteCategory::TerminalText),
         }
     }
@@ -821,7 +818,6 @@ impl PalettePrefixFilter {
             Self::Commands => Some("> Commands"),
             Self::Tickets => Some("# Tickets"),
             Self::Sessions => Some("@ Sessions"),
-            Self::Files => Some("/ Files"),
             Self::TerminalText => Some("$ Text"),
         }
     }
@@ -836,7 +832,7 @@ pub struct ParsedPaletteQuery<'a> {
     pub terms: &'a str,
 }
 
-/// Parses optional prefix filters (`>` Commands, `#` Tickets, `@` Sessions, `/` Files, `$` Text) from `raw`.
+/// Parses optional prefix filters (`>` Commands, `#` Tickets, `@` Sessions, `$` Text) from `raw`.
 pub fn parse_palette_query(raw: &str) -> ParsedPaletteQuery<'_> {
     let trimmed = raw.trim();
     let mut chars = trimmed.chars();
@@ -851,7 +847,6 @@ pub fn parse_palette_query(raw: &str) -> ParsedPaletteQuery<'_> {
         '>' => PalettePrefixFilter::Commands,
         '#' => PalettePrefixFilter::Tickets,
         '@' => PalettePrefixFilter::Sessions,
-        '/' => PalettePrefixFilter::Files,
         '$' => PalettePrefixFilter::TerminalText,
         _ => {
             return ParsedPaletteQuery {
@@ -913,6 +908,13 @@ pub enum PaletteActionKind {
 pub enum PaletteArtifactAction {
     /// Focuses the Artifacts drawer tab showing the currently active Artifact.
     FocusActive,
+    /// Opens a discovered HTML Artifact belonging to a live Session by `(session_id, dedup_key)`.
+    OpenDiscovered {
+        /// Live Session owning the discovered Artifact.
+        session_id: SessionId,
+        /// Stable deduplication key matching `DiscoveredArtifact::dedup_key`.
+        dedup_key: String,
+    },
     /// Opens a registered custom Rust -> WASM Panel by id.
     OpenRegisteredWasm {
         /// Stable panel identifier registered via MCP `register_wasm_panel`.
@@ -1444,8 +1446,10 @@ fn score_palette_item_score_only(
 
 /// Filters, scores, sorts, and caps `items` for `raw_query`.
 ///
-/// With an empty query and no prefix filter, surfaces open Sessions followed by top Quick Actions.
-/// With an explicit prefix filter and empty terms (`>`, `#`, `@`, `/`, `$`), lists that category in default order.
+/// With an empty query and no prefix filter, surfaces Commands (`Action`), then open Sessions, then Artifacts.
+/// Non-empty search queries strictly exclude `File` items and rank by category priority tier first
+/// (`Action` -> `Session` -> `Artifact` -> `Ticket` -> `History` -> `TerminalText`), then fuzzy score within each tier.
+/// With an explicit prefix filter and empty terms (`>`, `@`, `#`, `$`), lists that category in default order.
 pub fn rank_palette_items(
     raw_query: &str,
     items: &[PaletteItem],
@@ -1467,7 +1471,9 @@ pub fn rank_palette_items(
                     PalettePrefixFilter::All => {
                         matches!(
                             item.category,
-                            PaletteCategory::Session | PaletteCategory::Action
+                            PaletteCategory::Action
+                                | PaletteCategory::Session
+                                | PaletteCategory::Artifact
                         )
                     }
                     other => other.matches_category(item.category),
@@ -1480,8 +1486,8 @@ pub fn rank_palette_items(
             let a = &items[a_idx];
             let b = &items[b_idx];
             a.category
-                .empty_query_rank()
-                .cmp(&b.category.empty_query_rank())
+                .priority_rank()
+                .cmp(&b.category.priority_rank())
                 .then_with(|| a.default_priority.cmp(&b.default_priority))
                 .then_with(|| a.title.cmp(&b.title))
         });
@@ -1511,7 +1517,11 @@ pub fn rank_palette_items(
     let cmp_scored = |a: &(usize, i64), b: &(usize, i64)| {
         let item_a = &items[a.0];
         let item_b = &items[b.0];
-        b.1.cmp(&a.1)
+        item_a
+            .category
+            .priority_rank()
+            .cmp(&item_b.category.priority_rank())
+            .then_with(|| b.1.cmp(&a.1))
             .then_with(|| item_a.default_priority.cmp(&item_b.default_priority))
             .then_with(|| item_a.title.cmp(&item_b.title))
             .then_with(|| a.0.cmp(&b.0))

@@ -326,9 +326,9 @@ fn parse_palette_query_recognizes_all_prefix_filters() {
     assert_eq!(sessions.filter, PalettePrefixFilter::Sessions);
     assert_eq!(sessions.terms, "devbox");
 
-    let files = parse_palette_query("/ palette.rs");
-    assert_eq!(files.filter, PalettePrefixFilter::Files);
-    assert_eq!(files.terms, "palette.rs");
+    let leading_slash = parse_palette_query("/workspace/audit.html");
+    assert_eq!(leading_slash.filter, PalettePrefixFilter::All);
+    assert_eq!(leading_slash.terms, "/workspace/audit.html");
 
     let text = parse_palette_query("$ connection refused");
     assert_eq!(text.filter, PalettePrefixFilter::TerminalText);
@@ -352,20 +352,21 @@ fn rank_palette_items_handles_empty_query_prefix_filters_and_multi_field_search(
     assert_eq!(
         empty_categories,
         vec![
-            PaletteCategory::Session,
-            PaletteCategory::Session,
             PaletteCategory::Action,
             PaletteCategory::Action,
+            PaletteCategory::Session,
+            PaletteCategory::Session,
+            PaletteCategory::Artifact,
         ],
-        "empty query must show open Sessions first followed by Quick Actions"
+        "empty query must prioritize Commands -> Sessions -> Artifacts and exclude Files and Tickets"
     );
 
-    let files_only = rank_palette_items("/", &items, DEFAULT_MAX_PALETTE_RESULTS);
-    assert_eq!(files_only.len(), 2);
+    let slash_query = rank_palette_items("/", &items, DEFAULT_MAX_PALETTE_RESULTS);
     assert!(
-        files_only
+        !slash_query
             .iter()
-            .all(|entry| entry.item.category == PaletteCategory::File)
+            .any(|entry| entry.item.category == PaletteCategory::File),
+        "Cmd+K must never surface workspace File items even for leading-slash queries"
     );
 
     let tickets_only = rank_palette_items("#102", &items, DEFAULT_MAX_PALETTE_RESULTS);
@@ -389,11 +390,18 @@ fn rank_palette_items_handles_empty_query_prefix_filters_and_multi_field_search(
     assert_eq!(actions_only.len(), 1);
     assert_eq!(actions_only[0].item.id, "action:theme-nord");
 
-    let cross_field = rank_palette_items("devbox sidebar", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    let cross_field = rank_palette_items("owo-mux working", &items, DEFAULT_MAX_PALETTE_RESULTS);
     assert_eq!(cross_field.len(), 1);
-    assert_eq!(cross_field[0].item.id, "file:sidebar");
+    assert_eq!(cross_field[0].item.id, "session:1");
     assert!(!cross_field[0].title_matched_indices.is_empty());
     assert!(!cross_field[0].subtitle_matched_indices.is_empty());
+
+    assert!(
+        rank_palette_items("devbox sidebar", &items, DEFAULT_MAX_PALETTE_RESULTS)
+            .iter()
+            .all(|entry| entry.item.category != PaletteCategory::File),
+        "workspace File items must never appear in Cmd+K search results"
+    );
 
     let capped = rank_palette_items("", &items, 2);
     assert_eq!(capped.len(), 2);
@@ -591,16 +599,36 @@ fn palette_surfaces_reopen_history_and_attach_unattached_panes_in_search_and_ses
     );
 
     let reopen_hits = rank_palette_items("reopen auth", &items, DEFAULT_MAX_PALETTE_RESULTS);
-    assert!(!reopen_hits.is_empty());
+    assert!(
+        reopen_hits.iter().any(|entry| matches!(
+            &entry.item.kind,
+            PaletteItemKind::ReopenSession(entry) if entry.title == "Auth refactor"
+        )),
+        "Cmd+K search must still surface matching History entries after higher-priority categories"
+    );
+
+    let scoped_reopen_hits =
+        rank_palette_items("@ reopen auth", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(!scoped_reopen_hits.is_empty());
     assert!(matches!(
-        &reopen_hits[0].item.kind,
+        &scoped_reopen_hits[0].item.kind,
         PaletteItemKind::ReopenSession(entry) if entry.title == "Auth refactor"
     ));
 
     let attach_hits = rank_palette_items("attach bench", &items, DEFAULT_MAX_PALETTE_RESULTS);
-    assert!(!attach_hits.is_empty());
+    assert!(
+        attach_hits.iter().any(|entry| matches!(
+            &entry.item.kind,
+            PaletteItemKind::AttachUnattachedPane(pane) if pane.tmux_pane_id == "%12"
+        )),
+        "Cmd+K search must surface matching unattached live panes"
+    );
+
+    let scoped_attach_hits =
+        rank_palette_items("@ attach bench", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(!scoped_attach_hits.is_empty());
     assert!(matches!(
-        &attach_hits[0].item.kind,
+        &scoped_attach_hits[0].item.kind,
         PaletteItemKind::AttachUnattachedPane(pane) if pane.tmux_pane_id == "%12"
     ));
 
@@ -998,7 +1026,6 @@ fn fuzzy_match_and_ranking_keep_exact_score_and_index_parity_across_ascii_and_un
         }
     }
 
-    let host_id = HostId::new("local");
     let mut items = Vec::new();
     for idx in 0..200 {
         let title = match idx {
@@ -1013,19 +1040,17 @@ fn fuzzy_match_and_ranking_keep_exact_score_and_index_parity_across_ascii_and_un
             ),
         };
         items.push(PaletteItem {
-            id: format!("file:local:{idx}"),
-            category: PaletteCategory::File,
+            id: format!("artifact:local:{idx}"),
+            category: PaletteCategory::Artifact,
             title: title.clone(),
             subtitle: "local · repo".into(),
-            keywords: "file local".into(),
+            keywords: "artifact local".into(),
             shortcut: None,
             default_priority: if idx == 3 || idx == 4 { 7 } else { idx as u32 },
-            kind: PaletteItemKind::File {
-                host_id: host_id.clone(),
-                root_dir: "/workspace/repo".into(),
-                relative_path: title,
-                is_remote: false,
-            },
+            kind: PaletteItemKind::Artifact(PaletteArtifactAction::OpenDiscovered {
+                session_id: SessionId::new(1),
+                dedup_key: format!("local:{idx}"),
+            }),
         });
     }
 
@@ -1065,8 +1090,8 @@ fn fuzzy_match_and_ranking_keep_exact_score_and_index_parity_across_ascii_and_un
 
     let ties = rank_palette_items("tie_file", &items, 10);
     assert_eq!(ties.len(), 2);
-    assert_eq!(ties[0].item.id, "file:local:3");
-    assert_eq!(ties[1].item.id, "file:local:4");
+    assert_eq!(ties[0].item.id, "artifact:local:3");
+    assert_eq!(ties[1].item.id, "artifact:local:4");
     assert_eq!(ties[0].score, ties[1].score);
     assert_eq!(rank_palette_items("p", &items, 0).len(), 0);
 }
@@ -1152,7 +1177,20 @@ fn ref_rank_palette_items(
         })
         .collect();
     scored.sort_by(|a, b| {
-        b.1.cmp(&a.1)
+        let rank = |category: PaletteCategory| -> u8 {
+            match category {
+                PaletteCategory::Action => 0,
+                PaletteCategory::Session => 1,
+                PaletteCategory::Artifact => 2,
+                PaletteCategory::Ticket => 3,
+                PaletteCategory::History => 4,
+                PaletteCategory::TerminalText => 5,
+                PaletteCategory::File => 6,
+            }
+        };
+        rank(items[a.0].category)
+            .cmp(&rank(items[b.0].category))
+            .then_with(|| b.1.cmp(&a.1))
             .then_with(|| {
                 items[a.0]
                     .default_priority
@@ -1366,4 +1404,187 @@ fn build_terminal_text_palette_items_caps_fairly_and_ranks_with_empty_query_gati
             "fair total cap must allocate evenly so every open Session keeps its most recent lines"
         );
     }
+}
+
+#[test]
+fn rank_palette_items_strictly_prioritizes_commands_sessions_artifacts_and_excludes_files() {
+    let items = vec![
+        PaletteItem {
+            id: "file:exact".into(),
+            category: PaletteCategory::File,
+            title: "audit".into(),
+            subtitle: "local · repo".into(),
+            keywords: "file audit".into(),
+            shortcut: None,
+            default_priority: 0,
+            kind: PaletteItemKind::File {
+                host_id: HostId::new("local"),
+                root_dir: "/workspace/repo".into(),
+                relative_path: "audit".into(),
+                is_remote: false,
+            },
+        },
+        PaletteItem {
+            id: "term:exact".into(),
+            category: PaletteCategory::TerminalText,
+            title: "audit".into(),
+            subtitle: "Session 1 · local".into(),
+            keywords: "terminal text".into(),
+            shortcut: None,
+            default_priority: 30_000,
+            kind: PaletteItemKind::TerminalText {
+                session_id: SessionId::new(1),
+            },
+        },
+        PaletteItem {
+            id: "history:exact".into(),
+            category: PaletteCategory::History,
+            title: "audit".into(),
+            subtitle: "local · 1m ago".into(),
+            keywords: "reopen".into(),
+            shortcut: None,
+            default_priority: 20_000,
+            kind: PaletteItemKind::ReopenSession(SessionHistoryEntry {
+                title: "audit".into(),
+                host_id: HostId::new("local"),
+                working_directory: Some("/workspace/repo".into()),
+                tmux_pane_id: None,
+                buddy_species: None,
+                buddy_icon: None,
+                linked_ticket_id: None,
+                closed_at_ms: 1_700_000_000_000,
+            }),
+        },
+        PaletteItem {
+            id: "ticket:exact".into(),
+            category: PaletteCategory::Ticket,
+            title: "audit".into(),
+            subtitle: "owo-workshop/owo-mux · ready".into(),
+            keywords: "ticket".into(),
+            shortcut: None,
+            default_priority: 0,
+            kind: PaletteItemKind::Ticket {
+                ticket_id: TicketId::new("owo-workshop/owo-mux#312"),
+                linked_session_id: None,
+            },
+        },
+        PaletteItem {
+            id: "artifact:weak".into(),
+            category: PaletteCategory::Artifact,
+            title: "Quarterly Audit Overview".into(),
+            subtitle: "local · /workspace/docs/quarterly-audit.html".into(),
+            keywords: "artifact html".into(),
+            shortcut: None,
+            default_priority: 0,
+            kind: PaletteItemKind::Artifact(PaletteArtifactAction::OpenDiscovered {
+                session_id: SessionId::new(1),
+                dedup_key: "file:/workspace/docs/quarterly-audit.html".into(),
+            }),
+        },
+        PaletteItem {
+            id: "artifact:exact".into(),
+            category: PaletteCategory::Artifact,
+            title: "audit".into(),
+            subtitle: "local · /workspace/docs/audit.html".into(),
+            keywords: "artifact html".into(),
+            shortcut: None,
+            default_priority: 1,
+            kind: PaletteItemKind::Artifact(PaletteArtifactAction::OpenDiscovered {
+                session_id: SessionId::new(1),
+                dedup_key: "file:/workspace/docs/audit.html".into(),
+            }),
+        },
+        PaletteItem {
+            id: "session:weak".into(),
+            category: PaletteCategory::Session,
+            title: "release audit runner".into(),
+            subtitle: "local · working".into(),
+            keywords: "session".into(),
+            shortcut: None,
+            default_priority: 0,
+            kind: PaletteItemKind::Session {
+                session_id: SessionId::new(2),
+                status: SessionStatus::Running,
+                is_active: false,
+            },
+        },
+        PaletteItem {
+            id: "session:exact".into(),
+            category: PaletteCategory::Session,
+            title: "audit".into(),
+            subtitle: "local · working".into(),
+            keywords: "session".into(),
+            shortcut: None,
+            default_priority: 1,
+            kind: PaletteItemKind::Session {
+                session_id: SessionId::new(1),
+                status: SessionStatus::Running,
+                is_active: true,
+            },
+        },
+        PaletteItem {
+            id: "action:keyword".into(),
+            category: PaletteCategory::Action,
+            title: "Reset Panel Layout".into(),
+            subtitle: "Restore default panels".into(),
+            keywords: "layout audit".into(),
+            shortcut: None,
+            default_priority: 2,
+            kind: PaletteItemKind::Action(PaletteActionKind::ResetLayout),
+        },
+        PaletteItem {
+            id: "action:title".into(),
+            category: PaletteCategory::Action,
+            title: "Audit Diagnostics".into(),
+            subtitle: "Quick Action".into(),
+            keywords: "diagnostics".into(),
+            shortcut: None,
+            default_priority: 1,
+            kind: PaletteItemKind::Action(PaletteActionKind::RefreshTickets),
+        },
+    ];
+
+    let empty = rank_palette_items("", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    let empty_ids: Vec<&str> = empty.iter().map(|entry| entry.item.id.as_str()).collect();
+    assert_eq!(
+        empty_ids,
+        vec![
+            "action:title",
+            "action:keyword",
+            "session:weak",
+            "session:exact",
+            "artifact:weak",
+            "artifact:exact",
+        ],
+        "empty query must surface Action -> Session -> Artifact ordered by default_priority and exclude File/Ticket/History/TerminalText"
+    );
+
+    let search = rank_palette_items("audit", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    let search_ids: Vec<&str> = search.iter().map(|entry| entry.item.id.as_str()).collect();
+    assert_eq!(
+        search_ids,
+        vec![
+            "action:title",
+            "action:keyword",
+            "session:exact",
+            "session:weak",
+            "artifact:exact",
+            "artifact:weak",
+            "ticket:exact",
+            "history:exact",
+            "term:exact",
+        ],
+        "non-empty search must rank strictly by category priority tier (Action -> Session -> Artifact -> Ticket -> History -> TerminalText), sort by fuzzy score inside each tier, and exclude File"
+    );
+
+    let path_search =
+        rank_palette_items("/workspace/docs/audit.html", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert_eq!(path_search.len(), 2);
+    assert_eq!(path_search[0].item.id, "artifact:exact");
+    assert_eq!(path_search[1].item.id, "artifact:weak");
+    assert!(
+        path_search
+            .iter()
+            .all(|entry| entry.item.category != PaletteCategory::File)
+    );
 }

@@ -39,8 +39,8 @@ pub(crate) use artifact_webview::ArtifactPreviewStatus;
 pub(crate) use artifact_webview::{
     ArtifactHoverPreviewState, ArtifactListProps, ArtifactPanelHost, ArtifactPreviewKey,
     ArtifactPreviewProps, HoverLeaveOutcome, PREVIEW_HOVER_DEBOUNCE_MS,
-    PREVIEW_HOVER_LEAVE_GRACE_MS, compute_artifact_preview_layout, filter_valid_artifacts,
-    render_artifact_tab_content,
+    PREVIEW_HOVER_LEAVE_GRACE_MS, artifact_row_subtitle, compute_artifact_preview_layout,
+    filter_valid_artifacts, render_artifact_tab_content,
 };
 pub(crate) use buddies_sliver::{
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
