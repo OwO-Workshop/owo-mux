@@ -55,8 +55,16 @@ pub(crate) use toast_overlay::{
     render_toast_overlay,
 };
 
-/// Diameter in logical pixels of the status indicator dot on right-drawer tab pills (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
+/// Diameter in logical pixels of the status indicator dot on right-drawer tab buttons (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
 const DRAWER_TAB_INDICATOR_DOT_PX: f32 = 6.0;
+/// Maximum exact numeric badge count shown inside the 32 px collapsed Right Drawer sliver before compacting to `"99+"` (`PROG-051`).
+const SLIVER_MAX_EXACT_COUNT: usize = 99;
+/// Logical width in pixels of each vertical button inside the 32 px collapsed Right Drawer sliver (`22 px` leaves balanced gutters beside the `5 px` left expand rail).
+const RIGHT_DRAWER_SLIVER_BUTTON_WIDTH_PX: f32 = 22.0;
+/// Font size in logical pixels for compact count labels inside the 32 px collapsed Right Drawer sliver (`9 px` fits two digits cleanly inside `22 px`).
+const RIGHT_DRAWER_SLIVER_COUNT_FONT_PX: f32 = 9.0;
+/// Line height in logical pixels for compact count labels inside the 32 px collapsed Right Drawer sliver (`11 px` gives 2 px vertical breathing room).
+const RIGHT_DRAWER_SLIVER_COUNT_LINE_HEIGHT_PX: f32 = 11.0;
 
 /// Reusable theme-aware GPUI hover tooltip view shared across Sidebar, Buddy picker, and upcoming rail/palette controls (`RULE-027`).
 ///
@@ -147,8 +155,237 @@ pub(crate) struct RightDrawerProps<'a> {
     pub(crate) artifact_list: ArtifactListProps<'a>,
 }
 
+/// Bundled counts and loading flags rendered inside the slim 32 px collapsed Right Drawer sliver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RightDrawerSliverProps {
+    /// Total count of currently grouped Tickets for the sliver's Tickets button.
+    pub(crate) tickets_count: usize,
+    /// Number of discovered HTML/renderable artifacts for the active Session.
+    pub(crate) artifacts_count: usize,
+    /// `true` while GitHub Tickets sync is currently running.
+    pub(crate) tickets_syncing: bool,
+    /// `true` while a remote artifact preview fetch is in flight.
+    pub(crate) artifacts_loading: bool,
+}
+
+/// Formats a compact sliver count badge (`None` for `0`, `"1".."99"`, or `"99+"` above `SLIVER_MAX_EXACT_COUNT`) (`RULE-024`, `RULE-027`).
+pub(crate) fn format_sliver_badge_count(count: usize) -> Option<String> {
+    if count == 0 {
+        None
+    } else if count > SLIVER_MAX_EXACT_COUNT {
+        Some(format!("{SLIVER_MAX_EXACT_COUNT}+"))
+    } else {
+        Some(format!("{count}"))
+    }
+}
+
+/// Formats the hover tooltip for one vertical tab launcher button inside the collapsed Right Drawer sliver (`RULE-027`).
+pub(crate) fn format_sliver_tab_tooltip(tab: RightDrawerTab, count: usize) -> String {
+    let shortcut = match tab {
+        RightDrawerTab::Tickets => "⌘⇧T",
+        RightDrawerTab::Artifact => "⌘⇧A",
+    };
+    if count > 0 {
+        format!("Open {} · {count} ({shortcut})", tab.label())
+    } else {
+        format!("Open {} ({shortcut})", tab.label())
+    }
+}
+
+/// Returns the hover tooltip for a Right Drawer header tab button, explaining active-tab click-to-collapse (`RULE-027`).
+pub(crate) const fn drawer_tab_tooltip(tab: RightDrawerTab, selected: bool) -> &'static str {
+    match (tab, selected) {
+        (RightDrawerTab::Tickets, true) => "Tickets — click to collapse",
+        (RightDrawerTab::Tickets, false) => "Switch to Tickets",
+        (RightDrawerTab::Artifact, true) => "Artifacts — click to collapse",
+        (RightDrawerTab::Artifact, false) => "Switch to Artifacts",
+    }
+}
+
+/// Renders the slim 32 px vertical right-edge sliver shown when the Right Drawer is collapsed,
+/// with an interactive left expand edge, aligned `‹` header button, and compact vertical `Tickets` / `Artifacts` buttons.
+pub(crate) fn render_right_drawer_sliver(
+    props: RightDrawerSliverProps,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let expand_edge = div()
+        .id("right-drawer-sliver-expand-edge")
+        .flex_shrink_0()
+        .w(px(theme::SIDEBAR_EDGE_RAIL_WIDTH_PX))
+        .h_full()
+        .cursor_pointer()
+        .bg(rgb(colors.bg_panel))
+        .border_l_1()
+        .border_color(rgb(colors.border_subtle))
+        .hover(|style| {
+            style
+                .border_color(rgb(colors.border_accent))
+                .bg(rgb(colors.bg_surface_hover))
+        })
+        .tooltip(simple_tooltip_builder("Click to expand Right Panel", colors))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.toggle_right_drawer(window, cx);
+            }),
+        );
+
+    let sliver_column = div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(theme::PANEL_HEADER_HEIGHT_PX))
+                .border_b_1()
+                .border_color(rgb(colors.border_subtle))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("right-drawer-sliver-expand-button")
+                        .w(px(RIGHT_DRAWER_SLIVER_BUTTON_WIDTH_PX))
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .border_color(rgb(colors.border_accent))
+                                .text_color(rgb(colors.text_primary))
+                        })
+                        .tooltip(simple_tooltip_builder("Expand Right Panel", colors))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_secondary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.toggle_right_drawer(window, cx);
+                            }),
+                        )
+                        .child("‹"),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .py_2()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1p5()
+                .child(render_sliver_tab_button(
+                    "right-drawer-sliver-tickets",
+                    RightDrawerTab::Tickets,
+                    "☰",
+                    props.tickets_count,
+                    props.tickets_syncing.then_some(colors.border_accent),
+                    colors,
+                    cx,
+                ))
+                .child(render_sliver_tab_button(
+                    "right-drawer-sliver-artifacts",
+                    RightDrawerTab::Artifact,
+                    "◧",
+                    props.artifacts_count,
+                    props.artifacts_loading.then_some(colors.border_accent),
+                    colors,
+                    cx,
+                )),
+        );
+
+    div()
+        .id("right-drawer-collapsed-sliver")
+        .flex_shrink_0()
+        .w(px(theme::RIGHT_DRAWER_SLIVER_WIDTH_PX))
+        .h_full()
+        .min_h_0()
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .bg(rgb(colors.bg_panel))
+        .child(expand_edge)
+        .child(sliver_column)
+}
+
+/// Renders one compact vertical rounded-rectangle tab button inside the 32 px collapsed Right Drawer sliver (`RULE-027`).
+fn render_sliver_tab_button(
+    id: &'static str,
+    tab: RightDrawerTab,
+    glyph: &'static str,
+    count: usize,
+    activity_color: Option<u32>,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let badge_text = format_sliver_badge_count(count);
+    let tooltip = format_sliver_tab_tooltip(tab, count);
+
+    div()
+        .id(id)
+        .w(px(RIGHT_DRAWER_SLIVER_BUTTON_WIDTH_PX))
+        .py_1p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_0p5()
+        .bg(rgb(colors.bg_surface))
+        .border_1()
+        .border_color(activity_color.map_or_else(|| rgb(colors.border_subtle), rgb))
+        .hover(|style| {
+            style
+                .bg(rgb(colors.bg_surface_hover))
+                .border_color(rgb(colors.border_accent))
+        })
+        .tooltip(simple_tooltip_builder(tooltip, colors))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.select_right_drawer_tab(tab, window, cx);
+            }),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.text_primary))
+                .child(glyph),
+        )
+        .when_some(badge_text, |el, count_label| {
+            el.child(
+                div()
+                    .text_size(px(RIGHT_DRAWER_SLIVER_COUNT_FONT_PX))
+                    .line_height(px(RIGHT_DRAWER_SLIVER_COUNT_LINE_HEIGHT_PX))
+                    .text_color(rgb(colors.text_muted))
+                    .child(count_label),
+            )
+        })
+}
+
 /// Renders the unified collapsible right-hand drawer with a draggable left-edge resize handle
-/// and segmented `Tickets | Artifacts` header switcher.
+/// and clean segmented `Tickets | Artifacts` header switcher plus a minimal `›` collapse control.
 pub(crate) fn render_right_drawer(
     controller: &CockpitController,
     props: RightDrawerProps<'_>,
@@ -265,71 +502,42 @@ pub(crate) fn render_right_drawer(
                         )
                         .child(
                             div()
+                                .id("right-drawer-collapse-edge-button")
                                 .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .id("right-drawer-system-monitor-button")
-                                        .flex_shrink_0()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(rgb(colors.bg_surface))
-                                        .border_1()
-                                        .border_color(rgb(colors.border_subtle))
-                                        .hover(|style| {
-                                            style
-                                                .bg(rgb(colors.bg_surface_hover))
-                                                .border_color(rgb(colors.border_accent))
-                                        })
-                                        .tooltip(simple_tooltip_builder(
-                                            "System Monitor (⌘S)",
-                                            colors,
-                                        ))
-                                        .text_xs()
-                                        .text_color(rgb(colors.text_muted))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|shell, _, window, cx| {
-                                                cx.stop_propagation();
-                                                shell.toggle_system_monitor(window, cx);
-                                            }),
-                                        )
-                                        .child("⌘S"),
+                                .px_1p5()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(rgb(colors.bg_surface))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| {
+                                    style
+                                        .bg(rgb(colors.bg_surface_hover))
+                                        .border_color(rgb(colors.border_accent))
+                                        .text_color(rgb(colors.text_primary))
+                                })
+                                .tooltip(simple_tooltip_builder("Collapse Right Panel", colors))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text_muted))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.toggle_right_drawer(window, cx);
+                                    }),
                                 )
-                                .child(
-                                    div()
-                                        .id("right-drawer-collapse-button")
-                                        .flex_shrink_0()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(rgb(colors.bg_surface))
-                                        .border_1()
-                                        .border_color(rgb(colors.border_subtle))
-                                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                                        .text_xs()
-                                        .text_color(rgb(colors.text_muted))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|shell, _, window, cx| {
-                                                cx.stop_propagation();
-                                                shell.toggle_right_drawer(window, cx);
-                                            }),
-                                        )
-                                        .child("⌘B"),
-                                ),
+                                .child("›"),
                         ),
                 )
                 .child(body),
         )
 }
 
-/// Renders one segment pill (`Tickets` or `Artifacts`) inside the unified right-drawer tab switcher.
+/// Renders one segment button (`Tickets` or `Artifacts`) inside the unified right-drawer tab switcher.
+///
+/// Clicking an inactive tab opens it; clicking the already-active tab collapses the drawer into its 32 px sliver.
 fn render_drawer_tab_button(
     id: &'static str,
     tab: RightDrawerTab,
@@ -353,14 +561,20 @@ fn render_drawer_tab_button(
         } else {
             rgb(colors.bg_window)
         })
-        .when(!selected, |el| {
-            el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-        })
+        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+        .tooltip(simple_tooltip_builder(
+            drawer_tab_tooltip(tab, selected),
+            colors,
+        ))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |shell, _, window, cx| {
                 cx.stop_propagation();
-                shell.select_right_drawer_tab(tab, window, cx);
+                if selected {
+                    shell.toggle_right_drawer(window, cx);
+                } else {
+                    shell.select_right_drawer_tab(tab, window, cx);
+                }
             }),
         )
         .when_some(indicator_dot_color, |el, dot_color| {
@@ -398,9 +612,11 @@ fn render_drawer_tab_button(
 
 #[cfg(test)]
 mod tests {
-    use owo_mux_core::{ThemeColors, ThemePreset};
+    use owo_mux_core::{RightDrawerTab, ThemeColors, ThemePreset};
 
-    use super::SimpleTooltip;
+    use super::{
+        SimpleTooltip, drawer_tab_tooltip, format_sliver_badge_count, format_sliver_tab_tooltip,
+    };
     use crate::theme;
 
     #[test]
@@ -412,5 +628,47 @@ mod tests {
         const {
             assert!(theme::TOOLTIP_MAX_WIDTH_PX == 240.0);
         }
+    }
+
+    #[test]
+    fn right_drawer_sliver_helpers_format_counts_and_tooltips_cleanly() {
+        assert_eq!(format_sliver_badge_count(0), None);
+        assert_eq!(format_sliver_badge_count(1).as_deref(), Some("1"));
+        assert_eq!(format_sliver_badge_count(99).as_deref(), Some("99"));
+        assert_eq!(format_sliver_badge_count(100).as_deref(), Some("99+"));
+
+        assert_eq!(
+            format_sliver_tab_tooltip(RightDrawerTab::Tickets, 0),
+            "Open Tickets (⌘⇧T)"
+        );
+        assert_eq!(
+            format_sliver_tab_tooltip(RightDrawerTab::Tickets, 4),
+            "Open Tickets · 4 (⌘⇧T)"
+        );
+        assert_eq!(
+            format_sliver_tab_tooltip(RightDrawerTab::Artifact, 0),
+            "Open Artifacts (⌘⇧A)"
+        );
+        assert_eq!(
+            format_sliver_tab_tooltip(RightDrawerTab::Artifact, 2),
+            "Open Artifacts · 2 (⌘⇧A)"
+        );
+
+        assert_eq!(
+            drawer_tab_tooltip(RightDrawerTab::Tickets, true),
+            "Tickets — click to collapse"
+        );
+        assert_eq!(
+            drawer_tab_tooltip(RightDrawerTab::Tickets, false),
+            "Switch to Tickets"
+        );
+        assert_eq!(
+            drawer_tab_tooltip(RightDrawerTab::Artifact, true),
+            "Artifacts — click to collapse"
+        );
+        assert_eq!(
+            drawer_tab_tooltip(RightDrawerTab::Artifact, false),
+            "Switch to Artifacts"
+        );
     }
 }

@@ -633,34 +633,32 @@ fn format_condensed_folder_tooltip(name: &str, child_count: usize, collapsed: bo
     format!("{name}\n{child_count} {session_word} {SIDEBAR_META_SEPARATOR} {action_hint}")
 }
 
-/// Action triggered when clicking a single-action pill in the bottom-left Sidebar shortcut strip.
+/// Action triggered when clicking a single-action button in the bottom-left Sidebar shortcut strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShortcutStripAction {
     /// Spawns a new local Session (`Cmd+N`).
     NewSession,
-    /// Toggles the unified collapsible right drawer (`Cmd+B`).
-    ToggleRightDrawer,
     /// Toggles the Cmd+K fuzzy search & command palette (`Cmd+K`).
     ToggleCommandPalette,
 }
 
-/// Data-driven definition for one interactive hover-tooltip pill in the bottom-left Sidebar shortcut strip (`RULE-027`).
+/// Data-driven definition for one interactive hover-tooltip button in the bottom-left Sidebar shortcut strip (`RULE-027`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShortcutStripItem {
     /// Stable GPUI element identifier used for hover and tooltip state tracking.
     id: &'static str,
-    /// Compact macOS shortcut glyph label displayed inside the pill.
+    /// Compact macOS shortcut glyph label displayed inside the button.
     key_label: &'static str,
     /// Plain-English tooltip description shown on hover.
     tooltip: &'static str,
-    /// Highlights the primary Session navigation hint (`⌘↑↓`) above secondary pills.
+    /// Highlights the primary Session navigation hint (`⌘↑↓`) above secondary buttons.
     highlighted: bool,
-    /// Click action for single-action shortcuts (`⌘N`, `⌘B`); `None` for directional pairs (`⌘↑↓`).
+    /// Click action for single-action shortcuts (`⌘N`, `⌘K`); `None` for directional pairs (`⌘↑↓`).
     action: Option<ShortcutStripAction>,
 }
 
-/// Single source of truth for the bottom-left Sidebar shortcut strip pills and hover tooltips.
-const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 4] = [
+/// Single source of truth for the bottom-left Sidebar shortcut strip buttons and hover tooltips.
+const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 3] = [
     ShortcutStripItem {
         id: "sidebar-shortcut-switch-sessions",
         key_label: "⌘↑↓",
@@ -674,13 +672,6 @@ const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 4] = [
         tooltip: "New Session",
         highlighted: false,
         action: Some(ShortcutStripAction::NewSession),
-    },
-    ShortcutStripItem {
-        id: "sidebar-shortcut-toggle-right-panel",
-        key_label: "⌘B",
-        tooltip: "Toggle right panel (Tickets / Artifacts)",
-        highlighted: false,
-        action: Some(ShortcutStripAction::ToggleRightDrawer),
     },
     ShortcutStripItem {
         id: "sidebar-shortcut-command-palette",
@@ -910,28 +901,43 @@ fn format_condensed_session_tooltip(
     format!("{title}\n{}", parts.join(&separator))
 }
 
-/// Renders the themed Left Sidebar header mode-toggle button (`›` or `‹`) with paired hover state and tooltip (`RULE-027`).
-fn render_sidebar_mode_toggle_button(
-    id: &'static str,
-    glyph: &'static str,
-    tooltip: &'static str,
+/// Returns the hover tooltip for the interactive Left Sidebar right-edge toggle rail in `mode` (`RULE-027`).
+pub(crate) const fn sidebar_edge_toggle_tooltip(mode: SidebarMode) -> &'static str {
+    match mode {
+        SidebarMode::Expanded => "Click to condense Sidebar (⌘\\)",
+        SidebarMode::Condensed => "Click to expand Sidebar (⌘\\)",
+    }
+}
+
+/// Renders the interactive vertical right-edge rail along the Left Sidebar that highlights on hover
+/// and toggles `Expanded ↔ Condensed` on left click (`RULE-027`).
+fn render_sidebar_edge_toggle_rail(
+    mode: SidebarMode,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
+    let id = match mode {
+        SidebarMode::Expanded => "sidebar-edge-condense-rail",
+        SidebarMode::Condensed => "sidebar-edge-expand-rail",
+    };
     div()
         .id(id)
-        .px_1p5()
-        .py_1()
-        .rounded_md()
-        .bg(rgb(colors.bg_surface))
-        .border_1()
-        .border_color(rgb(colors.border_subtle))
-        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-        .tooltip(simple_tooltip_builder(tooltip, colors))
+        .flex_shrink_0()
+        .w(px(theme::SIDEBAR_EDGE_RAIL_WIDTH_PX))
+        .h_full()
         .cursor_pointer()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(colors.text_secondary))
+        .bg(rgb(colors.bg_panel))
+        .border_r_1()
+        .border_color(rgb(colors.border_subtle))
+        .hover(|style| {
+            style
+                .border_color(rgb(colors.border_accent))
+                .bg(rgb(colors.bg_surface_hover))
+        })
+        .tooltip(simple_tooltip_builder(
+            sidebar_edge_toggle_tooltip(mode),
+            colors,
+        ))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|shell, _, window, cx| {
@@ -939,7 +945,6 @@ fn render_sidebar_mode_toggle_button(
                 shell.toggle_sidebar_condensed(window, cx);
             }),
         )
-        .child(glyph)
 }
 
 /// Applies the shared breathing-opacity pulse animation when a Session needs attention (`RULE-027`).
@@ -1191,9 +1196,6 @@ fn render_shortcut_strip(
                     cx.stop_propagation();
                     match action {
                         ShortcutStripAction::NewSession => shell.spawn_new_session(window, cx),
-                        ShortcutStripAction::ToggleRightDrawer => {
-                            shell.toggle_right_drawer(window, cx);
-                        }
                         ShortcutStripAction::ToggleCommandPalette => {
                             shell.toggle_command_palette(window, cx);
                         }
@@ -1572,28 +1574,14 @@ fn render_condensed_sidebar_panel(
     let footer_controls = render_condensed_sidebar_footer_controls(controller, colors, cx);
     let accent_foreground = theme::contrasting_foreground_for_bg(colors.accent_primary);
 
-    div()
-        .flex_shrink_0()
-        .w(px(theme::SIDEBAR_CONDENSED_WIDTH_PX))
+    let condensed_body = div()
+        .flex_1()
+        .min_w_0()
         .h_full()
+        .min_h_0()
         .flex()
         .flex_col()
         .items_center()
-        .bg(rgb(colors.bg_panel))
-        .border_r_1()
-        .border_color(rgb(colors.border_subtle))
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                shell.open_sidebar_context_menu(
-                    SidebarContextMenuTarget::PanelBackground,
-                    event.position,
-                    window,
-                    cx,
-                );
-            }),
-        )
         .child(
             div()
                 .flex_shrink_0()
@@ -1605,13 +1593,13 @@ fn render_condensed_sidebar_panel(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(render_sidebar_mode_toggle_button(
-                    "sidebar-expand-button",
-                    "›",
-                    "Expand Sidebar (⌘\\)",
-                    colors,
-                    cx,
-                )),
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .child("OwO"),
+                ),
         )
         .child(
             div()
@@ -1656,7 +1644,33 @@ fn render_condensed_sidebar_panel(
                 ),
         )
         .child(session_list)
-        .child(footer_controls)
+        .child(footer_controls);
+
+    div()
+        .flex_shrink_0()
+        .w(px(theme::SIDEBAR_CONDENSED_WIDTH_PX))
+        .h_full()
+        .flex()
+        .flex_row()
+        .bg(rgb(colors.bg_panel))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                shell.open_sidebar_context_menu(
+                    SidebarContextMenuTarget::PanelBackground,
+                    event.position,
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .child(condensed_body)
+        .child(render_sidebar_edge_toggle_rail(
+            SidebarMode::Condensed,
+            colors,
+            cx,
+        ))
 }
 
 /// Renders the Left Sidebar Panel in either `Expanded` (`264 px`) or `Condensed` (`60 px` icon rail) mode.
@@ -2283,34 +2297,18 @@ pub(crate) fn render_sidebar_panel(
         )
         .child(host_carousel_row);
 
-    div()
-        .flex_shrink_0()
-        .w(px(theme::SIDEBAR_WIDTH_PX))
+    let expanded_body = div()
+        .flex_1()
+        .min_w_0()
         .h_full()
+        .min_h_0()
         .flex()
         .flex_col()
-        .bg(rgb(colors.bg_panel))
-        .border_r_1()
-        .border_color(rgb(colors.border_subtle))
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                shell.open_sidebar_context_menu(
-                    SidebarContextMenuTarget::PanelBackground,
-                    event.position,
-                    window,
-                    cx,
-                );
-            }),
-        )
         .child(
             div()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap_2()
                 .px_3()
                 .h(px(theme::PANEL_HEADER_HEIGHT_PX))
                 .border_b_1()
@@ -2323,14 +2321,7 @@ pub(crate) fn render_sidebar_panel(
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
                         .child(crate::APP_DISPLAY_NAME),
-                )
-                .child(render_sidebar_mode_toggle_button(
-                    "sidebar-condense-button",
-                    "‹",
-                    "Condense Sidebar (⌘\\)",
-                    colors,
-                    cx,
-                )),
+                ),
         )
         .child(host_launch_bar)
         .child(
@@ -2360,7 +2351,7 @@ pub(crate) fn render_sidebar_panel(
                                     .id("unread-attention-badge")
                                     .px_1p5()
                                     .py_0p5()
-                                    .rounded_full()
+                                    .rounded_md()
                                     .bg(rgb(colors.status_attention))
                                     .cursor_pointer()
                                     .text_xs()
@@ -2412,7 +2403,33 @@ pub(crate) fn render_sidebar_panel(
         )
         .child(session_list)
         .child(render_shortcut_strip(colors, cx))
-        .child(footer_controls)
+        .child(footer_controls);
+
+    div()
+        .flex_shrink_0()
+        .w(px(theme::SIDEBAR_WIDTH_PX))
+        .h_full()
+        .flex()
+        .flex_row()
+        .bg(rgb(colors.bg_panel))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                shell.open_sidebar_context_menu(
+                    SidebarContextMenuTarget::PanelBackground,
+                    event.position,
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .child(expanded_body)
+        .child(render_sidebar_edge_toggle_rail(
+            SidebarMode::Expanded,
+            colors,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -2421,7 +2438,8 @@ mod tests {
     use std::collections::HashSet;
 
     use owo_mux_core::{
-        CockpitController, Host, HostId, SessionId, SessionStatus, ThemeColors, ThemePreset,
+        CockpitController, Host, HostId, SessionId, SessionStatus, SidebarMode, ThemeColors,
+        ThemePreset,
     };
 
     use super::{
@@ -2433,7 +2451,7 @@ mod tests {
         drop_slot_to_target_index, format_condensed_folder_tooltip,
         format_condensed_session_tooltip, format_quick_new_session_tooltip,
         format_unread_attention_label, is_local_host_target, normalize_sidebar_note,
-        resolve_default_spawn_host, resolve_session_item_palette,
+        resolve_default_spawn_host, resolve_session_item_palette, sidebar_edge_toggle_tooltip,
     };
     use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
     use crate::theme::{self, session_status_label};
@@ -2618,10 +2636,11 @@ mod tests {
             .iter()
             .map(|item| item.key_label)
             .collect();
-        assert_eq!(keys, vec!["⌘↑↓", "⌘N", "⌘B", "⌘K"]);
+        assert_eq!(keys, vec!["⌘↑↓", "⌘N", "⌘K"]);
         for key in &keys {
             assert!(!key.contains("1..9"));
             assert!(!key.contains("⇧U"));
+            assert_ne!(*key, "⌘B");
         }
 
         assert!(SHORTCUT_STRIP_ITEMS[0].highlighted);
@@ -2638,26 +2657,28 @@ mod tests {
         assert!(!SHORTCUT_STRIP_ITEMS[2].highlighted);
         assert_eq!(
             SHORTCUT_STRIP_ITEMS[2].action,
-            Some(ShortcutStripAction::ToggleRightDrawer)
-        );
-        assert_eq!(
-            SHORTCUT_STRIP_ITEMS[2].tooltip,
-            "Toggle right panel (Tickets / Artifacts)"
-        );
-
-        assert!(!SHORTCUT_STRIP_ITEMS[3].highlighted);
-        assert_eq!(
-            SHORTCUT_STRIP_ITEMS[3].action,
             Some(ShortcutStripAction::ToggleCommandPalette)
         );
         assert_eq!(
-            SHORTCUT_STRIP_ITEMS[3].tooltip,
+            SHORTCUT_STRIP_ITEMS[2].tooltip,
             "Command Palette (Sessions, Files, Tickets, Actions)"
         );
 
         let unique_ids: HashSet<&str> = SHORTCUT_STRIP_ITEMS.iter().map(|item| item.id).collect();
         assert_eq!(unique_ids.len(), SHORTCUT_STRIP_ITEMS.len());
         assert!(unique_ids.iter().all(|id| !id.is_empty()));
+    }
+
+    #[test]
+    fn sidebar_edge_toggle_tooltip_describes_condense_and_expand_actions() {
+        assert_eq!(
+            sidebar_edge_toggle_tooltip(SidebarMode::Expanded),
+            "Click to condense Sidebar (⌘\\)"
+        );
+        assert_eq!(
+            sidebar_edge_toggle_tooltip(SidebarMode::Condensed),
+            "Click to expand Sidebar (⌘\\)"
+        );
     }
 
     #[test]
