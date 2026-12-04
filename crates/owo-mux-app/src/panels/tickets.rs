@@ -1691,31 +1691,16 @@ pub(crate) fn render_tickets_tab_content(
                                 )
                                 .child("Board"),
                         )
-                        .child(
-                            div()
-                                .id("tickets-refresh-button")
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(rgb(colors.bg_surface))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
-                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                                .tooltip(simple_tooltip_builder("Refresh Tickets (⌘R)", colors))
-                                .text_xs()
-                                .text_color(rgb(colors.text_primary))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        shell.refresh_tickets(cx);
-                                    }),
-                                )
-                                .child(if state.loading { "Sync…" } else { "↻ Sync" }),
-                        ),
+                        .when(state.loading, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(rgb(colors.text_muted))
+                                    .child("Syncing…"),
+                            )
+                        }),
                 ),
         )
         .when_some(state.dispatch_notice.as_ref(), |panel, notice| {
@@ -3010,7 +2995,6 @@ pub(crate) fn render_tickets_kanban_modal(
                 .map(|slug| slug.name().to_string())
         })
         .flatten();
-    let loading = state.loading;
     let (sync_status_content, sync_retry_button) = render_tickets_sync_status_parts(
         state,
         watched_repo_count,
@@ -3132,30 +3116,6 @@ pub(crate) fn render_tickets_kanban_modal(
                         .border_color(rgb(colors.border_subtle))
                         .child(sync_status_content)
                         .when_some(sync_retry_button, |pill, button| pill.child(button)),
-                )
-                .child(
-                    div()
-                        .id("kanban-refresh-button")
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(rgb(colors.bg_surface))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                        .tooltip(simple_tooltip_builder("Refresh Tickets (⌘R)", colors))
-                        .text_xs()
-                        .text_color(rgb(colors.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, _window, cx| {
-                                cx.stop_propagation();
-                                shell.refresh_tickets(cx);
-                            }),
-                        )
-                        .child(if loading { "Sync…" } else { "↻ Sync" }),
                 )
                 .child(
                     div()

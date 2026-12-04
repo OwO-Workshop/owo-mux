@@ -9,14 +9,15 @@ use gpui::{
     Window, WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, rgb, rgba, size,
 };
 use owo_mux_core::{
-    AmbientPreset, AppSettings, BuddyIconId, BuddyPose, BuddyStateController, CockpitRuntime,
-    CoreError, CustomAmbientSpec, DEFAULT_TMUX_SESSION_NAME, DEFAULT_TOAST_AUTO_DISMISS_SECS,
-    DefaultSidebarMode, HostConfigError, HostConnectionStatus, HostId, IconPackId, KeyModifiers,
-    LocalBuddyPack, MAX_TOAST_AUTO_DISMISS_SECS, MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings,
-    PanelSlot, RemoteHostConfig, SessionBackend, SettingsTab, SpeakTabMode, StatusBarSettings,
-    StatusBarSettingsUpdate, TYPING_FRAME_DURATION_MS, TerminalBackend, TerminalSettings,
-    ThemeColors, ThemePreset, ToastKind, format_hex_rgb_color, frame_index_for_icon_at,
-    parse_hex_rgb_color, resolve_toast_accent_color,
+    AddonLifecycleAction, AmbientPreset, AppSettings, BuddyIconId, BuddyPose, BuddyStateController,
+    CockpitRuntime, CoreError, CustomAmbientSpec, DEFAULT_TMUX_SESSION_NAME,
+    DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode, HostConfigError, HostConnectionStatus,
+    HostId, IconPackId, KeyModifiers, LocalBuddyPack, MAX_TOAST_AUTO_DISMISS_SECS,
+    MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings, OwOAddonId, PanelSlot, RemoteHostConfig,
+    SessionBackend, SettingsTab, SpeakTabMode, StatusBarSettings, StatusBarSettingsUpdate,
+    TYPING_FRAME_DURATION_MS, TerminalBackend, TerminalSettings, ThemeColors, ThemePreset,
+    ToastKind, format_hex_rgb_color, frame_index_for_icon_at, parse_hex_rgb_color,
+    resolve_toast_accent_color,
 };
 
 use crate::buddy_sprites::BuddySpriteAtlas;
@@ -773,6 +774,19 @@ impl SettingsAmbientPreviewCache {
     }
 }
 
+/// Snapshot of one first-party OwO sibling add-on's local install, busy, error, and disclosure state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsAddonSnapshot {
+    /// True when passive local detection found this sibling add-on on this Mac.
+    pub installed: bool,
+    /// Active background `Install` or `Uninstall` operation, if any.
+    pub busy: Option<AddonLifecycleAction>,
+    /// Concise sanitized error message from the most recent failed lifecycle action, if any.
+    pub last_error: Option<String>,
+    /// True when the inline `Learn more` detail block is expanded.
+    pub learn_more_expanded: bool,
+}
+
 /// Live snapshot of cockpit settings read by `SettingsWindow` on every render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSnapshot {
@@ -820,14 +834,16 @@ pub struct SettingsSnapshot {
     pub notifications: NotificationSettings,
     /// Persisted Bottom Status Bar visibility and per-segment display toggles.
     pub status_bar: StatusBarSettings,
-    /// When `true`, hides the quiet `+` add-ons button in the right drawer.
-    pub hide_uninstalled_addons: bool,
+    /// When `true`, hides the `OwO Control` Context Tile in the right drawer.
+    pub control_tile_hidden: bool,
     /// Persisted `OwO Speak` `Dictation` right-drawer tab visibility mode (`Auto`, `Always`, or `Hidden`).
     pub speak_tab_mode: SpeakTabMode,
     /// True when passive local auto-detection found `OwO Speak` on this Mac.
     pub speak_installed: bool,
-    /// Effective enabled state of the read-only `OwO Speak` `Dictation` right-drawer tab.
+    /// Effective visibility of the `Dictation` Context Tile.
     pub speak_transcripts_tab: bool,
+    /// Ordered per-add-on snapshots aligned with `OwOAddonId::ALL` (`Speak`, `Control`, `Hardware`, `Harness`).
+    pub addons: [SettingsAddonSnapshot; 4],
     /// Count of live Sessions currently carrying an explicit Buddy sprite override.
     pub session_override_count: usize,
     /// Ordered list of the local Host and configured remote SSH Hosts for the `HOSTS` section.
@@ -2284,7 +2300,62 @@ impl SettingsWindow {
                                 });
                             }
                         }),
-                    )),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .py_2p5()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(settings_row_label_column(
+                                "Refresh All",
+                                "Re-sync sessions, metrics, tickets, artifacts, and installed apps",
+                                colors.text_primary,
+                                colors,
+                            ))
+                            .child(
+                                div()
+                                    .id("settings-refresh-all-button")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(rgb(colors.bg_window))
+                                    .border_1()
+                                    .border_color(rgb(colors.border_subtle))
+                                    .hover(|style| {
+                                        style
+                                            .bg(rgb(colors.bg_surface_hover))
+                                            .border_color(rgb(colors.border_accent))
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.text_primary))
+                                    .tooltip(simple_tooltip_builder(
+                                        "Force a full refresh across sessions, stats, tickets, and context tiles (⌘R)",
+                                        colors,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|view, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                                cockpit.update(cx, |shell, cx| {
+                                                    shell.refresh_all_with_toast(cx);
+                                                });
+                                            }
+                                        }),
+                                    )
+                                    .child("Refresh All (⌘R)"),
+                            ),
+                    ),
             )
     }
 
@@ -2563,62 +2634,226 @@ impl SettingsWindow {
             )
     }
 
-    /// Renders the `ADD-ONS & BRIDGES` section exposing purist `+` hiding and `OwO Speak` `Dictation` tab mode (`Auto` / `Always` / `Hidden`).
-    fn render_addons_and_bridges_section(
+    /// Renders the `CONTEXT TILES & APPS` section with automatic background Install/Uninstall, Disable/Enable, and inline `Learn more` controls.
+    fn render_context_tiles_and_apps_section(
         &self,
         snapshot: &SettingsSnapshot,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = snapshot.theme_colors;
-        let hide_addons = snapshot.hide_uninstalled_addons;
-        let speak_mode = snapshot.speak_tab_mode;
-        let speak_subtitle = if snapshot.speak_installed {
-            "OwO Speak detected locally · Auto shows the Dictation tab (0600 AF_UNIX IPC only)"
-        } else {
-            "OwO Speak not detected locally · Hidden in Auto mode (0600 AF_UNIX IPC only)"
-        };
+        let dictation_visible = snapshot.speak_transcripts_tab;
+        let control_visible = !snapshot.control_tile_hidden;
 
-        let mut mode_buttons = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .p_0p5()
-            .gap_0p5()
-            .rounded_md()
-            .bg(rgb(colors.bg_window))
-            .border_1()
-            .border_color(rgb(colors.border_subtle));
+        let mut card = settings_card(colors);
+        for (idx, addon) in OwOAddonId::ALL.into_iter().enumerate() {
+            if idx > 0 {
+                card = card.child(div().h_px().w_full().bg(rgb(colors.border_subtle)));
+            }
+            let addon_state = &snapshot.addons[idx];
+            let installed = addon_state.installed;
+            let busy = addon_state.busy;
+            let expanded = addon_state.learn_more_expanded;
+            let error = addon_state.last_error.clone();
 
-        for mode in SpeakTabMode::ALL {
-            let selected = speak_mode == mode;
-            let button_id = match mode {
-                SpeakTabMode::Auto => "settings-speak-mode-auto",
-                SpeakTabMode::Always => "settings-speak-mode-always",
-                SpeakTabMode::Hidden => "settings-speak-mode-hidden",
+            let title = match addon {
+                OwOAddonId::Speak => "OwO Speak (Dictation)",
+                OwOAddonId::Control => "OwO Control",
+                OwOAddonId::Hardware => "OwO Hardware",
+                OwOAddonId::Harness => "OwO Harness",
             };
-            mode_buttons = mode_buttons.child(
+            let status_prefix = if let Some(action) = busy {
+                action.busy_label()
+            } else if installed {
+                "Installed"
+            } else {
+                "Not installed"
+            };
+            let subtitle = format!("{status_prefix} · {}", addon.summary());
+
+            let tile_visibility: Option<bool> = match addon {
+                OwOAddonId::Speak => Some(dictation_visible),
+                OwOAddonId::Control => Some(control_visible),
+                OwOAddonId::Hardware | OwOAddonId::Harness => None,
+            };
+
+            let mut controls = div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1p5();
+
+            if let Some(action) = busy {
+                controls = controls.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(colors.bg_window))
+                        .border_1()
+                        .border_color(rgb(colors.border_accent))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_secondary))
+                        .child(action.busy_label()),
+                );
+            } else if !installed {
+                controls = controls.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "settings-addon-install-{}",
+                            addon.slug()
+                        )))
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_surface_active))
+                        .border_1()
+                        .border_color(rgb(colors.accent_primary))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .border_color(rgb(colors.accent_primary_hover))
+                        })
+                        .tooltip(simple_tooltip_builder(
+                            format!("Install {} automatically in the background", addon.display_name()),
+                            colors,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _window, cx| {
+                                cx.stop_propagation();
+                                if let Some(cockpit) = view.cockpit.upgrade() {
+                                    cockpit.update(cx, |shell, cx| {
+                                        shell.run_addon_lifecycle_action(
+                                            addon,
+                                            AddonLifecycleAction::Install,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                        )
+                        .child("Install"),
+                );
+            }
+
+            if let Some(currently_visible) = tile_visibility {
+                let toggle_label = if currently_visible {
+                    "Disable"
+                } else {
+                    "Enable"
+                };
+                controls = controls.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "settings-addon-visibility-{}",
+                            addon.slug()
+                        )))
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_window))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_secondary))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .border_color(rgb(colors.border_accent))
+                                .text_color(rgb(colors.text_primary))
+                        })
+                        .tooltip(simple_tooltip_builder(
+                            if currently_visible {
+                                format!("Hide {} tile from the Context Drawer", addon.display_name())
+                            } else {
+                                format!("Show {} tile in the Context Drawer", addon.display_name())
+                            },
+                            colors,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _window, cx| {
+                                cx.stop_propagation();
+                                if let Some(cockpit) = view.cockpit.upgrade() {
+                                    cockpit.update(cx, |shell, cx| {
+                                        if currently_visible {
+                                            shell.disable_context_tile(addon, None, cx);
+                                        } else {
+                                            shell.enable_context_tile(addon, cx);
+                                        }
+                                    });
+                                }
+                            }),
+                        )
+                        .child(toggle_label),
+                );
+            }
+
+            if installed && busy.is_none() {
+                controls = controls.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "settings-addon-uninstall-{}",
+                            addon.slug()
+                        )))
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_window))
+                        .border_1()
+                        .border_color(rgb(colors.status_error))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.status_error))
+                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                        .tooltip(simple_tooltip_builder(
+                            format!("Uninstall {} automatically in the background", addon.display_name()),
+                            colors,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _window, cx| {
+                                cx.stop_propagation();
+                                if let Some(cockpit) = view.cockpit.upgrade() {
+                                    cockpit.update(cx, |shell, cx| {
+                                        shell.run_addon_lifecycle_action(
+                                            addon,
+                                            AddonLifecycleAction::Uninstall,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                        )
+                        .child("Uninstall"),
+                );
+            }
+
+            controls = controls.child(
                 div()
-                    .id(button_id)
-                    .px_2()
+                    .id(SharedString::from(format!(
+                        "settings-addon-learn-more-{}",
+                        addon.slug()
+                    )))
+                    .flex_shrink_0()
+                    .px_1p5()
                     .py_1()
                     .rounded_sm()
                     .cursor_pointer()
                     .text_xs()
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .bg(if selected {
-                        rgb(colors.bg_surface_active)
-                    } else {
-                        rgb(colors.bg_window)
-                    })
-                    .text_color(if selected {
-                        rgb(colors.text_primary)
-                    } else {
-                        rgb(colors.text_secondary)
-                    })
+                    .text_color(rgb(colors.text_muted))
                     .hover(|style| {
                         style
                             .bg(rgb(colors.bg_surface_hover))
@@ -2630,12 +2865,90 @@ impl SettingsWindow {
                             cx.stop_propagation();
                             if let Some(cockpit) = view.cockpit.upgrade() {
                                 cockpit.update(cx, |shell, cx| {
-                                    shell.set_speak_tab_mode(mode, None, cx);
+                                    shell.toggle_addon_learn_more(addon, cx);
                                 });
                             }
                         }),
                     )
-                    .child(mode.label()),
+                    .child(if expanded { "Hide" } else { "Learn more" }),
+            );
+
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-addon-row-{}",
+                        addon.slug()
+                    )))
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2p5()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(settings_row_label_column(
+                                title,
+                                subtitle,
+                                colors.text_primary,
+                                colors,
+                            ))
+                            .child(controls),
+                    )
+                    .when_some(error, |el, message| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .p_2()
+                                .rounded_sm()
+                                .bg(rgb(colors.bg_window))
+                                .border_1()
+                                .border_color(rgb(colors.status_error))
+                                .text_xs()
+                                .text_color(rgb(colors.status_error))
+                                .child(message),
+                        )
+                    })
+                    .when(expanded, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .p_2()
+                                .rounded_sm()
+                                .bg(rgb(colors.bg_window))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(colors.text_secondary))
+                                        .child(addon.trust_badge()),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(colors.text_muted))
+                                        .child(addon.airgap_instructions()),
+                                ),
+                        )
+                    }),
             );
         }
 
@@ -2645,49 +2958,8 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(colors.text_muted))
-                    .child("ADD-ONS & BRIDGES"),
-            )
-            .child(
-                settings_card(colors)
-                    .child(render_notification_toggle_row(
-                        "settings-hide-uninstalled-addons",
-                        "Hide Uninstalled Add-ons (+)",
-                        "Hide the quiet '+' add-ons slot in the right drawer completely",
-                        hide_addons,
-                        colors,
-                        cx.listener(move |view, _, _window, cx| {
-                            cx.stop_propagation();
-                            if let Some(cockpit) = view.cockpit.upgrade() {
-                                cockpit.update(cx, |shell, cx| {
-                                    shell.set_hide_uninstalled_addons(!hide_addons, cx);
-                                });
-                            }
-                        }),
-                    ))
-                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
-                    .child(
-                        div()
-                            .id("settings-speak-transcripts-tab")
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(settings_row_label_column(
-                                "OwO Speak Dictation Tab",
-                                speak_subtitle,
-                                colors.text_primary,
-                                colors,
-                            ))
-                            .child(mode_buttons),
-                    ),
-            )
+            .child(section_heading("CONTEXT TILES & APPS", colors))
+            .child(card)
     }
 
     /// Renders the Bottom Status Bar section exposing master visibility and all six per-segment toggles.
@@ -4229,7 +4501,7 @@ impl Render for SettingsWindow {
                 body = body
                     .child(self.render_interface_section(&snapshot, cx))
                     .child(self.render_status_bar_section(&snapshot, cx))
-                    .child(self.render_addons_and_bridges_section(&snapshot, cx));
+                    .child(self.render_context_tiles_and_apps_section(&snapshot, cx));
             }
             SettingsTab::Alerts => {
                 body = body
@@ -4298,7 +4570,7 @@ pub(crate) fn settings_card(colors: ThemeColors) -> gpui::Div {
 /// Renders a wrapping left-hand title and subtitle column (`flex_1().min_w_0()`) inside a horizontal Settings row.
 pub(crate) fn settings_row_label_column(
     title: &'static str,
-    subtitle: &'static str,
+    subtitle: impl Into<SharedString>,
     title_color: u32,
     colors: ThemeColors,
 ) -> gpui::Div {
@@ -4318,7 +4590,7 @@ pub(crate) fn settings_row_label_column(
             div()
                 .text_xs()
                 .text_color(rgb(colors.text_muted))
-                .child(subtitle),
+                .child(subtitle.into()),
         )
 }
 

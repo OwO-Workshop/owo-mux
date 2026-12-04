@@ -1,8 +1,7 @@
-//! Pure-Rust plugin tile registry and responsive grid layout helpers for the Context Drawer (`#289`).
+//! Pure-Rust plugin tile registry and responsive grid layout helpers for the Context Drawer (`#289`, `#291`).
 
 use std::ops::Range;
 
-use crate::bridges::RightDrawerVisibility;
 use crate::domain::RightDrawerTab;
 
 /// Logical drawer width threshold in pixels where a 3-slot tile grid switches from 2 columns to 3 columns.
@@ -19,8 +18,10 @@ pub enum ContextPluginId {
     Tickets,
     /// Built-in session Artifacts plugin (`⌘⇧A`).
     Artifacts,
-    /// Auto-detected `OwO Speak` sibling-app Dictation plugin.
+    /// Direct `OwO Speak` sibling-app Dictation tile.
     Dictation,
+    /// Direct `OwO Control` sibling-app settings hub tile.
+    Control,
     /// Registered custom Rust -> WASM visualization plugin keyed by its validated panel id.
     Wasm(String),
 }
@@ -35,13 +36,13 @@ impl ContextPluginId {
         }
     }
 
-    /// Maps built-in and sibling-app plugins back to their backward-compatible `RightDrawerTab`.
+    /// Maps built-in and tab-backed plugins back to their backward-compatible `RightDrawerTab`.
     pub const fn as_right_drawer_tab(&self) -> Option<RightDrawerTab> {
         match self {
             Self::Tickets => Some(RightDrawerTab::Tickets),
             Self::Artifacts => Some(RightDrawerTab::Artifact),
             Self::Dictation => Some(RightDrawerTab::Transcripts),
-            Self::Wasm(_) => None,
+            Self::Control | Self::Wasm(_) => None,
         }
     }
 
@@ -51,6 +52,7 @@ impl ContextPluginId {
             Self::Tickets => "tickets",
             Self::Artifacts => "artifacts",
             Self::Dictation => "dictation",
+            Self::Control => "control",
             Self::Wasm(id) => id.as_str(),
         }
     }
@@ -61,7 +63,7 @@ impl ContextPluginId {
 pub enum ContextPluginKind {
     /// First-party plugin shipped inside OwO Mux (`Tickets`, `Artifacts`).
     BuiltIn,
-    /// Local sibling application integrated over hardened zero-network IPC (`OwO Speak`).
+    /// Local first-party sibling application (`OwO Speak`, `OwO Control`).
     SiblingApp,
     /// Custom Rust -> WASM visualization plugin registered at runtime.
     WasmPanel,
@@ -70,17 +72,17 @@ pub enum ContextPluginKind {
 /// Compact live status indicator rendered as a tiny circular dot on a Context Drawer plugin tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContextPluginStatusDot {
-    /// Plugin is connected or registered and ready.
+    /// Plugin is connected or installed and ready.
     Active,
-    /// Plugin is actively syncing or fetching updated data.
+    /// Plugin is actively syncing, installing, or uninstalling.
     Syncing,
-    /// Sibling plugin is enabled but not currently connected.
+    /// Sibling plugin is installed and enabled but its socket is not currently listening.
     Offline,
     /// Plugin encountered an error requiring user attention.
     Error,
 }
 
-/// Rendered view-model metadata for a single tile in the pinned Context Drawer plugin grid.
+/// Rendered view-model metadata for a single tile in the flush top Context Drawer plugin grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextPluginTile {
     /// Unique identifier dispatched when the tile is clicked.
@@ -121,8 +123,6 @@ pub struct ContextDrawerWasmPluginSummary {
 pub struct ContextDrawerTileInputs<'a> {
     /// Currently active Context Drawer plugin.
     pub active_plugin: &'a ContextPluginId,
-    /// Drawer visibility and `+ Plugins` add-on policy.
-    pub visibility: RightDrawerVisibility,
     /// Grouped open Tickets count for the active scope.
     pub tickets_count: usize,
     /// True while GitHub Tickets sync is currently running.
@@ -135,6 +135,10 @@ pub struct ContextDrawerTileInputs<'a> {
     pub artifacts_count: usize,
     /// True while an Artifact fetch or preview load is in flight.
     pub artifacts_loading: bool,
+    /// True unless the user explicitly disabled the `Dictation` tile (`SpeakTabMode::Hidden`).
+    pub dictation_visible: bool,
+    /// True when `OwO Speak` is locally installed.
+    pub dictation_installed: bool,
     /// Loaded `OwO Speak` transcript count.
     pub dictation_count: usize,
     /// True when `OwO Speak` is connected over its local `control.sock`.
@@ -143,21 +147,38 @@ pub struct ContextDrawerTileInputs<'a> {
     pub dictation_loading: bool,
     /// True when `OwO Speak` reported a security or bridge error.
     pub dictation_has_error: bool,
+    /// Optional inline busy label (`"Installing…"` / `"Uninstalling…"`) while an `OwO Speak` action is running.
+    pub dictation_busy_label: Option<&'a str>,
+    /// True unless the user explicitly disabled the `OwO Control` tile (`control_tile_hidden`).
+    pub control_visible: bool,
+    /// True when `OwO Control.app` is locally installed.
+    pub control_installed: bool,
+    /// Optional inline busy label (`"Installing…"` / `"Uninstalling…"`) while an `OwO Control` action is running.
+    pub control_busy_label: Option<&'a str>,
     /// Registered custom Rust -> WASM plugin summaries in deterministic order.
     pub wasm_plugins: &'a [ContextDrawerWasmPluginSummary],
 }
 
-/// Resolves the effective active `ContextPluginId` from `active_tab` and an optional selected WASM plugin id,
-/// falling back cleanly to `active_tab` when the WASM id is no longer registered.
+/// Resolves the effective active `ContextPluginId` from `active_tab` and an optional override (`Control` or `Wasm`),
+/// falling back cleanly when a tile is hidden or a WASM plugin is no longer registered.
 pub fn resolve_active_context_plugin(
     active_tab: RightDrawerTab,
-    active_wasm_plugin_id: Option<&str>,
+    active_override: Option<&ContextPluginId>,
+    dictation_visible: bool,
+    control_visible: bool,
     wasm_plugins: &[ContextDrawerWasmPluginSummary],
 ) -> ContextPluginId {
-    if let Some(id) = active_wasm_plugin_id
-        && wasm_plugins.iter().any(|plugin| plugin.id == id)
-    {
-        return ContextPluginId::Wasm(id.to_string());
+    match active_override {
+        Some(ContextPluginId::Control) if control_visible => return ContextPluginId::Control,
+        Some(ContextPluginId::Wasm(id))
+            if wasm_plugins.iter().any(|plugin| plugin.id == *id) =>
+        {
+            return ContextPluginId::Wasm(id.clone());
+        }
+        _ => {}
+    }
+    if active_tab == RightDrawerTab::Transcripts && !dictation_visible {
+        return ContextPluginId::Tickets;
     }
     ContextPluginId::from_right_drawer_tab(active_tab)
 }
@@ -194,7 +215,9 @@ fn format_plugin_tile_tooltip(
 /// Projects the deterministic ordered list of Context Drawer plugin tiles from pure drawer state.
 pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<ContextPluginTile> {
     let mut tiles = Vec::with_capacity(
-        2 + usize::from(inputs.visibility.speak_transcripts_enabled) + inputs.wasm_plugins.len(),
+        2 + usize::from(inputs.dictation_visible)
+            + usize::from(inputs.control_visible)
+            + inputs.wasm_plugins.len(),
     );
 
     let tickets_subtitle = format_tickets_subtitle(inputs.tickets_subtitle);
@@ -246,18 +269,37 @@ pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<C
         selected: artifacts_selected,
     });
 
-    if inputs.visibility.speak_transcripts_enabled {
+    if inputs.dictation_visible {
         let dictation_selected = *inputs.active_plugin == ContextPluginId::Dictation;
-        let dictation_subtitle = "OwO Speak".to_string();
-        let dictation_status_dot = if inputs.dictation_has_error {
-            ContextPluginStatusDot::Error
-        } else if inputs.dictation_loading {
-            ContextPluginStatusDot::Syncing
-        } else if inputs.dictation_connected {
-            ContextPluginStatusDot::Active
-        } else {
-            ContextPluginStatusDot::Offline
-        };
+        let busy = inputs
+            .dictation_busy_label
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        let (dictation_subtitle, dictation_status_dot, dictation_count) =
+            if let Some(busy_label) = busy {
+                (
+                    busy_label.to_string(),
+                    Some(ContextPluginStatusDot::Syncing),
+                    None,
+                )
+            } else if inputs.dictation_installed {
+                let dot = if inputs.dictation_has_error {
+                    ContextPluginStatusDot::Error
+                } else if inputs.dictation_loading {
+                    ContextPluginStatusDot::Syncing
+                } else if inputs.dictation_connected {
+                    ContextPluginStatusDot::Active
+                } else {
+                    ContextPluginStatusDot::Offline
+                };
+                (
+                    "OwO Speak".to_string(),
+                    Some(dot),
+                    (inputs.dictation_count > 0).then_some(inputs.dictation_count),
+                )
+            } else {
+                ("Install OwO Speak".to_string(), None, None)
+            };
         tiles.push(ContextPluginTile {
             id: ContextPluginId::Dictation,
             title: "Dictation".to_string(),
@@ -271,9 +313,47 @@ pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<C
             glyph: "◎",
             kind: ContextPluginKind::SiblingApp,
             shortcut_hint: None,
-            count: (inputs.dictation_count > 0).then_some(inputs.dictation_count),
-            status_dot: Some(dictation_status_dot),
+            count: dictation_count,
+            status_dot: dictation_status_dot,
             selected: dictation_selected,
+        });
+    }
+
+    if inputs.control_visible {
+        let control_selected = *inputs.active_plugin == ContextPluginId::Control;
+        let busy = inputs
+            .control_busy_label
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        let (control_subtitle, control_status_dot) = if let Some(busy_label) = busy {
+            (
+                busy_label.to_string(),
+                Some(ContextPluginStatusDot::Syncing),
+            )
+        } else if inputs.control_installed {
+            (
+                "Settings Hub".to_string(),
+                Some(ContextPluginStatusDot::Active),
+            )
+        } else {
+            ("Install OwO Control".to_string(), None)
+        };
+        tiles.push(ContextPluginTile {
+            id: ContextPluginId::Control,
+            title: "OwO Control".to_string(),
+            tooltip: format_plugin_tile_tooltip(
+                "OwO Control",
+                &control_subtitle,
+                None,
+                control_selected,
+            ),
+            subtitle: control_subtitle,
+            glyph: "◈",
+            kind: ContextPluginKind::SiblingApp,
+            shortcut_hint: None,
+            count: None,
+            status_dot: control_status_dot,
+            selected: control_selected,
         });
     }
 
@@ -306,7 +386,7 @@ pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<C
 }
 
 /// Computes the balanced column count for the Context Drawer plugin tile grid given `total_tile_slots`
-/// (registered plugin tiles plus the optional `+ Plugins` slot) and `drawer_width_px`.
+/// and `drawer_width_px`.
 pub fn context_tile_grid_columns(total_tile_slots: usize, drawer_width_px: f32) -> usize {
     let width = if drawer_width_px.is_finite() {
         drawer_width_px

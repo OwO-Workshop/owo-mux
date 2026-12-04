@@ -12,9 +12,10 @@ use owo_mux_app::settings_terminal_tab::{
 use owo_mux_app::settings_window::{
     ATTENTION_COLOR_SWATCHES, AddRemoteHostField, AddRemoteHostFormState,
     SETTINGS_AMBIENT_PREVIEW_HEIGHT_PX, SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX,
-    SETTINGS_WINDOW_WIDTH_PX, SettingsAmbientPreviewCache, SettingsAmbientPreviewSelection,
-    SettingsSnapshot, SettingsWindowKeyAction, ToastColorHexEditor, ambient_preview_cache_key,
-    apply_startup_app_settings, clear_hovered_ambient_preview_if_matches, pack_preview_strip,
+    SETTINGS_WINDOW_WIDTH_PX, SettingsAddonSnapshot, SettingsAmbientPreviewCache,
+    SettingsAmbientPreviewSelection, SettingsSnapshot, SettingsWindowKeyAction,
+    ToastColorHexEditor, ambient_preview_cache_key, apply_startup_app_settings,
+    clear_hovered_ambient_preview_if_matches, pack_preview_strip,
     resolve_settings_ambient_preview_display, resolve_settings_tab_shortcut,
     resolve_settings_window_key, settings_ambient_preset_button_id, settings_tab_button_id,
 };
@@ -207,6 +208,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         status_bar: owo_mux_core::StatusBarSettings::default(),
         easter_egg_packs_unlocked: false,
         hide_uninstalled_addons: false,
+        control_tile_hidden: false,
         speak_tab_mode: owo_mux_core::SpeakTabMode::Auto,
         speak_transcripts_tab: false,
         terminal: owo_mux_core::TerminalSettings::default(),
@@ -246,6 +248,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         status_bar: owo_mux_core::StatusBarSettings::default(),
         easter_egg_packs_unlocked: false,
         hide_uninstalled_addons: false,
+        control_tile_hidden: false,
         speak_tab_mode: owo_mux_core::SpeakTabMode::Auto,
         speak_transcripts_tab: false,
         terminal: owo_mux_core::TerminalSettings::default(),
@@ -403,10 +406,11 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
         keep_alive_headline: "Active — Clamshell Mode supported (AC + external display)",
         notifications: NotificationSettings::default(),
         status_bar: owo_mux_core::StatusBarSettings::default(),
-        hide_uninstalled_addons: false,
+        control_tile_hidden: false,
         speak_tab_mode: owo_mux_core::SpeakTabMode::Auto,
         speak_installed: false,
-        speak_transcripts_tab: false,
+        speak_transcripts_tab: true,
+        addons: std::array::from_fn(|_| SettingsAddonSnapshot::default()),
         session_override_count: 0,
         hosts: Vec::new(),
     };
@@ -665,6 +669,24 @@ fn settings_window_toggle_rows_wrap_subtitles_keep_switches_pinned_and_avoid_cli
     assert!(
         panels_mod_rounded_full_lines.len() <= 1,
         "Context Drawer (panels/mod.rs) should only use .rounded_full() on the 6 px plugin status dot, never on tiles, pills, or buttons (#219); found: {panels_mod_rounded_full_lines:?}"
+    );
+    let tickets_source = include_str!("../src/panels/tickets.rs");
+    assert!(
+        !panels_mod_source.contains("right-drawer-collapse-edge-button"),
+        "Context Drawer must not render the removed header collapse button (#291)"
+    );
+    assert!(
+        !panels_mod_source.contains("right-drawer-addons-plus"),
+        "Context Drawer must not render the removed + Plugins tile (#291)"
+    );
+    assert!(
+        !transcripts_source.contains("transcripts-refresh-button"),
+        "Dictation panel must not render a redundant Refresh button (#291)"
+    );
+    assert!(
+        !tickets_source.contains("tickets-refresh-button")
+            && !tickets_source.contains("kanban-refresh-button"),
+        "Tickets drawer and Kanban modal must not render redundant Sync buttons (#291)"
     );
 
     let toggle_row_start = source

@@ -270,6 +270,8 @@ pub struct AppSettings {
     pub easter_egg_packs_unlocked: bool,
     /// When `true`, hides the quiet `+` add-ons button in the right drawer for purists (`false` by default).
     pub hide_uninstalled_addons: bool,
+    /// When `true`, hides the `OwO Control` Context Tile in the right drawer (`false` by default).
+    pub control_tile_hidden: bool,
     /// Visibility mode for the read-only `OwO Speak` `Dictation` right-drawer tab (`Auto` by default).
     pub speak_tab_mode: SpeakTabMode,
     /// Legacy boolean mirror synced with `speak_tab_mode == SpeakTabMode::Always`.
@@ -294,6 +296,7 @@ impl Default for AppSettings {
             status_bar: StatusBarSettings::default(),
             easter_egg_packs_unlocked: false,
             hide_uninstalled_addons: false,
+            control_tile_hidden: false,
             speak_tab_mode: SpeakTabMode::Auto,
             speak_transcripts_tab: false,
             terminal: TerminalSettings::default(),
@@ -416,6 +419,10 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
     root.insert(
         "hide_uninstalled_addons".into(),
         JsonValue::Bool(settings.hide_uninstalled_addons),
+    );
+    root.insert(
+        "control_tile_hidden".into(),
+        JsonValue::Bool(settings.control_tile_hidden),
     );
     let synced_speak_mode =
         resolve_synced_speak_tab_mode(settings.speak_tab_mode, settings.speak_transcripts_tab);
@@ -854,6 +861,11 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         "hide_uninstalled_addons",
         defaults.hide_uninstalled_addons,
     )?;
+    let control_tile_hidden = parse_optional_bool_field(
+        root,
+        "control_tile_hidden",
+        defaults.control_tile_hidden,
+    )?;
     let explicit_speak_tab_mode = match root.get("speak_tab_mode") {
         None | Some(JsonValue::Null) => None,
         Some(JsonValue::String(raw)) => Some(
@@ -892,6 +904,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         status_bar,
         easter_egg_packs_unlocked,
         hide_uninstalled_addons,
+        control_tile_hidden,
         speak_tab_mode,
         speak_transcripts_tab,
         terminal,
