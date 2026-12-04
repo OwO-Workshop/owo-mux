@@ -200,7 +200,9 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl ui settings (open | close)
   owo-mux ctl ui kanban (open | close)
   owo-mux ctl ui system-monitor (open | close)
+  owo-mux ctl ui session-tracker (open | close)
   owo-mux ctl ui ticket-detail (open --ticket <ticket_id> | close)
+  owo-mux ctl ui runbook-popover (open --ticket <ticket_id> | close)
   owo-mux ctl ui command-palette (open [--query <text>] | close)
   owo-mux ctl ui icon-picker (open [--session <id>] | close)
   owo-mux ctl ui ambient-picker (open | close)
@@ -2818,7 +2820,7 @@ fn parse_cli_open_close(flag: &'static str, raw: &str) -> Result<bool, CliError>
     }
 }
 
-/// Parses `owo-mux ctl ui <settings|kanban|ticket-detail|command-palette|icon-picker|ambient-picker|sidebar-mode|right-tab> ...`.
+/// Parses `owo-mux ctl ui <settings|kanban|ticket-detail|runbook-popover|command-palette|icon-picker|ambient-picker|system-monitor|session-tracker|sidebar-mode|right-tab> ...`.
 fn parse_ctl_ui_args(
     mut cursor: std::vec::IntoIter<String>,
     mut socket_path: Option<PathBuf>,
@@ -2848,12 +2850,31 @@ fn parse_ctl_ui_args(
             socket_path,
         ),
         "system-monitor" | "system_monitor" => parse_ctl_ui_open_close(
-            "code-buddy ctl ui system-monitor",
+            "owo-mux ctl ui system-monitor",
             |open| UiNavigationTarget::SystemMonitor { open },
             cursor,
             socket_path,
         ),
-        "ticket-detail" | "ticket_detail" => parse_ctl_ui_ticket_detail(cursor, socket_path),
+        "session-tracker" | "session_tracker" => parse_ctl_ui_open_close(
+            "owo-mux ctl ui session-tracker",
+            |open| UiNavigationTarget::SessionTracker { open },
+            cursor,
+            socket_path,
+        ),
+        "ticket-detail" | "ticket_detail" => parse_ctl_ui_ticket_target(
+            "owo-mux ctl ui ticket-detail",
+            "ticket-detail open",
+            |open, ticket_id| UiNavigationTarget::TicketDetail { open, ticket_id },
+            cursor,
+            socket_path,
+        ),
+        "runbook-popover" | "runbook_popover" => parse_ctl_ui_ticket_target(
+            "owo-mux ctl ui runbook-popover",
+            "runbook-popover open",
+            |open, ticket_id| UiNavigationTarget::RunbookPopover { open, ticket_id },
+            cursor,
+            socket_path,
+        ),
         "command-palette" | "command_palette" => parse_ctl_ui_command_palette(cursor, socket_path),
         "icon-picker" | "icon_picker" => parse_ctl_ui_icon_picker(cursor, socket_path),
         "sidebar-mode" | "sidebar_mode" => {
@@ -2939,16 +2960,18 @@ where
     })
 }
 
-/// Parses `owo-mux ctl ui ticket-detail (open --ticket <id> | close)`.
-fn parse_ctl_ui_ticket_detail(
+/// Parses `owo-mux ctl ui <ticket-detail|runbook-popover> (open --ticket <id> | close)` (`RULE-027`).
+fn parse_ctl_ui_ticket_target<F>(
+    command_name: &'static str,
+    open_context_label: &'static str,
+    build: F,
     mut cursor: std::vec::IntoIter<String>,
     mut socket_path: Option<PathBuf>,
-) -> Result<CliCommand, CliError> {
-    let raw_action = match consume_subcommand_token(
-        "owo-mux ctl ui ticket-detail",
-        &mut cursor,
-        &mut socket_path,
-    )? {
+) -> Result<CliCommand, CliError>
+where
+    F: FnOnce(bool, Option<TicketId>) -> UiNavigationTarget,
+{
+    let raw_action = match consume_subcommand_token(command_name, &mut cursor, &mut socket_path)? {
         SubcommandScan::Help => return Ok(CliCommand::Help),
         SubcommandScan::Token(token) => token,
     };
@@ -2966,7 +2989,7 @@ fn parse_ctl_ui_ticket_detail(
             if !open {
                 return Err(CliError::InvalidValue {
                     flag: "--ticket",
-                    message: "`--ticket` is only valid with `ticket-detail open`".into(),
+                    message: format!("`--ticket` is only valid with `{open_context_label}`"),
                 });
             }
             reject_duplicate_option(&ticket_id, "--ticket")?;
@@ -2974,7 +2997,7 @@ fn parse_ctl_ui_ticket_detail(
             continue;
         }
         return Err(CliError::UnknownArgument {
-            command: "owo-mux ctl ui ticket-detail",
+            command: command_name,
             argument: arg,
         });
     }
@@ -2985,7 +3008,7 @@ fn parse_ctl_ui_ticket_detail(
 
     Ok(CliCommand::Ctl {
         command: ControlCommand::NavigateUi {
-            target: UiNavigationTarget::TicketDetail { open, ticket_id },
+            target: build(open, ticket_id),
         },
         socket_path,
     })

@@ -2779,7 +2779,8 @@ pub(crate) fn render_sidebar_panel(
                 .child(
                     div()
                         .min_w_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))

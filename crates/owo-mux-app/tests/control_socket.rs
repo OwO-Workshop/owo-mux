@@ -3004,6 +3004,103 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
 
     let usage = owo_mux_app::control_socket::cli_usage_text();
     assert!(usage.contains("aquarium|space"));
+    assert!(usage.contains("owo-mux ctl ui session-tracker (open | close)"));
+    assert!(usage.contains("owo-mux ctl ui runbook-popover (open --ticket <ticket_id> | close)"));
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "ui".into(),
+            "session-tracker".into(),
+            "open".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::SessionTracker { open: true },
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "ui".into(),
+            "session-tracker".into(),
+            "close".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::SessionTracker { open: false },
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "ui".into(),
+            "runbook-popover".into(),
+            "open".into(),
+            "--ticket".into(),
+            "acme/alpha#101".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::RunbookPopover {
+                    open: true,
+                    ticket_id: Some(TicketId::new("acme/alpha#101")),
+                },
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "ui".into(),
+            "runbook-popover".into(),
+            "close".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::RunbookPopover {
+                    open: false,
+                    ticket_id: None,
+                },
+            },
+            socket_path: None,
+        }
+    );
+
+    let missing_sysmon_action = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "ui".into(),
+        "system-monitor".into(),
+    ]);
+    assert!(
+        matches!(
+            missing_sysmon_action,
+            Err(CliError::MissingSubcommand(
+                "owo-mux ctl ui system-monitor"
+            )) | Err(CliError::MissingValue(_))
+        ),
+        "expected owo-mux branded error for missing system-monitor action, got {missing_sysmon_action:?}"
+    );
+    if let Err(err) = missing_sysmon_action {
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("code-buddy"),
+            "system-monitor CLI error must not contain stale code-buddy branding: {rendered}"
+        );
+    }
 
     assert!(matches!(
         parse_cli_args([

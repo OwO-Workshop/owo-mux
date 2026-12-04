@@ -1,6 +1,7 @@
 //! GPUI desktop shell and real macOS adapters for OwO Mux (`owo-mux`).
 
 pub mod agent_sprites;
+pub(crate) mod app_adapters;
 pub mod artifact_server;
 pub mod buddy_sprites;
 mod cockpit_shell;
@@ -20,6 +21,8 @@ pub mod remote_artifact;
 mod remote_tmux;
 pub mod settings_window;
 mod sidebar_rename;
+#[cfg(any(test, feature = "sim-harness"))]
+pub mod sim_fixture;
 pub mod standard_pack;
 pub mod system_metrics;
 mod terminal_bridge;
@@ -59,6 +62,12 @@ pub use remote_tmux::{
     TmuxTransport, TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
 };
 pub use settings_window::SettingsWindow;
+#[cfg(any(test, feature = "sim-harness"))]
+pub use sim_fixture::{
+    DEFAULT_SIM_AMBIENT_PHASE_MS, DEFAULT_SIM_EPOCH_SECS, DEFAULT_SIM_NOW_MS,
+    SIM_TICKET_REPO_NAME, SIM_TICKET_REPO_OWNER, SimFixture, SimFolderSeed, SimRemoteHostSeed,
+    SimSessionSeed, SimTempArtifactDir,
+};
 pub use sidebar_rename::{
     InlineRenameOutcome, InlineSessionRename, InlineSidebarRename, InlineSidebarRenameOutcome,
     MAX_FOLDER_NAME_CHARS, MAX_SESSION_TITLE_CHARS, SidebarRenameTarget,

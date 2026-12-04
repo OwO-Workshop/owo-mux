@@ -4123,6 +4123,162 @@ fn navigate_ui_controls_every_overlay_and_get_state_exposes_ui_and_windows() -> 
 }
 
 #[test]
+fn navigate_ui_supports_session_tracker_and_runbook_popover_round_trip() -> TestResult {
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let mut runbook_ticket = sample_ticket(243, "Sim harness seam")?;
+    runbook_ticket.labels = vec![
+        "ready-for-agent".into(),
+        "runbook:08-sign-off".into(),
+        "deploy".into(),
+    ];
+    let plain_ticket = sample_ticket(244, "Plain ticket without runbook label")?;
+    sim.set_tickets(vec![runbook_ticket, plain_ticket]);
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
+
+    let mut open_tracker_args = BTreeMap::new();
+    open_tracker_args.insert("target".into(), JsonValue::String("session_tracker".into()));
+    open_tracker_args.insert("action".into(), JsonValue::String("open".into()));
+    let open_tracker_cmd = ControlCommand::from_tool_call(
+        "navigate_ui",
+        &JsonValue::Object(open_tracker_args.clone()),
+    )?;
+    assert_eq!(
+        open_tracker_cmd,
+        ControlCommand::NavigateUi {
+            target: owo_mux_core::UiNavigationTarget::SessionTracker { open: true },
+        }
+    );
+    let tracker_wire = encode_control_ctl_request(100, &open_tracker_cmd);
+    assert!(tracker_wire.contains("\"target\":\"session_tracker\""));
+    assert!(tracker_wire.contains("\"action\":\"open\""));
+
+    let tracker_opened = extract_tool_payload(&call_tool(
+        &mut server,
+        101,
+        "navigate_ui",
+        JsonValue::Object(open_tracker_args),
+    )?)?;
+    assert_eq!(
+        tracker_opened
+            .get("ui")
+            .and_then(|ui| ui.get("session_tracker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut close_tracker_args = BTreeMap::new();
+    close_tracker_args.insert("target".into(), JsonValue::String("session_tracker".into()));
+    close_tracker_args.insert("action".into(), JsonValue::String("close".into()));
+    let tracker_closed = extract_tool_payload(&call_tool(
+        &mut server,
+        102,
+        "navigate_ui",
+        JsonValue::Object(close_tracker_args),
+    )?)?;
+    assert_eq!(
+        tracker_closed
+            .get("ui")
+            .and_then(|ui| ui.get("session_tracker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut open_popover_args = BTreeMap::new();
+    open_popover_args.insert("target".into(), JsonValue::String("runbook_popover".into()));
+    open_popover_args.insert("action".into(), JsonValue::String("open".into()));
+    open_popover_args.insert(
+        "ticket_id".into(),
+        JsonValue::String("owo-workshop/owo-mux#243".into()),
+    );
+    let open_popover_cmd = ControlCommand::from_tool_call(
+        "navigate_ui",
+        &JsonValue::Object(open_popover_args.clone()),
+    )?;
+    assert_eq!(
+        open_popover_cmd,
+        ControlCommand::NavigateUi {
+            target: owo_mux_core::UiNavigationTarget::RunbookPopover {
+                open: true,
+                ticket_id: Some(TicketId::new("owo-workshop/owo-mux#243")),
+            },
+        }
+    );
+    let popover_wire = encode_control_ctl_request(102, &open_popover_cmd);
+    assert!(popover_wire.contains("\"target\":\"runbook_popover\""));
+    assert!(popover_wire.contains("\"ticket_id\":\"owo-workshop/owo-mux#243\""));
+
+    let popover_opened = extract_tool_payload(&call_tool(
+        &mut server,
+        103,
+        "navigate_ui",
+        JsonValue::Object(open_popover_args),
+    )?)?;
+    assert_eq!(
+        popover_opened
+            .get("ui")
+            .and_then(|ui| ui.get("runbook_popover_ticket_id"))
+            .and_then(JsonValue::as_str),
+        Some("owo-workshop/owo-mux#243")
+    );
+
+    let mut close_popover_args = BTreeMap::new();
+    close_popover_args.insert("target".into(), JsonValue::String("runbook_popover".into()));
+    close_popover_args.insert("action".into(), JsonValue::String("close".into()));
+    let popover_closed = extract_tool_payload(&call_tool(
+        &mut server,
+        104,
+        "navigate_ui",
+        JsonValue::Object(close_popover_args),
+    )?)?;
+    assert_eq!(
+        popover_closed
+            .get("ui")
+            .and_then(|ui| ui.get("runbook_popover_ticket_id")),
+        Some(&JsonValue::Null)
+    );
+
+    let mut no_runbook_args = BTreeMap::new();
+    no_runbook_args.insert("target".into(), JsonValue::String("runbook_popover".into()));
+    no_runbook_args.insert("action".into(), JsonValue::String("open".into()));
+    no_runbook_args.insert(
+        "ticket_id".into(),
+        JsonValue::String("owo-workshop/owo-mux#244".into()),
+    );
+    let no_runbook_err = call_tool(
+        &mut server,
+        105,
+        "navigate_ui",
+        JsonValue::Object(no_runbook_args),
+    )?;
+    assert_eq!(
+        no_runbook_err
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut missing_ticket_args = BTreeMap::new();
+    missing_ticket_args.insert("target".into(), JsonValue::String("runbook_popover".into()));
+    missing_ticket_args.insert("action".into(), JsonValue::String("open".into()));
+    let missing_ticket_err = call_tool(
+        &mut server,
+        106,
+        "navigate_ui",
+        JsonValue::Object(missing_ticket_args),
+    )?;
+    assert_eq!(
+        missing_ticket_err
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    Ok(())
+}
+
+#[test]
 fn capture_screenshot_enforces_orchestrate_policy_and_window_validation() -> TestResult {
     let sim = SimControlServer::new_with_local_session()?;
     let mut default_server = McpServer::new(McpPolicy::default(), sim);

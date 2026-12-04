@@ -45,6 +45,8 @@ harness = false
 default = ["runtime-shaders"]
 # Fallback to runtime MSL shader compilation when Xcode's downloadable Metal Toolchain is absent.
 runtime-shaders = ["gpui/runtime_shaders"]
+# Compile-time simulation harness seam (PROG-045): opt-in only, never enabled by default or ship.sh.
+sim-harness = ["owo-mux-core/sim"]
 
 [dependencies]
 owo-mux-core = { path = "../owo-mux-core" }

@@ -1487,6 +1487,18 @@ pub enum UiNavigationTarget {
         /// `true` to open the System Monitor modal, `false` to close it.
         open: bool,
     },
+    /// Open or close the Cmd+Shift+S Session Tracker & History modal overlay.
+    SessionTracker {
+        /// `true` to open the Session Tracker modal, `false` to close it.
+        open: bool,
+    },
+    /// Open (targeting `ticket_id`) or close the clickable runbook step-progress popover.
+    RunbookPopover {
+        /// `true` to open the runbook step-progress popover, `false` to close it.
+        open: bool,
+        /// Target Ticket ID carrying a `runbook:*` label when `open` is `true`.
+        ticket_id: Option<TicketId>,
+    },
     /// Switch the Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
     SidebarMode(SidebarMode),
     /// Open the unified right drawer on `Tickets` or `Artifact` (`artifacts`).
@@ -1504,6 +1516,8 @@ impl UiNavigationTarget {
             Self::IconPicker { .. } => "icon_picker",
             Self::AmbientPicker { .. } => "ambient_picker",
             Self::SystemMonitor { .. } => "system_monitor",
+            Self::SessionTracker { .. } => "session_tracker",
+            Self::RunbookPopover { .. } => "runbook_popover",
             Self::SidebarMode(_) => "sidebar_mode",
             Self::RightTab(_) => "right_tab",
         }
@@ -1518,7 +1532,9 @@ impl UiNavigationTarget {
             | Self::CommandPalette { open, .. }
             | Self::IconPicker { open, .. }
             | Self::AmbientPicker { open }
-            | Self::SystemMonitor { open } => {
+            | Self::SystemMonitor { open }
+            | Self::SessionTracker { open }
+            | Self::RunbookPopover { open, .. } => {
                 if *open {
                     "open"
                 } else {
@@ -2487,6 +2503,44 @@ impl ControlCommand {
                             open: parse_open_close(&normalized_action)?,
                         }
                     }
+                    "session_tracker" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`session_tracker` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                            });
+                        }
+                        UiNavigationTarget::SessionTracker {
+                            open: parse_open_close(&normalized_action)?,
+                        }
+                    }
+                    "runbook_popover" => {
+                        if has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`runbook_popover` does not accept `query` or `session_id`"
+                                    .into(),
+                            });
+                        }
+                        let open = parse_open_close(&normalized_action)?;
+                        let ticket_id = if open {
+                            Some(TicketId::new(require_non_empty_string(
+                                name,
+                                args,
+                                "ticket_id",
+                            )?))
+                        } else {
+                            if has_ticket_id {
+                                return Err(ControlError::InvalidParams {
+                                    tool: name.into(),
+                                    message: "`ticket_id` is only valid when opening `runbook_popover`"
+                                        .into(),
+                                });
+                            }
+                            None
+                        };
+                        UiNavigationTarget::RunbookPopover { open, ticket_id }
+                    }
                     "sidebar_mode" => {
                         if has_ticket_id || has_query || has_session_id {
                             return Err(ControlError::InvalidParams {
@@ -2515,7 +2569,7 @@ impl ControlCommand {
                         return Err(ControlError::InvalidParams {
                             tool: name.into(),
                             message: format!(
-                                "unknown UI navigation target `{raw_target}` (expected settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, sidebar_mode, or right_tab)"
+                                "unknown UI navigation target `{raw_target}` (expected settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, session_tracker, runbook_popover, sidebar_mode, or right_tab)"
                             ),
                         });
                     }
@@ -3361,6 +3415,10 @@ impl ControlCommand {
                 );
                 match target {
                     UiNavigationTarget::TicketDetail {
+                        ticket_id: Some(id),
+                        ..
+                    }
+                    | UiNavigationTarget::RunbookPopover {
                         ticket_id: Some(id),
                         ..
                     } => {
@@ -4456,6 +4514,10 @@ pub struct UiStateSnapshot {
     pub ambient_picker_open: bool,
     /// Whether the Cmd+S System Monitor modal is currently open.
     pub system_monitor_open: bool,
+    /// Whether the Cmd+Shift+S Session Tracker & History modal is currently open.
+    pub session_tracker_open: bool,
+    /// Canonical Ticket ID displayed inside the open runbook step-progress popover, if any.
+    pub runbook_popover_ticket_id: Option<TicketId>,
     /// Current live 2-state Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
     pub sidebar_mode: SidebarMode,
     /// Currently visible right-drawer tab (`Tickets` or `Artifact`), or `None` when collapsed.
@@ -4651,6 +4713,14 @@ pub fn serialize_ui_state_payload(ui: &UiStateSnapshot) -> JsonValue {
     out.insert(
         "system_monitor_open".into(),
         JsonValue::Bool(ui.system_monitor_open),
+    );
+    out.insert(
+        "session_tracker_open".into(),
+        JsonValue::Bool(ui.session_tracker_open),
+    );
+    out.insert(
+        "runbook_popover_ticket_id".into(),
+        optional_str_to_json(ui.runbook_popover_ticket_id.as_ref().map(TicketId::as_str)),
     );
     out.insert(
         "sidebar_mode".into(),
@@ -7141,13 +7211,13 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "navigate_ui",
-            "Open, close, or switch OwO Mux UI surfaces (settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, sidebar_mode, right_tab) and return live UI + window_id metadata.",
+            "Open, close, or switch OwO Mux UI surfaces (settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, session_tracker, runbook_popover, sidebar_mode, right_tab) and return live UI + window_id metadata.",
             json_object_schema(
                 &[
                     (
                         "target",
                         SchemaType::Scalar("string"),
-                        "UI target: settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, sidebar_mode, or right_tab",
+                        "UI target: settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, session_tracker, runbook_popover, sidebar_mode, or right_tab",
                     ),
                     (
                         "action",
@@ -7157,7 +7227,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "ticket_id",
                         SchemaType::Scalar("string"),
-                        "Required when opening ticket_detail (canonical Ticket id, e.g. owner/repo#137)",
+                        "Required when opening ticket_detail or runbook_popover (canonical Ticket id, e.g. owner/repo#137)",
                     ),
                     (
                         "query",
@@ -8160,6 +8230,10 @@ pub struct SimControlServer {
     ambient_picker_open: bool,
     /// Whether the simulated System Monitor modal is currently open.
     system_monitor_open: bool,
+    /// Whether the simulated Session Tracker & History modal is currently open.
+    session_tracker_open: bool,
+    /// Canonical Ticket ID open inside the simulated runbook step-progress popover, if any.
+    runbook_popover_ticket_id: Option<TicketId>,
     /// Simulated macOS `CGWindowID` for the main cockpit window.
     main_window_id: Option<u32>,
     /// Simulated macOS `CGWindowID` for the Settings window while open.
@@ -8251,6 +8325,8 @@ impl SimControlServer {
             icon_picker_open: false,
             ambient_picker_open: false,
             system_monitor_open: false,
+            session_tracker_open: false,
+            runbook_popover_ticket_id: None,
             main_window_id: Some(1001),
             settings_window_id: None,
             wasm_panels: BTreeMap::new(),
@@ -8403,6 +8479,8 @@ impl SimControlServer {
             icon_picker_open: self.icon_picker_open,
             ambient_picker_open: self.ambient_picker_open,
             system_monitor_open: self.system_monitor_open,
+            session_tracker_open: self.session_tracker_open,
+            runbook_popover_ticket_id: self.runbook_popover_ticket_id.clone(),
             sidebar_mode: self.sidebar_mode,
             right_tab: self.runtime.controller().active_right_drawer_tab(),
         }
@@ -8924,8 +9002,11 @@ impl ControlServer for SimControlServer {
                             self.icon_picker_open = false;
                             self.ambient_picker_open = false;
                             self.system_monitor_open = false;
+                            self.session_tracker_open = false;
+                            self.runbook_popover_ticket_id = None;
                         } else {
                             self.ticket_detail_id = None;
+                            self.runbook_popover_ticket_id = None;
                         }
                     }
                     UiNavigationTarget::TicketDetail { open, ticket_id } => {
@@ -8943,9 +9024,12 @@ impl ControlServer for SimControlServer {
                             self.icon_picker_open = false;
                             self.ambient_picker_open = false;
                             self.system_monitor_open = false;
+                            self.session_tracker_open = false;
+                            self.runbook_popover_ticket_id = None;
                             self.ticket_detail_id = Some(id);
                         } else {
                             self.ticket_detail_id = None;
+                            self.runbook_popover_ticket_id = None;
                         }
                     }
                     UiNavigationTarget::CommandPalette { open, query } => {
@@ -8955,6 +9039,8 @@ impl ControlServer for SimControlServer {
                             self.icon_picker_open = false;
                             self.ambient_picker_open = false;
                             self.system_monitor_open = false;
+                            self.session_tracker_open = false;
+                            self.runbook_popover_ticket_id = None;
                             self.command_palette_open = true;
                             self.command_palette_query = query;
                         } else {
@@ -8975,6 +9061,8 @@ impl ControlServer for SimControlServer {
                             self.command_palette_query = None;
                             self.ambient_picker_open = false;
                             self.system_monitor_open = false;
+                            self.session_tracker_open = false;
+                            self.runbook_popover_ticket_id = None;
                             self.icon_picker_open = true;
                         } else {
                             self.icon_picker_open = false;
@@ -8988,6 +9076,8 @@ impl ControlServer for SimControlServer {
                             self.command_palette_query = None;
                             self.icon_picker_open = false;
                             self.system_monitor_open = false;
+                            self.session_tracker_open = false;
+                            self.runbook_popover_ticket_id = None;
                             self.ambient.set_visible(true);
                             self.ambient_picker_open = true;
                         } else {
@@ -9002,9 +9092,51 @@ impl ControlServer for SimControlServer {
                             self.command_palette_query = None;
                             self.icon_picker_open = false;
                             self.ambient_picker_open = false;
+                            self.session_tracker_open = false;
+                            self.runbook_popover_ticket_id = None;
                             self.system_monitor_open = true;
                         } else {
                             self.system_monitor_open = false;
+                        }
+                    }
+                    UiNavigationTarget::SessionTracker { open } => {
+                        if open {
+                            self.kanban_open = false;
+                            self.ticket_detail_id = None;
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                            self.icon_picker_open = false;
+                            self.ambient_picker_open = false;
+                            self.system_monitor_open = false;
+                            self.runbook_popover_ticket_id = None;
+                            self.session_tracker_open = true;
+                        } else {
+                            self.session_tracker_open = false;
+                        }
+                    }
+                    UiNavigationTarget::RunbookPopover { open, ticket_id } => {
+                        if open {
+                            let id = ticket_id.ok_or_else(|| ControlError::InvalidParams {
+                                tool: "navigate_ui".into(),
+                                message: "missing required `ticket_id` for runbook_popover open"
+                                    .into(),
+                            })?;
+                            let record = self
+                                .ticket_records
+                                .iter()
+                                .find(|candidate| candidate.id == id)
+                                .ok_or_else(|| ControlError::Core(CoreError::UnknownTicket(id.clone())))?;
+                            if record.runbook_step_progress().is_none() {
+                                return Err(ControlError::InvalidParams {
+                                    tool: "navigate_ui".into(),
+                                    message: format!("ticket `{id}` has no runbook step label"),
+                                });
+                            }
+                            self.icon_picker_open = false;
+                            self.ambient_picker_open = false;
+                            self.runbook_popover_ticket_id = Some(id);
+                        } else {
+                            self.runbook_popover_ticket_id = None;
                         }
                     }
                     UiNavigationTarget::SidebarMode(mode) => {
