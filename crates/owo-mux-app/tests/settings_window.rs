@@ -623,6 +623,7 @@ fn settings_window_toggle_rows_wrap_subtitles_keep_switches_pinned_and_avoid_cli
 
     let transcripts_source = include_str!("../src/panels/transcripts.rs");
     let addons_source = include_str!("../src/panels/addons.rs");
+    let panels_mod_source = include_str!("../src/panels/mod.rs");
     assert!(
         !transcripts_source.contains(".truncate("),
         "Dictation panel (panels/transcripts.rs) must not use GPUI 0.2.2 .truncate() (#217)"
@@ -630,6 +631,10 @@ fn settings_window_toggle_rows_wrap_subtitles_keep_switches_pinned_and_avoid_cli
     assert!(
         !addons_source.contains(".truncate("),
         "Add-ons panel (panels/addons.rs) must not use GPUI 0.2.2 .truncate() (#217)"
+    );
+    assert!(
+        !panels_mod_source.contains(".truncate("),
+        "Context Drawer (panels/mod.rs) must not use GPUI 0.2.2 .truncate() (#217)"
     );
     let transcripts_rounded_full_lines: Vec<(usize, &str)> = transcripts_source
         .lines()
@@ -650,6 +655,16 @@ fn settings_window_toggle_rows_wrap_subtitles_keep_switches_pinned_and_avoid_cli
     assert!(
         addons_rounded_full_lines.is_empty(),
         "Add-ons panel must never use .rounded_full() on text pills or buttons (#219); found: {addons_rounded_full_lines:?}"
+    );
+    let panels_mod_rounded_full_lines: Vec<(usize, &str)> = panels_mod_source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(".rounded_full()"))
+        .map(|(idx, line)| (idx + 1, line.trim()))
+        .collect();
+    assert!(
+        panels_mod_rounded_full_lines.len() <= 1,
+        "Context Drawer (panels/mod.rs) should only use .rounded_full() on the 6 px plugin status dot, never on tiles, pills, or buttons (#219); found: {panels_mod_rounded_full_lines:?}"
     );
 
     let toggle_row_start = source

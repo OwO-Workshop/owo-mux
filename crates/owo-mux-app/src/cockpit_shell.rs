@@ -23,7 +23,8 @@ use owo_mux_core::{
     ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate,
     BridgesConfig,
     BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
-    CockpitStateSnapshot, ControlCommand, ControlError, CoreError, CustomAmbientSpec,
+    CockpitStateSnapshot, ContextDrawerWasmPluginSummary, ContextPluginId, ControlCommand,
+    ControlError, CoreError, CustomAmbientSpec,
     CustomBuddyCharacter, CycleDirection, DEFAULT_AGENT_FALLBACK, DEFAULT_MOUSE_SCROLL_MULTIPLIER,
     DEFAULT_SPEAK_LIST_LIMIT, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS,
     DefaultSidebarMode, DetectedAgentKind, DiscoveredArtifact, DiscoveredArtifactTarget,
@@ -70,7 +71,8 @@ use owo_mux_core::{
     persisted_adoption_target_index, plan_worktree_dispatch_with_registry,
     probe_speak_store_fingerprint, project_status_bar_with_context, record_dismissed_remote_pane,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
-    resolve_active_session_repo, resolve_addon_handoff, resolve_and_parse_ghostty_import,
+    resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_handoff,
+    resolve_and_parse_ghostty_import,
     resolve_relative_artifact_path, resolve_restored_working_directory,
     resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
     resolve_target_session_id, sanitize_speak_terminal_insert_text, serialize_ambient_state, serialize_ambients_list_payload,
@@ -790,6 +792,8 @@ pub struct CockpitShell {
     registered_wasm_panels: BTreeMap<String, RegisteredWasmPanel>,
     /// Identifier of the registered WASM Panel currently loaded in the Artifact Panel, if any.
     active_wasm_panel_id: Option<String>,
+    /// Selected registered WASM plugin id displayed inside the Context Drawer, or `None` when a built-in/sibling plugin is active.
+    active_context_wasm_plugin_id: Option<String>,
     /// Tickets currently undergoing background worktree creation to block duplicate concurrent dispatches.
     in_flight_dispatches: HashSet<TicketId>,
     /// Active Sessions with a coordinated Ticket dispatch paste awaiting its delayed `\r` submit.
@@ -1545,6 +1549,7 @@ impl CockpitShell {
             theme_colors,
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
+            active_context_wasm_plugin_id: None,
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
             next_file_drop_sequence: INITIAL_FILE_DROP_SEQUENCE,
@@ -1947,6 +1952,7 @@ impl CockpitShell {
             theme_colors,
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
+            active_context_wasm_plugin_id: None,
             in_flight_dispatches: HashSet::new(),
             in_flight_coordinated_dispatches: HashSet::new(),
             next_file_drop_sequence: INITIAL_FILE_DROP_SEQUENCE,
@@ -6578,6 +6584,7 @@ impl CockpitShell {
                 if let Err(err) = self.runtime.select_right_drawer_tab(tab) {
                     return (Err(ControlError::Core(err)), false);
                 }
+                self.active_context_wasm_plugin_id = None;
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
                 if tab == RightDrawerTab::Transcripts {
@@ -8738,7 +8745,9 @@ impl CockpitShell {
 
     /// Returns `true` when the `OwO Speak` `Dictation` right-drawer tab is currently open and active.
     fn is_speak_tab_active(&self) -> bool {
-        self.runtime.controller().active_right_drawer_tab() == Some(RightDrawerTab::Transcripts)
+        self.active_context_wasm_plugin_id.is_none()
+            && self.runtime.controller().active_right_drawer_tab()
+                == Some(RightDrawerTab::Transcripts)
     }
 
     /// Passively checks whether `OwO Speak` is locally installed (zero network, zero socket connects).
@@ -8786,6 +8795,7 @@ impl CockpitShell {
         self.runtime.reset_last_right_drawer_tab_if_transcripts();
         if self.runtime.controller().active_right_drawer_tab() == Some(RightDrawerTab::Transcripts)
         {
+            self.active_context_wasm_plugin_id = None;
             if let Err(err) = self
                 .runtime
                 .select_right_drawer_tab(RightDrawerTab::Tickets)
@@ -8924,6 +8934,7 @@ impl CockpitShell {
             self.clear_disabled_speak_tab_state(cx);
         } else if mode == SpeakTabMode::Always {
             self.addons_panel.popover_open = false;
+            self.active_context_wasm_plugin_id = None;
             match self
                 .runtime
                 .select_right_drawer_tab(RightDrawerTab::Transcripts)
@@ -9328,6 +9339,46 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Selects a Context Drawer plugin tile (`Tickets`, `Artifacts`, `Dictation`, or a registered `Wasm` plugin),
+    /// ensuring the Context Drawer is open and synchronizing drawer side effects cleanly.
+    pub(crate) fn select_context_plugin(
+        &mut self,
+        plugin: ContextPluginId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match plugin {
+            ContextPluginId::Tickets => {
+                self.select_right_drawer_tab(RightDrawerTab::Tickets, window, cx);
+            }
+            ContextPluginId::Artifacts => {
+                self.select_right_drawer_tab(RightDrawerTab::Artifact, window, cx);
+            }
+            ContextPluginId::Dictation => {
+                self.select_right_drawer_tab(RightDrawerTab::Transcripts, window, cx);
+            }
+            ContextPluginId::Wasm(panel_id) => {
+                if !self.registered_wasm_panels.contains_key(&panel_id) {
+                    return;
+                }
+                self.active_context_wasm_plugin_id = Some(panel_id);
+                if self.runtime.controller().active_right_drawer_tab().is_none()
+                    && let Err(err) = self
+                        .runtime
+                        .select_right_drawer_tab(RightDrawerTab::Artifact)
+                {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+                self.last_error = None;
+                self.sync_right_drawer_side_effects(cx);
+                self.focus_handle.focus(window);
+                cx.notify();
+            }
+        }
+    }
+
     /// Opens the unified right drawer on `tab` (`Tickets`, `Artifacts`, or `Dictation`), hiding sibling tabs cleanly.
     pub(crate) fn select_right_drawer_tab(
         &mut self,
@@ -9335,6 +9386,7 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.active_context_wasm_plugin_id = None;
         let effective_tab =
             if tab == RightDrawerTab::Transcripts && !self.effective_speak_transcripts_enabled() {
                 RightDrawerTab::Tickets
@@ -9362,6 +9414,7 @@ impl CockpitShell {
 
     /// Toggles the `Tickets` tab inside the unified right drawer (`Cmd+Shift+T`).
     pub(crate) fn toggle_tickets_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_context_wasm_plugin_id = None;
         match self.runtime.toggle_panel(PanelSlot::Tickets) {
             Ok(_) => {
                 self.last_error = None;
@@ -10399,6 +10452,7 @@ impl CockpitShell {
 
     /// Toggles the `Artifacts` tab inside the unified right drawer (`Cmd+Shift+A`).
     pub(crate) fn toggle_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_context_wasm_plugin_id = None;
         match self.runtime.toggle_panel(PanelSlot::Artifact) {
             Ok(visible) => {
                 self.sync_right_drawer_side_effects(cx);
@@ -16047,7 +16101,26 @@ impl CockpitShell {
         render_ambient_sliver(&self.ambient_sliver, self.theme_colors, cx).into_any_element()
     }
 
-    /// Renders the collapsible Unified Right Drawer (or its 32 px collapsed sliver) inside `RightDrawerPanelView` for `AnyView::cached` isolation.
+    /// Builds lightweight deterministic WASM plugin summaries for the Context Drawer tile grid and collapsed sliver.
+    fn context_drawer_wasm_plugin_summaries(&self) -> Vec<ContextDrawerWasmPluginSummary> {
+        self.registered_wasm_panels
+            .values()
+            .map(|panel| {
+                let revision = if self.active_wasm_panel_id.as_deref() == Some(panel.id.as_str()) {
+                    self.artifact_panel.revision().unwrap_or(1)
+                } else {
+                    1
+                };
+                ContextDrawerWasmPluginSummary {
+                    id: panel.id.clone(),
+                    title: panel.title.clone(),
+                    revision,
+                }
+            })
+            .collect()
+    }
+
+    /// Renders the collapsible Context Drawer (or its 32 px collapsed sliver) inside `RightDrawerPanelView` for `AnyView::cached` isolation.
     fn render_right_drawer_panel_view(
         &mut self,
         window: &mut Window,
@@ -16065,6 +16138,7 @@ impl CockpitShell {
             viewport_width_px,
             sidebar_width_px,
         );
+        let wasm_plugins = self.context_drawer_wasm_plugin_summaries();
         let Some((active_tab, drawer_width_px)) =
             active_right_tab.zip(right_layout.open_drawer_width_px)
         else {
@@ -16078,12 +16152,18 @@ impl CockpitShell {
                     tickets_syncing: self.tickets.is_syncing(),
                     artifacts_loading: self.remote_artifact_fetch.in_flight_label().is_some(),
                     transcripts_loading: self.transcripts_panel.loading,
+                    wasm_plugins: &wasm_plugins,
                 },
                 self.theme_colors,
                 cx,
             )
             .into_any_element();
         };
+        let active_plugin = resolve_active_context_plugin(
+            active_tab,
+            self.active_context_wasm_plugin_id.as_deref(),
+            &wasm_plugins,
+        );
         let viewport_height_px = f32::from(window.viewport_size().height);
         let status_bar_height_px = if self.app_settings.status_bar.visible {
             STATUS_BAR_HEIGHT_PX
@@ -16102,13 +16182,13 @@ impl CockpitShell {
             .artifact_hover_preview
             .active_preview()
             .is_none_or(|active| active_session_id == Some(active.key.session_id));
-        if active_tab != RightDrawerTab::Artifact
+        if active_plugin != ContextPluginId::Artifacts
             || !self.can_show_artifact_hover_preview()
             || !preview_matches_session
         {
             self.dismiss_artifact_hover_preview_internal();
         }
-        let preview = (active_tab == RightDrawerTab::Artifact
+        let preview = (active_plugin == ContextPluginId::Artifacts
             && self.can_show_artifact_hover_preview())
         .then(|| self.artifact_hover_preview.active_preview())
         .flatten()
@@ -16120,16 +16200,18 @@ impl CockpitShell {
         let now_ms = self.elapsed_ms();
         let visibility = self.right_drawer_visibility();
         let addons_popover_open = self.addons_panel.popover_open;
+        let tickets_subtitle = self.tickets.current_repo.as_ref().map(RepoSlug::name);
         let controller = self.runtime.controller();
         render_right_drawer(
             controller,
             RightDrawerProps {
-                active_tab,
+                active_plugin,
                 visibility,
                 addons_popover_open,
                 width_px: drawer_width_px,
                 is_resizing: self.right_drawer_resize.is_dragging(),
                 tickets: &self.tickets,
+                tickets_subtitle,
                 now_ms,
                 artifact_list: ArtifactListProps {
                     items: self.runtime.active_session_artifacts(),
@@ -16140,6 +16222,7 @@ impl CockpitShell {
                     preview,
                 },
                 transcripts: &self.transcripts_panel,
+                wasm_plugins: &wasm_plugins,
             },
             self.theme_colors,
             cx,

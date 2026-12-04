@@ -8,6 +8,7 @@ mod artifacts;
 mod assets;
 mod bridges;
 mod buddies;
+mod context_drawer;
 mod control;
 mod controller;
 mod domain;
@@ -122,6 +123,11 @@ pub use buddies::{
     TYPING_FRAME_DURATION_MS, WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at,
     frame_index_for_icon_at, frame_index_for_icon_session, frame_index_for_session,
     parse_species_name, pose_for_status,
+};
+pub use context_drawer::{
+    ContextDrawerTileInputs, ContextDrawerWasmPluginSummary, ContextPluginId, ContextPluginKind,
+    ContextPluginStatusDot, ContextPluginTile, build_context_plugin_tiles,
+    context_tile_grid_columns, context_tile_row_ranges, resolve_active_context_plugin,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use control::SimControlServer;
