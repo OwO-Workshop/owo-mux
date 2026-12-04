@@ -591,6 +591,7 @@ fn parse_osc_7501(payload: &str, out_events: &mut Vec<TerminalEvent>) {
         out_events.push(TerminalEvent::SessionTelemetry(SessionTelemetry {
             context_used_percent,
             active_subagents,
+            ..SessionTelemetry::default()
         }));
     }
 }

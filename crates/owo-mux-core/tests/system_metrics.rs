@@ -644,6 +644,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         telemetry: SessionTelemetry {
             context_used_percent: Some(27),
             active_subagents: Some(2),
+            ..SessionTelemetry::default()
         },
         usage: &fresh_usage,
         now_epoch_secs: 1_300,
@@ -776,6 +777,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         telemetry: SessionTelemetry {
             context_used_percent: Some(82),
             active_subagents: Some(0),
+            ..SessionTelemetry::default()
         },
         usage: &fresh_usage,
         now_epoch_secs: 1_301,
@@ -842,6 +844,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         telemetry: SessionTelemetry {
             context_used_percent: Some(27),
             active_subagents: Some(2),
+            ..SessionTelemetry::default()
         },
         usage: &fresh_usage,
         now_epoch_secs: 1_050,
@@ -1425,6 +1428,7 @@ fn projects_status_bar_with_agy_context_tokens_and_model_label_while_preserving_
             telemetry: SessionTelemetry {
                 context_used_percent: Some(8),
                 active_subagents: None,
+                ..SessionTelemetry::default()
             },
             usage: &fresh_usage,
             now_epoch_secs: 1_010,
@@ -1471,6 +1475,7 @@ fn projects_status_bar_with_agy_context_tokens_and_model_label_while_preserving_
             telemetry: SessionTelemetry {
                 context_used_percent: Some(42),
                 active_subagents: None,
+                ..SessionTelemetry::default()
             },
             usage: &fresh_usage,
             now_epoch_secs: 1_010,

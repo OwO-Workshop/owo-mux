@@ -43,7 +43,11 @@ const STATUSLINE_KEYWORDS: &[&str] = &[
     "tokens",
     "auto-compact",
     "subagent",
+    "subagents",
     "shortcuts",
+    "model",
+    "5h",
+    "7d",
 ];
 
 /// Returns `true` when `keyword` (ASCII case-insensitive) is already covered by built-in `STATUSLINE_KEYWORDS`.
@@ -83,12 +87,36 @@ pub(crate) fn is_agy_subagent_tray_line(trimmed: &str) -> bool {
 }
 
 /// Combined Layer 2 footer scan output extracted from a single `tail_visible_lines(FOOTER_TELEMETRY_TAIL_ROWS)` pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FooterScanResult {
     /// Parsed context window utilization % and active subagent count.
     pub telemetry: SessionTelemetry,
     /// Coding agent matched strictly on `is_statusline_row` footer lines (Signal 3).
     pub detected_agent: Option<DetectedAgentKind>,
+}
+
+/// Merges two `SessionTelemetry` snapshots field by field, preferring `primary` per field and falling back to `fallback`.
+///
+/// Ensures a TUI footer providing `context_used_percent` or `active_subagents` never discards structured
+/// `model_label`, `effort_label`, `context_tokens`, `context_window`, `session_cost_microdollars`, or `quota_pool_label`.
+pub fn merge_session_telemetry(
+    primary: SessionTelemetry,
+    fallback: SessionTelemetry,
+) -> SessionTelemetry {
+    SessionTelemetry {
+        context_used_percent: primary
+            .context_used_percent
+            .or(fallback.context_used_percent),
+        active_subagents: primary.active_subagents.or(fallback.active_subagents),
+        model_label: primary.model_label.or(fallback.model_label),
+        effort_label: primary.effort_label.or(fallback.effort_label),
+        context_tokens: primary.context_tokens.or(fallback.context_tokens),
+        context_window: primary.context_window.or(fallback.context_window),
+        session_cost_microdollars: primary
+            .session_cost_microdollars
+            .or(fallback.session_cost_microdollars),
+        quota_pool_label: primary.quota_pool_label.or(fallback.quota_pool_label),
+    }
 }
 
 /// Parses live context % and active subagent count from the bottom visible terminal rows.
@@ -166,7 +194,10 @@ fn invert_left_percent(left_percent: u8) -> Option<u8> {
 
 /// Extracts context window usage percentage (`0..=100`) from a lowercased terminal footer line.
 fn parse_context_used_percent_line(lower: &str, statusline_row: bool) -> Option<u8> {
-    if let Some(percent) = parse_labeled_context_percent(lower) {
+    if is_diff_or_code_comment_line(lower) {
+        return None;
+    }
+    if let Some(percent) = parse_labeled_context_percent(lower, statusline_row) {
         return Some(percent);
     }
     if let Some(percent) = parse_context_left_colon_percent(lower) {
@@ -175,8 +206,9 @@ fn parse_context_used_percent_line(lower: &str, statusline_row: bool) -> Option<
     parse_percent_suffix_line(lower, statusline_row)
 }
 
-/// Matches `ctx <N>%`, `ctx: <N>%`, `ctx <N.M>%`, and `context: <N>%` (inverting to `100 - N` when followed by `left`).
-fn parse_labeled_context_percent(lower: &str) -> Option<u8> {
+/// Matches `ctx <N>%`, `ctx: <N>%`, `ctx <N.M>%`, and `context: <N>%` (inverting to `100 - N` when followed by `left`),
+/// gated on `statusline_row` or a standalone labeled context line so terminal logs, diffs, and code never hijack `ctx%`.
+fn parse_labeled_context_percent(lower: &str, statusline_row: bool) -> Option<u8> {
     let bytes = lower.as_bytes();
     for (keyword, require_colon) in [("ctx", false), ("context", true)] {
         let mut search_from = 0usize;
@@ -200,7 +232,16 @@ fn parse_labeled_context_percent(lower: &str) -> Option<u8> {
             let value_slice = &lower[value_start..];
             if let Some((percent, consumed)) = parse_percent_at_start(value_slice) {
                 let trailing = value_slice[consumed..].trim_start();
-                if next_ascii_word(trailing) == Some("left") {
+                let (inverted, rest_after_direction) = match take_ascii_word(trailing) {
+                    Some(("left", rest)) => (true, rest.trim()),
+                    Some(("used", rest)) => (false, rest.trim()),
+                    _ => (false, trailing),
+                };
+                let standalone_line = start == 0 && rest_after_direction.is_empty();
+                if !statusline_row && !standalone_line {
+                    continue;
+                }
+                if inverted {
                     return invert_left_percent(percent);
                 }
                 return Some(percent);
@@ -278,8 +319,20 @@ fn parse_percent_suffix_line(lower: &str, statusline_row: bool) -> Option<u8> {
     None
 }
 
+/// Returns `true` when `lower` begins with a unified-diff marker or source code comment prefix.
+fn is_diff_or_code_comment_line(lower: &str) -> bool {
+    lower.starts_with('+')
+        || lower.starts_with('-')
+        || lower.starts_with("//")
+        || lower.starts_with("/*")
+        || lower.starts_with("@@")
+}
+
 /// Returns `true` when `lower` carries TUI box/chrome delimiters or built-in/configured agent statusline keywords alongside separators.
 fn is_statusline_row(lower: &str, extra_keywords: &[String]) -> bool {
+    if is_diff_or_code_comment_line(lower) {
+        return false;
+    }
     if lower.contains('│')
         || lower.contains('·')
         || lower.contains('─')

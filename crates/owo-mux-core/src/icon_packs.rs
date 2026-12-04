@@ -29,6 +29,7 @@ const OWO_STANDARD_ICONS: [BuddyIconId; StandardBuddy::ALL.len()] = [
 const AGENT_ICONS: [BuddyIconId; DetectedAgentKind::ALL.len()] = [
     BuddyIconId::Agent(DetectedAgentKind::ClaudeCode),
     BuddyIconId::Agent(DetectedAgentKind::GeminiAntigravity),
+    BuddyIconId::Agent(DetectedAgentKind::GeminiCli),
     BuddyIconId::Agent(DetectedAgentKind::Codex),
     BuddyIconId::Agent(DetectedAgentKind::OpenCli),
     BuddyIconId::Agent(DetectedAgentKind::Shell),

@@ -38,6 +38,7 @@ fn pack3_agent_registry_wire_ids_dense_indices_and_context_resolution() -> TestR
         [
             DetectedAgentKind::ClaudeCode,
             DetectedAgentKind::GeminiAntigravity,
+            DetectedAgentKind::GeminiCli,
             DetectedAgentKind::Codex,
             DetectedAgentKind::OpenCli,
             DetectedAgentKind::Shell,
@@ -207,17 +208,24 @@ fn foreground_command_classifier_handles_agents_idle_shells_and_fallthrough_runt
         );
     }
 
-    for cmd in [
-        "agy",
-        "gemini",
-        "gemini-cli",
-        "antigravity",
-        "/opt/homebrew/bin/agy",
-    ] {
+    for cmd in ["agy", "agy-cli", "antigravity", "/opt/homebrew/bin/agy"] {
         assert_eq!(
             classify_foreground_command(cmd),
             CommandClassification::Agent(DetectedAgentKind::GeminiAntigravity),
             "expected GeminiAntigravity for {cmd}"
+        );
+    }
+
+    for cmd in [
+        "gemini",
+        "gemini-cli",
+        "gemini-cli-0.1",
+        "/usr/local/bin/gemini",
+    ] {
+        assert_eq!(
+            classify_foreground_command(cmd),
+            CommandClassification::Agent(DetectedAgentKind::GeminiCli),
+            "expected GeminiCli for {cmd}"
         );
     }
 
@@ -286,11 +294,11 @@ fn title_classifier_detects_agent_titles_uses_earliest_match_and_rejects_false_p
     );
     assert_eq!(
         classify_title("Gemini CLI"),
-        Some(DetectedAgentKind::GeminiAntigravity)
+        Some(DetectedAgentKind::GeminiCli)
     );
     assert_eq!(
         classify_title("gemini-cli"),
-        Some(DetectedAgentKind::GeminiAntigravity)
+        Some(DetectedAgentKind::GeminiCli)
     );
     assert_eq!(
         classify_title("agy"),
@@ -350,7 +358,7 @@ fn footer_statusline_piggyback_detects_agents_strictly_on_statusline_rows_withou
     let gemini_scan = parse_footer_telemetry_and_agent(&gemini_lines);
     assert_eq!(
         gemini_scan.detected_agent,
-        Some(DetectedAgentKind::GeminiAntigravity)
+        Some(DetectedAgentKind::GeminiCli)
     );
     assert_eq!(gemini_scan.telemetry.context_used_percent, Some(22));
 
@@ -834,5 +842,84 @@ fn tmux_pane_row_supports_legacy_11_col_and_new_12_col_pane_title() -> TestResul
     let title_with_tab = "$0\twork\t@0\tnode\t%1\t/tmp/repo\t0\t\t\t5678\tnode\tClaude\tCode";
     let parsed_tab = parse_pane_row(title_with_tab)?;
     assert_eq!(parsed_tab.pane_title.as_deref(), Some("Claude\tCode"));
+    Ok(())
+}
+
+#[test]
+fn agy_and_gemini_cli_resolve_to_distinct_detected_agent_kinds() -> TestResult {
+    assert_ne!(
+        DetectedAgentKind::GeminiAntigravity,
+        DetectedAgentKind::GeminiCli
+    );
+    assert_eq!(
+        DetectedAgentKind::GeminiAntigravity.slug(),
+        "gemini_antigravity"
+    );
+    assert_eq!(DetectedAgentKind::GeminiAntigravity.label(), "Antigravity");
+    assert_eq!(DetectedAgentKind::GeminiCli.slug(), "gemini_cli");
+    assert_eq!(DetectedAgentKind::GeminiCli.label(), "Gemini CLI");
+
+    assert_eq!(
+        DetectedAgentKind::parse("agy"),
+        Ok(DetectedAgentKind::GeminiAntigravity)
+    );
+    assert_eq!(
+        DetectedAgentKind::parse("antigravity"),
+        Ok(DetectedAgentKind::GeminiAntigravity)
+    );
+    assert_eq!(
+        DetectedAgentKind::parse("gemini_antigravity"),
+        Ok(DetectedAgentKind::GeminiAntigravity)
+    );
+    assert_eq!(
+        DetectedAgentKind::parse("gemini"),
+        Ok(DetectedAgentKind::GeminiCli)
+    );
+    assert_eq!(
+        DetectedAgentKind::parse("gemini_cli"),
+        Ok(DetectedAgentKind::GeminiCli)
+    );
+    assert_eq!(
+        DetectedAgentKind::parse("gemini-cli"),
+        Ok(DetectedAgentKind::GeminiCli)
+    );
+    assert_eq!(
+        DetectedAgentKind::parse("Gemini CLI"),
+        Ok(DetectedAgentKind::GeminiCli)
+    );
+
+    assert_eq!(
+        BuddyIconId::Agent(DetectedAgentKind::GeminiCli).wire_id(),
+        "agent:gemini_cli"
+    );
+    assert_eq!(
+        BuddyIconId::parse_wire_id("agent:gemini_cli"),
+        Ok(BuddyIconId::Agent(DetectedAgentKind::GeminiCli))
+    );
+    assert_eq!(
+        BuddyIconId::parse_wire_id("agent:gemini"),
+        Ok(BuddyIconId::Agent(DetectedAgentKind::GeminiCli))
+    );
+    assert_eq!(
+        IconPackId::Agent.resolve_default_icon(
+            0,
+            &SessionIconContext {
+                title: "work",
+                detected_agent: Some("gemini_cli"),
+            },
+        ),
+        BuddyIconId::Agent(DetectedAgentKind::GeminiCli)
+    );
+
+    let agy_with_gemini_model = vec!["agy │ Gemini 2.5 Pro │ ctx 22%".into()];
+    assert_eq!(
+        parse_footer_telemetry_and_agent(&agy_with_gemini_model).detected_agent,
+        Some(DetectedAgentKind::GeminiAntigravity)
+    );
+    let gemini_cli_footer = vec!["gemini │ ctx 40% │ main".into()];
+    assert_eq!(
+        parse_footer_telemetry_and_agent(&gemini_cli_footer).detected_agent,
+        Some(DetectedAgentKind::GeminiCli)
+    );
     Ok(())
 }

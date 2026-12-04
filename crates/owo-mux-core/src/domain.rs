@@ -149,19 +149,56 @@ impl ContextUsageLevel {
     }
 }
 
-/// Live context window usage percentage and active subagent count reported for a Session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Number of microdollars in one US cent (`$0.01 = 10_000` microdollars).
+const MICRODOLLARS_PER_CENT: u64 = 10_000;
+/// Half-cent rounding bias in microdollars for half-up USD cent formatting.
+const HALF_CENT_MICRODOLLARS: u64 = 5_000;
+/// Number of US cents in one US dollar.
+const CENTS_PER_DOLLAR: u64 = 100;
+
+/// Live context window usage, active subagent count, model, token, cost, and quota telemetry reported for a Session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionTelemetry {
     /// Percentage of the agent's context window currently used (`0..=100`), when known.
     pub context_used_percent: Option<u8>,
     /// Count of active subagents currently running under this Session, when known.
     pub active_subagents: Option<u16>,
+    /// Concise model display label (for example `"Opus 4.6"` or `"Gemini 2.5 Pro"`), when known.
+    pub model_label: Option<String>,
+    /// Optional reasoning or effort tier label (for example `"high"` or `"medium"`), when known.
+    pub effort_label: Option<String>,
+    /// Exact prompt/context token count currently consumed, when known from a structured store.
+    pub context_tokens: Option<u64>,
+    /// Total context window capacity in tokens for the active model, when known.
+    pub context_window: Option<u64>,
+    /// Cumulative session cost in exact integer microdollars (`$0.42 == 420_000`), preserving `Eq`.
+    pub session_cost_microdollars: Option<u64>,
+    /// Human-readable quota pool label associated with this session (for example `"5h pool"`), when known.
+    pub quota_pool_label: Option<String>,
 }
 
 impl SessionTelemetry {
-    /// Returns `true` when neither context usage percentage nor subagent count is populated.
-    pub const fn is_empty(self) -> bool {
-        self.context_used_percent.is_none() && self.active_subagents.is_none()
+    /// Returns `true` when every telemetry field is `None`.
+    pub const fn is_empty(&self) -> bool {
+        self.context_used_percent.is_none()
+            && self.active_subagents.is_none()
+            && self.model_label.is_none()
+            && self.effort_label.is_none()
+            && self.context_tokens.is_none()
+            && self.context_window.is_none()
+            && self.session_cost_microdollars.is_none()
+            && self.quota_pool_label.is_none()
+    }
+
+    /// Formats `session_cost_microdollars` as rounded US dollars (`"$0.42"`), returning `None` when absent.
+    pub fn format_usd(&self) -> Option<String> {
+        let microdollars = self.session_cost_microdollars?;
+        let cents = microdollars.saturating_add(HALF_CENT_MICRODOLLARS) / MICRODOLLARS_PER_CENT;
+        Some(format!(
+            "${}.{:02}",
+            cents / CENTS_PER_DOLLAR,
+            cents % CENTS_PER_DOLLAR
+        ))
     }
 }
 
