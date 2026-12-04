@@ -899,8 +899,8 @@ fn multi_host_backend_forwards_local_session_liveness_into_runtime_layer2() -> R
     let _ = runtime.pump_events_at(now_ms)?;
     assert_eq!(
         runtime.controller().session(session_id).map(|s| s.status),
-        Some(SessionStatus::NeedsAttention),
-        "expected unfocused `-lic \"...; exec zsh\"` session to transition to NeedsAttention after command exit"
+        Some(SessionStatus::Stopped),
+        "expected unfocused `-lic \"...; exec zsh\"` session to settle to Stopped after command exit"
     );
 
     runtime.close_session(session_id)?;

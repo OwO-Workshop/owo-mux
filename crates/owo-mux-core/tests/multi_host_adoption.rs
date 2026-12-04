@@ -134,7 +134,7 @@ fn runtime_adopt_session_registers_state_detector_for_layer2_liveness() -> Resul
     let _ = runtime.pump_events_at(2_000 + SILENCE_DEBOUNCE_MS + 1_000)?;
     assert_eq!(
         runtime.controller().session(adopted_id).map(|s| s.status),
-        Some(SessionStatus::NeedsAttention)
+        Some(SessionStatus::Stopped)
     );
     Ok(())
 }

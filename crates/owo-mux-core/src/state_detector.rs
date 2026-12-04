@@ -13,10 +13,14 @@ pub const OSC_7501_CAPABILITY_RESPONSE: &[u8] =
 pub const FOCUS_IN_SEQUENCE: &[u8] = b"\x1b[I";
 /// DECSET 1004 sequence sent to a PTY when its Session loses focus (pane switch or window blur).
 pub const FOCUS_OUT_SEQUENCE: &[u8] = b"\x1b[O";
-/// Sustained PTY output silence before Layer 3 falls back from `Running` to `NeedsAttention` / `Stopped` (45 s covers normal LLM thinking pauses, tool waits, and silent builds).
+/// Sustained PTY output silence before Layer 3 falls back from `Running` to `Stopped` (45 s covers normal LLM thinking pauses, tool waits, and silent builds).
 pub const SILENCE_DEBOUNCE_MS: u64 = 45_000;
 /// Grace window after pressing Enter so silent LLM thinking stays `Running` before the first token (60 s exceeds `SILENCE_DEBOUNCE_MS`).
 pub const POST_ENTER_GRACE_MS: u64 = 60_000;
+/// Fast settle window for a calm `IdlePrompt` with zero active work or subagents (2 s avoids 45 s lag while tolerating brief redraw gaps).
+pub const IDLE_PROMPT_SETTLE_MS: u64 = 2_000;
+/// Short post-Enter grace window for `IdlePrompt` / `ErrorPrompt` viewports so submitting a prompt stays `Running` while the agent starts thinking.
+pub const IDLE_PROMPT_ENTER_GRACE_MS: u64 = 8_000;
 /// Rolling time window used to classify PTY output bursts as active work.
 pub const OUTPUT_ACTIVITY_WINDOW_MS: u64 = 1_000;
 /// Minimum output bytes inside `OUTPUT_ACTIVITY_WINDOW_MS` to mark a Session as actively working.
@@ -122,17 +126,73 @@ const INTERACTIVE_MENU_OPTION_PREFIXES: &[&str] = &[
     "❯ 1. approve",
     "› 1. approve",
 ];
+/// Maximum non-empty content lines scanned upward from a bare TUI prompt when detecting an explicit error block (`PROG-051`).
+const MAX_ERROR_BLOCK_SCAN_LINES: usize = 6;
+/// Leading glyphs indicating a fresh non-error assistant turn that stops upward error-block scanning (`PROG-051`).
+const NON_ERROR_TURN_PREFIX_GLYPHS: [char; 6] = ['●', '•', '✓', '✔', '✦', '◆'];
+/// Explicit lowercased continuation prefixes belonging to a TUI error banner block (`PROG-051`).
+const ERROR_BLOCK_CONTINUATION_PREFIXES: &[&str] = &[
+    "full logs at:",
+    "logs at:",
+    "see logs:",
+    "error id:",
+    "request id:",
+    "trace id:",
+    "correlation id:",
+    "caused by:",
+];
+/// Lowercased error keywords qualifying a `⚠`-prefixed TUI banner as an explicit `ErrorPrompt` (`PROG-051`).
+const WARNING_BANNER_ERROR_KEYWORDS: &[&str] = &[
+    "error",
+    "quota reached",
+    "quota exceeded",
+    "rate limit",
+    "failed",
+    "timed out",
+    "timeout",
+];
+/// Cross glyphs introducing explicit TUI error banners (`PROG-051`).
+const CROSS_ERROR_GLYPHS: [char; 5] = ['✕', '✗', '✘', '✖', '❌'];
+/// Lowercased prefixes qualifying a cross-glyph (`✕` / `✗` / `❌`) banner as an explicit `ErrorPrompt` (`PROG-051`).
+const CROSS_BANNER_ERROR_PREFIXES: &[&str] = &[
+    "error:",
+    "error ",
+    "api error",
+    "fatal error",
+    "statusline error",
+    "request failed",
+    "command failed",
+    "connection failed",
+    "authentication failed",
+];
+/// Lowercased quota/rate-limit substrings qualifying a cross-glyph banner as an explicit `ErrorPrompt` (`PROG-051`).
+const CROSS_BANNER_ERROR_CONTAINS: &[&str] = &["quota reached", "quota exceeded", "rate limit"];
+/// Explicit un-glyphed lowercased prefixes starting a TUI error banner line (`PROG-051`).
+const EXPLICIT_ERROR_LINE_PREFIXES: &[&str] = &[
+    "error id:",
+    "fatal error:",
+    "api error:",
+    "statusline error:",
+    "command failed: exit status",
+    "rate limit exceeded",
+    "rate limit error",
+    "individual quota reached",
+];
+/// Exact lowercased un-glyphed headings matching a standalone TUI error banner line (`PROG-051`).
+const EXPLICIT_ERROR_LINE_EXACT: &[&str] = &["fatal error", "api error", "statusline error"];
 
-/// 3-way (+ `Unknown`) activity classification derived from bottom visible terminal rows.
+/// 4-way (+ `Unknown`) activity classification derived from bottom visible terminal rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewportActivity {
     /// Active coding-agent execution (`● Agent(...)` tray rows, braille spinner, interrupt hints, or active status verbs).
     ActiveWork,
     /// Explicit interactive permission/choice UI or an unanswered question directly above a bare input prompt.
     InteractivePrompt,
-    /// Calm bare input box (`>` / `›` / `❯` or shell prompt) with zero active work and no interactive prompt.
+    /// Explicit TUI error banner (statusline, quota, API, or fatal error block) directly above a bare input prompt.
+    ErrorPrompt,
+    /// Calm bare input box (`>` / `›` / `❯` or shell prompt) with zero active work and no interactive or error prompt.
     IdlePrompt,
-    /// Tail rows do not match a recognizable active work, interactive prompt, or idle prompt pattern.
+    /// Tail rows do not match a recognizable active work, interactive prompt, error prompt, or idle prompt pattern.
     #[default]
     Unknown,
 }
@@ -714,19 +774,23 @@ pub struct SessionStateDetector {
     explicitly_blocked: bool,
     /// `true` when OSC 7501 or Layer 2 footer telemetry currently reports `active_subagents > 0`.
     active_subagents: bool,
-    /// Latest 3-way (+ `Unknown`) activity classification observed in bottom visible viewport rows.
+    /// Latest 4-way (+ `Unknown`) activity classification observed in bottom visible viewport rows.
     viewport_activity: ViewportActivity,
     /// `true` when an OSC 7501 `Done` or `Idle` completion was deferred while `active_subagents` was `true`.
     pending_completion_on_subagents_idle: bool,
     shell_at_prompt: bool,
-    unread_completion: bool,
-    attention_from_silence: bool,
+    /// `true` when Layer 3 silence debounce settled an `Unknown` viewport to `Stopped`, allowing small resumed output bursts to wake back to `Running`.
+    settled_from_silence: bool,
     had_work: bool,
+    /// `true` when the current `SessionStatus::Error` originated from a visible `ViewportActivity::ErrorPrompt` banner.
+    error_from_viewport: bool,
     last_liveness: Option<SessionProcessLiveness>,
     last_output_ms: Option<u64>,
+    idle_prompt_since_ms: Option<u64>,
     activity_window_start_ms: u64,
     activity_window_bytes: usize,
     enter_grace_until_ms: Option<u64>,
+    idle_enter_grace_until_ms: Option<u64>,
     awaiting_post_enter_burst: bool,
     suppress_redraw_output_until_ms: Option<u64>,
 }
@@ -745,14 +809,16 @@ impl SessionStateDetector {
             viewport_activity: ViewportActivity::Unknown,
             pending_completion_on_subagents_idle: false,
             shell_at_prompt: false,
-            unread_completion: false,
-            attention_from_silence: false,
+            settled_from_silence: false,
             had_work: false,
+            error_from_viewport: false,
             last_liveness: None,
             last_output_ms: None,
+            idle_prompt_since_ms: None,
             activity_window_start_ms: 0,
             activity_window_bytes: 0,
             enter_grace_until_ms: None,
+            idle_enter_grace_until_ms: None,
             awaiting_post_enter_burst: false,
             suppress_redraw_output_until_ms: None,
         }
@@ -781,11 +847,12 @@ impl SessionStateDetector {
         self.status == SessionStatus::Running && self.awaiting_post_enter_burst && in_grace
     }
 
-    /// Classifies bottom visible terminal rows into `ActiveWork`, `InteractivePrompt`, `IdlePrompt`, or `Unknown`.
+    /// Classifies bottom visible terminal rows into `ActiveWork`, `InteractivePrompt`, `ErrorPrompt`, `IdlePrompt`, or `Unknown`.
     ///
     /// Scans bottom-up so the lowest (most recent) active work or permission UI takes precedence over
     /// older answered prompts, requires `"esc to cancel"` to appear without any interactive prompt cue,
-    /// and promotes a direct trailing `?` question immediately above a bare input box when no work is active.
+    /// promotes a direct trailing `?` question immediately above a bare input box when no work is active,
+    /// and flags explicit TUI error blocks directly above a bare TUI input prompt as `ErrorPrompt`.
     pub fn classify_viewport_activity(lines: &[String]) -> ViewportActivity {
         let mut saw_esc_to_cancel = false;
         let mut bare_prompt_index: Option<usize> = None;
@@ -823,15 +890,21 @@ impl SessionStateDetector {
         }
 
         if let Some(prompt_index) = bare_prompt_index {
-            if is_bare_tui_prompt_line(lines[prompt_index].trim())
-                && let Some(above_line) = lines[..prompt_index]
+            if is_bare_tui_prompt_line(lines[prompt_index].trim()) {
+                let above_lines = &lines[..prompt_index];
+                if let Some(above_line) = above_lines
                     .iter()
                     .rev()
                     .map(|line| line.trim())
                     .find(|trimmed| !trimmed.is_empty() && !is_divider_or_border_line(trimmed))
-                && line_is_direct_question(above_line)
-            {
-                return ViewportActivity::InteractivePrompt;
+                    && line_is_direct_question(above_line)
+                    && !line_is_explicit_tui_error(above_line)
+                {
+                    return ViewportActivity::InteractivePrompt;
+                }
+                if has_error_block_above_prompt(above_lines) {
+                    return ViewportActivity::ErrorPrompt;
+                }
             }
             return ViewportActivity::IdlePrompt;
         }
@@ -871,15 +944,17 @@ impl SessionStateDetector {
                 self.pending_completion_on_subagents_idle = true;
             }
             self.had_work = true;
+            self.settled_from_silence = false;
+            self.idle_prompt_since_ms = None;
+            self.idle_enter_grace_until_ms = None;
             self.shell_at_prompt = false;
             self.last_output_ms = Some(now_ms);
             self.suppress_redraw_output_until_ms = None;
-            if self.status != SessionStatus::Error
+            if (self.status != SessionStatus::Error || self.error_from_viewport)
                 && !self.explicitly_blocked
                 && !self.is_viewport_interactive_prompt()
             {
-                self.unread_completion = false;
-                self.attention_from_silence = false;
+                self.error_from_viewport = false;
                 self.status = SessionStatus::Running;
             }
         } else if was_active {
@@ -889,17 +964,28 @@ impl SessionStateDetector {
                 && !self.explicitly_blocked
             {
                 self.finish_cleanly();
+            } else if !self.is_layer1_status_owned() && !self.explicitly_blocked {
+                match self.viewport_activity {
+                    ViewportActivity::IdlePrompt if self.status == SessionStatus::Running => {
+                        self.idle_prompt_since_ms = Some(now_ms);
+                    }
+                    ViewportActivity::ErrorPrompt if !self.in_idle_enter_grace(now_ms) => {
+                        self.apply_viewport_error_prompt();
+                    }
+                    _ => {}
+                }
             }
         }
 
         self.status
     }
 
-    /// Applies a 3-way viewport activity classification observed from bottom visible terminal rows.
+    /// Applies a 4-way viewport activity classification observed from bottom visible terminal rows.
     ///
-    /// - `ActiveWork` keeps `Running` and clears stale silence or completion attention.
-    /// - `InteractivePrompt` immediately promotes to `NeedsAttention` (even while focused) unless `Exited`, `Error`, or Layer 1 `Working`.
-    /// - `IdlePrompt` clears interactive prompt state and settles stale silence/focused-completion alerts cleanly to `Stopped`.
+    /// - `ActiveWork` keeps `Running` and clears stale silence or viewport error banners.
+    /// - `InteractivePrompt` immediately promotes to `NeedsAttention` (even while focused) unless `Exited`, authoritative `Error`, or Layer 1 `Working`.
+    /// - `ErrorPrompt` transitions to `Error` (unless `Exited`, `active_subagents`, Layer 1 `Working`, or post-Enter grace).
+    /// - `IdlePrompt` clears interactive/error prompt state and settles calm `Running` sessions to `Stopped` within `IDLE_PROMPT_SETTLE_MS`.
     pub fn on_viewport_activity_changed(
         &mut self,
         activity: ViewportActivity,
@@ -917,47 +1003,65 @@ impl SessionStateDetector {
         match activity {
             ViewportActivity::ActiveWork => {
                 self.had_work = true;
+                self.settled_from_silence = false;
+                self.idle_prompt_since_ms = None;
+                self.idle_enter_grace_until_ms = None;
                 self.shell_at_prompt = false;
                 self.last_output_ms = Some(now_ms);
                 self.suppress_redraw_output_until_ms = None;
-                if self.status != SessionStatus::Error
+                if (self.status != SessionStatus::Error || self.error_from_viewport)
                     && !self.explicitly_blocked
                     && !self.is_layer1_status_owned()
                 {
-                    self.attention_from_silence = false;
-                    self.unread_completion = false;
+                    self.error_from_viewport = false;
                     self.status = SessionStatus::Running;
                 }
             }
             ViewportActivity::InteractivePrompt => {
-                self.attention_from_silence = false;
-                self.unread_completion = false;
+                self.settled_from_silence = false;
+                self.idle_prompt_since_ms = None;
+                self.idle_enter_grace_until_ms = None;
                 self.awaiting_post_enter_burst = false;
                 self.enter_grace_until_ms = None;
                 let layer1_working =
                     self.is_layer1_status_owned() && self.status == SessionStatus::Running;
-                if self.status != SessionStatus::Error && !layer1_working {
+                if (self.status != SessionStatus::Error || self.error_from_viewport)
+                    && !layer1_working
+                {
+                    self.error_from_viewport = false;
                     self.status = SessionStatus::NeedsAttention;
                 }
             }
+            ViewportActivity::ErrorPrompt => {
+                self.settled_from_silence = false;
+                self.idle_prompt_since_ms = None;
+                self.awaiting_post_enter_burst = false;
+                let layer1_working =
+                    self.is_layer1_status_owned() && self.status == SessionStatus::Running;
+                if !self.active_subagents && !layer1_working && !self.in_idle_enter_grace(now_ms) {
+                    self.apply_viewport_error_prompt();
+                }
+            }
             ViewportActivity::IdlePrompt => {
+                self.settled_from_silence = false;
                 if was_active {
                     self.last_output_ms = Some(now_ms);
                 }
-                if !self.is_layer1_status_owned()
-                    && !self.explicitly_blocked
-                    && (self.attention_from_silence
-                        || (self.is_focused && self.unread_completion)
-                        || (was_interactive && self.status == SessionStatus::NeedsAttention))
-                {
-                    self.unread_completion = false;
-                    self.attention_from_silence = false;
-                    self.had_work = false;
-                    self.awaiting_post_enter_burst = false;
-                    self.status = SessionStatus::Stopped;
+                if !self.is_layer1_status_owned() && !self.explicitly_blocked {
+                    if (self.error_from_viewport && self.status == SessionStatus::Error)
+                        || (was_interactive && self.status == SessionStatus::NeedsAttention)
+                    {
+                        self.finish_cleanly();
+                    } else if self.status == SessionStatus::Running
+                        && !self.has_active_work_signal()
+                    {
+                        self.idle_prompt_since_ms.get_or_insert(now_ms);
+                        self.maybe_settle_idle_prompt(now_ms);
+                    }
                 }
             }
             ViewportActivity::Unknown => {
+                self.idle_prompt_since_ms = None;
                 if was_active {
                     self.last_output_ms = Some(now_ms);
                 }
@@ -967,6 +1071,7 @@ impl SessionStateDetector {
                     && !self.is_layer1_status_owned()
                 {
                     self.had_work = true;
+                    self.settled_from_silence = false;
                     self.last_output_ms = Some(now_ms);
                     self.status = SessionStatus::Running;
                 }
@@ -1006,14 +1111,13 @@ impl SessionStateDetector {
                 }
             }
             TerminalEvent::DesktopNotification { .. } | TerminalEvent::Bell => {
-                // Only flag unfocused Sessions when neither OSC 7501 nor an unread completion/error owns state.
+                // Only flag unfocused Sessions when neither OSC 7501 nor active subagents/error owns state.
                 if !self.is_focused
                     && !self.osc7501_active
                     && !self.active_subagents
-                    && !self.unread_completion
                     && self.status != SessionStatus::Error
                 {
-                    self.attention_from_silence = false;
+                    self.settled_from_silence = false;
                     self.status = SessionStatus::NeedsAttention;
                 }
             }
@@ -1038,6 +1142,9 @@ impl SessionStateDetector {
     /// Records raw PTY output bytes for Layer 3 burst and silence tracking.
     pub fn on_output_bytes(&mut self, byte_count: usize, now_ms: u64) -> SessionStatus {
         if self.exited || byte_count == 0 {
+            return self.status;
+        }
+        if self.is_viewport_calm_prompt() && !self.in_idle_enter_grace(now_ms) {
             return self.status;
         }
 
@@ -1065,15 +1172,20 @@ impl SessionStateDetector {
                 .last_liveness
                 .is_some_and(|liveness| !liveness.foreground_job_active);
 
-        if self.attention_from_silence && !idle_shell_prompt && !self.is_layer1_status_owned() {
+        if self.settled_from_silence
+            && !idle_shell_prompt
+            && !self.is_layer1_status_owned()
+            && self.status == SessionStatus::Stopped
+        {
             self.had_work = true;
-            self.attention_from_silence = false;
+            self.settled_from_silence = false;
             self.status = SessionStatus::Running;
             return self.status;
         }
 
         if self.activity_window_bytes >= OUTPUT_BURST_THRESHOLD_BYTES && !idle_shell_prompt {
             self.had_work = true;
+            self.settled_from_silence = false;
             self.awaiting_post_enter_burst = false;
             if !self.is_layer1_status_owned()
                 && !matches!(
@@ -1099,15 +1211,21 @@ impl SessionStateDetector {
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             // Clamp deadline at u64::MAX so extreme monotonic timestamps never wrap.
             self.enter_grace_until_ms = Some(now_ms.saturating_add(POST_ENTER_GRACE_MS));
+            self.idle_enter_grace_until_ms =
+                Some(now_ms.saturating_add(IDLE_PROMPT_ENTER_GRACE_MS));
+            self.idle_prompt_since_ms = None;
             self.awaiting_post_enter_burst = true;
             self.activity_window_start_ms = now_ms;
             self.activity_window_bytes = 0;
             self.last_output_ms = Some(now_ms);
             self.had_work = true;
+            self.settled_from_silence = false;
             self.shell_at_prompt = false;
+            self.error_from_viewport = false;
             self.clear_attention_for_work(true);
             self.status = SessionStatus::Running;
         } else if self.status == SessionStatus::NeedsAttention && !self.osc7501_active {
+            self.settled_from_silence = false;
             self.clear_attention_for_work(false);
             self.status = SessionStatus::Running;
         }
@@ -1131,13 +1249,29 @@ impl SessionStateDetector {
         self.last_liveness = Some(liveness);
 
         match (previous_foreground_active, liveness.foreground_job_active) {
-            (Some(false) | None, true) => {
+            (Some(false), true) => {
                 self.had_work = true;
+                self.settled_from_silence = false;
+                self.idle_prompt_since_ms = None;
+                self.error_from_viewport = false;
                 self.shell_at_prompt = false;
-                self.unread_completion = false;
-                self.attention_from_silence = false;
                 self.last_output_ms = Some(now_ms);
                 if !self.is_layer1_status_owned() && self.status != SessionStatus::NeedsAttention {
+                    self.status = SessionStatus::Running;
+                }
+            }
+            (None, true) => {
+                self.had_work = true;
+                self.settled_from_silence = false;
+                self.shell_at_prompt = false;
+                self.last_output_ms = Some(now_ms);
+                if !self.is_layer1_status_owned()
+                    && !matches!(
+                        self.status,
+                        SessionStatus::NeedsAttention | SessionStatus::Error
+                    )
+                    && !self.is_viewport_calm_prompt()
+                {
                     self.status = SessionStatus::Running;
                 }
             }
@@ -1150,9 +1284,12 @@ impl SessionStateDetector {
                 self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = true;
                 self.enter_grace_until_ms = None;
+                self.idle_enter_grace_until_ms = None;
+                self.idle_prompt_since_ms = None;
+                self.error_from_viewport = false;
                 self.awaiting_post_enter_burst = false;
                 self.suppress_redraw_output_until_ms = None;
-                self.attention_from_silence = false;
+                self.settled_from_silence = false;
                 if self.status != SessionStatus::Error {
                     self.finish_cleanly();
                 }
@@ -1161,6 +1298,7 @@ impl SessionStateDetector {
                 // First liveness poll on a freshly spawned idle shell must not trigger a fake alert.
                 self.shell_at_prompt = true;
                 self.had_work = false;
+                self.settled_from_silence = false;
             }
             _ => {}
         }
@@ -1178,10 +1316,12 @@ impl SessionStateDetector {
         self.viewport_activity = ViewportActivity::Unknown;
         self.pending_completion_on_subagents_idle = false;
         self.shell_at_prompt = false;
-        self.unread_completion = false;
-        self.attention_from_silence = false;
+        self.settled_from_silence = false;
         self.had_work = false;
+        self.error_from_viewport = false;
+        self.idle_prompt_since_ms = None;
         self.enter_grace_until_ms = None;
+        self.idle_enter_grace_until_ms = None;
         self.awaiting_post_enter_burst = false;
         self.suppress_redraw_output_until_ms = None;
         self.status = status_for_exit_code(exit_code);
@@ -1196,8 +1336,10 @@ impl SessionStateDetector {
         self.active_subagents = false;
         self.viewport_activity = ViewportActivity::Unknown;
         self.pending_completion_on_subagents_idle = false;
-        self.unread_completion = false;
-        self.attention_from_silence = false;
+        self.settled_from_silence = false;
+        self.error_from_viewport = false;
+        self.idle_prompt_since_ms = None;
+        self.idle_enter_grace_until_ms = None;
         self.awaiting_post_enter_burst = false;
         self.suppress_redraw_output_until_ms = None;
         self.status = SessionStatus::Error;
@@ -1216,38 +1358,25 @@ impl SessionStateDetector {
         });
     }
 
-    /// Updates effective focus state, acknowledging completion or silence alerts when the user focuses the Session.
+    /// Updates effective focus state for this Session.
     pub fn on_focus_changed(&mut self, is_focused: bool) -> SessionStatus {
         self.apply_focus_change(is_focused, None)
     }
 
-    /// Updates effective focus state at monotonic timestamp `now_ms`, acknowledging completion or silence alerts
-    /// on focus and arming `FOCUS_REDRAW_SUPPRESSION_MS` whenever focus transitions.
+    /// Updates effective focus state at monotonic timestamp `now_ms`, arming `FOCUS_REDRAW_SUPPRESSION_MS` whenever focus transitions.
     pub fn on_focus_changed_at(&mut self, is_focused: bool, now_ms: u64) -> SessionStatus {
         self.apply_focus_change(is_focused, Some(now_ms))
     }
 
     /// Applies a focus transition, optionally arming redraw suppression when focus actually changed (`RULE-027`).
     fn apply_focus_change(&mut self, is_focused: bool, now_ms: Option<u64>) -> SessionStatus {
-        let was_focused = self.is_focused;
-        let focus_changed = was_focused != is_focused;
+        let focus_changed = self.is_focused != is_focused;
         self.is_focused = is_focused;
-        if focus_changed && let Some(timestamp_ms) = now_ms {
-            self.on_terminal_redraw(timestamp_ms);
-        }
-        let acknowledge_on_focus =
-            is_focused && (self.unread_completion || self.attention_from_silence);
-        let dismiss_seen_silence_on_blur = was_focused && !is_focused && self.attention_from_silence;
-        if (acknowledge_on_focus || dismiss_seen_silence_on_blur)
-            && !self.explicitly_blocked
-            && !self.is_viewport_interactive_prompt()
-            && self.status == SessionStatus::NeedsAttention
-        {
-            self.unread_completion = false;
-            self.attention_from_silence = false;
-            self.had_work = false;
-            self.awaiting_post_enter_burst = false;
-            self.status = SessionStatus::Stopped;
+        if focus_changed {
+            self.settled_from_silence = false;
+            if let Some(timestamp_ms) = now_ms {
+                self.on_terminal_redraw(timestamp_ms);
+            }
         }
         self.status
     }
@@ -1258,36 +1387,68 @@ impl SessionStateDetector {
             || self.osc7501_active
             || self.progress_active
             || self.has_active_work_signal()
+            || self.status != SessionStatus::Running
         {
             return None;
         }
-        if self.status != SessionStatus::Running || !self.had_work {
-            return None;
+        match self.viewport_activity {
+            ViewportActivity::IdlePrompt => {
+                let since = self.idle_prompt_since_ms?;
+                let settle_deadline = since.saturating_add(IDLE_PROMPT_SETTLE_MS);
+                Some(match self.idle_enter_grace_until_ms {
+                    Some(grace_until) => settle_deadline.max(grace_until),
+                    None => settle_deadline,
+                })
+            }
+            ViewportActivity::ErrorPrompt => self.idle_enter_grace_until_ms,
+            ViewportActivity::ActiveWork => None,
+            ViewportActivity::InteractivePrompt | ViewportActivity::Unknown => {
+                if !self.had_work {
+                    return None;
+                }
+                let last_output = self.last_output_ms?;
+                let silence_deadline = last_output.saturating_add(SILENCE_DEBOUNCE_MS);
+                Some(match self.enter_grace_until_ms {
+                    Some(grace_until) => silence_deadline.max(grace_until),
+                    None => silence_deadline,
+                })
+            }
         }
-        let last_output = self.last_output_ms?;
-        let silence_deadline = last_output.saturating_add(SILENCE_DEBOUNCE_MS);
-        Some(match self.enter_grace_until_ms {
-            Some(grace_until) => silence_deadline.max(grace_until),
-            None => silence_deadline,
-        })
     }
 
-    /// Returns `true` when `on_tick(now_ms)` has reached its pending silence-debounce deadline.
+    /// Returns `true` when `on_tick(now_ms)` has reached its pending silence-debounce or idle-prompt settle deadline.
     pub fn is_tick_due(&self, now_ms: u64) -> bool {
         self.next_tick_deadline_ms()
             .is_some_and(|deadline| now_ms >= deadline)
     }
 
-    /// Advances Layer 3 silence-debounce fallback timers at monotonic timestamp `now_ms`.
+    /// Advances Layer 3 idle-prompt settle and silence-debounce fallback timers at monotonic timestamp `now_ms`.
     pub fn on_tick(&mut self, now_ms: u64) -> SessionStatus {
         if self.exited
             || self.osc7501_active
             || self.progress_active
             || self.has_active_work_signal()
+            || self.status != SessionStatus::Running
         {
             return self.status;
         }
-        if self.status != SessionStatus::Running || !self.had_work {
+
+        match self.viewport_activity {
+            ViewportActivity::IdlePrompt => {
+                self.maybe_settle_idle_prompt(now_ms);
+                return self.status;
+            }
+            ViewportActivity::ErrorPrompt => {
+                if !self.in_idle_enter_grace(now_ms) {
+                    self.apply_viewport_error_prompt();
+                }
+                return self.status;
+            }
+            ViewportActivity::ActiveWork => return self.status,
+            ViewportActivity::InteractivePrompt | ViewportActivity::Unknown => {}
+        }
+
+        if !self.had_work {
             return self.status;
         }
         if self
@@ -1305,17 +1466,13 @@ impl SessionStateDetector {
             return self.status;
         }
 
-        if self.shell_at_prompt
+        let at_idle_shell = self.shell_at_prompt
             || self
                 .last_liveness
-                .is_some_and(|liveness| !liveness.foreground_job_active)
-            || self.viewport_activity == ViewportActivity::IdlePrompt
-        {
-            self.finish_cleanly();
-        } else {
-            self.unread_completion = false;
-            self.attention_from_silence = true;
-            self.status = SessionStatus::NeedsAttention;
+                .is_some_and(|liveness| !liveness.foreground_job_active);
+        self.finish_cleanly();
+        if !at_idle_shell {
+            self.settled_from_silence = true;
         }
         self.status
     }
@@ -1330,14 +1487,64 @@ impl SessionStateDetector {
         matches!(self.viewport_activity, ViewportActivity::InteractivePrompt)
     }
 
+    /// Returns `true` when bottom visible viewport rows currently show a calm `IdlePrompt` or `ErrorPrompt`.
+    const fn is_viewport_calm_prompt(&self) -> bool {
+        matches!(
+            self.viewport_activity,
+            ViewportActivity::IdlePrompt | ViewportActivity::ErrorPrompt
+        )
+    }
+
+    /// Returns `true` when `now_ms` falls inside the short post-Enter grace window for calm prompt viewports.
+    fn in_idle_enter_grace(&self, now_ms: u64) -> bool {
+        self.idle_enter_grace_until_ms
+            .is_some_and(|grace_until| now_ms < grace_until)
+    }
+
+    /// Transitions a calm `Running` Session at `IdlePrompt` to `Stopped` once `IDLE_PROMPT_SETTLE_MS` and post-Enter grace elapse (`RULE-027`).
+    fn maybe_settle_idle_prompt(&mut self, now_ms: u64) {
+        if self.exited
+            || self.is_layer1_status_owned()
+            || self.has_active_work_signal()
+            || self.status != SessionStatus::Running
+            || self.viewport_activity != ViewportActivity::IdlePrompt
+            || self.in_idle_enter_grace(now_ms)
+        {
+            return;
+        }
+        let Some(since_ms) = self.idle_prompt_since_ms else {
+            return;
+        };
+        if now_ms.saturating_sub(since_ms) < IDLE_PROMPT_SETTLE_MS {
+            return;
+        }
+        self.finish_cleanly();
+    }
+
+    /// Applies `SessionStatus::Error` sourced from a visible `ViewportActivity::ErrorPrompt` banner (`RULE-027`).
+    fn apply_viewport_error_prompt(&mut self) {
+        self.had_work = false;
+        self.settled_from_silence = false;
+        self.awaiting_post_enter_burst = false;
+        self.idle_prompt_since_ms = None;
+        self.idle_enter_grace_until_ms = None;
+        self.error_from_viewport = true;
+        self.status = SessionStatus::Error;
+    }
+
     /// Clears stale attention/progress flags when active work resumes, optionally releasing non-running OSC 7501 ownership.
     fn clear_attention_for_work(&mut self, clear_osc7501_if_not_running: bool) {
-        self.unread_completion = false;
-        self.attention_from_silence = false;
+        self.settled_from_silence = false;
         self.progress_active = false;
         self.explicitly_blocked = false;
         self.pending_completion_on_subagents_idle = false;
-        if self.is_viewport_interactive_prompt() {
+        self.error_from_viewport = false;
+        if matches!(
+            self.viewport_activity,
+            ViewportActivity::InteractivePrompt
+                | ViewportActivity::ErrorPrompt
+                | ViewportActivity::IdlePrompt
+        ) {
             self.viewport_activity = ViewportActivity::Unknown;
         }
         if clear_osc7501_if_not_running
@@ -1350,14 +1557,16 @@ impl SessionStateDetector {
 
     /// Applies an authoritative OSC 7501 program-status update to detector state.
     fn apply_program_status(&mut self, event: &ProgramStatusEvent, now_ms: u64) {
+        self.idle_prompt_since_ms = None;
+        self.idle_enter_grace_until_ms = None;
+        self.error_from_viewport = false;
+        self.settled_from_silence = false;
         match event.state {
             ProgramStatusState::Working => {
                 self.osc7501_active = true;
                 self.explicitly_blocked = false;
                 self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = false;
-                self.unread_completion = false;
-                self.attention_from_silence = false;
                 self.had_work = true;
                 self.last_output_ms = Some(now_ms);
                 self.suppress_redraw_output_until_ms = None;
@@ -1368,18 +1577,14 @@ impl SessionStateDetector {
                 self.explicitly_blocked = true;
                 self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = false;
-                self.unread_completion = false;
-                self.attention_from_silence = false;
                 self.had_work = true;
                 self.status = SessionStatus::NeedsAttention;
             }
-            ProgramStatusState::Done => {
+            ProgramStatusState::Done | ProgramStatusState::Idle => {
                 self.osc7501_active = true;
                 self.explicitly_blocked = false;
-                self.attention_from_silence = false;
                 if self.active_subagents {
                     self.pending_completion_on_subagents_idle = true;
-                    self.unread_completion = false;
                     self.had_work = true;
                     self.status = SessionStatus::Running;
                 } else {
@@ -1387,36 +1592,10 @@ impl SessionStateDetector {
                     self.finish_cleanly();
                 }
             }
-            ProgramStatusState::Idle => {
-                self.osc7501_active = true;
-                self.explicitly_blocked = false;
-                self.attention_from_silence = false;
-                if self.active_subagents {
-                    self.pending_completion_on_subagents_idle = true;
-                    self.unread_completion = false;
-                    self.had_work = true;
-                    self.status = SessionStatus::Running;
-                } else {
-                    self.pending_completion_on_subagents_idle = false;
-                    if !self.is_focused
-                        && (self.status == SessionStatus::Running || self.unread_completion)
-                    {
-                        self.unread_completion = true;
-                        self.had_work = false;
-                        self.status = SessionStatus::NeedsAttention;
-                    } else {
-                        self.unread_completion = false;
-                        self.had_work = false;
-                        self.status = SessionStatus::Stopped;
-                    }
-                }
-            }
             ProgramStatusState::Error => {
                 self.osc7501_active = true;
                 self.explicitly_blocked = false;
                 self.pending_completion_on_subagents_idle = false;
-                self.unread_completion = false;
-                self.attention_from_silence = false;
                 self.status = SessionStatus::Error;
             }
             ProgramStatusState::Clear => {
@@ -1425,8 +1604,6 @@ impl SessionStateDetector {
                 self.active_subagents = false;
                 self.viewport_activity = ViewportActivity::Unknown;
                 self.pending_completion_on_subagents_idle = false;
-                self.unread_completion = false;
-                self.attention_from_silence = false;
                 if matches!(
                     self.status,
                     SessionStatus::NeedsAttention | SessionStatus::Error
@@ -1447,14 +1624,16 @@ impl SessionStateDetector {
 
     /// Applies an OSC 9;4 progress-bar transition to detector state.
     fn apply_progress_report(&mut self, state: TerminalProgressState, now_ms: u64) {
+        self.idle_prompt_since_ms = None;
+        self.idle_enter_grace_until_ms = None;
+        self.error_from_viewport = false;
+        self.settled_from_silence = false;
         match state {
             TerminalProgressState::Set | TerminalProgressState::Indeterminate => {
                 self.progress_active = true;
                 self.explicitly_blocked = false;
                 self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = false;
-                self.unread_completion = false;
-                self.attention_from_silence = false;
                 self.had_work = true;
                 self.last_output_ms = Some(now_ms);
                 self.suppress_redraw_output_until_ms = None;
@@ -1465,8 +1644,6 @@ impl SessionStateDetector {
                 self.explicitly_blocked = true;
                 self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = false;
-                self.unread_completion = false;
-                self.attention_from_silence = false;
                 self.had_work = true;
                 self.status = SessionStatus::NeedsAttention;
             }
@@ -1474,16 +1651,12 @@ impl SessionStateDetector {
                 self.progress_active = true;
                 self.explicitly_blocked = false;
                 self.pending_completion_on_subagents_idle = false;
-                self.unread_completion = false;
-                self.attention_from_silence = false;
                 self.status = SessionStatus::Error;
             }
             TerminalProgressState::Remove => {
                 self.progress_active = false;
                 self.explicitly_blocked = false;
-                self.attention_from_silence = false;
                 if self.active_subagents {
-                    self.unread_completion = false;
                     self.had_work = true;
                     self.status = SessionStatus::Running;
                 } else {
@@ -1512,9 +1685,11 @@ impl SessionStateDetector {
                 self.viewport_activity = ViewportActivity::Unknown;
                 self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = false;
-                self.unread_completion = false;
-                self.attention_from_silence = false;
+                self.settled_from_silence = false;
                 self.had_work = true;
+                self.error_from_viewport = false;
+                self.idle_prompt_since_ms = None;
+                self.idle_enter_grace_until_ms = None;
                 self.last_output_ms = Some(now_ms);
                 self.suppress_redraw_output_until_ms = None;
                 self.status = SessionStatus::Running;
@@ -1528,9 +1703,11 @@ impl SessionStateDetector {
                 self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = true;
                 self.enter_grace_until_ms = None;
-                self.attention_from_silence = false;
+                self.idle_enter_grace_until_ms = None;
+                self.idle_prompt_since_ms = None;
+                self.error_from_viewport = false;
+                self.settled_from_silence = false;
                 if exit_code.is_some_and(|code| code != 0) {
-                    self.unread_completion = false;
                     self.had_work = false;
                     self.status = SessionStatus::Error;
                 } else {
@@ -1543,20 +1720,15 @@ impl SessionStateDetector {
         }
     }
 
-    /// Transitions completed active work to `NeedsAttention` when unfocused, or `Stopped` when focused.
+    /// Settles completed or calm work cleanly to `Stopped` (`idle`), reserving `NeedsAttention` for explicit interactive prompts or alerts.
     fn finish_cleanly(&mut self) {
-        let had_active_work =
-            self.status == SessionStatus::Running || self.had_work || self.unread_completion;
         self.had_work = false;
+        self.settled_from_silence = false;
+        self.error_from_viewport = false;
+        self.idle_prompt_since_ms = None;
+        self.idle_enter_grace_until_ms = None;
         self.awaiting_post_enter_burst = false;
-        self.attention_from_silence = false;
-        if !self.is_focused && had_active_work {
-            self.unread_completion = true;
-            self.status = SessionStatus::NeedsAttention;
-        } else {
-            self.unread_completion = false;
-            self.status = SessionStatus::Stopped;
-        }
+        self.status = SessionStatus::Stopped;
     }
 }
 
@@ -1619,6 +1791,118 @@ fn line_is_direct_question(trimmed: &str) -> bool {
     trimmed.ends_with('?')
         && !trimmed.contains('│')
         && trimmed.chars().any(char::is_alphabetic)
+}
+
+/// Strips vertical box borders and leading `⎿` continuation glyphs from a candidate TUI error line (`RULE-027`).
+fn strip_error_line_decorations(trimmed: &str) -> &str {
+    trimmed
+        .trim_matches(['│', '┃'])
+        .trim()
+        .trim_start_matches('⎿')
+        .trim()
+}
+
+/// Returns `true` when `trimmed` starts with a fresh non-error assistant turn bullet or completion glyph.
+fn line_starts_non_error_turn(trimmed: &str) -> bool {
+    trimmed
+        .chars()
+        .next()
+        .is_some_and(|ch| NON_ERROR_TURN_PREFIX_GLYPHS.contains(&ch))
+}
+
+/// Returns `true` when `raw_line` / `trimmed` is an indented or labelled continuation inside a TUI error block.
+fn is_error_block_continuation_line(raw_line: &str, trimmed: &str) -> bool {
+    if trimmed.starts_with('⎿') {
+        return true;
+    }
+    let cleaned = strip_error_line_decorations(trimmed);
+    let lower = cleaned.to_ascii_lowercase();
+    if ERROR_BLOCK_CONTINUATION_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    (raw_line.starts_with(' ') || raw_line.starts_with('\t'))
+        && !cleaned.starts_with("- ")
+        && !cleaned.starts_with("* ")
+}
+
+/// Returns `true` when `trimmed` matches an explicit TUI error banner line without false-positiving on normal prose.
+fn line_is_explicit_tui_error(trimmed: &str) -> bool {
+    let cleaned = strip_error_line_decorations(trimmed);
+    if cleaned.is_empty() {
+        return false;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+
+    if let Some(after_warn) = lower.strip_prefix('⚠') {
+        let rest = after_warn.trim_start_matches('\u{fe0f}').trim_start();
+        return !rest.contains("0 error")
+            && WARNING_BANNER_ERROR_KEYWORDS
+                .iter()
+                .any(|keyword| rest.contains(keyword));
+    }
+
+    if let Some(first_ch) = cleaned.chars().next()
+        && CROSS_ERROR_GLYPHS.contains(&first_ch)
+    {
+        let rest = lower
+            .trim_start_matches(|ch: char| CROSS_ERROR_GLYPHS.contains(&ch) || ch == '\u{fe0f}')
+            .trim_start();
+        return rest == "error"
+            || CROSS_BANNER_ERROR_PREFIXES
+                .iter()
+                .any(|prefix| rest.starts_with(prefix))
+            || CROSS_BANNER_ERROR_CONTAINS
+                .iter()
+                .any(|needle| rest.contains(needle));
+    }
+
+    EXPLICIT_ERROR_LINE_EXACT.contains(&lower.as_str())
+        || EXPLICIT_ERROR_LINE_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        || lower.contains(": command failed: exit status")
+}
+
+/// Returns `true` when the block immediately above a bare TUI input prompt is an explicit TUI error banner.
+fn has_error_block_above_prompt(lines_above: &[String]) -> bool {
+    let mut scanned_content_lines = 0usize;
+    let mut all_seen_are_continuations = true;
+
+    for raw_line in lines_above.iter().rev() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if scanned_content_lines > 0 && !all_seen_are_continuations {
+                break;
+            }
+            continue;
+        }
+        if is_divider_or_border_line(trimmed) {
+            if scanned_content_lines > 0 {
+                break;
+            }
+            continue;
+        }
+
+        if line_is_explicit_tui_error(trimmed) {
+            return true;
+        }
+        if line_starts_non_error_turn(trimmed) {
+            break;
+        }
+
+        scanned_content_lines += 1;
+        if !is_error_block_continuation_line(raw_line, trimmed) {
+            all_seen_are_continuations = false;
+        }
+        if scanned_content_lines >= MAX_ERROR_BLOCK_SCAN_LINES {
+            break;
+        }
+    }
+
+    false
 }
 
 /// Returns `true` when any status segment in `trimmed` begins with a Unicode braille spinner frame.

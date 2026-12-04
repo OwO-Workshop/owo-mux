@@ -1279,7 +1279,7 @@ where
         }
     }
 
-    /// Returns `true` when `session_id` still needs a Layer 2 footer scan for telemetry, Signal 3 agent hints, or 3-way viewport activity classification (`RULE-027`).
+    /// Returns `true` when `session_id` still needs a Layer 2 footer scan for telemetry, Signal 3 agent hints, or 4-way viewport activity classification (`RULE-027`).
     fn needs_footer_scan(&self, session_id: SessionId) -> bool {
         let osc_complete = self.osc_telemetry.get(&session_id).is_some_and(|osc| {
             osc.context_used_percent.is_some() && osc.active_subagents.is_some()
@@ -2338,7 +2338,7 @@ where
         self.extra_telemetry_keywords = filtered;
     }
 
-    /// Scans the bottom visible rows of a dirty non-idle Session for Layer 2 footer telemetry, 3-way viewport activity classification, and Signal 3 agent hints.
+    /// Scans the bottom visible rows of a dirty non-idle Session for Layer 2 footer telemetry, 4-way viewport activity classification, and Signal 3 agent hints.
     fn poll_session_footer_telemetry(
         &mut self,
         session_id: SessionId,
