@@ -1,3 +1,4 @@
+mod addons;
 mod ambient_sliver;
 mod artifact_webview;
 mod buddies_sliver;
@@ -8,17 +9,23 @@ mod status_bar;
 mod system_monitor;
 mod tickets;
 mod toast_overlay;
+mod transcripts;
 
 use gpui::{
     AnyView, App, Context, CursorStyle, FontWeight, MouseButton, Render, SharedString, Window, div,
     prelude::*, px, rgb,
 };
 use owo_mux_core::{
-    CockpitController, ContextUsageLevel, RightDrawerTab, SessionStatus, ThemeColors,
+    CockpitController, ContextUsageLevel, RightDrawerTab, RightDrawerVisibility, SessionStatus,
+    ThemeColors, show_addons_plus_button, visible_right_drawer_tabs,
 };
 
 use crate::cockpit_shell::CockpitShell;
 use crate::theme;
+
+pub(crate) use addons::{
+    AddonsPanelState, render_addon_install_sheet_overlay, render_addons_popover_overlay,
+};
 
 pub(crate) use ambient_sliver::{
     AmbientSliverHost, build_ambient_frame_image, render_ambient_sliver,
@@ -57,6 +64,7 @@ pub(crate) use toast_overlay::{
     MacOsBellPlayer, detect_completed_tickets, error_should_offer_configure_hosts,
     render_toast_overlay,
 };
+pub(crate) use transcripts::{TranscriptsPanelState, render_transcripts_tab_content};
 
 /// Diameter in logical pixels of the status indicator dot on right-drawer tab buttons (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
 const DRAWER_TAB_INDICATOR_DOT_PX: f32 = 6.0;
@@ -144,8 +152,12 @@ pub(crate) const fn context_usage_color(level: ContextUsageLevel, colors: ThemeC
 
 /// Bundled state passed into `render_right_drawer` for the unified collapsible right-hand drawer.
 pub(crate) struct RightDrawerProps<'a> {
-    /// Currently visible right-drawer tab (`Tickets` or `Artifact`).
+    /// Currently visible right-drawer tab (`Tickets`, `Artifact`, or opt-in `Transcripts`).
     pub(crate) active_tab: RightDrawerTab,
+    /// Tab visibility and quiet `+` add-ons slot policy.
+    pub(crate) visibility: RightDrawerVisibility,
+    /// True while the quiet `+` Add-ons popover is currently open.
+    pub(crate) addons_popover_open: bool,
     /// Clamped logical drawer width sized for `active_tab`.
     pub(crate) width_px: f32,
     /// Whether the user is actively dragging the left-edge resize divider.
@@ -156,6 +168,8 @@ pub(crate) struct RightDrawerProps<'a> {
     pub(crate) now_ms: u64,
     /// Active-Session discovered HTML artifacts and inline loading/error banners for the Artifacts tab.
     pub(crate) artifact_list: ArtifactListProps<'a>,
+    /// Cached opt-in `OwO Speak` read-only transcripts state.
+    pub(crate) transcripts: &'a TranscriptsPanelState,
 }
 
 /// Bundled counts and loading flags rendered inside the slim 32 px collapsed Right Drawer sliver.
@@ -165,10 +179,16 @@ pub(crate) struct RightDrawerSliverProps {
     pub(crate) tickets_count: usize,
     /// Number of discovered HTML/renderable artifacts for the active Session.
     pub(crate) artifacts_count: usize,
+    /// Number of loaded `OwO Speak` transcripts when the opt-in Transcripts tab is enabled.
+    pub(crate) transcripts_count: usize,
+    /// True when the opt-in `OwO Speak` `Transcripts` tab is enabled.
+    pub(crate) speak_transcripts_enabled: bool,
     /// `true` while GitHub Tickets sync is currently running.
     pub(crate) tickets_syncing: bool,
     /// `true` while a remote artifact preview fetch is in flight.
     pub(crate) artifacts_loading: bool,
+    /// `true` while an `OwO Speak` `control.sock` query is in flight.
+    pub(crate) transcripts_loading: bool,
 }
 
 /// Formats a compact sliver count badge (`None` for `0`, `"1".."99"`, or `"99+"` above `SLIVER_MAX_EXACT_COUNT`) (`RULE-024`, `RULE-027`).
@@ -185,13 +205,15 @@ pub(crate) fn format_sliver_badge_count(count: usize) -> Option<String> {
 /// Formats the hover tooltip for one vertical tab launcher button inside the collapsed Right Drawer sliver (`RULE-027`).
 pub(crate) fn format_sliver_tab_tooltip(tab: RightDrawerTab, count: usize) -> String {
     let shortcut = match tab {
-        RightDrawerTab::Tickets => "⌘⇧T",
-        RightDrawerTab::Artifact => "⌘⇧A",
+        RightDrawerTab::Tickets => Some("⌘⇧T"),
+        RightDrawerTab::Artifact => Some("⌘⇧A"),
+        RightDrawerTab::Transcripts => None,
     };
-    if count > 0 {
-        format!("Open {} · {count} ({shortcut})", tab.label())
-    } else {
-        format!("Open {} ({shortcut})", tab.label())
+    match (count > 0, shortcut) {
+        (true, Some(keys)) => format!("Open {} · {count} ({keys})", tab.label()),
+        (false, Some(keys)) => format!("Open {} ({keys})", tab.label()),
+        (true, None) => format!("Open {} · {count}", tab.label()),
+        (false, None) => format!("Open {}", tab.label()),
     }
 }
 
@@ -202,6 +224,8 @@ pub(crate) const fn drawer_tab_tooltip(tab: RightDrawerTab, selected: bool) -> &
         (RightDrawerTab::Tickets, false) => "Switch to Tickets",
         (RightDrawerTab::Artifact, true) => "Artifacts — click to collapse",
         (RightDrawerTab::Artifact, false) => "Switch to Artifacts",
+        (RightDrawerTab::Transcripts, true) => "Transcripts — click to collapse",
+        (RightDrawerTab::Transcripts, false) => "Switch to OwO Speak Transcripts",
     }
 }
 
@@ -226,7 +250,10 @@ pub(crate) fn render_right_drawer_sliver(
                 .border_color(rgb(colors.border_accent))
                 .bg(rgb(colors.bg_surface_hover))
         })
-        .tooltip(simple_tooltip_builder("Click to expand Right Panel", colors))
+        .tooltip(simple_tooltip_builder(
+            "Click to expand Right Panel",
+            colors,
+        ))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|shell, _, window, cx| {
@@ -312,7 +339,18 @@ pub(crate) fn render_right_drawer_sliver(
                     props.artifacts_loading.then_some(colors.border_accent),
                     colors,
                     cx,
-                )),
+                ))
+                .when(props.speak_transcripts_enabled, |el| {
+                    el.child(render_sliver_tab_button(
+                        "right-drawer-sliver-transcripts",
+                        RightDrawerTab::Transcripts,
+                        "◎",
+                        props.transcripts_count,
+                        props.transcripts_loading.then_some(colors.border_accent),
+                        colors,
+                        cx,
+                    ))
+                }),
         );
 
     div()
@@ -397,10 +435,12 @@ pub(crate) fn render_right_drawer(
 ) -> impl IntoElement {
     let tickets_count = props.tickets.cached_grouped.total_count();
     let active_discovered_count = props.artifact_list.items.len();
+    let transcripts_count = props.transcripts.transcripts.len();
     let tickets_syncing = props.tickets.is_syncing();
     let artifacts_loading = props.artifact_list.loading_status.is_some();
-    let tickets_active = props.active_tab == RightDrawerTab::Tickets;
-    let artifacts_active = props.active_tab == RightDrawerTab::Artifact;
+    let transcripts_loading = props.transcripts.loading;
+    let visible_tabs = visible_right_drawer_tabs(props.visibility);
+    let show_plus = show_addons_plus_button(props.visibility);
 
     let body = match props.active_tab {
         RightDrawerTab::Tickets => {
@@ -410,7 +450,94 @@ pub(crate) fn render_right_drawer(
         RightDrawerTab::Artifact => {
             render_artifact_tab_content(props.artifact_list, colors, cx).into_any_element()
         }
+        RightDrawerTab::Transcripts => {
+            render_transcripts_tab_content(props.transcripts, colors, cx).into_any_element()
+        }
     };
+
+    let mut tab_strip = div()
+        .flex()
+        .items_center()
+        .p_0p5()
+        .gap_0p5()
+        .rounded_md()
+        .bg(rgb(colors.bg_window))
+        .border_1()
+        .border_color(rgb(colors.border_subtle));
+
+    for &tab in visible_tabs {
+        let selected = props.active_tab == tab;
+        let (id, count_badge, indicator_dot) = match tab {
+            RightDrawerTab::Tickets => (
+                "right-drawer-tab-tickets",
+                Some(tickets_count),
+                tickets_syncing.then_some(colors.border_accent),
+            ),
+            RightDrawerTab::Artifact => (
+                "right-drawer-tab-artifacts",
+                (active_discovered_count > 0).then_some(active_discovered_count),
+                artifacts_loading.then_some(colors.border_accent),
+            ),
+            RightDrawerTab::Transcripts => (
+                "right-drawer-tab-transcripts",
+                (transcripts_count > 0).then_some(transcripts_count),
+                transcripts_loading.then_some(colors.border_accent),
+            ),
+        };
+        tab_strip = tab_strip.child(render_drawer_tab_button(
+            id,
+            tab,
+            selected,
+            count_badge,
+            indicator_dot,
+            colors,
+            cx,
+        ));
+    }
+
+    if show_plus {
+        let plus_active = props.addons_popover_open;
+        tab_strip = tab_strip.child(
+            div()
+                .id("right-drawer-addons-plus")
+                .px_1p5()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if plus_active {
+                    rgb(colors.bg_surface_active)
+                } else {
+                    rgb(colors.bg_window)
+                })
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .text_color(rgb(colors.text_primary))
+                })
+                .tooltip(simple_tooltip_builder(
+                    "OwO Add-ons & Sibling Feeds",
+                    colors,
+                ))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if plus_active {
+                    rgb(colors.text_primary)
+                } else {
+                    rgb(colors.text_muted)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, _window, cx| {
+                        cx.stop_propagation();
+                        shell.toggle_addons_popover(cx);
+                    }),
+                )
+                .child("+"),
+        );
+    }
 
     let resize_handle = div()
         .id("right-drawer-resize-handle")
@@ -473,36 +600,7 @@ pub(crate) fn render_right_drawer(
                         .gap_2()
                         .border_b_1()
                         .border_color(rgb(colors.border_subtle))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .p_0p5()
-                                .gap_0p5()
-                                .rounded_md()
-                                .bg(rgb(colors.bg_window))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
-                                .child(render_drawer_tab_button(
-                                    "right-drawer-tab-tickets",
-                                    RightDrawerTab::Tickets,
-                                    tickets_active,
-                                    Some(tickets_count),
-                                    tickets_syncing.then_some(colors.border_accent),
-                                    colors,
-                                    cx,
-                                ))
-                                .child(render_drawer_tab_button(
-                                    "right-drawer-tab-artifacts",
-                                    RightDrawerTab::Artifact,
-                                    artifacts_active,
-                                    (active_discovered_count > 0)
-                                        .then_some(active_discovered_count),
-                                    artifacts_loading.then_some(colors.border_accent),
-                                    colors,
-                                    cx,
-                                )),
-                        )
+                        .child(tab_strip)
                         .child(
                             div()
                                 .id("right-drawer-collapse-edge-button")

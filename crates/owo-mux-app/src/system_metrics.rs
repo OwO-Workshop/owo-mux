@@ -11,9 +11,10 @@ use owo_mux_core::{
     SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS, SystemMetricsSnapshot, UsageCacheState,
     build_remote_metrics_collection_script_with_agy, build_remote_usage_cache_script_with_options,
     build_ssh_multiplexed_command_args, compute_cpu_metrics, current_epoch_ms,
-    load_agy_session_context_from_home, load_usage_cache_from_home, parse_agy_usage_json,
-    parse_collected_metrics_output_with_agy, parse_collected_usage_and_context_output,
-    parse_df_storage, parse_ps_memory_by_process, parse_top_cpu_usage,
+    expand_tilde_path_with_home, load_agy_session_context_from_home, load_usage_cache_from_env,
+    parse_agy_usage_json, parse_collected_metrics_output_with_agy,
+    parse_collected_usage_and_context_output, parse_df_storage, parse_ps_memory_by_process,
+    parse_top_cpu_usage, resolve_owo_home_from_env, usage_cache_candidate_paths_with_env,
 };
 
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
@@ -60,10 +61,19 @@ pub fn collect_metrics_for_host(
     target: &MetricsHostTarget,
     previous_cpu_ticks: Option<&CpuTicksSample>,
 ) -> Result<SystemMetricsSnapshot, CoreError> {
+    collect_metrics_for_host_with_override(target, previous_cpu_ticks, None)
+}
+
+/// Variant of `collect_metrics_for_host` honoring an optional `[bridges] usage_tsv_path` override.
+pub fn collect_metrics_for_host_with_override(
+    target: &MetricsHostTarget,
+    previous_cpu_ticks: Option<&CpuTicksSample>,
+    explicit_usage_override: Option<&str>,
+) -> Result<SystemMetricsSnapshot, CoreError> {
     let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
     match target {
         MetricsHostTarget::Local { host_id } => {
-            collect_local_metrics(host_id.clone(), previous_cpu_ticks)
+            collect_local_metrics(host_id.clone(), previous_cpu_ticks, explicit_usage_override)
         }
         MetricsHostTarget::RemoteSsh {
             host_id,
@@ -211,14 +221,57 @@ fn resolve_local_agy_binary() -> Option<PathBuf> {
     resolve_agy_binary_from(path_env.as_deref(), home.as_deref())
 }
 
-/// Reads and parses the local `$HOME` agent usage cache via `load_usage_cache_from_home` (`RULE-027`).
-fn read_local_usage_cache() -> UsageCacheState {
-    std::env::var("HOME")
-        .ok()
-        .filter(|home| !home.trim().is_empty())
-        .map_or(UsageCacheState::Missing, |home| {
-            load_usage_cache_from_home(Path::new(&home))
-        })
+/// Resolves an optional `[bridges] usage_tsv_path` override, expanding `${OWO_HOME}`, `$OWO_HOME`, and `~/` (`RULE-027`).
+fn resolve_explicit_usage_path(
+    explicit_override: Option<&str>,
+    owo_home_env: Option<&str>,
+    home_dir: &Path,
+) -> Option<PathBuf> {
+    let raw = explicit_override.map(str::trim).filter(|s| !s.is_empty())?;
+    let owo_home = resolve_owo_home_from_env(owo_home_env, home_dir);
+    let expanded_var = if let Some(rest) = raw.strip_prefix("${OWO_HOME}") {
+        format!("{}{rest}", owo_home.display())
+    } else if let Some(rest) = raw
+        .strip_prefix("$OWO_HOME")
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+    {
+        format!("{}{rest}", owo_home.display())
+    } else {
+        raw.to_string()
+    };
+    expand_tilde_path_with_home(&expanded_var, Some(home_dir)).ok()
+}
+
+/// Resolves `(owo_home_env, home_path, explicit_usage_path)` from the current process environment (`RULE-027`).
+fn resolve_local_usage_env(
+    explicit_override: Option<&str>,
+) -> Option<(Option<String>, PathBuf, Option<PathBuf>)> {
+    let home = std::env::var("HOME").ok()?;
+    if home.trim().is_empty() {
+        return None;
+    }
+    let home_path = PathBuf::from(home);
+    let owo_home = std::env::var("OWO_HOME").ok();
+    let explicit = resolve_explicit_usage_path(explicit_override, owo_home.as_deref(), &home_path);
+    Some((owo_home, home_path, explicit))
+}
+
+/// Fast passive check returning `true` only when at least one local `$OWO_HOME/cache/usage.txt` candidate exists on disk.
+pub(crate) fn local_usage_cache_file_present(explicit_override: Option<&str>) -> bool {
+    let Some((owo_home, home_path, explicit)) = resolve_local_usage_env(explicit_override) else {
+        return false;
+    };
+    usage_cache_candidate_paths_with_env(owo_home.as_deref(), &home_path, explicit.as_deref())
+        .iter()
+        .any(|path| std::fs::symlink_metadata(path).is_ok())
+}
+
+/// Reads and parses the local `$OWO_HOME` agent usage cache via `load_usage_cache_from_env` (`RULE-027`).
+fn read_local_usage_cache(explicit_override: Option<&str>) -> UsageCacheState {
+    let Some((owo_home, home_path, explicit)) = resolve_local_usage_env(explicit_override) else {
+        return UsageCacheState::Missing;
+    };
+    load_usage_cache_from_env(owo_home.as_deref(), &home_path, explicit.as_deref())
 }
 
 /// Resolves local Host usage: uses fresh `usage.txt` first, falling back to throttled `agy usage --json` (`RULE-027`).
@@ -322,19 +375,32 @@ fn run_remote_ssh_script(
 /// Collects the agent usage state (with throttled `agy usage --json` fallback), Host wall-clock epoch,
 /// and optional direct `agy` per-session transcript context for `active_cwd` on Apple Silicon E-cores (`ThreadQosClass::Utility`).
 ///
-/// Local reads check `$HOME/context/cache/usage.txt` then `$HOME/.claude/statusline/usage.txt` before
-/// falling back to `agy usage --json`. Remote SSH reads piggyback both fallback usage and `agy` transcript
-/// tail extraction onto a single warm multiplexed SSH round trip.
+/// Local reads resolve `$OWO_HOME/cache/usage.txt` -> `~/.owo/cache/usage.txt` -> `~/context/cache/usage.txt`
+/// -> `~/.claude/statusline/usage.txt` before falling back to `agy usage --json`. Remote SSH reads
+/// piggyback both fallback usage and `agy` transcript tail extraction onto a single warm multiplexed SSH round trip.
 pub fn collect_usage_and_agy_context_for_host(
     target: &MetricsHostTarget,
     active_cwd: Option<&str>,
+) -> Result<(UsageCacheState, i64, Option<AgySessionContext>), CoreError> {
+    collect_usage_and_agy_context_for_host_with_override(target, active_cwd, None)
+}
+
+/// Variant of `collect_usage_and_agy_context_for_host` honoring an optional `[bridges] usage_tsv_path` override.
+pub fn collect_usage_and_agy_context_for_host_with_override(
+    target: &MetricsHostTarget,
+    active_cwd: Option<&str>,
+    explicit_override: Option<&str>,
 ) -> Result<(UsageCacheState, i64, Option<AgySessionContext>), CoreError> {
     let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
     let now_epoch_secs = current_epoch_secs();
     match target {
         MetricsHostTarget::Local { host_id } => {
-            let file_usage = read_local_usage_cache();
-            let usage = resolve_local_usage_with_agy_fallback(host_id, file_usage, now_epoch_secs);
+            let file_usage = read_local_usage_cache(explicit_override);
+            let usage = if explicit_override.is_some() {
+                file_usage
+            } else {
+                resolve_local_usage_with_agy_fallback(host_id, file_usage, now_epoch_secs)
+            };
             let agy_context = read_local_agy_session_context(active_cwd);
             Ok((usage, now_epoch_secs, agy_context))
         }
@@ -399,6 +465,7 @@ fn run_local_command(program: &str, args: &[&str]) -> Option<String> {
 fn collect_local_metrics(
     host_id: HostId,
     previous_cpu_ticks: Option<&CpuTicksSample>,
+    explicit_usage_override: Option<&str>,
 ) -> Result<SystemMetricsSnapshot, CoreError> {
     let collected_at_epoch_secs = current_epoch_secs();
     let ticks_first = read_local_cpu_ticks();
@@ -428,9 +495,12 @@ fn collect_local_metrics(
     let df_raw = run_local_command("df", &["-Pk"]).unwrap_or_default();
     let storage = parse_df_storage(&df_raw);
 
-    let file_usage = read_local_usage_cache();
-    let agent_usage =
-        resolve_local_usage_with_agy_fallback(&host_id, file_usage, collected_at_epoch_secs);
+    let file_usage = read_local_usage_cache(explicit_usage_override);
+    let agent_usage = if explicit_usage_override.is_some() {
+        file_usage
+    } else {
+        resolve_local_usage_with_agy_fallback(&host_id, file_usage, collected_at_epoch_secs)
+    };
 
     Ok(SystemMetricsSnapshot {
         host_id,

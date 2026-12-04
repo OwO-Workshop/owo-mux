@@ -318,7 +318,7 @@ fn unix_socket_enforces_0600_mode_cleans_stale_protects_live_rejects_symlinks_an
                 .get("panels")
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(5)
+            Some(6)
         );
     }
 
@@ -2350,7 +2350,7 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
             .get("panels")
             .and_then(JsonValue::as_array)
             .map(<[_]>::len),
-        Some(5)
+        Some(6)
     );
 
     let (ptog_code, ptog_json) =

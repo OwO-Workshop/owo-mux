@@ -23,7 +23,9 @@ use owo_mux_core::{
 use crate::buddy_sprites::BuddySpriteAtlas;
 use crate::cockpit_shell::{CockpitShell, to_key_modifiers};
 use crate::macos_window;
-use crate::panels::{build_ambient_frame_image, resolve_icon_sprite_source, simple_tooltip_builder};
+use crate::panels::{
+    build_ambient_frame_image, resolve_icon_sprite_source, simple_tooltip_builder,
+};
 
 /// Default width in logical pixels of the native macOS Settings window (520 px fits 8 preview sprites and 4 wrapping theme swatches per row cleanly).
 pub const SETTINGS_WINDOW_WIDTH_PX: f32 = 520.0;
@@ -789,6 +791,10 @@ pub struct SettingsSnapshot {
     pub notifications: NotificationSettings,
     /// Persisted Bottom Status Bar visibility and per-segment display toggles.
     pub status_bar: StatusBarSettings,
+    /// When `true`, hides the quiet `+` add-ons button in the right drawer.
+    pub hide_uninstalled_addons: bool,
+    /// Opt-in toggle enabling the read-only `OwO Speak` `Transcripts` right-drawer tab.
+    pub speak_transcripts_tab: bool,
     /// Count of live Sessions currently carrying an explicit Buddy sprite override.
     pub session_override_count: usize,
     /// Ordered list of the local Host and configured remote SSH Hosts for the `HOSTS` section.
@@ -1317,8 +1323,7 @@ impl SettingsWindow {
 
         let mut cards = div().flex().flex_col().gap_2();
         for pack in IconPackId::ALL {
-            let is_active =
-                pack == snapshot.icon_pack && snapshot.active_local_pack_id.is_none();
+            let is_active = pack == snapshot.icon_pack && snapshot.active_local_pack_id.is_none();
             let strip = pack_preview_strip(pack);
             let total_icons = pack.icons().len();
 
@@ -1676,8 +1681,7 @@ impl SettingsWindow {
         let mut swatches = div().w_full().flex().flex_wrap().gap_2();
 
         for preset in ThemePreset::ALL {
-            let is_active =
-                snapshot.custom_palette_id.is_none() && preset == snapshot.theme_preset;
+            let is_active = snapshot.custom_palette_id.is_none() && preset == snapshot.theme_preset;
             let palette = ThemeColors::from_preset(preset);
             swatches = swatches.child(
                 div()
@@ -2499,6 +2503,69 @@ impl SettingsWindow {
                             .child(preview_banner)
                             .child(preset_pills),
                     ),
+            )
+    }
+
+    /// Renders the `ADD-ONS & BRIDGES` section exposing purist `+` hiding and opt-in `OwO Speak` Transcripts toggle.
+    fn render_addons_and_bridges_section(
+        &self,
+        snapshot: &SettingsSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = snapshot.theme_colors;
+        let hide_addons = snapshot.hide_uninstalled_addons;
+        let speak_enabled = snapshot.speak_transcripts_tab;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.text_muted))
+                    .child("ADD-ONS & BRIDGES"),
+            )
+            .child(
+                div()
+                    .rounded_lg()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .child(render_notification_toggle_row(
+                        "settings-hide-uninstalled-addons",
+                        "Hide Uninstalled Add-ons (+)",
+                        "Hide the quiet '+' add-ons slot in the right drawer completely",
+                        hide_addons,
+                        colors,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.set_hide_uninstalled_addons(!hide_addons, cx);
+                                });
+                            }
+                        }),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(render_notification_toggle_row(
+                        "settings-speak-transcripts-tab",
+                        "OwO Speak Transcripts Tab (Opt-In)",
+                        "Fail-closed OFF by default · Read-only 0600 AF_UNIX control.sock IPC only",
+                        speak_enabled,
+                        colors,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.set_speak_transcripts_tab(!speak_enabled, None, cx);
+                                });
+                            }
+                        }),
+                    )),
             )
     }
 
@@ -4083,6 +4150,7 @@ impl Render for SettingsWindow {
                     .child(self.render_theme_section(&snapshot, cx))
                     .child(self.render_interface_section(&snapshot, cx))
                     .child(self.render_status_bar_section(&snapshot, cx))
+                    .child(self.render_addons_and_bridges_section(&snapshot, cx))
                     .child(self.render_notifications_section(&snapshot, cx))
                     .child(self.render_ambient_bar_section(
                         &snapshot,

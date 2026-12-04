@@ -264,6 +264,10 @@ pub struct AppSettings {
     pub status_bar: StatusBarSettings,
     /// When `true`, hidden local Buddy sprite packs under `assets/packs/` are unlocked and visible in pickers and Settings.
     pub easter_egg_packs_unlocked: bool,
+    /// When `true`, hides the quiet `+` add-ons button in the right drawer for purists (`false` by default).
+    pub hide_uninstalled_addons: bool,
+    /// Opt-in flag enabling the read-only `OwO Speak` `Transcripts` right-drawer tab (fail-closed `false` by default).
+    pub speak_transcripts_tab: bool,
 }
 
 impl Default for AppSettings {
@@ -281,6 +285,8 @@ impl Default for AppSettings {
             notifications: NotificationSettings::default(),
             status_bar: StatusBarSettings::default(),
             easter_egg_packs_unlocked: false,
+            hide_uninstalled_addons: false,
+            speak_transcripts_tab: false,
         }
     }
 }
@@ -391,6 +397,14 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
     root.insert(
         "easter_egg_packs_unlocked".into(),
         JsonValue::Bool(settings.easter_egg_packs_unlocked),
+    );
+    root.insert(
+        "hide_uninstalled_addons".into(),
+        JsonValue::Bool(settings.hide_uninstalled_addons),
+    );
+    root.insert(
+        "speak_transcripts_tab".into(),
+        JsonValue::Bool(settings.speak_transcripts_tab),
     );
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
@@ -766,6 +780,16 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         "easter_egg_packs_unlocked",
         defaults.easter_egg_packs_unlocked,
     )?;
+    let hide_uninstalled_addons = parse_optional_bool_field(
+        root,
+        "hide_uninstalled_addons",
+        defaults.hide_uninstalled_addons,
+    )?;
+    let speak_transcripts_tab = parse_optional_bool_field(
+        root,
+        "speak_transcripts_tab",
+        defaults.speak_transcripts_tab,
+    )?;
 
     Ok(AppSettings {
         icon_pack,
@@ -780,6 +804,8 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         notifications,
         status_bar,
         easter_egg_packs_unlocked,
+        hide_uninstalled_addons,
+        speak_transcripts_tab,
     })
 }
 

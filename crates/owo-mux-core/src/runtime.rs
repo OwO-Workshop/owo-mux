@@ -605,6 +605,11 @@ where
         self.controller.toggle_right_drawer()
     }
 
+    /// Resets `last_right_drawer_tab` back to `Tickets` when it points at a disabled `Transcripts` tab.
+    pub fn reset_last_right_drawer_tab_if_transcripts(&mut self) {
+        self.controller.reset_last_right_drawer_tab_if_transcripts();
+    }
+
     /// Synchronizes open Tickets into controller state while preserving Session bindings.
     pub fn sync_tickets(&mut self, tickets: Vec<Ticket>) {
         self.controller.sync_tickets(tickets);

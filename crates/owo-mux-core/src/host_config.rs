@@ -700,7 +700,7 @@ fn sanitize_ssh_base_dir(candidate: &Path) -> Option<PathBuf> {
 ///
 /// Safety invariants: `geteuid(2)` takes no arguments, cannot fail, and returns `u32` (`uid_t`).
 #[cfg(unix)]
-fn current_euid() -> u32 {
+pub(crate) fn current_euid() -> u32 {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
