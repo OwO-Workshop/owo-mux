@@ -1868,16 +1868,19 @@ impl CockpitShell {
 
     /// Flushes all pending persistence writes synchronously during `on_app_quit` and marks shutdown persistence complete.
     pub(crate) fn persist_sessions_on_quit(&mut self) {
-        if let Some(bridge) = self.terminal_bridge.as_mut() {
-            bridge.shutdown_and_join();
-        }
         if self.persisted_on_shutdown {
             self.persistence_worker.flush_and_join();
+            if let Some(bridge) = self.terminal_bridge.as_mut() {
+                bridge.shutdown_and_join();
+            }
             return;
         }
         self.persist_sessions_now();
         self.persistence_worker.flush_and_join();
         self.persisted_on_shutdown = true;
+        if let Some(bridge) = self.terminal_bridge.as_mut() {
+            bridge.shutdown_and_join();
+        }
     }
 
     /// Serializes and enqueues the current open Sessions (plus still-unadopted remote metadata) to `sessions.json` on the coalescing E-core writer.
@@ -4069,6 +4072,7 @@ impl CockpitShell {
                 self.user_switched_session = true;
                 self.persist_sessions_now();
                 self.sync_active_session_repo(cx);
+                self.sync_terminal_bridge(self.elapsed_ms());
                 self.focus_handle.focus(window);
                 self.reschedule_deadline_timer_if_sooner(cx);
             }
@@ -4156,6 +4160,10 @@ impl CockpitShell {
             self.persist_sessions_now();
             self.sync_active_session_repo(cx);
             self.sync_tickets_to_controller();
+            self.sync_terminal_bridge(self.elapsed_ms());
+            if self.terminal_bridge.is_some() {
+                self.reschedule_deadline_timer_if_sooner(cx);
+            }
         }
         if cleared_confirm {
             self.sync_modal_webview_occlusion();
@@ -4286,6 +4294,10 @@ impl CockpitShell {
             self.persist_sessions_now();
         }
         self.sync_active_session_repo(cx);
+        self.sync_terminal_bridge(self.elapsed_ms());
+        if self.terminal_bridge.is_some() {
+            self.reschedule_deadline_timer_if_sooner(cx);
+        }
         if let Some(window) = window {
             self.focus_handle.focus(window);
         }
@@ -9186,12 +9198,14 @@ impl CockpitShell {
 
     /// Writes a validated terminal keyboard input to the active Session, clearing selection and refreshing timers (`RULE-027`).
     fn send_terminal_key_input(&mut self, input: &TerminalKeyInput, cx: &mut Context<Self>) {
-        self.runtime.set_timestamp_ms(self.elapsed_ms());
+        let now_ms = self.elapsed_ms();
+        self.runtime.set_timestamp_ms(now_ms);
         match self.runtime.send_key_to_active(input) {
             Ok(true) => {
                 let cleared_error = self.last_error.take().is_some();
                 self.snapshot_dirty = true;
                 let cleared_selection = self.terminal_selection.clear();
+                self.sync_terminal_bridge(now_ms);
                 self.reschedule_deadline_timer_if_sooner(cx);
                 cx.stop_propagation();
                 if cleared_error || cleared_selection {
@@ -12725,13 +12739,13 @@ impl Render for CockpitShell {
 
 impl Drop for CockpitShell {
     fn drop(&mut self) {
-        if let Some(bridge) = self.terminal_bridge.as_mut() {
-            bridge.shutdown_and_join();
-        }
         if !self.persisted_on_shutdown {
             self.persist_sessions_now();
         }
         self.persistence_worker.flush_and_join();
+        if let Some(bridge) = self.terminal_bridge.as_mut() {
+            bridge.shutdown_and_join();
+        }
         self.shutdown_sessions();
         self.cleanup_remote_artifact_cache();
     }

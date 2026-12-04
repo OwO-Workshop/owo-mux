@@ -21,7 +21,7 @@ pub mod settings_window;
 mod sidebar_rename;
 pub mod standard_pack;
 pub mod system_metrics;
-pub mod terminal_bridge;
+mod terminal_bridge;
 mod terminal_canvas;
 mod theme;
 pub mod wakeup;
@@ -62,7 +62,6 @@ pub use sidebar_rename::{
     InlineRenameOutcome, InlineSessionRename, InlineSidebarRename, InlineSidebarRenameOutcome,
     MAX_FOLDER_NAME_CHARS, MAX_SESSION_TITLE_CHARS, SidebarRenameTarget,
 };
-pub use terminal_bridge::TerminalBridgeWorker;
 pub use wakeup::{WakeupReceiver, WakeupSignal, wakeup_channel};
 pub use worktree_dispatch::{
     DispatchSpawnCommand, LEGACY_SETUP_HOOK_DEPRECATION_WARNING, PreparedWorktree,

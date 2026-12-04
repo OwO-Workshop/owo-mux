@@ -5,6 +5,7 @@
 //! enumeration calls, zero serial probes, and zero idle wakeups.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -30,26 +31,41 @@ struct WorkerSlot {
 }
 
 /// Coalescing Apple Silicon E-core (`QOS_CLASS_UTILITY`) worker driving a `TerminalBridgePort`.
-pub struct TerminalBridgeWorker {
+pub(crate) struct TerminalBridgeWorker {
     slot: Arc<(Mutex<WorkerSlot>, Condvar)>,
+    shutdown_flag: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl TerminalBridgeWorker {
     /// Starts the E-core hardware bridge worker if `config.enabled` is `true`; returns `None`
     /// immediately with zero thread/IOKit/serial side effects when disabled.
-    pub fn start_if_enabled(config: TerminalBridgeConfig) -> Option<Self> {
+    pub(crate) fn start_if_enabled(config: TerminalBridgeConfig) -> Option<Self> {
         if !config.enabled {
             return None;
         }
-        let port: Box<dyn TerminalBridgePort> = Box::new(MacOsUsbSerialBridge::new(config.clone()));
-        Self::start_with_port(config, port)
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let port: Box<dyn TerminalBridgePort> = Box::new(MacOsUsbSerialBridge::new(
+            config.clone(),
+            Arc::clone(&shutdown_flag),
+        ));
+        Self::start_with_port_and_shutdown(config, port, shutdown_flag)
     }
 
     /// Starts the E-core worker with an injected `TerminalBridgePort` seam (`PROG-038`).
-    pub fn start_with_port(
+    #[cfg(test)]
+    pub(crate) fn start_with_port(
         config: TerminalBridgeConfig,
         port: Box<dyn TerminalBridgePort>,
+    ) -> Option<Self> {
+        Self::start_with_port_and_shutdown(config, port, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Spawns the `QOS_CLASS_UTILITY` worker thread bound to `port` and `shutdown_flag`.
+    fn start_with_port_and_shutdown(
+        config: TerminalBridgeConfig,
+        port: Box<dyn TerminalBridgePort>,
+        shutdown_flag: Arc<AtomicBool>,
     ) -> Option<Self> {
         if !config.enabled {
             return None;
@@ -66,22 +82,37 @@ impl TerminalBridgeWorker {
                 return None;
             }
         };
-        Some(Self { slot, thread })
+        Some(Self {
+            slot,
+            shutdown_flag,
+            thread,
+        })
     }
 
     /// Publishes `update` into the latest-wins slot without blocking the GPUI render thread.
-    pub fn publish(&self, update: TerminalBridgeUpdate) {
+    ///
+    /// Preserves any unsent Foley clip from an overwritten pending update of the same
+    /// `(state, rgb_hex)` so bursty subtitle updates never silently drop edge audio cues.
+    pub(crate) fn publish(&self, mut update: TerminalBridgeUpdate) {
         let (lock, cvar) = &*self.slot;
         let mut guard = lock_slot(lock);
         if guard.shutdown {
             return;
         }
+        if update.foley.is_none()
+            && let Some(prev_pending) = &guard.pending
+            && prev_pending.state == update.state
+            && prev_pending.rgb_hex == update.rgb_hex
+        {
+            update.foley = prev_pending.foley;
+        }
         guard.pending = Some(update);
         cvar.notify_one();
     }
 
-    /// Signals shutdown, wakes any backoff/debounce wait immediately, and joins the worker thread.
-    pub fn shutdown_and_join(&mut self) {
+    /// Signals shutdown, wakes any backoff/debounce/poll wait promptly, and joins the worker thread.
+    pub(crate) fn shutdown_and_join(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
         {
             let (lock, cvar) = &*self.slot;
             let mut guard = lock_slot(lock);
@@ -204,8 +235,7 @@ fn run_worker_loop(
                 break;
             }
 
-            if guard.pending.is_some()
-                && !debounce.is_zero()
+            if !debounce.is_zero()
                 && guard
                     .pending
                     .as_ref()
@@ -255,8 +285,12 @@ fn run_worker_loop(
             }
             Ok(Err(_)) | Err(_) => {
                 let _ = catch_unwind(AssertUnwindSafe(|| port.disconnect()));
-                needs_retry = true;
-                current_backoff = current_backoff.saturating_mul(2).min(max_backoff);
+                if needs_retry {
+                    current_backoff = current_backoff.saturating_mul(2).min(max_backoff);
+                } else {
+                    needs_retry = true;
+                    current_backoff = initial_backoff;
+                }
             }
         }
     }
@@ -269,15 +303,21 @@ struct MacOsUsbSerialBridge {
     config: TerminalBridgeConfig,
     next_seq: u16,
     #[cfg(target_os = "macos")]
+    shutdown: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
     connection: Option<macos_serial::RawSerialConnection>,
 }
 
 impl MacOsUsbSerialBridge {
     /// Creates a new disconnected USB CDC serial bridge (performs zero IOKit/serial calls until enabled send).
-    fn new(config: TerminalBridgeConfig) -> Self {
+    fn new(config: TerminalBridgeConfig, shutdown: Arc<AtomicBool>) -> Self {
+        #[cfg(not(target_os = "macos"))]
+        let _ = shutdown;
         Self {
             config,
             next_seq: 1,
+            #[cfg(target_os = "macos")]
+            shutdown,
             #[cfg(target_os = "macos")]
             connection: None,
         }
@@ -292,6 +332,7 @@ impl TerminalBridgePort for MacOsUsbSerialBridge {
                 self.connection = Some(macos_serial::connect_and_handshake(
                     &self.config,
                     &mut self.next_seq,
+                    &self.shutdown,
                 )?);
             }
             let frames =
@@ -303,7 +344,7 @@ impl TerminalBridgePort for MacOsUsbSerialBridge {
                 ));
             };
             for frame in &frames {
-                if let Err(err) = conn.write_all_bounded(frame) {
+                if let Err(err) = conn.write_all_bounded(frame, &self.shutdown) {
                     self.connection = None;
                     return Err(err);
                 }
@@ -341,6 +382,7 @@ impl TerminalBridgePort for MacOsUsbSerialBridge {
     }
 }
 
+/// macOS IOKit (`IOKit/IOKitLib.h`), CoreFoundation, and POSIX serial (`<termios.h>`, `<sys/ioctl.h>`, `<poll.h>`) FFI adapter.
 #[cfg(target_os = "macos")]
 mod macos_serial {
     use std::ffi::{CString, c_char, c_int, c_short, c_uint, c_ulong, c_void};
@@ -349,19 +391,20 @@ mod macos_serial {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use owo_mux_core::{
         CoreError, OWO_PROTOCOL_FRAME_DELIMITER, OWO_USB_DEFAULT_BAUD_RATE, SerialPortCandidate,
         TerminalBridgeConfig, WireFrameStreamDecoder, encode_hello_frame,
-        select_terminal_serial_ports, validate_hello_response_frame,
+        select_terminal_serial_ports, take_next_sequence, validate_hello_response_frame,
     };
 
     /// `kIOMainPortDefault` (`0`) passed to `IOServiceGetMatchingServices`.
     const IO_MAIN_PORT_DEFAULT: u32 = 0;
     /// `kIOReturnSuccess` (`0`) from `IOKit/IOReturn.h`.
     const IO_RETURN_SUCCESS: i32 = 0;
-    /// `kIORegistryIterateRecursively | kIORegistryIterateParents` (`0x03`) for ancestor USB VID/PID lookup.
+    /// `kIORegistryIterateRecursively | kIORegistryIterateParents` (`0x03`) for ancestor USB VID lookup.
     const IO_REGISTRY_ITERATE_PARENTS_RECURSIVELY: u32 = 0x01 | 0x02;
     /// `kCFStringEncodingUTF8` from `CoreFoundation/CFString.h`.
     const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -372,8 +415,11 @@ mod macos_serial {
     /// Stack buffer capacity for reading macOS `/dev/cu.*` callout path strings from `CFString`.
     const CALLOUT_PATH_BUF_LEN: usize = 256;
 
-    /// POSIX open flags on macOS: non-controlling TTY, non-blocking, close-on-exec.
-    const OPEN_NONBLOCK_NOCTTY_CLOEXEC: c_int = 0x0002_0000 | 0x0000_0004 | 0x0100_0000;
+    /// POSIX open flags on macOS: non-controlling TTY, non-blocking, close-on-exec, atomic symlink refusal (`O_NOFOLLOW`).
+    const OPEN_NONBLOCK_NOCTTY_CLOEXEC_NOFOLLOW: c_int =
+        0x0002_0000 | 0x0000_0004 | 0x0100_0000 | 0x0000_0100;
+    /// Maximum single `poll(2)` slice so app quit cancels in-flight serial I/O within 50 ms.
+    const SERIAL_POLL_SLICE_MS: c_int = 50;
     /// macOS `termios` `c_cflag` bits (`CS8`, `CREAD`, `CLOCAL`, `PARENB`, `CSTOPB`, `CSIZE`, `CRTSCTS`).
     const CS8: c_ulong = 0x0300;
     const CREAD: c_ulong = 0x0800;
@@ -425,7 +471,6 @@ mod macos_serial {
         revents: c_short,
     }
 
-    // SAFETY: Signatures match Apple's macOS SDK headers (`IOKit/IOKitLib.h`, `CoreFoundation`, `<termios.h>`, `<sys/ioctl.h>`, `<poll.h>`).
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
         fn IOServiceMatching(name: *const c_char) -> *mut c_void;
@@ -451,7 +496,6 @@ mod macos_serial {
         ) -> *const c_void;
     }
 
-    // SAFETY: CoreFoundation and POSIX serial FFI signatures match Apple's macOS SDK headers.
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFStringCreateWithBytes(
@@ -605,9 +649,6 @@ mod macos_serial {
             let Some(vid_key) = create_cf_string("idVendor") else {
                 return candidates;
             };
-            let Some(pid_key) = create_cf_string("idProduct") else {
-                return candidates;
-            };
 
             let matching = IOServiceMatching(service_class.as_ptr());
             if matching.is_null() {
@@ -646,18 +687,10 @@ mod macos_serial {
                     ptr::null(),
                     IO_REGISTRY_ITERATE_PARENTS_RECURSIVELY,
                 ));
-                let pid_ref = OwnedNativeHandle::CfRef(IORegistryEntrySearchCFProperty(
-                    raw_service,
-                    plane_name.as_ptr(),
-                    pid_key.as_cf_ptr(),
-                    ptr::null(),
-                    IO_REGISTRY_ITERATE_PARENTS_RECURSIVELY,
-                ));
 
                 candidates.push(SerialPortCandidate {
                     path,
                     vendor_id: cf_ref_to_u16(vid_ref.as_cf_ptr()),
-                    product_id: cf_ref_to_u16(pid_ref.as_cf_ptr()),
                 });
             }
         }
@@ -671,7 +704,7 @@ mod macos_serial {
     }
 
     impl RawSerialConnection {
-        /// Opens `path` after verifying it is a non-symlink character device, configures raw `115200 8N1`, and asserts DTR.
+        /// Opens `path` atomically refusing symlinks (`O_NOFOLLOW`), verifies `fstat` char device, configures raw `115200 8N1`, and asserts DTR.
         fn open(path: &str) -> Result<Self, CoreError> {
             let metadata = std::fs::symlink_metadata(path).map_err(|err| {
                 CoreError::backend("open serial port", format!("stat {path}: {err}"))
@@ -686,21 +719,38 @@ mod macos_serial {
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .custom_flags(OPEN_NONBLOCK_NOCTTY_CLOEXEC)
+                .custom_flags(OPEN_NONBLOCK_NOCTTY_CLOEXEC_NOFOLLOW)
                 .open(path)
                 .map_err(|err| {
                     CoreError::backend("open serial port", format!("open {path}: {err}"))
                 })?;
 
+            let opened_meta = file.metadata().map_err(|err| {
+                CoreError::backend("open serial port", format!("fstat {path}: {err}"))
+            })?;
+            if !opened_meta.file_type().is_char_device() {
+                return Err(CoreError::backend(
+                    "open serial port",
+                    format!("{path} is not a character serial device"),
+                ));
+            }
+
             configure_raw_termios(file.as_raw_fd(), path)?;
             Ok(Self { file })
         }
 
-        /// Writes all `bytes` using bounded `poll(POLLOUT)` waits so USB unplug never stalls the worker.
-        pub(super) fn write_all_bounded(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+        /// Writes all `bytes` using bounded `poll(POLLOUT)` slices so USB unplug or app quit never stalls.
+        pub(super) fn write_all_bounded(
+            &mut self,
+            bytes: &[u8],
+            shutdown: &AtomicBool,
+        ) -> Result<(), CoreError> {
             let deadline = Instant::now() + Duration::from_millis(SERIAL_WRITE_TIMEOUT_MS);
             let mut written = 0;
             while written < bytes.len() {
+                if shutdown.load(Ordering::Acquire) {
+                    return Err(CoreError::backend("serial write", "bridge shutting down"));
+                }
                 let remaining_ms = deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis();
@@ -710,16 +760,18 @@ mod macos_serial {
                         "timed out writing frame to OwO Terminal",
                     ));
                 }
-                let revents = poll_single_fd(
-                    self.file.as_raw_fd(),
-                    POLLOUT,
-                    c_int::try_from(remaining_ms).unwrap_or(c_int::MAX),
-                )?;
+                let slice_ms = c_int::try_from(remaining_ms)
+                    .unwrap_or(c_int::MAX)
+                    .min(SERIAL_POLL_SLICE_MS);
+                let revents = poll_single_fd(self.file.as_raw_fd(), POLLOUT, slice_ms)?;
                 if (revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
                     return Err(CoreError::backend(
                         "serial write",
                         "OwO Terminal serial port disconnected",
                     ));
+                }
+                if (revents & POLLOUT) == 0 {
+                    continue;
                 }
                 match self.file.write(&bytes[written..]) {
                     Ok(0) => {
@@ -739,13 +791,23 @@ mod macos_serial {
             Ok(())
         }
 
-        /// Reads until one valid `hello` ACK matching `expected_seq` arrives or `SERIAL_HELLO_PROBE_TIMEOUT_MS` elapses.
-        fn wait_for_hello_ack(&mut self, expected_seq: u16) -> Result<(), CoreError> {
+        /// Reads until one valid `hello` ACK matching `expected_seq` arrives, shutdown fires, or `SERIAL_HELLO_PROBE_TIMEOUT_MS` elapses.
+        fn wait_for_hello_ack(
+            &mut self,
+            expected_seq: u16,
+            shutdown: &AtomicBool,
+        ) -> Result<(), CoreError> {
             let deadline = Instant::now() + Duration::from_millis(SERIAL_HELLO_PROBE_TIMEOUT_MS);
             let mut decoder = WireFrameStreamDecoder::new();
             let mut rx_buf = [0_u8; SERIAL_RX_BUF_LEN];
 
             loop {
+                if shutdown.load(Ordering::Acquire) {
+                    return Err(CoreError::backend(
+                        "serial handshake",
+                        "bridge shutting down",
+                    ));
+                }
                 let remaining_ms = deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis();
@@ -755,11 +817,10 @@ mod macos_serial {
                         "timed out waiting for OwO Terminal v1 hello ACK",
                     ));
                 }
-                let revents = poll_single_fd(
-                    self.file.as_raw_fd(),
-                    POLLIN,
-                    c_int::try_from(remaining_ms).unwrap_or(c_int::MAX),
-                )?;
+                let slice_ms = c_int::try_from(remaining_ms)
+                    .unwrap_or(c_int::MAX)
+                    .min(SERIAL_POLL_SLICE_MS);
+                let revents = poll_single_fd(self.file.as_raw_fd(), POLLIN, slice_ms)?;
                 if (revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
                     return Err(CoreError::backend(
                         "serial handshake",
@@ -873,7 +934,14 @@ mod macos_serial {
     pub(super) fn connect_and_handshake(
         config: &TerminalBridgeConfig,
         next_seq: &mut u16,
+        shutdown: &AtomicBool,
     ) -> Result<RawSerialConnection, CoreError> {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(CoreError::backend(
+                "terminal_bridge",
+                "bridge shutting down",
+            ));
+        }
         let discovered = if config.serial_port.is_some() {
             Vec::new()
         } else {
@@ -888,27 +956,29 @@ mod macos_serial {
         }
 
         for path in &ranked {
+            if shutdown.load(Ordering::Acquire) {
+                return Err(CoreError::backend(
+                    "terminal_bridge",
+                    "bridge shutting down",
+                ));
+            }
             let Ok(mut conn) = RawSerialConnection::open(path) else {
                 continue;
             };
             if conn
-                .write_all_bounded(&[OWO_PROTOCOL_FRAME_DELIMITER])
+                .write_all_bounded(&[OWO_PROTOCOL_FRAME_DELIMITER], shutdown)
                 .is_err()
             {
                 continue;
             }
-            let seq = if *next_seq == 0 { 1 } else { *next_seq };
-            *next_seq = seq.wrapping_add(1);
-            if *next_seq == 0 {
-                *next_seq = 1;
-            }
+            let seq = take_next_sequence(next_seq);
             let Ok(hello_wire) = encode_hello_frame(seq) else {
                 continue;
             };
-            if conn.write_all_bounded(&hello_wire).is_err() {
+            if conn.write_all_bounded(&hello_wire, shutdown).is_err() {
                 continue;
             }
-            if conn.wait_for_hello_ack(seq).is_ok() {
+            if conn.wait_for_hello_ack(seq, shutdown).is_ok() {
                 return Ok(conn);
             }
         }
@@ -1088,6 +1158,20 @@ mod tests {
             for idx in 2..=40 {
                 worker.publish(sample_update(OwOAvatarState::Working, &format!("v{idx}")));
             }
+            worker.publish(TerminalBridgeUpdate {
+                state: OwOAvatarState::Alert,
+                subtitle: "1 error".to_string(),
+                duration_ms: 0,
+                foley: Some(OwOFoleyClip::ToneAlert),
+                rgb_hex: "#FF6A5C",
+            });
+            worker.publish(TerminalBridgeUpdate {
+                state: OwOAvatarState::Alert,
+                subtitle: "2 errors".to_string(),
+                duration_ms: 0,
+                foley: None,
+                rgb_hex: "#FF6A5C",
+            });
             state.1 = true;
             cvar.notify_all();
         }
@@ -1104,7 +1188,8 @@ mod tests {
             .clone();
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0].subtitle, "first");
-        assert_eq!(sent[1].subtitle, "v40");
+        assert_eq!(sent[1].subtitle, "2 errors");
+        assert_eq!(sent[1].foley, Some(OwOFoleyClip::ToneAlert));
 
         #[cfg(target_os = "macos")]
         {

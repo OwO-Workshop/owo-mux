@@ -40,6 +40,8 @@ pub const OWO_CRC16_INITIAL_VALUE: u16 = 0xFFFF;
 
 /// Maximum UTF-8 byte length allowed for `avatar.set` `subtitle` (`PROTOCOL.md` §5.2).
 pub const OWO_AVATAR_SUBTITLE_MAX_BYTES: usize = 64;
+/// Maximum `avatar.set` `duration_ms` value accepted by firmware (`0..=2_147_483_647` per `PROTOCOL.md` §5.2).
+pub const OWO_TIMER_MAX_DURATION_MS: u32 = i32::MAX as u32;
 /// Maximum `audio_volume`, `rgb_brightness`, and `rgb_speed` percentage value (`0..=100`).
 pub const OWO_PROTOCOL_MAX_PERCENT: u8 = 100;
 
@@ -146,12 +148,6 @@ impl TerminalBridgeConfig {
         Ok(config)
     }
 
-    /// Loads `[terminal_bridge]` from `path`, returning fail-closed defaults when the file is absent.
-    pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
-        let (config, _) = Self::load_from_paths(path, None)?;
-        Ok(config)
-    }
-
     /// Loads `[terminal_bridge]` from `primary` with optional fallback to `legacy` (`RULE-027`).
     pub fn load_from_paths(
         primary: &Path,
@@ -190,10 +186,19 @@ impl TerminalBridgeConfig {
                 }
                 if let Some(after_double) = after_open.strip_prefix('[') {
                     let Some(array_inner) = after_double.strip_suffix("]]") else {
-                        return Err(CoreError::InvalidConfig {
-                            key: format!("line {line_number}"),
-                            message: format!("unclosed array table header at line {line_number}"),
-                        });
+                        if in_section
+                            || is_terminal_bridge_header(
+                                after_double.trim().trim_end_matches(']').trim(),
+                            )
+                        {
+                            return Err(CoreError::InvalidConfig {
+                                key: format!("line {line_number}"),
+                                message: format!(
+                                    "unclosed array table header at line {line_number}"
+                                ),
+                            });
+                        }
+                        continue;
                     };
                     if is_terminal_bridge_header(array_inner.trim()) {
                         return Err(CoreError::InvalidConfig {
@@ -208,13 +213,13 @@ impl TerminalBridgeConfig {
                 }
 
                 let Some(section_inner) = after_open.strip_suffix(']') else {
-                    if !in_section {
-                        continue;
+                    if in_section || is_terminal_bridge_header(after_open.trim()) {
+                        return Err(CoreError::InvalidConfig {
+                            key: format!("line {line_number}"),
+                            message: format!("unclosed table header at line {line_number}"),
+                        });
                     }
-                    return Err(CoreError::InvalidConfig {
-                        key: format!("line {line_number}"),
-                        message: format!("unclosed table header at line {line_number}"),
-                    });
+                    continue;
                 };
 
                 if is_terminal_bridge_header(section_inner.trim()) {
@@ -550,7 +555,7 @@ pub struct TerminalBridgeUpdate {
 
 impl TerminalBridgeUpdate {
     /// Returns `true` when steady-state visual fields match `other` (ignoring edge-only Foley cues).
-    pub fn visual_eq(&self, other: &Self) -> bool {
+    fn visual_eq(&self, other: &Self) -> bool {
         self.state == other.state
             && self.subtitle == other.subtitle
             && self.duration_ms == other.duration_ms
@@ -1056,9 +1061,6 @@ pub fn unpack_wire_frame(
     if raw_frame.len() < OWO_PROTOCOL_MIN_RAW_FRAME_BYTES {
         return Err(TerminalBridgeProtocolError::Framing);
     }
-    if raw_frame.len() > OWO_PROTOCOL_MAX_RAW_FRAME_BYTES {
-        return Err(TerminalBridgeProtocolError::PayloadTooLarge);
-    }
 
     let crc_offset = raw_frame.len() - OWO_PROTOCOL_CRC_BYTES;
     let expected_crc = compute_crc16_ccitt_false(&raw_frame[..crc_offset]);
@@ -1099,12 +1101,6 @@ impl WireFrameStreamDecoder {
             accumulator: Vec::with_capacity(256),
             overflowed: false,
         }
-    }
-
-    /// Clears buffered bytes and overflow state.
-    pub fn reset(&mut self) {
-        self.accumulator.clear();
-        self.overflowed = false;
     }
 
     /// Feeds raw USB CDC bytes and returns every decoded frame or framing/overflow error encountered.
@@ -1185,6 +1181,11 @@ pub fn encode_avatar_set_frame(
     duration_ms: u32,
     foley: Option<OwOFoleyClip>,
 ) -> Result<Vec<u8>, TerminalBridgeProtocolError> {
+    if duration_ms > OWO_TIMER_MAX_DURATION_MS {
+        return Err(TerminalBridgeProtocolError::InvalidArg(format!(
+            "duration_ms {duration_ms} exceeds {OWO_TIMER_MAX_DURATION_MS}"
+        )));
+    }
     let safe_subtitle = truncate_subtitle_utf8(subtitle, OWO_AVATAR_SUBTITLE_MAX_BYTES);
     let mut fields = BTreeMap::new();
     fields.insert(
@@ -1332,7 +1333,7 @@ pub fn encode_update_frames(
 }
 
 /// Advances a wrapping non-zero Wire Protocol v1 sequence counter (`1..=65535`).
-fn take_next_sequence(counter: &mut u16) -> u16 {
+pub fn take_next_sequence(counter: &mut u16) -> u16 {
     let current = if *counter == 0 { 1 } else { *counter };
     *counter = current.wrapping_add(1);
     if *counter == 0 {
@@ -1354,8 +1355,6 @@ pub struct SerialPortCandidate {
     pub path: String,
     /// USB Vendor ID (`idVendor`) read from the IOKit ancestor USB device, if present.
     pub vendor_id: Option<u16>,
-    /// USB Product ID (`idProduct`) read from the IOKit ancestor USB device, if present.
-    pub product_id: Option<u16>,
 }
 
 /// Filters and ranks macOS serial ports for OwO Terminal Wire Protocol v1 auto-discovery.

@@ -5,15 +5,16 @@ use owo_mux_core::{
     MAX_BRIDGE_DEBOUNCE_MS, MAX_BRIDGE_RECONNECT_MAX_MS, MAX_BRIDGE_SLEEP_AFTER_SECS,
     MIN_BRIDGE_RECONNECT_INITIAL_MS, OWO_AVATAR_SUBTITLE_MAX_BYTES, OWO_PROTOCOL_FRAME_DELIMITER,
     OWO_PROTOCOL_MAX_COBS_BYTES, OWO_PROTOCOL_MAX_PAYLOAD_BYTES, OWO_PROTOCOL_MAX_RAW_FRAME_BYTES,
-    OWO_PROTOCOL_VERSION_V1, OWO_USB_ESPRESSIF_VENDOR_ID, OWO_USB_SILABS_CP2102N_VENDOR_ID,
-    OwOAvatarState, OwOFoleyClip, OwORgbMode, OwoMuxConfig, OwoWireFrameType, SerialPortCandidate,
-    Session, SessionId, SessionStateDetector, SessionStatus, SessionTelemetry, SimTerminalBridge,
-    TerminalBridgeConfig, TerminalBridgePort, TerminalBridgeProtocolError, TerminalBridgeSnapshot,
-    TerminalBridgeUpdate, WireFrameStreamDecoder, advance_terminal_bridge_state,
-    compute_crc16_ccitt_false, decode_canonical_cobs, derive_terminal_bridge_state,
-    encode_avatar_set_frame, encode_canonical_cobs, encode_foley_play_frame, encode_hello_frame,
-    encode_rgb_set_frame, encode_update_frames, pack_wire_frame, parse_json, parse_mcp_config,
-    parse_tickets_config, select_terminal_serial_ports, truncate_subtitle_utf8, unpack_wire_frame,
+    OWO_PROTOCOL_VERSION_V1, OWO_TIMER_MAX_DURATION_MS, OWO_USB_ESPRESSIF_VENDOR_ID,
+    OWO_USB_SILABS_CP2102N_VENDOR_ID, OwOAvatarState, OwOFoleyClip, OwORgbMode, OwoMuxConfig,
+    OwoWireFrameType, SerialPortCandidate, Session, SessionId, SessionStateDetector, SessionStatus,
+    SessionTelemetry, SimTerminalBridge, TerminalBridgeConfig, TerminalBridgePort,
+    TerminalBridgeProtocolError, TerminalBridgeSnapshot, TerminalBridgeUpdate,
+    WireFrameStreamDecoder, advance_terminal_bridge_state, compute_crc16_ccitt_false,
+    decode_canonical_cobs, derive_terminal_bridge_state, encode_avatar_set_frame,
+    encode_canonical_cobs, encode_foley_play_frame, encode_hello_frame, encode_rgb_set_frame,
+    encode_update_frames, pack_wire_frame, parse_json, parse_mcp_config, parse_tickets_config,
+    select_terminal_serial_ports, truncate_subtitle_utf8, unpack_wire_frame,
     validate_hello_response_frame,
 };
 
@@ -107,6 +108,7 @@ fn config_rejects_invalid_keys_bounds_and_unsafe_serial_paths() {
         "[terminal_bridge]\nunknown_key = true\n",
         "[terminal_bridge]\nenabled = true\nenabled = false\n",
         "[terminal_bridge]\nenabled = true\n[terminal_bridge]\nrgb_sync = false\n",
+        "[terminal_bridge\nenabled = true\n",
         "[[terminal_bridge]]\nenabled = true\n",
         "[terminal_bridge]\nenabled = \"yes\"\n",
         "[terminal_bridge]\nsleep_after_secs = 0\n",
@@ -293,6 +295,17 @@ fn command_encoders_emit_valid_protocol_v1_json_and_truncate_utf8_subtitles()
             .get("subtitle")
             .and_then(|v| v.as_str())
             .is_some_and(|s| s.len() <= OWO_AVATAR_SUBTITLE_MAX_BYTES)
+    );
+
+    assert!(
+        encode_avatar_set_frame(
+            15,
+            OwOAvatarState::Happy,
+            "Done",
+            OWO_TIMER_MAX_DURATION_MS + 1,
+            None,
+        )
+        .is_err()
     );
 
     let foley_wire = encode_foley_play_frame(11, OwOFoleyClip::DingHappy, Some(80))?;
@@ -522,22 +535,18 @@ fn serial_port_selection_filters_espressif_port2_and_excludes_cp2102n_port3() {
         SerialPortCandidate {
             path: "/dev/cu.Bluetooth-Incoming-Port".to_string(),
             vendor_id: None,
-            product_id: None,
         },
         SerialPortCandidate {
             path: "/dev/cu.SLAB_USBtoUART".to_string(),
             vendor_id: Some(OWO_USB_SILABS_CP2102N_VENDOR_ID),
-            product_id: Some(0xEA60),
         },
         SerialPortCandidate {
             path: "/dev/tty.usbmodem14101".to_string(),
             vendor_id: Some(OWO_USB_ESPRESSIF_VENDOR_ID),
-            product_id: Some(0x1001),
         },
         SerialPortCandidate {
             path: "/dev/cu.usbmodem14101".to_string(),
             vendor_id: Some(OWO_USB_ESPRESSIF_VENDOR_ID),
-            product_id: Some(0x1001),
         },
     ];
 
@@ -613,9 +622,11 @@ fn sim_terminal_bridge_records_wire_frames_and_recovers_from_disconnect_errors()
 
     let mut detector = SessionStateDetector::new(true);
     assert!(!detector.is_thinking_grace(1_000));
+    detector.on_output_bytes(64, 950);
     detector.on_user_input(b"explain this\r", 1_000);
     assert!(detector.is_thinking_grace(1_500));
     detector.on_output_bytes(64, 1_600);
     assert!(!detector.is_thinking_grace(1_700));
+    assert!(!detector.is_thinking_grace(10_000));
     Ok(())
 }
