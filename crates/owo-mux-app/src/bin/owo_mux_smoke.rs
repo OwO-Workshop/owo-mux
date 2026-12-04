@@ -42,6 +42,7 @@ enum SmokeShotId {
     ArtifactHoverPreview,
     TerminalStyled,
     SettingsTerminalTab,
+    SpeakDictationTab,
 }
 
 /// Verification strategy executed on each captured screenshot.
@@ -68,7 +69,7 @@ struct SmokeShotSpec {
     verification: SmokeShotVerification,
 }
 
-/// Canonical 14-shot visual coverage plan spanning layout modes, drawers, modals, popovers, desktop Artifact hover preview, live terminal styling + Assembly Line ambient bar, and offscreen Settings Terminal tab.
+/// Canonical 15-shot visual coverage plan spanning layout modes, drawers, modals, popovers, desktop Artifact hover preview, live terminal styling + Assembly Line ambient bar, offscreen Settings Terminal tab, and auto-detected OwO Speak Dictation tab.
 const SMOKE_SHOT_PLAN: &[SmokeShotSpec] = &[
     SmokeShotSpec {
         id: SmokeShotId::DefaultExpanded,
@@ -154,6 +155,12 @@ const SMOKE_SHOT_PLAN: &[SmokeShotSpec] = &[
         file: "14-settings-terminal-tab.png",
         verification: SmokeShotVerification::SettingsWindow,
     },
+    SmokeShotSpec {
+        id: SmokeShotId::SpeakDictationTab,
+        name: "15-speak-dictation-tab",
+        file: "15-speak-dictation-tab.png",
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::SpeakDictationTab),
+    },
 ];
 
 fn main() -> ExitCode {
@@ -203,7 +210,8 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
         SimFixture, ToggleCommandPalette, ToggleSystemMonitor, ToggleTicketsKanban,
     };
     use owo_mux_core::{
-        AmbientPreset, PanelSlot, RightDrawerTab, SettingsTab, SidebarMode, TerminalCursorStyle,
+        AmbientPreset, PanelSlot, RightDrawerTab, SettingsTab, SidebarMode, SpeakSnippet,
+        SpeakStatus, SpeakTranscriptMode, SpeakTranscriptSummary, TerminalCursorStyle,
         TerminalPalettePreset, TerminalSettingsUpdate, UiNavigationTarget,
     };
 
@@ -386,6 +394,76 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                 Ok(())
             }
             SmokeShotId::SettingsTerminalTab => Ok(()),
+            SmokeShotId::SpeakDictationTab => {
+                let status = SpeakStatus {
+                    version: "0.2.0".into(),
+                    protocol_version: 1,
+                    standalone: true,
+                    transcript_count: 3,
+                    encrypted: true,
+                    latest_updated_at_unix_ms: Some(1_765_000_000_000),
+                };
+                let transcripts = vec![
+                    SpeakTranscriptSummary {
+                        id: "dict-2026-12-04-01".into(),
+                        mode: SpeakTranscriptMode::Dictation,
+                        created_at_unix_ms: 1_764_999_900_000,
+                        updated_at_unix_ms: 1_765_000_000_000,
+                        title: None,
+                        preview: Some(
+                            "Ship passive local auto-detection for the Dictation tab and verify smoke shots."
+                                .into(),
+                        ),
+                        app_name: Some("OwO Mux".into()),
+                        segment_count: 1,
+                        duration_ms: 6_400,
+                    },
+                    SpeakTranscriptSummary {
+                        id: "mtg-2026-12-04-02".into(),
+                        mode: SpeakTranscriptMode::Meeting,
+                        created_at_unix_ms: 1_764_995_000_000,
+                        updated_at_unix_ms: 1_764_995_420_000,
+                        title: Some("Architecture Sync".into()),
+                        preview: Some(
+                            "Me: Keep control.sock strictly 0600 and read-only. Others: Agreed."
+                                .into(),
+                        ),
+                        app_name: Some("Meet".into()),
+                        segment_count: 6,
+                        duration_ms: 420_000,
+                    },
+                    SpeakTranscriptSummary {
+                        id: "dict-2026-12-04-03".into(),
+                        mode: SpeakTranscriptMode::Dictation,
+                        created_at_unix_ms: 1_764_990_000_000,
+                        updated_at_unix_ms: 1_764_990_008_000,
+                        title: Some("Worktree Cleanup Note".into()),
+                        preview: Some(
+                            "Confirm zero stale sockets remain after closing the isolated branch."
+                                .into(),
+                        ),
+                        app_name: Some("Terminal".into()),
+                        segment_count: 1,
+                        duration_ms: 8_200,
+                    },
+                ];
+                let snippets = vec![
+                    SpeakSnippet {
+                        trigger: "ship-check".into(),
+                        payload: "cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace".into(),
+                    },
+                    SpeakSnippet {
+                        trigger: "standup-note".into(),
+                        payload: "Finished passive local socket bridge; moving to UI verification."
+                            .into(),
+                    },
+                ];
+                shell.sim_load_speak_fixture(status, transcripts, snippets, cx);
+                shell
+                    .sim_navigate_ui(UiNavigationTarget::RightTab(RightDrawerTab::Transcripts), cx)
+                    .map_err(|err| format!("failed to open speak dictation tab: {err}"))?;
+                Ok(())
+            }
         }
     }
 
@@ -871,8 +949,8 @@ mod tests {
     };
 
     #[test]
-    fn smoke_shot_plan_covers_all_fourteen_unique_ui_states_in_order() {
-        assert_eq!(SMOKE_SHOT_PLAN.len(), 14);
+    fn smoke_shot_plan_covers_all_fifteen_unique_ui_states_in_order() {
+        assert_eq!(SMOKE_SHOT_PLAN.len(), 15);
         assert_eq!(SMOKE_SHOT_PLAN[0].id, SmokeShotId::DefaultExpanded);
         assert_eq!(SMOKE_SHOT_PLAN[0].verification, SmokeShotVerification::Baseline);
         assert_eq!(SMOKE_SHOT_PLAN[0].file, "01-default-expanded.png");
@@ -948,6 +1026,10 @@ mod tests {
         assert_eq!(
             SMOKE_SHOT_PLAN[13].verification,
             SmokeShotVerification::SettingsWindow
+        );
+        assert_eq!(
+            SMOKE_SHOT_PLAN[14].verification,
+            SmokeShotVerification::Delta(ShotDeltaKind::SpeakDictationTab)
         );
         assert!(!COMMAND_PALETTE_LIVE_QUERY.trim().is_empty());
     }

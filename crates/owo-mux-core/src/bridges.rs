@@ -17,7 +17,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{Ordering, compiler_fence};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::artifacts::expand_tilde_path_with_home;
 use crate::domain::RightDrawerTab;
@@ -65,14 +65,109 @@ const GROUP_AND_OTHER_WRITE_BITS: u32 = 0o022;
 pub const OWO_CONTROL_BUNDLE_ID: &str = "dev.constdecimalserrno.owo-control";
 /// Canonical macOS application bundle filename for `OwO Control.app`.
 pub const OWO_CONTROL_APP_BUNDLE_NAME: &str = "OwO Control.app";
+/// Canonical macOS application bundle filename for `OwO Speak.app`.
+pub const OWO_SPEAK_APP_BUNDLE_NAME: &str = "OwO Speak.app";
+/// Canonical relative app-support directory under `$HOME` for `OwO Speak`.
+pub const CANONICAL_SPEAK_SUPPORT_RELATIVE_PATH: &str = "Library/Application Support/owo/speak";
+/// Compatibility relative app-support directory under `$HOME` for `OwO Speak`.
+pub const COMPAT_SPEAK_SUPPORT_RELATIVE_PATH: &str = "Library/Application Support/owo-speak";
+/// Relative config path under `$HOME` for `OwO Speak` (`~/.config/owo/speak.toml`).
+pub const SPEAK_CONFIG_RELATIVE_PATH: &str = ".config/owo/speak.toml";
+/// Canonical relative encrypted transcript index path under `$HOME` (metadata-only fingerprint target).
+pub const CANONICAL_SPEAK_INDEX_RELATIVE_PATH: &str =
+    "Library/Application Support/owo/speak/transcripts/index.enc";
+/// Compatibility relative encrypted transcript index path under `$HOME` (metadata-only fingerprint target).
+pub const COMPAT_SPEAK_INDEX_RELATIVE_PATH: &str =
+    "Library/Application Support/owo-speak/transcripts/index.enc";
+/// Relative Sentinel Snippets config path under `$HOME` (metadata-only fingerprint target).
+pub const SPEAK_SNIPPETS_CONFIG_RELATIVE_PATH: &str = ".config/owo/speak/snippets.toml";
+/// Maximum ancestor directories walked above `current_exe` when discovering portable sibling `OwO Speak.app` bundles.
+const SPEAK_BUNDLE_ANCESTOR_SEARCH_DEPTH: usize = 5;
+/// Maximum number of Sentinel Snippets decoded from a single `list_snippets` response.
+pub const MAX_SPEAK_SNIPPETS: usize = 200;
+/// Active-tab lightweight `symlink_metadata` change-detection poll cadence in milliseconds (`1.5 s`).
+pub const SPEAK_ACTIVE_FINGERPRINT_POLL_MS: u64 = 1_500;
+/// Active-tab full E-core `control.sock` poll cadence in milliseconds (`3 s`).
+pub const SPEAK_ACTIVE_FULL_POLL_MS: u64 = 3_000;
+/// Background passive install and metadata fingerprint probe cadence in milliseconds (`5 s`).
+pub const SPEAK_BG_PROBE_INTERVAL_MS: u64 = 5_000;
+/// Background full E-core `control.sock` poll cadence in milliseconds (`10 s`) keeping counts warm.
+pub const SPEAK_BG_FULL_POLL_MS: u64 = 10_000;
+
+/// Visibility mode for the read-only `OwO Speak` `Dictation` right-drawer tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SpeakTabMode {
+    /// Automatically show the `Dictation` tab when `OwO Speak` is detected locally, and hide it otherwise.
+    #[default]
+    Auto,
+    /// Always show the `Dictation` tab regardless of local `OwO Speak` installation checks.
+    Always,
+    /// Always hide the `Dictation` tab and perform zero `control.sock` probes.
+    Hidden,
+}
+
+impl SpeakTabMode {
+    /// Canonical ordered list of all `Dictation` tab visibility modes.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Always, Self::Hidden];
+
+    /// Stable lowercase wire identifier persisted in `settings.json` and `mux.toml`.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    /// Short human-readable segmented-control label rendered in Settings.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Always => "Always",
+            Self::Hidden => "Hidden",
+        }
+    }
+
+    /// Parses a case-insensitive `SpeakTabMode` value (`auto`, `always`, or `hidden`).
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "hidden" => Ok(Self::Hidden),
+            _ => Err(CoreError::InvalidConfig {
+                key: "speak_tab_mode".to_string(),
+                message: format!("unknown speak_tab_mode `{raw}` (expected auto, always, or hidden)"),
+            }),
+        }
+    }
+}
+
+/// Resolves whether the `OwO Speak` `Dictation` right-drawer tab is enabled from Settings, `mux.toml`, and local detection.
+pub const fn resolve_speak_tab_enabled(
+    settings_mode: SpeakTabMode,
+    bridges_mode: SpeakTabMode,
+    speak_installed: bool,
+) -> bool {
+    match settings_mode {
+        SpeakTabMode::Always => true,
+        SpeakTabMode::Hidden => false,
+        SpeakTabMode::Auto => match bridges_mode {
+            SpeakTabMode::Always => true,
+            SpeakTabMode::Hidden => false,
+            SpeakTabMode::Auto => speak_installed,
+        },
+    }
+}
 
 /// Optional `[bridges]` and `[ui]` add-ons preferences loaded from `~/.config/owo/mux.toml`.
 ///
-/// Fails closed by default (`speak_transcripts_tab = false`, `hide_uninstalled_addons = false`)
-/// so unconfigured installations never probe `OwO Speak` or display dead tabs.
+/// Defaults to `speak_tab_mode = Auto` (showing the `Dictation` tab automatically when `OwO Speak`
+/// is detected locally, and staying hidden with zero socket probes when absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgesConfig {
-    /// Explicit opt-in flag enabling the read-only `OwO Speak` `Transcripts` right-drawer tab (`false` by default).
+    /// Visibility mode for the read-only `OwO Speak` `Dictation` right-drawer tab (`Auto` by default).
+    pub speak_tab_mode: SpeakTabMode,
+    /// Legacy boolean mirror synced with `speak_tab_mode == SpeakTabMode::Always`.
     pub speak_transcripts_tab: bool,
     /// Passive `OwO Harness` / `OwO Monitor` usage pill toggle (`true` by default; zero threads/errors when absent).
     pub usage_pill_enabled: bool,
@@ -87,6 +182,7 @@ pub struct BridgesConfig {
 impl Default for BridgesConfig {
     fn default() -> Self {
         Self {
+            speak_tab_mode: SpeakTabMode::Auto,
             speak_transcripts_tab: false,
             usage_pill_enabled: true,
             speak_socket_path: None,
@@ -142,6 +238,8 @@ impl BridgesConfig {
         let mut seen_bridges = false;
         let mut seen_bridges_keys: HashSet<String> = HashSet::new();
         let mut seen_usage_toggle = false;
+        let mut seen_speak_tab_mode: Option<SpeakTabMode> = None;
+        let mut seen_legacy_speak_tab: Option<bool> = None;
 
         for (index, raw_line) in toml_source.lines().enumerate() {
             let line_number = index + 1;
@@ -245,12 +343,20 @@ impl BridgesConfig {
                         });
                     }
                     match key.as_str() {
+                        "speak_tab_mode" => {
+                            let mode_raw = parse_toml_string(
+                                raw_value,
+                                "bridges.speak_tab_mode",
+                                line_number,
+                            )?;
+                            seen_speak_tab_mode = Some(SpeakTabMode::parse(&mode_raw)?);
+                        }
                         "speak_transcripts_tab" => {
-                            config.speak_transcripts_tab = parse_toml_bool(
+                            seen_legacy_speak_tab = Some(parse_toml_bool(
                                 "bridges.speak_transcripts_tab",
                                 raw_value,
                                 line_number,
-                            )?;
+                            )?);
                         }
                         "harness_usage_pill" | "usage_pill_enabled" => {
                             if seen_usage_toggle {
@@ -298,6 +404,14 @@ impl BridgesConfig {
                 }
             }
         }
+
+        let resolved_mode = match (seen_speak_tab_mode, seen_legacy_speak_tab) {
+            (Some(mode), _) => mode,
+            (None, Some(true)) => SpeakTabMode::Always,
+            (None, Some(false) | None) => SpeakTabMode::Auto,
+        };
+        config.speak_tab_mode = resolved_mode;
+        config.speak_transcripts_tab = matches!(resolved_mode, SpeakTabMode::Always);
 
         Ok(config)
     }
@@ -485,7 +599,9 @@ impl OwOAddonId {
     /// Short plain-language summary of what this sibling add-on provides to OwO Mux.
     pub const fn summary(self) -> &'static str {
         match self {
-            Self::Speak => "Opt-in read-only encrypted Transcripts tab over local 0600 Unix IPC",
+            Self::Speak => {
+                "Auto-detected read-only Dictation, Meetings & Snippets tab over local 0600 Unix IPC"
+            }
             Self::Control => "Unified settings hub, standalone owo mcp router & verified installer",
             Self::Hardware => "OwO Terminal desk avatar bridge & OwO Pad F13 session hop",
             Self::Harness => "Ticket runbook workflows & passive usage pace pill ($OWO_HOME)",
@@ -599,6 +715,315 @@ pub fn is_macos_app_installed(app_bundle_name: &str, home_dir: Option<&Path>) ->
 /// Passively checks whether `OwO Control.app` (`dev.constdecimalserrno.owo-control`) is installed locally.
 pub fn is_owo_control_installed(home_dir: Option<&Path>) -> bool {
     is_macos_app_installed(OWO_CONTROL_APP_BUNDLE_NAME, home_dir)
+}
+
+/// Returns `true` when `path` exists as a non-symlink non-directory entry (socket/file) via `symlink_metadata`.
+fn is_non_symlink_socket_entry(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && !meta.file_type().is_dir())
+}
+
+/// Returns `true` when `path` exists as a non-symlink directory via `symlink_metadata`.
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+}
+
+/// Returns `true` when `path` exists as a non-symlink regular file via `symlink_metadata`.
+fn is_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+}
+
+/// Passively detects whether `OwO Speak` is installed locally with an injectable system Applications directory for deterministic tests (zero network).
+pub fn detect_owo_speak_installed_in(
+    system_applications_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    explicit_socket_override: Option<&str>,
+) -> bool {
+    if let Some(raw_override) = explicit_socket_override {
+        let trimmed = raw_override.trim();
+        if !trimmed.is_empty()
+            && let Ok(expanded) = expand_tilde_path_with_home(trimmed, home_dir)
+            && is_non_symlink_socket_entry(&expanded)
+        {
+            return true;
+        }
+    }
+
+    if let Some(home) = home_dir {
+        for candidate in default_speak_socket_candidates(home) {
+            if is_non_symlink_socket_entry(&candidate) {
+                return true;
+            }
+        }
+        if is_non_symlink_dir(&home.join(COMPAT_SPEAK_SUPPORT_RELATIVE_PATH))
+            || is_non_symlink_dir(&home.join(CANONICAL_SPEAK_SUPPORT_RELATIVE_PATH))
+            || is_non_symlink_file(&home.join(SPEAK_CONFIG_RELATIVE_PATH))
+        {
+            return true;
+        }
+        if home
+            .join("Applications")
+            .join(OWO_SPEAK_APP_BUNDLE_NAME)
+            .is_dir()
+        {
+            return true;
+        }
+    }
+
+    if let Some(apps_dir) = system_applications_dir
+        && apps_dir.join(OWO_SPEAK_APP_BUNDLE_NAME).is_dir()
+    {
+        return true;
+    }
+
+    if let Some(exe) = current_exe {
+        let mut cursor = exe.parent();
+        for _ in 0..SPEAK_BUNDLE_ANCESTOR_SEARCH_DEPTH {
+            let Some(dir) = cursor else {
+                break;
+            };
+            if dir.join(OWO_SPEAK_APP_BUNDLE_NAME).is_dir() {
+                return true;
+            }
+            cursor = dir.parent();
+        }
+    }
+
+    false
+}
+
+/// Passively detects whether `OwO Speak` is installed locally (zero network, no socket connects).
+pub fn detect_owo_speak_installed(
+    home_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    explicit_socket_override: Option<&str>,
+) -> bool {
+    detect_owo_speak_installed_in(
+        Some(Path::new("/Applications")),
+        home_dir,
+        current_exe,
+        explicit_socket_override,
+    )
+}
+
+/// Lightweight `symlink_metadata`-only file stamp used to detect `OwO Speak` vault/snippet updates without reading file bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpeakFileStamp {
+    /// True when the non-symlink target path currently exists.
+    pub exists: bool,
+    /// Byte length reported by `symlink_metadata`.
+    pub len: u64,
+    /// Modification timestamp in nanoseconds since `UNIX_EPOCH`, when available.
+    pub modified_ns: Option<u128>,
+    /// POSIX inode number (`st_ino`), catching atomic `rename` replacements even within the same timestamp tick.
+    pub inode: Option<u64>,
+}
+
+/// Metadata-only change-detection snapshot across `OwO Speak` socket, encrypted index files, and snippets config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpeakStoreFingerprint {
+    /// Active `control.sock` metadata stamp.
+    pub socket: SpeakFileStamp,
+    /// Canonical `~/Library/Application Support/owo/speak/transcripts/index.enc` metadata stamp.
+    pub canonical_index: SpeakFileStamp,
+    /// Compatibility `~/Library/Application Support/owo-speak/transcripts/index.enc` metadata stamp.
+    pub compat_index: SpeakFileStamp,
+    /// `~/.config/owo/speak/snippets.toml` metadata stamp.
+    pub snippets_config: SpeakFileStamp,
+}
+
+/// Captures a non-symlink `SpeakFileStamp` via `fs::symlink_metadata` without opening or reading the file.
+fn stamp_non_symlink_path(path: &Path) -> SpeakFileStamp {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return SpeakFileStamp::default();
+    };
+    if meta.file_type().is_symlink() || meta.file_type().is_dir() {
+        return SpeakFileStamp::default();
+    }
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .map(|dur| dur.as_nanos());
+    #[cfg(unix)]
+    let inode = Some(meta.ino());
+    #[cfg(not(unix))]
+    let inode = None;
+    SpeakFileStamp {
+        exists: true,
+        len: meta.len(),
+        modified_ns,
+        inode,
+    }
+}
+
+/// Probes `OwO Speak`'s socket, encrypted index files, and snippets config strictly via `fs::symlink_metadata` (zero plaintext reads).
+pub fn probe_speak_store_fingerprint(
+    home_dir: Option<&Path>,
+    explicit_socket_override: Option<&str>,
+) -> SpeakStoreFingerprint {
+    let socket = if let Some(raw_override) = explicit_socket_override {
+        let trimmed = raw_override.trim();
+        if trimmed.is_empty() {
+            SpeakFileStamp::default()
+        } else {
+            expand_tilde_path_with_home(trimmed, home_dir)
+                .map(|path| stamp_non_symlink_path(&path))
+                .unwrap_or_default()
+        }
+    } else if let Some(home) = home_dir {
+        default_speak_socket_candidates(home)
+            .into_iter()
+            .map(|path| stamp_non_symlink_path(&path))
+            .find(|stamp| stamp.exists)
+            .unwrap_or_default()
+    } else {
+        SpeakFileStamp::default()
+    };
+
+    let (canonical_index, compat_index, snippets_config) = match home_dir {
+        Some(home) => (
+            stamp_non_symlink_path(&home.join(CANONICAL_SPEAK_INDEX_RELATIVE_PATH)),
+            stamp_non_symlink_path(&home.join(COMPAT_SPEAK_INDEX_RELATIVE_PATH)),
+            stamp_non_symlink_path(&home.join(SPEAK_SNIPPETS_CONFIG_RELATIVE_PATH)),
+        ),
+        None => (
+            SpeakFileStamp::default(),
+            SpeakFileStamp::default(),
+            SpeakFileStamp::default(),
+        ),
+    };
+
+    SpeakStoreFingerprint {
+        socket,
+        canonical_index,
+        compat_index,
+        snippets_config,
+    }
+}
+
+/// Pure tick decision determining whether `CockpitShell` should skip, check metadata fingerprint, or run a full E-core `control.sock` refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakRefreshDecision {
+    /// No refresh work is due yet (or tab is disabled / a fetch is already in flight).
+    None,
+    /// Probe `SpeakStoreFingerprint` and trigger an immediate silent refresh if it changed.
+    CheckFingerprint,
+    /// Run a silent E-core `control.sock` refresh unconditionally.
+    FullRefresh,
+}
+
+/// Evaluates whether a fingerprint check or full silent `OwO Speak` refresh is due at `now_ms`.
+pub const fn evaluate_speak_refresh_tick(
+    tab_active: bool,
+    enabled: bool,
+    in_flight: bool,
+    last_fingerprint_check_ms: Option<u64>,
+    last_full_poll_ms: Option<u64>,
+    now_ms: u64,
+) -> SpeakRefreshDecision {
+    if !enabled || in_flight {
+        return SpeakRefreshDecision::None;
+    }
+    let full_interval = if tab_active {
+        SPEAK_ACTIVE_FULL_POLL_MS
+    } else {
+        SPEAK_BG_FULL_POLL_MS
+    };
+    let full_due = match last_full_poll_ms {
+        Some(last) => now_ms.saturating_sub(last) >= full_interval,
+        None => true,
+    };
+    if full_due {
+        return SpeakRefreshDecision::FullRefresh;
+    }
+
+    let fp_interval = if tab_active {
+        SPEAK_ACTIVE_FINGERPRINT_POLL_MS
+    } else {
+        SPEAK_BG_PROBE_INTERVAL_MS
+    };
+    let fp_due = match last_fingerprint_check_ms {
+        Some(last) => now_ms.saturating_sub(last) >= fp_interval,
+        None => true,
+    };
+    if fp_due {
+        SpeakRefreshDecision::CheckFingerprint
+    } else {
+        SpeakRefreshDecision::None
+    }
+}
+
+/// Computes the next monotonic millisecond deadline for `OwO Speak` passive install probes and live refreshes.
+pub const fn speak_next_deadline_ms(
+    tab_active: bool,
+    enabled: bool,
+    in_flight: bool,
+    last_fingerprint_check_ms: Option<u64>,
+    last_full_poll_ms: Option<u64>,
+    last_install_probe_ms: Option<u64>,
+    now_ms: u64,
+) -> Option<u64> {
+    let install_deadline = match last_install_probe_ms {
+        Some(last) => last.saturating_add(SPEAK_BG_PROBE_INTERVAL_MS),
+        None => now_ms,
+    };
+    if !enabled {
+        return Some(install_deadline);
+    }
+    if in_flight {
+        return Some(install_deadline);
+    }
+    let (fp_interval, full_interval) = if tab_active {
+        (SPEAK_ACTIVE_FINGERPRINT_POLL_MS, SPEAK_ACTIVE_FULL_POLL_MS)
+    } else {
+        (SPEAK_BG_PROBE_INTERVAL_MS, SPEAK_BG_FULL_POLL_MS)
+    };
+    let fp_deadline = match last_fingerprint_check_ms {
+        Some(last) => last.saturating_add(fp_interval),
+        None => now_ms,
+    };
+    let full_deadline = match last_full_poll_ms {
+        Some(last) => last.saturating_add(full_interval),
+        None => now_ms,
+    };
+    let poll_deadline = if fp_deadline < full_deadline {
+        fp_deadline
+    } else {
+        full_deadline
+    };
+    if tab_active || poll_deadline < install_deadline {
+        Some(poll_deadline)
+    } else {
+        Some(install_deadline)
+    }
+}
+
+/// Sanitizes dictated or snippet text before pre-typing into an active terminal so embedded newlines or control bytes can never auto-execute a command.
+pub fn sanitize_speak_terminal_insert_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if mapped == ' ' {
+            if out.is_empty() || prev_space {
+                continue;
+            }
+            prev_space = true;
+            out.push(' ');
+        } else {
+            prev_space = false;
+            out.push(mapped);
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// Pure inputs determining which tabs and `+` add-ons slot render in the unified Right Drawer.
@@ -726,11 +1151,40 @@ pub struct SpeakStatus {
     pub transcript_count: usize,
     /// Always `true` when encrypted at rest via `.owoe`.
     pub encrypted: bool,
+    /// Optional latest transcript modification timestamp in Unix epoch milliseconds.
+    pub latest_updated_at_unix_ms: Option<u64>,
+}
+
+/// Single Sentinel Snippet returned by `OwO Speak` `{ "op": "list_snippets" }`.
+///
+/// Redacts `payload` in `Debug` output and zeroizes both fields on drop (`policies/security.md` §2).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SpeakSnippet {
+    /// Voice trigger phrase that expands to `payload`.
+    pub trigger: String,
+    /// Expanded snippet text inserted or copied by the user.
+    pub payload: String,
+}
+
+impl fmt::Debug for SpeakSnippet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpeakSnippet")
+            .field("trigger", &self.trigger)
+            .field("payload", &REDACTED_TEXT)
+            .finish()
+    }
+}
+
+impl Drop for SpeakSnippet {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.trigger);
+        zeroize_string(&mut self.payload);
+    }
 }
 
 /// Single transcript summary returned by `OwO Speak` `{ "op": "list_transcripts" }`.
 ///
-/// Redacts `title` in `Debug` output and zeroizes it on drop (`policies/security.md` §2).
+/// Redacts `title` and `preview` in `Debug` output and zeroizes them on drop (`policies/security.md` §2).
 #[derive(Clone, PartialEq, Eq)]
 pub struct SpeakTranscriptSummary {
     /// Validated transcript identifier.
@@ -743,6 +1197,8 @@ pub struct SpeakTranscriptSummary {
     pub updated_at_unix_ms: u64,
     /// Optional sanitized display title.
     pub title: Option<String>,
+    /// Optional sanitized short text preview decoded when supplied by `control.sock`.
+    pub preview: Option<String>,
     /// Optional frontmost application display name.
     pub app_name: Option<String>,
     /// Utterance segment count.
@@ -759,6 +1215,7 @@ impl fmt::Debug for SpeakTranscriptSummary {
             .field("created_at_unix_ms", &self.created_at_unix_ms)
             .field("updated_at_unix_ms", &self.updated_at_unix_ms)
             .field("title", &self.title.as_ref().map(|_| REDACTED_TEXT))
+            .field("preview", &self.preview.as_ref().map(|_| REDACTED_TEXT))
             .field("app_name", &self.app_name)
             .field("segment_count", &self.segment_count)
             .field("duration_ms", &self.duration_ms)
@@ -770,6 +1227,9 @@ impl Drop for SpeakTranscriptSummary {
     fn drop(&mut self) {
         if let Some(title) = &mut self.title {
             zeroize_string(title);
+        }
+        if let Some(preview) = &mut self.preview {
+            zeroize_string(preview);
         }
     }
 }
@@ -876,6 +1336,8 @@ pub trait SpeakBridgePort: Send + Sync {
     ) -> Result<SpeakTranscriptPage, SpeakBridgeError>;
     /// Fetches a single decrypted transcript by validated ID (`{ "op": "get_transcript" }`).
     fn get_transcript(&self, id: &str) -> Result<SpeakTranscriptDetail, SpeakBridgeError>;
+    /// Queries configured Sentinel Snippets (`{ "op": "list_snippets" }`).
+    fn list_snippets(&self) -> Result<Vec<SpeakSnippet>, SpeakBridgeError>;
 }
 
 /// Validates an `OwO Speak` transcript identifier matching `owo-speak`'s strict AAD/filename allowlist.
@@ -1327,13 +1789,50 @@ fn decode_speak_status(data: &JsonValue) -> Result<SpeakStatus, SpeakBridgeError
         .get("encrypted")
         .and_then(JsonValue::as_bool)
         .unwrap_or(true);
+    let latest_updated_at_unix_ms = obj
+        .get("latest_updated_at_unix_ms")
+        .and_then(JsonValue::as_u64);
     Ok(SpeakStatus {
         version,
         protocol_version,
         standalone,
         transcript_count,
         encrypted,
+        latest_updated_at_unix_ms,
     })
+}
+
+/// Decodes a bounded list of `SpeakSnippet` entries from `{ "op": "list_snippets" }`.
+fn decode_speak_snippets(data: &JsonValue) -> Result<Vec<SpeakSnippet>, SpeakBridgeError> {
+    let obj = data.as_object().ok_or_else(|| {
+        SpeakBridgeError::Protocol("snippets data must be an object".to_string())
+    })?;
+    let raw_items = obj
+        .get("snippets")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| SpeakBridgeError::Protocol("missing `snippets` array".to_string()))?;
+
+    let mut snippets = Vec::with_capacity(raw_items.len().min(MAX_SPEAK_SNIPPETS));
+    for item in raw_items.iter().take(MAX_SPEAK_SNIPPETS) {
+        let entry = item.as_object().ok_or_else(|| {
+            SpeakBridgeError::Protocol("snippet entry must be an object".to_string())
+        })?;
+        let trigger_raw = entry
+            .get("trigger")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| SpeakBridgeError::Protocol("snippet missing `trigger`".to_string()))?;
+        let payload_raw = entry
+            .get("payload")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| SpeakBridgeError::Protocol("snippet missing `payload`".to_string()))?;
+        let trigger = sanitize_ipc_text(trigger_raw, false).trim().to_string();
+        if trigger.is_empty() {
+            continue;
+        }
+        let payload = sanitize_ipc_text(payload_raw, true);
+        snippets.push(SpeakSnippet { trigger, payload });
+    }
+    Ok(snippets)
 }
 
 /// Decodes a `SpeakTranscriptPage` from `{ "op": "list_transcripts" }`.
@@ -1389,6 +1888,11 @@ fn decode_speak_transcript_page(data: &JsonValue) -> Result<SpeakTranscriptPage,
             .and_then(JsonValue::as_str)
             .map(|s| sanitize_ipc_text(s, false))
             .filter(|s| !s.trim().is_empty());
+        let preview = entry
+            .get("preview")
+            .and_then(JsonValue::as_str)
+            .map(|s| sanitize_ipc_text(s, false))
+            .filter(|s| !s.trim().is_empty());
         let app_name = entry
             .get("app_name")
             .and_then(JsonValue::as_str)
@@ -1409,6 +1913,7 @@ fn decode_speak_transcript_page(data: &JsonValue) -> Result<SpeakTranscriptPage,
             created_at_unix_ms,
             updated_at_unix_ms,
             title,
+            preview,
             app_name,
             segment_count,
             duration_ms,
@@ -1569,6 +2074,11 @@ impl SpeakBridgePort for UnixSpeakBridgeClient {
         let data = self.send_json_request(&line)?;
         decode_speak_transcript_detail(&data)
     }
+
+    fn list_snippets(&self) -> Result<Vec<SpeakSnippet>, SpeakBridgeError> {
+        let data = self.send_json_request("{\"op\":\"list_snippets\"}\n")?;
+        decode_speak_snippets(&data)
+    }
 }
 
 /// Deterministic in-memory `SpeakBridgePort` adapter compiled strictly under `test` / `feature = "sim"` (`PROG-045`).
@@ -1577,6 +2087,7 @@ impl SpeakBridgePort for UnixSpeakBridgeClient {
 pub struct SimSpeakBridge {
     summaries: Vec<SpeakTranscriptSummary>,
     details: BTreeMap<String, SpeakTranscriptDetail>,
+    snippets: Vec<SpeakSnippet>,
     unavailable_reason: Option<String>,
 }
 
@@ -1584,6 +2095,14 @@ pub struct SimSpeakBridge {
 impl SimSpeakBridge {
     /// Builds a connected simulated `OwO Speak` bridge backed by in-memory transcripts.
     pub fn with_transcripts(items: Vec<(SpeakTranscriptSummary, SpeakTranscriptDetail)>) -> Self {
+        Self::with_data(items, Vec::new())
+    }
+
+    /// Builds a connected simulated `OwO Speak` bridge backed by in-memory transcripts and Sentinel Snippets.
+    pub fn with_data(
+        items: Vec<(SpeakTranscriptSummary, SpeakTranscriptDetail)>,
+        snippets: Vec<SpeakSnippet>,
+    ) -> Self {
         let mut summaries = Vec::with_capacity(items.len());
         let mut details = BTreeMap::new();
         for (summary, detail) in items {
@@ -1593,6 +2112,7 @@ impl SimSpeakBridge {
         Self {
             summaries,
             details,
+            snippets,
             unavailable_reason: None,
         }
     }
@@ -1602,6 +2122,7 @@ impl SimSpeakBridge {
         Self {
             summaries: Vec::new(),
             details: BTreeMap::new(),
+            snippets: Vec::new(),
             unavailable_reason: Some(reason.into()),
         }
     }
@@ -1613,12 +2134,18 @@ impl SpeakBridgePort for SimSpeakBridge {
         if let Some(reason) = &self.unavailable_reason {
             return Err(SpeakBridgeError::Unavailable(reason.clone()));
         }
+        let latest_updated_at_unix_ms = self
+            .summaries
+            .iter()
+            .map(|summary| summary.updated_at_unix_ms)
+            .max();
         Ok(SpeakStatus {
             version: "sim".to_string(),
             protocol_version: 1,
             standalone: true,
             transcript_count: self.summaries.len(),
             encrypted: true,
+            latest_updated_at_unix_ms,
         })
     }
 
@@ -1655,5 +2182,12 @@ impl SpeakBridgePort for SimSpeakBridge {
             .get(id)
             .cloned()
             .ok_or_else(|| SpeakBridgeError::Protocol(format!("transcript `{id}` not found")))
+    }
+
+    fn list_snippets(&self) -> Result<Vec<SpeakSnippet>, SpeakBridgeError> {
+        if let Some(reason) = &self.unavailable_reason {
+            return Err(SpeakBridgeError::Unavailable(reason.clone()));
+        }
+        Ok(self.snippets.clone())
     }
 }

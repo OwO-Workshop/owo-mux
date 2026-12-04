@@ -68,7 +68,9 @@ pub(crate) use toast_overlay::{
     MacOsBellPlayer, detect_completed_tickets, error_should_offer_configure_hosts,
     render_toast_overlay,
 };
-pub(crate) use transcripts::{TranscriptsPanelState, render_transcripts_tab_content};
+pub(crate) use transcripts::{
+    SpeakFilterTab, TranscriptsPanelState, render_transcripts_tab_content,
+};
 
 /// Diameter in logical pixels of the status indicator dot on right-drawer tab buttons (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
 const DRAWER_TAB_INDICATOR_DOT_PX: f32 = 6.0;
@@ -233,8 +235,8 @@ pub(crate) const fn drawer_tab_tooltip(tab: RightDrawerTab, selected: bool) -> &
         (RightDrawerTab::Tickets, false) => "Switch to Tickets",
         (RightDrawerTab::Artifact, true) => "Artifacts — click to collapse",
         (RightDrawerTab::Artifact, false) => "Switch to Artifacts",
-        (RightDrawerTab::Transcripts, true) => "Transcripts — click to collapse",
-        (RightDrawerTab::Transcripts, false) => "Switch to OwO Speak Transcripts",
+        (RightDrawerTab::Transcripts, true) => "Dictation — click to collapse",
+        (RightDrawerTab::Transcripts, false) => "Switch to OwO Speak Dictation",
     }
 }
 
@@ -474,6 +476,7 @@ pub(crate) fn render_right_drawer(
         .border_1()
         .border_color(rgb(colors.border_subtle));
 
+    let compact_tabs = visible_tabs.len() >= 3;
     for &tab in visible_tabs {
         let selected = props.active_tab == tab;
         let (id, count_badge, indicator_dot) = match tab {
@@ -497,6 +500,7 @@ pub(crate) fn render_right_drawer(
             id,
             tab,
             selected,
+            compact_tabs,
             count_badge,
             indicator_dot,
             colors,
@@ -645,13 +649,15 @@ pub(crate) fn render_right_drawer(
         )
 }
 
-/// Renders one segment button (`Tickets` or `Artifacts`) inside the unified right-drawer tab switcher.
+/// Renders one segment button (`Tickets`, `Artifacts`, or `Dictation`) inside the unified right-drawer tab switcher.
 ///
 /// Clicking an inactive tab opens it; clicking the already-active tab collapses the drawer into its 32 px sliver.
+#[allow(clippy::too_many_arguments)]
 fn render_drawer_tab_button(
     id: &'static str,
     tab: RightDrawerTab,
     selected: bool,
+    compact: bool,
     count_badge: Option<usize>,
     indicator_dot_color: Option<u32>,
     colors: ThemeColors,
@@ -659,13 +665,14 @@ fn render_drawer_tab_button(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px_2()
+        .when(compact, |el| el.px_1p5())
+        .when(!compact, |el| el.px_2())
         .py_1()
         .rounded_sm()
         .cursor_pointer()
         .flex()
         .items_center()
-        .gap_1p5()
+        .gap_1()
         .bg(if selected {
             rgb(colors.bg_surface_active)
         } else {
@@ -783,6 +790,18 @@ mod tests {
         assert_eq!(
             drawer_tab_tooltip(RightDrawerTab::Artifact, false),
             "Switch to Artifacts"
+        );
+        assert_eq!(
+            format_sliver_tab_tooltip(RightDrawerTab::Transcripts, 3),
+            "Open Dictation · 3"
+        );
+        assert_eq!(
+            drawer_tab_tooltip(RightDrawerTab::Transcripts, true),
+            "Dictation — click to collapse"
+        );
+        assert_eq!(
+            drawer_tab_tooltip(RightDrawerTab::Transcripts, false),
+            "Switch to OwO Speak Dictation"
         );
     }
 

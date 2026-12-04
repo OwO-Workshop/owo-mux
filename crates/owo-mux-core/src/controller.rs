@@ -87,7 +87,7 @@ impl CockpitController {
             Panel {
                 id: PanelId::new("transcripts"),
                 slot: PanelSlot::Transcripts,
-                title: "Transcripts".into(),
+                title: "Dictation".into(),
                 visible: false,
             },
         ];

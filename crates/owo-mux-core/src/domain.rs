@@ -303,7 +303,7 @@ impl RightDrawerTab {
         match self {
             Self::Tickets => "Tickets",
             Self::Artifact => "Artifacts",
-            Self::Transcripts => "Transcripts",
+            Self::Transcripts => "Dictation",
         }
     }
 }

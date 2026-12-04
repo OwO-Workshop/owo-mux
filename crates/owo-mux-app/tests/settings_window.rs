@@ -207,6 +207,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         status_bar: owo_mux_core::StatusBarSettings::default(),
         easter_egg_packs_unlocked: false,
         hide_uninstalled_addons: false,
+        speak_tab_mode: owo_mux_core::SpeakTabMode::Auto,
         speak_transcripts_tab: false,
         terminal: owo_mux_core::TerminalSettings::default(),
     };
@@ -245,6 +246,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         status_bar: owo_mux_core::StatusBarSettings::default(),
         easter_egg_packs_unlocked: false,
         hide_uninstalled_addons: false,
+        speak_tab_mode: owo_mux_core::SpeakTabMode::Auto,
         speak_transcripts_tab: false,
         terminal: owo_mux_core::TerminalSettings::default(),
     };
@@ -402,6 +404,8 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
         notifications: NotificationSettings::default(),
         status_bar: owo_mux_core::StatusBarSettings::default(),
         hide_uninstalled_addons: false,
+        speak_tab_mode: owo_mux_core::SpeakTabMode::Auto,
+        speak_installed: false,
         speak_transcripts_tab: false,
         session_override_count: 0,
         hosts: Vec::new(),
@@ -615,6 +619,37 @@ fn settings_window_toggle_rows_wrap_subtitles_keep_switches_pinned_and_avoid_cli
     assert!(
         terminal_rounded_full_lines.is_empty(),
         "Settings Terminal tab must never use .rounded_full() on text pills or swatches (#219); found: {terminal_rounded_full_lines:?}"
+    );
+
+    let transcripts_source = include_str!("../src/panels/transcripts.rs");
+    let addons_source = include_str!("../src/panels/addons.rs");
+    assert!(
+        !transcripts_source.contains(".truncate("),
+        "Dictation panel (panels/transcripts.rs) must not use GPUI 0.2.2 .truncate() (#217)"
+    );
+    assert!(
+        !addons_source.contains(".truncate("),
+        "Add-ons panel (panels/addons.rs) must not use GPUI 0.2.2 .truncate() (#217)"
+    );
+    let transcripts_rounded_full_lines: Vec<(usize, &str)> = transcripts_source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(".rounded_full()"))
+        .map(|(idx, line)| (idx + 1, line.trim()))
+        .collect();
+    assert!(
+        transcripts_rounded_full_lines.len() <= 1,
+        "Dictation panel should only use .rounded_full() on the 6 px connection status dot, never on filter chips or badges (#219); found: {transcripts_rounded_full_lines:?}"
+    );
+    let addons_rounded_full_lines: Vec<(usize, &str)> = addons_source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(".rounded_full()"))
+        .map(|(idx, line)| (idx + 1, line.trim()))
+        .collect();
+    assert!(
+        addons_rounded_full_lines.is_empty(),
+        "Add-ons panel must never use .rounded_full() on text pills or buttons (#219); found: {addons_rounded_full_lines:?}"
     );
 
     let toggle_row_start = source

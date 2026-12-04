@@ -10,14 +10,18 @@ use owo_mux_core::{
     AddonHandoffAction, AppSettings, BridgesConfig, CockpitController, Host, HostId,
     MAX_SPEAK_RESPONSE_BYTES, MAX_USAGE_CACHE_FILE_BYTES, OWO_TOKEN_ALERT_HEX, OWO_TOKEN_HAPPY_HEX,
     OWO_TOKEN_IDLE_HEX, OWO_TOKEN_WORKING_HEX, OwOAddonId, PanelSlot, RightDrawerTab,
-    RightDrawerVisibility, SPEAK_SOCKET_IO_TIMEOUT_MS, SimSpeakBridge, SpeakBridgeError,
-    SpeakBridgePort, SpeakSpeaker, SpeakStatus, SpeakTranscriptDetail, SpeakTranscriptMode,
+    RightDrawerVisibility, SPEAK_ACTIVE_FINGERPRINT_POLL_MS, SPEAK_ACTIVE_FULL_POLL_MS,
+    SPEAK_BG_FULL_POLL_MS, SPEAK_BG_PROBE_INTERVAL_MS, SPEAK_SOCKET_IO_TIMEOUT_MS,
+    SimSpeakBridge, SpeakBridgeError, SpeakBridgePort, SpeakRefreshDecision, SpeakSnippet,
+    SpeakSpeaker, SpeakStatus, SpeakTabMode, SpeakTranscriptDetail, SpeakTranscriptMode,
     SpeakTranscriptSegment, SpeakTranscriptSummary, UnixSpeakBridgeClient, UsageCacheState,
     check_speak_peer_euid, default_speak_socket_candidates, detect_layout_preset,
-    load_usage_cache_from_env, pace_state_token_hex, parse_app_settings, parse_usage_tsv,
-    resolve_addon_handoff, resolve_owo_home_from_env, serialize_app_settings,
-    show_addons_plus_button, usage_cache_candidate_paths_with_env, validate_speak_transcript_id,
-    visible_right_drawer_tabs,
+    detect_owo_speak_installed_in, evaluate_speak_refresh_tick, load_usage_cache_from_env,
+    pace_state_token_hex, parse_app_settings, parse_panel_slot, parse_right_drawer_tab_arg,
+    parse_usage_tsv, probe_speak_store_fingerprint, resolve_addon_handoff,
+    resolve_owo_home_from_env, resolve_speak_tab_enabled, sanitize_speak_terminal_insert_text,
+    serialize_app_settings, show_addons_plus_button, speak_next_deadline_ms,
+    usage_cache_candidate_paths_with_env, validate_speak_transcript_id, visible_right_drawer_tabs,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -58,8 +62,9 @@ impl Drop for ShortSocketDir {
 }
 
 #[test]
-fn bridges_config_defaults_fail_closed_and_parse_valid_toml() -> TestResult {
+fn bridges_config_defaults_auto_mode_and_parses_valid_toml() -> TestResult {
     let default_cfg = BridgesConfig::default();
+    assert_eq!(default_cfg.speak_tab_mode, SpeakTabMode::Auto);
     assert!(!default_cfg.speak_transcripts_tab);
     assert!(default_cfg.usage_pill_enabled);
     assert!(!default_cfg.hide_uninstalled_addons);
@@ -81,6 +86,7 @@ fn bridges_config_defaults_fail_closed_and_parse_valid_toml() -> TestResult {
         usage_tsv_path = "~/.owo/cache/usage.txt"
         "#,
     )?;
+    assert_eq!(parsed.speak_tab_mode, SpeakTabMode::Always);
     assert!(parsed.speak_transcripts_tab);
     assert!(!parsed.usage_pill_enabled);
     assert!(parsed.hide_uninstalled_addons);
@@ -93,6 +99,43 @@ fn bridges_config_defaults_fail_closed_and_parse_valid_toml() -> TestResult {
         Some("~/.owo/cache/usage.txt")
     );
 
+    let legacy_false = BridgesConfig::parse_toml(
+        r#"
+        [bridges]
+        speak_transcripts_tab = false
+        "#,
+    )?;
+    assert_eq!(legacy_false.speak_tab_mode, SpeakTabMode::Auto);
+    assert!(!legacy_false.speak_transcripts_tab);
+
+    let explicit_hidden = BridgesConfig::parse_toml(
+        r#"
+        [bridges]
+        speak_tab_mode = "hidden"
+        "#,
+    )?;
+    assert_eq!(explicit_hidden.speak_tab_mode, SpeakTabMode::Hidden);
+    assert!(!explicit_hidden.speak_transcripts_tab);
+
+    let explicit_always = BridgesConfig::parse_toml(
+        r#"
+        [bridges]
+        speak_tab_mode = "always"
+        "#,
+    )?;
+    assert_eq!(explicit_always.speak_tab_mode, SpeakTabMode::Always);
+    assert!(explicit_always.speak_transcripts_tab);
+
+    let explicit_wins_over_legacy = BridgesConfig::parse_toml(
+        r#"
+        [bridges]
+        speak_transcripts_tab = true
+        speak_tab_mode = "hidden"
+        "#,
+    )?;
+    assert_eq!(explicit_wins_over_legacy.speak_tab_mode, SpeakTabMode::Hidden);
+    assert!(!explicit_wins_over_legacy.speak_transcripts_tab);
+
     let alias_parsed = BridgesConfig::parse_toml(
         r#"
         [bridges]
@@ -100,6 +143,7 @@ fn bridges_config_defaults_fail_closed_and_parse_valid_toml() -> TestResult {
         "#,
     )?;
     assert!(!alias_parsed.usage_pill_enabled);
+    assert_eq!(alias_parsed.speak_tab_mode, SpeakTabMode::Auto);
     assert!(!alias_parsed.speak_transcripts_tab);
     Ok(())
 }
@@ -137,28 +181,224 @@ fn bridges_config_rejects_unknown_keys_duplicates_and_unsafe_paths() {
         )
         .is_err()
     );
+    assert!(BridgesConfig::parse_toml("[bridges]\nspeak_tab_mode = \"invalid\"\n").is_err());
 }
 
 #[test]
-fn app_settings_persists_hide_uninstalled_addons_and_speak_transcripts_tab() -> TestResult {
+fn app_settings_persists_hide_uninstalled_addons_and_speak_tab_mode_with_legacy_migration()
+-> TestResult {
     let defaults = AppSettings::default();
     assert!(!defaults.hide_uninstalled_addons);
+    assert_eq!(defaults.speak_tab_mode, SpeakTabMode::Auto);
     assert!(!defaults.speak_transcripts_tab);
 
-    let custom = AppSettings {
+    let custom_always = AppSettings {
         hide_uninstalled_addons: true,
+        speak_tab_mode: SpeakTabMode::Always,
         speak_transcripts_tab: true,
         ..AppSettings::default()
     };
-    let encoded = serialize_app_settings(&custom);
-    let decoded = parse_app_settings(&encoded)?;
-    assert!(decoded.hide_uninstalled_addons);
-    assert!(decoded.speak_transcripts_tab);
+    let encoded_always = serialize_app_settings(&custom_always);
+    assert!(encoded_always.contains("\"speak_tab_mode\":\"always\""));
+    let decoded_always = parse_app_settings(&encoded_always)?;
+    assert!(decoded_always.hide_uninstalled_addons);
+    assert_eq!(decoded_always.speak_tab_mode, SpeakTabMode::Always);
+    assert!(decoded_always.speak_transcripts_tab);
 
-    let legacy_json = r#"{"version":1}"#;
-    let legacy_decoded = parse_app_settings(legacy_json)?;
-    assert!(!legacy_decoded.hide_uninstalled_addons);
-    assert!(!legacy_decoded.speak_transcripts_tab);
+    let custom_hidden = AppSettings {
+        speak_tab_mode: SpeakTabMode::Hidden,
+        ..AppSettings::default()
+    };
+    let encoded_hidden = serialize_app_settings(&custom_hidden);
+    assert!(encoded_hidden.contains("\"speak_tab_mode\":\"hidden\""));
+    let decoded_hidden = parse_app_settings(&encoded_hidden)?;
+    assert_eq!(decoded_hidden.speak_tab_mode, SpeakTabMode::Hidden);
+    assert!(!decoded_hidden.speak_transcripts_tab);
+
+    let legacy_true = parse_app_settings(r#"{"version":1,"speak_transcripts_tab":true}"#)?;
+    assert_eq!(legacy_true.speak_tab_mode, SpeakTabMode::Always);
+    assert!(legacy_true.speak_transcripts_tab);
+
+    let legacy_false = parse_app_settings(r#"{"version":1,"speak_transcripts_tab":false}"#)?;
+    assert_eq!(legacy_false.speak_tab_mode, SpeakTabMode::Auto);
+    assert!(!legacy_false.speak_transcripts_tab);
+
+    let legacy_omitted = parse_app_settings(r#"{"version":1}"#)?;
+    assert!(!legacy_omitted.hide_uninstalled_addons);
+    assert_eq!(legacy_omitted.speak_tab_mode, SpeakTabMode::Auto);
+    assert!(!legacy_omitted.speak_transcripts_tab);
+
+    assert!(parse_app_settings(r#"{"version":1,"speak_tab_mode":"bogus"}"#).is_err());
+    Ok(())
+}
+
+#[test]
+fn resolve_speak_tab_enabled_honors_explicit_overrides_and_auto_detection() {
+    assert!(!resolve_speak_tab_enabled(
+        SpeakTabMode::Auto,
+        SpeakTabMode::Auto,
+        false
+    ));
+    assert!(resolve_speak_tab_enabled(
+        SpeakTabMode::Auto,
+        SpeakTabMode::Auto,
+        true
+    ));
+    assert!(resolve_speak_tab_enabled(
+        SpeakTabMode::Always,
+        SpeakTabMode::Auto,
+        false
+    ));
+    assert!(resolve_speak_tab_enabled(
+        SpeakTabMode::Always,
+        SpeakTabMode::Hidden,
+        false
+    ));
+    assert!(!resolve_speak_tab_enabled(
+        SpeakTabMode::Hidden,
+        SpeakTabMode::Always,
+        true
+    ));
+    assert!(resolve_speak_tab_enabled(
+        SpeakTabMode::Auto,
+        SpeakTabMode::Always,
+        false
+    ));
+    assert!(!resolve_speak_tab_enabled(
+        SpeakTabMode::Auto,
+        SpeakTabMode::Hidden,
+        true
+    ));
+}
+
+#[test]
+fn detect_owo_speak_installed_checks_sockets_configs_and_portable_bundles_passively() -> TestResult {
+    let dir = ShortSocketDir::new("det")?;
+    let sys_apps = dir.path().join("Applications");
+    let home = dir.path().join("home");
+    let exe_dir = dir.path().join("portable/OwO Mux.app/Contents/MacOS");
+    fs::create_dir_all(&sys_apps)?;
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&exe_dir)?;
+    let fake_exe = exe_dir.join("owo-mux");
+    fs::write(&fake_exe, b"bin")?;
+
+    assert!(!detect_owo_speak_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+        None,
+    ));
+
+    let decoy_target = dir.path().join("decoy.sock");
+    fs::write(&decoy_target, b"decoy")?;
+    let compat_dir = home.join("Library/Application Support/owo-speak");
+    let sym_sock = dir.path().join("sym-override.sock");
+    symlink(&decoy_target, &sym_sock)?;
+    assert!(!detect_owo_speak_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+        sym_sock.to_str(),
+    ));
+
+    let override_sock = dir.path().join("ovr.sock");
+    let _ovr_listener = UnixListener::bind(&override_sock)?;
+    assert!(detect_owo_speak_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+        override_sock.to_str(),
+    ));
+    fs::remove_file(&override_sock)?;
+
+    fs::create_dir_all(&compat_dir)?;
+    assert!(detect_owo_speak_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+        None,
+    ));
+    fs::remove_dir_all(&compat_dir)?;
+
+    let canonical_dir = home.join("Library/Application Support/owo/speak");
+    fs::create_dir_all(&canonical_dir)?;
+    assert!(detect_owo_speak_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+        None,
+    ));
+    fs::remove_dir_all(&canonical_dir)?;
+
+    let config_file = home.join(".config/owo/speak.toml");
+    if let Some(parent) = config_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&config_file, "mux_control_socket_enabled = true\n")?;
+    assert!(detect_owo_speak_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+        None,
+    ));
+    fs::remove_file(&config_file)?;
+
+    let portable_speak = dir.path().join("portable/OwO Speak.app");
+    fs::create_dir_all(&portable_speak)?;
+    assert!(detect_owo_speak_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+        None,
+    ));
+    fs::remove_dir_all(&portable_speak)?;
+
+    let user_apps_speak = home.join("Applications/OwO Speak.app");
+    fs::create_dir_all(&user_apps_speak)?;
+    assert!(detect_owo_speak_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+        None,
+    ));
+    fs::remove_dir_all(&user_apps_speak)?;
+
+    let sys_apps_speak = sys_apps.join("OwO Speak.app");
+    fs::create_dir_all(&sys_apps_speak)?;
+    assert!(detect_owo_speak_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+        None,
+    ));
+    Ok(())
+}
+
+#[test]
+fn right_drawer_dictation_label_and_cli_aliases_preserve_wire_slug() -> TestResult {
+    assert_eq!(RightDrawerTab::Transcripts.label(), "Dictation");
+    assert_eq!(PanelSlot::Transcripts.as_str(), "transcripts");
+    assert_eq!(
+        parse_right_drawer_tab_arg("navigate_ui", "dictation")?,
+        RightDrawerTab::Transcripts
+    );
+    assert_eq!(
+        parse_right_drawer_tab_arg("navigate_ui", "transcripts")?,
+        RightDrawerTab::Transcripts
+    );
+    assert_eq!(
+        parse_panel_slot("toggle_panel", "dictation")?,
+        PanelSlot::Transcripts
+    );
+    assert_eq!(
+        parse_panel_slot("toggle_panel", "transcripts")?,
+        PanelSlot::Transcripts
+    );
+    assert_eq!(
+        sanitize_speak_terminal_insert_text("line one\r\nline two\x07\tthree\n"),
+        "line one line two three"
+    );
     Ok(())
 }
 
@@ -393,20 +633,23 @@ fn unix_speak_client_enforces_lstat_0600_getpeereid_bounds_and_round_trips_mock_
     fs::set_permissions(&live_sock, Permissions::from_mode(0o600))?;
 
     let server_thread = thread::spawn(move || {
-        for expected in 0..4 {
+        for expected in 0..5 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
             let mut req_buf = Vec::new();
             let _ = stream.read_to_end(&mut req_buf);
             let req_text = String::from_utf8_lossy(&req_buf);
-            let response: Vec<u8> = if expected == 3 {
+            let response: Vec<u8> = if expected == 4 {
                 vec![b'x'; MAX_SPEAK_RESPONSE_BYTES + 64]
             } else if req_text.contains("\"status\"") {
-                br#"{"ok":true,"data":{"version":"0.1.0","protocol_version":1,"standalone":true,"transcript_count":2,"encrypted":true}}
+                br#"{"ok":true,"data":{"version":"0.1.0","protocol_version":1,"standalone":true,"transcript_count":2,"encrypted":true,"latest_updated_at_unix_ms":4200}}
 "#.to_vec()
             } else if req_text.contains("\"list_transcripts\"") {
-                br#"{"ok":true,"data":{"total":2,"offset":0,"limit":50,"transcripts":[{"id":"mtg-01","mode":"meeting","created_at_unix_ms":1000,"updated_at_unix_ms":2000,"title":"Standup","app_bundle_id":"us.zoom.xos","app_name":"Zoom","segment_count":2,"duration_ms":3500}]}}
+                br#"{"ok":true,"data":{"total":2,"offset":0,"limit":50,"transcripts":[{"id":"mtg-01","mode":"meeting","created_at_unix_ms":1000,"updated_at_unix_ms":2000,"title":"Standup","preview":"Ship MUX-07 preview\u0007","app_bundle_id":"us.zoom.xos","app_name":"Zoom","segment_count":2,"duration_ms":3500},{"id":"dict-02","mode":"dictation","created_at_unix_ms":2500,"updated_at_unix_ms":2600,"title":null,"app_name":null,"segment_count":1,"duration_ms":1500}]}}
+"#.to_vec()
+            } else if req_text.contains("\"list_snippets\"") {
+                br#"{"ok":true,"data":{"snippets":[{"trigger":"ship-it\u0007","payload":"cargo test --workspace\u0007\n"},{"trigger":"   ","payload":"ignored"}]}}
 "#.to_vec()
             } else if req_text.contains("\"get_transcript\"") {
                 br#"{"ok":true,"data":{"record":{"record_id":"mtg-01","mode":"meeting","created_at_unix_ms":1000,"host_time_ns":1000,"segments":[{"speaker":"me","start_ms":500,"end_ms":1500,"host_time_ns":500,"text":"Ship MUX-07."},{"speaker":"others","start_ms":2000,"end_ms":3500,"host_time_ns":2000,"text":"Sounds good."}]},"updated_at_unix_ms":2000,"title":"Standup","app_context":null,"clean_text":"Ship MUX-07. Sounds good.","markdown":"[00:00.5] Me: Ship MUX-07.\n[00:02.0] Others: Sounds good.\n"}}
@@ -431,15 +674,33 @@ fn unix_speak_client_enforces_lstat_0600_getpeereid_bounds_and_round_trips_mock_
             standalone: true,
             transcript_count: 2,
             encrypted: true,
+            latest_updated_at_unix_ms: Some(4200),
         }
     );
 
     let list = client.list_transcripts(0, 50)?;
     assert_eq!(list.total, 2);
-    assert_eq!(list.transcripts.len(), 1);
+    assert_eq!(list.transcripts.len(), 2);
     assert_eq!(list.transcripts[0].id, "mtg-01");
     assert_eq!(list.transcripts[0].mode, SpeakTranscriptMode::Meeting);
     assert_eq!(list.transcripts[0].title.as_deref(), Some("Standup"));
+    assert_eq!(
+        list.transcripts[0].preview.as_deref(),
+        Some("Ship MUX-07 preview")
+    );
+    let summary_debug = format!("{:?}", list.transcripts[0]);
+    assert!(!summary_debug.contains("Ship MUX-07 preview"));
+    assert!(summary_debug.contains("[REDACTED]"));
+    assert_eq!(list.transcripts[1].preview, None);
+
+    let snippets = client.list_snippets()?;
+    assert_eq!(snippets.len(), 1);
+    assert_eq!(snippets[0].trigger, "ship-it");
+    assert_eq!(snippets[0].payload, "cargo test --workspace\n");
+    let snippet_debug = format!("{:?}", snippets[0]);
+    assert!(snippet_debug.contains("ship-it"));
+    assert!(!snippet_debug.contains("cargo test --workspace"));
+    assert!(snippet_debug.contains("[REDACTED]"));
 
     let detail = client.get_transcript("mtg-01")?;
     assert_eq!(detail.id, "mtg-01");
@@ -467,6 +728,7 @@ fn sim_speak_bridge_supports_deterministic_offline_queries() -> TestResult {
         created_at_unix_ms: 1000,
         updated_at_unix_ms: 2000,
         title: Some("Design Review".into()),
+        preview: Some("Zero network core.".into()),
         app_name: Some("Meet".into()),
         segment_count: 1,
         duration_ms: 1200,
@@ -485,14 +747,137 @@ fn sim_speak_bridge_supports_deterministic_offline_queries() -> TestResult {
         clean_text: "Zero network core.".into(),
         markdown: "[00:00.0] Me: Zero network core.\n".into(),
     };
-    let sim = SimSpeakBridge::with_transcripts(vec![(summary, detail)]);
+    let snippet = SpeakSnippet {
+        trigger: "check-all".into(),
+        payload: "cargo test --workspace".into(),
+    };
+    let sim = SimSpeakBridge::with_data(vec![(summary, detail)], vec![snippet.clone()]);
     assert_eq!(sim.fetch_status()?.transcript_count, 1);
+    assert_eq!(sim.fetch_status()?.latest_updated_at_unix_ms, Some(2000));
     assert_eq!(sim.list_transcripts(0, 10)?.transcripts[0].id, "rec-sim-1");
     assert_eq!(
         sim.get_transcript("rec-sim-1")?.clean_text,
         "Zero network core."
     );
+    assert_eq!(sim.list_snippets()?, vec![snippet]);
     Ok(())
+}
+
+#[test]
+fn speak_store_fingerprint_detects_index_snippets_and_socket_updates_without_reads() -> TestResult {
+    let dir = ShortSocketDir::new("fp")?;
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home)?;
+
+    let initial = probe_speak_store_fingerprint(Some(&home), None);
+    assert!(!initial.socket.exists);
+    assert!(!initial.canonical_index.exists);
+    assert!(!initial.compat_index.exists);
+    assert!(!initial.snippets_config.exists);
+
+    let compat_index = home.join("Library/Application Support/owo-speak/transcripts/index.enc");
+    if let Some(parent) = compat_index.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&compat_index, b"ciphertext-v1")?;
+    let after_index = probe_speak_store_fingerprint(Some(&home), None);
+    assert_ne!(after_index, initial);
+    assert!(after_index.compat_index.exists);
+
+    let tmp_replace = home.join("Library/Application Support/owo-speak/transcripts/index.enc.new");
+    fs::write(&tmp_replace, b"ciphertext-v2-longer")?;
+    fs::rename(&tmp_replace, &compat_index)?;
+    let after_replace = probe_speak_store_fingerprint(Some(&home), None);
+    assert_ne!(after_replace, after_index);
+
+    let snippets_file = home.join(".config/owo/speak/snippets.toml");
+    if let Some(parent) = snippets_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&snippets_file, b"[[snippets]]\n")?;
+    let after_snippets = probe_speak_store_fingerprint(Some(&home), None);
+    assert_ne!(after_snippets, after_replace);
+    assert!(after_snippets.snippets_config.exists);
+
+    let sock_path = dir.path().join("fp.sock");
+    let _listener = UnixListener::bind(&sock_path)?;
+    let with_sock = probe_speak_store_fingerprint(Some(&home), sock_path.to_str());
+    assert_ne!(with_sock, after_snippets);
+    assert!(with_sock.socket.exists);
+
+    let sym_sock = dir.path().join("sym.sock");
+    symlink(&sock_path, &sym_sock)?;
+    let with_sym = probe_speak_store_fingerprint(Some(&home), sym_sock.to_str());
+    assert!(!with_sym.socket.exists);
+    Ok(())
+}
+
+#[test]
+fn speak_refresh_cadence_schedule_respects_active_background_and_in_flight_bounds() {
+    assert_eq!(
+        evaluate_speak_refresh_tick(true, false, false, None, None, 10_000),
+        SpeakRefreshDecision::None
+    );
+    assert_eq!(
+        evaluate_speak_refresh_tick(true, true, true, Some(0), Some(0), 10_000),
+        SpeakRefreshDecision::None
+    );
+    assert_eq!(
+        evaluate_speak_refresh_tick(true, true, false, Some(1_000), Some(1_000), 2_000),
+        SpeakRefreshDecision::None
+    );
+    assert_eq!(
+        evaluate_speak_refresh_tick(
+            true,
+            true,
+            false,
+            Some(1_000),
+            Some(1_000),
+            1_000 + SPEAK_ACTIVE_FINGERPRINT_POLL_MS
+        ),
+        SpeakRefreshDecision::CheckFingerprint
+    );
+    assert_eq!(
+        evaluate_speak_refresh_tick(
+            true,
+            true,
+            false,
+            Some(3_500),
+            Some(1_000),
+            1_000 + SPEAK_ACTIVE_FULL_POLL_MS
+        ),
+        SpeakRefreshDecision::FullRefresh
+    );
+    assert_eq!(
+        evaluate_speak_refresh_tick(
+            false,
+            true,
+            false,
+            Some(1_000),
+            Some(1_000),
+            1_000 + SPEAK_BG_PROBE_INTERVAL_MS
+        ),
+        SpeakRefreshDecision::CheckFingerprint
+    );
+    assert_eq!(
+        evaluate_speak_refresh_tick(
+            false,
+            true,
+            false,
+            Some(9_500),
+            Some(1_000),
+            1_000 + SPEAK_BG_FULL_POLL_MS
+        ),
+        SpeakRefreshDecision::FullRefresh
+    );
+    assert_eq!(
+        speak_next_deadline_ms(true, true, false, Some(1_000), Some(1_000), Some(1_000), 1_500),
+        Some(1_000 + SPEAK_ACTIVE_FINGERPRINT_POLL_MS)
+    );
+    assert_eq!(
+        speak_next_deadline_ms(false, false, false, None, None, Some(1_000), 1_500),
+        Some(1_000 + SPEAK_BG_PROBE_INTERVAL_MS)
+    );
 }
 
 #[test]
