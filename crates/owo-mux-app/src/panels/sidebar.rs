@@ -42,13 +42,13 @@ const SIDEBAR_BUDDY_BUTTON_SIZE_PX: f32 =
 const TRANSPARENT_RGBA: u32 = 0x0000_0000;
 /// Hover tooltip copy explaining that clicking a Session's Buddy sprite opens the character picker.
 const BUDDY_SPRITE_TOOLTIP: &str = "Click to change icon";
-/// Minimum vertical pointer travel in logical pixels before a Sidebar Session press promotes into a reorder drag (`PROG-051`).
+/// Minimum vertical pointer travel in logical pixels before a Sidebar Session or Folder press promotes into a reorder drag (`PROG-051`).
 pub(crate) const SESSION_DRAG_THRESHOLD_PX: f32 = 5.0;
 /// Logical height in pixels of the horizontal accent drop-insertion indicator rendered between Sidebar items while dragging.
 const DROP_INDICATOR_HEIGHT_PX: f32 = 2.0;
 /// Vertical outset in logical pixels centering the `2 px` drop bar inside inter-item gaps without shifting row layout.
 const DROP_INDICATOR_OUTSET_PX: f32 = 3.0;
-/// Dimmed opacity applied to the dragged Session row or Condensed tile while drag-reordering is active.
+/// Dimmed opacity applied to the dragged Session row, Folder header, or Condensed tile while drag-reordering is active.
 const DRAGGED_SESSION_OPACITY: f32 = 0.55;
 /// Default display name pre-populated when creating a new Sidebar Session folder via drag-grouping or context menu (`PROG-051`).
 pub(crate) const DEFAULT_NEW_FOLDER_NAME: &str = "New Folder";
@@ -102,6 +102,15 @@ pub(crate) struct SidebarItemSpan {
     pub bottom_y_px: f32,
 }
 
+/// Entity currently pressed or dragged inside the Left Sessions Sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SidebarDragSource {
+    /// Dragging a Session row or Condensed tile to reorder, group, or move into/out of a folder.
+    Session(SessionId),
+    /// Dragging a Sidebar folder header or Condensed folder tile to reorder top-level folders.
+    Folder(String),
+}
+
 /// Resolved drag-and-drop intent computed purely from pointer Y against rendered `SidebarItemSpan`s (`RULE-024`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SidebarDropTarget {
@@ -118,14 +127,21 @@ pub(crate) enum SidebarDropTarget {
     GroupWithSession(SessionId),
     /// Move the dragged Session directly into an existing folder and expand that folder.
     IntoFolder(String),
+    /// Insert the dragged folder before `display_slot` (rendered as a `2 px` accent bar), targeting folder boundary `folder_slot_index` (`0..=folder_count`).
+    InsertFolderBefore {
+        /// Zero-based visual display boundary (`0..=display_item_count`) where the horizontal accent bar renders.
+        display_slot: usize,
+        /// Zero-based insertion boundary (`0..=folder_count`) in `controller.folders()`.
+        folder_slot_index: usize,
+    },
 }
 
-/// Pure drag-reorder and drag-to-folder state machine shared by Expanded rows and Condensed tiles (`RULE-027`).
+/// Pure drag-reorder and drag-to-folder state machine shared by Expanded rows/headers and Condensed tiles (`RULE-027`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SessionDragReorderState {
-    /// Identifier of the Session being pressed or dragged.
-    pub dragged_session_id: SessionId,
-    /// Zero-based index of `dragged_session_id` in `controller.sessions()` when the press began or refreshed.
+    /// Session or Folder currently being pressed or dragged.
+    pub source: SidebarDragSource,
+    /// Zero-based index of `source` in `controller.sessions()` or `controller.folders()` when the press began or refreshed.
     pub source_index: usize,
     /// Vertical window coordinate in logical pixels where the left mouse button was pressed.
     pub press_y_px: f32,
@@ -133,7 +149,7 @@ pub(crate) struct SessionDragReorderState {
     pub current_y_px: f32,
     /// `true` once vertical travel reaches `SESSION_DRAG_THRESHOLD_PX` (`>= 5.0 px`).
     pub is_dragging: bool,
-    /// Computed drop target (`InsertBefore`, `GroupWithSession`, or `IntoFolder`) while dragging.
+    /// Computed drop target (`InsertBefore`, `GroupWithSession`, `IntoFolder`, or `InsertFolderBefore`) while dragging.
     pub drop_target: Option<SidebarDropTarget>,
 }
 
@@ -145,7 +161,29 @@ impl SessionDragReorderState {
             return None;
         }
         Some(Self {
-            dragged_session_id: session_id,
+            source: SidebarDragSource::Session(session_id),
+            source_index,
+            press_y_px,
+            current_y_px: press_y_px,
+            is_dragging: false,
+            drop_target: None,
+        })
+    }
+
+    /// Arms a potential Folder reorder drag interaction from a left mouse-down at `press_y_px`,
+    /// returning `None` if `folder_id` is blank or `press_y_px` is non-finite.
+    pub fn begin_folder(
+        folder_id: impl Into<String>,
+        source_index: usize,
+        press_y_px: f32,
+    ) -> Option<Self> {
+        let raw_id = folder_id.into();
+        let trimmed_id = raw_id.trim();
+        if trimmed_id.is_empty() || !press_y_px.is_finite() {
+            return None;
+        }
+        Some(Self {
+            source: SidebarDragSource::Folder(trimmed_id.to_string()),
             source_index,
             press_y_px,
             current_y_px: press_y_px,
@@ -156,13 +194,14 @@ impl SessionDragReorderState {
 
     /// Updates pointer position and activates dragging once travel reaches `SESSION_DRAG_THRESHOLD_PX`.
     ///
+    /// `item_count` is `controller.sessions().len()` for Session drags or `controller.folders().len()` for Folder drags.
     /// Returns `true` only when visible drag state changed (activation or `drop_target` change)
     /// so callers avoid redundant GPUI repaints.
     pub fn update_pointer(
         &mut self,
         pointer_y_px: f32,
         spans: &[SidebarItemSpan],
-        session_count: usize,
+        item_count: usize,
     ) -> bool {
         if !pointer_y_px.is_finite() {
             return false;
@@ -175,12 +214,18 @@ impl SessionDragReorderState {
             self.is_dragging = true;
         }
         if self.is_dragging {
-            self.drop_target = compute_sidebar_drop_target(
-                self.dragged_session_id,
-                pointer_y_px,
-                spans,
-                session_count,
-            );
+            self.drop_target = match &self.source {
+                SidebarDragSource::Session(session_id) => {
+                    compute_sidebar_drop_target(*session_id, pointer_y_px, spans, item_count)
+                }
+                SidebarDragSource::Folder(folder_id) => compute_sidebar_folder_drop_target(
+                    folder_id,
+                    self.source_index,
+                    pointer_y_px,
+                    spans,
+                    item_count,
+                ),
+            };
         }
         (!was_dragging && self.is_dragging)
             || (self.is_dragging && self.drop_target != previous_target)
@@ -189,6 +234,130 @@ impl SessionDragReorderState {
     /// Returns the active `SidebarDropTarget` when dragging is active, or `None` if threshold was never met.
     pub fn active_drop_target(&self) -> Option<&SidebarDropTarget> {
         self.is_dragging.then_some(self.drop_target.as_ref()).flatten()
+    }
+
+    /// Returns `true` when `session_id` is currently being actively dragged past the threshold.
+    pub fn is_dragging_session(&self, session_id: SessionId) -> bool {
+        self.is_dragging
+            && matches!(self.source, SidebarDragSource::Session(dragged_id) if dragged_id == session_id)
+    }
+
+    /// Returns `true` when `folder_id` is currently being actively dragged past the threshold.
+    pub fn is_dragging_folder(&self, folder_id: &str) -> bool {
+        self.is_dragging
+            && matches!(&self.source, SidebarDragSource::Folder(dragged_id) if dragged_id == folder_id)
+    }
+}
+
+/// Aggregated vertical span of one rendered folder header plus any immediately following expanded child rows.
+struct FolderGroupSpan<'a> {
+    /// Stable identifier of the folder represented by this group.
+    folder_id: &'a str,
+    /// Zero-based ordinal index of this folder in `controller.folders()`.
+    folder_index: usize,
+    /// Zero-based index of this folder's `FolderHeader` inside `display_items`.
+    header_display_index: usize,
+    /// Zero-based display boundary immediately following this folder and all its expanded children.
+    after_display_index: usize,
+    /// Top logical window pixel of the folder header.
+    top_y_px: f32,
+    /// Bottom logical window pixel of the folder header or its last expanded child Session row.
+    bottom_y_px: f32,
+}
+
+/// Computes the pure folder insertion `SidebarDropTarget::InsertFolderBefore` from vertical pointer position
+/// against rendered `SidebarItemSpan`s, returning `None` on invalid inputs, fewer than 2 folders, or adjacent no-op slots (`RULE-024`).
+pub(crate) fn compute_sidebar_folder_drop_target(
+    dragged_folder_id: &str,
+    source_index: usize,
+    pointer_y_px: f32,
+    spans: &[SidebarItemSpan],
+    folder_count: usize,
+) -> Option<SidebarDropTarget> {
+    if folder_count <= 1 || source_index >= folder_count || !pointer_y_px.is_finite() {
+        return None;
+    }
+
+    let mut groups: Vec<FolderGroupSpan<'_>> = Vec::new();
+    let mut next_folder_index = 0usize;
+    for (display_index, span) in spans.iter().enumerate() {
+        match &span.kind {
+            SidebarSpanKind::FolderHeader { folder_id } => {
+                let folder_index = next_folder_index;
+                next_folder_index = next_folder_index.saturating_add(1);
+                if span.top_y_px.is_finite()
+                    && span.bottom_y_px.is_finite()
+                    && span.bottom_y_px > span.top_y_px
+                {
+                    groups.push(FolderGroupSpan {
+                        folder_id: folder_id.as_str(),
+                        folder_index,
+                        header_display_index: display_index,
+                        after_display_index: display_index.saturating_add(1),
+                        top_y_px: span.top_y_px,
+                        bottom_y_px: span.bottom_y_px,
+                    });
+                }
+            }
+            SidebarSpanKind::SessionRow {
+                folder_id: Some(row_folder_id),
+                ..
+            } => {
+                if let Some(last_group) = groups.last_mut()
+                    && last_group.folder_id == row_folder_id.as_str()
+                {
+                    last_group.after_display_index = display_index.saturating_add(1);
+                    if span.top_y_px.is_finite()
+                        && span.bottom_y_px.is_finite()
+                        && span.bottom_y_px > span.top_y_px
+                    {
+                        last_group.bottom_y_px = last_group.bottom_y_px.max(span.bottom_y_px);
+                    }
+                }
+            }
+            SidebarSpanKind::SessionRow {
+                folder_id: None, ..
+            } => {}
+        }
+    }
+
+    if groups.len() < 2 {
+        return None;
+    }
+    let last_group = groups.last()?;
+    let resolved_source_index = groups
+        .iter()
+        .find(|group| group.folder_id == dragged_folder_id)
+        .map_or(source_index, |group| group.folder_index);
+
+    let (display_slot, folder_slot_index) = groups
+        .iter()
+        .find_map(|group| {
+            let midpoint_y = (group.top_y_px + group.bottom_y_px) * 0.5;
+            (pointer_y_px < midpoint_y)
+                .then_some((group.header_display_index, group.folder_index))
+        })
+        .unwrap_or((
+            last_group.after_display_index,
+            last_group.folder_index.saturating_add(1).min(folder_count),
+        ));
+
+    drop_slot_to_target_index(resolved_source_index, folder_slot_index, folder_count)?;
+
+    Some(SidebarDropTarget::InsertFolderBefore {
+        display_slot,
+        folder_slot_index,
+    })
+}
+
+/// Extracts the visual display insertion boundary for Session or Folder horizontal drop bars (`RULE-027`).
+const fn drop_insertion_display_slot(target: Option<&SidebarDropTarget>) -> Option<usize> {
+    match target {
+        Some(
+            SidebarDropTarget::InsertBefore { display_slot, .. }
+            | SidebarDropTarget::InsertFolderBefore { display_slot, .. },
+        ) => Some(*display_slot),
+        _ => None,
     }
 }
 
@@ -1268,17 +1437,12 @@ fn render_condensed_sidebar_panel(
         );
 
     let total_display_items = display_items.len();
+    let insertion_display_slot = drop_insertion_display_slot(active_drop_target);
     for (display_index, item) in display_items.iter().enumerate() {
-        let show_drop_before = matches!(
-            active_drop_target,
-            Some(SidebarDropTarget::InsertBefore { display_slot, .. })
-                if *display_slot == display_index
-        );
-        let show_drop_after = matches!(
-            active_drop_target,
-            Some(SidebarDropTarget::InsertBefore { display_slot, .. })
-                if display_index + 1 == total_display_items && *display_slot >= total_display_items
-        );
+        let show_drop_before = insertion_display_slot == Some(display_index);
+        let show_drop_after = insertion_display_slot.is_some_and(|display_slot| {
+            display_index + 1 == total_display_items && display_slot >= total_display_items
+        });
 
         match item {
             SidebarDisplayItem::FolderHeader {
@@ -1293,6 +1457,8 @@ fn render_condensed_sidebar_panel(
                     active_drop_target,
                     Some(SidebarDropTarget::IntoFolder(target_id)) if target_id == folder_id
                 );
+                let is_dragged_folder =
+                    active_visual_drag.is_some_and(|drag| drag.is_dragging_folder(folder_id));
                 let border_color = if is_drop_into_folder {
                     colors.border_accent
                 } else if *collapsed && *has_unread_attention {
@@ -1327,13 +1493,18 @@ fn render_condensed_sidebar_panel(
                     .border_2()
                     .border_color(rgb(border_color))
                     .bg(rgb(bg_color))
+                    .when(is_dragged_folder, |el| el.opacity(DRAGGED_SESSION_OPACITY))
                     .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
                     .tooltip(simple_tooltip_builder(tooltip, colors))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |shell, _, _window, cx| {
+                        cx.listener(move |shell, event: &gpui::MouseDownEvent, _window, cx| {
                             cx.stop_propagation();
-                            shell.toggle_folder_collapsed(&click_folder_id, cx);
+                            shell.handle_sidebar_folder_mouse_down(
+                                &click_folder_id,
+                                f32::from(event.position.y),
+                                cx,
+                            );
                         }),
                     )
                     .on_mouse_down(
@@ -1389,7 +1560,7 @@ fn render_condensed_sidebar_panel(
                 let is_active = active_id == Some(session_id);
                 let is_picker_target = active_picker_session_id == Some(session_id);
                 let is_dragged_item =
-                    active_visual_drag.is_some_and(|drag| drag.dragged_session_id == session_id);
+                    active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
                 let is_group_target = matches!(
                     active_drop_target,
                     Some(SidebarDropTarget::GroupWithSession(target_id))
@@ -1768,17 +1939,12 @@ pub(crate) fn render_sidebar_panel(
         );
 
     let total_display_items = display_items.len();
+    let insertion_display_slot = drop_insertion_display_slot(active_drop_target);
     for (display_index, item) in display_items.iter().enumerate() {
-        let show_drop_before = matches!(
-            active_drop_target,
-            Some(SidebarDropTarget::InsertBefore { display_slot, .. })
-                if *display_slot == display_index
-        );
-        let show_drop_after = matches!(
-            active_drop_target,
-            Some(SidebarDropTarget::InsertBefore { display_slot, .. })
-                if display_index + 1 == total_display_items && *display_slot >= total_display_items
-        );
+        let show_drop_before = insertion_display_slot == Some(display_index);
+        let show_drop_after = insertion_display_slot.is_some_and(|display_slot| {
+            display_index + 1 == total_display_items && display_slot >= total_display_items
+        });
 
         match item {
             SidebarDisplayItem::FolderHeader {
@@ -1793,12 +1959,15 @@ pub(crate) fn render_sidebar_panel(
                     active_drop_target,
                     Some(SidebarDropTarget::IntoFolder(target_id)) if target_id == folder_id
                 );
+                let is_dragged_folder =
+                    active_visual_drag.is_some_and(|drag| drag.is_dragging_folder(folder_id));
                 let folder_rename = active_rename.filter(|state| {
                     matches!(
                         state.target(),
                         SidebarRenameTarget::Folder(target_id) if target_id == folder_id
                     )
                 });
+                let is_renaming_folder = folder_rename.is_some();
                 let chevron = if *collapsed { "▸" } else { "▾" };
                 let header_border_color = if is_drop_into_folder {
                     colors.border_accent
@@ -1847,15 +2016,23 @@ pub(crate) fn render_sidebar_panel(
                     .border_2()
                     .border_color(rgb(header_border_color))
                     .bg(rgb(header_bg_color))
+                    .when(is_dragged_folder, |el| el.opacity(DRAGGED_SESSION_OPACITY))
                     .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
+                            if is_renaming_folder {
+                                return;
+                            }
                             if event.click_count >= DOUBLE_CLICK_COUNT {
                                 shell.start_folder_rename(&click_folder_id, window, cx);
                             } else {
-                                shell.toggle_folder_collapsed(&click_folder_id, cx);
+                                shell.handle_sidebar_folder_mouse_down(
+                                    &click_folder_id,
+                                    f32::from(event.position.y),
+                                    cx,
+                                );
                             }
                         }),
                     )
@@ -2034,7 +2211,7 @@ pub(crate) fn render_sidebar_panel(
                     .child(render_sidebar_row_subtitle(subtitle, colors));
 
                 let is_dragged_item =
-                    active_visual_drag.is_some_and(|drag| drag.dragged_session_id == session_id);
+                    active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
 
                 let row = div()
                     .id(SharedString::from(format!(
@@ -2449,13 +2626,14 @@ mod tests {
     use super::{
         BUDDY_SPRITE_TOOLTIP, SESSION_DRAG_THRESHOLD_PX, SHORTCUT_STRIP_ITEMS,
         SIDEBAR_BUDDY_BUTTON_SIZE_PX, SessionDragReorderState, SessionItemPalette,
-        ShortcutStripAction, SidebarDisplayItem, SidebarDropTarget, SidebarItemSpan,
-        SidebarSpanKind, aggregate_folder_status, build_host_carousel_items,
+        ShortcutStripAction, SidebarDisplayItem, SidebarDragSource, SidebarDropTarget,
+        SidebarItemSpan, SidebarSpanKind, aggregate_folder_status, build_host_carousel_items,
         build_sidebar_display_items, build_sidebar_row_subtitle, compute_sidebar_drop_target,
-        drop_slot_to_target_index, format_condensed_folder_tooltip,
-        format_condensed_session_tooltip, format_quick_new_session_tooltip,
-        format_unread_attention_label, is_local_host_target, normalize_sidebar_note,
-        resolve_default_spawn_host, resolve_session_item_palette, sidebar_edge_toggle_tooltip,
+        compute_sidebar_folder_drop_target, drop_slot_to_target_index,
+        format_condensed_folder_tooltip, format_condensed_session_tooltip,
+        format_quick_new_session_tooltip, format_unread_attention_label, is_local_host_target,
+        normalize_sidebar_note, resolve_default_spawn_host, resolve_session_item_palette,
+        sidebar_edge_toggle_tooltip,
     };
     use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
     use crate::theme::{self, session_status_label};
@@ -3050,6 +3228,213 @@ mod tests {
             compute_sidebar_drop_target(SessionId::new(1), f32::NAN, &spans, 3),
             None
         );
+    }
+
+    #[test]
+    fn folder_drag_reorder_requires_five_pixel_threshold_and_suppresses_adjacent_noops()
+    -> Result<(), String> {
+        assert_eq!(
+            SessionDragReorderState::begin_folder("", 0, 120.0),
+            None
+        );
+        assert_eq!(
+            SessionDragReorderState::begin_folder("   ", 0, 120.0),
+            None
+        );
+        assert_eq!(
+            SessionDragReorderState::begin_folder("folder-1", 0, f32::NAN),
+            None
+        );
+        assert_eq!(
+            SessionDragReorderState::begin_folder("folder-1", 0, f32::INFINITY),
+            None
+        );
+
+        let spans = vec![
+            SidebarItemSpan {
+                kind: SidebarSpanKind::FolderHeader {
+                    folder_id: "folder-1".into(),
+                },
+                top_y_px: 40.0,
+                bottom_y_px: 70.0,
+            },
+            SidebarItemSpan {
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(1),
+                    session_index: 0,
+                    folder_id: Some("folder-1".into()),
+                },
+                top_y_px: 74.0,
+                bottom_y_px: 114.0,
+            },
+            SidebarItemSpan {
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(2),
+                    session_index: 1,
+                    folder_id: Some("folder-1".into()),
+                },
+                top_y_px: 118.0,
+                bottom_y_px: 158.0,
+            },
+            SidebarItemSpan {
+                kind: SidebarSpanKind::FolderHeader {
+                    folder_id: "folder-2".into(),
+                },
+                top_y_px: 162.0,
+                bottom_y_px: 192.0,
+            },
+            SidebarItemSpan {
+                kind: SidebarSpanKind::FolderHeader {
+                    folder_id: "folder-3".into(),
+                },
+                top_y_px: 196.0,
+                bottom_y_px: 226.0,
+            },
+            SidebarItemSpan {
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(3),
+                    session_index: 2,
+                    folder_id: Some("folder-3".into()),
+                },
+                top_y_px: 230.0,
+                bottom_y_px: 270.0,
+            },
+            SidebarItemSpan {
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(4),
+                    session_index: 3,
+                    folder_id: None,
+                },
+                top_y_px: 274.0,
+                bottom_y_px: 314.0,
+            },
+        ];
+
+        let mut drag = SessionDragReorderState::begin_folder("folder-1", 0, 55.0)
+            .ok_or_else(|| "expected finite folder press to initialize drag state".to_string())?;
+        assert_eq!(drag.source, SidebarDragSource::Folder("folder-1".into()));
+        assert!(!drag.is_dragging);
+        assert_eq!(drag.active_drop_target(), None);
+
+        assert!(!drag.update_pointer(59.9, &spans, 3));
+        assert!(!drag.is_dragging);
+        assert_eq!(drag.active_drop_target(), None);
+
+        assert!(!drag.update_pointer(50.1, &spans, 3));
+        assert!(!drag.is_dragging);
+
+        assert!(!drag.update_pointer(f32::NAN, &spans, 3));
+        assert!(!drag.is_dragging);
+
+        assert!(drag.update_pointer(60.0, &spans, 3));
+        assert!(drag.is_dragging);
+        assert!(drag.is_dragging_folder("folder-1"));
+        assert!(!drag.is_dragging_folder("folder-2"));
+        assert!(!drag.is_dragging_session(SessionId::new(1)));
+        assert_eq!(drag.active_drop_target(), None);
+
+        assert!(drag.update_pointer(180.0, &spans, 3));
+        assert_eq!(
+            drag.active_drop_target(),
+            Some(&SidebarDropTarget::InsertFolderBefore {
+                display_slot: 4,
+                folder_slot_index: 2,
+            })
+        );
+
+        assert!(drag.update_pointer(250.0, &spans, 3));
+        assert_eq!(
+            drag.active_drop_target(),
+            Some(&SidebarDropTarget::InsertFolderBefore {
+                display_slot: 6,
+                folder_slot_index: 3,
+            })
+        );
+
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-1", 0, 20.0, &spans, 3),
+            None
+        );
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-1", 0, 120.0, &spans, 3),
+            None
+        );
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-1", 0, 300.0, &spans, 3),
+            Some(SidebarDropTarget::InsertFolderBefore {
+                display_slot: 6,
+                folder_slot_index: 3,
+            })
+        );
+
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-2", 1, 50.0, &spans, 3),
+            Some(SidebarDropTarget::InsertFolderBefore {
+                display_slot: 0,
+                folder_slot_index: 0,
+            })
+        );
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-2", 1, 130.0, &spans, 3),
+            None
+        );
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-2", 1, 180.0, &spans, 3),
+            None
+        );
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-2", 1, 260.0, &spans, 3),
+            Some(SidebarDropTarget::InsertFolderBefore {
+                display_slot: 6,
+                folder_slot_index: 3,
+            })
+        );
+
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-3", 2, 50.0, &spans, 3),
+            Some(SidebarDropTarget::InsertFolderBefore {
+                display_slot: 0,
+                folder_slot_index: 0,
+            })
+        );
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-3", 2, 130.0, &spans, 3),
+            Some(SidebarDropTarget::InsertFolderBefore {
+                display_slot: 3,
+                folder_slot_index: 1,
+            })
+        );
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-3", 2, 180.0, &spans, 3),
+            None
+        );
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-3", 2, 260.0, &spans, 3),
+            None
+        );
+
+        let no_root_spans = &spans[..6];
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-1", 0, 260.0, no_root_spans, 3),
+            Some(SidebarDropTarget::InsertFolderBefore {
+                display_slot: 6,
+                folder_slot_index: 3,
+            })
+        );
+
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-1", 0, 200.0, &spans, 1),
+            None
+        );
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-1", 0, 200.0, &[], 3),
+            None
+        );
+        assert_eq!(
+            compute_sidebar_folder_drop_target("folder-1", 0, f32::NAN, &spans, 3),
+            None
+        );
+        Ok(())
     }
 
     #[test]
