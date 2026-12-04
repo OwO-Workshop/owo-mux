@@ -14,13 +14,13 @@ pub const PENDING_CURSOR_MOVE_TIMEOUT_MS: u64 = 200;
 
 /// Maximum arrow or backspace (`0x7F`) steps allowed for a single highlight-and-delete operation.
 /// Enforced all-or-nothing so selections exceeding this cap are refused rather than half-deleted.
-pub const MAX_SELECTION_DELETE_STEPS: usize = 2048;
+pub const MAX_SELECTION_DELETE_STEPS: usize = 4096;
 
 /// Total monotonic millisecond budget for a 3-phase anchor-verified multi-row selection delete.
-/// 500 ms covers Phase 1 cursor positioning, Phase 2 burst, and Phase 3 convergence across local and SSH/tmux PTYs.
-pub const SELECTION_DELETE_TIMEOUT_MS: u64 = 500;
+/// 2500 ms covers Phase 1 cursor positioning, Phase 2 burst, and Phase 3 convergence across local and remote SSH/tmux PTYs.
+pub const SELECTION_DELETE_TIMEOUT_MS: u64 = 2_500;
 
-/// Maximum Phase 3 anchor-convergence iterations allowed within the 500 ms budget.
+/// Maximum Phase 3 anchor-convergence iterations allowed within the 2500 ms budget.
 /// 16 rounds bounds worst-case redraw churn while comfortably covering multi-paragraph wrap deltas.
 const MAX_SELECTION_DELETE_PHASE3_ROUNDS: usize = 16;
 
@@ -1924,17 +1924,116 @@ fn snap_end_point_backward(
     })
 }
 
-/// Returns `true` when any selected cell in `raw_start..=raw_end` touches non-blank content outside `region`'s editable contract.
-fn selection_touches_non_editable_output(
+/// Returns `true` when `row` is the matching top border row (`box_top - 1`) of a Layer 2 `TuiPromptBox`.
+fn is_tui_prompt_box_top_border_row(
+    snapshot: &TerminalSnapshot,
+    row: u16,
+    region: &PromptRegion,
+) -> bool {
+    if region.layer != PromptRegionLayer::TuiPromptBox || region.box_top.checked_sub(1) != Some(row)
+    {
+        return false;
+    }
+    let row_index = usize::from(row);
+    let outer_left = usize::from(region.outer_left);
+    let outer_right = usize::from(region.outer_right);
+    match_horizontal_rule_row(snapshot, row_index) == Some((outer_left, outer_right))
+        || match_unicode_box_top_border(snapshot, row_index)
+            .is_some_and(|(_, left, right)| left == outer_left && right == outer_right)
+}
+
+/// Returns `true` when `row` is the matching bottom border row (`box_bottom + 1`) of a Layer 2 `TuiPromptBox`.
+fn is_tui_prompt_box_bottom_border_row(
+    snapshot: &TerminalSnapshot,
+    row: u16,
+    region: &PromptRegion,
+) -> bool {
+    if region.layer != PromptRegionLayer::TuiPromptBox
+        || region.box_bottom.checked_add(1) != Some(row)
+    {
+        return false;
+    }
+    let row_index = usize::from(row);
+    let outer_left = usize::from(region.outer_left);
+    let outer_right = usize::from(region.outer_right);
+    match_horizontal_rule_row(snapshot, row_index) == Some((outer_left, outer_right))
+        || UNICODE_BOX_FAMILIES.iter().any(|&family| {
+            matches_unicode_box_bottom_border(snapshot, row_index, family, outer_left, outer_right)
+        })
+}
+
+/// Resolves the prompt region for a selection, probing `raw_start.row + 1` when `raw_start.row` sits on a `TuiPromptBox` top border.
+fn detect_prompt_region_for_selection(
+    snapshot: &TerminalSnapshot,
+    raw_start: TerminalCellPoint,
+    raw_end: TerminalCellPoint,
+    shell_state: PromptShellState,
+) -> Option<PromptRegion> {
+    if let Some(region) = detect_prompt_region(
+        snapshot,
+        raw_start.row,
+        ClickCursorTrigger::PlainClick,
+        shell_state,
+    ) {
+        return Some(region);
+    }
+    if raw_start.row >= raw_end.row {
+        return None;
+    }
+    let start_idx = usize::from(raw_start.row);
+    let is_top_border_candidate = match_horizontal_rule_row(snapshot, start_idx).is_some()
+        || match_unicode_box_top_border(snapshot, start_idx).is_some();
+    if !is_top_border_candidate {
+        return None;
+    }
+    let next_row = raw_start.row.checked_add(1)?;
+    let region = detect_tui_prompt_box_at(snapshot, next_row)?;
+    (region.box_top == next_row
+        && is_tui_prompt_box_top_border_row(snapshot, raw_start.row, &region))
+    .then_some(region)
+}
+
+/// Clamps selection endpoints that land on a `TuiPromptBox`'s own top (`box_top - 1`) or bottom (`box_bottom + 1`) border row into `box_top..=box_bottom`.
+fn clamp_tui_prompt_box_border_bounds(
     snapshot: &TerminalSnapshot,
     region: &PromptRegion,
     raw_start: TerminalCellPoint,
     raw_end: TerminalCellPoint,
+) -> Option<(TerminalCellPoint, TerminalCellPoint)> {
+    let effective_start = if is_tui_prompt_box_top_border_row(snapshot, raw_start.row, region) {
+        let top_span = region.row_span(region.box_top)?;
+        TerminalCellPoint {
+            col: top_span.min_col,
+            row: region.box_top,
+        }
+    } else {
+        raw_start
+    };
+    let effective_end = if is_tui_prompt_box_bottom_border_row(snapshot, raw_end.row, region) {
+        let bottom_span = region.row_span(region.box_bottom)?;
+        TerminalCellPoint {
+            col: bottom_span.max_col,
+            row: region.box_bottom,
+        }
+    } else {
+        raw_end
+    };
+    (effective_start <= effective_end).then_some((effective_start, effective_end))
+}
+
+/// Returns `true` when any selected cell in `raw_bounds` / `effective_bounds` touches non-blank content outside `region`'s editable contract.
+fn selection_touches_non_editable_output(
+    snapshot: &TerminalSnapshot,
+    region: &PromptRegion,
+    raw_bounds: (TerminalCellPoint, TerminalCellPoint),
+    effective_bounds: (TerminalCellPoint, TerminalCellPoint),
 ) -> bool {
-    if raw_start.row < region.box_top || raw_end.row > region.box_bottom {
+    let (raw_start, raw_end) = raw_bounds;
+    let (effective_start, effective_end) = effective_bounds;
+    if effective_start.row < region.box_top || effective_end.row > region.box_bottom {
         return true;
     }
-    for row in raw_start.row..=raw_end.row {
+    for row in effective_start.row..=effective_end.row {
         let Some(cells) = snapshot.row_cells(usize::from(row)) else {
             return true;
         };
@@ -2809,21 +2908,23 @@ pub(crate) fn plan_selection_delete_with_text(
     shell_state: PromptShellState,
     now_ms: u64,
 ) -> Option<(SelectionDeletePlan, String)> {
-    if context.mouse_tracking_enabled
-        || context.active_screen_is_alternate
-        || !context.viewport_is_active
-    {
+    if context.active_screen_is_alternate || !context.viewport_is_active {
         return None;
     }
 
     let (raw_start, raw_end) = selection.normalized_bounds(snapshot)?;
-    let region = detect_prompt_region(
+    let region = detect_prompt_region_for_selection(snapshot, raw_start, raw_end, shell_state)?;
+    if context.mouse_tracking_enabled && region.layer != PromptRegionLayer::TuiPromptBox {
+        return None;
+    }
+    let (effective_start, effective_end) =
+        clamp_tui_prompt_box_border_bounds(snapshot, &region, raw_start, raw_end)?;
+    if selection_touches_non_editable_output(
         snapshot,
-        raw_start.row,
-        ClickCursorTrigger::PlainClick,
-        shell_state,
-    )?;
-    if selection_touches_non_editable_output(snapshot, &region, raw_start, raw_end) {
+        &region,
+        (raw_start, raw_end),
+        (effective_start, effective_end),
+    ) {
         return None;
     }
 
@@ -2832,15 +2933,15 @@ pub(crate) fn plan_selection_delete_with_text(
         logical_line_row_bounds(snapshot, usize::from(cursor.point.row));
     let logical_top = raw_logical_top.max(usize::from(region.box_top));
     let logical_bottom = raw_logical_bottom.min(usize::from(region.box_bottom));
-    let start_row = usize::from(raw_start.row);
-    let end_row = usize::from(raw_end.row);
+    let start_row = usize::from(effective_start.row);
+    let end_row = usize::from(effective_end.row);
 
     if start_row >= logical_top && end_row <= logical_bottom {
         return plan_single_logical_line_selection_delete(
             snapshot,
             &region,
             cursor,
-            (raw_start, raw_end),
+            (effective_start, effective_end),
             (logical_top, logical_bottom),
             context,
         );
@@ -2851,7 +2952,7 @@ pub(crate) fn plan_selection_delete_with_text(
         snapshot,
         &region,
         cursor,
-        (raw_start, raw_end),
+        (effective_start, effective_end),
         context,
         now_ms,
     )
@@ -2859,9 +2960,10 @@ pub(crate) fn plan_selection_delete_with_text(
 
 /// Plans an atomic single-line (`Immediate`) or 3-phase anchor-verified multi-row (`ClosedLoop`) deletion for `selection`.
 ///
-/// Enforces every hard safety gate (`!mouse_tracking_enabled`, `!active_screen_is_alternate`,
-/// `viewport_is_active`, editable prompt region bounds, collapsed paste/image chip refusal, and
-/// all-or-nothing `MAX_SELECTION_DELETE_STEPS = 2048` cap), returning `None` whenever deletion is unsafe.
+/// Enforces every hard safety gate (`!active_screen_is_alternate`, `viewport_is_active`,
+/// `!mouse_tracking_enabled` except verified normal-screen `TuiPromptBox` composers, editable prompt
+/// region bounds with prompt-box border clamping, collapsed paste/image chip refusal, and
+/// all-or-nothing `MAX_SELECTION_DELETE_STEPS = 4096` cap), returning `None` whenever deletion is unsafe.
 pub fn plan_selection_delete(
     session_id: SessionId,
     snapshot: &TerminalSnapshot,
@@ -2890,9 +2992,9 @@ pub fn advance_selection_delete(
     now_ms: u64,
 ) -> SelectionDeleteStep {
     if now_ms >= job.deadline_ms
-        || context.mouse_tracking_enabled
         || context.active_screen_is_alternate
         || !context.viewport_is_active
+        || (context.mouse_tracking_enabled && job.region_layer != PromptRegionLayer::TuiPromptBox)
     {
         return SelectionDeleteStep::Abort;
     }
