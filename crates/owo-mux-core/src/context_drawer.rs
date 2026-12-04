@@ -87,23 +87,23 @@ pub enum ContextPluginStatusDot {
 pub struct ContextPluginTile {
     /// Unique identifier dispatched when the tile is clicked.
     pub id: ContextPluginId,
-    /// Concise primary label displayed on the tile's top row.
+    /// Concise plugin name surfaced in hover tooltips and accessibility metadata.
     pub title: String,
-    /// Concise secondary context label displayed on the tile's bottom row.
+    /// Concise secondary context label surfaced in hover tooltips and accessibility metadata.
     pub subtitle: String,
-    /// Compact Unicode glyph displayed beside the title.
+    /// Compact fallback Unicode glyph identifying the plugin in text-only contexts.
     pub glyph: &'static str,
     /// Source classification (`BuiltIn`, `SiblingApp`, or `WasmPanel`).
     pub kind: ContextPluginKind,
     /// Optional keyboard shortcut hint shown in tooltips (`⌘⇧T`, `⌘⇧A`).
     pub shortcut_hint: Option<&'static str>,
-    /// Optional live count displayed right-aligned on the tile's top row.
+    /// Optional live count displayed beside the geometric icon inside the tile and in hover tooltips.
     pub count: Option<usize>,
-    /// Optional 6 px live status dot rendered ahead of the glyph.
+    /// Optional 6 px live status dot rendered ahead of the geometric icon.
     pub status_dot: Option<ContextPluginStatusDot>,
     /// True when this tile corresponds to the currently visible Context Panel body.
     pub selected: bool,
-    /// Hover tooltip copy describing the tile and any keyboard shortcut.
+    /// Hover tooltip copy describing the plugin name, context, count, and any keyboard shortcut.
     pub tooltip: String,
 }
 
@@ -197,19 +197,21 @@ fn format_tickets_subtitle(raw: Option<&str>) -> String {
         .to_string()
 }
 
-/// Builds a concise, human-readable hover tooltip for a Context Drawer plugin tile.
+/// Builds a concise, human-readable hover tooltip for an icon-first Context Drawer plugin tile.
 fn format_plugin_tile_tooltip(
     title: &str,
-    subtitle: &str,
+    context: &str,
+    count: Option<usize>,
     shortcut_hint: Option<&'static str>,
-    selected: bool,
 ) -> String {
-    match (selected, shortcut_hint) {
-        (true, Some(keys)) => format!("{title} · {subtitle} ({keys})"),
-        (false, Some(keys)) => format!("Switch to {title} · {subtitle} ({keys})"),
-        (true, None) => format!("{title} · {subtitle}"),
-        (false, None) => format!("Switch to {title} · {subtitle}"),
+    let mut tooltip = format!("{title} · {context}");
+    if let Some(count) = count {
+        tooltip.push_str(&format!(" ({count})"));
     }
+    if let Some(keys) = shortcut_hint {
+        tooltip.push_str(&format!(" · {keys}"));
+    }
+    tooltip
 }
 
 /// Projects the deterministic ordered list of Context Drawer plugin tiles from pure drawer state.
@@ -230,40 +232,42 @@ pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<C
     } else {
         None
     };
+    let tickets_count = Some(inputs.tickets_count);
     tiles.push(ContextPluginTile {
         id: ContextPluginId::Tickets,
         title: "Tickets".to_string(),
         tooltip: format_plugin_tile_tooltip(
             "Tickets",
             &tickets_subtitle,
+            tickets_count,
             Some("⌘⇧T"),
-            tickets_selected,
         ),
         subtitle: tickets_subtitle,
         glyph: "☰",
         kind: ContextPluginKind::BuiltIn,
         shortcut_hint: Some("⌘⇧T"),
-        count: Some(inputs.tickets_count),
+        count: tickets_count,
         status_dot: tickets_status_dot,
         selected: tickets_selected,
     });
 
     let artifacts_selected = *inputs.active_plugin == ContextPluginId::Artifacts;
     let artifacts_subtitle = "This session".to_string();
+    let artifacts_count = Some(inputs.artifacts_count);
     tiles.push(ContextPluginTile {
         id: ContextPluginId::Artifacts,
         title: "Artifacts".to_string(),
         tooltip: format_plugin_tile_tooltip(
             "Artifacts",
             &artifacts_subtitle,
+            artifacts_count,
             Some("⌘⇧A"),
-            artifacts_selected,
         ),
         subtitle: artifacts_subtitle,
         glyph: "◧",
         kind: ContextPluginKind::BuiltIn,
         shortcut_hint: Some("⌘⇧A"),
-        count: Some(inputs.artifacts_count),
+        count: artifacts_count,
         status_dot: inputs
             .artifacts_loading
             .then_some(ContextPluginStatusDot::Syncing),
@@ -276,10 +280,11 @@ pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<C
             .dictation_busy_label
             .map(str::trim)
             .filter(|label| !label.is_empty());
-        let (dictation_subtitle, dictation_status_dot, dictation_count) =
+        let (dictation_subtitle, dictation_tooltip_context, dictation_status_dot, dictation_count) =
             if let Some(busy_label) = busy {
                 (
                     busy_label.to_string(),
+                    busy_label,
                     Some(ContextPluginStatusDot::Syncing),
                     None,
                 )
@@ -293,22 +298,33 @@ pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<C
                 } else {
                     ContextPluginStatusDot::Offline
                 };
+                let tooltip_context = if inputs.dictation_connected && !inputs.dictation_has_error {
+                    "OwO Speak · Live"
+                } else {
+                    "OwO Speak"
+                };
                 (
                     "OwO Speak".to_string(),
+                    tooltip_context,
                     Some(dot),
                     (inputs.dictation_count > 0).then_some(inputs.dictation_count),
                 )
             } else {
-                ("Install OwO Speak".to_string(), None, None)
+                (
+                    "Install OwO Speak".to_string(),
+                    "Install OwO Speak",
+                    None,
+                    None,
+                )
             };
         tiles.push(ContextPluginTile {
             id: ContextPluginId::Dictation,
             title: "Dictation".to_string(),
             tooltip: format_plugin_tile_tooltip(
                 "Dictation",
-                &dictation_subtitle,
+                dictation_tooltip_context,
+                dictation_count,
                 None,
-                dictation_selected,
             ),
             subtitle: dictation_subtitle,
             glyph: "◎",
@@ -340,12 +356,7 @@ pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<C
         tiles.push(ContextPluginTile {
             id: ContextPluginId::Control,
             title: "OwO Control".to_string(),
-            tooltip: format_plugin_tile_tooltip(
-                "OwO Control",
-                &control_subtitle,
-                None,
-                control_selected,
-            ),
+            tooltip: format_plugin_tile_tooltip("OwO Control", &control_subtitle, None, None),
             subtitle: control_subtitle,
             glyph: "◈",
             kind: ContextPluginKind::SiblingApp,
@@ -366,7 +377,7 @@ pub fn build_context_plugin_tiles(inputs: &ContextDrawerTileInputs<'_>) -> Vec<C
             inputs.active_plugin,
             ContextPluginId::Wasm(active_id) if active_id == &plugin.id
         );
-        let tooltip = format_plugin_tile_tooltip(&title, &subtitle, None, selected);
+        let tooltip = format_plugin_tile_tooltip(&title, &subtitle, None, None);
         tiles.push(ContextPluginTile {
             id: ContextPluginId::Wasm(plugin.id.clone()),
             title,
@@ -433,4 +444,33 @@ pub fn context_tile_row_ranges(total_tile_slots: usize, cols: usize) -> Vec<Rang
         start = end;
     }
     ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_plugin_tile_tooltip;
+
+    #[test]
+    fn format_plugin_tile_tooltip_handles_optional_count_and_shortcut_combinations() {
+        assert_eq!(
+            format_plugin_tile_tooltip("Tickets", "owo-mux", Some(1), Some("⌘⇧T")),
+            "Tickets · owo-mux (1) · ⌘⇧T"
+        );
+        assert_eq!(
+            format_plugin_tile_tooltip("Tickets", "Current repo", None, Some("⌘⇧T")),
+            "Tickets · Current repo · ⌘⇧T"
+        );
+        assert_eq!(
+            format_plugin_tile_tooltip("Artifacts", "This session", Some(7), Some("⌘⇧A")),
+            "Artifacts · This session (7) · ⌘⇧A"
+        );
+        assert_eq!(
+            format_plugin_tile_tooltip("Dictation", "OwO Speak · Live", Some(19), None),
+            "Dictation · OwO Speak · Live (19)"
+        );
+        assert_eq!(
+            format_plugin_tile_tooltip("Dictation", "Install OwO Speak", None, None),
+            "Dictation · Install OwO Speak"
+        );
+    }
 }
