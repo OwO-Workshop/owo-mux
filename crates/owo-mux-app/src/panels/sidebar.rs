@@ -1807,6 +1807,9 @@ fn render_expanded_sidebar_menu_card(
     cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
     let target = item.target.clone();
+    let close_target = item.target.clone();
+    let is_closable = item.target.is_closable_tab();
+    let close_button_id = format!("close-{}", item.id);
     let active = item.active;
     let icon_color = if active {
         colors.accent_primary
@@ -1814,6 +1817,42 @@ fn render_expanded_sidebar_menu_card(
         colors.text_secondary
     };
     let subtitle = sidebar_menu_item_subtitle(&item.target);
+    let trailing_action: AnyElement = if is_closable {
+        div()
+            .id(SharedString::from(close_button_id))
+            .flex_shrink_0()
+            .px_1()
+            .rounded_sm()
+            .text_xs()
+            .text_color(rgb(colors.text_muted))
+            .hover(|style| {
+                style
+                    .bg(rgb(colors.bg_surface))
+                    .text_color(rgb(colors.text_primary))
+            })
+            .tooltip(simple_tooltip_builder("Close tab", colors))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, _, window, cx| {
+                    cx.stop_propagation();
+                    shell.close_sidebar_menu_tab(close_target.clone(), window, cx);
+                }),
+            )
+            .child("×")
+            .into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .px_1()
+            .text_xs()
+            .text_color(rgb(if active {
+                colors.text_primary
+            } else {
+                colors.text_muted
+            }))
+            .child("›")
+            .into_any_element()
+    };
 
     div()
         .id(SharedString::from(item.id.clone()))
@@ -1932,18 +1971,7 @@ fn render_expanded_sidebar_menu_card(
                         ),
                 ),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .px_1()
-                .text_xs()
-                .text_color(rgb(if active {
-                    colors.text_primary
-                } else {
-                    colors.text_muted
-                }))
-                .child("›"),
-        )
+        .child(trailing_action)
         .into_any_element()
 }
 

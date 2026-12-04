@@ -1120,9 +1120,9 @@ code {{ font-family: ui-monospace, \"SF Mono\", Menlo, monospace; font-size: 12p
 pub enum SidebarMenuTarget {
     /// Opens an `owo-ui://<surface>/` surface inside Center Stage.
     OwOUi(OwOUiSurface),
-    /// Focuses the currently active local HTML artifact inside Center Stage.
+    /// Focuses an open local HTML artifact inside Center Stage.
     ActiveArtifact {
-        /// Canonical path to the active local HTML artifact.
+        /// Canonical path to the open local HTML artifact.
         path: PathBuf,
         /// Display title for the artifact.
         title: String,
@@ -1134,7 +1134,26 @@ pub enum SidebarMenuTarget {
     },
 }
 
-/// Pure view model for one row in the Left Sidebar `MENUS` section below `SESSIONS`.
+impl SidebarMenuTarget {
+    /// Returns `true` for ephemeral Center Stage menu/product/artifact tabs that render a close `×` button.
+    pub const fn is_closable_tab(&self) -> bool {
+        matches!(self, Self::OwOUi(_) | Self::ActiveArtifact { .. })
+    }
+
+    /// Returns `true` when this target refers to the same Center Stage view as `view`.
+    pub fn matches_center_view(&self, view: &CenterStageView) -> bool {
+        match (self, view) {
+            (Self::OwOUi(a), CenterStageView::OwOUi { surface: b }) => a == b,
+            (
+                Self::ActiveArtifact { path: a, .. },
+                CenterStageView::Artifact { path: b, .. },
+            ) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Pure view model for one row in the Left Sidebar ephemeral menu/app section below `SESSIONS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarMenuItem {
     /// Stable GPUI element identifier for this menu row.
@@ -1151,78 +1170,172 @@ pub struct SidebarMenuItem {
     pub active: bool,
 }
 
-/// Local product presence flags driving which entries appear under Left Sidebar `MENUS`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SidebarMenuInstalledProducts {
-    /// True when the `owo` CLI binary is installed at a trusted local path.
-    pub owo_cli: bool,
-    /// True when `OwO Speak` is detected locally.
-    pub speak: bool,
-    /// True when `OwO Hardware Studio` is detected locally.
-    pub hardware: bool,
-    /// True when `OwO Harness` is detected locally.
-    pub harness: bool,
+/// Returns `true` when two `CenterStageView` entries represent the same deduplicated Center Stage tab.
+fn same_center_tab(left: &CenterStageView, right: &CenterStageView) -> bool {
+    match (left, right) {
+        (CenterStageView::OwOUi { surface: a }, CenterStageView::OwOUi { surface: b }) => a == b,
+        (
+            CenterStageView::Artifact { path: a, .. },
+            CenterStageView::Artifact { path: b, .. },
+        ) => a == b,
+        _ => false,
+    }
 }
 
-/// Builds the ordered Left Sidebar `MENUS` items rendered below `SESSIONS` (`RULE-024`, `RULE-027`).
-///
-/// Always includes `Settings` (`OwOUiSurface::Mux`), adds detected local OwO products (`OwO Control`,
-/// `OwO Speak`, `Hardware Studio`, `OwO Harness`, `Approvals`), includes any currently active
-/// `owo-ui` surface so external `owo ui <surface>` commands stay highlighted, and appends the
-/// active Center Stage `Artifact` when one is open.
-pub fn build_sidebar_menu_items(
-    installed: SidebarMenuInstalledProducts,
-    active_center_view: &CenterStageView,
-) -> Vec<SidebarMenuItem> {
-    let active_surface = active_center_view.surface();
-    let mut items = Vec::with_capacity(6);
+/// Deterministic 64-bit FNV-1a hash producing stable collision-free GPUI element IDs for open artifact tabs.
+fn artifact_tab_id_hash(path: &Path) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in path.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
 
-    let mut push_surface = |surface: OwOUiSurface| {
-        items.push(SidebarMenuItem {
+/// Ordered deduplicated list of ephemeral open Center Stage tabs (menu surfaces & local HTML artifacts) (`RULE-024`, `RULE-027`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenCenterTabList {
+    tabs: Vec<CenterStageView>,
+}
+
+impl OpenCenterTabList {
+    /// Creates an empty open-tabs list (zero persistent sidebar menu items).
+    pub fn new() -> Self {
+        Self { tabs: Vec::new() }
+    }
+
+    /// Returns `true` when no ephemeral menu/product/artifact tabs are open.
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    /// Returns the number of currently open ephemeral Center Stage tabs.
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// Returns the ordered slice of open non-Terminal `CenterStageView` tabs.
+    pub fn tabs(&self) -> &[CenterStageView] {
+        &self.tabs
+    }
+
+    /// Adds `view` to the open tabs list idempotently (deduplicated by `OwOUiSurface` or artifact `path`).
+    ///
+    /// Ignores `CenterStageView::Terminal` and returns `true` only when a new tab was inserted.
+    pub fn open(&mut self, view: CenterStageView) -> bool {
+        if view.is_terminal() {
+            return false;
+        }
+        if let Some(existing) = self.tabs.iter_mut().find(|tab| same_center_tab(tab, &view)) {
+            if let (
+                CenterStageView::Artifact {
+                    title: existing_title,
+                    ..
+                },
+                CenterStageView::Artifact {
+                    title: next_title, ..
+                },
+            ) = (existing, &view)
+                && !next_title.trim().is_empty()
+            {
+                *existing_title = next_title.clone();
+            }
+            return false;
+        }
+        self.tabs.push(view);
+        true
+    }
+
+    /// Removes the tab matching `target`, returning `true` when an open tab was removed.
+    pub fn close_target(&mut self, target: &SidebarMenuTarget) -> bool {
+        if !target.is_closable_tab() {
+            return false;
+        }
+        let before = self.tabs.len();
+        self.tabs.retain(|tab| !target.matches_center_view(tab));
+        self.tabs.len() != before
+    }
+
+    /// Removes the tab matching `view`, returning `true` when an open tab was removed.
+    pub fn close_view(&mut self, view: &CenterStageView) -> bool {
+        if view.is_terminal() {
+            return false;
+        }
+        let before = self.tabs.len();
+        self.tabs.retain(|tab| !same_center_tab(tab, view));
+        self.tabs.len() != before
+    }
+
+    /// Removes all open local HTML artifact tabs, returning `true` when at least one tab was removed.
+    pub fn close_artifacts(&mut self) -> bool {
+        let before = self.tabs.len();
+        self.tabs
+            .retain(|tab| !matches!(tab, CenterStageView::Artifact { .. }));
+        self.tabs.len() != before
+    }
+
+    /// Clears every open tab (used on app shutdown).
+    pub fn clear(&mut self) {
+        self.tabs.clear();
+    }
+}
+
+/// Converts one non-Terminal `CenterStageView` tab into its `SidebarMenuItem` projection.
+fn center_tab_to_sidebar_menu_item(
+    tab: &CenterStageView,
+    active_center_view: &CenterStageView,
+) -> Option<SidebarMenuItem> {
+    match tab {
+        CenterStageView::Terminal => None,
+        CenterStageView::OwOUi { surface } => Some(SidebarMenuItem {
             id: format!("sidebar-menu-{}", surface.as_str()),
             label: surface.label().to_string(),
             glyph: surface.glyph(),
             tooltip: format!("{} ({})", surface.label(), surface.uri()),
-            target: SidebarMenuTarget::OwOUi(surface),
-            active: active_surface == Some(surface),
-        });
-    };
+            target: SidebarMenuTarget::OwOUi(*surface),
+            active: active_center_view.surface() == Some(*surface),
+        }),
+        CenterStageView::Artifact { path, title } => {
+            let display_title = tab.title();
+            Some(SidebarMenuItem {
+                id: format!("sidebar-menu-artifact-{:016x}", artifact_tab_id_hash(path)),
+                label: display_title.clone(),
+                glyph: "◧",
+                tooltip: format!("Artifact: {display_title} ({})", path.display()),
+                target: SidebarMenuTarget::ActiveArtifact {
+                    path: path.clone(),
+                    title: title.clone(),
+                },
+                active: active_center_view.artifact_path() == Some(path.as_path()),
+            })
+        }
+    }
+}
 
-    push_surface(OwOUiSurface::Mux);
-    if installed.owo_cli || active_surface == Some(OwOUiSurface::Config) {
-        push_surface(OwOUiSurface::Config);
+/// Builds the ordered ephemeral Left Sidebar menu/product/artifact tabs rendered below `SESSIONS` (`RULE-024`, `RULE-027`).
+///
+/// Returns an empty `Vec` when no menu/product/artifact tabs are open and `active_center_view` is
+/// `CenterStageView::Terminal`, so the Left Sidebar shows strictly Sessions with zero divider.
+pub fn build_sidebar_menu_items(
+    open_tabs: &[CenterStageView],
+    active_center_view: &CenterStageView,
+) -> Vec<SidebarMenuItem> {
+    let mut items = Vec::with_capacity(open_tabs.len());
+    for tab in open_tabs {
+        if let Some(item) = center_tab_to_sidebar_menu_item(tab, active_center_view) {
+            items.push(item);
+        }
     }
-    if installed.speak || active_surface == Some(OwOUiSurface::Speak) {
-        push_surface(OwOUiSurface::Speak);
+    if !active_center_view.is_terminal()
+        && !open_tabs
+            .iter()
+            .any(|tab| same_center_tab(tab, active_center_view))
+        && let Some(item) = center_tab_to_sidebar_menu_item(active_center_view, active_center_view)
+    {
+        items.push(item);
     }
-    if installed.hardware || active_surface == Some(OwOUiSurface::Hardware) {
-        push_surface(OwOUiSurface::Hardware);
-    }
-    if installed.harness || active_surface == Some(OwOUiSurface::Harness) {
-        push_surface(OwOUiSurface::Harness);
-    }
-    if installed.owo_cli || active_surface == Some(OwOUiSurface::Approve) {
-        push_surface(OwOUiSurface::Approve);
-    }
-    if active_surface == Some(OwOUiSurface::Install) {
-        push_surface(OwOUiSurface::Install);
-    }
-
-    if let CenterStageView::Artifact { path, title } = active_center_view {
-        let display_title = active_center_view.title();
-        items.push(SidebarMenuItem {
-            id: "sidebar-menu-active-artifact".to_string(),
-            label: display_title.clone(),
-            glyph: "◧",
-            tooltip: format!("Artifact: {display_title} ({})", path.display()),
-            target: SidebarMenuTarget::ActiveArtifact {
-                path: path.clone(),
-                title: title.clone(),
-            },
-            active: true,
-        });
-    }
-
     items
 }
 

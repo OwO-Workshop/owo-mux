@@ -1622,3 +1622,47 @@ fn palette_ranks_toggle_debug_mode_action_on_debug_query() {
         PaletteItemKind::Action(PaletteActionKind::ToggleDebugMode)
     );
 }
+
+#[test]
+fn palette_ranks_open_settings_and_ui_surface_actions() {
+    let items = vec![
+        PaletteItem {
+            id: "action:open-settings".into(),
+            category: PaletteCategory::Action,
+            title: "Open Settings".into(),
+            subtitle: "Open OwO Mux Settings inside Center Stage".into(),
+            keywords: "settings preferences config mux owo ui".into(),
+            shortcut: Some("⌘,"),
+            default_priority: 1,
+            kind: PaletteItemKind::Action(PaletteActionKind::OpenSettings),
+        },
+        PaletteItem {
+            id: "action:open-ui-speak".into(),
+            category: PaletteCategory::Action,
+            title: "Open OwO Speak".into(),
+            subtitle: "Open OwO Speak inside Center Stage (owo-ui://speak/)".into(),
+            keywords: "speak dictation voice owo ui".into(),
+            shortcut: None,
+            default_priority: 2,
+            kind: PaletteItemKind::Action(PaletteActionKind::OpenUiSurface(
+                owo_mux_core::OwOUiSurface::Speak,
+            )),
+        },
+    ];
+
+    let settings_ranked = rank_palette_items("settings", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert_eq!(settings_ranked.len(), 1);
+    assert_eq!(
+        settings_ranked[0].item.kind,
+        PaletteItemKind::Action(PaletteActionKind::OpenSettings)
+    );
+
+    let speak_ranked = rank_palette_items("speak", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert_eq!(speak_ranked.len(), 1);
+    assert_eq!(
+        speak_ranked[0].item.kind,
+        PaletteItemKind::Action(PaletteActionKind::OpenUiSurface(
+            owo_mux_core::OwOUiSurface::Speak
+        ))
+    );
+}
