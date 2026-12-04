@@ -652,12 +652,12 @@ const fn route_panel_dirty_mask(inputs: FrameDirtyInputs) -> PanelDirtyMask {
     mask
 }
 
-/// Cache key isolating Daily Audit probe state per `(HostId, repository/cwd key)`.
+/// Cache key isolating Daily Audit probe state per `(HostId, repository key)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DailyAuditCacheKey {
     /// Host owning the `$OWO_HOME/audits/` directory.
     host_id: HostId,
-    /// Stable identifier for the active GitHub repo (`gh:owner/repo`) or local CWD (`cwd:/path`).
+    /// Stable identifier for the active Tickets GitHub repo (`gh:owner/repo`).
     repo_key: String,
 }
 
@@ -18532,37 +18532,22 @@ impl CockpitShell {
         Some(view)
     }
 
-    /// Resolves `(host_id, repo_slug, active_cwd, cache_key)` for the active Session's Daily Audit probe.
+    /// Resolves `(host_id, repo_slug, active_cwd, cache_key)` for the active Session's Daily Audit probe
+    /// strictly when a Tickets workspace repository is detected and configured.
     fn active_daily_audit_target(
         &self,
-    ) -> Option<(HostId, Option<RepoSlug>, Option<String>, DailyAuditCacheKey)> {
+    ) -> Option<(HostId, RepoSlug, Option<String>, DailyAuditCacheKey)> {
         let controller = self.runtime.controller();
         let active_session = controller
             .active_session_id()
             .and_then(|id| controller.session(id))?;
-        if active_session.is_external_app() {
-            return None;
-        }
-        let host_id = active_session.host_id.clone();
-        let active_cwd = active_session
-            .working_directory
-            .as_deref()
-            .map(str::trim)
-            .filter(|dir| !dir.is_empty())
-            .map(ToString::to_string);
-        let repo = self.tickets.current_repo.clone();
-        let repo_key = if let Some(slug) = &repo {
-            format!("gh:{}", slug.full_name())
-        } else if let Some(cwd) = &active_cwd {
-            format!("cwd:{cwd}")
-        } else {
-            return None;
-        };
-        let key = DailyAuditCacheKey {
-            host_id: host_id.clone(),
-            repo_key,
-        };
-        Some((host_id, repo, active_cwd, key))
+        resolve_daily_audit_target(
+            active_session.is_external_app(),
+            &active_session.host_id,
+            active_session.working_directory.as_deref(),
+            self.tickets.current_repo.as_ref(),
+            self.tickets.config_error.is_some(),
+        )
     }
 
     /// Returns the active Session's projected `StatusBarAuditPill` when visible and overdue/due-soon.
@@ -18612,7 +18597,7 @@ impl CockpitShell {
 
         cx.spawn(async move |this, cx| {
             let probe_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                collect_daily_audit_status_for_host(&target, repo.as_ref(), active_cwd.as_deref())
+                collect_daily_audit_status_for_host(&target, Some(&repo), active_cwd.as_deref())
             })
             .await;
 
@@ -20613,6 +20598,30 @@ const fn status_bar_breathing_next_deadline_ms(
     } else {
         None
     }
+}
+
+/// Resolves `(host_id, repo_slug, active_cwd, cache_key)` for the active Session's Daily Audit probe,
+/// gated strictly on a detected, configured Tickets workspace repository (`RULE-024`).
+fn resolve_daily_audit_target(
+    is_external_app: bool,
+    host_id: &HostId,
+    working_directory: Option<&str>,
+    current_repo: Option<&RepoSlug>,
+    has_tickets_config_error: bool,
+) -> Option<(HostId, RepoSlug, Option<String>, DailyAuditCacheKey)> {
+    if is_external_app || has_tickets_config_error {
+        return None;
+    }
+    let repo = current_repo?.clone();
+    let active_cwd = working_directory
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(ToString::to_string);
+    let key = DailyAuditCacheKey {
+        host_id: host_id.clone(),
+        repo_key: format!("gh:{}", repo.full_name()),
+    };
+    Some((host_id.clone(), repo, active_cwd, key))
 }
 
 /// Returns `true` when cached Daily Audit state should be re-probed (absent, older than 10 min, or local date rolled over).
@@ -26386,5 +26395,50 @@ command = "true"
             &["install", "speak"],
         );
         assert_eq!(owo_cmd.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn resolve_daily_audit_target_requires_detected_configured_tickets_repo()
+    -> Result<(), CoreError> {
+        let host_id = HostId::new("local");
+        let slug = RepoSlug::parse("acme/widget")?;
+
+        assert_eq!(
+            resolve_daily_audit_target(false, &host_id, Some("/workspace/foo"), None, false),
+            None
+        );
+        assert_eq!(
+            resolve_daily_audit_target(false, &host_id, Some("/workspace/foo"), Some(&slug), true),
+            None
+        );
+        assert_eq!(
+            resolve_daily_audit_target(true, &host_id, Some("/workspace/foo"), Some(&slug), false),
+            None
+        );
+
+        let expected_key = DailyAuditCacheKey {
+            host_id: host_id.clone(),
+            repo_key: "gh:acme/widget".to_string(),
+        };
+        assert_eq!(
+            resolve_daily_audit_target(
+                false,
+                &host_id,
+                Some("  /workspace/foo  "),
+                Some(&slug),
+                false,
+            ),
+            Some((
+                host_id.clone(),
+                slug.clone(),
+                Some("/workspace/foo".to_string()),
+                expected_key.clone(),
+            ))
+        );
+        assert_eq!(
+            resolve_daily_audit_target(false, &host_id, Some("   "), Some(&slug), false),
+            Some((host_id, slug, None, expected_key))
+        );
+        Ok(())
     }
 }
