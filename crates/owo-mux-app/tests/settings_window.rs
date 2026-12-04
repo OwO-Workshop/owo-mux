@@ -561,3 +561,59 @@ fn settings_ambient_preview_display_resolves_hover_override_and_guards_leave_rac
     assert_eq!(fallback.label, "Aurora Drift");
     assert!(!fallback.is_previewing);
 }
+
+#[test]
+fn settings_window_toggle_rows_wrap_subtitles_keep_switches_pinned_and_avoid_clipping_antipatterns()
+-> TestResult {
+    let source = include_str!("../src/settings_window.rs");
+
+    assert!(
+        !source.contains(".truncate("),
+        "Settings window must not truncate labels or subtitles (#217)"
+    );
+
+    let rounded_full_lines: Vec<(usize, &str)> = source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(".rounded_full()"))
+        .map(|(idx, line)| (idx + 1, line.trim()))
+        .collect();
+    assert_eq!(
+        rounded_full_lines.len(),
+        2,
+        "Settings window should only use .rounded_full() on the toggle knob and color swatch dot, never on text pills (#219); found: {rounded_full_lines:?}"
+    );
+
+    let toggle_row_start = source
+        .find("fn render_notification_toggle_row(")
+        .ok_or("missing render_notification_toggle_row")?;
+    let toggle_row_end = source[toggle_row_start..]
+        .find("\nfn ")
+        .map(|offset| toggle_row_start + offset)
+        .ok_or("missing end of render_notification_toggle_row")?;
+    let toggle_row_fn = &source[toggle_row_start..toggle_row_end];
+    assert!(
+        toggle_row_fn.contains(".w_full()") && toggle_row_fn.contains(".min_w_0()"),
+        "render_notification_toggle_row must bound the horizontal row with .w_full().min_w_0()"
+    );
+    assert!(
+        toggle_row_fn.contains("settings_row_label_column(")
+            || (toggle_row_fn.contains(".flex_1()") && toggle_row_fn.contains(".min_w_0()")),
+        "render_notification_toggle_row left text column must use .flex_1().min_w_0() so long subtitles wrap instead of pushing switches past card borders"
+    );
+
+    let toggle_switch_start = source
+        .find("fn render_toggle_switch(")
+        .ok_or("missing render_toggle_switch")?;
+    let toggle_switch_end = source[toggle_switch_start..]
+        .find("\nfn ")
+        .map(|offset| toggle_switch_start + offset)
+        .ok_or("missing end of render_toggle_switch")?;
+    let toggle_switch_fn = &source[toggle_switch_start..toggle_switch_end];
+    assert!(
+        toggle_switch_fn.contains(".flex_shrink_0()"),
+        "render_toggle_switch must set .flex_shrink_0()"
+    );
+
+    Ok(())
+}
