@@ -12,7 +12,7 @@ pub const STATUS_BAR_HEIGHT_PX: f32 = 22.0;
 const STATUS_BAR_FONT_SIZE_PX: f32 = 10.5;
 /// Line height in logical pixels paired with `STATUS_BAR_FONT_SIZE_PX` inside the 22 px bar.
 const STATUS_BAR_LINE_HEIGHT_PX: f32 = 13.0;
-/// Compact height in logical pixels of the right-hand Keep Alive / System Monitor pill inside the 22 px bar.
+/// Compact height in logical pixels of the right-hand clickable System Monitor stats control inside the 22 px bar.
 const STATUS_BAR_PILL_HEIGHT_PX: f32 = 16.0;
 
 /// Maps a semantic `StatusBarTone` to its active `ThemeColors` 24-bit RGB hex value.
@@ -69,7 +69,7 @@ fn render_status_bar_segment(segment: &StatusBarSegment, colors: ThemeColors) ->
 
 /// Renders the condensed 22 px Bottom Status Bar strictly beneath the center Terminal column.
 ///
-/// Clicking the right-hand Keep Alive pill toggles the `⌘S` System Monitor overlay.
+/// Clicking any of the right-hand CPU / RAM / Disk stats toggles the `⌘S` System Monitor overlay.
 pub(crate) fn render_status_bar(
     view: &StatusBarView,
     colors: ThemeColors,
@@ -98,18 +98,19 @@ pub(crate) fn render_status_bar(
     }
 
     let system_pill = view.system_pill.as_ref().map(|pill| {
-        let pill_color = status_bar_tone_color(pill.tone, colors);
         let tooltip = pill.tooltip.clone();
-        let label = pill.label.clone();
-        div()
+        let mut container = div()
             .id("status-bar-system-pill")
             .flex_shrink_0()
+            .whitespace_nowrap()
             .h(px(STATUS_BAR_PILL_HEIGHT_PX))
             .px_1p5()
             .rounded_sm()
             .cursor_pointer()
             .flex()
+            .flex_row()
             .items_center()
+            .gap_1()
             .border_1()
             .border_color(rgb(colors.border_subtle))
             .bg(rgb(colors.bg_surface))
@@ -119,16 +120,66 @@ pub(crate) fn render_status_bar(
                     .border_color(rgb(colors.border_accent))
             })
             .tooltip(simple_tooltip_builder(tooltip, colors))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(pill_color))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
                     cx.stop_propagation();
                     shell.toggle_system_monitor(window, cx);
                 }),
-            )
-            .child(label)
+            );
+
+        if pill.metrics.is_empty() {
+            let fallback_color = status_bar_tone_color(pill.tone, colors);
+            container = container.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(fallback_color))
+                    .child(pill.label.clone()),
+            );
+        } else {
+            for (idx, metric) in pill.metrics.iter().enumerate() {
+                if idx > 0 {
+                    container = container.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(rgb(colors.text_muted))
+                            .child("\u{00b7}"),
+                    );
+                }
+                let value_color = status_bar_tone_color(metric.tone, colors);
+                container = container.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_0p5()
+                        .when(!metric.prefix.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_color(rgb(colors.text_muted))
+                                    .child(metric.prefix.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(value_color))
+                                .child(metric.value.clone()),
+                        ),
+                );
+            }
+        }
+
+        container
     });
 
     div()
@@ -153,7 +204,11 @@ pub(crate) fn render_status_bar(
 
 #[cfg(test)]
 mod tests {
-    use owo_mux_core::{StatusBarTone, ThemeColors, ThemePreset};
+    use owo_mux_core::{
+        CpuMetrics, HostId, MemoryMetrics, SessionTelemetry, StatusBarInput, StatusBarSegmentKind,
+        StatusBarSettings, StatusBarTone, StorageVolume, SystemMetricsSnapshot, ThemeColors,
+        ThemePreset, UsageCacheState, project_status_bar,
+    };
 
     use super::{STATUS_BAR_HEIGHT_PX, status_bar_tone_color};
 
@@ -181,5 +236,99 @@ mod tests {
             status_bar_tone_color(StatusBarTone::Neutral, colors),
             colors.text_secondary
         );
+    }
+
+    #[test]
+    fn status_bar_system_stats_map_individual_metric_tones_without_coffee_emoji()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let colors = ThemeColors::from_preset(ThemePreset::Midnight);
+        let snapshot = SystemMetricsSnapshot {
+            host_id: HostId::new("local"),
+            collected_at_epoch_secs: 1_000,
+            cpu: CpuMetrics {
+                global_percent: 34.2,
+                per_core_percent: vec![34.2],
+            },
+            memory: MemoryMetrics {
+                ram_used_bytes: 70,
+                ram_total_bytes: 100,
+                swap_used_bytes: 0,
+                swap_total_bytes: 0,
+            },
+            top_processes: Vec::new(),
+            storage: vec![StorageVolume {
+                mount_point: "/".into(),
+                used_bytes: 90,
+                total_bytes: 100,
+            }],
+            agent_usage: UsageCacheState::Missing,
+            raw_cpu_ticks: None,
+        };
+        let view = project_status_bar(&StatusBarInput {
+            settings: StatusBarSettings::default(),
+            telemetry: SessionTelemetry::default(),
+            usage: &UsageCacheState::Missing,
+            now_epoch_secs: 1_000,
+            keep_alive_enabled: true,
+            active_host_label: Some("Local"),
+            system_metrics: Some(&snapshot),
+        })
+        .ok_or("expected visible status bar view")?;
+
+        let pill = view
+            .system_pill
+            .as_ref()
+            .ok_or("expected clickable system stats")?;
+        assert!(!view.plain_text().contains('\u{2615}'));
+        assert!(!pill.label.contains('\u{2615}'));
+        assert!(!pill.tooltip.contains('\u{2615}'));
+        assert_eq!(pill.label, "CPU 34% · RAM 70% · Disk 90%");
+        assert_eq!(pill.metrics.len(), 3);
+        assert_eq!(pill.metrics[0].kind, StatusBarSegmentKind::SystemCpu);
+        assert_eq!(
+            status_bar_tone_color(pill.metrics[0].tone, colors),
+            colors.status_running
+        );
+        assert_eq!(pill.metrics[1].kind, StatusBarSegmentKind::SystemRam);
+        assert_eq!(
+            status_bar_tone_color(pill.metrics[1].tone, colors),
+            colors.context_warn
+        );
+        assert_eq!(pill.metrics[2].kind, StatusBarSegmentKind::SystemDisk);
+        assert_eq!(
+            status_bar_tone_color(pill.metrics[2].tone, colors),
+            colors.status_error
+        );
+        assert_eq!(
+            pill.tooltip,
+            "System Monitor (⌘S) · Local · Keep Alive On"
+        );
+
+        let missing = project_status_bar(&StatusBarInput {
+            settings: StatusBarSettings::default(),
+            telemetry: SessionTelemetry::default(),
+            usage: &UsageCacheState::Missing,
+            now_epoch_secs: 1_000,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        })
+        .ok_or("expected visible status bar view without metrics")?;
+        let missing_pill = missing
+            .system_pill
+            .as_ref()
+            .ok_or("expected fallback system stats")?;
+        assert_eq!(missing_pill.label, "CPU -- · RAM -- · Disk --");
+        for metric in &missing_pill.metrics {
+            assert_eq!(
+                status_bar_tone_color(metric.tone, colors),
+                colors.text_muted
+            );
+        }
+        assert_eq!(
+            missing_pill.tooltip,
+            "System Monitor (⌘S) · Keep Alive Off"
+        );
+        Ok(())
     }
 }

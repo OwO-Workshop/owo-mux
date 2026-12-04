@@ -1152,6 +1152,12 @@ pub enum StatusBarSegmentKind {
     StaleIndicator,
     /// Dim `plan n/a` fallback shown when plan segments are enabled but no usage cache is readable.
     PlanUnavailable,
+    /// Active Host global CPU utilization (`CPU 34%` or dim `CPU --`).
+    SystemCpu,
+    /// Active Host physical RAM utilization (`RAM 44%` or dim `RAM --`).
+    SystemRam,
+    /// Active Host primary storage volume utilization (`Disk 50%` or dim `Disk --`).
+    SystemDisk,
 }
 
 /// Single rendered telemetry or plan-quota segment inside `StatusBarView`.
@@ -1188,14 +1194,16 @@ impl StatusBarSegment {
     }
 }
 
-/// Right-hand clickable System Monitor / Keep Alive summary pill projected onto the Bottom Status Bar.
+/// Right-hand clickable System Monitor live stats group projected onto the Bottom Status Bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusBarSystemPill {
-    /// Compact pill text (`"☕ On"` when enabled, `"☕ Off"` when Keep Alive is off).
+    /// Joined compact summary text (`"CPU 34% · RAM 44% · Disk 50%"` or `"CPU -- · RAM -- · Disk --"`).
     pub label: String,
-    /// Hover tooltip describing the click action (`⌘S`) and active Host context.
+    /// Individual color-coded CPU, RAM, and primary Disk segments rendered inside the clickable control.
+    pub metrics: Vec<StatusBarSegment>,
+    /// Hover tooltip describing the click action (`⌘S`), active Host context, and Keep Alive state.
     pub tooltip: String,
-    /// Semantic accent tone (`Green` when Keep Alive is active, `Dim` when off).
+    /// Highest severity tone across `metrics` (`Red` > `Yellow` > `Green`, or `Dim` when unavailable).
     pub tone: StatusBarTone,
 }
 
@@ -1214,6 +1222,8 @@ pub struct StatusBarInput<'a> {
     pub keep_alive_enabled: bool,
     /// Optional display label of the active Session's Host for System Monitor tooltip clarity.
     pub active_host_label: Option<&'a str>,
+    /// Optional latest system metrics snapshot for the active Session's Host (`CPU %`, `RAM %`, `Disk %`).
+    pub system_metrics: Option<&'a SystemMetricsSnapshot>,
 }
 
 /// Complete pure-Rust view model for one frame of the Bottom Status Bar.
@@ -1221,7 +1231,7 @@ pub struct StatusBarInput<'a> {
 pub struct StatusBarView {
     /// Left-hand ordered telemetry and plan-quota segments joined by ` · `.
     pub segments: Vec<StatusBarSegment>,
-    /// Optional right-hand clickable System Monitor / Keep Alive pill.
+    /// Optional right-hand clickable System Monitor stats group.
     pub system_pill: Option<StatusBarSystemPill>,
 }
 
@@ -1238,6 +1248,72 @@ impl StatusBarView {
         }
         parts.join(STATUS_BAR_SEGMENT_SEPARATOR)
     }
+}
+
+/// Maps a `LoadLevel` threshold tier to its corresponding `StatusBarTone`.
+const fn load_level_to_status_bar_tone(level: LoadLevel) -> StatusBarTone {
+    match level {
+        LoadLevel::Normal => StatusBarTone::Green,
+        LoadLevel::Elevated => StatusBarTone::Yellow,
+        LoadLevel::Critical => StatusBarTone::Red,
+    }
+}
+
+/// Returns the higher-severity `StatusBarTone` between `current` and `candidate` (`Red` > `Yellow` > `Green` > `Neutral` > `Dim`).
+const fn max_status_bar_tone(current: StatusBarTone, candidate: StatusBarTone) -> StatusBarTone {
+    const fn rank(tone: StatusBarTone) -> u8 {
+        match tone {
+            StatusBarTone::Dim => 0,
+            StatusBarTone::Neutral => 1,
+            StatusBarTone::Green => 2,
+            StatusBarTone::Yellow => 3,
+            StatusBarTone::Red => 4,
+        }
+    }
+    if rank(candidate) > rank(current) {
+        candidate
+    } else {
+        current
+    }
+}
+
+/// Builds a single CPU, RAM, or Disk `StatusBarSegment` from an optional raw percentage.
+///
+/// Rounds finite percentages via `normalize_plan_percent` before calling `classify_load_level`
+/// so displayed whole percentages and green/yellow/red tones always agree at `.5` boundaries.
+fn build_system_metric_segment(
+    kind: StatusBarSegmentKind,
+    prefix: &str,
+    raw_percent: Option<f32>,
+) -> StatusBarSegment {
+    match raw_percent.filter(|pct| pct.is_finite()) {
+        Some(pct) => {
+            let whole = normalize_plan_percent(pct);
+            StatusBarSegment {
+                kind,
+                prefix: prefix.to_string(),
+                value: format!("{whole}%"),
+                suffix: None,
+                tone: load_level_to_status_bar_tone(classify_load_level(f32::from(whole))),
+            }
+        }
+        None => StatusBarSegment {
+            kind,
+            prefix: prefix.to_string(),
+            value: "--".to_string(),
+            suffix: None,
+            tone: StatusBarTone::Dim,
+        },
+    }
+}
+
+/// Selects the active Host's primary storage volume (`"/"` first, falling back to the first non-zero volume).
+fn primary_storage_volume(snapshot: &SystemMetricsSnapshot) -> Option<&StorageVolume> {
+    snapshot
+        .storage
+        .iter()
+        .find(|vol| vol.mount_point == "/" && vol.total_bytes > 0)
+        .or_else(|| snapshot.storage.iter().find(|vol| vol.total_bytes > 0))
 }
 
 /// Condenses an optional plan reset countdown string into `Some("(<short>)")` (for example `"3h36m"` -> `"(3h)"`, `"45m"` -> `"(45m)"`), omitting empty or `"now"` values.
@@ -1399,24 +1475,53 @@ pub fn project_status_bar_with_context(
     }
 
     let system_pill = input.settings.show_system_summary.then(|| {
-        let host_suffix = input
+        let cpu_percent = input
+            .system_metrics
+            .map(|snapshot| snapshot.cpu.global_percent)
+            .filter(|pct| pct.is_finite());
+        let ram_percent = input
+            .system_metrics
+            .filter(|snapshot| snapshot.memory.ram_total_bytes > 0)
+            .map(|snapshot| snapshot.memory.ram_percent());
+        let disk_percent = input
+            .system_metrics
+            .and_then(primary_storage_volume)
+            .map(StorageVolume::used_percent);
+
+        let metrics = vec![
+            build_system_metric_segment(StatusBarSegmentKind::SystemCpu, "CPU", cpu_percent),
+            build_system_metric_segment(StatusBarSegmentKind::SystemRam, "RAM", ram_percent),
+            build_system_metric_segment(StatusBarSegmentKind::SystemDisk, "Disk", disk_percent),
+        ];
+        let label = metrics
+            .iter()
+            .map(StatusBarSegment::display_text)
+            .collect::<Vec<_>>()
+            .join(STATUS_BAR_SEGMENT_SEPARATOR);
+        let tone = metrics.iter().fold(StatusBarTone::Dim, |acc, seg| {
+            max_status_bar_tone(acc, seg.tone)
+        });
+
+        let host_segment = input
             .active_host_label
             .map(str::trim)
             .filter(|label| !label.is_empty())
-            .map(|label| format!(" · {label}"))
+            .map(|label| format!(" \u{00b7} {label}"))
             .unwrap_or_default();
-        if input.keep_alive_enabled {
-            StatusBarSystemPill {
-                label: "\u{2615} On".to_string(),
-                tooltip: format!("System Monitor (\u{2318}S) · Keep Alive On{host_suffix}"),
-                tone: StatusBarTone::Green,
-            }
+        let keep_alive_label = if input.keep_alive_enabled {
+            "Keep Alive On"
         } else {
-            StatusBarSystemPill {
-                label: "\u{2615} Off".to_string(),
-                tooltip: format!("System Monitor (\u{2318}S) · Keep Alive Off{host_suffix}"),
-                tone: StatusBarTone::Dim,
-            }
+            "Keep Alive Off"
+        };
+        let tooltip = format!(
+            "System Monitor (\u{2318}S){host_segment} \u{00b7} {keep_alive_label}"
+        );
+
+        StatusBarSystemPill {
+            label,
+            metrics,
+            tooltip,
+            tone,
         }
     });
 
