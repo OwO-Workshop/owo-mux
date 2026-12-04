@@ -1,59 +1,101 @@
 use std::path::Path;
 
-use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, MouseButton, div, prelude::*, rgb};
 use owo_mux_core::{
-    OwOAddonId, ThemeColors, detect_owo_speak_installed, is_macos_app_installed,
-    is_owo_control_installed,
+    AddonLifecycleAction, OwOAddonId, ThemeColors, detect_owo_control_installed,
+    detect_owo_speak_installed, is_macos_app_installed,
 };
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
-use crate::theme;
 
-/// Fixed logical width of the floating `+` Add-ons popover card (340 px fits product name, trust pill, and Install action cleanly).
-const ADDONS_POPOVER_WIDTH_PX: f32 = 340.0;
-/// Fixed logical width of the centered zero-network Local Install Sheet modal (520 px fits the `brew install` command on one line).
-const ADDON_SHEET_WIDTH_PX: f32 = 520.0;
+/// Maximum characters preserved in a single-line inline error banner from `owo` / `brew` stderr.
+const MAX_LIFECYCLE_ERROR_CHARS: usize = 180;
 
-/// UI state tracking the dismissible `+` Add-ons popover, cached install probes, and zero-network local install sheet.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct AddonsPanelState {
-    /// True while the quiet `+` Add-ons popover is open.
-    pub(crate) popover_open: bool,
-    /// When `Some`, displays the zero-network local install sheet for this add-on (when `OwO Control.app` is absent).
-    pub(crate) local_install_sheet: Option<OwOAddonId>,
-    /// Cached passive local install flags aligned with `OwOAddonId::ALL` (refreshed once on popover open, never per frame).
-    pub(crate) installed_flags: [bool; 4],
-    /// Cached passive check for `OwO Control.app` installation (refreshed once on popover open).
-    pub(crate) owo_control_installed: bool,
+/// Maps an `OwOAddonId` to its deterministic index in `OwOAddonId::ALL`.
+pub(crate) const fn addon_slot_index(addon: OwOAddonId) -> usize {
+    match addon {
+        OwOAddonId::Speak => 0,
+        OwOAddonId::Control => 1,
+        OwOAddonId::Hardware => 2,
+        OwOAddonId::Harness => 3,
+    }
 }
 
-impl AddonsPanelState {
-    /// Refreshes cached passive local install status flags once when opening the `+` Add-ons popover.
+/// Inline per-addon local installation cache, background lifecycle progress, error text, and `Learn more` state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AddonLifecycleState {
+    /// Active background `Install` or `Uninstall` operation for each `OwOAddonId::ALL` slot.
+    pub(crate) busy: [Option<AddonLifecycleAction>; 4],
+    /// Concise sanitized error message from the most recent failed action for each slot.
+    pub(crate) last_error: [Option<String>; 4],
+    /// Inline expandable `Learn more` state for each slot (zero popup modals).
+    pub(crate) learn_more_expanded: [bool; 4],
+    /// Cached passive local install flags aligned with `OwOAddonId::ALL`.
+    pub(crate) installed_flags: [bool; 4],
+}
+
+impl AddonLifecycleState {
+    /// Returns the cached local installation status for `addon`.
+    pub(crate) const fn is_installed(&self, addon: OwOAddonId) -> bool {
+        self.installed_flags[addon_slot_index(addon)]
+    }
+
+    /// Updates the cached local installation status for `addon`.
+    pub(crate) fn set_installed(&mut self, addon: OwOAddonId, installed: bool) {
+        self.installed_flags[addon_slot_index(addon)] = installed;
+    }
+
+    /// Returns any currently running background lifecycle action for `addon`.
+    pub(crate) const fn busy_action(&self, addon: OwOAddonId) -> Option<AddonLifecycleAction> {
+        self.busy[addon_slot_index(addon)]
+    }
+
+    /// Returns the concise inline status label (`"Installing…"` / `"Uninstalling…"`) when `addon` is busy.
+    pub(crate) const fn busy_label(&self, addon: OwOAddonId) -> Option<&'static str> {
+        match self.busy[addon_slot_index(addon)] {
+            Some(action) => Some(action.busy_label()),
+            None => None,
+        }
+    }
+
+    /// Sets or clears the active background lifecycle action for `addon`.
+    pub(crate) fn set_busy(&mut self, addon: OwOAddonId, action: Option<AddonLifecycleAction>) {
+        self.busy[addon_slot_index(addon)] = action;
+    }
+
+    /// Returns the most recent sanitized inline error message for `addon`, if any.
+    pub(crate) fn last_error(&self, addon: OwOAddonId) -> Option<&str> {
+        self.last_error[addon_slot_index(addon)].as_deref()
+    }
+
+    /// Sets or clears the inline error message for `addon`.
+    pub(crate) fn set_last_error(&mut self, addon: OwOAddonId, error: Option<String>) {
+        self.last_error[addon_slot_index(addon)] = error;
+    }
+
+    /// Returns `true` when the inline `Learn more` detail block is expanded for `addon`.
+    pub(crate) const fn is_learn_more_expanded(&self, addon: OwOAddonId) -> bool {
+        self.learn_more_expanded[addon_slot_index(addon)]
+    }
+
+    /// Toggles the inline `Learn more` detail block for `addon`.
+    pub(crate) fn toggle_learn_more(&mut self, addon: OwOAddonId) {
+        let idx = addon_slot_index(addon);
+        self.learn_more_expanded[idx] = !self.learn_more_expanded[idx];
+    }
+
+    /// Passively refreshes cached local installation flags for all four first-party OwO add-ons (zero network).
     pub(crate) fn refresh_installed_statuses(
         &mut self,
         home_dir: Option<&Path>,
         current_exe: Option<&Path>,
         explicit_speak_socket: Option<&str>,
     ) {
-        self.owo_control_installed = is_owo_control_installed(home_dir);
         for (idx, addon) in OwOAddonId::ALL.into_iter().enumerate() {
             self.installed_flags[idx] =
                 is_addon_locally_installed(addon, home_dir, current_exe, explicit_speak_socket);
         }
-    }
-
-    /// Dismisses both the popover and local install sheet, returning `true` if either was open.
-    pub(crate) fn dismiss_all(&mut self) -> bool {
-        let was_open = self.popover_open || self.local_install_sheet.is_some();
-        self.popover_open = false;
-        self.local_install_sheet = None;
-        was_open
-    }
-
-    /// Returns `true` when any add-ons overlay is currently visible (used for modal WebView occlusion).
-    pub(crate) const fn has_overlay_open(&self) -> bool {
-        self.popover_open || self.local_install_sheet.is_some()
     }
 }
 
@@ -64,12 +106,15 @@ pub(crate) fn is_addon_locally_installed(
     current_exe: Option<&Path>,
     explicit_speak_socket: Option<&str>,
 ) -> bool {
-    if addon == OwOAddonId::Speak {
-        return detect_owo_speak_installed(home_dir, current_exe, explicit_speak_socket);
-    }
-    match addon.macos_app_bundle_name() {
-        Some(bundle_name) => is_macos_app_installed(bundle_name, home_dir),
-        None => home_dir.is_some_and(|home| {
+    match addon {
+        OwOAddonId::Speak => {
+            detect_owo_speak_installed(home_dir, current_exe, explicit_speak_socket)
+        }
+        OwOAddonId::Control => detect_owo_control_installed(home_dir, current_exe),
+        OwOAddonId::Hardware => addon
+            .macos_app_bundle_name()
+            .is_some_and(|bundle| is_macos_app_installed(bundle, home_dir)),
+        OwOAddonId::Harness => home_dir.is_some_and(|home| {
             let owo_home = owo_mux_core::resolve_owo_home_from_env(
                 std::env::var("OWO_HOME").ok().as_deref(),
                 home,
@@ -79,488 +124,424 @@ pub(crate) fn is_addon_locally_installed(
     }
 }
 
-/// Renders the dismissible `OwO Add-ons` popover anchored below the Right Drawer `+` button.
-pub(crate) fn render_addons_popover_overlay(
-    state: &AddonsPanelState,
-    speak_transcripts_enabled: bool,
+/// Extracts a concise single-line sanitized diagnostic from subprocess stderr/stdout without panicking (`RULE-025`).
+pub(crate) fn sanitize_lifecycle_error_output(
+    stderr: &[u8],
+    stdout: &[u8],
+    fallback: &str,
+) -> String {
+    let stderr_text = String::from_utf8_lossy(stderr);
+    let stdout_text = String::from_utf8_lossy(stdout);
+    let first_line = stderr_text
+        .lines()
+        .chain(stdout_text.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty());
+    let Some(raw) = first_line else {
+        return fallback.to_string();
+    };
+    let mut cleaned = String::new();
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped == ' ' {
+            if cleaned.is_empty() || prev_space {
+                continue;
+            }
+            prev_space = true;
+            cleaned.push(' ');
+        } else {
+            prev_space = false;
+            cleaned.push(mapped);
+        }
+        if cleaned.chars().count() >= MAX_LIFECYCLE_ERROR_CHARS {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Renders the inline install card directly under the flush Context Tile Grid when `Dictation` is selected and `OwO Speak` is not installed.
+pub(crate) fn render_speak_install_card(
+    lifecycle: &AddonLifecycleState,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let mut rows = div().flex().flex_col().gap_2();
-    let owo_control_installed = state.owo_control_installed;
+    let busy = lifecycle.busy_action(OwOAddonId::Speak);
+    let install_label = busy.map_or("Install OwO Speak", AddonLifecycleAction::busy_label);
+    let expanded = lifecycle.is_learn_more_expanded(OwOAddonId::Speak);
+    let error = lifecycle.last_error(OwOAddonId::Speak).map(str::to_string);
 
-    for (idx, addon) in OwOAddonId::ALL.into_iter().enumerate() {
-        let installed = state.installed_flags[idx];
-        let install_cta_label = if owo_control_installed {
-            "Install in OwO Control"
-        } else {
-            "Install…"
-        };
-        let status_label = if installed {
-            "Installed"
-        } else {
-            "Not installed"
-        };
-        let status_color = if installed {
-            colors.status_running
-        } else {
-            colors.text_muted
-        };
-
-        let mut action_strip = div().flex().items_center().gap_1p5();
-
-        if addon == OwOAddonId::Speak {
-            let toggle_label = if speak_transcripts_enabled {
-                "Disable Tab"
-            } else {
-                "Enable Tab"
-            };
-            let next_enabled = !speak_transcripts_enabled;
-            action_strip = action_strip.child(
-                div()
-                    .id("addon-speak-toggle-tab")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .bg(if speak_transcripts_enabled {
-                        rgb(colors.bg_surface_active)
-                    } else {
-                        rgb(colors.bg_window)
-                    })
-                    .border_1()
-                    .border_color(if speak_transcripts_enabled {
-                        rgb(colors.accent_primary)
-                    } else {
-                        rgb(colors.border_subtle)
-                    })
+    let mut actions = div().w_full().min_w_0().flex().flex_wrap().items_center().gap_1p5();
+    actions = actions.child(
+        div()
+            .id("context-speak-install-button")
+            .flex_shrink_0()
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .when(busy.is_none(), |el| el.cursor_pointer())
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .bg(rgb(colors.bg_surface_active))
+            .border_1()
+            .border_color(rgb(colors.accent_primary))
+            .text_color(rgb(colors.text_primary))
+            .when(busy.is_none(), |el| {
+                el.hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(colors.accent_primary_hover))
+                })
+                .tooltip(simple_tooltip_builder(
+                    "Install OwO Speak automatically in the background",
+                    colors,
+                ))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, _window, cx| {
+                        cx.stop_propagation();
+                        shell.run_addon_lifecycle_action(
+                            OwOAddonId::Speak,
+                            AddonLifecycleAction::Install,
+                            cx,
+                        );
+                    }),
+                )
+            })
+            .child(install_label),
+    );
+    actions = actions.child(
+        div()
+            .id("context-speak-disable-button")
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .bg(rgb(colors.bg_window))
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .text_color(rgb(colors.text_secondary))
+            .hover(|style| {
+                style
+                    .bg(rgb(colors.bg_surface_hover))
+                    .border_color(rgb(colors.border_accent))
                     .text_color(rgb(colors.text_primary))
-                    .hover(|style| {
-                        style
-                            .bg(rgb(colors.bg_surface_hover))
-                            .border_color(rgb(colors.border_accent))
-                    })
-                    .tooltip(simple_tooltip_builder(
-                        "Toggle OwO Speak Dictation tab (persists Always or Hidden; Auto available in Settings)",
-                        colors,
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _, window, cx| {
-                            cx.stop_propagation();
-                            shell.set_speak_transcripts_tab(next_enabled, Some(window), cx);
-                        }),
-                    )
-                    .child(toggle_label),
-            );
-        }
+            })
+            .tooltip(simple_tooltip_builder(
+                "Hide the Dictation tile (re-enable anytime in Settings)",
+                colors,
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, window, cx| {
+                    cx.stop_propagation();
+                    shell.disable_context_tile(OwOAddonId::Speak, Some(window), cx);
+                }),
+            )
+            .child("Disable"),
+    );
+    actions = actions.child(render_learn_more_toggle(
+        "context-speak-learn-more",
+        OwOAddonId::Speak,
+        expanded,
+        colors,
+        cx,
+    ));
 
-        if !installed {
-            let install_id = match addon {
-                OwOAddonId::Speak => "addon-install-speak",
-                OwOAddonId::Control => "addon-install-control",
-                OwOAddonId::Hardware => "addon-install-hardware",
-                OwOAddonId::Harness => "addon-install-harness",
-            };
-            action_strip = action_strip.child(
-                div()
-                    .id(install_id)
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .bg(rgb(colors.bg_window))
-                    .border_1()
-                    .border_color(rgb(colors.accent_primary))
-                    .text_color(rgb(colors.text_primary))
-                    .hover(|style| {
+    render_inline_addon_card_shell(
+        "speak-install-card",
+        "OwO Speak",
+        "Local voice dictation, encrypted meetings, and snippets.",
+        actions,
+        error,
+        expanded.then_some(OwOAddonId::Speak),
+        colors,
+    )
+}
+
+/// Renders the inline `OwO Control` panel directly under the flush Context Tile Grid.
+pub(crate) fn render_control_context_panel(
+    lifecycle: &AddonLifecycleState,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let installed = lifecycle.is_installed(OwOAddonId::Control);
+    let busy = lifecycle.busy_action(OwOAddonId::Control);
+    let expanded = lifecycle.is_learn_more_expanded(OwOAddonId::Control);
+    let error = lifecycle.last_error(OwOAddonId::Control).map(str::to_string);
+
+    let mut actions = div().w_full().min_w_0().flex().flex_wrap().items_center().gap_1p5();
+
+    if installed {
+        actions = actions.child(
+            div()
+                .id("context-control-open-button")
+                .flex_shrink_0()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .bg(rgb(colors.bg_surface_active))
+                .border_1()
+                .border_color(rgb(colors.accent_primary))
+                .text_color(rgb(colors.text_primary))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(colors.accent_primary_hover))
+                })
+                .tooltip(simple_tooltip_builder("Launch OwO Control.app", colors))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, _window, cx| {
+                        cx.stop_propagation();
+                        shell.open_owo_control_app(cx);
+                    }),
+                )
+                .child("Open OwO Control"),
+        );
+        actions = actions.child(
+            div()
+                .id("context-control-disable-button")
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .bg(rgb(colors.bg_window))
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .text_color(rgb(colors.text_secondary))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(colors.border_accent))
+                        .text_color(rgb(colors.text_primary))
+                })
+                .tooltip(simple_tooltip_builder(
+                    "Hide the OwO Control tile (re-enable anytime in Settings)",
+                    colors,
+                ))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.disable_context_tile(OwOAddonId::Control, Some(window), cx);
+                    }),
+                )
+                .child("Disable"),
+        );
+        let uninstall_label = busy.map_or("Uninstall", AddonLifecycleAction::busy_label);
+        actions = actions.child(
+            div()
+                .id("context-control-uninstall-button")
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .when(busy.is_none(), |el| el.cursor_pointer())
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .bg(rgb(colors.bg_window))
+                .border_1()
+                .border_color(rgb(colors.status_error))
+                .text_color(rgb(colors.status_error))
+                .when(busy.is_none(), |el| {
+                    el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                        .tooltip(simple_tooltip_builder(
+                            "Uninstall OwO Control automatically in the background",
+                            colors,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, _window, cx| {
+                                cx.stop_propagation();
+                                shell.run_addon_lifecycle_action(
+                                    OwOAddonId::Control,
+                                    AddonLifecycleAction::Uninstall,
+                                    cx,
+                                );
+                            }),
+                        )
+                })
+                .child(uninstall_label),
+        );
+    } else {
+        let install_label = busy.map_or("Install OwO Control", AddonLifecycleAction::busy_label);
+        actions = actions.child(
+            div()
+                .id("context-control-install-button")
+                .flex_shrink_0()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .when(busy.is_none(), |el| el.cursor_pointer())
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .bg(rgb(colors.bg_surface_active))
+                .border_1()
+                .border_color(rgb(colors.accent_primary))
+                .text_color(rgb(colors.text_primary))
+                .when(busy.is_none(), |el| {
+                    el.hover(|style| {
                         style
                             .bg(rgb(colors.bg_surface_hover))
                             .border_color(rgb(colors.accent_primary_hover))
                     })
                     .tooltip(simple_tooltip_builder(
-                        if owo_control_installed {
-                            "Zero-network handoff to OwO Control.app"
-                        } else {
-                            "Show zero-network brew & air-gap install instructions"
-                        },
+                        "Install OwO Control automatically in the background",
                         colors,
                     ))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |shell, _, window, cx| {
+                        cx.listener(|shell, _, _window, cx| {
                             cx.stop_propagation();
-                            shell.handle_addon_install_click(addon, window, cx);
+                            shell.run_addon_lifecycle_action(
+                                OwOAddonId::Control,
+                                AddonLifecycleAction::Install,
+                                cx,
+                            );
                         }),
                     )
-                    .child(install_cta_label),
-            );
-        }
-
-        rows = rows.child(
+                })
+                .child(install_label),
+        );
+        actions = actions.child(
             div()
-                .p_2()
+                .id("context-control-disable-button")
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .bg(rgb(colors.bg_window))
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .text_color(rgb(colors.text_secondary))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(colors.border_accent))
+                        .text_color(rgb(colors.text_primary))
+                })
+                .tooltip(simple_tooltip_builder(
+                    "Hide the OwO Control tile (re-enable anytime in Settings)",
+                    colors,
+                ))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.disable_context_tile(OwOAddonId::Control, Some(window), cx);
+                    }),
+                )
+                .child("Disable"),
+        );
+    }
+
+    actions = actions.child(render_learn_more_toggle(
+        "context-control-learn-more",
+        OwOAddonId::Control,
+        expanded,
+        colors,
+        cx,
+    ));
+
+    render_inline_addon_card_shell(
+        "control-context-card",
+        "OwO Control",
+        OwOAddonId::Control.summary(),
+        actions,
+        error,
+        expanded.then_some(OwOAddonId::Control),
+        colors,
+    )
+}
+
+/// Renders a subtle inline `Learn more` / `Hide details` toggle button that expands details inside the card with zero popups.
+fn render_learn_more_toggle(
+    id: &'static str,
+    addon: OwOAddonId,
+    expanded: bool,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px_1p5()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(rgb(colors.text_muted))
+        .hover(|style| {
+            style
+                .bg(rgb(colors.bg_surface_hover))
+                .text_color(rgb(colors.text_primary))
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, _, _window, cx| {
+                cx.stop_propagation();
+                shell.toggle_addon_learn_more(addon, cx);
+            }),
+        )
+        .child(if expanded { "Hide details" } else { "Learn more" })
+}
+
+/// Shared layout container for inline Context Drawer sibling-app install/manage cards (`RULE-027`).
+fn render_inline_addon_card_shell(
+    id: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    actions: impl IntoElement,
+    error: Option<String>,
+    expanded_addon: Option<OwOAddonId>,
+    colors: ThemeColors,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .min_w_0()
+        .overflow_y_scroll()
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .p_3()
                 .rounded_md()
                 .bg(rgb(colors.bg_surface))
                 .border_1()
                 .border_color(rgb(colors.border_subtle))
                 .flex()
                 .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(colors.text_primary))
-                                        .child(addon.display_name()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(status_color))
-                                        .child(status_label),
-                                ),
-                        )
-                        .child(action_strip),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors.text_secondary))
-                        .child(addon.summary()),
-                )
-                .child(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(rgb(colors.bg_window))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .child(addon.trust_badge()),
-                ),
-        );
-    }
-
-    div()
-        .id("addons-popover-backdrop")
-        .absolute()
-        .inset_0()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|shell, _, _window, cx| {
-                cx.stop_propagation();
-                shell.dismiss_addons_overlays(cx);
-            }),
-        )
-        .child(
-            div()
-                .id("addons-popover-card")
-                .absolute()
-                .top(px(theme::PANEL_HEADER_HEIGHT_PX + 4.0))
-                .right(px(12.0))
-                .w(px(ADDONS_POPOVER_WIDTH_PX))
-                .p_3()
-                .rounded_lg()
-                .bg(rgb(colors.bg_panel))
-                .border_1()
-                .border_color(rgb(colors.border_accent))
-                .shadow_lg()
-                .flex()
-                .flex_col()
                 .gap_2p5()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_shell, _, _window, cx| {
-                        cx.stop_propagation();
-                    }),
-                )
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.text_primary))
-                                .child("Context Plugins & OwO Add-ons"),
-                        )
-                        .child(
-                            div()
-                                .id("addons-popover-close")
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(rgb(colors.text_muted))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgb(colors.bg_surface_hover))
-                                        .text_color(rgb(colors.text_primary))
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        shell.dismiss_addons_overlays(cx);
-                                    }),
-                                )
-                                .child("×"),
-                        ),
-                )
-                .child(rows)
-                .child(
-                    div()
-                        .pt_1p5()
-                        .border_t_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(colors.text_muted))
-                                .child("Keep drawer minimal?"),
-                        )
-                        .child(
-                            div()
-                                .id("addons-popover-hide-plus")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .text_xs()
-                                .bg(rgb(colors.bg_surface))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
-                                .text_color(rgb(colors.text_secondary))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgb(colors.bg_surface_hover))
-                                        .border_color(rgb(colors.border_accent))
-                                        .text_color(rgb(colors.text_primary))
-                                })
-                                .tooltip(simple_tooltip_builder(
-                                    "Hide the '+' button (re-enable anytime in Settings)",
-                                    colors,
-                                ))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        shell.set_hide_uninstalled_addons(true, cx);
-                                    }),
-                                )
-                                .child("Hide uninstalled add-ons"),
-                        ),
-                ),
-        )
-}
-
-/// Renders the centered zero-network Local Install Sheet shown when `OwO Control.app` is not installed.
-///
-/// Offers (a) opening a user PTY tab pre-typed (NEVER auto-executed) with the exact `brew install` command,
-/// (b) copying the `brew` command, and (c) offline air-gap `.dmg` / `.owo-pkg` verification instructions.
-pub(crate) fn render_addon_install_sheet_overlay(
-    addon: OwOAddonId,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    let brew_cmd = addon.brew_install_command();
-    let airgap = addon.airgap_instructions();
-
-    div()
-        .id("addon-install-sheet-backdrop")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|shell, _, _window, cx| {
-                cx.stop_propagation();
-                shell.dismiss_addons_overlays(cx);
-            }),
-        )
-        .child(
-            div()
-                .id("addon-install-sheet-card")
-                .w(px(ADDON_SHEET_WIDTH_PX))
-                .p_4()
-                .rounded_lg()
-                .bg(rgb(colors.bg_panel))
-                .border_1()
-                .border_color(rgb(colors.accent_primary))
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_shell, _, _window, cx| {
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.text_primary))
-                                .child(format!("Install {} · Zero-Network Handoff", addon.display_name())),
-                        )
-                        .child(
-                            div()
-                                .id("addon-install-sheet-close")
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(rgb(colors.text_muted))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgb(colors.bg_surface_hover))
-                                        .text_color(rgb(colors.text_primary))
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        shell.dismiss_addons_overlays(cx);
-                                    }),
-                                )
-                                .child("×"),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors.text_secondary))
-                        .child("OwO Mux never downloads binaries or makes network requests. Review and run the Homebrew command in your own terminal, or verify an offline .dmg / .owo-pkg bundle."),
-                )
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(colors.bg_surface))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .child(addon.trust_badge()),
-                )
-                .child(
-                    div()
-                        .p_2p5()
-                        .rounded_md()
-                        .bg(rgb(colors.bg_window))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_primary))
-                        .child(brew_cmd),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("addon-sheet-open-terminal")
-                                .px_3()
-                                .py_1p5()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .bg(rgb(colors.bg_surface_active))
-                                .border_1()
-                                .border_color(rgb(colors.accent_primary))
-                                .text_color(rgb(colors.text_primary))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgb(colors.bg_surface_hover))
-                                        .border_color(rgb(colors.accent_primary_hover))
-                                })
-                                .tooltip(simple_tooltip_builder(
-                                    "Opens a local shell tab with this command pre-typed — press Enter to run",
-                                    colors,
-                                ))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |shell, _, window, cx| {
-                                        cx.stop_propagation();
-                                        shell.open_pretyped_addon_terminal(addon, window, cx);
-                                    }),
-                                )
-                                .child("Open Terminal (Pre-typed)"),
-                        )
-                        .child(
-                            div()
-                                .id("addon-sheet-copy-brew")
-                                .px_3()
-                                .py_1p5()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .bg(rgb(colors.bg_surface))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
-                                .text_color(rgb(colors.text_primary))
-                                .hover(|style| {
-                                    style
-                                        .bg(rgb(colors.bg_surface_hover))
-                                        .border_color(rgb(colors.border_accent))
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |shell, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        shell.copy_addon_brew_command(addon, cx);
-                                    }),
-                                )
-                                .child("Copy brew Command"),
-                        ),
-                )
-                .child(
-                    div()
-                        .p_2p5()
-                        .rounded_md()
-                        .bg(rgb(colors.bg_surface))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -568,15 +549,116 @@ pub(crate) fn render_addon_install_sheet_overlay(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.text_secondary))
-                                .child("Air-Gap Offline Install (.dmg / .owo-pkg)"),
+                                .text_color(rgb(colors.text_primary))
+                                .child(title),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(colors.text_muted))
-                                .child(airgap),
+                                .text_color(rgb(colors.text_secondary))
+                                .child(subtitle),
                         ),
-                ),
+                )
+                .child(actions)
+                .when_some(error, |el, message| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .p_2()
+                            .rounded_sm()
+                            .bg(rgb(colors.bg_window))
+                            .border_1()
+                            .border_color(rgb(colors.status_error))
+                            .text_xs()
+                            .text_color(rgb(colors.status_error))
+                            .child(message),
+                    )
+                })
+                .when_some(expanded_addon, |el, addon| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(rgb(colors.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgb(colors.bg_window))
+                                    .border_1()
+                                    .border_color(rgb(colors.border_subtle))
+                                    .text_xs()
+                                    .text_color(rgb(colors.text_secondary))
+                                    .child(addon.trust_badge()),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(rgb(colors.text_muted))
+                                    .child(addon.airgap_instructions()),
+                            ),
+                    )
+                }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use owo_mux_core::{AddonLifecycleAction, OwOAddonId};
+
+    use super::{AddonLifecycleState, addon_slot_index, sanitize_lifecycle_error_output};
+
+    #[test]
+    fn addon_lifecycle_state_tracks_busy_errors_and_learn_more_independently() {
+        let mut state = AddonLifecycleState::default();
+        for (idx, addon) in OwOAddonId::ALL.into_iter().enumerate() {
+            assert_eq!(addon_slot_index(addon), idx);
+            assert!(!state.is_installed(addon));
+            assert_eq!(state.busy_action(addon), None);
+            assert_eq!(state.busy_label(addon), None);
+            assert_eq!(state.last_error(addon), None);
+            assert!(!state.is_learn_more_expanded(addon));
+        }
+
+        state.set_installed(OwOAddonId::Control, true);
+        state.set_busy(OwOAddonId::Speak, Some(AddonLifecycleAction::Install));
+        state.set_last_error(OwOAddonId::Hardware, Some("brew missing".to_string()));
+        state.toggle_learn_more(OwOAddonId::Speak);
+
+        assert!(state.is_installed(OwOAddonId::Control));
+        assert_eq!(state.busy_label(OwOAddonId::Speak), Some("Installing…"));
+        assert_eq!(state.last_error(OwOAddonId::Hardware), Some("brew missing"));
+        assert!(state.is_learn_more_expanded(OwOAddonId::Speak));
+        assert!(!state.is_learn_more_expanded(OwOAddonId::Control));
+
+        state.toggle_learn_more(OwOAddonId::Speak);
+        assert!(!state.is_learn_more_expanded(OwOAddonId::Speak));
+    }
+
+    #[test]
+    fn sanitize_lifecycle_error_output_picks_first_clean_line_or_fallback() {
+        assert_eq!(
+            sanitize_lifecycle_error_output(b"\n  Error:\x07  cask not found \nsecond", b"", "fallback"),
+            "Error: cask not found"
+        );
+        assert_eq!(
+            sanitize_lifecycle_error_output(b"   \n", b"stdout failure", "fallback"),
+            "stdout failure"
+        );
+        assert_eq!(
+            sanitize_lifecycle_error_output(b"", b"   ", "install exited with status 1"),
+            "install exited with status 1"
+        );
+    }
 }

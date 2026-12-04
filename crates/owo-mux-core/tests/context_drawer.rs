@@ -1,7 +1,7 @@
 use owo_mux_core::{
     ContextDrawerTileInputs, ContextDrawerWasmPluginSummary, ContextPluginId, ContextPluginKind,
-    ContextPluginStatusDot, RightDrawerTab, RightDrawerVisibility, build_context_plugin_tiles,
-    context_tile_grid_columns, context_tile_row_ranges, resolve_active_context_plugin,
+    ContextPluginStatusDot, RightDrawerTab, build_context_plugin_tiles, context_tile_grid_columns,
+    context_tile_row_ranges, resolve_active_context_plugin,
 };
 
 #[test]
@@ -31,34 +31,38 @@ fn plugin_id_maps_cleanly_to_and_from_right_drawer_tabs_and_slugs() {
         ContextPluginId::Dictation.as_right_drawer_tab(),
         Some(RightDrawerTab::Transcripts)
     );
+    assert_eq!(ContextPluginId::Control.as_right_drawer_tab(), None);
     let wasm = ContextPluginId::Wasm("flamegraph".to_string());
     assert_eq!(wasm.as_right_drawer_tab(), None);
 
     assert_eq!(ContextPluginId::Tickets.slug(), "tickets");
     assert_eq!(ContextPluginId::Artifacts.slug(), "artifacts");
     assert_eq!(ContextPluginId::Dictation.slug(), "dictation");
+    assert_eq!(ContextPluginId::Control.slug(), "control");
     assert_eq!(wasm.slug(), "flamegraph");
 }
 
 #[test]
-fn build_context_plugin_tiles_returns_two_builtins_when_dictation_disabled_and_no_wasm() {
+fn build_context_plugin_tiles_returns_two_builtins_when_dictation_and_control_hidden() {
     let active = ContextPluginId::Tickets;
     let tiles = build_context_plugin_tiles(&ContextDrawerTileInputs {
         active_plugin: &active,
-        visibility: RightDrawerVisibility {
-            speak_transcripts_enabled: false,
-            hide_uninstalled_addons: false,
-        },
         tickets_count: 7,
         tickets_syncing: false,
         tickets_has_error: false,
         tickets_subtitle: None,
         artifacts_count: 2,
         artifacts_loading: true,
+        dictation_visible: false,
+        dictation_installed: true,
         dictation_count: 5,
         dictation_connected: true,
         dictation_loading: false,
         dictation_has_error: false,
+        dictation_busy_label: None,
+        control_visible: false,
+        control_installed: false,
+        control_busy_label: None,
         wasm_plugins: &[],
     });
 
@@ -94,17 +98,22 @@ fn build_context_plugin_tiles_shortens_repo_subtitle_and_prioritizes_error_over_
     let active = ContextPluginId::Artifacts;
     let tiles = build_context_plugin_tiles(&ContextDrawerTileInputs {
         active_plugin: &active,
-        visibility: RightDrawerVisibility::default(),
         tickets_count: 0,
         tickets_syncing: true,
         tickets_has_error: true,
         tickets_subtitle: Some("OwO-Workshop/owo-mux"),
         artifacts_count: 0,
         artifacts_loading: false,
+        dictation_visible: false,
+        dictation_installed: false,
         dictation_count: 0,
         dictation_connected: false,
         dictation_loading: false,
         dictation_has_error: false,
+        dictation_busy_label: None,
+        control_visible: false,
+        control_installed: false,
+        control_busy_label: None,
         wasm_plugins: &[],
     });
 
@@ -115,17 +124,22 @@ fn build_context_plugin_tiles_shortens_repo_subtitle_and_prioritizes_error_over_
 
     let blank_subtitle_tiles = build_context_plugin_tiles(&ContextDrawerTileInputs {
         active_plugin: &active,
-        visibility: RightDrawerVisibility::default(),
         tickets_count: 1,
         tickets_syncing: true,
         tickets_has_error: false,
         tickets_subtitle: Some("   "),
         artifacts_count: 0,
         artifacts_loading: false,
+        dictation_visible: false,
+        dictation_installed: false,
         dictation_count: 0,
         dictation_connected: false,
         dictation_loading: false,
         dictation_has_error: false,
+        dictation_busy_label: None,
+        control_visible: false,
+        control_installed: false,
+        control_busy_label: None,
         wasm_plugins: &[],
     });
     assert_eq!(blank_subtitle_tiles[0].subtitle, "Current repo");
@@ -136,57 +150,99 @@ fn build_context_plugin_tiles_shortens_repo_subtitle_and_prioritizes_error_over_
 }
 
 #[test]
-fn build_context_plugin_tiles_includes_dictation_sibling_with_status_precedence() {
-    let active = ContextPluginId::Dictation;
-    let base = ContextDrawerTileInputs {
+fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_install_and_busy_states() {
+    let active = ContextPluginId::Tickets;
+    let uninstalled_base = ContextDrawerTileInputs {
         active_plugin: &active,
-        visibility: RightDrawerVisibility {
-            speak_transcripts_enabled: true,
-            hide_uninstalled_addons: false,
-        },
         tickets_count: 3,
         tickets_syncing: false,
         tickets_has_error: false,
         tickets_subtitle: Some("owo-mux"),
         artifacts_count: 1,
         artifacts_loading: false,
-        dictation_count: 4,
+        dictation_visible: true,
+        dictation_installed: false,
+        dictation_count: 9,
         dictation_connected: true,
         dictation_loading: false,
         dictation_has_error: false,
+        dictation_busy_label: None,
+        control_visible: true,
+        control_installed: false,
+        control_busy_label: None,
         wasm_plugins: &[],
     };
 
-    let connected = build_context_plugin_tiles(&base);
-    assert_eq!(connected.len(), 3);
-    assert_eq!(connected[2].id, ContextPluginId::Dictation);
-    assert_eq!(connected[2].title, "Dictation");
+    let four_uninstalled = build_context_plugin_tiles(&uninstalled_base);
+    assert_eq!(four_uninstalled.len(), 4);
+    assert_eq!(context_tile_grid_columns(four_uninstalled.len(), 300.0), 2);
+    assert_eq!(context_tile_row_ranges(four_uninstalled.len(), 2), vec![0..2, 2..4]);
+
+    assert_eq!(four_uninstalled[2].id, ContextPluginId::Dictation);
+    assert_eq!(four_uninstalled[2].title, "Dictation");
+    assert_eq!(four_uninstalled[2].subtitle, "Install OwO Speak");
+    assert_eq!(four_uninstalled[2].glyph, "◎");
+    assert_eq!(four_uninstalled[2].kind, ContextPluginKind::SiblingApp);
+    assert_eq!(four_uninstalled[2].count, None);
+    assert_eq!(four_uninstalled[2].status_dot, None);
+
+    assert_eq!(four_uninstalled[3].id, ContextPluginId::Control);
+    assert_eq!(four_uninstalled[3].title, "OwO Control");
+    assert_eq!(four_uninstalled[3].subtitle, "Install OwO Control");
+    assert_eq!(four_uninstalled[3].glyph, "◈");
+    assert_eq!(four_uninstalled[3].kind, ContextPluginKind::SiblingApp);
+    assert_eq!(four_uninstalled[3].count, None);
+    assert_eq!(four_uninstalled[3].status_dot, None);
+
+    let busy_tiles = build_context_plugin_tiles(&ContextDrawerTileInputs {
+        dictation_busy_label: Some("Installing…"),
+        control_busy_label: Some("Uninstalling…"),
+        control_installed: true,
+        ..uninstalled_base
+    });
+    assert_eq!(busy_tiles[2].subtitle, "Installing…");
+    assert_eq!(busy_tiles[2].status_dot, Some(ContextPluginStatusDot::Syncing));
+    assert_eq!(busy_tiles[2].count, None);
+    assert_eq!(busy_tiles[3].subtitle, "Uninstalling…");
+    assert_eq!(busy_tiles[3].status_dot, Some(ContextPluginStatusDot::Syncing));
+
+    let active_dictation = ContextPluginId::Dictation;
+    let installed_base = ContextDrawerTileInputs {
+        active_plugin: &active_dictation,
+        dictation_installed: true,
+        dictation_count: 4,
+        dictation_connected: true,
+        control_installed: true,
+        ..uninstalled_base
+    };
+
+    let connected = build_context_plugin_tiles(&installed_base);
     assert_eq!(connected[2].subtitle, "OwO Speak");
-    assert_eq!(connected[2].glyph, "◎");
-    assert_eq!(connected[2].kind, ContextPluginKind::SiblingApp);
-    assert_eq!(connected[2].shortcut_hint, None);
     assert_eq!(connected[2].count, Some(4));
     assert_eq!(connected[2].status_dot, Some(ContextPluginStatusDot::Active));
     assert!(connected[2].selected);
+    assert_eq!(connected[3].subtitle, "Settings Hub");
+    assert_eq!(connected[3].status_dot, Some(ContextPluginStatusDot::Active));
+    assert!(!connected[3].selected);
 
     let offline = build_context_plugin_tiles(&ContextDrawerTileInputs {
         dictation_count: 0,
         dictation_connected: false,
-        ..base
+        ..installed_base
     });
     assert_eq!(offline[2].count, None);
     assert_eq!(offline[2].status_dot, Some(ContextPluginStatusDot::Offline));
 
     let loading = build_context_plugin_tiles(&ContextDrawerTileInputs {
         dictation_loading: true,
-        ..base
+        ..installed_base
     });
     assert_eq!(loading[2].status_dot, Some(ContextPluginStatusDot::Syncing));
 
     let errored = build_context_plugin_tiles(&ContextDrawerTileInputs {
         dictation_loading: true,
         dictation_has_error: true,
-        ..base
+        ..installed_base
     });
     assert_eq!(errored[2].status_dot, Some(ContextPluginStatusDot::Error));
 }
@@ -208,53 +264,106 @@ fn build_context_plugin_tiles_appends_registered_wasm_panels_and_tracks_selectio
     let active = ContextPluginId::Wasm("perf-hud".into());
     let tiles = build_context_plugin_tiles(&ContextDrawerTileInputs {
         active_plugin: &active,
-        visibility: RightDrawerVisibility {
-            speak_transcripts_enabled: true,
-            hide_uninstalled_addons: false,
-        },
         tickets_count: 2,
         tickets_syncing: false,
         tickets_has_error: false,
         tickets_subtitle: None,
         artifacts_count: 1,
         artifacts_loading: false,
+        dictation_visible: true,
+        dictation_installed: true,
         dictation_count: 0,
         dictation_connected: false,
         dictation_loading: false,
         dictation_has_error: false,
+        dictation_busy_label: None,
+        control_visible: true,
+        control_installed: false,
+        control_busy_label: None,
         wasm_plugins: &wasm_plugins,
     });
 
-    assert_eq!(tiles.len(), 5);
+    assert_eq!(tiles.len(), 6);
     assert!(!tiles[0].selected);
     assert!(!tiles[1].selected);
     assert!(!tiles[2].selected);
+    assert!(!tiles[3].selected);
 
-    assert_eq!(tiles[3].id, ContextPluginId::Wasm("perf-hud".into()));
-    assert_eq!(tiles[3].title, "Perf HUD");
-    assert_eq!(tiles[3].subtitle, "WASM plugin");
-    assert_eq!(tiles[3].glyph, "◈");
-    assert_eq!(tiles[3].kind, ContextPluginKind::WasmPanel);
-    assert_eq!(tiles[3].shortcut_hint, None);
-    assert_eq!(tiles[3].count, None);
-    assert_eq!(tiles[3].status_dot, Some(ContextPluginStatusDot::Active));
-    assert!(tiles[3].selected);
+    assert_eq!(tiles[4].id, ContextPluginId::Wasm("perf-hud".into()));
+    assert_eq!(tiles[4].title, "Perf HUD");
+    assert_eq!(tiles[4].subtitle, "WASM plugin");
+    assert_eq!(tiles[4].glyph, "◈");
+    assert_eq!(tiles[4].kind, ContextPluginKind::WasmPanel);
+    assert_eq!(tiles[4].shortcut_hint, None);
+    assert_eq!(tiles[4].count, None);
+    assert_eq!(tiles[4].status_dot, Some(ContextPluginStatusDot::Active));
+    assert!(tiles[4].selected);
 
-    assert_eq!(tiles[4].id, ContextPluginId::Wasm("trace-map".into()));
-    assert_eq!(tiles[4].title, "trace-map");
-    assert!(!tiles[4].selected);
+    assert_eq!(tiles[5].id, ContextPluginId::Wasm("trace-map".into()));
+    assert_eq!(tiles[5].title, "trace-map");
+    assert!(!tiles[5].selected);
 
+    let perf_override = ContextPluginId::Wasm("perf-hud".into());
+    let missing_override = ContextPluginId::Wasm("missing".into());
     assert_eq!(
-        resolve_active_context_plugin(RightDrawerTab::Tickets, Some("perf-hud"), &wasm_plugins),
+        resolve_active_context_plugin(
+            RightDrawerTab::Tickets,
+            Some(&perf_override),
+            true,
+            true,
+            &wasm_plugins,
+        ),
         ContextPluginId::Wasm("perf-hud".into())
     );
     assert_eq!(
-        resolve_active_context_plugin(RightDrawerTab::Artifact, Some("missing"), &wasm_plugins),
+        resolve_active_context_plugin(
+            RightDrawerTab::Artifact,
+            Some(&missing_override),
+            true,
+            true,
+            &wasm_plugins,
+        ),
         ContextPluginId::Artifacts
     );
     assert_eq!(
-        resolve_active_context_plugin(RightDrawerTab::Transcripts, None, &wasm_plugins),
+        resolve_active_context_plugin(
+            RightDrawerTab::Tickets,
+            Some(&ContextPluginId::Control),
+            true,
+            true,
+            &wasm_plugins,
+        ),
+        ContextPluginId::Control
+    );
+    assert_eq!(
+        resolve_active_context_plugin(
+            RightDrawerTab::Tickets,
+            Some(&ContextPluginId::Control),
+            true,
+            false,
+            &wasm_plugins,
+        ),
+        ContextPluginId::Tickets
+    );
+    assert_eq!(
+        resolve_active_context_plugin(
+            RightDrawerTab::Transcripts,
+            None,
+            true,
+            true,
+            &wasm_plugins,
+        ),
         ContextPluginId::Dictation
+    );
+    assert_eq!(
+        resolve_active_context_plugin(
+            RightDrawerTab::Transcripts,
+            None,
+            false,
+            true,
+            &wasm_plugins,
+        ),
+        ContextPluginId::Tickets
     );
 }
 

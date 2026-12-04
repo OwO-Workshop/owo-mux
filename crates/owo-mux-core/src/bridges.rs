@@ -142,21 +142,27 @@ impl SpeakTabMode {
     }
 }
 
-/// Resolves whether the `OwO Speak` `Dictation` right-drawer tab is enabled from Settings, `mux.toml`, and local detection.
+/// Resolves whether the `OwO Speak` `Dictation` Context Tile is visible from Settings and `mux.toml`.
+///
+/// Both `Auto` and `Always` show the tile (rendering `"Install OwO Speak"` when absent); only `Hidden` hides it.
+/// Use `should_probe_speak_bridge` before touching `control.sock` so zero IPC runs when `OwO Speak` is not installed.
 pub const fn resolve_speak_tab_enabled(
     settings_mode: SpeakTabMode,
     bridges_mode: SpeakTabMode,
-    speak_installed: bool,
+    _speak_installed: bool,
 ) -> bool {
     match settings_mode {
         SpeakTabMode::Always => true,
         SpeakTabMode::Hidden => false,
-        SpeakTabMode::Auto => match bridges_mode {
-            SpeakTabMode::Always => true,
-            SpeakTabMode::Hidden => false,
-            SpeakTabMode::Auto => speak_installed,
-        },
+        SpeakTabMode::Auto => !matches!(bridges_mode, SpeakTabMode::Hidden),
     }
+}
+
+/// Returns `true` strictly when the `Dictation` tile is visible AND `OwO Speak` is locally installed.
+///
+/// Guarantees zero `control.sock` IPC or metadata polling when `OwO Speak` is not installed.
+pub const fn should_probe_speak_bridge(dictation_visible: bool, speak_installed: bool) -> bool {
+    dictation_visible && speak_installed
 }
 
 /// Optional `[bridges]` and `[ui]` add-ons preferences loaded from `~/.config/owo/mux.toml`.
@@ -704,6 +710,97 @@ pub const fn resolve_addon_handoff(
     }
 }
 
+/// Background sibling add-on lifecycle action executed strictly via explicit argv (zero shell interpolation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AddonLifecycleAction {
+    /// Installs the first-party sibling add-on via `owo install` or Homebrew.
+    Install,
+    /// Uninstalls the first-party sibling add-on via `owo uninstall` or Homebrew.
+    Uninstall,
+}
+
+impl AddonLifecycleAction {
+    /// Concise in-progress label displayed inline on tiles and Settings rows while running.
+    pub const fn busy_label(self) -> &'static str {
+        match self {
+            Self::Install => "Installing…",
+            Self::Uninstall => "Uninstalling…",
+        }
+    }
+
+    /// Concise past-tense verb used in completion toast notifications.
+    pub const fn completed_verb(self) -> &'static str {
+        match self {
+            Self::Install => "Installed",
+            Self::Uninstall => "Uninstalled",
+        }
+    }
+}
+
+/// Pure compile-time static argv specification for automatic background sibling add-on lifecycle actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddonLifecycleCommand {
+    /// Executable program name (`"owo"` or `"brew"`).
+    pub program: &'static str,
+    /// Static argument slice passed directly to `std::process::Command::args` (never `sh -c`).
+    pub args: &'static [&'static str],
+}
+
+/// Resolves the exact static argv command for installing or uninstalling a first-party OwO sibling add-on.
+pub const fn resolve_addon_lifecycle_command(
+    addon: OwOAddonId,
+    action: AddonLifecycleAction,
+    owo_cli_available: bool,
+) -> AddonLifecycleCommand {
+    if owo_cli_available {
+        let args: &'static [&'static str] = match (action, addon) {
+            (AddonLifecycleAction::Install, OwOAddonId::Speak) => &["install", "speak"],
+            (AddonLifecycleAction::Install, OwOAddonId::Control) => &["install", "control"],
+            (AddonLifecycleAction::Install, OwOAddonId::Hardware) => &["install", "hardware"],
+            (AddonLifecycleAction::Install, OwOAddonId::Harness) => &["install", "harness"],
+            (AddonLifecycleAction::Uninstall, OwOAddonId::Speak) => &["uninstall", "speak"],
+            (AddonLifecycleAction::Uninstall, OwOAddonId::Control) => &["uninstall", "control"],
+            (AddonLifecycleAction::Uninstall, OwOAddonId::Hardware) => &["uninstall", "hardware"],
+            (AddonLifecycleAction::Uninstall, OwOAddonId::Harness) => &["uninstall", "harness"],
+        };
+        return AddonLifecycleCommand {
+            program: "owo",
+            args,
+        };
+    }
+
+    let args: &'static [&'static str] = match (action, addon) {
+        (AddonLifecycleAction::Install, OwOAddonId::Speak) => {
+            &["install", "--cask", "owo-workshop/tap/owo-speak"]
+        }
+        (AddonLifecycleAction::Install, OwOAddonId::Control) => {
+            &["install", "--cask", "owo-workshop/tap/owo-control"]
+        }
+        (AddonLifecycleAction::Install, OwOAddonId::Hardware) => {
+            &["install", "--cask", "owo-workshop/tap/owo-helper"]
+        }
+        (AddonLifecycleAction::Install, OwOAddonId::Harness) => {
+            &["install", "owo-workshop/tap/owo-harness"]
+        }
+        (AddonLifecycleAction::Uninstall, OwOAddonId::Speak) => {
+            &["uninstall", "--cask", "owo-workshop/tap/owo-speak"]
+        }
+        (AddonLifecycleAction::Uninstall, OwOAddonId::Control) => {
+            &["uninstall", "--cask", "owo-workshop/tap/owo-control"]
+        }
+        (AddonLifecycleAction::Uninstall, OwOAddonId::Hardware) => {
+            &["uninstall", "--cask", "owo-workshop/tap/owo-helper"]
+        }
+        (AddonLifecycleAction::Uninstall, OwOAddonId::Harness) => {
+            &["uninstall", "owo-workshop/tap/owo-harness"]
+        }
+    };
+    AddonLifecycleCommand {
+        program: "brew",
+        args,
+    }
+}
+
 /// Passively checks whether a macOS `.app` bundle exists in `/Applications` or `~/Applications` (zero network).
 pub fn is_macos_app_installed(app_bundle_name: &str, home_dir: Option<&Path>) -> bool {
     if Path::new("/Applications").join(app_bundle_name).is_dir() {
@@ -715,6 +812,48 @@ pub fn is_macos_app_installed(app_bundle_name: &str, home_dir: Option<&Path>) ->
 /// Passively checks whether `OwO Control.app` (`dev.constdecimalserrno.owo-control`) is installed locally.
 pub fn is_owo_control_installed(home_dir: Option<&Path>) -> bool {
     is_macos_app_installed(OWO_CONTROL_APP_BUNDLE_NAME, home_dir)
+}
+
+/// Passively detects whether `OwO Control.app` is installed locally with an injectable system Applications directory for deterministic tests (zero network).
+pub fn detect_owo_control_installed_in(
+    system_applications_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> bool {
+    if let Some(home) = home_dir
+        && home
+            .join("Applications")
+            .join(OWO_CONTROL_APP_BUNDLE_NAME)
+            .is_dir()
+    {
+        return true;
+    }
+
+    if let Some(apps_dir) = system_applications_dir
+        && apps_dir.join(OWO_CONTROL_APP_BUNDLE_NAME).is_dir()
+    {
+        return true;
+    }
+
+    if let Some(exe) = current_exe {
+        let mut cursor = exe.parent();
+        for _ in 0..SPEAK_BUNDLE_ANCESTOR_SEARCH_DEPTH {
+            let Some(dir) = cursor else {
+                break;
+            };
+            if dir.join(OWO_CONTROL_APP_BUNDLE_NAME).is_dir() {
+                return true;
+            }
+            cursor = dir.parent();
+        }
+    }
+
+    false
+}
+
+/// Passively detects whether `OwO Control.app` is installed locally (zero network).
+pub fn detect_owo_control_installed(home_dir: Option<&Path>, current_exe: Option<&Path>) -> bool {
+    detect_owo_control_installed_in(Some(Path::new("/Applications")), home_dir, current_exe)
 }
 
 /// Returns `true` when `path` exists as a non-symlink non-directory entry (socket/file) via `symlink_metadata`.

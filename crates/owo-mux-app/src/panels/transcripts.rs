@@ -1,11 +1,12 @@
 use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
 use owo_mux_core::{
-    SpeakSnippet, SpeakSpeaker, SpeakStatus, SpeakTranscriptDetail, SpeakTranscriptMode,
-    SpeakTranscriptSummary, ThemeColors, format_speak_duration, format_speak_timestamp_ms,
+    OwOAddonId, SpeakSnippet, SpeakSpeaker, SpeakStatus, SpeakTranscriptDetail,
+    SpeakTranscriptMode, SpeakTranscriptSummary, ThemeColors, format_speak_duration,
+    format_speak_timestamp_ms,
 };
 
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::simple_tooltip_builder;
+use crate::panels::{AddonLifecycleState, render_speak_install_card, simple_tooltip_builder};
 
 /// Upper cap on transcript utterance rows rendered in one GPUI pass to preserve 120 Hz frame budgets.
 const MAX_RENDERED_TRANSCRIPT_SEGMENTS: usize = 400;
@@ -141,12 +142,17 @@ pub(crate) fn format_speak_summary_title(item: &SpeakTranscriptSummary) -> Strin
     format!("{} · {}", item.mode.label(), item.id)
 }
 
-/// Renders the read-only `OwO Speak` `Dictation` tab inside the unified Right Drawer.
+/// Renders the read-only `OwO Speak` `Dictation` panel (or inline install card when `OwO Speak` is not installed).
 pub(crate) fn render_transcripts_tab_content(
     state: &TranscriptsPanelState,
+    addons: &AddonLifecycleState,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
+    if !addons.is_installed(OwOAddonId::Speak) {
+        return render_speak_install_card(addons, colors, cx).into_any_element();
+    }
+
     let status_text = if state.loading && !state.has_loaded_data() {
         "Querying OwO Speak…".to_string()
     } else if let Some(status) = &state.status {
@@ -184,64 +190,23 @@ pub(crate) fn render_transcripts_tab_content(
         .border_color(rgb(colors.border_subtle))
         .flex()
         .items_center()
-        .justify_between()
-        .gap_2()
+        .gap_1p5()
+        .child(
+            div()
+                .size(px(6.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(rgb(status_dot_color)),
+        )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(rgb(status_dot_color)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(rgb(colors.text_secondary))
-                        .child(status_text),
-                ),
-        )
-        .child(
-            div()
-                .id("transcripts-refresh-button")
-                .flex_shrink_0()
-                .px_2()
-                .py_0p5()
-                .rounded_sm()
-                .cursor_pointer()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_xs()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
                 .text_color(rgb(colors.text_secondary))
-                .hover(|style| {
-                    style
-                        .bg(rgb(colors.bg_surface_hover))
-                        .border_color(rgb(colors.border_accent))
-                        .text_color(rgb(colors.text_primary))
-                })
-                .tooltip(simple_tooltip_builder(
-                    "Refresh dictations, meetings, and snippets over OwO Speak 0600 AF_UNIX control.sock",
-                    colors,
-                ))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _, _window, cx| {
-                        cx.stop_propagation();
-                        shell.refresh_speak_transcripts(cx);
-                    }),
-                )
-                .child("Refresh"),
+                .child(status_text),
         );
 
     let filter_strip = if state.selected_detail.is_none()
@@ -323,7 +288,7 @@ pub(crate) fn render_transcripts_tab_content(
                         div()
                             .text_xs()
                             .text_color(rgb(colors.text_muted))
-                            .child("In OwO Speak, turn on \"Allow OwO Mux Local Query Socket (control.sock)\" (or set mux_control_socket_enabled = true in ~/.config/owo/speak.toml), then click Refresh."),
+                            .child("In OwO Speak, turn on \"Allow OwO Mux Local Query Socket (control.sock)\" (or set mux_control_socket_enabled = true in ~/.config/owo/speak.toml). OwO Mux connects automatically (or press ⌘R)."),
                     ),
             )
             .into_any_element()
@@ -392,6 +357,7 @@ pub(crate) fn render_transcripts_tab_content(
         .child(header)
         .when_some(filter_strip, |el, strip| el.child(strip))
         .child(body)
+        .into_any_element()
 }
 
 /// Renders the compact rounded-rectangle segmented filter strip (`All`, `Dictations`, `Meetings`, `Snippets`).

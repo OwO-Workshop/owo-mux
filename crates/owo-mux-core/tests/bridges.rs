@@ -7,21 +7,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use owo_mux_core::{
-    AddonHandoffAction, AppSettings, BridgesConfig, CockpitController, Host, HostId,
-    MAX_SPEAK_RESPONSE_BYTES, MAX_USAGE_CACHE_FILE_BYTES, OWO_TOKEN_ALERT_HEX, OWO_TOKEN_HAPPY_HEX,
-    OWO_TOKEN_IDLE_HEX, OWO_TOKEN_WORKING_HEX, OwOAddonId, PanelSlot, RightDrawerTab,
-    RightDrawerVisibility, SPEAK_ACTIVE_FINGERPRINT_POLL_MS, SPEAK_ACTIVE_FULL_POLL_MS,
-    SPEAK_BG_FULL_POLL_MS, SPEAK_BG_PROBE_INTERVAL_MS, SPEAK_SOCKET_IO_TIMEOUT_MS,
-    SimSpeakBridge, SpeakBridgeError, SpeakBridgePort, SpeakRefreshDecision, SpeakSnippet,
-    SpeakSpeaker, SpeakStatus, SpeakTabMode, SpeakTranscriptDetail, SpeakTranscriptMode,
-    SpeakTranscriptSegment, SpeakTranscriptSummary, UnixSpeakBridgeClient, UsageCacheState,
-    check_speak_peer_euid, default_speak_socket_candidates, detect_layout_preset,
-    detect_owo_speak_installed_in, evaluate_speak_refresh_tick, load_usage_cache_from_env,
-    pace_state_token_hex, parse_app_settings, parse_panel_slot, parse_right_drawer_tab_arg,
-    parse_usage_tsv, probe_speak_store_fingerprint, resolve_addon_handoff,
+    AddonHandoffAction, AddonLifecycleAction, AddonLifecycleCommand, AppSettings, BridgesConfig,
+    CockpitController, Host, HostId, MAX_SPEAK_RESPONSE_BYTES, MAX_USAGE_CACHE_FILE_BYTES,
+    OWO_TOKEN_ALERT_HEX, OWO_TOKEN_HAPPY_HEX, OWO_TOKEN_IDLE_HEX, OWO_TOKEN_WORKING_HEX,
+    OwOAddonId, PanelSlot, RightDrawerTab, RightDrawerVisibility, SPEAK_ACTIVE_FINGERPRINT_POLL_MS,
+    SPEAK_ACTIVE_FULL_POLL_MS, SPEAK_BG_FULL_POLL_MS, SPEAK_BG_PROBE_INTERVAL_MS,
+    SPEAK_SOCKET_IO_TIMEOUT_MS, SimSpeakBridge, SpeakBridgeError, SpeakBridgePort,
+    SpeakRefreshDecision, SpeakSnippet, SpeakSpeaker, SpeakStatus, SpeakTabMode,
+    SpeakTranscriptDetail, SpeakTranscriptMode, SpeakTranscriptSegment, SpeakTranscriptSummary,
+    UnixSpeakBridgeClient, UsageCacheState, check_speak_peer_euid, default_speak_socket_candidates,
+    detect_layout_preset, detect_owo_control_installed_in, detect_owo_speak_installed_in,
+    evaluate_speak_refresh_tick, load_usage_cache_from_env, pace_state_token_hex,
+    parse_app_settings, parse_panel_slot, parse_right_drawer_tab_arg, parse_usage_tsv,
+    probe_speak_store_fingerprint, resolve_addon_handoff, resolve_addon_lifecycle_command,
     resolve_owo_home_from_env, resolve_speak_tab_enabled, sanitize_speak_terminal_insert_text,
-    serialize_app_settings, show_addons_plus_button, speak_next_deadline_ms,
-    usage_cache_candidate_paths_with_env, validate_speak_transcript_id, visible_right_drawer_tabs,
+    serialize_app_settings, should_probe_speak_bridge, show_addons_plus_button,
+    speak_next_deadline_ms, usage_cache_candidate_paths_with_env, validate_speak_transcript_id,
+    visible_right_drawer_tabs,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -189,19 +191,23 @@ fn app_settings_persists_hide_uninstalled_addons_and_speak_tab_mode_with_legacy_
 -> TestResult {
     let defaults = AppSettings::default();
     assert!(!defaults.hide_uninstalled_addons);
+    assert!(!defaults.control_tile_hidden);
     assert_eq!(defaults.speak_tab_mode, SpeakTabMode::Auto);
     assert!(!defaults.speak_transcripts_tab);
 
     let custom_always = AppSettings {
         hide_uninstalled_addons: true,
+        control_tile_hidden: true,
         speak_tab_mode: SpeakTabMode::Always,
         speak_transcripts_tab: true,
         ..AppSettings::default()
     };
     let encoded_always = serialize_app_settings(&custom_always);
     assert!(encoded_always.contains("\"speak_tab_mode\":\"always\""));
+    assert!(encoded_always.contains("\"control_tile_hidden\":true"));
     let decoded_always = parse_app_settings(&encoded_always)?;
     assert!(decoded_always.hide_uninstalled_addons);
+    assert!(decoded_always.control_tile_hidden);
     assert_eq!(decoded_always.speak_tab_mode, SpeakTabMode::Always);
     assert!(decoded_always.speak_transcripts_tab);
 
@@ -211,13 +217,16 @@ fn app_settings_persists_hide_uninstalled_addons_and_speak_tab_mode_with_legacy_
     };
     let encoded_hidden = serialize_app_settings(&custom_hidden);
     assert!(encoded_hidden.contains("\"speak_tab_mode\":\"hidden\""));
+    assert!(encoded_hidden.contains("\"control_tile_hidden\":false"));
     let decoded_hidden = parse_app_settings(&encoded_hidden)?;
     assert_eq!(decoded_hidden.speak_tab_mode, SpeakTabMode::Hidden);
     assert!(!decoded_hidden.speak_transcripts_tab);
+    assert!(!decoded_hidden.control_tile_hidden);
 
     let legacy_true = parse_app_settings(r#"{"version":1,"speak_transcripts_tab":true}"#)?;
     assert_eq!(legacy_true.speak_tab_mode, SpeakTabMode::Always);
     assert!(legacy_true.speak_transcripts_tab);
+    assert!(!legacy_true.control_tile_hidden);
 
     let legacy_false = parse_app_settings(r#"{"version":1,"speak_transcripts_tab":false}"#)?;
     assert_eq!(legacy_false.speak_tab_mode, SpeakTabMode::Auto);
@@ -225,16 +234,21 @@ fn app_settings_persists_hide_uninstalled_addons_and_speak_tab_mode_with_legacy_
 
     let legacy_omitted = parse_app_settings(r#"{"version":1}"#)?;
     assert!(!legacy_omitted.hide_uninstalled_addons);
+    assert!(!legacy_omitted.control_tile_hidden);
     assert_eq!(legacy_omitted.speak_tab_mode, SpeakTabMode::Auto);
     assert!(!legacy_omitted.speak_transcripts_tab);
 
+    let null_control = parse_app_settings(r#"{"version":1,"control_tile_hidden":null}"#)?;
+    assert!(!null_control.control_tile_hidden);
+
     assert!(parse_app_settings(r#"{"version":1,"speak_tab_mode":"bogus"}"#).is_err());
+    assert!(parse_app_settings(r#"{"version":1,"control_tile_hidden":"yes"}"#).is_err());
     Ok(())
 }
 
 #[test]
-fn resolve_speak_tab_enabled_honors_explicit_overrides_and_auto_detection() {
-    assert!(!resolve_speak_tab_enabled(
+fn resolve_speak_tab_enabled_and_probe_guard_show_tile_in_auto_without_probing_when_uninstalled() {
+    assert!(resolve_speak_tab_enabled(
         SpeakTabMode::Auto,
         SpeakTabMode::Auto,
         false
@@ -269,6 +283,137 @@ fn resolve_speak_tab_enabled_honors_explicit_overrides_and_auto_detection() {
         SpeakTabMode::Hidden,
         true
     ));
+
+    assert!(!should_probe_speak_bridge(false, false));
+    assert!(!should_probe_speak_bridge(false, true));
+    assert!(!should_probe_speak_bridge(true, false));
+    assert!(should_probe_speak_bridge(true, true));
+}
+
+#[test]
+fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_brew() {
+    for addon in OwOAddonId::ALL {
+        let cli_install = resolve_addon_lifecycle_command(addon, AddonLifecycleAction::Install, true);
+        assert_eq!(cli_install.program, "owo");
+        assert_eq!(cli_install.args, ["install", addon.slug()]);
+
+        let cli_uninstall =
+            resolve_addon_lifecycle_command(addon, AddonLifecycleAction::Uninstall, true);
+        assert_eq!(cli_uninstall.program, "owo");
+        assert_eq!(cli_uninstall.args, ["uninstall", addon.slug()]);
+    }
+
+    assert_eq!(
+        resolve_addon_lifecycle_command(OwOAddonId::Speak, AddonLifecycleAction::Install, false),
+        AddonLifecycleCommand {
+            program: "brew",
+            args: &["install", "--cask", "owo-workshop/tap/owo-speak"],
+        }
+    );
+    assert_eq!(
+        resolve_addon_lifecycle_command(OwOAddonId::Speak, AddonLifecycleAction::Uninstall, false),
+        AddonLifecycleCommand {
+            program: "brew",
+            args: &["uninstall", "--cask", "owo-workshop/tap/owo-speak"],
+        }
+    );
+    assert_eq!(
+        resolve_addon_lifecycle_command(OwOAddonId::Control, AddonLifecycleAction::Install, false),
+        AddonLifecycleCommand {
+            program: "brew",
+            args: &["install", "--cask", "owo-workshop/tap/owo-control"],
+        }
+    );
+    assert_eq!(
+        resolve_addon_lifecycle_command(OwOAddonId::Control, AddonLifecycleAction::Uninstall, false),
+        AddonLifecycleCommand {
+            program: "brew",
+            args: &["uninstall", "--cask", "owo-workshop/tap/owo-control"],
+        }
+    );
+    assert_eq!(
+        resolve_addon_lifecycle_command(OwOAddonId::Hardware, AddonLifecycleAction::Install, false),
+        AddonLifecycleCommand {
+            program: "brew",
+            args: &["install", "--cask", "owo-workshop/tap/owo-helper"],
+        }
+    );
+    assert_eq!(
+        resolve_addon_lifecycle_command(
+            OwOAddonId::Hardware,
+            AddonLifecycleAction::Uninstall,
+            false
+        ),
+        AddonLifecycleCommand {
+            program: "brew",
+            args: &["uninstall", "--cask", "owo-workshop/tap/owo-helper"],
+        }
+    );
+    assert_eq!(
+        resolve_addon_lifecycle_command(OwOAddonId::Harness, AddonLifecycleAction::Install, false),
+        AddonLifecycleCommand {
+            program: "brew",
+            args: &["install", "owo-workshop/tap/owo-harness"],
+        }
+    );
+    assert_eq!(
+        resolve_addon_lifecycle_command(OwOAddonId::Harness, AddonLifecycleAction::Uninstall, false),
+        AddonLifecycleCommand {
+            program: "brew",
+            args: &["uninstall", "owo-workshop/tap/owo-harness"],
+        }
+    );
+
+    assert_eq!(AddonLifecycleAction::Install.busy_label(), "Installing…");
+    assert_eq!(AddonLifecycleAction::Uninstall.busy_label(), "Uninstalling…");
+    assert_eq!(AddonLifecycleAction::Install.completed_verb(), "Installed");
+    assert_eq!(AddonLifecycleAction::Uninstall.completed_verb(), "Uninstalled");
+}
+
+#[test]
+fn detect_owo_control_installed_checks_system_user_and_portable_sibling_bundles() -> TestResult {
+    let dir = ShortSocketDir::new("ctrl")?;
+    let sys_apps = dir.path().join("Applications");
+    let home = dir.path().join("home");
+    let exe_dir = dir.path().join("portable/OwO Mux.app/Contents/MacOS");
+    fs::create_dir_all(&sys_apps)?;
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&exe_dir)?;
+    let fake_exe = exe_dir.join("owo-mux");
+    fs::write(&fake_exe, b"bin")?;
+
+    assert!(!detect_owo_control_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+    ));
+
+    let portable_control = dir.path().join("portable/OwO Control.app");
+    fs::create_dir_all(&portable_control)?;
+    assert!(detect_owo_control_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+    ));
+    fs::remove_dir_all(&portable_control)?;
+
+    let user_apps_control = home.join("Applications/OwO Control.app");
+    fs::create_dir_all(&user_apps_control)?;
+    assert!(detect_owo_control_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+    ));
+    fs::remove_dir_all(&user_apps_control)?;
+
+    let sys_apps_control = sys_apps.join("OwO Control.app");
+    fs::create_dir_all(&sys_apps_control)?;
+    assert!(detect_owo_control_installed_in(
+        Some(&sys_apps),
+        Some(&home),
+        Some(&fake_exe),
+    ));
+    Ok(())
 }
 
 #[test]
