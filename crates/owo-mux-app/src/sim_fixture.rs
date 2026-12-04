@@ -40,23 +40,158 @@ const MS_PER_MINUTE: u64 = 60_000;
 /// Process-wide monotonic sequence isolating concurrent `SimTempArtifactDir` folders.
 static NEXT_SIM_TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Self-contained dark-theme HTML content written for the simulated Architecture Overview artifact.
+/// Self-contained 1440px full-desktop HTML content written for the simulated Architecture Overview artifact (`MUX-02`).
 const SAMPLE_ARCHITECTURE_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <title>Architecture Overview</title>
 <style>
-  body { margin: 0; padding: 24px; background: #10131a; color: #e6edf3; font: 14px/1.5 -apple-system, sans-serif; }
-  h1 { margin: 0 0 12px; font-size: 18px; color: #7ee787; }
-  .card { padding: 14px; border: 1px solid #2b3240; border-radius: 8px; background: #161b26; margin-bottom: 12px; }
-  .pill { display: inline-block; padding: 2px 8px; border-radius: 4px; background: #1f2937; color: #93c5fd; font-size: 12px; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 1440px;
+    min-height: 900px;
+    padding: 36px 44px;
+    background: #0d1117;
+    color: #e6edf3;
+    font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  .hero {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 28px 34px;
+    border-radius: 16px;
+    background: linear-gradient(125deg, #1b2a4a 0%, #1d3557 48%, #2a1f4d 100%);
+    border: 2px solid #3b82f6;
+    margin-bottom: 28px;
+  }
+  .hero h1 { font-size: 32px; font-weight: 700; color: #ffffff; letter-spacing: -0.02em; }
+  .hero p { margin-top: 8px; font-size: 16px; color: #bfdbfe; }
+  .hero-badges { display: flex; gap: 12px; }
+  .badge {
+    padding: 8px 16px;
+    border-radius: 10px;
+    font-size: 14px;
+    font-weight: 600;
+    background: #0f172a;
+    border: 1px solid #60a5fa;
+    color: #93c5fd;
+  }
+  .badge.ok { border-color: #34d399; color: #6ee7b7; }
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 20px;
+    margin-bottom: 28px;
+  }
+  .metric {
+    padding: 22px 24px;
+    border-radius: 14px;
+    background: #161b26;
+    border: 1px solid #2b3446;
+    border-top: 5px solid #3b82f6;
+  }
+  .metric.emerald { border-top-color: #10b981; }
+  .metric.amber { border-top-color: #f59e0b; }
+  .metric.violet { border-top-color: #a855f7; }
+  .metric-label { font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: #94a3b8; }
+  .metric-value { margin-top: 10px; font-size: 34px; font-weight: 700; color: #f8fafc; }
+  .metric-sub { margin-top: 6px; font-size: 14px; color: #64748b; }
+  .canvas-card {
+    padding: 28px 32px;
+    border-radius: 16px;
+    background-color: #f8fafc;
+    background-image: radial-gradient(#cbd5e1 1.5px, transparent 1.5px);
+    background-size: 22px 22px;
+    border: 2px solid #cbd5e1;
+    color: #0f172a;
+  }
+  .canvas-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 22px;
+  }
+  .canvas-header h2 { font-size: 20px; font-weight: 700; color: #1e293b; }
+  .canvas-header span { font-size: 14px; font-weight: 600; color: #475569; }
+  .diagram-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 28px;
+    align-items: stretch;
+  }
+  .node {
+    padding: 22px;
+    border-radius: 14px;
+    border: 2px solid;
+    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
+  }
+  .node h3 { font-size: 18px; font-weight: 700; margin-bottom: 8px; }
+  .node p { font-size: 14px; line-height: 1.45; }
+  .node.sky { background: #e0f2fe; border-color: #0284c7; color: #0c4a6e; }
+  .node.mint { background: #dcfce7; border-color: #16a34a; color: #14532d; }
+  .node.gold { background: #fef3c7; border-color: #d97706; color: #78350f; }
+  .node.rose { background: #ffe4e6; border-color: #e11d48; color: #881337; }
 </style>
 </head>
 <body>
-  <h1>Alpha Ecosystem — Architecture Overview</h1>
-  <div class="card"><span class="pill">core</span> Pure state machine, port traits, and deterministic sim doubles.</div>
-  <div class="card"><span class="pill">app</span> GPUI desktop cockpit with compile-time adapter seams.</div>
+  <section class="hero">
+    <div>
+      <h1>Alpha Ecosystem — System Architecture</h1>
+      <p>Deterministic multi-host pipeline, compile-time adapter seams, and Metal frame verification</p>
+    </div>
+    <div class="hero-badges">
+      <span class="badge ok">All Checks Passing</span>
+      <span class="badge">1440×900 Desktop</span>
+    </div>
+  </section>
+  <section class="metrics">
+    <div class="metric">
+      <div class="metric-label">Throughput</div>
+      <div class="metric-value">142k/s</div>
+      <div class="metric-sub">VT events processed</div>
+    </div>
+    <div class="metric emerald">
+      <div class="metric-label">Frame Budget</div>
+      <div class="metric-value">1.12 ms</div>
+      <div class="metric-sub">p50 Metal paint time</div>
+    </div>
+    <div class="metric amber">
+      <div class="metric-label">Active Hosts</div>
+      <div class="metric-value">4 Nodes</div>
+      <div class="metric-sub">Local + 3 remote pools</div>
+    </div>
+    <div class="metric violet">
+      <div class="metric-label">Cache Hit Rate</div>
+      <div class="metric-value">99.4%</div>
+      <div class="metric-sub">0 ms snapshot reuse</div>
+    </div>
+  </section>
+  <section class="canvas-card">
+    <div class="canvas-header">
+      <h2>Runtime Module Topology</h2>
+      <span>Clean-room hexagonal architecture</span>
+    </div>
+    <div class="diagram-row">
+      <div class="node sky">
+        <h3>1. Core State</h3>
+        <p>Pure state machine, port traits, and deterministic simulation doubles.</p>
+      </div>
+      <div class="node mint">
+        <h3>2. Transport Seam</h3>
+        <p>Multiplexed local PTY and remote SSH control streams with backoff.</p>
+      </div>
+      <div class="node gold">
+        <h3>3. Snapshot Engine</h3>
+        <p>Offscreen 1440×900 WebKit capture into bounded BGRA8 GPU textures.</p>
+      </div>
+      <div class="node rose">
+        <h3>4. Metal Shell</h3>
+        <p>Zero-allocation GPUI compositor with 0 Hz idle power discipline.</p>
+      </div>
+    </div>
+  </section>
 </body>
 </html>
 "#;

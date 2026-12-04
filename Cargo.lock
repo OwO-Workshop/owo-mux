@@ -3651,10 +3651,16 @@ dependencies = [
 name = "owo-mux-app"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "core-video",
  "ghostty-vt",
  "gpui",
  "image",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-web-kit",
  "owo-mux-core",
  "png 0.18.1",
  "portable-pty",

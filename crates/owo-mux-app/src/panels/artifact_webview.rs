@@ -1,18 +1,18 @@
 #[cfg(test)]
 use std::path::Path;
+use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, Context, FontWeight, MouseButton, Pixels, Window, canvas, div, prelude::*,
-    px, rgb,
+    AnyElement, Context, FontWeight, ImageSource, MouseButton, ObjectFit, RenderImage, div, img,
+    prelude::*, px, rgb,
 };
 #[cfg(test)]
 use owo_mux_core::{ArtifactError, ArtifactResolver, DiscoveredArtifactKind};
 use owo_mux_core::{
     CoreError, DiscoveredArtifact, DiscoveredArtifactTarget, HostId, ResolvedArtifact, SessionId,
-    ThemeColors, WebViewBounds, is_allowed_navigation_url, is_degenerate_artifact_title,
+    ThemeColors, WebViewBounds, is_degenerate_artifact_title,
 };
-use wry::dpi::{LogicalPosition, LogicalSize};
-use wry::{NewWindowResponse, Rect, WebView, WebViewBuilder};
+use wry::WebView;
 
 #[cfg(test)]
 use crate::artifact_server::materialize_sample_wasm_artifact;
@@ -31,37 +31,36 @@ pub(crate) const EMPTY_ARTIFACTS_HEADING: &str = "No artifacts";
 pub(crate) const PREVIEW_ASPECT_WIDTH: f32 = 16.0;
 /// Standard 16:10 browser viewport vertical ratio numerator for hovered Artifact previews (`PROG-051`).
 pub(crate) const PREVIEW_ASPECT_HEIGHT: f32 = 10.0;
-/// Virtual desktop browser width in logical pixels scaled into the compact hover preview (`1280x800` matches standard 16:10 viewports).
-pub(crate) const PREVIEW_DESKTOP_VIRTUAL_WIDTH_PX: f32 = 1_280.0;
+/// Virtual full-desktop browser width in logical pixels rendered into the compact 16:10 hover preview (`1440×900`).
+pub(crate) const PREVIEW_DESKTOP_VIRTUAL_WIDTH_PX: f32 = 1_440.0;
 /// Total horizontal inset in logical pixels reserved for left and right padding around the hover preview (`8 px` per side).
 pub(crate) const PREVIEW_HORIZONTAL_INSET_PX: f32 = 16.0;
 /// Maximum fraction divisor of the drawer height a hover preview viewport may occupy (`3.0` enforces `<= 1/3` drawer height).
 pub(crate) const PREVIEW_MAX_HEIGHT_DIVISOR: f32 = 3.0;
-/// Lower zoom clamp applied to `WKWebView::zoom` so narrow drawers stay legible (`PROG-051`).
+/// Lower scale clamp computed for the `1440×900` miniature desktop preview geometry (`PROG-051`).
 pub(crate) const PREVIEW_MIN_ZOOM_FACTOR: f64 = 0.18;
-/// Upper zoom clamp applied to `WKWebView::zoom` so wide drawers never upscale past 100% (`PROG-051`).
+/// Upper scale clamp preventing miniature desktop preview geometry from upscaling past 100% (`PROG-051`).
 pub(crate) const PREVIEW_MAX_ZOOM_FACTOR: f64 = 1.0;
 /// Fixed logical height in pixels of the slim hover preview header bar displaying the hovered artifact title and `"Preview"` label.
 pub(crate) const PREVIEW_HEADER_HEIGHT_PX: f32 = 22.0;
-/// Debounce delay in milliseconds before hovering an artifact row activates WebKit/SSH preview loading (`160 ms` prevents sweep spam).
+/// Debounce delay in milliseconds before hovering an artifact row activates preview snapshot loading (`160 ms` prevents sweep spam).
 pub(crate) const PREVIEW_HOVER_DEBOUNCE_MS: u64 = 160;
 /// Grace delay in milliseconds after leaving an artifact row before dismissing an active preview (`120 ms` prevents gap flicker between rows).
 pub(crate) const PREVIEW_HOVER_LEAVE_GRACE_MS: u64 = 120;
-/// Minimum zoom delta required before issuing another `WKWebView::zoom` call on resize.
-const PREVIEW_ZOOM_EPSILON: f64 = 0.001;
 
-/// Computed browser-aspect-ratio dimensions and `WKWebView` page zoom for the bottom Artifact hover preview.
+/// Computed browser-aspect-ratio dimensions and `1440×900` miniature scale factor for the bottom Artifact hover preview.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ArtifactPreviewLayout {
     /// Available horizontal width of the preview viewport in logical pixels (`(drawer_width - 16).max(0)`).
     pub(crate) preview_width_px: f32,
     /// Height of the preview viewport in logical pixels preserving 16:10 while capped at `<= 1/3` drawer height.
     pub(crate) preview_height_px: f32,
-    /// Page zoom scale factor passed to `WKWebView::zoom` so a `1280 px` desktop page fits crisply inside `preview_width_px`.
+    /// Miniature scale factor mapping the `1440 px` virtual desktop viewport into `preview_width_px`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) zoom_factor: f64,
 }
 
-/// Computes the clamped `WKWebView` page zoom factor scaling a `1280 px` virtual browser width into `preview_width_px` (`RULE-027`).
+/// Computes the clamped miniature scale factor mapping a `1440 px` desktop browser width into `preview_width_px` (`RULE-027`).
 pub(crate) fn compute_preview_zoom_factor(preview_width_px: f32) -> f64 {
     if !preview_width_px.is_finite() || preview_width_px <= 0.0 {
         return PREVIEW_MIN_ZOOM_FACTOR;
@@ -125,18 +124,33 @@ impl ArtifactPreviewKey {
 }
 
 /// Render status of the bottom-pinned hover preview slot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) enum ArtifactPreviewStatus {
-    /// Remote SSH preview fetch is in flight; render `"Loading preview…"` without mounting `WKWebView`.
+    /// Remote SSH pull or offscreen `1440×900` `WKWebView` snapshot is in flight; render `"Loading preview…"`.
     Loading,
-    /// Local, URL, or cached remote HTML is loaded in `ArtifactPanelHost`; mount/sync `WKWebView` over the canvas.
-    Ready,
-    /// Preview resolution, SSH pull, or WebKit mount failed; display the concise error fallback inside the slot.
+    /// Captured `1440×900` desktop screenshot ready for native GPUI `RenderImage` painting.
+    Ready(Arc<RenderImage>),
+    /// Preview resolution, SSH pull, or offscreen snapshot failed; display the concise error fallback inside the slot.
     Error(String),
 }
 
+impl std::fmt::Debug for ArtifactPreviewStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Loading => f.write_str("Loading"),
+            Self::Ready(image) => {
+                let size = image.size(0);
+                f.debug_tuple("Ready")
+                    .field(&format!("{}x{}", u32::from(size.width), u32::from(size.height)))
+                    .finish()
+            }
+            Self::Error(message) => f.debug_tuple("Error").field(message).finish(),
+        }
+    }
+}
+
 /// Currently visible bottom-pinned hover preview metadata and status.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct ActiveArtifactPreview {
     /// Stable key of the artifact currently displayed in the preview box.
     pub(crate) key: ArtifactPreviewKey,
@@ -158,7 +172,7 @@ pub(crate) enum HoverLeaveOutcome {
 }
 
 /// Pure debounced hover-preview state machine guarding row-switch races, leave grace, occlusion, and stale async fetches.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ArtifactHoverPreviewState {
     /// Currently hovered artifact row key, or `None` when idle.
     hovered_key: Option<ArtifactPreviewKey>,
@@ -197,12 +211,22 @@ impl ArtifactHoverPreviewState {
         self.active_preview.is_some()
     }
 
-    /// Returns `true` when the active preview is ready to display its native `WKWebView`.
+    /// Returns `true` when the active preview has a captured desktop `RenderImage` ready to display.
+    #[cfg(test)]
     pub(crate) fn is_ready(&self) -> bool {
         matches!(
             self.active_preview.as_ref().map(|preview| &preview.status),
-            Some(ArtifactPreviewStatus::Ready)
+            Some(ArtifactPreviewStatus::Ready(_))
         )
+    }
+
+    /// Returns `true` when `fetch_generation` and `key` still match the active preview's in-flight pipeline.
+    pub(crate) fn is_current_fetch(&self, fetch_generation: u64, key: &ArtifactPreviewKey) -> bool {
+        self.fetch_generation == fetch_generation
+            && self
+                .active_preview
+                .as_ref()
+                .is_some_and(|active| &active.key == key)
     }
 
     /// Records pointer entry onto `item`, returning `Some(generation)` when the caller should schedule the hover debounce timer.
@@ -258,12 +282,17 @@ impl ArtifactHoverPreviewState {
         self.fetch_generation
     }
 
-    /// Marks `key` ready to mount and display inside the bottom `WKWebView` preview slot.
-    pub(crate) fn set_preview_ready(&mut self, key: ArtifactPreviewKey, title: String) {
+    /// Marks `key` ready to paint natively inside the bottom GPUI `RenderImage` preview card.
+    pub(crate) fn set_preview_ready(
+        &mut self,
+        key: ArtifactPreviewKey,
+        title: String,
+        image: Arc<RenderImage>,
+    ) {
         self.active_preview = Some(ActiveArtifactPreview {
             key,
             title,
-            status: ArtifactPreviewStatus::Ready,
+            status: ArtifactPreviewStatus::Ready(image),
         });
     }
 
@@ -281,11 +310,12 @@ impl ArtifactHoverPreviewState {
         });
     }
 
-    /// Marks an in-flight remote preview fetch ready when `fetch_generation` and `key` still match the active preview.
-    pub(crate) fn complete_remote_fetch_ready(
+    /// Marks an in-flight preview capture ready with `image` when `fetch_generation` and `key` still match the active preview.
+    pub(crate) fn complete_preview_ready(
         &mut self,
         fetch_generation: u64,
         key: &ArtifactPreviewKey,
+        image: Arc<RenderImage>,
     ) -> bool {
         if self.fetch_generation != fetch_generation {
             return false;
@@ -296,12 +326,12 @@ impl ArtifactHoverPreviewState {
         if &active.key != key {
             return false;
         }
-        active.status = ArtifactPreviewStatus::Ready;
+        active.status = ArtifactPreviewStatus::Ready(image);
         true
     }
 
-    /// Marks an in-flight remote preview fetch failed when `fetch_generation` and `key` still match the active preview.
-    pub(crate) fn complete_remote_fetch_error(
+    /// Marks an in-flight preview fetch or snapshot failed when `fetch_generation` and `key` still match the active preview.
+    pub(crate) fn complete_preview_error(
         &mut self,
         fetch_generation: u64,
         key: &ArtifactPreviewKey,
@@ -366,14 +396,6 @@ impl ArtifactHoverPreviewState {
     }
 }
 
-/// Converts logical `WebViewBounds` into a `wry::Rect` for child `WKWebView` positioning (`RULE-027`).
-fn to_wry_rect(bounds: WebViewBounds) -> Rect {
-    Rect {
-        position: LogicalPosition::new(f64::from(bounds.x), f64::from(bounds.y)).into(),
-        size: LogicalSize::new(f64::from(bounds.width), f64::from(bounds.height)).into(),
-    }
-}
-
 /// Filters out degenerate discovered artifacts whose title is empty, whitespace-only, or dot/ellipsis-only (`RULE-027`).
 pub(crate) fn filter_valid_artifacts(items: &[DiscoveredArtifact]) -> Vec<&DiscoveredArtifact> {
     items
@@ -427,10 +449,6 @@ pub struct ArtifactPanelHost {
     active_url: Option<String>,
     /// Last logical window bounds applied to `WKWebView`, invalidated when re-shown to avoid stale frames.
     synced_bounds: Option<WebViewBounds>,
-    /// Last page zoom factor applied to `WKWebView`, cleared on navigation or teardown so zoom stays locked.
-    synced_zoom: Option<f64>,
-    /// URL whose last native `WKWebView` mount attempt failed, latching retries until reload or target change.
-    failed_mount_url: Option<String>,
     /// Desired visibility controlled by the right-drawer tab state (`true` when the Artifacts tab is open).
     desired_visible: bool,
     /// Cached native `NSView` hidden flag mirroring the last successful `webview.set_visible` call.
@@ -453,8 +471,6 @@ impl ArtifactPanelHost {
             custom_title: None,
             active_url: None,
             synced_bounds: None,
-            synced_zoom: None,
-            failed_mount_url: None,
             desired_visible: true,
             webview_hidden: false,
             revision: None,
@@ -625,14 +641,12 @@ impl ArtifactPanelHost {
         self.active_artifact = Some(artifact);
         self.custom_title = None;
         self.active_url = Some(target_url);
-        self.synced_zoom = None;
-        self.failed_mount_url = None;
         self.revision = next_revision;
         self.clear_error();
         Ok(())
     }
 
-    /// Reloads the active Artifact (and mounted `WKWebView`) and clears any previous mount failure latch.
+    /// Reloads the active Artifact (and mounted `WKWebView`).
     pub fn reload(&mut self) -> Result<(), CoreError> {
         if self.active_artifact.is_none() {
             return Err(CoreError::backend(
@@ -640,7 +654,6 @@ impl ArtifactPanelHost {
                 "no active artifact to reload",
             ));
         }
-        self.failed_mount_url = None;
         let Some(webview) = &self.webview else {
             return Ok(());
         };
@@ -675,125 +688,9 @@ impl ArtifactPanelHost {
         self.custom_title = None;
         self.active_url = None;
         self.synced_bounds = None;
-        self.synced_zoom = None;
-        self.failed_mount_url = None;
         self.webview_hidden = false;
         self.revision = None;
         self.clear_error();
-    }
-
-    /// Lazily mounts, positions, and zooms the child `wry::WebView` over the bottom preview canvas rect.
-    ///
-    /// Returns `true` when mount status or error state changed so the caller can trigger a GPUI repaint.
-    pub fn sync_preview_bounds(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        zoom_factor: f64,
-        window: &mut Window,
-    ) -> bool {
-        if !self.desired_visible {
-            let previous_error = self.error_message.clone();
-            self.set_mounted_webview_visible(false);
-            return self.error_message != previous_error;
-        }
-
-        let Some(url) = self.active_url.clone() else {
-            let was_mounted = self.webview.take().is_some();
-            self.synced_bounds = None;
-            self.synced_zoom = None;
-            return was_mounted;
-        };
-
-        let previous_error = self.error_message.clone();
-        let Some(logical_bounds) = WebViewBounds::from_logical(
-            f32::from(bounds.origin.x),
-            f32::from(bounds.origin.y),
-            f32::from(bounds.size.width),
-            f32::from(bounds.size.height),
-        ) else {
-            self.set_mounted_webview_visible(false);
-            return self.error_message != previous_error;
-        };
-
-        let effective_zoom = if zoom_factor.is_finite() {
-            zoom_factor.clamp(PREVIEW_MIN_ZOOM_FACTOR, PREVIEW_MAX_ZOOM_FACTOR)
-        } else {
-            compute_preview_zoom_factor(logical_bounds.width as f32)
-        };
-        let wry_rect = to_wry_rect(logical_bounds);
-
-        if self.webview.is_none() {
-            if self.failed_mount_url.as_deref() == Some(url.as_str()) {
-                return false;
-            }
-            match WebViewBuilder::new()
-                .with_url(&url)
-                .with_bounds(wry_rect)
-                .with_visible(true)
-                .with_focused(false)
-                .with_autoplay(false)
-                .with_hotkeys_zoom(false)
-                .with_navigation_handler(|destination| is_allowed_navigation_url(&destination))
-                .with_new_window_req_handler(|_destination, _features| NewWindowResponse::Deny)
-                .build_as_child(window)
-            {
-                Ok(webview) => {
-                    match webview.zoom(effective_zoom) {
-                        Ok(()) => {
-                            self.synced_zoom = Some(effective_zoom);
-                            self.clear_error();
-                        }
-                        Err(err) => {
-                            self.synced_zoom = None;
-                            self.set_error(format!("failed to zoom preview WebView: {err}"));
-                        }
-                    }
-                    self.webview = Some(webview);
-                    self.webview_hidden = false;
-                    self.synced_bounds = Some(logical_bounds);
-                    self.failed_mount_url = None;
-                    return true;
-                }
-                Err(err) => {
-                    self.failed_mount_url = Some(url);
-                    self.set_error(format!("failed to mount preview WKWebView: {err}"));
-                    return self.error_message != previous_error;
-                }
-            }
-        }
-
-        let mut sync_error: Option<String> = None;
-        if let Some(webview) = &self.webview {
-            if self.synced_bounds != Some(logical_bounds) {
-                match webview.set_bounds(wry_rect) {
-                    Ok(()) => {
-                        self.synced_bounds = Some(logical_bounds);
-                    }
-                    Err(err) => {
-                        sync_error = Some(format!("failed to sync preview WebView bounds: {err}"));
-                    }
-                }
-            }
-            if self
-                .synced_zoom
-                .is_none_or(|prev| (prev - effective_zoom).abs() > PREVIEW_ZOOM_EPSILON)
-            {
-                match webview.zoom(effective_zoom) {
-                    Ok(()) => {
-                        self.synced_zoom = Some(effective_zoom);
-                    }
-                    Err(err) => {
-                        sync_error = Some(format!("failed to zoom preview WebView: {err}"));
-                    }
-                }
-            }
-        }
-        if let Some(err) = sync_error {
-            self.set_error(err);
-        }
-        self.set_mounted_webview_visible(true);
-
-        self.error_message != previous_error
     }
 }
 
@@ -914,41 +811,28 @@ pub(crate) fn render_artifact_tab_content(
             cx,
         ))
         .when_some(list.preview, |el, preview| {
-            el.child(render_artifact_hover_preview_container(preview, colors, cx))
+            el.child(render_artifact_hover_preview_container(preview, colors))
         })
 }
 
-/// Renders the bottom-pinned compact 16:10 hover preview card with slim 22 px header and `WKWebView` bounds slot.
+/// Renders the bottom-pinned compact 16:10 hover preview card with slim 22 px header and native GPUI `RenderImage` desktop screenshot.
 fn render_artifact_hover_preview_container(
     preview: ArtifactPreviewProps<'_>,
     colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let title = preview.title.to_string();
     let height_px = preview.layout.preview_height_px;
     let width_px = preview.layout.preview_width_px;
-    let zoom_factor = preview.layout.zoom_factor;
 
     let viewport_body = match preview.status {
-        ArtifactPreviewStatus::Ready if width_px >= 1.0 && height_px >= 1.0 => {
-            let shell_entity = cx.entity().clone();
-            canvas(
-                move |bounds, window, cx| {
-                    shell_entity.update(cx, |shell, cx| {
-                        shell.sync_artifact_preview_webview_bounds(
-                            bounds,
-                            zoom_factor,
-                            window,
-                            cx,
-                        );
-                    });
-                },
-                |_bounds, (), _window, _cx| {},
-            )
-            .size_full()
-            .into_any_element()
+        ArtifactPreviewStatus::Ready(render_image) if width_px >= 1.0 && height_px >= 1.0 => {
+            img(ImageSource::Render(Arc::clone(render_image)))
+                .id("artifact-hover-preview-image")
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
         }
-        ArtifactPreviewStatus::Ready | ArtifactPreviewStatus::Loading => div()
+        ArtifactPreviewStatus::Ready(_) | ArtifactPreviewStatus::Loading => div()
             .id("artifact-hover-preview-loading")
             .size_full()
             .px_2()
@@ -1583,7 +1467,7 @@ mod tests {
         assert_eq!(tall.preview_height_px, 175.0);
         assert!((tall.preview_width_px / tall.preview_height_px - 1.6).abs() < 0.001);
         assert!(tall.preview_height_px <= 804.0 / 3.0);
-        assert!((tall.zoom_factor - (280.0 / 1280.0)).abs() < 1e-6);
+        assert!((tall.zoom_factor - (280.0 / 1440.0)).abs() < 1e-6);
 
         let short = compute_artifact_preview_layout(296.0, 360.0);
         assert_eq!(short.preview_width_px, 280.0);
@@ -1642,6 +1526,17 @@ mod tests {
         let key_a = ArtifactPreviewKey::from_artifact(&item_a);
         let key_b = ArtifactPreviewKey::from_artifact(&item_b);
 
+        let test_image_a = crate::artifact_snapshot::rgba_to_bgra_render_image(
+            &[0xE1, 0x2A, 0x4C, 0xFF],
+            1,
+            1,
+        )?;
+        let test_image_b = crate::artifact_snapshot::rgba_to_bgra_render_image(
+            &[0x2B, 0x6E, 0xF2, 0xFF],
+            1,
+            1,
+        )?;
+
         let mut state = ArtifactHoverPreviewState::new();
         assert!(!state.is_active());
 
@@ -1656,15 +1551,17 @@ mod tests {
         let gen_a2 = state.begin_hover(item_a.clone()).ok_or("expected gen_a2")?;
         assert_eq!(state.activate_debounced_hover(gen_a2), Some(item_a.clone()));
         let fetch_a = state.set_preview_loading(key_a.clone(), item_a.title.clone());
-        assert_eq!(
+        assert!(matches!(
             state.active_preview().map(|p| &p.status),
-            Some(&ArtifactPreviewStatus::Loading)
-        );
-        assert!(state.complete_remote_fetch_ready(fetch_a, &key_a));
-        assert_eq!(
+            Some(ArtifactPreviewStatus::Loading)
+        ));
+        assert!(state.is_current_fetch(fetch_a, &key_a));
+        assert!(state.complete_preview_ready(fetch_a, &key_a, Arc::clone(&test_image_a)));
+        assert!(state.is_ready());
+        assert!(matches!(
             state.active_preview().map(|p| &p.status),
-            Some(&ArtifactPreviewStatus::Ready)
-        );
+            Some(ArtifactPreviewStatus::Ready(img)) if Arc::ptr_eq(img, &test_image_a)
+        ));
 
         let gen_b = state.begin_hover(item_b.clone()).ok_or("expected gen_b")?;
         assert_eq!(
@@ -1674,12 +1571,13 @@ mod tests {
         assert_eq!(state.activate_debounced_hover(gen_b), Some(item_b.clone()));
         let fetch_b = state.set_preview_loading(key_b.clone(), item_b.title.clone());
 
-        assert!(!state.complete_remote_fetch_ready(fetch_a, &key_a));
-        assert!(!state.complete_remote_fetch_error(fetch_a, &key_a, "stale".into()));
-        assert_eq!(
+        assert!(!state.is_current_fetch(fetch_a, &key_a));
+        assert!(!state.complete_preview_ready(fetch_a, &key_a, Arc::clone(&test_image_a)));
+        assert!(!state.complete_preview_error(fetch_a, &key_a, "stale".into()));
+        assert!(matches!(
             state.active_preview().map(|p| (&p.key, &p.status)),
-            Some((&key_b, &ArtifactPreviewStatus::Loading))
-        );
+            Some((k, ArtifactPreviewStatus::Loading)) if k == &key_b
+        ));
 
         let HoverLeaveOutcome::ScheduleGrace {
             generation: leave_gen,
@@ -1689,11 +1587,11 @@ mod tests {
         };
         assert_eq!(state.begin_hover(item_b.clone()), None);
         assert!(!state.finish_leave_grace(leave_gen));
-        assert!(state.complete_remote_fetch_ready(fetch_b, &key_b));
-        assert_eq!(
+        assert!(state.complete_preview_ready(fetch_b, &key_b, Arc::clone(&test_image_b)));
+        assert!(matches!(
             state.active_preview().map(|p| &p.status),
-            Some(&ArtifactPreviewStatus::Ready)
-        );
+            Some(ArtifactPreviewStatus::Ready(img)) if Arc::ptr_eq(img, &test_image_b)
+        ));
 
         let HoverLeaveOutcome::ScheduleGrace {
             generation: final_leave,
@@ -1713,7 +1611,7 @@ mod tests {
         assert!(state.dismiss());
         assert!(!state.is_active());
         assert!(!state.dismiss());
-        assert!(!state.complete_remote_fetch_ready(fetch_occ, &key_a));
+        assert!(!state.complete_preview_ready(fetch_occ, &key_a, test_image_a));
         Ok(())
     }
 

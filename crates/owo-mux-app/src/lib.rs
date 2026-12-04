@@ -3,6 +3,7 @@
 pub mod agent_sprites;
 pub(crate) mod app_adapters;
 pub mod artifact_server;
+pub mod artifact_snapshot;
 pub mod buddy_sprites;
 mod cockpit_shell;
 pub mod control_socket;
@@ -44,6 +45,8 @@ use gpui::{
 };
 
 pub use cockpit_shell::CockpitShell;
+#[cfg(any(test, feature = "sim-harness"))]
+pub use cockpit_shell::SimArtifactPreviewState;
 pub use gh_tickets::{
     CommandOutput, GhCommandRunner, GhTicketSource, SystemGhRunner, load_tickets_config,
     load_tickets_config_from_path, load_tickets_config_from_paths, parse_gh_issue_json,

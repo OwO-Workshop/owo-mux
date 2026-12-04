@@ -31,6 +31,8 @@ pub(crate) use ambient_sliver::{
     AmbientSliverHost, build_ambient_frame_image, render_ambient_sliver,
     render_ambient_style_popover_overlay,
 };
+#[cfg(any(test, feature = "sim-harness"))]
+pub(crate) use artifact_webview::ArtifactPreviewStatus;
 pub(crate) use artifact_webview::{
     ArtifactHoverPreviewState, ArtifactListProps, ArtifactPanelHost, ArtifactPreviewKey,
     ArtifactPreviewProps, HoverLeaveOutcome, PREVIEW_HOVER_DEBOUNCE_MS,

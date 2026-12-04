@@ -80,7 +80,7 @@ fn smoke_binary_validates_cli_args_and_prints_help() -> Result<(), CoreError> {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn smoke_binary_renders_all_eleven_screenshots_and_passes_all_invariants() -> Result<(), CoreError> {
+fn smoke_binary_renders_all_twelve_screenshots_and_passes_all_invariants() -> Result<(), CoreError> {
     let bin = env!("CARGO_BIN_EXE_owo-mux-smoke");
     let out_dir = TempSmokeOutDir::create()?;
 
@@ -123,7 +123,7 @@ fn smoke_binary_renders_all_eleven_screenshots_and_passes_all_invariants() -> Re
         .get("shots")
         .and_then(|v| v.as_array())
         .ok_or_else(|| CoreError::backend("smoke_e2e", "manifest missing shots array"))?;
-    assert_eq!(shots.len(), 11, "expected 11 shots in manifest");
+    assert_eq!(shots.len(), 12, "expected 12 shots in manifest");
 
     for shot in shots {
         assert_eq!(

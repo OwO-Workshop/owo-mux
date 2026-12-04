@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_mux_core::{CoreError, JsonValue, RightDrawerTab};
 
+use crate::panels::{STATUS_BAR_HEIGHT_PX, compute_artifact_preview_layout};
 use crate::theme::{
     AMBIENT_SLIVER_HEIGHT_PX, COMMAND_PALETTE_MAX_HEIGHT_PX, COMMAND_PALETTE_MAX_WIDTH_PX,
-    COMMAND_PALETTE_TOP_OFFSET_PX, SIDEBAR_WIDTH_PX, clamp_right_drawer_width_px,
-    default_right_drawer_width_px,
+    COMMAND_PALETTE_TOP_OFFSET_PX, PANEL_HEADER_HEIGHT_PX, RIGHT_DRAWER_DIVIDER_WIDTH_PX,
+    SIDEBAR_WIDTH_PX, clamp_right_drawer_width_px, default_right_drawer_width_px,
 };
 
 /// Default logical viewport width in pixels for `owo-mux-smoke` captures (`PROG-051`).
@@ -35,6 +36,8 @@ const MAX_BACKING_SCALE: u32 = 4;
 const RGBA_BYTES_PER_PIXEL: usize = 4;
 /// Minimum distinct 24-bit RGB colors required in the center top `56 px` Ambient bar strip (`PROG-051`).
 pub const MIN_AMBIENT_DISTINCT_COLORS: usize = 16;
+/// Minimum distinct 24-bit RGB colors required inside the bottom-pinned Artifact hover preview screenshot (`PROG-051`).
+pub const MIN_ARTIFACT_PREVIEW_DISTINCT_COLORS: usize = 16;
 /// Minimum distinct 24-bit RGB colors required in each major panel crop (Sidebar, Terminal, Right Drawer) (`PROG-051`).
 pub const MIN_PANEL_DISTINCT_COLORS: usize = 8;
 /// Per-channel delta threshold (`0..=255`) above which two pixels count as meaningfully changed (`PROG-051`).
@@ -45,6 +48,12 @@ const MIN_PANEL_CONTRAST_DIFF_RATIO: f64 = 0.02;
 const MIN_LAYOUT_TRANSITION_DIFF_RATIO: f64 = 0.05;
 /// Minimum changed-pixel ratio required when switching Right Drawer tabs (`Tickets` -> `Artifacts`) (`PROG-051`).
 const MIN_TAB_SWITCH_DIFF_RATIO: f64 = 0.02;
+/// Minimum changed-pixel ratio required inside the bottom Artifact hover preview region vs `04-artifacts-tab` (`PROG-051`).
+const MIN_ARTIFACT_PREVIEW_DIFF_RATIO: f64 = 0.05;
+/// Logical padding in pixels around the bottom Artifact hover preview viewport (`px_2` / `pb_2` = `8 px`) (`PROG-051`).
+const ARTIFACT_PREVIEW_CONTAINER_PADDING_PX: u32 = 8;
+/// Logical inset in pixels trimmed inside the Artifact hover preview card to exclude 1 px card borders (`PROG-051`).
+const ARTIFACT_PREVIEW_BORDER_INSET_PX: u32 = 2;
 /// Minimum changed-pixel ratio required inside full-window modal overlays (`05`–`09`) (`PROG-051`).
 const MIN_MODAL_OVERLAY_DIFF_RATIO: f64 = 0.05;
 /// Minimum changed-pixel ratio required inside compact anchored popovers (`10` Buddy Picker, `11` Ambient Popover) (`PROG-051`).
@@ -698,6 +707,29 @@ pub fn check_ambient_bar_non_blank(
     })
 }
 
+/// Runs the bottom Artifact hover preview non-blank invariant (`>= 16` distinct RGB colors and non-zero luminance variance).
+pub fn check_artifact_hover_preview_non_blank(
+    image: &DecodedRgbaImage,
+    preview_rect: PixelRect,
+) -> Result<InvariantCheckResult, CoreError> {
+    let stats = compute_region_stats(image, preview_rect)?;
+    let passed = stats.distinct_rgb_colors >= MIN_ARTIFACT_PREVIEW_DISTINCT_COLORS
+        && stats.luminance_variance > 0.0;
+    Ok(InvariantCheckResult {
+        name: "artifact_hover_preview_non_blank".into(),
+        passed,
+        detail: format!(
+            "distinct_colors={} (min={MIN_ARTIFACT_PREVIEW_DISTINCT_COLORS}), luma_variance={:.2} (>0), rect={}x{}@{},{}",
+            stats.distinct_rgb_colors,
+            stats.luminance_variance,
+            preview_rect.width,
+            preview_rect.height,
+            preview_rect.x,
+            preview_rect.y
+        ),
+    })
+}
+
 /// Runs a panel non-blank invariant (`>= 8` distinct RGB colors and non-zero luminance variance).
 pub fn check_panel_non_blank(
     check_name: &str,
@@ -775,6 +807,8 @@ pub struct SmokeLayoutRegions {
     pub buddy_picker: PixelRect,
     /// Floating Ambient Style Picker popover region beneath the Ambient bar.
     pub ambient_popover: PixelRect,
+    /// Bottom-pinned 16:10 Artifact hover preview desktop thumbnail inside the open Right Drawer.
+    pub artifact_hover_preview: PixelRect,
 }
 
 impl SmokeLayoutRegions {
@@ -889,6 +923,38 @@ impl SmokeLayoutRegions {
             image_height,
         )?;
 
+        let divider_w = RIGHT_DRAWER_DIVIDER_WIDTH_PX.round() as u32;
+        let status_h = STATUS_BAR_HEIGHT_PX.round() as u32;
+        let drawer_body_w = (right_drawer_w as f32 - RIGHT_DRAWER_DIVIDER_WIDTH_PX).max(0.0);
+        let drawer_body_h =
+            (logical_height as f32 - PANEL_HEADER_HEIGHT_PX - STATUS_BAR_HEIGHT_PX).max(0.0);
+        let preview_layout = compute_artifact_preview_layout(drawer_body_w, drawer_body_h);
+        let preview_w = (preview_layout.preview_width_px.round() as u32)
+            .saturating_sub(ARTIFACT_PREVIEW_BORDER_INSET_PX.saturating_mul(2))
+            .max(1);
+        let preview_h = (preview_layout.preview_height_px.round() as u32)
+            .saturating_sub(ARTIFACT_PREVIEW_BORDER_INSET_PX.saturating_mul(2))
+            .max(1);
+        let preview_x = right_x
+            .saturating_add(divider_w)
+            .saturating_add(ARTIFACT_PREVIEW_CONTAINER_PADDING_PX)
+            .saturating_add(ARTIFACT_PREVIEW_BORDER_INSET_PX);
+        let preview_bottom_y = logical_height
+            .saturating_sub(status_h)
+            .saturating_sub(ARTIFACT_PREVIEW_CONTAINER_PADDING_PX);
+        let preview_y = preview_bottom_y
+            .saturating_sub(preview_layout.preview_height_px.round() as u32)
+            .saturating_add(ARTIFACT_PREVIEW_BORDER_INSET_PX);
+        let artifact_hover_preview = PixelRect::from_logical_clamped(
+            preview_x,
+            preview_y,
+            preview_w,
+            preview_h,
+            backing_scale,
+            image_width,
+            image_height,
+        )?;
+
         Ok(Self {
             ambient_bar,
             sidebar,
@@ -898,6 +964,7 @@ impl SmokeLayoutRegions {
             command_palette,
             buddy_picker,
             ambient_popover,
+            artifact_hover_preview,
         })
     }
 }
@@ -948,7 +1015,7 @@ pub fn evaluate_baseline_shot_checks(
     ])
 }
 
-/// Expected invariant comparison class for non-baseline smoke shots (`02`–`11`).
+/// Expected invariant comparison class for non-baseline smoke shots (`02`–`12`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShotDeltaKind {
     /// Condensed 60 px Sidebar rail (`02`).
@@ -965,6 +1032,8 @@ pub enum ShotDeltaKind {
     BuddyPickerPopover,
     /// Floating Ambient Style Picker popover beneath Ambient bar (`11`).
     AmbientStylePopover,
+    /// Bottom-pinned full-desktop `1440×900` Artifact hover preview compared against `04-artifacts-tab` (`12`).
+    ArtifactHoverPreview,
 }
 
 /// Evaluates dimension and delta invariants for a non-baseline smoke shot compared to `baseline`.
@@ -1052,6 +1121,20 @@ pub fn evaluate_delta_shot_checks(
             regions.ambient_popover,
             MIN_POPOVER_OVERLAY_DIFF_RATIO,
         )?,
+        ShotDeltaKind::ArtifactHoverPreview => {
+            checks.push(check_region_delta(
+                "artifact_hover_preview_delta",
+                baseline,
+                candidate,
+                regions.artifact_hover_preview,
+                MIN_ARTIFACT_PREVIEW_DIFF_RATIO,
+            )?);
+            checks.push(check_artifact_hover_preview_non_blank(
+                candidate,
+                regions.artifact_hover_preview,
+            )?);
+            return Ok(checks);
+        }
     };
     checks.push(delta_check);
     Ok(checks)
@@ -1378,6 +1461,7 @@ mod tests {
             ShotDeltaKind::CommandPaletteModal,
             ShotDeltaKind::BuddyPickerPopover,
             ShotDeltaKind::AmbientStylePopover,
+            ShotDeltaKind::ArtifactHoverPreview,
         ] {
             let identical_checks = evaluate_delta_shot_checks(
                 &baseline, &baseline, 1440, 900, 1, &regions, kind,
@@ -1396,6 +1480,23 @@ mod tests {
                 "changed frame must pass delta check for {kind:?}: {shifted_checks:?}"
             );
         }
+
+        let solid_candidate = solid_image(1440, 900, [0x20, 0x24, 0x30, 0xFF]);
+        let blank_preview_checks = evaluate_delta_shot_checks(
+            &baseline,
+            &solid_candidate,
+            1440,
+            900,
+            1,
+            &regions,
+            ShotDeltaKind::ArtifactHoverPreview,
+        )?;
+        assert!(
+            blank_preview_checks
+                .iter()
+                .any(|c| c.name == "artifact_hover_preview_non_blank" && !c.passed),
+            "solid blank preview region must fail artifact_hover_preview_non_blank: {blank_preview_checks:?}"
+        );
         Ok(())
     }
 
