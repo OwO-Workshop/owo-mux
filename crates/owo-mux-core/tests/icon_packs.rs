@@ -433,6 +433,7 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_degrades_legacy_entries_c
             active: true,
             tmux_pane_id: None,
             folder_id: None,
+            agent_profile: None,
         }],
         folders: Vec::new(),
         sidebar_mode: owo_mux_core::SidebarMode::Expanded,

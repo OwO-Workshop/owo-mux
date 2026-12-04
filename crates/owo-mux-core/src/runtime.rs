@@ -420,6 +420,16 @@ where
         self.controller.restore_folders(folders);
     }
 
+    /// Associates a validated `[agents.<id>]` profile identifier with `session_id`, or clears it when `None`.
+    pub fn set_session_agent_profile(
+        &mut self,
+        session_id: SessionId,
+        agent_profile: Option<String>,
+    ) -> Result<(), CoreError> {
+        self.controller
+            .set_session_agent_profile(session_id, agent_profile)
+    }
+
     /// Creates a new expanded Sidebar folder with a validated name.
     pub fn create_folder(
         &mut self,

@@ -471,8 +471,14 @@ fn folder_crud_validates_names_avoids_id_collisions_and_ungroups_without_closing
     assert_eq!(ungrouped_count, 2);
     assert!(controller.folder(&f1.id).is_none());
     assert_eq!(controller.sessions().len(), 2);
-    assert_eq!(controller.session(s1).and_then(|s| s.folder_id.as_deref()), None);
-    assert_eq!(controller.session(s2).and_then(|s| s.folder_id.as_deref()), None);
+    assert_eq!(
+        controller.session(s1).and_then(|s| s.folder_id.as_deref()),
+        None
+    );
+    assert_eq!(
+        controller.session(s2).and_then(|s| s.folder_id.as_deref()),
+        None
+    );
     assert_eq!(
         controller.delete_folder(&f1.id),
         Err(CoreError::UnknownFolder(f1.id.clone()))
@@ -636,6 +642,98 @@ fn reorder_folder_moves_up_down_clamps_bounds_and_rejects_unknown_folders() -> R
     assert_eq!(
         controller.session(s2).and_then(|s| s.folder_id.as_deref()),
         Some(f3.id.as_str())
+    );
+    Ok(())
+}
+
+#[test]
+fn session_agent_profile_validates_id_and_empty_folders_remain_collapsible_until_explicit_delete()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let local_id = HostId::new("local");
+    let s1 = controller.create_session(&local_id, "claude #1".into(), Some("/work/a".into()))?;
+    let s2 = controller.create_session(&local_id, "codex #2".into(), Some("/work/b".into()))?;
+
+    assert_eq!(
+        controller
+            .session(s1)
+            .and_then(|s| s.agent_profile.as_deref()),
+        None
+    );
+    controller.set_session_agent_profile(s1, Some("claude".into()))?;
+    controller.set_session_agent_profile(s2, Some("my-custom_agent.v2".into()))?;
+    assert_eq!(
+        controller
+            .session(s1)
+            .and_then(|s| s.agent_profile.as_deref()),
+        Some("claude")
+    );
+    assert_eq!(
+        controller
+            .session(s2)
+            .and_then(|s| s.agent_profile.as_deref()),
+        Some("my-custom_agent.v2")
+    );
+
+    for bad_id in ["", "   ", "../evil", "-flag", "bad\nagent", "a/b"] {
+        let err = controller.set_session_agent_profile(s1, Some(bad_id.into()));
+        assert!(matches!(err, Err(CoreError::InvalidConfig { .. })));
+    }
+    assert_eq!(
+        controller
+            .session(s1)
+            .and_then(|s| s.agent_profile.as_deref()),
+        Some("claude")
+    );
+    assert_eq!(
+        controller.set_session_agent_profile(SessionId::new(999), Some("claude".into())),
+        Err(CoreError::UnknownSession(SessionId::new(999)))
+    );
+
+    let folder = controller.group_sessions_into_folder(s2, s1, "Active Agents")?;
+    assert_eq!(controller.folders().len(), 1);
+    assert_eq!(
+        controller.rename_folder(&folder.id, "\u{0000}\u{001b}\n"),
+        Err(CoreError::EmptyFolderName)
+    );
+    controller.rename_folder(&folder.id, "  Core\tAgents  ")?;
+    assert_eq!(
+        controller.folder(&folder.id).map(|f| f.name.as_str()),
+        Some("Core Agents")
+    );
+
+    assert!(controller.set_session_folder(s1, None)?);
+    assert!(controller.set_session_folder(s2, None)?);
+    assert_eq!(controller.folders().len(), 1);
+    assert!(controller.folder(&folder.id).is_some());
+    assert!(controller.toggle_folder_collapsed(&folder.id)?);
+    assert!(controller.folder(&folder.id).is_some_and(|f| f.collapsed));
+    assert!(!controller.toggle_folder_collapsed(&folder.id)?);
+
+    assert_eq!(controller.delete_folder(&folder.id)?, 0);
+    assert!(controller.folders().is_empty());
+    assert_eq!(controller.sessions().len(), 2);
+
+    let f2 = controller.group_sessions_into_folder(s2, s1, "Release")?;
+    assert_eq!(controller.delete_folder(&f2.id)?, 2);
+    assert!(controller.folders().is_empty());
+    assert_eq!(controller.sessions().len(), 2);
+    assert_eq!(
+        controller.session(s1).and_then(|s| s.folder_id.as_deref()),
+        None
+    );
+    assert_eq!(
+        controller.session(s2).and_then(|s| s.folder_id.as_deref()),
+        None
+    );
+
+    let f3 = controller.create_folder("Persistent Empty")?;
+    assert!(controller.set_session_folder(s2, Some(&f3.id))?);
+    controller.close_session(s2)?;
+    assert_eq!(controller.folders().len(), 1);
+    assert_eq!(
+        controller.folder(&f3.id).map(|f| f.name.as_str()),
+        Some("Persistent Empty")
     );
     Ok(())
 }

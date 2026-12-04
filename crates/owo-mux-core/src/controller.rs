@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::agent_detect::DetectedAgentKind;
+use crate::agents::is_valid_agent_id;
 use crate::domain::{
-    Buddy, BuddyId, BuddySpecies, Host, HostId, KeepAliveState, MAX_FOLDER_NAME_CHARS, Panel,
-    PanelId, PanelSlot, RightDrawerTab, Session, SessionFolder, SessionId, SessionStatus,
-    SessionTelemetry, Ticket, TicketId, TicketState,
+    Buddy, BuddyId, BuddySpecies, Host, HostId, KeepAliveState, Panel, PanelId, PanelSlot,
+    RightDrawerTab, Session, SessionFolder, SessionId, SessionStatus, SessionTelemetry, Ticket,
+    TicketId, TicketState, sanitize_folder_name,
 };
 use crate::error::CoreError;
 
@@ -219,7 +220,11 @@ impl CockpitController {
             let next_seq = candidate_seq
                 .checked_add(1)
                 .ok_or(CoreError::ArithmeticOverflow)?;
-            if self.folders.iter().all(|existing| existing.id != candidate_id) {
+            if self
+                .folders
+                .iter()
+                .all(|existing| existing.id != candidate_id)
+            {
                 self.next_folder_seq = next_seq;
                 break candidate_id;
             }
@@ -554,6 +559,7 @@ impl CockpitController {
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
             detected_agent: DetectedAgentKind::Shell,
+            agent_profile: None,
             folder_id: None,
         });
         self.buddies.push(Buddy {
@@ -806,6 +812,34 @@ impl CockpitController {
         Ok(())
     }
 
+    /// Associates a validated `[agents.<id>]` profile identifier with `session_id`, or clears it when `None`.
+    pub fn set_session_agent_profile(
+        &mut self,
+        session_id: SessionId,
+        agent_profile: Option<String>,
+    ) -> Result<(), CoreError> {
+        let normalized = match agent_profile {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if !is_valid_agent_id(trimmed) {
+                    return Err(CoreError::InvalidConfig {
+                        key: "agent_profile".into(),
+                        message: format!("invalid agent profile identifier `{raw}`"),
+                    });
+                }
+                Some(trimmed.to_string())
+            }
+        };
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        session.agent_profile = normalized;
+        Ok(())
+    }
+
     /// Returns the number of Sessions waiting on unread attention.
     pub fn unread_attention_count(&self) -> usize {
         self.sessions
@@ -927,21 +961,19 @@ impl CockpitController {
     }
 }
 
-/// Validates and trims a Sidebar folder name, capping length at `MAX_FOLDER_NAME_CHARS` and rejecting blank strings.
+/// Validates and trims a Sidebar folder name using `sanitize_folder_name`, rejecting blank strings.
 fn normalize_folder_name(raw: &str) -> Result<String, CoreError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let sanitized = sanitize_folder_name(raw);
+    if sanitized.is_empty() {
         return Err(CoreError::EmptyFolderName);
     }
-    let bounded: String = trimmed.chars().take(MAX_FOLDER_NAME_CHARS).collect();
-    let final_trimmed = bounded.trim();
-    if final_trimmed.is_empty() {
-        return Err(CoreError::EmptyFolderName);
-    }
-    Ok(final_trimmed.to_string())
+    Ok(sanitized)
 }
 
 /// Parses the trailing numeric suffix of a deterministic `folder-<N>` identifier when present.
 fn parse_folder_id_seq(folder_id: &str) -> Option<u64> {
-    folder_id.strip_prefix(FOLDER_ID_PREFIX)?.parse::<u64>().ok()
+    folder_id
+        .strip_prefix(FOLDER_ID_PREFIX)?
+        .parse::<u64>()
+        .ok()
 }

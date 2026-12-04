@@ -2435,6 +2435,7 @@ pub(crate) fn render_sidebar_panel(
                 };
                 let click_folder_id = folder_id.clone();
                 let menu_folder_id = folder_id.clone();
+                let delete_folder_id = folder_id.clone();
 
                 let name_element: AnyElement = if let Some(rename_state) = folder_rename {
                     render_inline_rename_input(
@@ -2548,6 +2549,31 @@ pub(crate) fn render_sidebar_panel(
                                     .text_xs()
                                     .text_color(rgb(colors.text_secondary))
                                     .child(format!("{child_count}")),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("delete-folder-{folder_id}")))
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(rgb(colors.text_muted))
+                                    .hover(|style| {
+                                        style
+                                            .bg(rgb(colors.bg_window))
+                                            .text_color(rgb(colors.text_primary))
+                                    })
+                                    .tooltip(simple_tooltip_builder(
+                                        "Delete folder (keeps sessions)",
+                                        colors,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |shell, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            shell.ungroup_folder(&delete_folder_id, cx);
+                                        }),
+                                    )
+                                    .child("×"),
                             ),
                     )
                     .when(show_drop_before, |el| {
@@ -4182,5 +4208,60 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn empty_folder_stays_as_collapsible_line_and_folder_header_has_explicit_delete_button()
+    -> Result<(), owo_mux_core::CoreError> {
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let local_id = HostId::new("local");
+        let s1 = controller.create_session(&local_id, "agent".into(), None)?;
+        let folder = controller.create_folder("Scratch")?;
+        controller.set_session_folder(s1, Some(&folder.id))?;
+        controller.set_session_folder(s1, None)?;
+
+        let expanded_items = build_sidebar_display_items(&controller);
+        assert_eq!(expanded_items.len(), 2);
+        assert!(matches!(
+            &expanded_items[0],
+            SidebarDisplayItem::FolderHeader {
+                folder_id,
+                name,
+                collapsed: false,
+                child_count: 0,
+                aggregate_status: None,
+                has_unread_attention: false,
+            } if folder_id == &folder.id && name == "Scratch"
+        ));
+        assert!(matches!(
+            &expanded_items[1],
+            SidebarDisplayItem::SessionRow { session_id, folder_id: None, .. } if *session_id == s1
+        ));
+
+        controller.set_folder_collapsed(&folder.id, true)?;
+        let collapsed_items = build_sidebar_display_items(&controller);
+        assert_eq!(collapsed_items.len(), 2);
+        assert!(matches!(
+            &collapsed_items[0],
+            SidebarDisplayItem::FolderHeader {
+                folder_id,
+                collapsed: true,
+                child_count: 0,
+                ..
+            } if folder_id == &folder.id
+        ));
+
+        let sidebar_prod = include_str!("sidebar.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
+        let delete_idx = sidebar_prod.find("delete-folder-").ok_or_else(|| {
+            owo_mux_core::CoreError::backend("test", "missing explicit folder delete button")
+        })?;
+        let delete_window: String = sidebar_prod[delete_idx..].chars().take(1600).collect();
+        assert!(delete_window.contains("cx.stop_propagation()"));
+        assert!(delete_window.contains("shell.ungroup_folder"));
+        assert!(delete_window.contains(".child(\"×\")"));
+        Ok(())
     }
 }

@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_mux_core::{
     BuddyIconId, BuddySpecies, BuddyStateController, CockpitRuntime, CoreError, Host, HostId,
-    IconPackId, PersistedSession, PersistedSessionsState, SessionId, SessionPersistenceError,
-    SidebarMode, SimSessionBackend, SimTerminalBackend, TerminalSize, TicketId,
-    apply_restored_session_metadata, capture_persisted_sessions,
+    IconPackId, MAX_FOLDER_ID_BYTES, MAX_PERSISTED_FOLDERS, MAX_PERSISTED_SESSIONS,
+    MAX_SESSIONS_STATE_BYTES, PersistedSession, PersistedSessionsState, SessionId,
+    SessionPersistenceError, SidebarMode, SimSessionBackend, SimTerminalBackend, TerminalSize,
+    TicketId, apply_restored_session_metadata, capture_persisted_sessions,
     capture_persisted_sessions_preserving_order, clear_dismissed_remote_pane,
     default_sessions_state_path, is_remote_pane_dismissed, load_sessions_state,
     parse_sessions_state, record_dismissed_remote_pane, resolve_restored_working_directory,
@@ -94,6 +95,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 active: false,
                 tmux_pane_id: None,
                 folder_id: None,
+                agent_profile: None,
             },
             PersistedSession {
                 host_id: HostId::new("devbox"),
@@ -107,6 +109,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 active: true,
                 tmux_pane_id: Some("%3".into()),
                 folder_id: None,
+                agent_profile: None,
             },
         ],
         folders: Vec::new(),
@@ -144,6 +147,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             active: true,
             tmux_pane_id: None,
             folder_id: None,
+            agent_profile: None,
         }],
         folders: Vec::new(),
         sidebar_mode: SidebarMode::Expanded,
@@ -165,6 +169,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             active: true,
             tmux_pane_id: None,
             folder_id: None,
+            agent_profile: None,
         }],
         folders: Vec::new(),
         sidebar_mode: SidebarMode::Condensed,
@@ -288,6 +293,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             active: true,
             tmux_pane_id: Some("%7".into()),
             folder_id: None,
+            agent_profile: None,
         },
         PersistedSession {
             host_id: HostId::new("devbox"),
@@ -301,6 +307,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             active: false,
             tmux_pane_id: Some("%3".into()),
             folder_id: None,
+            agent_profile: None,
         },
     ];
 
@@ -405,6 +412,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
         active: true,
         tmux_pane_id: None,
         folder_id: None,
+        agent_profile: None,
     };
     apply_restored_session_metadata(&mut runtime, &mut buddies, s1, &standalone)?;
     assert_eq!(buddies.species_override(s1), Some(BuddySpecies::Spark));
@@ -424,6 +432,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
         active: false,
         tmux_pane_id: None,
         folder_id: None,
+        agent_profile: None,
     };
     apply_restored_session_metadata(&mut runtime, &mut buddies, s2, &hand_edited)?;
     assert_eq!(buddies.species_override(s2), Some(BuddySpecies::Hex));
@@ -652,6 +661,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         active: true,
         tmux_pane_id: Some("%5".into()),
         folder_id: None,
+        agent_profile: None,
     };
     let pending_mini_mid = PersistedSession {
         host_id: devbox_id.clone(),
@@ -665,6 +675,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         active: false,
         tmux_pane_id: Some("%2".into()),
         folder_id: None,
+        agent_profile: None,
     };
 
     let local_slot1 = runtime.adopt_session(&local, "Local Slot 1".into(), None)?;
@@ -797,6 +808,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
                 active: false,
                 tmux_pane_id: Some("%99".into()),
                 folder_id: None,
+                agent_profile: None,
             },
         )],
         &HashMap::new(),
@@ -1023,14 +1035,11 @@ fn sessions_state_persists_folders_backward_compatibly_and_normalizes_dangling_f
         active: false,
         tmux_pane_id: Some("%11".into()),
         folder_id: Some(folder.id.clone()),
+        agent_profile: None,
     }];
 
-    let captured = capture_persisted_sessions(
-        runtime.controller(),
-        &buddies,
-        &pending_remote,
-        |_| None,
-    );
+    let captured =
+        capture_persisted_sessions(runtime.controller(), &buddies, &pending_remote, |_| None);
     assert_eq!(captured.folders.len(), 1);
     assert_eq!(captured.folders[0].id, folder.id);
     assert!(captured.folders[0].collapsed);
@@ -1047,7 +1056,8 @@ fn sessions_state_persists_folders_backward_compatibly_and_normalizes_dangling_f
     let mut restored_runtime = build_sim_runtime()?;
     let mut restored_buddies = BuddyStateController::new();
     restored_runtime.restore_folders(captured.folders.clone());
-    let adopted_remote = restored_runtime.adopt_session(&devbox_id, "remote-worker".into(), None)?;
+    let adopted_remote =
+        restored_runtime.adopt_session(&devbox_id, "remote-worker".into(), None)?;
     apply_restored_session_metadata(
         &mut restored_runtime,
         &mut restored_buddies,
@@ -1097,6 +1107,7 @@ fn reordered_folders_round_trip_through_sessions_json_and_remote_adoption()
             active: false,
             tmux_pane_id: Some("%21".into()),
             folder_id: Some(f_gamma.id.clone()),
+            agent_profile: None,
         },
     )];
     let live_saved_slots = HashMap::from([(s_local, 0usize)]);
@@ -1126,7 +1137,8 @@ fn reordered_folders_round_trip_through_sessions_json_and_remote_adoption()
     let mut restored_runtime = build_sim_runtime()?;
     let mut restored_buddies = BuddyStateController::new();
     restored_runtime.restore_folders(reparsed.folders.clone());
-    let adopted_remote = restored_runtime.adopt_session(&devbox_id, "remote-worker".into(), None)?;
+    let adopted_remote =
+        restored_runtime.adopt_session(&devbox_id, "remote-worker".into(), None)?;
     apply_restored_session_metadata(
         &mut restored_runtime,
         &mut restored_buddies,
@@ -1201,5 +1213,228 @@ fn persisted_session_custom_buddy_id_round_trips_and_defaults_none_for_legacy_js
     }"#;
     let reparsed_invalid = parse_sessions_state(invalid_custom_json)?;
     assert_eq!(reparsed_invalid.sessions[0].custom_buddy_id, None);
+    Ok(())
+}
+
+#[test]
+fn restart_round_trip_persists_empty_folders_agent_profiles_cwds_ordering_and_migrates_legacy_flat_json()
+-> Result<(), Box<dyn std::error::Error>> {
+    let legacy_flat_json = r#"{
+      "version": 1,
+      "sessions": [
+        {"host_id": "local", "title": "zsh #1", "working_directory": "/work/repo", "active": true}
+      ]
+    }"#;
+    let migrated = parse_sessions_state(legacy_flat_json)?;
+    assert!(migrated.folders.is_empty());
+    assert_eq!(migrated.sidebar_mode, SidebarMode::Expanded);
+    assert_eq!(migrated.sessions.len(), 1);
+    assert_eq!(migrated.sessions[0].folder_id, None);
+    assert_eq!(migrated.sessions[0].agent_profile, None);
+
+    let mut runtime = build_sim_runtime()?;
+    let buddies = BuddyStateController::new();
+    let devbox_id = HostId::new("devbox");
+    let s1 = runtime.spawn_local_session("claude #1".into(), Some("/work/api".into()))?;
+    let s2 = runtime.spawn_local_session("codex #2".into(), Some("/work/web".into()))?;
+    runtime.set_session_agent_profile(s1, Some("claude".into()))?;
+    runtime.set_session_agent_profile(s2, Some("codex".into()))?;
+
+    let active_folder = runtime.group_sessions_into_folder(s2, s1, "Active")?;
+    let empty_collapsed = runtime.create_folder("Empty Collapsed")?;
+    runtime.set_folder_collapsed(&empty_collapsed.id, true)?;
+    let empty_expanded = runtime.create_folder("Empty Expanded")?;
+
+    assert!(runtime.set_session_folder(s2, None)?);
+    assert!(runtime.set_session_folder(s1, None)?);
+    assert_eq!(runtime.controller().folders().len(), 3);
+    assert!(runtime.set_session_folder(s1, Some(&active_folder.id))?);
+
+    let pending_remote = vec![PersistedSession {
+        host_id: devbox_id.clone(),
+        title: "agy-remote".into(),
+        working_directory: Some("/srv/work".into()),
+        linked_ticket_id: None,
+        buddy_species: None,
+        buddy_icon: None,
+        custom_buddy_id: None,
+        buddy_note: None,
+        active: false,
+        tmux_pane_id: Some("%9".into()),
+        folder_id: Some(active_folder.id.clone()),
+        agent_profile: Some("agy".into()),
+    }];
+
+    let captured =
+        capture_persisted_sessions(runtime.controller(), &buddies, &pending_remote, |_| None)
+            .with_sidebar_mode(SidebarMode::Condensed);
+
+    let temp_dir = TempDirGuard::new("sticky-restart")?;
+    let state_path = temp_dir.path().join("private").join("sessions.json");
+    save_sessions_state_atomic(&state_path, &captured)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = fs::metadata(&state_path)?.permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let dir_mode = fs::metadata(state_path.parent().ok_or("missing parent")?)?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
+
+    let reloaded = load_sessions_state(&state_path)?.ok_or("expected persisted sessions")?;
+    assert_eq!(reloaded.sidebar_mode, SidebarMode::Condensed);
+    assert_eq!(
+        reloaded
+            .folders
+            .iter()
+            .map(|f| (f.id.as_str(), f.name.as_str(), f.collapsed))
+            .collect::<Vec<_>>(),
+        vec![
+            (active_folder.id.as_str(), "Active", false),
+            (empty_collapsed.id.as_str(), "Empty Collapsed", true),
+            (empty_expanded.id.as_str(), "Empty Expanded", false),
+        ]
+    );
+    assert_eq!(reloaded.sessions.len(), 3);
+    assert_eq!(
+        reloaded.sessions[0].agent_profile.as_deref(),
+        Some("claude")
+    );
+    assert_eq!(
+        reloaded.sessions[0].working_directory.as_deref(),
+        Some("/work/api")
+    );
+    assert_eq!(reloaded.sessions[1].agent_profile.as_deref(), Some("codex"));
+    assert_eq!(reloaded.sessions[1].folder_id, None);
+    assert_eq!(reloaded.sessions[2].agent_profile.as_deref(), Some("agy"));
+    assert_eq!(
+        reloaded.sessions[2].folder_id.as_deref(),
+        Some(active_folder.id.as_str())
+    );
+
+    let mut restarted = build_sim_runtime()?;
+    let mut restarted_buddies = BuddyStateController::new();
+    restarted.restore_folders(reloaded.folders.clone());
+    assert_eq!(restarted.controller().folders().len(), 3);
+    for entry in &reloaded.sessions {
+        let sid = if entry.host_id == devbox_id {
+            restarted.adopt_session(
+                &devbox_id,
+                entry.title.clone(),
+                entry.working_directory.clone(),
+            )?
+        } else {
+            restarted.spawn_local_session(entry.title.clone(), entry.working_directory.clone())?
+        };
+        apply_restored_session_metadata(&mut restarted, &mut restarted_buddies, sid, entry)?;
+    }
+
+    let sessions = restarted.controller().sessions();
+    assert_eq!(sessions.len(), 3);
+    assert_eq!(sessions[0].agent_profile.as_deref(), Some("claude"));
+    assert_eq!(
+        sessions[0].folder_id.as_deref(),
+        Some(active_folder.id.as_str())
+    );
+    assert_eq!(sessions[1].agent_profile.as_deref(), Some("codex"));
+    assert_eq!(sessions[1].folder_id, None);
+    assert_eq!(sessions[2].agent_profile.as_deref(), Some("agy"));
+    assert_eq!(
+        sessions[2].folder_id.as_deref(),
+        Some(active_folder.id.as_str())
+    );
+    Ok(())
+}
+
+#[test]
+fn sessions_state_fails_closed_on_oversized_excessive_counts_bad_ids_and_symlinks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let oversized_input = format!(
+        "{{\"version\":1,\"sessions\":[{{\"host_id\":\"local\",\"title\":\"{}\",\"active\":false}}]}}",
+        "a".repeat(MAX_SESSIONS_STATE_BYTES + 16)
+    );
+    assert!(matches!(
+        parse_sessions_state(&oversized_input),
+        Err(SessionPersistenceError::Parse(_))
+    ));
+
+    let too_many_folders_entries: Vec<String> = (0..=MAX_PERSISTED_FOLDERS)
+        .map(|i| format!("{{\"id\":\"folder-{i}\",\"name\":\"F{i}\",\"collapsed\":false}}"))
+        .collect();
+    let too_many_folders_json = format!(
+        "{{\"version\":1,\"folders\":[{}],\"sessions\":[]}}",
+        too_many_folders_entries.join(",")
+    );
+    assert!(matches!(
+        parse_sessions_state(&too_many_folders_json),
+        Err(SessionPersistenceError::Parse(_))
+    ));
+
+    let too_many_sessions_entries: Vec<String> = (0..=MAX_PERSISTED_SESSIONS)
+        .map(|i| format!("{{\"host_id\":\"local\",\"title\":\"s-{i}\",\"active\":false}}"))
+        .collect();
+    let too_many_sessions_json = format!(
+        "{{\"version\":1,\"sessions\":[{}]}}",
+        too_many_sessions_entries.join(",")
+    );
+    assert!(matches!(
+        parse_sessions_state(&too_many_sessions_json),
+        Err(SessionPersistenceError::Parse(_))
+    ));
+
+    let long_folder_id = "f".repeat(MAX_FOLDER_ID_BYTES + 1);
+    let long_folder_id_json = format!(
+        "{{\"version\":1,\"folders\":[{{\"id\":\"{long_folder_id}\",\"name\":\"Ok\",\"collapsed\":false}}],\"sessions\":[]}}"
+    );
+    assert!(matches!(
+        parse_sessions_state(&long_folder_id_json),
+        Err(SessionPersistenceError::Parse(_))
+    ));
+
+    let control_folder_id_json = r#"{"version":1,"folders":[{"id":"folder-\u0007","name":"Ok","collapsed":false}],"sessions":[]}"#;
+    assert!(matches!(
+        parse_sessions_state(control_folder_id_json),
+        Err(SessionPersistenceError::Parse(_))
+    ));
+
+    let bad_agent_type_json = r#"{"version":1,"sessions":[{"host_id":"local","title":"s","agent_profile":42,"active":false}]}"#;
+    assert!(matches!(
+        parse_sessions_state(bad_agent_type_json),
+        Err(SessionPersistenceError::Parse(_))
+    ));
+
+    let unsafe_agent_id_json = r#"{"version":1,"sessions":[{"host_id":"local","title":"s","agent_profile":"../evil","active":false}]}"#;
+    let sanitized = parse_sessions_state(unsafe_agent_id_json)?;
+    assert_eq!(sanitized.sessions[0].agent_profile, None);
+
+    let temp_dir = TempDirGuard::new("fail-closed")?;
+    let oversized_path = temp_dir.path().join("oversized.json");
+    fs::write(&oversized_path, vec![b' '; MAX_SESSIONS_STATE_BYTES + 1])?;
+    assert!(matches!(
+        load_sessions_state(&oversized_path),
+        Err(SessionPersistenceError::Parse(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_target = temp_dir.path().join("real.json");
+        fs::write(&real_target, "{\"version\":1,\"sessions\":[]}\n")?;
+        let symlink_path = temp_dir.path().join("sessions.json");
+        symlink(&real_target, &symlink_path)?;
+        assert!(matches!(
+            load_sessions_state(&symlink_path),
+            Err(SessionPersistenceError::Io { .. })
+        ));
+        assert!(matches!(
+            save_sessions_state_atomic(&symlink_path, &PersistedSessionsState::default()),
+            Err(SessionPersistenceError::Io { .. })
+        ));
+    }
+
     Ok(())
 }

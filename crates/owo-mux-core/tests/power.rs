@@ -305,6 +305,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
             detected_agent: DetectedAgentKind::Shell,
+            agent_profile: None,
             folder_id: None,
         },
         Session {
@@ -318,6 +319,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
             detected_agent: DetectedAgentKind::Shell,
+            agent_profile: None,
             folder_id: None,
         },
         Session {
@@ -331,6 +333,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
             detected_agent: DetectedAgentKind::Shell,
+            agent_profile: None,
             folder_id: None,
         },
         Session {
@@ -344,6 +347,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
             detected_agent: DetectedAgentKind::Shell,
+            agent_profile: None,
             folder_id: None,
         },
     ];
@@ -376,6 +380,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
         unread_attention: true,
         telemetry: SessionTelemetry::default(),
         detected_agent: DetectedAgentKind::Shell,
+        agent_profile: None,
         folder_id: None,
     });
 

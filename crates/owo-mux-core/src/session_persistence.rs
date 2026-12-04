@@ -1,17 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::agents::is_valid_agent_id;
 use crate::assets::validate_buddy_selection_id;
 use crate::buddies::{BuddyStateController, parse_species_name};
 use crate::controller::CockpitController;
 use crate::domain::{
-    BuddySpecies, HostId, MAX_FOLDER_NAME_CHARS, Session, SessionFolder, SessionId, TicketId,
+    BuddySpecies, HostId, Session, SessionFolder, SessionId, TicketId, sanitize_folder_name,
 };
 use crate::error::CoreError;
 use crate::icon_packs::BuddyIconId;
@@ -26,6 +27,17 @@ pub const DEFAULT_SESSIONS_STATE_RELATIVE_PATH: &str =
     "Library/Application Support/owo-mux/sessions.json";
 /// Current schema version written to and accepted from `sessions.json`.
 pub const SESSIONS_SCHEMA_VERSION: u32 = 1;
+/// Maximum UTF-8 byte length accepted when reading or parsing `sessions.json` (`2 MiB` bounds memory before JSON parsing, `PROG-051`).
+pub const MAX_SESSIONS_STATE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of persisted Sessions accepted from `sessions.json` (`PROG-051`).
+pub const MAX_PERSISTED_SESSIONS: usize = 256;
+/// Maximum number of persisted Sidebar folders accepted from `sessions.json` (`PROG-051`).
+pub const MAX_PERSISTED_FOLDERS: usize = 256;
+/// Maximum UTF-8 byte length allowed for a persisted Sidebar folder identifier (`PROG-051`).
+pub const MAX_FOLDER_ID_BYTES: usize = 64;
+/// macOS `<sys/fcntl.h>` `O_NOFOLLOW` flag refusing to follow symlinks atomically on `open(2)` (`PROG-051`).
+#[cfg(target_os = "macos")]
+const MACOS_O_NOFOLLOW: i32 = 0x0000_0100;
 /// Owner-only directory permissions (`0o700`) applied when creating new private config/runtime directories on Unix.
 #[cfg(unix)]
 const PRIVATE_DIR_MODE: u32 = 0o700;
@@ -61,6 +73,8 @@ pub struct PersistedSession {
     pub tmux_pane_id: Option<String>,
     /// Optional Sidebar folder identifier grouping this Session (`None` means root level).
     pub folder_id: Option<String>,
+    /// Optional validated `[agents.<id>]` profile identifier persisted across restarts.
+    pub agent_profile: Option<String>,
 }
 
 /// Display mode of the Left Sessions Sidebar (`Expanded` 264 px or `Condensed` 60 px icon rail).
@@ -305,6 +319,11 @@ pub fn serialize_sessions_state(state: &PersistedSessionsState) -> String {
 pub fn parse_sessions_state(
     input: &str,
 ) -> Result<PersistedSessionsState, SessionPersistenceError> {
+    if input.len() > MAX_SESSIONS_STATE_BYTES {
+        return Err(SessionPersistenceError::Parse(format!(
+            "sessions.json exceeds maximum {MAX_SESSIONS_STATE_BYTES} bytes"
+        )));
+    }
     let parsed =
         parse_json(input).map_err(|err| SessionPersistenceError::Parse(err.to_string()))?;
     let Some(root) = parsed.as_object() else {
@@ -344,6 +363,11 @@ pub fn parse_sessions_state(
         .ok_or_else(|| {
             SessionPersistenceError::Parse("missing or invalid array `sessions` field".into())
         })?;
+    if raw_sessions.len() > MAX_PERSISTED_SESSIONS {
+        return Err(SessionPersistenceError::Parse(format!(
+            "sessions array exceeds maximum {MAX_PERSISTED_SESSIONS} entries"
+        )));
+    }
 
     let mut sessions = Vec::with_capacity(raw_sessions.len());
     let mut seen_active = false;
@@ -374,20 +398,64 @@ pub fn parse_sessions_state(
     })
 }
 
-/// Loads and parses `sessions.json`, returning `Ok(None)` when the file does not exist (`PROG-074`).
+/// Loads and parses `sessions.json`, rejecting symlinks, non-regular files, and oversized payloads, and returning `Ok(None)` when the file does not exist (`PROG-074`).
 pub fn load_sessions_state(
     path: &Path,
 ) -> Result<Option<PersistedSessionsState>, SessionPersistenceError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(contents) => contents,
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(SessionPersistenceError::io(
-                format!("read {}", path.display()),
+                format!("stat {}", path.display()),
                 &err,
             ));
         }
     };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(SessionPersistenceError::io(
+            format!("open {}", path.display()),
+            &std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "sessions.json must be a regular file, not a symlink",
+            ),
+        ));
+    }
+    if meta.len() > MAX_SESSIONS_STATE_BYTES as u64 {
+        return Err(SessionPersistenceError::Parse(format!(
+            "sessions.json exceeds maximum {MAX_SESSIONS_STATE_BYTES} bytes"
+        )));
+    }
+
+    let mut open_options = OpenOptions::new();
+    open_options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        open_options.custom_flags(MACOS_O_NOFOLLOW);
+    }
+    let file = match open_options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(SessionPersistenceError::io(
+                format!("open {}", path.display()),
+                &err,
+            ));
+        }
+    };
+
+    let read_limit = (MAX_SESSIONS_STATE_BYTES as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| SessionPersistenceError::io(format!("read {}", path.display()), &err))?;
+    if bytes.len() > MAX_SESSIONS_STATE_BYTES {
+        return Err(SessionPersistenceError::Parse(format!(
+            "sessions.json exceeds maximum {MAX_SESSIONS_STATE_BYTES} bytes"
+        )));
+    }
+    let raw = String::from_utf8(bytes)
+        .map_err(|err| SessionPersistenceError::Parse(format!("invalid UTF-8: {err}")))?;
     parse_sessions_state(&raw).map(Some)
 }
 
@@ -450,6 +518,17 @@ pub(crate) fn write_bytes_file_atomic(
             )
         })?;
     ensure_private_parent_dir(parent)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err((
+                format!("stat {}", path.display()),
+                std::io::Error::new(ErrorKind::InvalidInput, "refusing to overwrite symlink"),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err((format!("stat {}", path.display()), err)),
+    }
 
     let seq = NEXT_TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
@@ -459,6 +538,10 @@ pub(crate) fn write_bytes_file_atomic(
     #[cfg(unix)]
     {
         open_options.mode(SESSIONS_FILE_MODE);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        open_options.custom_flags(MACOS_O_NOFOLLOW);
     }
     let mut file = open_options
         .open(&tmp_path)
@@ -485,10 +568,7 @@ pub(crate) fn write_bytes_file_atomic(
 }
 
 /// Writes UTF-8 `payload` atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
-pub fn write_text_file_atomic(
-    path: &Path,
-    payload: &str,
-) -> Result<(), (String, std::io::Error)> {
+pub fn write_text_file_atomic(path: &Path, payload: &str) -> Result<(), (String, std::io::Error)> {
     write_bytes_file_atomic(path, payload.as_bytes())
 }
 
@@ -640,6 +720,7 @@ where
                 active: is_active,
                 tmux_pane_id,
                 folder_id,
+                agent_profile: session.agent_profile.clone(),
             },
         ));
     }
@@ -770,6 +851,12 @@ where
         runtime.set_session_folder(session_id, Some(folder_id))?;
     }
 
+    if let Some(agent_profile) = persisted.agent_profile.clone()
+        && let Err(err) = runtime.set_session_agent_profile(session_id, Some(agent_profile))
+    {
+        eprintln!("owo-mux ignoring invalid persisted agent profile for {session_id}: {err}");
+    }
+
     Ok(())
 }
 
@@ -817,6 +904,12 @@ fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
         "folder_id".into(),
         optional_string_to_json(session.folder_id.as_deref()),
     );
+    if let Some(agent_profile) = session.agent_profile.as_deref() {
+        map.insert(
+            "agent_profile".into(),
+            JsonValue::String(agent_profile.to_string()),
+        );
+    }
     JsonValue::Object(map)
 }
 
@@ -844,6 +937,11 @@ fn parse_persisted_folders(
             "folders must be an array or null".into(),
         ));
     };
+    if items.len() > MAX_PERSISTED_FOLDERS {
+        return Err(SessionPersistenceError::Parse(format!(
+            "folders array exceeds maximum {MAX_PERSISTED_FOLDERS} entries"
+        )));
+    }
 
     let mut folders = Vec::with_capacity(items.len());
     let mut seen_ids = HashSet::new();
@@ -859,9 +957,12 @@ fn parse_persisted_folders(
             )));
         };
         let id = raw_id.trim();
-        if id.is_empty() {
+        if id.is_empty()
+            || id.len() > MAX_FOLDER_ID_BYTES
+            || id.bytes().any(|byte| byte.is_ascii_control())
+        {
             return Err(SessionPersistenceError::Parse(format!(
-                "folders[{index}].id cannot be empty"
+                "folders[{index}].id must be non-empty, <= {MAX_FOLDER_ID_BYTES} bytes, and free of control characters"
             )));
         }
         let Some(raw_name) = map.get("name").and_then(JsonValue::as_str) else {
@@ -869,13 +970,12 @@ fn parse_persisted_folders(
                 "folders[{index}].name must be a non-empty string"
             )));
         };
-        let trimmed_name = raw_name.trim();
-        if trimmed_name.is_empty() {
+        let sanitized_name = sanitize_folder_name(raw_name);
+        if sanitized_name.is_empty() {
             return Err(SessionPersistenceError::Parse(format!(
                 "folders[{index}].name cannot be empty"
             )));
         }
-        let bounded_name: String = trimmed_name.chars().take(MAX_FOLDER_NAME_CHARS).collect();
         let collapsed = match map.get("collapsed") {
             None | Some(JsonValue::Null) => false,
             Some(JsonValue::Bool(flag)) => *flag,
@@ -888,7 +988,7 @@ fn parse_persisted_folders(
         if seen_ids.insert(id.to_string()) {
             folders.push(SessionFolder {
                 id: id.to_string(),
-                name: bounded_name.trim().to_string(),
+                name: sanitized_name,
                 collapsed,
             });
         }
@@ -987,6 +1087,8 @@ fn parse_persisted_session(
     let buddy_note = parse_optional_string(map, "buddy_note", index)?;
     let tmux_pane_id = parse_optional_string(map, "tmux_pane_id", index)?;
     let folder_id = parse_optional_string(map, "folder_id", index)?;
+    let agent_profile = parse_optional_string(map, "agent_profile", index)?
+        .filter(|candidate| is_valid_agent_id(candidate));
     let active = match map.get("active") {
         None => false,
         Some(JsonValue::Bool(flag)) => *flag,
@@ -1009,6 +1111,7 @@ fn parse_persisted_session(
         active,
         tmux_pane_id,
         folder_id,
+        agent_profile,
     })
 }
 

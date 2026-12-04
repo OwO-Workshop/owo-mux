@@ -18,15 +18,15 @@ use gpui::{
     prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
-    ActiveAssetSelections, ActiveRepoResolution, AmbientPreset, AmbientSliverState, AppSettings,
-    ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate,
-    BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
-    CockpitStateSnapshot, ControlCommand, ControlError, CoreError, CustomAmbientSpec,
-    CustomBuddyCharacter, CycleDirection, DEFAULT_TERMINAL_FONT_SIZE_PX,
-    DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode, DiscoveredArtifact,
-    DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan, DispatchRequest,
-    EasterEggClickOutcome, EasterEggClickTracker, FocusTarget,
-    Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
+    ActiveAssetSelections, ActiveRepoResolution, AgentRegistry, AmbientPreset, AmbientSliverState,
+    AppSettings, ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry,
+    AttentionColorUpdate, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController,
+    CockpitRuntime, CockpitStateSnapshot, ControlCommand, ControlError, CoreError,
+    CustomAmbientSpec, CustomBuddyCharacter, CycleDirection, DEFAULT_AGENT_FALLBACK,
+    DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode,
+    DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan,
+    DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, FocusTarget, Host,
+    HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
     KeyModifiers, LayoutPreset, LocalBuddyPack, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig,
     McpPolicy, NotificationSettingsUpdate, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction,
@@ -36,10 +36,9 @@ use owo_mux_core::{
     STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS, SessionBackend,
     SessionHistory, SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
     SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot,
-    SidebarMode, SmartCopyTarget,
-    StatusBarInput,
-    StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX, TICKET_SYNC_STALE_THRESHOLD_MS,
-    TerminalBackend, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
+    SidebarMode, SmartCopyTarget, StatusBarInput, StatusBarSettingsUpdate,
+    TERMINAL_FONT_SIZE_STEP_PX, TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend,
+    TerminalBridgeConfig, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
     TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot, ThemeColors,
     ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase,
     TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, ToastActionButton, ToastCenter,
@@ -60,10 +59,10 @@ use owo_mux_core::{
     is_valid_agent_command, load_ambient_state, load_app_settings_or_default, load_session_history,
     load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
     normalize_html_artifact_path, parse_local_pack_character_id, persisted_adoption_target_index,
-    plan_worktree_dispatch_with_registry, project_status_bar, record_dismissed_remote_pane, remove_remote_host_from_config_path,
-    remove_remote_host_from_config_path_with_legacy, resolve_active_session_repo,
-    resolve_relative_artifact_path, resolve_restored_working_directory,
-    resolve_session_tracker_action, resolve_smart_copy_target,
+    plan_worktree_dispatch_with_registry, project_status_bar, record_dismissed_remote_pane,
+    remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
+    resolve_active_session_repo, resolve_relative_artifact_path,
+    resolve_restored_working_directory, resolve_session_tracker_action, resolve_smart_copy_target,
     resolve_target_session_id, serialize_ambient_state, serialize_ambients_list_payload,
     serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
     serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
@@ -71,11 +70,10 @@ use owo_mux_core::{
     serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
     serialize_navigate_ui_payload, serialize_palettes_list_payload, serialize_panels_payload,
     serialize_send_toast_payload, serialize_session_history, serialize_sessions_state,
-    serialize_settings_state_payload,
-    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
-    should_auto_adopt_discovered_remote_pane, should_auto_refresh_visible_tickets,
-    TerminalBridgeConfig, step_toast_auto_dismiss_secs, terminal_line_height_for_font_size,
-    tickets_next_deadline_ms,
+    serialize_settings_state_payload, serialize_tickets_payload, serialize_tickets_state_payload,
+    session_id_to_json, should_auto_adopt_discovered_remote_pane,
+    should_auto_refresh_visible_tickets, step_toast_auto_dismiss_secs,
+    terminal_line_height_for_font_size, tickets_next_deadline_ms,
 };
 
 use crate::buddy_sprites::{decode_pack_strip_png, decode_rgba_png};
@@ -126,12 +124,11 @@ use crate::remote_tmux::{
 use crate::settings_window::{
     self, SettingsHostRow, SettingsSnapshot, SettingsWindow, apply_startup_app_settings,
 };
-use crate::sidebar_rename::{
-    InlineSidebarRename, InlineSidebarRenameOutcome, SidebarRenameTarget,
-};
+use crate::sidebar_rename::{InlineSidebarRename, InlineSidebarRenameOutcome, SidebarRenameTarget};
 use crate::system_metrics::{
     MetricsHostTarget, collect_metrics_for_host, collect_usage_cache_for_host, current_epoch_secs,
 };
+use crate::terminal_bridge::TerminalBridgeController;
 use crate::terminal_canvas::{
     ShapedRowCache, TERMINAL_PADDING_PX, TerminalCanvasMetrics, TerminalContextMenuState,
     TerminalSelectionState, clamp_menu_origin, compute_terminal_size_from_pixels,
@@ -495,7 +492,9 @@ impl Render for TerminalPanelView {
         };
         shell.update(cx, |shell, shell_cx| {
             let is_focused = shell.focus_handle.is_focused(window);
-            shell.render_terminal_panel(is_focused, shell_cx).into_any_element()
+            shell
+                .render_terminal_panel(is_focused, shell_cx)
+                .into_any_element()
         })
     }
 }
@@ -804,8 +803,7 @@ pub struct CockpitShell {
 }
 
 /// Raw recent lines sampled per Session before blank/chrome filtering and deduplication (2x the per-Session cap ensures dense output still fills the cap) (`PROG-051`).
-const RAW_TERMINAL_SNAPSHOT_LINES_PER_SESSION: usize =
-    MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION * 2;
+const RAW_TERMINAL_SNAPSHOT_LINES_PER_SESSION: usize = MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION * 2;
 
 impl CockpitShell {
     /// Initializes the desktop shell with default launch options.
@@ -1044,11 +1042,10 @@ impl CockpitShell {
                 buddy_id,
             )
         {
-            buddies
-                .controller
-                .set_active_custom_buddy(Some(character));
+            buddies.controller.set_active_custom_buddy(Some(character));
         }
-        let mut initial_ambient_state = restore_startup_ambient_state(ambient_state_path.as_deref());
+        let mut initial_ambient_state =
+            restore_startup_ambient_state(ambient_state_path.as_deref());
         let startup_custom_ambient = initial_ambient_state
             .custom_ambient_id()
             .and_then(|id| assets.ambient(id))
@@ -1070,8 +1067,12 @@ impl CockpitShell {
             &mut runtime,
             &mut buddies,
             loaded_sessions_state,
-            home_dir.as_deref(),
-            app_settings.default_sidebar_mode.to_sidebar_mode(),
+            StartupRestoreOptions {
+                home_dir: home_dir.as_deref(),
+                default_sidebar_mode: app_settings.default_sidebar_mode.to_sidebar_mode(),
+                agents: &tickets.config.agents,
+                dangerously_skip_permissions: app_settings.dangerously_skip_permissions,
+            },
             &mut last_error,
         );
         for (session_id, custom_id) in restored_custom_buddies {
@@ -3854,6 +3855,12 @@ impl CockpitShell {
             spawn_command.args,
             spawn_command.working_directory,
         )?;
+        if let Err(err) = self
+            .runtime
+            .set_session_agent_profile(session_id, Some(effective_plan.agent_profile.clone()))
+        {
+            eprintln!("owo-mux failed to record agent profile for dispatched {session_id}: {err}");
+        }
         if let Err(err) = self.runtime.link_session_to_ticket(
             session_id,
             plan.ticket_id.clone(),
@@ -4431,6 +4438,71 @@ impl CockpitShell {
         self.finish_session_spawn(result, window, cx);
     }
 
+    /// Spawns a new coding agent Session from `[agents.<profile_id>]` on the active/default Host,
+    /// optionally assigning it directly into `folder_id`, recording its `agent_profile`, and persisting `sessions.json`.
+    pub(crate) fn spawn_new_agent_session(
+        &mut self,
+        profile_id: &str,
+        folder_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target_folder_id) = folder_id
+            && self.runtime.controller().folder(target_folder_id).is_none()
+        {
+            return;
+        }
+        let Some((program, args)) = resolve_agent_profile_spawn_command(
+            &self.tickets.config.agents,
+            profile_id,
+            self.app_settings.dangerously_skip_permissions,
+        ) else {
+            self.last_error = Some(format!("unknown agent profile `{profile_id}`"));
+            cx.notify();
+            return;
+        };
+        let canonical_profile_id = self
+            .tickets
+            .config
+            .agents
+            .get(profile_id)
+            .map_or_else(|| profile_id.to_string(), |profile| profile.id.clone());
+        let target_host = crate::panels::resolve_default_spawn_host(self.runtime.controller());
+        let local_host_id = self.runtime.local_host_id().clone();
+        let label_number = self.next_session_label_number;
+        let title = if program.is_none() {
+            format!("{} #{label_number}", default_shell_label())
+        } else {
+            format!("{canonical_profile_id} #{label_number}")
+        };
+        let host_id = target_host.unwrap_or(local_host_id);
+        let result = self
+            .runtime
+            .spawn_session(&host_id, title, program, args, None);
+        if let Ok(session_id) = result {
+            if let Err(err) = self
+                .runtime
+                .set_session_agent_profile(session_id, Some(canonical_profile_id))
+            {
+                eprintln!("owo-mux failed to record agent profile for {session_id}: {err}");
+            }
+            if let Some(target_folder_id) = folder_id {
+                if let Err(err) = self
+                    .runtime
+                    .set_session_folder(session_id, Some(target_folder_id))
+                {
+                    eprintln!(
+                        "owo-mux failed to assign spawned agent {session_id} to folder {target_folder_id}: {err}"
+                    );
+                } else if let Err(err) = self.runtime.set_folder_collapsed(target_folder_id, false)
+                {
+                    eprintln!("owo-mux failed to expand folder {target_folder_id}: {err}");
+                }
+            }
+        }
+        self.finish_session_spawn(result, window, cx);
+    }
+
     /// Focuses `session_id` on single left mouse-down in the Left Sessions Sidebar (Expanded or Condensed)
     /// and arms a threshold-gated drag-reorder/drag-to-folder interaction when reordering or folders are available.
     pub(crate) fn handle_sidebar_session_mouse_down(
@@ -4582,7 +4654,10 @@ impl CockpitShell {
         self.dismiss_transient_overlays();
         match self.runtime.create_folder(DEFAULT_NEW_FOLDER_NAME) {
             Ok(folder) => {
-                if let Err(err) = self.runtime.set_session_folder(session_id, Some(&folder.id)) {
+                if let Err(err) = self
+                    .runtime
+                    .set_session_folder(session_id, Some(&folder.id))
+                {
                     self.last_error = Some(err.to_string());
                     cx.notify();
                     return;
@@ -4791,7 +4866,8 @@ impl CockpitShell {
                     .find(|pack| pack.hidden())
                     .cloned()
                 {
-                    let _ = select_buddy_picker_local_pack(&mut self.buddy_picker, first_hidden.id());
+                    let _ =
+                        select_buddy_picker_local_pack(&mut self.buddy_picker, first_hidden.id());
                     let _ = self.push_toast(
                         ToastRequest::new(ToastKind::Info, "Secret character pack unlocked!")
                             .with_body(format!(
@@ -5531,7 +5607,8 @@ impl CockpitShell {
             && let Some(custom_id) = self.custom_palette_id.clone()
             && let Some(palette) = self.assets.palette(&custom_id)
         {
-            let target_attention = next_attention_color.unwrap_or(self.app_settings.attention_color);
+            let target_attention =
+                next_attention_color.unwrap_or(self.app_settings.attention_color);
             let mut next_colors = palette.colors.with_attention_color(target_attention);
             if let Some(ov) = overrides {
                 next_colors = next_colors.with_overrides(ov);
@@ -6455,12 +6532,10 @@ impl CockpitShell {
                         .set_custom_character_override(session_id, character);
                     Ok(())
                 } else {
-                    Err(ControlError::Asset(
-                        owo_mux_core::AssetError::NotFound {
-                            category: owo_mux_core::AssetCategory::Buddy,
-                            id,
-                        },
-                    ))
+                    Err(ControlError::Asset(owo_mux_core::AssetError::NotFound {
+                        category: owo_mux_core::AssetCategory::Buddy,
+                        id,
+                    }))
                 }
             }
             other => apply_buddy_picker_sprite(
@@ -7053,10 +7128,8 @@ impl CockpitShell {
                                         .or_insert(root);
                                 }
                                 newly_discovered_repos.insert(slug.clone());
-                                dir_cache_updates.push((
-                                    (target.host_id, target.normalized_dir),
-                                    Some(slug),
-                                ));
+                                dir_cache_updates
+                                    .push(((target.host_id, target.normalized_dir), Some(slug)));
                             }
                             Ok(None) => {
                                 dir_cache_updates
@@ -8422,7 +8495,10 @@ impl CockpitShell {
         let Some(spec) = self.assets.ambient(ambient_id).cloned() else {
             return;
         };
-        if self.ambient_sliver.set_preview_custom_ambient(Arc::new(spec)) {
+        if self
+            .ambient_sliver
+            .set_preview_custom_ambient(Arc::new(spec))
+        {
             self.notify_panels(PanelDirtyMask::AMBIENT, cx);
         }
     }
@@ -10597,7 +10673,14 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = self.theme_colors;
-        let entries = build_sidebar_context_menu_entries(&target, self.runtime.controller());
+        let default_agent = self.tickets.resolved_default_agent();
+        let entries = build_sidebar_context_menu_entries(
+            &target,
+            self.runtime.controller(),
+            &self.tickets.config.agents,
+            &default_agent,
+            &self.tickets.installed_agents,
+        );
         let menu_height_px = estimate_sidebar_context_menu_height(&entries);
         let (menu_x, menu_y) = clamp_menu_origin(
             f32::from(click_position.x),
@@ -10674,15 +10757,25 @@ impl CockpitShell {
                                                 window, cx,
                                             );
                                         }
+                                        SidebarContextMenuAction::CreateAgent {
+                                            profile_id,
+                                            folder_id,
+                                        } => {
+                                            shell.spawn_new_agent_session(
+                                                profile_id,
+                                                folder_id.as_deref(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                         SidebarContextMenuAction::CreateFolder => {
                                             shell.create_folder_and_start_rename(window, cx);
                                         }
                                         SidebarContextMenuAction::CreateSessionInFolder(
                                             folder_id,
                                         ) => {
-                                            shell.spawn_new_session_in_folder(
-                                                folder_id, window, cx,
-                                            );
+                                            shell
+                                                .spawn_new_session_in_folder(folder_id, window, cx);
                                         }
                                         SidebarContextMenuAction::RenameFolder(folder_id) => {
                                             shell.start_folder_rename(folder_id, window, cx);
@@ -11659,7 +11752,8 @@ impl CockpitShell {
         for (index, entry) in self.session_history.entries().iter().enumerate() {
             if let Some(pane_id) = entry.tmux_pane_id.as_ref()
                 && (unattached_pane_keys.contains(&(entry.host_id.clone(), pane_id.clone()))
-                    || live_sessions_by_pane.contains_key(&(entry.host_id.clone(), pane_id.clone())))
+                    || live_sessions_by_pane
+                        .contains_key(&(entry.host_id.clone(), pane_id.clone())))
             {
                 continue;
             }
@@ -12214,10 +12308,8 @@ impl CockpitShell {
         self.unadopted_remote_panes
             .iter()
             .filter(|discovered| {
-                !live_sessions.contains_key(&(
-                    discovered.host_id.clone(),
-                    discovered.pane.pane_id.clone(),
-                ))
+                !live_sessions
+                    .contains_key(&(discovered.host_id.clone(), discovered.pane.pane_id.clone()))
             })
             .map(|discovered| UnattachedPaneItem {
                 host_id: discovered.host_id.clone(),
@@ -12767,12 +12859,16 @@ impl CockpitShell {
         let controller = self.runtime.controller();
         let sidebar_mode = self.sidebar_mode;
         let active_sidebar_rename = if sidebar_mode == SidebarMode::Expanded {
-            self.sidebar_rename.as_ref().filter(|rename| match rename.target() {
-                SidebarRenameTarget::Session(session_id) => {
-                    controller.session(*session_id).is_some()
-                }
-                SidebarRenameTarget::Folder(folder_id) => controller.folder(folder_id).is_some(),
-            })
+            self.sidebar_rename
+                .as_ref()
+                .filter(|rename| match rename.target() {
+                    SidebarRenameTarget::Session(session_id) => {
+                        controller.session(*session_id).is_some()
+                    }
+                    SidebarRenameTarget::Folder(folder_id) => {
+                        controller.folder(folder_id).is_some()
+                    }
+                })
         } else {
             None
         };
@@ -13096,17 +13192,18 @@ impl Render for CockpitShell {
         let viewport_size = window.viewport_size();
         let viewport_width_px = f32::from(viewport_size.width);
         let active_session_id = controller.active_session_id();
-        let sidebar_context_menu = self.sidebar_context_menu.clone().filter(|(target, _)| {
-            match target {
-                SidebarContextMenuTarget::PanelBackground => true,
-                SidebarContextMenuTarget::Session(session_id) => {
-                    controller.session(*session_id).is_some()
-                }
-                SidebarContextMenuTarget::Folder(folder_id) => {
-                    controller.folder(folder_id).is_some()
-                }
-            }
-        });
+        let sidebar_context_menu =
+            self.sidebar_context_menu
+                .clone()
+                .filter(|(target, _)| match target {
+                    SidebarContextMenuTarget::PanelBackground => true,
+                    SidebarContextMenuTarget::Session(session_id) => {
+                        controller.session(*session_id).is_some()
+                    }
+                    SidebarContextMenuTarget::Folder(folder_id) => {
+                        controller.folder(folder_id).is_some()
+                    }
+                });
         let active_buddy_picker = self
             .buddy_picker
             .as_ref()
@@ -13222,12 +13319,7 @@ impl Render for CockpitShell {
                 .values()
                 .map(|spec| (spec.id.as_str(), spec.label.as_str()))
                 .collect();
-            render_ambient_style_popover_overlay(
-                &self.ambient_sliver,
-                &custom_ambients,
-                colors,
-                cx,
-            )
+            render_ambient_style_popover_overlay(&self.ambient_sliver, &custom_ambients, colors, cx)
         });
         let right_layout = resolve_right_drawer_layout_widths(
             &self.right_drawer_resize,
@@ -13973,7 +14065,9 @@ fn reconcile_discovered_panes_into_runtime(
                             );
                         }
                         if let Some(custom_id) = saved.custom_buddy_id.clone() {
-                            outcome.restored_custom_buddies.push((session_id, custom_id));
+                            outcome
+                                .restored_custom_buddies
+                                .push((session_id, custom_id));
                         }
                         if saved.active
                             && !user_switched_session
@@ -14123,15 +14217,48 @@ fn attach_unadopted_remote_pane_in_runtime(
 
 /// Restores persisted local Sessions in order on startup (or queues tmux metadata for adoption),
 /// restores persisted `SidebarMode` and dismissed remote pane markers, and defers fallback local
+/// Borrowed startup configuration inputs passed to `restore_startup_sessions`.
+struct StartupRestoreOptions<'a> {
+    /// User `$HOME` directory used to validate and fall back persisted working directories.
+    home_dir: Option<&'a str>,
+    /// Preferred Sidebar display mode from `settings.json` when no `sessions.json` exists yet.
+    default_sidebar_mode: SidebarMode,
+    /// Validated `[agents.*]` registry used to restore local Sessions launched from agent profiles.
+    agents: &'a AgentRegistry,
+    /// Whether opt-in `skip_permissions_flag` is prepended when restoring configured agent profiles.
+    dangerously_skip_permissions: bool,
+}
+
+/// Resolves `(program, args)` for spawning or restoring a configured `[agents.<id>]` profile without shell interpolation (`RULE-024`, `RULE-027`).
+fn resolve_agent_profile_spawn_command(
+    agents: &AgentRegistry,
+    profile_id: &str,
+    dangerously_skip_permissions: bool,
+) -> Option<(Option<String>, Vec<String>)> {
+    let profile = agents.get(profile_id)?;
+    if profile.id == DEFAULT_AGENT_FALLBACK && profile.command == DEFAULT_AGENT_FALLBACK {
+        return Some((None, Vec::new()));
+    }
+    let args =
+        agents.apply_skip_permissions_flag(&profile.id, Vec::new(), dangerously_skip_permissions);
+    Some((Some(profile.command.clone()), args))
+}
+
+/// Restores persisted local Sessions and queues remote/local-tmux metadata for adoption, deferring fallback
 /// shell spawning whenever saved remote Sessions or adopting remote Hosts are pending.
 fn restore_startup_sessions(
     runtime: &mut LiveRuntime,
     buddies: &mut BuddiesSliverState,
     loaded_state: Option<PersistedSessionsState>,
-    home_dir: Option<&str>,
-    default_sidebar_mode: SidebarMode,
+    options: StartupRestoreOptions<'_>,
     last_error: &mut Option<String>,
 ) -> RestoredStartupSessions {
+    let StartupRestoreOptions {
+        home_dir,
+        default_sidebar_mode,
+        agents,
+        dangerously_skip_permissions,
+    } = options;
     let uses_local_tmux = runtime.session_backend().uses_local_tmux();
     let has_adopting_remote_hosts = runtime.session_backend().has_adopting_remote_hosts();
     let mut pending_remote_sessions = Vec::new();
@@ -14201,7 +14328,36 @@ fn restore_startup_sessions(
                 }
             }
 
-            match runtime.spawn_local_session(entry.title.clone(), resolved_dir) {
+            let spawn_result = match entry.agent_profile.as_deref().and_then(|profile_id| {
+                resolve_agent_profile_spawn_command(
+                    agents,
+                    profile_id,
+                    dangerously_skip_permissions,
+                )
+            }) {
+                Some((Some(program), args)) => {
+                    match runtime.spawn_session(
+                        &local_host_id,
+                        entry.title.clone(),
+                        Some(program),
+                        args,
+                        resolved_dir.clone(),
+                    ) {
+                        Ok(session_id) => Ok(session_id),
+                        Err(err) => {
+                            eprintln!(
+                                "owo-mux failed to restore agent profile `{}` for `{}` ({err}); falling back to login shell",
+                                entry.agent_profile.as_deref().unwrap_or_default(),
+                                entry.title
+                            );
+                            runtime.spawn_local_session(entry.title.clone(), resolved_dir)
+                        }
+                    }
+                }
+                _ => runtime.spawn_local_session(entry.title.clone(), resolved_dir),
+            };
+
+            match spawn_result {
                 Ok(session_id) => {
                     live_saved_session_slots.insert(session_id, saved_slot);
                     if let Some(next_count) = restored_local_count.checked_add(1) {
@@ -15269,11 +15425,21 @@ fn handle_sidebar_drag_escape_key(
     }
 }
 
+/// Maximum number of secondary configured/installed `[agents.*]` profiles listed in the right-click Sessions panel menu (`PROG-051`).
+const MAX_CONTEXT_MENU_EXTRA_AGENTS: usize = 6;
+
 /// Action executed when the user clicks an item in the floating Left Sessions Sidebar context menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SidebarContextMenuAction {
-    /// Spawns a new Session on the active/default Host.
+    /// Spawns a new interactive login shell Session on the active/default Host.
     CreateSession,
+    /// Spawns a new coding agent Session from `[agents.<profile_id>]`, optionally placed directly into `folder_id`.
+    CreateAgent {
+        /// Canonical `[agents.<id>]` profile identifier to launch.
+        profile_id: String,
+        /// Optional destination folder identifier (`None` spawns at root).
+        folder_id: Option<String>,
+    },
     /// Creates a new empty Sidebar folder and opens inline rename on it.
     CreateFolder,
     /// Spawns a new Session directly inside the specified folder.
@@ -15314,26 +15480,90 @@ enum SidebarContextMenuEntry {
     },
 }
 
+/// Collects additional configured custom or installed built-in `[agents.*]` profiles (excluding `default_agent_id` and `zsh`)
+/// for the right-click Sessions panel menu, bounded by `MAX_CONTEXT_MENU_EXTRA_AGENTS` (`RULE-024`).
+fn collect_secondary_context_menu_agents(
+    agents: &AgentRegistry,
+    default_agent_id: &str,
+    installed_agents: &HashSet<String>,
+) -> Vec<String> {
+    let mut extra = Vec::new();
+    for profile in agents.profiles() {
+        if profile.id.eq_ignore_ascii_case(default_agent_id)
+            || profile.id.eq_ignore_ascii_case(DEFAULT_AGENT_FALLBACK)
+        {
+            continue;
+        }
+        let is_installed = installed_agents
+            .iter()
+            .any(|installed| installed.eq_ignore_ascii_case(&profile.id));
+        if agents.is_custom(&profile.id) || is_installed {
+            extra.push(profile.id.clone());
+            if extra.len() >= MAX_CONTEXT_MENU_EXTRA_AGENTS {
+                break;
+            }
+        }
+    }
+    extra
+}
+
 /// Projects the menu items for a right-click on Sidebar empty space, a Folder header, or a Session row (`RULE-024`).
 fn build_sidebar_context_menu_entries(
     target: &SidebarContextMenuTarget,
     controller: &CockpitController,
+    agents: &AgentRegistry,
+    default_agent_id: &str,
+    installed_agents: &HashSet<String>,
 ) -> Vec<SidebarContextMenuEntry> {
+    let resolved_default_agent = agents
+        .get(default_agent_id)
+        .map_or(DEFAULT_AGENT_FALLBACK, |profile| profile.id.as_str());
     match target {
-        SidebarContextMenuTarget::PanelBackground => vec![
-            SidebarContextMenuEntry::Action {
-                id: "sidebar-context-create-session",
-                label: "Create Session".into(),
-                destructive: false,
-                action: SidebarContextMenuAction::CreateSession,
-            },
-            SidebarContextMenuEntry::Action {
-                id: "sidebar-context-create-folder",
-                label: "Create Folder".into(),
-                destructive: false,
-                action: SidebarContextMenuAction::CreateFolder,
-            },
-        ],
+        SidebarContextMenuTarget::PanelBackground => {
+            let mut entries = vec![
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-new-folder",
+                    label: "New Folder".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateFolder,
+                },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-new-agent",
+                    label: format!("New Agent ({resolved_default_agent})"),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateAgent {
+                        profile_id: resolved_default_agent.to_string(),
+                        folder_id: None,
+                    },
+                },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-create-session",
+                    label: "New Session (Shell)".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateSession,
+                },
+            ];
+            let extra_agents = collect_secondary_context_menu_agents(
+                agents,
+                resolved_default_agent,
+                installed_agents,
+            );
+            if !extra_agents.is_empty() {
+                entries.push(SidebarContextMenuEntry::Divider);
+                for profile_id in extra_agents {
+                    entries.push(SidebarContextMenuEntry::Action {
+                        id: "sidebar-context-new-agent-profile",
+                        label: format!("New Agent: {profile_id}"),
+                        destructive: false,
+                        action: SidebarContextMenuAction::CreateAgent {
+                            profile_id,
+                            folder_id: None,
+                        },
+                    });
+                }
+            }
+            entries
+        }
         SidebarContextMenuTarget::Folder(folder_id) => {
             let Some(folder) = controller.folder(folder_id) else {
                 return Vec::new();
@@ -15345,8 +15575,17 @@ fn build_sidebar_context_menu_entries(
             };
             vec![
                 SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-new-agent-in-folder",
+                    label: format!("New Agent in Folder ({resolved_default_agent})"),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateAgent {
+                        profile_id: resolved_default_agent.to_string(),
+                        folder_id: Some(folder.id.clone()),
+                    },
+                },
+                SidebarContextMenuEntry::Action {
                     id: "sidebar-context-create-session-in-folder",
-                    label: "Create Session in Folder".into(),
+                    label: "New Session in Folder".into(),
                     destructive: false,
                     action: SidebarContextMenuAction::CreateSessionInFolder(folder.id.clone()),
                 },
@@ -15365,7 +15604,7 @@ fn build_sidebar_context_menu_entries(
                 SidebarContextMenuEntry::Divider,
                 SidebarContextMenuEntry::Action {
                     id: "sidebar-context-ungroup-folder",
-                    label: "Ungroup Folder".into(),
+                    label: "Delete Folder (Keep Sessions)".into(),
                     destructive: false,
                     action: SidebarContextMenuAction::UngroupFolder(folder.id.clone()),
                 },
@@ -15419,9 +15658,19 @@ fn build_sidebar_context_menu_entries(
                     action: SidebarContextMenuAction::MoveSessionToFolder(*session_id, None),
                 });
             }
+            entries.push(SidebarContextMenuEntry::Divider);
+            entries.push(SidebarContextMenuEntry::Action {
+                id: "sidebar-context-new-agent",
+                label: format!("New Agent ({resolved_default_agent})"),
+                destructive: false,
+                action: SidebarContextMenuAction::CreateAgent {
+                    profile_id: resolved_default_agent.to_string(),
+                    folder_id: None,
+                },
+            });
             entries.push(SidebarContextMenuEntry::Action {
                 id: "sidebar-context-create-session",
-                label: "Create Session".into(),
+                label: "New Session (Shell)".into(),
                 destructive: false,
                 action: SidebarContextMenuAction::CreateSession,
             });
@@ -15451,10 +15700,7 @@ fn estimate_sidebar_context_menu_height(entries: &[SidebarContextMenuEntry]) -> 
 }
 
 /// Returns `true` when `drag` still references a live, draggable Session or Folder in `controller` (`RULE-027`).
-fn is_sidebar_drag_valid(
-    controller: &CockpitController,
-    drag: &SessionDragReorderState,
-) -> bool {
+fn is_sidebar_drag_valid(controller: &CockpitController, drag: &SessionDragReorderState) -> bool {
     match &drag.source {
         SidebarDragSource::Session(session_id) => {
             (controller.sessions().len() > 1 || !controller.folders().is_empty())
@@ -16105,6 +16351,7 @@ mod tests {
                     active: true,
                     tmux_pane_id: Some("%0".into()),
                     folder_id: None,
+                    agent_profile: None,
                 },
             ),
             (
@@ -16121,6 +16368,7 @@ mod tests {
                     active: false,
                     tmux_pane_id: Some("%5".into()),
                     folder_id: None,
+                    agent_profile: None,
                 },
             ),
         ];
@@ -16430,6 +16678,7 @@ mod tests {
                     active: true,
                     tmux_pane_id: Some("%0".into()),
                     folder_id: None,
+                    agent_profile: None,
                 },
                 PersistedSession {
                     host_id: HostId::new("local"),
@@ -16443,6 +16692,7 @@ mod tests {
                     active: false,
                     tmux_pane_id: None,
                     folder_id: None,
+                    agent_profile: None,
                 },
             ],
             folders: Vec::new(),
@@ -16452,6 +16702,7 @@ mod tests {
         save_sessions_state_atomic(&temp_path, &saved_state)
             .map_err(|err| CoreError::backend("save test sessions", err.to_string()))?;
 
+        let builtin_agents = AgentRegistry::builtin();
         let RestoredStartupSessions {
             pending_remote_sessions: mut pending,
             live_saved_session_slots: live_slots,
@@ -16465,8 +16716,12 @@ mod tests {
             &mut runtime,
             &mut buddies,
             load_startup_sessions_state(Some(&temp_path)),
-            Some("/tmp"),
-            SidebarMode::Expanded,
+            StartupRestoreOptions {
+                home_dir: Some("/tmp"),
+                default_sidebar_mode: SidebarMode::Expanded,
+                agents: &builtin_agents,
+                dangerously_skip_permissions: false,
+            },
             &mut last_error,
         );
 
@@ -16498,8 +16753,12 @@ mod tests {
             &mut runtime,
             &mut buddies,
             load_startup_sessions_state(Some(&temp_path)),
-            Some("/tmp"),
-            SidebarMode::Expanded,
+            StartupRestoreOptions {
+                home_dir: Some("/tmp"),
+                default_sidebar_mode: SidebarMode::Expanded,
+                agents: &builtin_agents,
+                dangerously_skip_permissions: false,
+            },
             &mut last_error,
         );
         assert_eq!(last_error, None);
@@ -16511,8 +16770,12 @@ mod tests {
             &mut runtime,
             &mut buddies,
             load_startup_sessions_state(Some(&missing_path)),
-            Some("/tmp"),
-            SidebarMode::Condensed,
+            StartupRestoreOptions {
+                home_dir: Some("/tmp"),
+                default_sidebar_mode: SidebarMode::Condensed,
+                agents: &builtin_agents,
+                dangerously_skip_permissions: false,
+            },
             &mut last_error,
         );
         assert_eq!(last_error, None);
@@ -16562,12 +16825,17 @@ mod tests {
         )
         .map_err(|err| CoreError::backend("write remote-only sessions", err.to_string()))?;
 
+        let builtin_agents = AgentRegistry::builtin();
         let restored = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
             load_startup_sessions_state(Some(&temp_path)),
-            Some("/tmp"),
-            SidebarMode::Expanded,
+            StartupRestoreOptions {
+                home_dir: Some("/tmp"),
+                default_sidebar_mode: SidebarMode::Expanded,
+                agents: &builtin_agents,
+                dangerously_skip_permissions: false,
+            },
             &mut last_error,
         );
 
@@ -16622,6 +16890,7 @@ mod tests {
                 active: true,
                 tmux_pane_id: Some("%1".into()),
                 folder_id: None,
+                agent_profile: None,
             }],
             folders: Vec::new(),
             sidebar_mode: SidebarMode::Expanded,
@@ -16648,6 +16917,7 @@ mod tests {
                     active: true,
                     tmux_pane_id: Some("%0".into()),
                     folder_id: None,
+                    agent_profile: None,
                 },
                 remote_only.sessions[0].clone(),
             ],
@@ -16713,6 +16983,7 @@ mod tests {
                     active: false,
                     tmux_pane_id: Some("%1".into()),
                     folder_id: None,
+                    agent_profile: None,
                 },
                 PersistedSession {
                     host_id: mini.clone(),
@@ -16726,6 +16997,7 @@ mod tests {
                     active: true,
                     tmux_pane_id: Some("%2".into()),
                     folder_id: None,
+                    agent_profile: None,
                 },
             ],
             folders: Vec::new(),
@@ -16738,12 +17010,17 @@ mod tests {
         save_sessions_state_atomic(&temp_path, &saved_state)
             .map_err(|err| CoreError::backend("save roster sessions", err.to_string()))?;
 
+        let builtin_agents = AgentRegistry::builtin();
         let mut restored = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
             load_startup_sessions_state(Some(&temp_path)),
-            Some("/tmp"),
-            SidebarMode::Expanded,
+            StartupRestoreOptions {
+                home_dir: Some("/tmp"),
+                default_sidebar_mode: SidebarMode::Expanded,
+                agents: &builtin_agents,
+                dangerously_skip_permissions: false,
+            },
             &mut last_error,
         );
         assert_eq!(last_error, None);
@@ -16923,12 +17200,17 @@ mod tests {
         let mut buddies = BuddiesSliverState::new();
         let mut last_error = None;
 
+        let builtin_agents = AgentRegistry::builtin();
         let mut restored = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
             None,
-            Some("/tmp"),
-            SidebarMode::Expanded,
+            StartupRestoreOptions {
+                home_dir: Some("/tmp"),
+                default_sidebar_mode: SidebarMode::Expanded,
+                agents: &builtin_agents,
+                dangerously_skip_permissions: false,
+            },
             &mut last_error,
         );
         assert_eq!(last_error, None);
@@ -17264,7 +17546,10 @@ mod tests {
             SystemMonitorKeyAction::PrevHost
         );
 
-        assert_eq!(resolve_toast_bottom_inset_px(true, false), STATUS_BAR_HEIGHT_PX);
+        assert_eq!(
+            resolve_toast_bottom_inset_px(true, false),
+            STATUS_BAR_HEIGHT_PX
+        );
         assert_eq!(resolve_toast_bottom_inset_px(true, true), 0.0);
         assert_eq!(resolve_toast_bottom_inset_px(false, false), 0.0);
         assert_eq!(resolve_toast_bottom_inset_px(false, true), 0.0);
@@ -17963,6 +18248,7 @@ mod tests {
                 active: false,
                 tmux_pane_id: Some("%4".into()),
                 folder_id: None,
+                agent_profile: None,
             },
         )];
 
@@ -18231,15 +18517,24 @@ mod tests {
             return Err(format!("expected CreatedFolder outcome, got {outcome:?}").into());
         };
         assert_eq!(
-            runtime.controller().session(s2).and_then(|s| s.folder_id.as_deref()),
+            runtime
+                .controller()
+                .session(s2)
+                .and_then(|s| s.folder_id.as_deref()),
             Some(folder_id.as_str())
         );
         assert_eq!(
-            runtime.controller().session(s1).and_then(|s| s.folder_id.as_deref()),
+            runtime
+                .controller()
+                .session(s1)
+                .and_then(|s| s.folder_id.as_deref()),
             Some(folder_id.as_str())
         );
         assert_eq!(
-            runtime.controller().session(s3).and_then(|s| s.folder_id.as_deref()),
+            runtime
+                .controller()
+                .session(s3)
+                .and_then(|s| s.folder_id.as_deref()),
             None
         );
 
@@ -18280,10 +18575,18 @@ mod tests {
             SidebarDragCommitOutcome::Moved
         );
         assert_eq!(
-            runtime.controller().session(s3).and_then(|s| s.folder_id.as_deref()),
+            runtime
+                .controller()
+                .session(s3)
+                .and_then(|s| s.folder_id.as_deref()),
             Some(folder_id.as_str())
         );
-        assert!(runtime.controller().folder(&folder_id).is_some_and(|f| !f.collapsed));
+        assert!(
+            runtime
+                .controller()
+                .folder(&folder_id)
+                .is_some_and(|f| !f.collapsed)
+        );
 
         let all_foldered_spans = vec![
             SidebarItemSpan {
@@ -18317,7 +18620,10 @@ mod tests {
             SidebarDragCommitOutcome::Moved
         );
         assert_eq!(
-            runtime.controller().session(s2).and_then(|s| s.folder_id.as_deref()),
+            runtime
+                .controller()
+                .session(s2)
+                .and_then(|s| s.folder_id.as_deref()),
             None
         );
         Ok(())
@@ -18432,8 +18738,7 @@ mod tests {
         );
         assert_eq!(live_saved_slots.len(), 1);
 
-        let mut missing_folder_drag =
-            SessionDragReorderState::begin_folder("folder-999", 0, 55.0);
+        let mut missing_folder_drag = SessionDragReorderState::begin_folder("folder-999", 0, 55.0);
         if let Some(drag) = missing_folder_drag.as_mut() {
             assert!(drag.update_pointer(175.0, &spans, 3));
         }
@@ -18467,39 +18772,84 @@ mod tests {
         let f2 = controller.create_folder("Frontend")?;
         controller.set_folder_collapsed(&f2.id, true)?;
 
+        let agents = AgentRegistry::parse_toml(
+            r#"
+[agents.mybot]
+command = "mybot-cli"
+"#,
+        )?;
+        let installed = HashSet::from(["claude".to_string(), "codex".to_string()]);
+
         let bg_entries = build_sidebar_context_menu_entries(
             &SidebarContextMenuTarget::PanelBackground,
             &controller,
+            &agents,
+            "claude",
+            &installed,
         );
-        assert_eq!(bg_entries.len(), 2);
         assert!(matches!(
             &bg_entries[0],
             SidebarContextMenuEntry::Action {
                 label,
-                action: SidebarContextMenuAction::CreateSession,
+                action: SidebarContextMenuAction::CreateFolder,
                 ..
-            } if label == "Create Session"
+            } if label == "New Folder"
         ));
         assert!(matches!(
             &bg_entries[1],
             SidebarContextMenuEntry::Action {
                 label,
-                action: SidebarContextMenuAction::CreateFolder,
+                action: SidebarContextMenuAction::CreateAgent { profile_id, folder_id: None },
                 ..
-            } if label == "Create Folder"
+            } if label == "New Agent (claude)" && profile_id == "claude"
         ));
+        assert!(matches!(
+            &bg_entries[2],
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::CreateSession,
+                ..
+            } if label == "New Session (Shell)"
+        ));
+        assert!(bg_entries.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::CreateAgent { profile_id, folder_id: None },
+                ..
+            } if label == "New Agent: codex" && profile_id == "codex"
+        )));
+        assert!(bg_entries.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::CreateAgent { profile_id, folder_id: None },
+                ..
+            } if label == "New Agent: mybot" && profile_id == "mybot"
+        )));
 
         let expanded_folder_entries = build_sidebar_context_menu_entries(
             &SidebarContextMenuTarget::Folder(f1.id.clone()),
             &controller,
+            &agents,
+            "claude",
+            &installed,
         );
+        assert!(expanded_folder_entries.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::CreateAgent { profile_id, folder_id: Some(fid) },
+                ..
+            } if label == "New Agent in Folder (claude)" && profile_id == "claude" && fid == &f1.id
+        )));
         assert!(expanded_folder_entries.iter().any(|entry| matches!(
             entry,
             SidebarContextMenuEntry::Action {
                 label,
                 action: SidebarContextMenuAction::CreateSessionInFolder(id),
                 ..
-            } if label == "Create Session in Folder" && id == &f1.id
+            } if label == "New Session in Folder" && id == &f1.id
         )));
         assert!(expanded_folder_entries.iter().any(|entry| matches!(
             entry,
@@ -18515,12 +18865,15 @@ mod tests {
                 label,
                 action: SidebarContextMenuAction::UngroupFolder(id),
                 ..
-            } if label == "Ungroup Folder" && id == &f1.id
+            } if label == "Delete Folder (Keep Sessions)" && id == &f1.id
         )));
 
         let collapsed_folder_entries = build_sidebar_context_menu_entries(
             &SidebarContextMenuTarget::Folder(f2.id.clone()),
             &controller,
+            &agents,
+            "claude",
+            &installed,
         );
         assert!(collapsed_folder_entries.iter().any(|entry| matches!(
             entry,
@@ -18534,6 +18887,9 @@ mod tests {
         let root_session_entries = build_sidebar_context_menu_entries(
             &SidebarContextMenuTarget::Session(s1),
             &controller,
+            &agents,
+            "claude",
+            &installed,
         );
         assert!(root_session_entries.iter().any(|entry| matches!(
             entry,
@@ -18554,6 +18910,9 @@ mod tests {
         let foldered_session_entries = build_sidebar_context_menu_entries(
             &SidebarContextMenuTarget::Session(s1),
             &controller,
+            &agents,
+            "claude",
+            &installed,
         );
         assert!(!foldered_session_entries.iter().any(|entry| matches!(
             entry,
@@ -18585,6 +18944,93 @@ mod tests {
     }
 
     #[test]
+    fn resolve_agent_profile_spawn_command_handles_builtins_custom_profiles_and_shell_fallback()
+    -> Result<(), CoreError> {
+        let agents = AgentRegistry::parse_toml(
+            r#"
+[agents.mybot]
+command = "mybot"
+skip_permissions_flag = "--yolo"
+"#,
+        )?;
+        assert_eq!(
+            resolve_agent_profile_spawn_command(&agents, "claude", false),
+            Some((Some("claude".to_string()), Vec::new()))
+        );
+        assert_eq!(
+            resolve_agent_profile_spawn_command(&agents, "claude", true),
+            Some((
+                Some("claude".to_string()),
+                vec!["--dangerously-skip-permissions".to_string()]
+            ))
+        );
+        assert_eq!(
+            resolve_agent_profile_spawn_command(&agents, "mybot", true),
+            Some((Some("mybot".to_string()), vec!["--yolo".to_string()]))
+        );
+        assert_eq!(
+            resolve_agent_profile_spawn_command(&agents, "zsh", true),
+            Some((None, Vec::new()))
+        );
+        assert_eq!(
+            resolve_agent_profile_spawn_command(&agents, "nonexistent", false),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn commit_sidebar_drag_drop_moving_last_session_out_of_folder_keeps_empty_folder()
+    -> Result<(), CoreError> {
+        let mut runtime = build_sim_runtime()?;
+        let s1 = runtime.spawn_local_session("solo".into(), None)?;
+        let folder = runtime.create_folder("Keep Me")?;
+        runtime.set_session_folder(s1, Some(&folder.id))?;
+
+        let spans = vec![
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::FolderHeader {
+                    folder_id: folder.id.clone(),
+                },
+                top_y_px: 100.0,
+                bottom_y_px: 128.0,
+            },
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::SessionRow {
+                    session_id: s1,
+                    session_index: 0,
+                    folder_id: Some(folder.id.clone()),
+                },
+                top_y_px: 132.0,
+                bottom_y_px: 180.0,
+            },
+        ];
+
+        let mut drag = SessionDragReorderState::begin(s1, 0, 150.0);
+        assert!(
+            drag.as_mut()
+                .is_some_and(|state| state.update_pointer(240.0, &spans, 1))
+        );
+        let mut slots = HashMap::from([(s1, 0usize)]);
+        let mut reordered = false;
+        let outcome =
+            commit_sidebar_drag_drop(&mut drag, &mut runtime, &mut slots, &mut reordered)?;
+        assert_eq!(outcome, SidebarDragCommitOutcome::Moved);
+        assert!(reordered);
+        assert!(slots.is_empty());
+        assert_eq!(
+            runtime
+                .controller()
+                .session(s1)
+                .and_then(|s| s.folder_id.as_deref()),
+            None
+        );
+        assert_eq!(runtime.controller().folders().len(), 1);
+        assert_eq!(runtime.controller().folders()[0].id, folder.id);
+        Ok(())
+    }
+
+    #[test]
     fn take_matching_indexed_persisted_remote_preserves_saved_slot_index() {
         let devbox = HostId::new("devbox");
         let mut pending = vec![
@@ -18602,6 +19048,7 @@ mod tests {
                     active: false,
                     tmux_pane_id: Some("%1".into()),
                     folder_id: None,
+                    agent_profile: None,
                 },
             ),
             (
@@ -18618,6 +19065,7 @@ mod tests {
                     active: true,
                     tmux_pane_id: Some("%4".into()),
                     folder_id: None,
+                    agent_profile: None,
                 },
             ),
         ];
