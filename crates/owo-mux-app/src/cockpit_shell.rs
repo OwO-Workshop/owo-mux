@@ -113,7 +113,7 @@ use crate::panels::{
     render_session_tracker, render_sidebar_panel, render_status_bar, render_system_monitor_modal,
     render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
     select_buddy_picker_custom_tab, select_buddy_picker_local_pack, select_buddy_picker_pack,
-    toggle_buddy_character_picker_with_local_pack,
+    toggle_buddy_character_picker_with_local_pack, valid_artifact_count,
 };
 use crate::persistence_worker::PersistenceWorker;
 use crate::remote_artifact::{
@@ -8359,6 +8359,8 @@ impl CockpitShell {
             || !self.tickets.in_flight_repo_fetches.is_empty()
             || self.tickets.status_error.is_some()
             || !self.tickets.has_watched_repos()
+            || (self.tickets.effective_filter() == TicketFilter::CurrentRepo
+                && self.tickets.current_repo.is_none())
         {
             return;
         }
@@ -14310,7 +14312,7 @@ impl CockpitShell {
             return render_right_drawer_sliver(
                 RightDrawerSliverProps {
                     tickets_count: self.tickets.cached_grouped.total_count(),
-                    artifacts_count: self.runtime.active_session_artifacts().len(),
+                    artifacts_count: valid_artifact_count(self.runtime.active_session_artifacts()),
                     transcripts_count: self.transcripts_panel.transcripts.len(),
                     speak_transcripts_enabled: self.effective_speak_transcripts_enabled(),
                     tickets_syncing: self.tickets.is_syncing(),

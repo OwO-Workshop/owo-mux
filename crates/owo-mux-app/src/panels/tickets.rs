@@ -16,7 +16,8 @@ use owo_mux_core::{
     RunbookProgressPopoverView, RunbookStepProgress, RunbookStepStatus, Session, SessionId,
     SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter, TicketId,
     TicketRecord, TicketSource, TicketStageTone, TicketSyncPhase, TicketsConfig,
-    TicketsStatusBarInput, TicketsStatusTone, group_tickets, is_safe_openable_url,
+    TicketsStatusBarInput, TicketsStatusBarView, TicketsStatusTone, group_tickets,
+    is_safe_openable_url,
     merge_watched_repos, parse_runbook_step_label, plan_worktree_dispatch_with_registry,
     project_kanban_columns, project_runbook_progress_popover, project_ticket_status_bar,
     project_tickets_status_bar, relative_sync_age_bucket, resolve_default_agent,
@@ -1098,13 +1099,9 @@ impl TicketsPanelState {
         self.sync_phase.is_syncing() || self.loading
     }
 
-    /// Returns the effective UI filter: scopes to `CurrentRepo` when matched, falling back cleanly to `AllWatchedRepos` when unmatched.
+    /// Returns the active UI filter directly without falling back from `CurrentRepo` to `AllWatchedRepos` when `current_repo` is `None`.
     pub(crate) const fn effective_filter(&self) -> TicketFilter {
-        if matches!(self.filter, TicketFilter::CurrentRepo) && self.current_repo.is_none() {
-            TicketFilter::AllWatchedRepos
-        } else {
-            self.filter
-        }
+        self.filter
     }
 
     /// Records a successful fetch for `repo` at monotonic timestamp `now_ms`, updating per-repo and aggregate freshness.
@@ -1119,12 +1116,13 @@ impl TicketsPanelState {
         }
     }
 
-    /// Returns the effective last-synced monotonic timestamp for the active scope (`CurrentRepo` uses that repo's timestamp).
+    /// Returns the effective last-synced monotonic timestamp for the active scope (`CurrentRepo` returns `None` when no repository is linked).
     pub(crate) fn effective_last_synced_at_ms(&self) -> Option<u64> {
-        if self.filter == TicketFilter::CurrentRepo
-            && let Some(repo) = &self.current_repo
-        {
-            return self.repo_last_synced_ms.get(repo).copied();
+        if self.filter == TicketFilter::CurrentRepo {
+            return self
+                .current_repo
+                .as_ref()
+                .and_then(|repo| self.repo_last_synced_ms.get(repo).copied());
         }
         self.last_synced_at_ms
     }
@@ -1403,6 +1401,85 @@ impl TicketsPanelState {
     }
 }
 
+/// Pure heading and subtext copy rendered inside the Tickets drawer empty state (`RULE-024`, `RULE-027`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TicketsEmptyStateCopy {
+    /// Optional semibold primary heading displayed above `body`.
+    heading: Option<&'static str>,
+    /// Concise secondary copy explaining why no Tickets are displayed.
+    body: String,
+}
+
+/// Resolves the Tickets drawer empty-state copy when no Tickets are visible and no sync is in flight.
+fn tickets_empty_state_copy(
+    effective_filter: TicketFilter,
+    current_repo: Option<&RepoSlug>,
+    has_watched_repos: bool,
+    grouped_total_count: usize,
+    loading: bool,
+) -> Option<TicketsEmptyStateCopy> {
+    if loading {
+        return None;
+    }
+    if effective_filter == TicketFilter::CurrentRepo && current_repo.is_none() {
+        return Some(TicketsEmptyStateCopy {
+            heading: Some("No tickets"),
+            body: "No repository linked to this session.".to_string(),
+        });
+    }
+    if !has_watched_repos {
+        return Some(TicketsEmptyStateCopy {
+            heading: Some("No watched repositories yet"),
+            body: "Open a GitHub repo Session or add watched_repos to ~/.config/owo/mux.toml."
+                .to_string(),
+        });
+    }
+    if grouped_total_count == 0 {
+        let body = if effective_filter == TicketFilter::CurrentRepo
+            && let Some(repo) = current_repo
+        {
+            format!("Clean slate — no open GitHub Issues in {}.", repo.name())
+        } else {
+            "Clean slate — no open GitHub Issues.".to_string()
+        };
+        return Some(TicketsEmptyStateCopy {
+            heading: None,
+            body,
+        });
+    }
+    None
+}
+
+/// Projects the pinned Tickets footer status bar, suppressing stale other-repo sync status when scoped to `CurrentRepo` without a linked repository.
+fn project_panel_tickets_status_bar(
+    state: &TicketsPanelState,
+    watched_repo_count: usize,
+    now_ms: u64,
+) -> TicketsStatusBarView {
+    let filter = state.effective_filter();
+    if !state.sync_phase.is_syncing()
+        && state.status_error.is_none()
+        && filter == TicketFilter::CurrentRepo
+        && state.current_repo.is_none()
+    {
+        return TicketsStatusBarView {
+            tone: TicketsStatusTone::Idle,
+            spinner_glyph: None,
+            label: "No repo linked".to_string(),
+            show_retry: false,
+        };
+    }
+    project_tickets_status_bar(&TicketsStatusBarInput {
+        phase: &state.sync_phase,
+        last_synced_at_ms: state.effective_last_synced_at_ms(),
+        now_ms,
+        status_error: state.status_error.as_deref(),
+        filter,
+        current_repo: state.current_repo.as_ref(),
+        watched_repo_count,
+    })
+}
+
 /// Resolves the concise header title for the Tickets drawer (`<repo-name>` when scoped to an active repo, else `"Tickets"`).
 pub(crate) fn tickets_header_title(
     effective_filter: TicketFilter,
@@ -1464,55 +1541,41 @@ pub(crate) fn render_tickets_tab_content(
         content = content.child(render_error_banner(status_err, colors));
     }
 
-    if watched_repos.is_empty() && !state.loading {
+    if let Some(empty_state) = tickets_empty_state_copy(
+        effective_filter,
+        state.current_repo.as_ref(),
+        !watched_repos.is_empty(),
+        grouped.total_count(),
+        state.loading,
+    ) {
+        let mut empty_card = div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(colors.bg_surface))
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .flex()
+            .flex_col()
+            .gap_1();
+        if let Some(heading) = empty_state.heading {
+            empty_card = empty_card.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.text_primary))
+                    .child(heading),
+            );
+        }
         content = content.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .p_3()
-                .rounded_md()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.text_primary))
-                        .child("No watched repositories yet"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors.text_secondary))
-                        .child("Open a GitHub repo Session or add watched_repos to ~/.config/owo/mux.toml."),
-                ),
-        );
-    } else if grouped.total_count() == 0 && !state.loading {
-        let empty_hint = if effective_filter == TicketFilter::CurrentRepo
-            && let Some(repo) = &state.current_repo
-        {
-            format!("Clean slate — no open GitHub Issues in {}.", repo.name())
-        } else {
-            "Clean slate — no open GitHub Issues.".to_string()
-        };
-        content = content.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .p_3()
-                .rounded_md()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .text_xs()
-                .text_color(rgb(colors.text_secondary))
-                .child(empty_hint),
+            empty_card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(colors.text_secondary))
+                    .child(empty_state.body),
+            ),
         );
     } else {
         content = content
@@ -1684,15 +1747,7 @@ fn render_tickets_sync_status_parts(
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> (gpui::AnyElement, Option<gpui::AnyElement>) {
-    let status = project_tickets_status_bar(&TicketsStatusBarInput {
-        phase: &state.sync_phase,
-        last_synced_at_ms: state.effective_last_synced_at_ms(),
-        now_ms,
-        status_error: state.status_error.as_deref(),
-        filter: state.effective_filter(),
-        current_repo: state.current_repo.as_ref(),
-        watched_repo_count,
-    });
+    let status = project_panel_tickets_status_bar(state, watched_repo_count, now_ms);
 
     let dot_color = match status.tone {
         TicketsStatusTone::Syncing => colors.border_accent,
@@ -4799,10 +4854,13 @@ mod tests {
     fn effective_last_synced_at_ms_tracks_current_repo_freshness_independently()
     -> Result<(), CoreError> {
         let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
-        let repo_a = RepoSlug::parse("constdecimalserrno/alpha")?;
-        let repo_b = RepoSlug::parse("constdecimalserrno/beta")?;
+        let repo_a = RepoSlug::parse("owo-workshop/alpha")?;
+        let repo_b = RepoSlug::parse("owo-workshop/beta")?;
 
         state.record_repo_synced(&repo_a, 10_000);
+        assert_eq!(state.effective_last_synced_at_ms(), None);
+
+        state.filter = TicketFilter::AllWatchedRepos;
         assert_eq!(state.effective_last_synced_at_ms(), Some(10_000));
 
         state.filter = TicketFilter::CurrentRepo;
@@ -4847,7 +4905,10 @@ mod tests {
 
         state.sync_phase = TicketSyncPhase::Idle;
         state.record_repo_synced(&repo, 1_000);
-        assert!(!state.poll_status_bar_changed_if_visible(true, true, 1_500));
+        assert!(!state.poll_status_bar_changed_if_visible(true, true, 16_000));
+
+        state.current_repo = Some(repo.clone());
+        assert!(state.poll_status_bar_changed_if_visible(true, true, 1_500));
         assert!(!state.poll_status_bar_changed_if_visible(true, true, 15_999));
         assert!(state.poll_status_bar_changed_if_visible(true, true, 16_000));
         assert!(!state.poll_status_bar_changed_if_visible(true, true, 30_000));
@@ -4856,7 +4917,7 @@ mod tests {
         state.status_error = Some("rate limit exceeded".into());
         assert!(!state.poll_status_bar_changed_if_visible(true, true, 121_000));
 
-        let other_repo = RepoSlug::parse("constdecimalserrno/other")?;
+        let other_repo = RepoSlug::parse("owo-workshop/other")?;
         state.status_error = None;
         state.filter = TicketFilter::CurrentRepo;
         state.current_repo = Some(repo);
@@ -5001,13 +5062,13 @@ mod tests {
     }
 
     #[test]
-    fn tickets_header_title_and_effective_filter_scope_to_active_repo_with_clean_fallback()
+    fn tickets_header_title_and_effective_filter_preserve_strict_current_repo_scope()
     -> Result<(), CoreError> {
         use super::tickets_header_title;
 
         let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
         assert_eq!(state.filter, TicketFilter::CurrentRepo);
-        assert_eq!(state.effective_filter(), TicketFilter::AllWatchedRepos);
+        assert_eq!(state.effective_filter(), TicketFilter::CurrentRepo);
         assert_eq!(
             tickets_header_title(state.effective_filter(), state.current_repo.as_ref()),
             "Tickets"
@@ -5127,6 +5188,7 @@ mod tests {
         controller.link_session_to_ticket(session_id, ticket_id, None)?;
 
         let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
+        state.current_repo = Some(repo);
         state.records.push(record);
         state.rebuild_grouped(&controller);
 
@@ -5985,6 +6047,118 @@ prompt_args = ["--work", "{prompt}"]
             "Found bare .min_w_0() without .flex_1(), .w_full(), or .overflow_hidden()+.whitespace_nowrap():\n{}",
             bare_min_w_0_violations.join("\n")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn current_repo_without_linked_repo_keeps_tickets_kanban_and_sync_age_empty()
+    -> Result<(), CoreError> {
+        use owo_mux_core::{CockpitController, Host, TicketRecord};
+
+        let controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let repo_a = RepoSlug::parse("owo-workshop/alpha")?;
+        let repo_b = RepoSlug::parse("owo-workshop/beta")?;
+        let mut config = TicketsConfig::default();
+        config.watched_repos = vec![repo_a.clone(), repo_b.clone()];
+
+        let make_record = |repo: &RepoSlug, number: u64, title: &str| TicketRecord {
+            id: repo.ticket_id(number),
+            repository: repo.clone(),
+            number,
+            title: title.into(),
+            url: format!("https://github.com/{repo}/issues/{number}"),
+            body: String::new(),
+            labels: vec!["ready-for-agent".into()],
+            assignees: Vec::new(),
+            is_open: true,
+            parent_number: None,
+            sub_issue_total: 0,
+            sub_issue_completed: 0,
+            open_blocker_count: 0,
+            blocked_by_numbers: Vec::new(),
+            updated_at: None,
+            author: None,
+            comment_count: 0,
+        };
+
+        let mut state = TicketsPanelState::new(config, None);
+        state.records = vec![
+            make_record(&repo_a, 1, "Alpha ticket"),
+            make_record(&repo_b, 2, "Beta ticket"),
+        ];
+        state.record_repo_synced(&repo_a, 10_000);
+        state.record_repo_synced(&repo_b, 20_000);
+        state.rebuild_grouped(&controller);
+
+        assert_eq!(state.filter, TicketFilter::CurrentRepo);
+        assert_eq!(state.current_repo, None);
+        assert_eq!(state.effective_filter(), TicketFilter::CurrentRepo);
+        assert_eq!(state.cached_grouped.total_count(), 0);
+        assert_eq!(state.effective_last_synced_at_ms(), None);
+
+        let columns = state.kanban_columns(&controller);
+        assert_eq!(columns.total_count(), 0);
+        assert!(columns.frontier.is_empty());
+        assert!(columns.active.is_empty());
+        assert!(columns.needs_human.is_empty());
+        assert!(columns.blocked.is_empty());
+
+        let expected_unlinked_empty = Some(super::TicketsEmptyStateCopy {
+            heading: Some("No tickets"),
+            body: "No repository linked to this session.".to_string(),
+        });
+        assert_eq!(
+            super::tickets_empty_state_copy(TicketFilter::CurrentRepo, None, true, 0, false),
+            expected_unlinked_empty
+        );
+        assert_eq!(
+            super::tickets_empty_state_copy(TicketFilter::CurrentRepo, None, false, 0, false),
+            expected_unlinked_empty
+        );
+        assert_eq!(
+            super::tickets_empty_state_copy(
+                TicketFilter::CurrentRepo,
+                Some(&repo_a),
+                true,
+                0,
+                false
+            ),
+            Some(super::TicketsEmptyStateCopy {
+                heading: None,
+                body: "Clean slate — no open GitHub Issues in alpha.".to_string(),
+            })
+        );
+        assert_eq!(
+            super::tickets_empty_state_copy(TicketFilter::AllWatchedRepos, None, false, 0, false),
+            Some(super::TicketsEmptyStateCopy {
+                heading: Some("No watched repositories yet"),
+                body: "Open a GitHub repo Session or add watched_repos to ~/.config/owo/mux.toml."
+                    .to_string(),
+            })
+        );
+
+        let idle_status = super::project_panel_tickets_status_bar(&state, 2, 25_000);
+        assert_eq!(idle_status.tone, owo_mux_core::TicketsStatusTone::Idle);
+        assert_eq!(idle_status.label, "No repo linked");
+        assert!(!idle_status.show_retry);
+
+        state.sync_phase = TicketSyncPhase::DiscoveringRepos { target_count: 1 };
+        let discovering_status = super::project_panel_tickets_status_bar(&state, 2, 25_000);
+        assert_eq!(
+            discovering_status.tone,
+            owo_mux_core::TicketsStatusTone::Syncing
+        );
+        state.sync_phase = TicketSyncPhase::Idle;
+
+        state.filter = TicketFilter::AllWatchedRepos;
+        state.rebuild_grouped(&controller);
+        assert_eq!(state.effective_filter(), TicketFilter::AllWatchedRepos);
+        assert_eq!(state.cached_grouped.total_count(), 2);
+        assert_eq!(state.effective_last_synced_at_ms(), Some(20_000));
+        assert_eq!(state.kanban_columns(&controller).total_count(), 2);
+        let all_status = super::project_panel_tickets_status_bar(&state, 2, 25_000);
+        assert_eq!(all_status.tone, owo_mux_core::TicketsStatusTone::Healthy);
+        assert!(all_status.label.contains("2 repos"));
         Ok(())
     }
 }
