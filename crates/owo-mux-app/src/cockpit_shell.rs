@@ -116,7 +116,6 @@ use crate::remote_artifact::{
     RemoteArtifactRequest, build_remote_artifact_fetch_command, fetch_remote_artifact,
     lookup_cached_remote_artifact, resolve_remote_artifact_request,
 };
-use crate::terminal_bridge::TerminalBridgeController;
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
     RemoteTmuxSessionBackend, upsert_discovered_pane,
@@ -3865,7 +3864,7 @@ impl CockpitShell {
                 .runtime
                 .set_session_agent_profile(session_id, Some(canonical_profile_id))
         {
-            eprintln!("owo-mux failed to record agent profile for dispatched {session_id}: {err}");
+            eprintln!("owo-mux failed to record agent profile for dispatched session: {err}");
         }
         if let Err(err) = self.runtime.link_session_to_ticket(
             session_id,
@@ -4411,9 +4410,7 @@ impl CockpitShell {
     /// Assigns a newly spawned Session into `folder_id` and expands that folder, logging any controller error (`RULE-027`).
     fn attach_spawned_session_to_folder(&mut self, session_id: SessionId, folder_id: &str) {
         if let Err(err) = self.runtime.set_session_folder(session_id, Some(folder_id)) {
-            eprintln!(
-                "owo-mux failed to assign spawned session {session_id} to folder {folder_id}: {err}"
-            );
+            eprintln!("owo-mux failed to assign spawned session to folder {folder_id}: {err}");
         } else if let Err(err) = self.runtime.set_folder_collapsed(folder_id, false) {
             eprintln!("owo-mux failed to expand folder {folder_id}: {err}");
         }
@@ -4509,7 +4506,7 @@ impl CockpitShell {
                 .runtime
                 .set_session_agent_profile(session_id, Some(canonical_profile_id))
             {
-                eprintln!("owo-mux failed to record agent profile for {session_id}: {err}");
+                eprintln!("owo-mux failed to record agent profile for spawned session: {err}");
             }
             if let Some(target_folder_id) = folder_id {
                 self.attach_spawned_session_to_folder(session_id, target_folder_id);
@@ -7917,8 +7914,9 @@ impl CockpitShell {
                     }
                     return;
                 }
-                let Some(hovered_item) =
-                    shell.artifact_hover_preview.activate_debounced_hover(generation)
+                let Some(hovered_item) = shell
+                    .artifact_hover_preview
+                    .activate_debounced_hover(generation)
                 else {
                     return;
                 };
@@ -7977,7 +7975,10 @@ impl CockpitShell {
             .artifact_preview_host
             .sync_preview_bounds(bounds, zoom_factor, window)
         {
-            if let Some(err) = self.artifact_preview_host.error_message().map(str::to_owned)
+            if let Some(err) = self
+                .artifact_preview_host
+                .error_message()
+                .map(str::to_owned)
                 && let Some(active) = self.artifact_hover_preview.active_preview().cloned()
             {
                 self.artifact_hover_preview
@@ -7995,7 +7996,9 @@ impl CockpitShell {
     ) -> Option<(RemoteArtifactRequest, Option<String>)> {
         match &item.target {
             DiscoveredArtifactTarget::RemotePull { host } => {
-                let explicit_title = item.is_explicit_artifact_block().then(|| item.title.clone());
+                let explicit_title = item
+                    .is_explicit_artifact_block()
+                    .then(|| item.title.clone());
                 let local_host_id = self.runtime.local_host_id();
                 let fallback_host = self
                     .runtime
@@ -8067,8 +8070,9 @@ impl CockpitShell {
         }
 
         let resolved_result = match &item.target {
-            DiscoveredArtifactTarget::Url(url) => ArtifactResolver::resolve_user_input(url)
-                .map_err(|err| err.to_string()),
+            DiscoveredArtifactTarget::Url(url) => {
+                ArtifactResolver::resolve_user_input(url).map_err(|err| err.to_string())
+            }
             DiscoveredArtifactTarget::FilePath(path) => {
                 let cwd = self
                     .runtime
@@ -8190,55 +8194,53 @@ impl CockpitShell {
             })
             .await;
 
-            let _ = this.update(cx, |shell, cx| {
-                match fetch_result {
-                    Ok(fetched) => {
-                        if shell.remote_artifact_cache.is_some() {
-                            shell
-                                .cached_remote_artifacts
-                                .insert(request_for_cache, fetched.clone());
-                        } else {
-                            cache.remove_fetch_dir(&fetched.fetch_dir);
-                            return;
-                        }
-                        if !shell.can_show_artifact_hover_preview() {
-                            return;
-                        }
-                        if !shell
-                            .artifact_hover_preview
-                            .complete_remote_fetch_ready(fetch_generation, &key)
-                        {
-                            return;
-                        }
-                        match shell
-                            .artifact_preview_host
-                            .open_artifact(fetched.resolved_artifact)
-                        {
-                            Ok(()) => {
-                                shell.artifact_preview_host.set_visible(true);
-                            }
-                            Err(err) => {
-                                shell.artifact_preview_host.close();
-                                shell.artifact_hover_preview.set_preview_error(
-                                    key,
-                                    title,
-                                    err.to_string(),
-                                );
-                            }
-                        }
-                        shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+            let _ = this.update(cx, |shell, cx| match fetch_result {
+                Ok(fetched) => {
+                    if shell.remote_artifact_cache.is_some() {
+                        shell
+                            .cached_remote_artifacts
+                            .insert(request_for_cache, fetched.clone());
+                    } else {
+                        cache.remove_fetch_dir(&fetched.fetch_dir);
+                        return;
                     }
-                    Err(err) => {
-                        if shell.can_show_artifact_hover_preview()
-                            && shell.artifact_hover_preview.complete_remote_fetch_error(
-                                fetch_generation,
-                                &key,
-                                err.to_string(),
-                            )
-                        {
-                            shell.artifact_preview_host.close();
-                            shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                    if !shell.can_show_artifact_hover_preview() {
+                        return;
+                    }
+                    if !shell
+                        .artifact_hover_preview
+                        .complete_remote_fetch_ready(fetch_generation, &key)
+                    {
+                        return;
+                    }
+                    match shell
+                        .artifact_preview_host
+                        .open_artifact(fetched.resolved_artifact)
+                    {
+                        Ok(()) => {
+                            shell.artifact_preview_host.set_visible(true);
                         }
+                        Err(err) => {
+                            shell.artifact_preview_host.close();
+                            shell.artifact_hover_preview.set_preview_error(
+                                key,
+                                title,
+                                err.to_string(),
+                            );
+                        }
+                    }
+                    shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                }
+                Err(err) => {
+                    if shell.can_show_artifact_hover_preview()
+                        && shell.artifact_hover_preview.complete_remote_fetch_error(
+                            fetch_generation,
+                            &key,
+                            err.to_string(),
+                        )
+                    {
+                        shell.artifact_preview_host.close();
+                        shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
                     }
                 }
             });
@@ -17756,7 +17758,9 @@ mod tests {
 
     #[test]
     fn artifact_hover_preview_occlusion_gate_blocks_modals_picker_blur_and_hidden_tab() {
-        assert!(should_allow_artifact_hover_preview(true, false, false, true));
+        assert!(should_allow_artifact_hover_preview(
+            true, false, false, true
+        ));
         assert!(!should_allow_artifact_hover_preview(
             false, false, false, true
         ));

@@ -873,7 +873,7 @@ where
     if let Some(agent_profile) = persisted.agent_profile.clone()
         && let Err(err) = runtime.set_session_agent_profile(session_id, Some(agent_profile))
     {
-        eprintln!("owo-mux ignoring invalid persisted agent profile for {session_id}: {err}");
+        eprintln!("owo-mux ignoring invalid persisted agent profile: {err}");
     }
 
     Ok(())
