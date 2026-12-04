@@ -302,7 +302,7 @@ pub(crate) fn render_addons_popover_overlay(
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(colors.text_primary))
-                                .child("OwO Add-ons · Zero-Network Cockpit"),
+                                .child("Context Plugins & OwO Add-ons"),
                         )
                         .child(
                             div()
