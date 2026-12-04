@@ -1746,10 +1746,11 @@ fn refuses_unsafe_modes_read_only_output_collapsed_chips_phase1_mismatch_and_pha
 
     for blocked_ctx in [
         ClickCursorContext {
-            mouse_tracking_enabled: true,
+            active_screen_is_alternate: true,
             ..safe_context()
         },
         ClickCursorContext {
+            mouse_tracking_enabled: true,
             active_screen_is_alternate: true,
             ..safe_context()
         },
@@ -1770,6 +1771,47 @@ fn refuses_unsafe_modes_read_only_output_collapsed_chips_phase1_mismatch_and_pha
             None
         );
     }
+
+    let mouse_only_ctx = ClickCursorContext {
+        mouse_tracking_enabled: true,
+        ..safe_context()
+    };
+    let mut osc_mouse_snap =
+        snapshot_from_lines(&["$ echo hello"], 24, TerminalCursor::new(12, 0, true));
+    for col in 0..2 {
+        if let Some(cell) = osc_mouse_snap.row_cells_mut(0).and_then(|r| r.get_mut(col)) {
+            cell.semantic_content = CellSemanticContent::Prompt;
+        }
+    }
+    for col in 2..12 {
+        if let Some(cell) = osc_mouse_snap.row_cells_mut(0).and_then(|r| r.get_mut(col)) {
+            cell.semantic_content = CellSemanticContent::Input;
+        }
+    }
+    assert_eq!(
+        plan_selection_delete(
+            SessionId::new(1),
+            &osc_mouse_snap,
+            &char_selection(0, 2, 0, 11),
+            mouse_only_ctx,
+            shell_at_prompt(),
+            100,
+        ),
+        None
+    );
+    let fallback_mouse_snap =
+        snapshot_from_lines(&["❯ hello world"], 24, TerminalCursor::new(13, 0, true));
+    assert_eq!(
+        plan_selection_delete(
+            SessionId::new(1),
+            &fallback_mouse_snap,
+            &char_selection(0, 2, 0, 12),
+            mouse_only_ctx,
+            PromptShellState::default(),
+            100,
+        ),
+        None
+    );
 
     assert_eq!(
         plan_selection_delete(
@@ -2428,6 +2470,281 @@ fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phas
     );
     assert_eq!(
         advance_selection_delete(&mut growth_job, &grown_snap, safe_context(), 130),
+        SelectionDeleteStep::Abort
+    );
+    Ok(())
+}
+
+#[test]
+fn clamps_prompt_box_borders_allows_tui_mouse_tracking_and_raises_ssh_headroom()
+-> Result<(), CoreError> {
+    assert_eq!(SELECTION_DELETE_TIMEOUT_MS, 2_500);
+    assert_eq!(MAX_SELECTION_DELETE_STEPS, 4096);
+
+    let rule = "─".repeat(44);
+    let agy_paired = snapshot_from_lines(
+        &[
+            "conversation output above",
+            rule.as_str(),
+            "> first wrapped prompt line",
+            "  second indented wrapped line",
+            "  third tail line",
+            rule.as_str(),
+            "  status footer below",
+        ],
+        44,
+        TerminalCursor::new(17, 4, true),
+    );
+
+    let Some(SelectionDeletePlan::ClosedLoop(mut border_job)) = plan_selection_delete(
+        SessionId::new(20),
+        &agy_paired,
+        &char_selection(1, 0, 5, 43),
+        safe_context(),
+        shell_running_cmd(),
+        100,
+    ) else {
+        return Err(CoreError::backend(
+            "test",
+            "expected border-clamped ClosedLoop plan for paired-rule agy prompt",
+        ));
+    };
+    assert_eq!(border_job.region_layer, PromptRegionLayer::TuiPromptBox);
+    assert_eq!(border_job.deadline_ms, 2_600);
+    assert_eq!(border_job.n_lower, 68);
+    assert_eq!(border_job.initial_bytes, vec![0x7F; 68]);
+
+    assert_eq!(
+        advance_selection_delete(&mut border_job, &agy_paired, safe_context(), 1_600),
+        SelectionDeleteStep::Waiting
+    );
+    let agy_cleared = snapshot_from_lines(
+        &[
+            "conversation output above",
+            rule.as_str(),
+            "> ",
+            rule.as_str(),
+            "  status footer below",
+        ],
+        44,
+        TerminalCursor::new(2, 2, true),
+    );
+    assert_eq!(
+        advance_selection_delete(&mut border_job, &agy_cleared, safe_context(), 2_599),
+        SelectionDeleteStep::Complete
+    );
+
+    let Some(SelectionDeletePlan::ClosedLoop(top_only_job)) = plan_selection_delete(
+        SessionId::new(21),
+        &agy_paired,
+        &char_selection(1, 5, 3, 15),
+        safe_context(),
+        shell_running_cmd(),
+        100,
+    ) else {
+        return Err(CoreError::backend(
+            "test",
+            "expected top-border-clamped ClosedLoop plan",
+        ));
+    };
+    assert_eq!(top_only_job.n_lower, 39);
+
+    let Some(SelectionDeletePlan::ClosedLoop(bottom_only_job)) = plan_selection_delete(
+        SessionId::new(22),
+        &agy_paired,
+        &char_selection(3, 2, 5, 10),
+        safe_context(),
+        shell_running_cmd(),
+        100,
+    ) else {
+        return Err(CoreError::backend(
+            "test",
+            "expected bottom-border-clamped ClosedLoop plan",
+        ));
+    };
+    assert_eq!(bottom_only_job.n_lower, 43);
+
+    for refused_sel in [
+        char_selection(1, 0, 1, 20),
+        char_selection(5, 0, 5, 20),
+        char_selection(0, 0, 4, 16),
+        char_selection(0, 0, 5, 43),
+        char_selection(2, 2, 6, 10),
+        char_selection(1, 0, 6, 10),
+    ] {
+        assert_eq!(
+            plan_selection_delete(
+                SessionId::new(23),
+                &agy_paired,
+                &refused_sel,
+                safe_context(),
+                shell_running_cmd(),
+                100,
+            ),
+            None
+        );
+    }
+
+    let single_row_paired = snapshot_from_lines(
+        &[rule.as_str(), "> hello world", rule.as_str()],
+        44,
+        TerminalCursor::new(13, 1, true),
+    );
+    assert_eq!(
+        plan_selection_delete(
+            SessionId::new(24),
+            &single_row_paired,
+            &char_selection(0, 0, 2, 43),
+            safe_context(),
+            shell_running_cmd(),
+            100,
+        ),
+        Some(SelectionDeletePlan::Immediate(vec![0x7F; 11]))
+    );
+
+    let unicode_box = snapshot_from_lines(
+        &[
+            "╭────────────────────────╮",
+            "│ > alpha line           │",
+            "│   beta line            │",
+            "╰────────────────────────╯",
+        ],
+        26,
+        TerminalCursor::new(13, 2, true),
+    );
+    let Some(SelectionDeletePlan::ClosedLoop(unicode_job)) = plan_selection_delete(
+        SessionId::new(25),
+        &unicode_box,
+        &char_selection(0, 0, 3, 25),
+        safe_context(),
+        shell_running_cmd(),
+        100,
+    ) else {
+        return Err(CoreError::backend(
+            "test",
+            "expected Unicode box border-clamped ClosedLoop plan",
+        ));
+    };
+    assert_eq!(unicode_job.n_lower, 19);
+
+    let unicode_box_with_sidebar = snapshot_from_lines(
+        &[
+            "      ╭────────────────────────╮",
+            "side  │ > alpha line           │",
+            "      │   beta line            │",
+            "      ╰────────────────────────╯",
+        ],
+        34,
+        TerminalCursor::new(19, 2, true),
+    );
+    assert_eq!(
+        plan_selection_delete(
+            SessionId::new(26),
+            &unicode_box_with_sidebar,
+            &char_selection(0, 6, 3, 31),
+            safe_context(),
+            shell_running_cmd(),
+            100,
+        ),
+        None
+    );
+
+    let mouse_normal_ctx = ClickCursorContext {
+        mouse_tracking_enabled: true,
+        active_screen_is_alternate: false,
+        viewport_is_active: true,
+        ..safe_context()
+    };
+    let Some(SelectionDeletePlan::ClosedLoop(mut mouse_tui_job)) = plan_selection_delete(
+        SessionId::new(27),
+        &agy_paired,
+        &char_selection(1, 0, 5, 43),
+        mouse_normal_ctx,
+        shell_running_cmd(),
+        100,
+    ) else {
+        return Err(CoreError::backend(
+            "test",
+            "expected normal-screen TuiPromptBox delete to succeed under mouse tracking",
+        ));
+    };
+    assert_eq!(mouse_tui_job.n_lower, 68);
+    assert_eq!(
+        advance_selection_delete(&mut mouse_tui_job, &agy_cleared, mouse_normal_ctx, 300),
+        SelectionDeleteStep::Complete
+    );
+
+    let alt_mouse_ctx = ClickCursorContext {
+        mouse_tracking_enabled: true,
+        active_screen_is_alternate: true,
+        viewport_is_active: true,
+        ..safe_context()
+    };
+    assert_eq!(
+        plan_selection_delete(
+            SessionId::new(28),
+            &agy_paired,
+            &char_selection(2, 2, 4, 16),
+            alt_mouse_ctx,
+            shell_running_cmd(),
+            100,
+        ),
+        None
+    );
+
+    let Some(SelectionDeletePlan::ClosedLoop(mut alt_abort_job)) = plan_selection_delete(
+        SessionId::new(29),
+        &agy_paired,
+        &char_selection(2, 2, 4, 16),
+        mouse_normal_ctx,
+        shell_running_cmd(),
+        100,
+    ) else {
+        return Err(CoreError::backend(
+            "test",
+            "expected ClosedLoop job before alternate-screen abort check",
+        ));
+    };
+    assert_eq!(
+        advance_selection_delete(&mut alt_abort_job, &agy_paired, alt_mouse_ctx, 200),
+        SelectionDeleteStep::Abort
+    );
+
+    let mut osc_multi = snapshot_from_lines(
+        &["$ first line", "  second line"],
+        24,
+        TerminalCursor::new(13, 1, true),
+    );
+    for col in 0..2 {
+        if let Some(cell) = osc_multi.row_cells_mut(0).and_then(|r| r.get_mut(col)) {
+            cell.semantic_content = CellSemanticContent::Prompt;
+        }
+    }
+    for col in 2..12 {
+        if let Some(cell) = osc_multi.row_cells_mut(0).and_then(|r| r.get_mut(col)) {
+            cell.semantic_content = CellSemanticContent::Input;
+        }
+    }
+    for col in 0..13 {
+        if let Some(cell) = osc_multi.row_cells_mut(1).and_then(|r| r.get_mut(col)) {
+            cell.semantic_content = CellSemanticContent::Input;
+        }
+    }
+    let Some(SelectionDeletePlan::ClosedLoop(mut osc_abort_job)) = plan_selection_delete(
+        SessionId::new(30),
+        &osc_multi,
+        &char_selection(0, 8, 1, 12),
+        safe_context(),
+        shell_at_prompt(),
+        100,
+    ) else {
+        return Err(CoreError::backend(
+            "test",
+            "expected OSC 133 ClosedLoop job",
+        ));
+    };
+    assert_eq!(
+        advance_selection_delete(&mut osc_abort_job, &osc_multi, mouse_normal_ctx, 150),
         SelectionDeleteStep::Abort
     );
     Ok(())
