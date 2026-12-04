@@ -12,6 +12,7 @@ mod control;
 mod controller;
 mod domain;
 mod error;
+mod ghostty_config;
 mod host_config;
 mod icon_packs;
 mod input;
@@ -32,6 +33,7 @@ mod system_metrics;
 mod telemetry;
 mod terminal;
 mod terminal_bridge;
+mod terminal_settings;
 mod theme;
 mod tickets;
 mod tmux_control;
@@ -162,6 +164,11 @@ pub use domain::{
     SessionTelemetry, Ticket, TicketId, TicketState,
 };
 pub use error::CoreError;
+pub use ghostty_config::{
+    DEFAULT_GHOSTTY_MACOS_RELATIVE_PATH, DEFAULT_GHOSTTY_XDG_RELATIVE_PATH, GhosttyConfigError,
+    GhosttyImportReport, MAX_GHOSTTY_CONFIG_BYTES, default_ghostty_config_paths,
+    load_ghostty_config_file, parse_ghostty_config,
+};
 pub use host_config::{
     DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_LOCAL_HOST_ID, DEFAULT_LOCAL_HOST_LABEL,
     DEFAULT_LOCAL_TMUX_SESSION, DEFAULT_LOCAL_TMUX_SOCKET, DEFAULT_SERVER_ALIVE_COUNT_MAX,
@@ -184,9 +191,9 @@ pub use input::{
     ClickCursorContext, ClickCursorTrigger, DropPathError, KeyModifiers, MAX_ALT_SCROLL_STEPS,
     MAX_CLICK_CURSOR_ARROW_STEPS, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
     TerminalMouseEvent, TerminalMouseFormat, TerminalMouseSurface, TerminalMouseTrackingMode,
-    encode_alt_scroll_bytes, encode_key_input, encode_mouse_event_pure, encode_paste_bytes,
-    encode_primary_screen_cmd_shortcut, format_dropped_paths, format_shell_path,
-    plan_click_to_cursor_bytes, shell_single_quote,
+    encode_alt_scroll_bytes, encode_key_input, encode_key_input_with_options,
+    encode_mouse_event_pure, encode_paste_bytes, encode_primary_screen_cmd_shortcut,
+    format_dropped_paths, format_shell_path, plan_click_to_cursor_bytes, shell_single_quote,
 };
 pub use json::{
     JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, encode_base64,
@@ -276,11 +283,10 @@ pub use settings::{
     terminal_line_height_for_font_size,
 };
 pub use state_detector::{
-    FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, FOCUS_REDRAW_SUPPRESSION_MS,
-    IDLE_PROMPT_ENTER_GRACE_MS, IDLE_PROMPT_SETTLE_MS, MAX_OSC8_HYPERLINK_BYTES,
-    OSC_7501_CAPABILITY_RESPONSE, OUTPUT_ACTIVITY_WINDOW_MS, OUTPUT_BURST_THRESHOLD_BYTES,
-    OscSignalScanner, POST_ENTER_GRACE_MS, SILENCE_DEBOUNCE_MS, SessionStateDetector,
-    ViewportActivity,
+    FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, FOCUS_REDRAW_SUPPRESSION_MS, IDLE_PROMPT_ENTER_GRACE_MS,
+    IDLE_PROMPT_SETTLE_MS, MAX_OSC8_HYPERLINK_BYTES, OSC_7501_CAPABILITY_RESPONSE,
+    OUTPUT_ACTIVITY_WINDOW_MS, OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS,
+    SILENCE_DEBOUNCE_MS, SessionStateDetector, ViewportActivity,
 };
 pub use system_metrics::{
     AGY_TRANSCRIPT_TAIL_BYTES, AGY_USAGE_POLL_COOLDOWN_SECS, AgentUsageMetrics, AgySessionContext,
@@ -341,6 +347,23 @@ pub use terminal_bridge::{
     encode_avatar_set_frame, encode_canonical_cobs, encode_foley_play_frame, encode_hello_frame,
     encode_rgb_set_frame, encode_update_frames, pack_wire_frame, select_terminal_serial_ports,
     take_next_sequence, truncate_subtitle_utf8, unpack_wire_frame, validate_hello_response_frame,
+};
+pub use terminal_settings::{
+    ANSI_PALETTE_LEN, DEFAULT_CURSOR_OPACITY_PERCENT, DEFAULT_MINIMUM_CONTRAST_TENTHS,
+    DEFAULT_MOUSE_SCROLL_MULTIPLIER, DEFAULT_SCROLLBACK_LIMIT_BYTES, DEFAULT_TERMINAL_FONT_FAMILY,
+    DEFAULT_TERMINAL_LINE_HEIGHT_PERCENT, DEFAULT_TERMINAL_PADDING_X_PX,
+    DEFAULT_TERMINAL_PADDING_Y_PX, MAX_CURSOR_OPACITY_PERCENT, MAX_MINIMUM_CONTRAST_TENTHS,
+    MAX_MOUSE_SCROLL_MULTIPLIER, MAX_SCROLLBACK_LIMIT_BYTES, MAX_TERMINAL_FONT_FAMILY_CHARS,
+    MAX_TERMINAL_FONT_FEATURES, MAX_TERMINAL_LINE_HEIGHT_PERCENT, MAX_TERMINAL_PADDING_PX,
+    MIN_CURSOR_OPACITY_PERCENT, MIN_MINIMUM_CONTRAST_TENTHS, MIN_MOUSE_SCROLL_MULTIPLIER,
+    MIN_TERMINAL_LINE_HEIGHT_PERCENT, MIN_TERMINAL_PADDING_PX, SettingsTab,
+    TerminalClipboardWritePolicy, TerminalCursorStyle, TerminalPalettePreset, TerminalPaletteSpec,
+    TerminalSettings, TerminalSettingsUpdate, TerminalVtConfig, clamp_cursor_opacity_percent,
+    clamp_line_height_percent, clamp_minimum_contrast_tenths, clamp_mouse_scroll_multiplier,
+    clamp_scrollback_limit_bytes, clamp_terminal_padding_px, is_rgb_light,
+    is_valid_opentype_feature_tag, parse_font_feature_spec, parse_terminal_settings_json_map,
+    parse_terminal_settings_update_json_map, sanitize_font_features,
+    terminal_palette_preset_to_json, terminal_settings_to_json_map, validate_font_family,
 };
 pub use theme::{
     ThemeColors, ThemeOverrides, ThemePreset, format_hex_rgb_color, parse_hex_rgb_color,

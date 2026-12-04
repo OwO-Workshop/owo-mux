@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use crate::icon_packs::IconPackId;
 use crate::json::{JsonValue, parse_json};
 use crate::session_persistence::{SidebarMode, write_text_file_atomic};
+use crate::terminal_settings::{
+    TerminalSettings, parse_terminal_settings_json_map, terminal_settings_to_json_map,
+};
 use crate::theme::{ThemePreset, format_hex_rgb_color, parse_hex_rgb_color};
 
 /// Relative path under `$HOME` for the persisted application settings file on macOS.
@@ -268,6 +271,8 @@ pub struct AppSettings {
     pub hide_uninstalled_addons: bool,
     /// Opt-in flag enabling the read-only `OwO Speak` `Transcripts` right-drawer tab (fail-closed `false` by default).
     pub speak_transcripts_tab: bool,
+    /// Ghostty-compatible terminal typography, color scheme, cursor, layout, and input preferences.
+    pub terminal: TerminalSettings,
 }
 
 impl Default for AppSettings {
@@ -287,6 +292,7 @@ impl Default for AppSettings {
             easter_egg_packs_unlocked: false,
             hide_uninstalled_addons: false,
             speak_transcripts_tab: false,
+            terminal: TerminalSettings::default(),
         }
     }
 }
@@ -368,11 +374,16 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
         "default_sidebar_mode".into(),
         JsonValue::String(settings.default_sidebar_mode.slug().to_string()),
     );
+    let synced_font_size_px = resolve_synced_terminal_font_size(
+        settings.terminal_font_size_px,
+        settings.terminal.font_size_px,
+    );
+    let mut synced_terminal = settings.terminal.sanitized();
+    synced_terminal.font_size_px = synced_font_size_px;
+
     root.insert(
         "terminal_font_size_px".into(),
-        JsonValue::Integer(i64::from(clamp_terminal_font_size_px(
-            settings.terminal_font_size_px,
-        ))),
+        JsonValue::Integer(i64::from(synced_font_size_px)),
     );
     root.insert(
         "dangerously_skip_permissions".into(),
@@ -406,9 +417,25 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
         "speak_transcripts_tab".into(),
         JsonValue::Bool(settings.speak_transcripts_tab),
     );
+    root.insert(
+        "terminal".into(),
+        JsonValue::Object(terminal_settings_to_json_map(&synced_terminal)),
+    );
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
     serialized
+}
+
+/// Resolves the canonical font size mirrored between legacy top-level `terminal_font_size_px`
+/// and nested `terminal.font_size_px` on save (`RULE-027`).
+const fn resolve_synced_terminal_font_size(top_level: u8, nested: u8) -> u8 {
+    let clamped_top = clamp_terminal_font_size_px(top_level);
+    let clamped_nested = clamp_terminal_font_size_px(nested);
+    if clamped_nested != DEFAULT_TERMINAL_FONT_SIZE_PX {
+        clamped_nested
+    } else {
+        clamped_top
+    }
 }
 
 /// Serializes `StatusBarSettings` into a JSON field map shared by `settings.json` and MCP/CLI snapshots (`RULE-027`).
@@ -725,23 +752,47 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         }
     };
 
-    let terminal_font_size_px = match root.get("terminal_font_size_px") {
-        None | Some(JsonValue::Null) => defaults.terminal_font_size_px,
+    let top_level_terminal_font_size_px = match root.get("terminal_font_size_px") {
+        None | Some(JsonValue::Null) => None,
         Some(JsonValue::Integer(raw)) => {
             let min = i64::from(MIN_TERMINAL_FONT_SIZE_PX);
             let max = i64::from(MAX_TERMINAL_FONT_SIZE_PX);
-            (*raw).clamp(min, max) as u8
+            Some((*raw).clamp(min, max) as u8)
         }
         Some(JsonValue::Float(raw)) if raw.is_finite() => {
             let min = f64::from(MIN_TERMINAL_FONT_SIZE_PX);
             let max = f64::from(MAX_TERMINAL_FONT_SIZE_PX);
-            raw.round().clamp(min, max) as u8
+            Some(raw.round().clamp(min, max) as u8)
         }
         Some(_) => {
             return Err(SettingsPersistenceError::Parse(
                 "`terminal_font_size_px` must be a number or null".into(),
             ));
         }
+    };
+
+    let (mut terminal, nested_has_font_size) = match root.get("terminal") {
+        None | Some(JsonValue::Null) => (TerminalSettings::default(), false),
+        Some(JsonValue::Object(map)) => {
+            let has_explicit_size = map
+                .get("font_size_px")
+                .is_some_and(|val| !matches!(val, JsonValue::Null));
+            (parse_terminal_settings_json_map(map)?, has_explicit_size)
+        }
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`terminal` must be a JSON object or null".into(),
+            ));
+        }
+    };
+
+    let terminal_font_size_px = if nested_has_font_size {
+        terminal.font_size_px
+    } else if let Some(legacy_size) = top_level_terminal_font_size_px {
+        terminal.font_size_px = legacy_size;
+        legacy_size
+    } else {
+        defaults.terminal_font_size_px
     };
 
     let dangerously_skip_permissions = match root.get("dangerously_skip_permissions") {
@@ -806,6 +857,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         easter_egg_packs_unlocked,
         hide_uninstalled_addons,
         speak_transcripts_tab,
+        terminal,
     })
 }
 

@@ -14,8 +14,8 @@ use crate::domain::{
 use crate::error::CoreError;
 use crate::input::{
     ClickCursorContext, ClickCursorTrigger, TerminalKeyInput, TerminalMouseEvent,
-    TerminalMouseSurface, encode_alt_scroll_bytes, encode_key_input, encode_paste_bytes,
-    encode_primary_screen_cmd_shortcut,
+    TerminalMouseSurface, encode_alt_scroll_bytes, encode_key_input_with_options,
+    encode_paste_bytes, encode_primary_screen_cmd_shortcut,
 };
 use crate::prompt_edit::{
     ClickCursorPlan, MultiRowDeleteJob, PendingCursorMove, PendingCursorResolution,
@@ -35,6 +35,7 @@ use crate::terminal::{
     MAX_OSC52_CLIPBOARD_BYTES, ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent,
     TerminalBackend, TerminalEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
+use crate::terminal_settings::{TerminalClipboardWritePolicy, TerminalVtConfig};
 use crate::tickets::decode_working_directory_path;
 
 /// Minimum interval between Layer 2 OS foreground process liveness polls (`tcgetpgrp`).
@@ -128,6 +129,8 @@ where
     pending_clipboard_write: Option<String>,
     deferred_errors: Vec<CoreError>,
     terminal_factory: TerminalFactory<T>,
+    terminal_vt_config: Option<TerminalVtConfig>,
+    option_as_alt: bool,
     viewport_size: TerminalSize,
     window_focused: bool,
     last_timestamp_ms: u64,
@@ -180,6 +183,8 @@ where
             pending_clipboard_write: None,
             deferred_errors: Vec::new(),
             terminal_factory,
+            terminal_vt_config: None,
+            option_as_alt: true,
             viewport_size,
             window_focused: true,
             last_timestamp_ms: 0,
@@ -213,6 +218,34 @@ where
     /// Returns the current terminal viewport dimensions shared by active Sessions.
     pub const fn viewport_size(&self) -> TerminalSize {
         self.viewport_size
+    }
+
+    /// Returns a read-only reference to the `TerminalBackend` backing `session_id`, if present.
+    pub fn terminal(&self, session_id: SessionId) -> Option<&T> {
+        self.terminals.get(&session_id)
+    }
+
+    /// Returns the active `TerminalVtConfig` fanned out to live and newly spawned terminals, if set.
+    pub fn terminal_vt_config(&self) -> Option<&TerminalVtConfig> {
+        self.terminal_vt_config.as_ref()
+    }
+
+    /// Applies `config` live to every active terminal and retains it for all future spawned or adopted Sessions.
+    pub fn apply_terminal_config(&mut self, config: TerminalVtConfig) {
+        for terminal in self.terminals.values_mut() {
+            terminal.apply_terminal_config(&config);
+        }
+        self.terminal_vt_config = Some(config);
+    }
+
+    /// Controls whether macOS Option (`alt`) sends Meta/ESC chords (`true`) or composed layout characters (`false`).
+    pub fn set_option_as_alt(&mut self, enabled: bool) {
+        self.option_as_alt = enabled;
+    }
+
+    /// Returns whether macOS Option (`alt`) is currently treated as Meta/Alt for key encoding.
+    pub const fn option_as_alt(&self) -> bool {
+        self.option_as_alt
     }
 
     /// Returns whether the active `Running` Session is currently inside post-Enter thinking grace or actively bursting.
@@ -289,7 +322,7 @@ where
             .controller
             .create_session(host_id, title, normalized_dir)?;
 
-        let terminal = match (self.terminal_factory)(self.viewport_size) {
+        let mut terminal = match (self.terminal_factory)(self.viewport_size) {
             Ok(terminal) => terminal,
             Err(err) => {
                 self.controller
@@ -297,6 +330,9 @@ where
                 return Err(err);
             }
         };
+        if let Some(config) = &self.terminal_vt_config {
+            terminal.apply_terminal_config(config);
+        }
 
         if let Some(prev_id) = previous_active {
             self.controller.focus_session(prev_id)?;
@@ -327,7 +363,7 @@ where
             self.controller
                 .create_session(host_id, title.clone(), normalized_dir.clone())?;
 
-        let terminal = match (self.terminal_factory)(self.viewport_size) {
+        let mut terminal = match (self.terminal_factory)(self.viewport_size) {
             Ok(terminal) => terminal,
             Err(err) => {
                 self.controller
@@ -335,6 +371,9 @@ where
                 return Err(err);
             }
         };
+        if let Some(config) = &self.terminal_vt_config {
+            terminal.apply_terminal_config(config);
+        }
 
         let spawn_result = self.session_backend.spawn_session(SessionSpawnConfig {
             session_id,
@@ -659,7 +698,7 @@ where
             ),
             None => (false, false),
         };
-        let Some(bytes) = encode_key_input(input, app_cursor)
+        let Some(bytes) = encode_key_input_with_options(input, app_cursor, self.option_as_alt)
             .or_else(|| encode_primary_screen_cmd_shortcut(input, active_screen_is_alternate))
         else {
             return Ok(0);
@@ -2576,9 +2615,13 @@ where
                     }
                 }
                 TerminalEvent::ClipboardWrite(text) => {
-                    // Only honor OSC 52 when this Session is active AND the window is focused so
-                    // background tabs or unfocused windows can never overwrite the system clipboard.
-                    if self.is_session_effectively_focused(session_id)
+                    // Only honor OSC 52 when policy allows it and this Session is active AND the
+                    // window is focused so background tabs or unfocused windows never overwrite clipboard.
+                    let clipboard_allowed = self.terminal_vt_config.as_ref().is_none_or(|cfg| {
+                        cfg.clipboard_write_policy == TerminalClipboardWritePolicy::Allow
+                    });
+                    if clipboard_allowed
+                        && self.is_session_effectively_focused(session_id)
                         && !text.is_empty()
                         && text.len() <= MAX_OSC52_CLIPBOARD_BYTES
                     {

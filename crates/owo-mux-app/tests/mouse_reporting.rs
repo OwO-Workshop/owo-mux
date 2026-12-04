@@ -28,13 +28,13 @@ fn mouse_event(
 }
 
 fn default_surface(size: TerminalSize) -> TerminalMouseSurface {
-    TerminalMouseSurface {
-        width_px: u32::from(size.cols()) * size.cell_width_px() + 20,
-        height_px: u32::from(size.rows()) * size.cell_height_px() + 20,
-        cell_width_px: size.cell_width_px(),
-        cell_height_px: size.cell_height_px(),
-        padding_px: 10,
-    }
+    TerminalMouseSurface::with_uniform_padding(
+        u32::from(size.cols()) * size.cell_width_px() + 20,
+        u32::from(size.rows()) * size.cell_height_px() + 20,
+        size.cell_width_px(),
+        size.cell_height_px(),
+        10,
+    )
 }
 
 #[test]
@@ -232,13 +232,7 @@ fn ghostty_terminal_backend_encodes_all_decset_mouse_modes_formats_and_matches_s
         b"\x1b[<0;25;32M"
     );
 
-    let tiny_surface = TerminalMouseSurface {
-        width_px: 4,
-        height_px: 4,
-        cell_width_px: 8,
-        cell_height_px: 16,
-        padding_px: 10,
-    };
+    let tiny_surface = TerminalMouseSurface::with_uniform_padding(4, 4, 8, 16, 10);
     let tiny_pixel_click = TerminalMouseEvent {
         surface_x_px: 2.0,
         surface_y_px: 2.0,

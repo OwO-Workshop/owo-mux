@@ -39,11 +39,7 @@ fn make_snapshot_from_rows(rows: Vec<(&str, bool)>, cols: usize) -> TerminalSnap
         cells,
         row_meta,
         graphemes: Vec::new(),
-        cursor: TerminalCursor {
-            col: 0,
-            row: 0,
-            visible: true,
-        },
+        cursor: TerminalCursor::new(0, 0, true),
         palette: TerminalPalette::default(),
     }
 }
@@ -77,15 +73,7 @@ fn encode_base64_for_test(bytes: &[u8]) -> String {
 
 #[test]
 fn hit_test_terminal_cell_maps_pixels_with_origin_padding_and_clamps_edges() {
-    let geometry = TerminalGridGeometry {
-        bounds_origin_x: 100.0,
-        bounds_origin_y: 50.0,
-        padding_px: 10.0,
-        cell_width_px: 8.0,
-        line_height_px: 19.0,
-        cols: 10,
-        rows: 4,
-    };
+    let geometry = TerminalGridGeometry::with_uniform_padding(100.0, 50.0, 10.0, 8.0, 19.0, 10, 4);
     assert_eq!(
         hit_test_terminal_cell(110.0, 60.0, geometry),
         Some(TerminalCellPoint { col: 0, row: 0 })
@@ -318,11 +306,7 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
         cells,
         row_meta: vec![TerminalRowMeta::default(); 3],
         graphemes: Vec::new(),
-        cursor: TerminalCursor {
-            col: 0,
-            row: 0,
-            visible: true,
-        },
+        cursor: TerminalCursor::new(0, 0, true),
         palette: TerminalPalette::default(),
     };
 
@@ -381,11 +365,7 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
             TerminalRowMeta::default(),
         ],
         graphemes: Vec::new(),
-        cursor: TerminalCursor {
-            col: 0,
-            row: 0,
-            visible: true,
-        },
+        cursor: TerminalCursor::new(0, 0, true),
         palette: TerminalPalette::default(),
     };
     let word_on_spacer_head = TerminalSelection::new(
@@ -659,11 +639,7 @@ fn smart_copy_extractors_extract_word_and_logical_line_across_soft_wraps_and_bou
         ],
         row_meta: vec![TerminalRowMeta::default()],
         graphemes: Vec::new(),
-        cursor: TerminalCursor {
-            col: 0,
-            row: 0,
-            visible: true,
-        },
+        cursor: TerminalCursor::new(0, 0, true),
         palette: TerminalPalette::default(),
     };
     assert_eq!(

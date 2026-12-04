@@ -256,6 +256,7 @@ fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissio
                             easter_egg_packs_unlocked: false,
                             hide_uninstalled_addons: false,
                             speak_transcripts_tab: false,
+                            terminal: owo_mux_core::TerminalSettings::default(),
                         };
                         let serialized = serialize_app_settings(&expected);
                         assert!(serialized.ends_with('\n'));
@@ -308,6 +309,7 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
             easter_egg_packs_unlocked: false,
             hide_uninstalled_addons: false,
             speak_transcripts_tab: false,
+            terminal: owo_mux_core::TerminalSettings::default(),
         }
     );
 
@@ -520,6 +522,10 @@ fn terminal_font_size_clamps_steps_scales_line_height_and_persists_cleanly() -> 
 
     let custom = AppSettings {
         terminal_font_size_px: 20,
+        terminal: owo_mux_core::TerminalSettings {
+            font_size_px: 20,
+            ..owo_mux_core::TerminalSettings::default()
+        },
         ..AppSettings::default()
     };
     let serialized = serialize_app_settings(&custom);

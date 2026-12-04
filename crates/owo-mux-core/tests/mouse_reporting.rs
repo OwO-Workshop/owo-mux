@@ -146,13 +146,7 @@ fn terminal_backend_default_mouse_and_screen_methods_stay_compatible_for_minimal
         KeyModifiers::default(),
         true,
     );
-    let surface = TerminalMouseSurface {
-        width_px: 640,
-        height_px: 384,
-        cell_width_px: 8,
-        cell_height_px: 16,
-        padding_px: 0,
-    };
+    let surface = TerminalMouseSurface::with_uniform_padding(640, 384, 8, 16, 0);
     assert!(mock.encode_mouse_event(&press, surface)?.is_empty());
     Ok(())
 }
@@ -466,11 +460,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
     let snapshot = make_snapshot_from_rows(
         vec![("$ echo hello", false), ("other line", false)],
         20,
-        TerminalCursor {
-            col: 12,
-            row: 0,
-            visible: true,
-        },
+        TerminalCursor::new(12, 0, true),
     );
     assert_eq!(
         plan_click_to_cursor_bytes(&snapshot, TerminalCellPoint { col: 2, row: 0 }, default_ctx),
@@ -488,11 +478,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
     let mid_cursor_snapshot = make_snapshot_from_rows(
         vec![("$ echo hello", false)],
         20,
-        TerminalCursor {
-            col: 5,
-            row: 0,
-            visible: true,
-        },
+        TerminalCursor::new(5, 0, true),
     );
     assert_eq!(
         plan_click_to_cursor_bytes(
@@ -528,11 +514,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
     let wrapped_snapshot = make_snapshot_from_rows(
         vec![("0123456789", true), ("abcd", false), ("next line", false)],
         10,
-        TerminalCursor {
-            col: 4,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(4, 1, true),
     );
     assert_eq!(
         plan_click_to_cursor_bytes(
@@ -554,11 +536,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
     let pending_wrap_snapshot = make_snapshot_from_rows(
         vec![("0123456789", false)],
         10,
-        TerminalCursor {
-            col: 9,
-            row: 0,
-            visible: true,
-        },
+        TerminalCursor::new(9, 0, true),
     );
     let pending_ctx = ClickCursorContext {
         cursor_pending_wrap: true,
@@ -598,11 +576,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
         ],
         row_meta: vec![TerminalRowMeta::default()],
         graphemes: Vec::new(),
-        cursor: TerminalCursor {
-            col: 7,
-            row: 0,
-            visible: true,
-        },
+        cursor: TerminalCursor::new(7, 0, true),
         palette: TerminalPalette::default(),
     };
     assert_eq!(
@@ -651,11 +625,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
             TerminalRowMeta::default(),
         ],
         graphemes: Vec::new(),
-        cursor: TerminalCursor {
-            col: 3,
-            row: 1,
-            visible: true,
-        },
+        cursor: TerminalCursor::new(3, 1, true),
         palette: TerminalPalette::default(),
     };
     assert_eq!(
@@ -694,11 +664,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
         ],
         row_meta: vec![TerminalRowMeta::default()],
         graphemes: Vec::new(),
-        cursor: TerminalCursor {
-            col: 4,
-            row: 0,
-            visible: true,
-        },
+        cursor: TerminalCursor::new(4, 0, true),
         palette: TerminalPalette::default(),
     };
     assert_eq!(
@@ -737,11 +703,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
         ],
         row_meta: vec![TerminalRowMeta::default()],
         graphemes: Vec::new(),
-        cursor: TerminalCursor {
-            col: 2,
-            row: 0,
-            visible: true,
-        },
+        cursor: TerminalCursor::new(2, 0, true),
         palette: TerminalPalette::default(),
     };
     assert_eq!(
@@ -768,15 +730,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
         .iter()
         .map(|(text, wrapped)| (text.as_str(), *wrapped))
         .collect();
-    let long_snapshot = make_snapshot_from_rows(
-        long_refs,
-        60,
-        TerminalCursor {
-            col: 33,
-            row: 8,
-            visible: true,
-        },
-    );
+    let long_snapshot = make_snapshot_from_rows(long_refs, 60, TerminalCursor::new(33, 8, true));
     assert_eq!(
         plan_click_to_cursor_bytes(
             &long_snapshot,
@@ -800,11 +754,7 @@ fn click_to_cursor_enforces_all_hard_safety_gates_and_never_emits_up_down() {
     let base_snapshot = make_snapshot_from_rows(
         vec![("prev line", false), ("$ echo hi", false)],
         16,
-        TerminalCursor {
-            col: 9,
-            row: 1,
-            visible: true,
-        },
+        TerminalCursor::new(9, 1, true),
     );
     let safe_ctx = ClickCursorContext {
         mouse_tracking_enabled: false,
@@ -959,13 +909,7 @@ fn sim_terminal_and_cockpit_runtime_route_mouse_wheel_alt_scroll_and_prompt_gate
     runtime.pump_events_at(30)?;
     assert!(runtime.active_mouse_tracking_enabled()?);
 
-    let surface = TerminalMouseSurface {
-        width_px: 160,
-        height_px: 64,
-        cell_width_px: 8,
-        cell_height_px: 16,
-        padding_px: 0,
-    };
+    let surface = TerminalMouseSurface::with_uniform_padding(160, 64, 8, 16, 0);
     let press = mouse_event(
         TerminalMouseAction::Press,
         Some(TerminalMouseButton::Left),

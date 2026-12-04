@@ -14,6 +14,7 @@ use crate::input::{TerminalMouseEvent, TerminalMouseSurface};
 use crate::selection::TerminalCellPoint;
 #[cfg(any(test, feature = "sim"))]
 use crate::state_detector::OscSignalScanner;
+use crate::terminal_settings::{TerminalCursorStyle, TerminalVtConfig};
 
 /// High-bit sentinel tag distinguishing a `TerminalSnapshot::graphemes` table index from an inline Unicode scalar (`<= 0x10FFFF`).
 const GRAPHEME_INDEX_TAG: u32 = 0x8000_0000;
@@ -67,6 +68,15 @@ pub struct TerminalRgb {
 }
 
 impl TerminalRgb {
+    /// Unpacks a 24-bit `0xRRGGBB` integer into a `TerminalRgb`.
+    pub const fn from_u32(rgb: u32) -> Self {
+        Self {
+            r: ((rgb >> 16) & 0xFF) as u8,
+            g: ((rgb >> 8) & 0xFF) as u8,
+            b: (rgb & 0xFF) as u8,
+        }
+    }
+
     /// Packs RGB channels into a `0xRRGGBB` integer for UI color helpers.
     pub const fn to_u32(self) -> u32 {
         ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
@@ -293,12 +303,47 @@ pub struct TerminalRowMeta {
     pub has_graphemes: bool,
 }
 
-/// Viewport-relative cursor position and visibility.
+/// Viewport-relative cursor position, visibility, visual style, blink state, and wide-cell hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalCursor {
     pub col: u16,
     pub row: u16,
     pub visible: bool,
+    pub style: TerminalCursorStyle,
+    pub blinking: bool,
+    pub at_wide_tail: bool,
+}
+
+impl Default for TerminalCursor {
+    fn default() -> Self {
+        Self {
+            col: 0,
+            row: 0,
+            visible: false,
+            style: TerminalCursorStyle::Block,
+            blinking: false,
+            at_wide_tail: false,
+        }
+    }
+}
+
+impl TerminalCursor {
+    /// Constructs a `Block` cursor at `(col, row)` with the given visibility and default flags.
+    pub const fn new(col: u16, row: u16, visible: bool) -> Self {
+        Self {
+            col,
+            row,
+            visible,
+            style: TerminalCursorStyle::Block,
+            blinking: false,
+            at_wide_tail: false,
+        }
+    }
+
+    /// Constructs a hidden cursor at `(0, 0)`.
+    pub const fn hidden() -> Self {
+        Self::new(0, 0, false)
+    }
 }
 
 /// Active default palette for a terminal viewport snapshot.
@@ -346,11 +391,7 @@ impl TerminalSnapshot {
             cells: vec![TerminalCell::blank(); cell_count],
             row_meta: vec![TerminalRowMeta::default(); usize::from(rows)],
             graphemes: Vec::new(),
-            cursor: TerminalCursor {
-                col: 0,
-                row: 0,
-                visible: false,
-            },
+            cursor: TerminalCursor::hidden(),
             palette: TerminalPalette::default(),
         }
     }
@@ -729,6 +770,9 @@ pub trait TerminalBackend {
         let _ = row;
         Ok(None)
     }
+
+    /// Applies live VT-level terminal configuration (palette, default colors, cursor style/blink, scrollback, clipboard policy).
+    fn apply_terminal_config(&mut self, _config: &TerminalVtConfig) {}
 }
 
 /// Minimal pure-Rust in-memory `TerminalBackend` sim shipped behind `test` / `feature = "sim"` (PROG-039, PROG-045).
@@ -764,6 +808,7 @@ pub struct SimTerminalBackend {
         bool,
         bool,
     )>,
+    applied_config: Option<TerminalVtConfig>,
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -796,7 +841,13 @@ impl SimTerminalBackend {
             current_semantic_content: CellSemanticContent::Output,
             current_style: TerminalCellStyle::default(),
             last_mouse_motion_report: None,
+            applied_config: None,
         }
+    }
+
+    /// Returns the most recent `TerminalVtConfig` applied to this simulated terminal backend, if any.
+    pub fn applied_terminal_config(&self) -> Option<&TerminalVtConfig> {
+        self.applied_config.as_ref()
     }
 
     /// Allocates a fresh `TerminalRowMeta` with a unique synthetic `row_id`.
@@ -1304,6 +1355,22 @@ impl TerminalBackend for SimTerminalBackend {
     }
 
     fn snapshot(&mut self) -> Result<TerminalSnapshot, CoreError> {
+        let (cursor_style, cursor_blinking, palette) = match &self.applied_config {
+            Some(cfg) => (
+                cfg.cursor_style,
+                cfg.cursor_blink.unwrap_or(false),
+                TerminalPalette {
+                    default_fg: TerminalRgb::from_u32(cfg.default_fg),
+                    default_bg: TerminalRgb::from_u32(cfg.default_bg),
+                    cursor: cfg.cursor_color.map(TerminalRgb::from_u32),
+                },
+            ),
+            None => (
+                TerminalCursorStyle::Block,
+                false,
+                TerminalPalette::default(),
+            ),
+        };
         Ok(TerminalSnapshot {
             cols: self.size.cols(),
             rows: self.size.rows(),
@@ -1314,8 +1381,11 @@ impl TerminalBackend for SimTerminalBackend {
                 col: self.cursor_col,
                 row: self.cursor_row,
                 visible: self.cursor_visible,
+                style: cursor_style,
+                blinking: cursor_blinking,
+                at_wide_tail: false,
             },
-            palette: TerminalPalette::default(),
+            palette,
         })
     }
 
@@ -1439,6 +1509,10 @@ impl TerminalBackend for SimTerminalBackend {
         let end = last_non_empty + 1;
         let start = end.saturating_sub(max_lines);
         Ok(combined[start..end].to_vec())
+    }
+
+    fn apply_terminal_config(&mut self, config: &TerminalVtConfig) {
+        self.applied_config = Some(config.clone());
     }
 }
 
