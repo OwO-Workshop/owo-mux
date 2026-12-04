@@ -20,6 +20,7 @@ mod panels;
 mod persistence_worker;
 pub mod remote_artifact;
 mod remote_tmux;
+pub mod settings_terminal_tab;
 pub mod settings_window;
 mod sidebar_rename;
 #[cfg(any(test, feature = "sim-harness"))]
