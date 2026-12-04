@@ -24,7 +24,7 @@ use owo_mux_core::{
     McpServer, NotificationSettingsUpdate, PopoverAction, RepoSlug, RightDrawerTab,
     ScreenshotWindow, SessionId, SessionStatus, SidebarMode, StatusBarSettingsUpdate,
     ThemeOverrides, ThemePreset, TicketId, TicketState, ToastActionRequest, ToastId, ToastKind,
-    UiHeartbeat, UiNavigationTarget, classify_peer_origin, current_epoch_ms,
+    UiHeartbeat, UiNavigationTarget, classify_peer_origin_with_tty, current_epoch_ms,
     decode_control_health_response, decode_control_socket_response, encode_control_ctl_request,
     encode_control_health_request, encode_control_socket_request, expand_tilde_path,
     handle_control_socket_line_with_health_and_origin, is_valid_agent_command, jsonrpc_error_line,
@@ -3279,20 +3279,22 @@ fn validate_flag_value(flag: &'static str, raw: &str) -> Result<PathBuf, CliErro
 /// Callback type executing validated `ControlCommand`s on behalf of `UnixControlListener`.
 type DispatchFn = Arc<dyn Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync>;
 /// Callback returning the snapshot of active OwO Mux PTY root process IDs for peer ancestry enforcement.
-pub type PtyPidProvider = Arc<dyn Fn() -> HashSet<u32> + Send + Sync>;
+///
+/// Returns `None` if an internal lock is poisoned so callers fail closed (`ControlPeerOrigin::Unverified`).
+pub type PtyPidProvider = Arc<dyn Fn() -> Option<HashSet<u32>> + Send + Sync>;
 /// macOS `<sys/un.h>` `SOL_LOCAL` socket option level for Unix domain peer credentials.
 #[cfg(target_os = "macos")]
 const SOL_LOCAL: c_int = 0;
 /// macOS `<sys/un.h>` `LOCAL_PEERPID` option retrieving the connecting peer's PID via `getsockopt(2)`.
 #[cfg(target_os = "macos")]
 const LOCAL_PEERPID: c_int = 2;
-/// macOS `<sys/proc_info.h>` `PROC_PIDT_SHORTBSDINFO` flavor returning `struct proc_bsdshortinfo`.
+/// macOS `<sys/proc_info.h>` `PROC_PIDTBSDINFO` flavor returning `struct proc_bsdinfo` (`pbi_ppid` + `e_tdev`).
 #[cfg(target_os = "macos")]
-const PROC_PIDT_SHORTBSDINFO: c_int = 13;
-/// Exact macOS ABI size of `struct proc_bsdshortinfo` (`<sys/proc_info.h>`).
+const PROC_PIDTBSDINFO: c_int = 3;
+/// Exact macOS ABI size of `struct proc_bsdinfo` (`<sys/proc_info.h>`).
 #[cfg(target_os = "macos")]
-const EXPECTED_PROC_BSDSHORTINFO_BYTES: usize = 64;
-/// macOS `<sys/param.h>` `MAXCOMLEN` (16 bytes) inside `struct proc_bsdshortinfo`.
+const EXPECTED_PROC_BSDINFO_BYTES: usize = 136;
+/// macOS `<sys/param.h>` `MAXCOMLEN` (16 bytes) inside `struct proc_bsdinfo`.
 #[cfg(target_os = "macos")]
 const MACOS_MAXCOMLEN: usize = 16;
 
@@ -3349,7 +3351,7 @@ impl UnixControlListener {
             socket_path,
             policy,
             heartbeat,
-            Arc::new(HashSet::new),
+            Arc::new(|| Some(HashSet::new())),
             dispatcher,
         )
     }
@@ -3735,7 +3737,7 @@ pub fn check_peer_euid_match(peer_uid: u32, self_uid: u32) -> Result<(), String>
 /// Safety invariants: `fd` is passed only to macOS `getpeereid(3)` which validates invalid descriptors
 /// and returns `-1` (`EBADF`/`ENOTSOCK`) fail-closed; `peer_uid` and `peer_gid` are aligned stack outputs.
 #[cfg(target_os = "macos")]
-pub fn verify_peer_euid_raw_fd(fd: c_int) -> Result<(), String> {
+fn verify_peer_euid_raw_fd(fd: c_int) -> Result<(), String> {
     unsafe extern "C" {
         fn getpeereid(fildes: c_int, euid: *mut u32, egid: *mut u32) -> c_int;
         fn geteuid() -> u32;
@@ -3756,34 +3758,43 @@ pub fn verify_peer_euid(stream: &UnixStream) -> Result<(), String> {
     verify_peer_euid_raw_fd(stream.as_raw_fd())
 }
 
-/// Non-macOS stub preserving compilation on auxiliary platforms while Apple Silicon macOS enforces `getpeereid`.
+/// Non-macOS stub failing closed on auxiliary platforms while Apple Silicon macOS enforces `getpeereid`.
 #[cfg(not(target_os = "macos"))]
 pub fn verify_peer_euid(_stream: &UnixStream) -> Result<(), String> {
-    Ok(())
+    Err("peer UID verification requires macOS getpeereid".into())
 }
 
-/// macOS `<sys/proc_info.h>` `struct proc_bsdshortinfo` returned by `proc_pidinfo(PROC_PIDT_SHORTBSDINFO)`.
+/// macOS `<sys/proc_info.h>` `struct proc_bsdinfo` returned by `proc_pidinfo(PROC_PIDTBSDINFO)`.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ProcBsdShortInfo {
-    pbsi_pid: u32,
-    pbsi_ppid: u32,
-    pbsi_pgid: u32,
-    pbsi_status: u32,
-    pbsi_comm: [u8; MACOS_MAXCOMLEN],
-    pbsi_flags: u32,
-    pbsi_uid: u32,
-    pbsi_gid: u32,
-    pbsi_ruid: u32,
-    pbsi_rgid: u32,
-    pbsi_svuid: u32,
-    pbsi_svgid: u32,
-    pbsi_rfu: u32,
+struct ProcBsdInfo {
+    pbi_flags: u32,
+    pbi_status: u32,
+    pbi_xstatus: u32,
+    pbi_pid: u32,
+    pbi_ppid: u32,
+    pbi_uid: u32,
+    pbi_gid: u32,
+    pbi_ruid: u32,
+    pbi_rgid: u32,
+    pbi_svuid: u32,
+    pbi_svgid: u32,
+    rfu_1: u32,
+    pbi_comm: [u8; MACOS_MAXCOMLEN],
+    pbi_name: [u8; 2 * MACOS_MAXCOMLEN],
+    pbi_nfiles: u32,
+    pbi_pgid: u32,
+    pbi_pjobc: u32,
+    e_tdev: u32,
+    e_tpgid: u32,
+    pbi_nice: i32,
+    pbi_start_tvsec: u64,
+    pbi_start_tvusec: u64,
 }
 
 #[cfg(target_os = "macos")]
-const _: () = assert!(std::mem::size_of::<ProcBsdShortInfo>() == EXPECTED_PROC_BSDSHORTINFO_BYTES);
+const _: () = assert!(std::mem::size_of::<ProcBsdInfo>() == EXPECTED_PROC_BSDINFO_BYTES);
 
 /// Queries the connecting Unix domain socket peer's PID via macOS `getsockopt(SOL_LOCAL, LOCAL_PEERPID)`.
 ///
@@ -3817,12 +3828,12 @@ fn query_peer_pid(stream: &UnixStream) -> Option<u32> {
     u32::try_from(peer_pid).ok()
 }
 
-/// Queries the parent PID of `pid` via macOS `proc_pidinfo(PROC_PIDT_SHORTBSDINFO)`.
+/// Queries `(ppid, Option<controlling_tty_dev>)` for `pid` via macOS `proc_pidinfo(PROC_PIDTBSDINFO)`.
 ///
-/// Safety invariants: `ProcBsdShortInfo` is a `#[repr(C)]` POD struct matching `<sys/proc_info.h>`
-/// whose compile-time size matches `EXPECTED_PROC_BSDSHORTINFO_BYTES` (64 bytes).
+/// Safety invariants: `ProcBsdInfo` is a `#[repr(C)]` POD struct matching `<sys/proc_info.h>`
+/// whose compile-time size equals `EXPECTED_PROC_BSDINFO_BYTES` (136 bytes).
 #[cfg(target_os = "macos")]
-fn query_parent_pid(pid: u32) -> Option<u32> {
+fn query_process_bsd_info(pid: u32) -> Option<(u32, Option<u32>)> {
     unsafe extern "C" {
         fn proc_pidinfo(
             pid: c_int,
@@ -3836,24 +3847,26 @@ fn query_parent_pid(pid: u32) -> Option<u32> {
     if pid_i32 <= 0 {
         return None;
     }
-    let mut info: ProcBsdShortInfo = unsafe { std::mem::zeroed() };
-    let buf_size = c_int::try_from(std::mem::size_of::<ProcBsdShortInfo>()).ok()?;
+    let mut info: ProcBsdInfo = unsafe { std::mem::zeroed() };
+    let buf_size = c_int::try_from(std::mem::size_of::<ProcBsdInfo>()).ok()?;
     let written = unsafe {
         proc_pidinfo(
             pid_i32,
-            PROC_PIDT_SHORTBSDINFO,
+            PROC_PIDTBSDINFO,
             0,
-            (&mut info as *mut ProcBsdShortInfo).cast::<c_void>(),
+            (&mut info as *mut ProcBsdInfo).cast::<c_void>(),
             buf_size,
         )
     };
     if written != buf_size {
         return None;
     }
-    Some(info.pbsi_ppid)
+    let tdev = (info.e_tdev != 0 && info.e_tdev != u32::MAX).then_some(info.e_tdev);
+    Some((info.pbi_ppid, tdev))
 }
 
-/// Classifies whether an accepted `UnixStream` originates from inside an active OwO Mux PTY.
+/// Classifies whether an accepted `UnixStream` originates from inside an active OwO Mux PTY,
+/// failing closed (`ControlPeerOrigin::Unverified`) on peer lookup or poisoned-lock errors.
 #[cfg(target_os = "macos")]
 fn classify_stream_peer_origin(
     stream: &UnixStream,
@@ -3862,17 +3875,28 @@ fn classify_stream_peer_origin(
     let Some(peer_pid) = query_peer_pid(stream) else {
         return ControlPeerOrigin::Unverified;
     };
-    let pty_roots = pty_pids();
-    classify_peer_origin(peer_pid, &pty_roots, query_parent_pid)
+    let Some(pty_roots) = pty_pids() else {
+        return ControlPeerOrigin::Unverified;
+    };
+    let Some((_, peer_tdev)) = query_process_bsd_info(peer_pid) else {
+        return ControlPeerOrigin::Unverified;
+    };
+    let pty_tdevs: HashSet<u32> = pty_roots
+        .iter()
+        .filter_map(|&root_pid| query_process_bsd_info(root_pid).and_then(|(_, tdev)| tdev))
+        .collect();
+    classify_peer_origin_with_tty(peer_pid, peer_tdev, &pty_roots, &pty_tdevs, |pid| {
+        query_process_bsd_info(pid).map(|(ppid, _)| ppid)
+    })
 }
 
-/// Non-macOS stub preserving compilation on auxiliary platforms while Apple Silicon macOS enforces `LOCAL_PEERPID`.
+/// Non-macOS stub failing closed (`ControlPeerOrigin::Unverified`) on auxiliary platforms while macOS enforces `LOCAL_PEERPID`.
 #[cfg(not(target_os = "macos"))]
 fn classify_stream_peer_origin(
     _stream: &UnixStream,
     _pty_pids: &PtyPidProvider,
 ) -> ControlPeerOrigin {
-    ControlPeerOrigin::External
+    ControlPeerOrigin::Unverified
 }
 
 /// Serves a single bounded `"health"` or `"ping"` request on the overflow pool while rejecting tool dispatches as busy.
@@ -4754,5 +4778,15 @@ fn drain_until_newline<R: BufRead>(reader: &mut R) -> Result<(), io::Error> {
         }
         let len = available.len();
         reader.consume(len);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::verify_peer_euid_raw_fd;
+
+    #[test]
+    fn verify_peer_euid_raw_fd_fails_closed_on_invalid_fd() {
+        assert!(verify_peer_euid_raw_fd(-1).is_err());
     }
 }

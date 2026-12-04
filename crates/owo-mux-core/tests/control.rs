@@ -14,13 +14,13 @@ use owo_mux_core::{
     McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, PanelSlot, PopoverAction,
     PowerEnvironment, PowerSource, RepoSlug, SessionId, SessionStatus, SimControlServer,
     StatusBarSettingsUpdate, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId,
-    TicketRecord, TicketState, TicketSyncPhase, UiHeartbeat, classify_peer_origin, decode_base64,
-    decode_control_health_response, decode_control_socket_response,
-    default_app_control_socket_path, encode_control_ctl_request, encode_control_health_request,
-    encode_control_socket_request, encode_key_input, evaluate_ui_heartbeat,
-    handle_control_socket_line_with_health, handle_control_socket_line_with_health_and_origin,
-    parse_json, parse_mcp_config, parse_terminal_key_name, tool_tier_by_name,
-    validate_unix_socket_path,
+    TicketRecord, TicketState, TicketSyncPhase, UiHeartbeat, classify_peer_origin,
+    classify_peer_origin_with_tty, decode_base64, decode_control_health_response,
+    decode_control_socket_response, default_app_control_socket_path, encode_control_ctl_request,
+    encode_control_health_request, encode_control_socket_request, encode_key_input,
+    evaluate_ui_heartbeat, handle_control_socket_line_with_health,
+    handle_control_socket_line_with_health_and_origin, parse_json, parse_mcp_config,
+    parse_terminal_key_name, tool_tier_by_name, validate_unix_socket_path,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -4993,6 +4993,25 @@ fn classify_peer_origin_detects_pty_descendants_external_callers_and_fails_close
         }
     });
     assert_eq!(deep_origin, ControlPeerOrigin::Unverified);
+
+    let pty_tdevs: HashSet<u32> = [0x1000_0005].into_iter().collect();
+    assert_eq!(
+        classify_peer_origin_with_tty(700, Some(0x1000_0005), &pty_roots, &pty_tdevs, |_| {
+            Some(1)
+        }),
+        ControlPeerOrigin::InsidePty {
+            peer_pid: 700,
+            pty_pid: 700,
+        }
+    );
+    assert_eq!(
+        classify_peer_origin_with_tty(700, Some(u32::MAX), &pty_roots, &pty_tdevs, |_| Some(1)),
+        ControlPeerOrigin::External
+    );
+    assert_eq!(
+        classify_peer_origin_with_tty(700, Some(0x1000_0099), &pty_roots, &pty_tdevs, |_| Some(1)),
+        ControlPeerOrigin::External
+    );
 }
 
 #[test]

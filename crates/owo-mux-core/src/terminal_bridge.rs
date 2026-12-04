@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use crate::domain::{Session, SessionId, SessionStatus};
 use crate::error::CoreError;
@@ -135,14 +135,9 @@ impl Default for TerminalBridgeConfig {
 }
 
 impl TerminalBridgeConfig {
-    /// Resolves the canonical config path via `OwoMuxConfig::default_path()` (`RULE-027`).
-    pub fn default_config_path() -> Option<PathBuf> {
-        OwoMuxConfig::default_path()
-    }
-
     /// Loads `[terminal_bridge]` from the unified OwO Mux config path with 1-release fallback to the legacy path.
     pub fn load_default() -> Result<Self, CoreError> {
-        let Some(primary) = Self::default_config_path() else {
+        let Some(primary) = OwoMuxConfig::default_path() else {
             return Ok(Self::default());
         };
         let legacy = OwoMuxConfig::legacy_default_path();

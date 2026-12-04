@@ -6070,6 +6070,37 @@ where
     ControlPeerOrigin::Unverified
 }
 
+/// Classifies `peer_pid` using both parent-PID ancestry and controlling-TTY device matching (`PROG-038`).
+///
+/// If `peer_tdev` matches any active OwO Mux PTY controlling TTY device in `pty_tdevs` (excluding
+/// `0` and `u32::MAX` `NODEV`), returns `ControlPeerOrigin::InsidePty` immediately — closing
+/// non-`setsid` double-fork reparenting to PID `1`. Otherwise delegates to `classify_peer_origin`.
+pub fn classify_peer_origin_with_tty<F>(
+    peer_pid: u32,
+    peer_tdev: Option<u32>,
+    pty_root_pids: &HashSet<u32>,
+    pty_tdevs: &HashSet<u32>,
+    parent_pid_lookup: F,
+) -> ControlPeerOrigin
+where
+    F: FnMut(u32) -> Option<u32>,
+{
+    if peer_pid == 0 {
+        return ControlPeerOrigin::Unverified;
+    }
+    if let Some(tdev) = peer_tdev
+        && tdev != 0
+        && tdev != u32::MAX
+        && pty_tdevs.contains(&tdev)
+    {
+        return ControlPeerOrigin::InsidePty {
+            peer_pid,
+            pty_pid: peer_pid,
+        };
+    }
+    classify_peer_origin(peer_pid, pty_root_pids, parent_pid_lookup)
+}
+
 /// Validates and authorizes a native `ctl/call` request arriving over the user-only `0o600` control socket.
 ///
 /// Restricts `ctl/call` to the explicit `owo-mux ctl` command allowlist, enforces `McpPolicy`
