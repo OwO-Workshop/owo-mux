@@ -40,94 +40,119 @@ enum SmokeShotId {
     BuddyPicker,
     AmbientPopover,
     ArtifactHoverPreview,
+    TerminalStyled,
+    SettingsTerminalTab,
+}
+
+/// Verification strategy executed on each captured screenshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmokeShotVerification {
+    /// Baseline full-window capture (`01-default-expanded.png`).
+    Baseline,
+    /// Delta invariant compared against `01-default-expanded` or `04-artifacts-tab` (`02`–`13`).
+    Delta(ShotDeltaKind),
+    /// Offscreen `SettingsWindow` capture on `SettingsTab::Terminal` (`14`).
+    SettingsWindow,
 }
 
 /// Static metadata defining one screenshot in the deterministic smoke verification sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SmokeShotSpec {
-    /// State transition identifier applied to `CockpitShell`.
+    /// State transition identifier applied to `CockpitShell` or secondary window.
     id: SmokeShotId,
     /// Stable shot name recorded in `manifest.json`.
     name: &'static str,
     /// Output PNG filename written under `--out-dir`.
     file: &'static str,
-    /// `None` for the baseline shot (`01`), or the delta invariant class checked against baseline.
-    delta_kind: Option<ShotDeltaKind>,
+    /// Automated pixel-invariant verification strategy executed on this shot.
+    verification: SmokeShotVerification,
 }
 
-/// Canonical 12-shot visual coverage plan spanning layout modes, drawers, modals, popovers, and desktop Artifact hover preview.
+/// Canonical 14-shot visual coverage plan spanning layout modes, drawers, modals, popovers, desktop Artifact hover preview, live terminal styling + Assembly Line ambient bar, and offscreen Settings Terminal tab.
 const SMOKE_SHOT_PLAN: &[SmokeShotSpec] = &[
     SmokeShotSpec {
         id: SmokeShotId::DefaultExpanded,
         name: "01-default-expanded",
         file: "01-default-expanded.png",
-        delta_kind: None,
+        verification: SmokeShotVerification::Baseline,
     },
     SmokeShotSpec {
         id: SmokeShotId::CondensedSidebar,
         name: "02-condensed-sidebar",
         file: "02-condensed-sidebar.png",
-        delta_kind: Some(ShotDeltaKind::CondensedSidebar),
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::CondensedSidebar),
     },
     SmokeShotSpec {
         id: SmokeShotId::RightDrawerSliver,
         name: "03-right-drawer-sliver",
         file: "03-right-drawer-sliver.png",
-        delta_kind: Some(ShotDeltaKind::RightDrawerSliver),
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::RightDrawerSliver),
     },
     SmokeShotSpec {
         id: SmokeShotId::ArtifactsTab,
         name: "04-artifacts-tab",
         file: "04-artifacts-tab.png",
-        delta_kind: Some(ShotDeltaKind::ArtifactsTab),
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::ArtifactsTab),
     },
     SmokeShotSpec {
         id: SmokeShotId::TicketsKanban,
         name: "05-tickets-kanban",
         file: "05-tickets-kanban.png",
-        delta_kind: Some(ShotDeltaKind::FullWindowModal),
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::FullWindowModal),
     },
     SmokeShotSpec {
         id: SmokeShotId::TicketDetail,
         name: "06-ticket-detail",
         file: "06-ticket-detail.png",
-        delta_kind: Some(ShotDeltaKind::FullWindowModal),
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::FullWindowModal),
     },
     SmokeShotSpec {
         id: SmokeShotId::SystemMonitor,
         name: "07-system-monitor",
         file: "07-system-monitor.png",
-        delta_kind: Some(ShotDeltaKind::FullWindowModal),
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::FullWindowModal),
     },
     SmokeShotSpec {
         id: SmokeShotId::CommandPalette,
         name: "08-command-palette",
         file: "08-command-palette.png",
-        delta_kind: Some(ShotDeltaKind::CommandPaletteModal),
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::CommandPaletteModal),
     },
     SmokeShotSpec {
         id: SmokeShotId::SessionTracker,
         name: "09-session-tracker",
         file: "09-session-tracker.png",
-        delta_kind: Some(ShotDeltaKind::FullWindowModal),
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::FullWindowModal),
     },
     SmokeShotSpec {
         id: SmokeShotId::BuddyPicker,
         name: "10-buddy-picker",
         file: "10-buddy-picker.png",
-        delta_kind: Some(ShotDeltaKind::BuddyPickerPopover),
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::BuddyPickerPopover),
     },
     SmokeShotSpec {
         id: SmokeShotId::AmbientPopover,
         name: "11-ambient-popover",
         file: "11-ambient-popover.png",
-        delta_kind: Some(ShotDeltaKind::AmbientStylePopover),
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::AmbientStylePopover),
     },
     SmokeShotSpec {
         id: SmokeShotId::ArtifactHoverPreview,
         name: "12-artifact-hover-preview",
         file: "12-artifact-hover-preview.png",
-        delta_kind: Some(ShotDeltaKind::ArtifactHoverPreview),
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::ArtifactHoverPreview),
+    },
+    SmokeShotSpec {
+        id: SmokeShotId::TerminalStyled,
+        name: "13-terminal-styled",
+        file: "13-terminal-styled.png",
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::TerminalStyling),
+    },
+    SmokeShotSpec {
+        id: SmokeShotId::SettingsTerminalTab,
+        name: "14-settings-terminal-tab",
+        file: "14-settings-terminal-tab.png",
+        verification: SmokeShotVerification::SettingsWindow,
     },
 ];
 
@@ -167,16 +192,20 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
     use owo_mux_app::macos_capture::{
         capture_ns_view_png, extract_ns_view_ptr, set_headless_activation_policy,
     };
+    use owo_mux_app::settings_window::{SETTINGS_WINDOW_HEIGHT_PX, SETTINGS_WINDOW_WIDTH_PX};
     use owo_mux_app::smoke_checks::{
         DecodedRgbaImage, SmokeLayoutRegions, SmokeManifest, SmokeShotReport, decode_rgba_png,
-        evaluate_baseline_shot_checks, evaluate_delta_shot_checks, infer_backing_scale,
-        write_file_atomically,
+        evaluate_baseline_shot_checks, evaluate_delta_shot_checks, evaluate_settings_window_checks,
+        infer_backing_scale, write_file_atomically,
     };
     use owo_mux_app::{
-        CockpitShell, OpenSettings, QuitApp, ResetLayout, SimArtifactPreviewState, SimFixture,
-        ToggleCommandPalette, ToggleSystemMonitor, ToggleTicketsKanban,
+        CockpitShell, OpenSettings, QuitApp, ResetLayout, SettingsWindow, SimArtifactPreviewState,
+        SimFixture, ToggleCommandPalette, ToggleSystemMonitor, ToggleTicketsKanban,
     };
-    use owo_mux_core::{PanelSlot, RightDrawerTab, SidebarMode, UiNavigationTarget};
+    use owo_mux_core::{
+        AmbientPreset, PanelSlot, RightDrawerTab, SettingsTab, SidebarMode, TerminalCursorStyle,
+        TerminalPalettePreset, TerminalSettingsUpdate, UiNavigationTarget,
+    };
 
     /// Thin root view wrapping `Result<Entity<CockpitShell>, String>` so startup errors propagate cleanly without panicking (`RULE-025`).
     struct SmokeWindowRoot {
@@ -337,6 +366,26 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                     .map_err(|err| format!("failed to activate artifact hover preview: {err}"))?;
                 Ok(())
             }
+            SmokeShotId::TerminalStyled => {
+                shell
+                    .sim_navigate_ui(UiNavigationTarget::RightTab(RightDrawerTab::Tickets), cx)
+                    .map_err(|err| format!("failed to restore tickets tab: {err}"))?;
+                let styled_update = TerminalSettingsUpdate {
+                    ansi_palette_preset: Some(TerminalPalettePreset::CatppuccinMocha),
+                    font_size_px: Some(15),
+                    font_ligatures: Some(true),
+                    cursor_style: Some(TerminalCursorStyle::Bar),
+                    padding_x_px: Some(20),
+                    padding_y_px: Some(16),
+                    ..Default::default()
+                };
+                shell
+                    .sim_apply_terminal_settings(styled_update, cx)
+                    .map_err(|err| format!("failed to apply styled terminal settings: {err}"))?;
+                shell.sim_set_ambient_preset(AmbientPreset::AssemblyLine, cx);
+                Ok(())
+            }
+            SmokeShotId::SettingsTerminalTab => Ok(()),
         }
     }
 
@@ -457,58 +506,169 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
 
                 for spec in SMOKE_SHOT_PLAN {
                     let shot_start = Instant::now();
-                    shell_entity
-                        .update(cx, |shell, cx| apply_shot_transition(shell, spec.id, cx))
-                        .map_err(|err| format!("{}: shell update failed: {err}", spec.name))??;
+                    let captured = if spec.verification == SmokeShotVerification::SettingsWindow {
+                        let settings_bounds = Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(
+                                px(SETTINGS_WINDOW_WIDTH_PX),
+                                px(SETTINGS_WINDOW_HEIGHT_PX),
+                            ),
+                        };
+                        let settings_window_id = Rc::new(Cell::new(None));
+                        let shell_for_settings = shell_entity.clone();
+                        let settings_handle = cx
+                            .update(|cx| {
+                                cx.open_window(
+                                    WindowOptions {
+                                        window_bounds: Some(WindowBounds::Windowed(
+                                            settings_bounds,
+                                        )),
+                                        show: false,
+                                        focus: false,
+                                        ..Default::default()
+                                    },
+                                    move |window, cx| {
+                                        cx.new(|cx| {
+                                            SettingsWindow::new_on_tab(
+                                                shell_for_settings,
+                                                settings_window_id,
+                                                SettingsTab::Terminal,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                    },
+                                )
+                            })
+                            .map_err(|err| {
+                                format!("{}: app context update failed: {err}", spec.name)
+                            })?
+                            .map_err(|err| {
+                                format!("{}: open settings window failed: {err}", spec.name)
+                            })?;
 
-                    if spec.id == SmokeShotId::ArtifactHoverPreview {
-                        let deadline =
-                            Instant::now() + Duration::from_millis(ARTIFACT_PREVIEW_WAIT_TIMEOUT_MS);
-                        loop {
-                            let preview_state = shell_entity
-                                .read_with(cx, |shell, _| shell.sim_artifact_preview_state())
+                        let capture_result = (|| {
+                            let warmup_view = settings_handle
+                                .update(cx, |_, window, cx| {
+                                    cx.notify();
+                                    window.refresh();
+                                    extract_ns_view_ptr(window)
+                                })
                                 .map_err(|err| {
-                                    format!("{}: read preview state failed: {err}", spec.name)
+                                    format!("{}: settings warmup refresh failed: {err}", spec.name)
+                                })?
+                                .map_err(|err| {
+                                    format!(
+                                        "{}: settings warmup extract_ns_view_ptr failed: {err}",
+                                        spec.name
+                                    )
                                 })?;
-                            match preview_state {
-                                SimArtifactPreviewState::Ready => break,
-                                SimArtifactPreviewState::Error(msg) => {
-                                    return Err(format!(
-                                        "{}: artifact hover preview failed: {msg}",
+                            let _ = capture_ns_view_png(warmup_view).map_err(|err| {
+                                format!("{}: settings warmup capture failed: {err}", spec.name)
+                            })?;
+                            let final_view = settings_handle
+                                .update(cx, |_, window, _| {
+                                    window.refresh();
+                                    extract_ns_view_ptr(window)
+                                })
+                                .map_err(|err| {
+                                    format!("{}: settings refresh failed: {err}", spec.name)
+                                })?
+                                .map_err(|err| {
+                                    format!(
+                                        "{}: settings extract_ns_view_ptr failed: {err}",
                                         spec.name
-                                    ));
-                                }
-                                SimArtifactPreviewState::Idle => {
-                                    return Err(format!(
-                                        "{}: artifact hover preview unexpectedly returned to Idle",
-                                        spec.name
-                                    ));
-                                }
-                                SimArtifactPreviewState::Loading => {
-                                    if Instant::now() >= deadline {
+                                    )
+                                })?;
+                            capture_ns_view_png(final_view).map_err(|err| {
+                                format!("{}: capture_ns_view_png failed: {err}", spec.name)
+                            })
+                        })();
+
+                        let _ = settings_handle.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                        capture_result?
+                    } else {
+                        shell_entity
+                            .update(cx, |shell, cx| apply_shot_transition(shell, spec.id, cx))
+                            .map_err(|err| format!("{}: shell update failed: {err}", spec.name))??;
+
+                        if spec.id == SmokeShotId::ArtifactHoverPreview {
+                            let deadline = Instant::now()
+                                + Duration::from_millis(ARTIFACT_PREVIEW_WAIT_TIMEOUT_MS);
+                            loop {
+                                let preview_state = shell_entity
+                                    .read_with(cx, |shell, _| shell.sim_artifact_preview_state())
+                                    .map_err(|err| {
+                                        format!("{}: read preview state failed: {err}", spec.name)
+                                    })?;
+                                match preview_state {
+                                    SimArtifactPreviewState::Ready => break,
+                                    SimArtifactPreviewState::Error(msg) => {
                                         return Err(format!(
-                                            "{}: timed out after {ARTIFACT_PREVIEW_WAIT_TIMEOUT_MS} ms waiting for offscreen WKWebView snapshot",
+                                            "{}: artifact hover preview failed: {msg}",
                                             spec.name
                                         ));
                                     }
-                                    cx.background_executor()
-                                        .timer(Duration::from_millis(ARTIFACT_PREVIEW_POLL_STEP_MS))
-                                        .await;
+                                    SimArtifactPreviewState::Idle => {
+                                        return Err(format!(
+                                            "{}: artifact hover preview unexpectedly returned to Idle",
+                                            spec.name
+                                        ));
+                                    }
+                                    SimArtifactPreviewState::Loading => {
+                                        if Instant::now() >= deadline {
+                                            return Err(format!(
+                                                "{}: timed out after {ARTIFACT_PREVIEW_WAIT_TIMEOUT_MS} ms waiting for offscreen WKWebView snapshot",
+                                                spec.name
+                                            ));
+                                        }
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(
+                                                ARTIFACT_PREVIEW_POLL_STEP_MS,
+                                            ))
+                                            .await;
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    let ns_view = window_handle
-                        .update(cx, |_, window, _| {
-                            window.refresh();
-                            extract_ns_view_ptr(window)
-                        })
-                        .map_err(|err| format!("{}: refresh update failed: {err}", spec.name))?
-                        .map_err(|err| format!("{}: extract_ns_view_ptr failed: {err}", spec.name))?;
+                        if spec.id == SmokeShotId::TerminalStyled {
+                            let settle_view = window_handle
+                                .update(cx, |_, window, _| {
+                                    window.refresh();
+                                    extract_ns_view_ptr(window)
+                                })
+                                .map_err(|err| {
+                                    format!("{}: styling settle refresh failed: {err}", spec.name)
+                                })?
+                                .map_err(|err| {
+                                    format!(
+                                        "{}: styling settle extract_ns_view_ptr failed: {err}",
+                                        spec.name
+                                    )
+                                })?;
+                            let _ = capture_ns_view_png(settle_view).map_err(|err| {
+                                format!("{}: styling settle capture failed: {err}", spec.name)
+                            })?;
+                        }
 
-                    let captured = capture_ns_view_png(ns_view)
-                        .map_err(|err| format!("{}: capture_ns_view_png failed: {err}", spec.name))?;
+                        let ns_view = window_handle
+                            .update(cx, |_, window, _| {
+                                window.refresh();
+                                extract_ns_view_ptr(window)
+                            })
+                            .map_err(|err| format!("{}: refresh update failed: {err}", spec.name))?
+                            .map_err(|err| {
+                                format!("{}: extract_ns_view_ptr failed: {err}", spec.name)
+                            })?;
+
+                        capture_ns_view_png(ns_view).map_err(|err| {
+                            format!("{}: capture_ns_view_png failed: {err}", spec.name)
+                        })?
+                    };
+
                     let decoded = decode_rgba_png(&captured.png_bytes)
                         .map_err(|err| format!("{}: decode_rgba_png failed: {err}", spec.name))?;
 
@@ -516,8 +676,8 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                     write_file_atomically(&out_path, &captured.png_bytes)
                         .map_err(|err| format!("{}: failed to write PNG: {err}", spec.name))?;
 
-                    let checks = match spec.delta_kind {
-                        None => {
+                    let checks = match spec.verification {
+                        SmokeShotVerification::Baseline => {
                             let scale = infer_backing_scale(
                                 logical_width,
                                 logical_height,
@@ -546,7 +706,7 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                             baseline_image = Some(decoded);
                             results
                         }
-                        Some(delta_kind) => {
+                        SmokeShotVerification::Delta(delta_kind) => {
                             let comparison_base = match delta_kind {
                                 ShotDeltaKind::ArtifactHoverPreview => {
                                     artifacts_tab_image.as_ref().ok_or_else(|| {
@@ -583,6 +743,23 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                                 artifacts_tab_image = Some(decoded);
                             }
                             results
+                        }
+                        SmokeShotVerification::SettingsWindow => {
+                            let scale = detected_scale.ok_or_else(|| {
+                                format!(
+                                    "{}: backing_scale missing before settings window check",
+                                    spec.name
+                                )
+                            })?;
+                            let settings_logical_w = SETTINGS_WINDOW_WIDTH_PX.round() as u32;
+                            let settings_logical_h = SETTINGS_WINDOW_HEIGHT_PX.round() as u32;
+                            evaluate_settings_window_checks(
+                                &decoded,
+                                settings_logical_w,
+                                settings_logical_h,
+                                scale,
+                            )
+                            .map_err(|err| format!("{}: {err}", spec.name))?
                         }
                     };
 
@@ -689,13 +866,15 @@ mod tests {
 
     use owo_mux_app::smoke_checks::{ShotDeltaKind, SmokeCliAction, parse_smoke_cli_args};
 
-    use super::{COMMAND_PALETTE_LIVE_QUERY, SMOKE_SHOT_PLAN, SmokeShotId};
+    use super::{
+        COMMAND_PALETTE_LIVE_QUERY, SMOKE_SHOT_PLAN, SmokeShotId, SmokeShotVerification,
+    };
 
     #[test]
-    fn smoke_shot_plan_covers_all_twelve_unique_ui_states_in_order() {
-        assert_eq!(SMOKE_SHOT_PLAN.len(), 12);
+    fn smoke_shot_plan_covers_all_fourteen_unique_ui_states_in_order() {
+        assert_eq!(SMOKE_SHOT_PLAN.len(), 14);
         assert_eq!(SMOKE_SHOT_PLAN[0].id, SmokeShotId::DefaultExpanded);
-        assert_eq!(SMOKE_SHOT_PLAN[0].delta_kind, None);
+        assert_eq!(SMOKE_SHOT_PLAN[0].verification, SmokeShotVerification::Baseline);
         assert_eq!(SMOKE_SHOT_PLAN[0].file, "01-default-expanded.png");
 
         let mut names = HashSet::new();
@@ -725,41 +904,50 @@ mod tests {
                 spec.file
             );
             if index > 0 {
-                assert!(
-                    spec.delta_kind.is_some(),
-                    "non-baseline shot {} must verify a delta invariant",
+                assert_ne!(
+                    spec.verification,
+                    SmokeShotVerification::Baseline,
+                    "non-baseline shot {} must verify a delta or settings window invariant",
                     spec.name
                 );
             }
         }
 
         assert_eq!(
-            SMOKE_SHOT_PLAN[1].delta_kind,
-            Some(ShotDeltaKind::CondensedSidebar)
+            SMOKE_SHOT_PLAN[1].verification,
+            SmokeShotVerification::Delta(ShotDeltaKind::CondensedSidebar)
         );
         assert_eq!(
-            SMOKE_SHOT_PLAN[2].delta_kind,
-            Some(ShotDeltaKind::RightDrawerSliver)
+            SMOKE_SHOT_PLAN[2].verification,
+            SmokeShotVerification::Delta(ShotDeltaKind::RightDrawerSliver)
         );
         assert_eq!(
-            SMOKE_SHOT_PLAN[3].delta_kind,
-            Some(ShotDeltaKind::ArtifactsTab)
+            SMOKE_SHOT_PLAN[3].verification,
+            SmokeShotVerification::Delta(ShotDeltaKind::ArtifactsTab)
         );
         assert_eq!(
-            SMOKE_SHOT_PLAN[7].delta_kind,
-            Some(ShotDeltaKind::CommandPaletteModal)
+            SMOKE_SHOT_PLAN[7].verification,
+            SmokeShotVerification::Delta(ShotDeltaKind::CommandPaletteModal)
         );
         assert_eq!(
-            SMOKE_SHOT_PLAN[9].delta_kind,
-            Some(ShotDeltaKind::BuddyPickerPopover)
+            SMOKE_SHOT_PLAN[9].verification,
+            SmokeShotVerification::Delta(ShotDeltaKind::BuddyPickerPopover)
         );
         assert_eq!(
-            SMOKE_SHOT_PLAN[10].delta_kind,
-            Some(ShotDeltaKind::AmbientStylePopover)
+            SMOKE_SHOT_PLAN[10].verification,
+            SmokeShotVerification::Delta(ShotDeltaKind::AmbientStylePopover)
         );
         assert_eq!(
-            SMOKE_SHOT_PLAN[11].delta_kind,
-            Some(ShotDeltaKind::ArtifactHoverPreview)
+            SMOKE_SHOT_PLAN[11].verification,
+            SmokeShotVerification::Delta(ShotDeltaKind::ArtifactHoverPreview)
+        );
+        assert_eq!(
+            SMOKE_SHOT_PLAN[12].verification,
+            SmokeShotVerification::Delta(ShotDeltaKind::TerminalStyling)
+        );
+        assert_eq!(
+            SMOKE_SHOT_PLAN[13].verification,
+            SmokeShotVerification::SettingsWindow
         );
         assert!(!COMMAND_PALETTE_LIVE_QUERY.trim().is_empty());
     }

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use owo_mux_app::settings_window::{SETTINGS_WINDOW_HEIGHT_PX, SETTINGS_WINDOW_WIDTH_PX};
 use owo_mux_app::smoke_checks::decode_rgba_png;
 use owo_mux_core::{CoreError, parse_json};
 
@@ -80,7 +81,8 @@ fn smoke_binary_validates_cli_args_and_prints_help() -> Result<(), CoreError> {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn smoke_binary_renders_all_twelve_screenshots_and_passes_all_invariants() -> Result<(), CoreError> {
+fn smoke_binary_renders_all_fourteen_screenshots_and_passes_all_invariants() -> Result<(), CoreError>
+{
     let bin = env!("CARGO_BIN_EXE_owo-mux-smoke");
     let out_dir = TempSmokeOutDir::create()?;
 
@@ -118,13 +120,20 @@ fn smoke_binary_renders_all_twelve_screenshots_and_passes_all_invariants() -> Re
     );
     assert_eq!(manifest.get("width").and_then(|v| v.as_u64()), Some(1440));
     assert_eq!(manifest.get("height").and_then(|v| v.as_u64()), Some(900));
+    let backing_scale = manifest
+        .get("backing_scale")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| CoreError::backend("smoke_e2e", "manifest missing backing_scale"))?;
 
     let shots = manifest
         .get("shots")
         .and_then(|v| v.as_array())
         .ok_or_else(|| CoreError::backend("smoke_e2e", "manifest missing shots array"))?;
-    assert_eq!(shots.len(), 12, "expected 12 shots in manifest");
+    assert_eq!(shots.len(), 14, "expected 14 shots in manifest");
 
+    let mut saw_terminal_styled = false;
+    let mut saw_settings_terminal_tab = false;
     for shot in shots {
         assert_eq!(
             shot.get("checks_passed").and_then(|v| v.as_bool()),
@@ -154,7 +163,27 @@ fn smoke_binary_renders_all_twelve_screenshots_and_passes_all_invariants() -> Re
             .and_then(|v| u32::try_from(v).ok());
         assert_eq!(Some(decoded.width), expected_w);
         assert_eq!(Some(decoded.height), expected_h);
+
+        if file == "13-terminal-styled.png" {
+            saw_terminal_styled = true;
+        }
+        if file == "14-settings-terminal-tab.png" {
+            saw_settings_terminal_tab = true;
+            assert_eq!(
+                decoded.width,
+                (SETTINGS_WINDOW_WIDTH_PX.round() as u32).saturating_mul(backing_scale)
+            );
+            assert_eq!(
+                decoded.height,
+                (SETTINGS_WINDOW_HEIGHT_PX.round() as u32).saturating_mul(backing_scale)
+            );
+        }
     }
+    assert!(saw_terminal_styled, "missing 13-terminal-styled.png");
+    assert!(
+        saw_settings_terminal_tab,
+        "missing 14-settings-terminal-tab.png"
+    );
 
     Ok(())
 }

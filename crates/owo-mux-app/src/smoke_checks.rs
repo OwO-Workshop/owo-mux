@@ -40,6 +40,10 @@ pub const MIN_AMBIENT_DISTINCT_COLORS: usize = 16;
 pub const MIN_ARTIFACT_PREVIEW_DISTINCT_COLORS: usize = 16;
 /// Minimum distinct 24-bit RGB colors required in each major panel crop (Sidebar, Terminal, Right Drawer) (`PROG-051`).
 pub const MIN_PANEL_DISTINCT_COLORS: usize = 8;
+/// Minimum distinct 24-bit RGB colors required across an offscreen `SettingsWindow` capture (`PROG-051`).
+pub const MIN_SETTINGS_WINDOW_DISTINCT_COLORS: usize = 24;
+/// Logical height in pixels of the top tab bar and pinned mini terminal preview band inside `SettingsWindow` (`PROG-051`).
+const SETTINGS_WINDOW_HEADER_BAND_HEIGHT_PX: u32 = 200;
 /// Per-channel delta threshold (`0..=255`) above which two pixels count as meaningfully changed (`PROG-051`).
 const PIXEL_DIFF_CHANNEL_THRESHOLD: u8 = 4;
 /// Minimum changed-pixel ratio required between distinct layout panels (`PROG-051`).
@@ -50,6 +54,8 @@ const MIN_LAYOUT_TRANSITION_DIFF_RATIO: f64 = 0.05;
 const MIN_TAB_SWITCH_DIFF_RATIO: f64 = 0.02;
 /// Minimum changed-pixel ratio required inside the bottom Artifact hover preview region vs `04-artifacts-tab` (`PROG-051`).
 const MIN_ARTIFACT_PREVIEW_DIFF_RATIO: f64 = 0.05;
+/// Minimum changed-pixel ratio required inside `regions.terminal` after applying a styled `TerminalSettingsUpdate` (`PROG-051`).
+const MIN_TERMINAL_STYLING_DIFF_RATIO: f64 = 0.05;
 /// Logical padding in pixels around the bottom Artifact hover preview viewport (`px_2` / `pb_2` = `8 px`) (`PROG-051`).
 const ARTIFACT_PREVIEW_CONTAINER_PADDING_PX: u32 = 8;
 /// Logical inset in pixels trimmed inside the Artifact hover preview card to exclude 1 px card borders (`PROG-051`).
@@ -1015,7 +1021,7 @@ pub fn evaluate_baseline_shot_checks(
     ])
 }
 
-/// Expected invariant comparison class for non-baseline smoke shots (`02`–`12`).
+/// Expected invariant comparison class for non-baseline cockpit smoke shots (`02`–`13`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShotDeltaKind {
     /// Condensed 60 px Sidebar rail (`02`).
@@ -1034,6 +1040,8 @@ pub enum ShotDeltaKind {
     AmbientStylePopover,
     /// Bottom-pinned full-desktop `1440×900` Artifact hover preview compared against `04-artifacts-tab` (`12`).
     ArtifactHoverPreview,
+    /// Live `TerminalSettingsUpdate` styling + `Assembly Line` Ambient preset compared against baseline (`13`).
+    TerminalStyling,
 }
 
 /// Evaluates dimension and delta invariants for a non-baseline smoke shot compared to `baseline`.
@@ -1135,8 +1143,129 @@ pub fn evaluate_delta_shot_checks(
             )?);
             return Ok(checks);
         }
+        ShotDeltaKind::TerminalStyling => {
+            checks.push(check_region_delta(
+                "terminal_styling_delta",
+                baseline,
+                candidate,
+                regions.terminal,
+                MIN_TERMINAL_STYLING_DIFF_RATIO,
+            )?);
+            checks.push(check_panel_non_blank(
+                "terminal_styled_not_blank",
+                candidate,
+                regions.terminal,
+            )?);
+            checks.push(check_ambient_bar_non_blank(
+                candidate,
+                regions.ambient_bar,
+            )?);
+            checks.push(check_region_delta(
+                "ambient_assembly_line_delta",
+                baseline,
+                candidate,
+                regions.ambient_bar,
+                MIN_PANEL_CONTRAST_DIFF_RATIO,
+            )?);
+            return Ok(checks);
+        }
     };
     checks.push(delta_check);
+    Ok(checks)
+}
+
+/// Evaluates exact scaled dimensions, color richness, and multi-region pixel contrast for an offscreen `SettingsWindow` capture (`14`).
+pub fn evaluate_settings_window_checks(
+    image: &DecodedRgbaImage,
+    logical_width: u32,
+    logical_height: u32,
+    backing_scale: u32,
+) -> Result<Vec<InvariantCheckResult>, CoreError> {
+    let expected_w = logical_width.saturating_mul(backing_scale);
+    let expected_h = logical_height.saturating_mul(backing_scale);
+    let dims_ok = image.width == expected_w && image.height == expected_h;
+
+    let mut checks = vec![InvariantCheckResult {
+        name: "dimensions".into(),
+        passed: dims_ok,
+        detail: format!(
+            "{}x{} (expected {expected_w}x{expected_h}, backing_scale={backing_scale})",
+            image.width, image.height
+        ),
+    }];
+
+    if !dims_ok {
+        checks.push(InvariantCheckResult {
+            name: "settings_checks_skipped_due_to_dimension_mismatch".into(),
+            passed: false,
+            detail: format!(
+                "captured settings window {}x{} did not match expected {expected_w}x{expected_h}",
+                image.width, image.height
+            ),
+        });
+        return Ok(checks);
+    }
+
+    let full_rect = PixelRect::from_logical_clamped(
+        0,
+        0,
+        logical_width,
+        logical_height,
+        backing_scale,
+        image.width,
+        image.height,
+    )?;
+    let full_stats = compute_region_stats(image, full_rect)?;
+    let rich_ok = full_stats.distinct_rgb_colors >= MIN_SETTINGS_WINDOW_DISTINCT_COLORS
+        && full_stats.luminance_variance > 0.0;
+    checks.push(InvariantCheckResult {
+        name: "settings_window_rich_color_variance".into(),
+        passed: rich_ok,
+        detail: format!(
+            "distinct_colors={} (min={MIN_SETTINGS_WINDOW_DISTINCT_COLORS}), luma_variance={:.2} (>0)",
+            full_stats.distinct_rgb_colors, full_stats.luminance_variance
+        ),
+    });
+
+    let header_h = SETTINGS_WINDOW_HEADER_BAND_HEIGHT_PX
+        .min(logical_height / 2)
+        .max(1);
+    let body_h = logical_height.saturating_sub(header_h).max(1);
+    let header_rect = PixelRect::from_logical_clamped(
+        0,
+        0,
+        logical_width,
+        header_h,
+        backing_scale,
+        image.width,
+        image.height,
+    )?;
+    let body_rect = PixelRect::from_logical_clamped(
+        0,
+        header_h,
+        logical_width,
+        body_h,
+        backing_scale,
+        image.width,
+        image.height,
+    )?;
+
+    checks.push(check_panel_non_blank(
+        "settings_header_and_preview_not_blank",
+        image,
+        header_rect,
+    )?);
+    checks.push(check_panel_non_blank(
+        "settings_controls_body_not_blank",
+        image,
+        body_rect,
+    )?);
+    checks.push(check_panels_distinct(
+        "settings_regions_distinct",
+        image,
+        header_rect,
+        body_rect,
+    )?);
     Ok(checks)
 }
 
@@ -1279,8 +1408,8 @@ mod tests {
         PixelRect, ShotDeltaKind, SmokeCliAction, SmokeCliConfig, SmokeLayoutRegions,
         SmokeManifest, SmokeShotReport, check_ambient_bar_non_blank, check_panel_non_blank,
         check_panels_distinct, decode_rgba_png, evaluate_baseline_shot_checks,
-        evaluate_delta_shot_checks, infer_backing_scale, parse_smoke_cli_args,
-        smoke_cli_usage_text, write_file_atomically,
+        evaluate_delta_shot_checks, evaluate_settings_window_checks, infer_backing_scale,
+        parse_smoke_cli_args, smoke_cli_usage_text, write_file_atomically,
     };
     use crate::macos_capture::encode_rgba_png;
 
@@ -1462,6 +1591,7 @@ mod tests {
             ShotDeltaKind::BuddyPickerPopover,
             ShotDeltaKind::AmbientStylePopover,
             ShotDeltaKind::ArtifactHoverPreview,
+            ShotDeltaKind::TerminalStyling,
         ] {
             let identical_checks = evaluate_delta_shot_checks(
                 &baseline, &baseline, 1440, 900, 1, &regions, kind,
@@ -1496,6 +1626,69 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "artifact_hover_preview_non_blank" && !c.passed),
             "solid blank preview region must fail artifact_hover_preview_non_blank: {blank_preview_checks:?}"
+        );
+
+        let blank_styling_checks = evaluate_delta_shot_checks(
+            &baseline,
+            &solid_candidate,
+            1440,
+            900,
+            1,
+            &regions,
+            ShotDeltaKind::TerminalStyling,
+        )?;
+        assert!(
+            blank_styling_checks
+                .iter()
+                .any(|c| c.name == "terminal_styled_not_blank" && !c.passed),
+            "solid blank terminal must fail terminal_styled_not_blank: {blank_styling_checks:?}"
+        );
+        assert!(
+            blank_styling_checks
+                .iter()
+                .any(|c| c.name == "ambient_bar_non_blank" && !c.passed),
+            "solid blank ambient bar must fail ambient_bar_non_blank: {blank_styling_checks:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_window_checks_fail_blank_or_wrong_dimensions_and_pass_multicolor()
+    -> Result<(), CoreError> {
+        let blank = solid_image(580, 600, [0x14, 0x18, 0x22, 0xFF]);
+        let blank_checks = evaluate_settings_window_checks(&blank, 580, 600, 1)?;
+        assert!(
+            blank_checks
+                .iter()
+                .any(|c| c.name == "settings_window_rich_color_variance" && !c.passed),
+            "solid blank settings window must fail rich color check: {blank_checks:?}"
+        );
+        assert!(
+            blank_checks
+                .iter()
+                .any(|c| c.name == "settings_regions_distinct" && !c.passed),
+            "solid blank settings window must fail multi-region contrast check: {blank_checks:?}"
+        );
+
+        let multicolor_1x = gradient_image(580, 600, 13);
+        let pass_1x = evaluate_settings_window_checks(&multicolor_1x, 580, 600, 1)?;
+        assert!(
+            pass_1x.iter().all(|c| c.passed),
+            "multicolor 580x600 @1x settings window must pass all checks: {pass_1x:?}"
+        );
+
+        let multicolor_2x = gradient_image(1160, 1200, 29);
+        let pass_2x = evaluate_settings_window_checks(&multicolor_2x, 580, 600, 2)?;
+        assert!(
+            pass_2x.iter().all(|c| c.passed),
+            "multicolor 1160x1200 @2x settings window must pass all checks: {pass_2x:?}"
+        );
+
+        let wrong_dims = gradient_image(400, 500, 19);
+        let dim_fail = evaluate_settings_window_checks(&wrong_dims, 580, 600, 1)?;
+        assert!(
+            dim_fail.iter().any(|c| c.name == "dimensions" && !c.passed),
+            "mismatched dimensions must fail dimensions check: {dim_fail:?}"
         );
         Ok(())
     }
