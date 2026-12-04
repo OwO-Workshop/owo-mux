@@ -859,6 +859,44 @@ fn runtime_reorder_session_updates_display_and_cycle_order() -> Result<(), CoreE
 }
 
 #[test]
+fn runtime_reorder_folder_updates_display_order_and_rejects_unknown_folder() -> Result<(), CoreError>
+{
+    let mut runtime = build_sim_runtime()?;
+    let f1 = runtime.create_folder("Backend")?;
+    let f2 = runtime.create_folder("Frontend")?;
+    let f3 = runtime.create_folder("Infra")?;
+
+    assert!(runtime.reorder_folder(&f3.id, 0)?);
+    assert!(!runtime.reorder_folder(&f3.id, 0)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .folders()
+            .iter()
+            .map(|folder| folder.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![f3.id.as_str(), f1.id.as_str(), f2.id.as_str()]
+    );
+
+    assert!(runtime.reorder_folder(&f3.id, 99)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .folders()
+            .iter()
+            .map(|folder| folder.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![f1.id.as_str(), f2.id.as_str(), f3.id.as_str()]
+    );
+
+    assert_eq!(
+        runtime.reorder_folder("folder-missing", 0),
+        Err(CoreError::UnknownFolder("folder-missing".into()))
+    );
+    Ok(())
+}
+
+#[test]
 fn compute_redraw_bounce_size_handles_standard_and_ultra_narrow_terminals_safely()
 -> Result<(), CoreError> {
     let standard = TerminalSize::new(100, 32, 8, 19)?;

@@ -97,7 +97,8 @@ use crate::panels::{
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CommandPaletteState,
     DEFAULT_NEW_FOLDER_NAME, MacOsBellPlayer, MonitorHostPill, RightDrawerProps,
     RightDrawerSliverProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
-    SessionTrackerState, SidebarContextMenuTarget, SidebarDropTarget, SidebarItemSpan,
+    SessionTrackerState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
+    SidebarItemSpan,
     SystemMonitorRenderProps, SystemMonitorState, TicketDetailModalState, TicketsPanelState,
     ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
     detect_completed_tickets, detect_installed_agents, drop_slot_to_target_index,
@@ -4393,6 +4394,42 @@ impl CockpitShell {
         }
     }
 
+    /// Handles left mouse-down on a Sidebar folder header or Condensed folder tile.
+    ///
+    /// Ignores presses while that folder is currently inline-renaming, arms threshold-gated
+    /// folder drag-reordering when multiple folders exist (deferring collapse/expand toggle to
+    /// sub-threshold mouse-up), or toggles collapse immediately when only one folder exists.
+    pub(crate) fn handle_sidebar_folder_mouse_down(
+        &mut self,
+        folder_id: &str,
+        press_y_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let is_renaming_this_folder = self.sidebar_rename.as_ref().is_some_and(|rename| {
+            matches!(
+                rename.target(),
+                SidebarRenameTarget::Folder(target_id) if target_id == folder_id
+            )
+        });
+        if is_renaming_this_folder {
+            return;
+        }
+        let folders = self.runtime.controller().folders();
+        let Some(source_index) = folders.iter().position(|folder| folder.id == folder_id) else {
+            return;
+        };
+        if folders.len() > 1
+            && let Some(drag) =
+                SessionDragReorderState::begin_folder(folder_id, source_index, press_y_px)
+        {
+            self.dismiss_transient_overlays();
+            self.sidebar_drag = Some(drag);
+            cx.notify();
+        } else {
+            self.toggle_folder_collapsed(folder_id, cx);
+        }
+    }
+
     /// Enters inline rename mode on `session_id`'s Sidebar row, auto-expanding a Condensed Sidebar first
     /// so the inline editor is visible and focusing the shell so all keystrokes stay out of the PTY.
     pub(crate) fn start_session_rename(
@@ -8421,7 +8458,7 @@ impl CockpitShell {
         }
     }
 
-    /// Updates an armed or active Sidebar Session drag from a capture or root pointer move,
+    /// Updates an armed or active Sidebar Session or Folder drag from a capture or root pointer move,
     /// returning `true` when a drag interaction consumed the event.
     fn handle_sidebar_drag_mouse_move(
         &mut self,
@@ -8437,26 +8474,41 @@ impl CockpitShell {
             return true;
         }
         let controller = self.runtime.controller();
-        let sessions = controller.sessions();
-        let session_count = sessions.len();
-        let can_drag = session_count > 1 || !controller.folders().is_empty();
-        let Some(current_source_index) = sessions
-            .iter()
-            .position(|session| session.id == drag.dragged_session_id)
-        else {
+        let resolved = match &drag.source {
+            SidebarDragSource::Session(session_id) => {
+                let sessions = controller.sessions();
+                let session_count = sessions.len();
+                let can_drag = session_count > 1 || !controller.folders().is_empty();
+                can_drag
+                    .then(|| {
+                        sessions
+                            .iter()
+                            .position(|session| session.id == *session_id)
+                            .map(|index| (index, session_count))
+                    })
+                    .flatten()
+            }
+            SidebarDragSource::Folder(folder_id) => {
+                let folders = controller.folders();
+                let folder_count = folders.len();
+                (folder_count > 1)
+                    .then(|| {
+                        folders
+                            .iter()
+                            .position(|folder| folder.id == *folder_id)
+                            .map(|index| (index, folder_count))
+                    })
+                    .flatten()
+            }
+        };
+        let Some((current_source_index, item_count)) = resolved else {
             self.sidebar_drag = None;
             cx.notify();
             return true;
         };
-        if !can_drag {
-            self.sidebar_drag = None;
-            cx.notify();
-            return true;
-        }
         drag.source_index = current_source_index;
         let spans = self.sidebar_item_spans.borrow();
-        let visual_changed =
-            drag.update_pointer(f32::from(event.position.y), &spans, session_count);
+        let visual_changed = drag.update_pointer(f32::from(event.position.y), &spans, item_count);
         drop(spans);
         self.sidebar_drag = Some(drag);
         if visual_changed {
@@ -8465,8 +8517,9 @@ impl CockpitShell {
         true
     }
 
-    /// Finalizes an armed or active Sidebar Session drag on left mouse-up, committing any reorder,
-    /// folder assignment, or new-folder grouping and persisting `sessions.json`; returns `true` when consumed.
+    /// Finalizes an armed or active Sidebar Session or Folder drag on left mouse-up, committing any reorder,
+    /// folder assignment, new-folder grouping, or sub-threshold folder collapse toggle and persisting `sessions.json`;
+    /// returns `true` when consumed.
     fn handle_sidebar_drag_mouse_up(
         &mut self,
         event: &MouseUpEvent,
@@ -8490,6 +8543,10 @@ impl CockpitShell {
                     return true;
                 }
             }
+            Ok(SidebarDragCommitOutcome::ToggleFolder(folder_id)) => {
+                self.toggle_folder_collapsed(&folder_id, cx);
+                return true;
+            }
             Ok(SidebarDragCommitOutcome::Moved) => {
                 self.last_error = None;
                 self.persist_sessions_now();
@@ -8503,7 +8560,7 @@ impl CockpitShell {
         true
     }
 
-    /// Routes root pointer movement to active right-drawer resize drags and Sidebar Session drags first, falling back to terminal text selection drags.
+    /// Routes root pointer movement to active right-drawer resize drags and Sidebar Session/Folder drags first, falling back to terminal text selection drags.
     fn handle_root_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -12105,11 +12162,10 @@ impl CockpitShell {
             .buddy_picker
             .filter(|picker| controller.session(picker.session_id).is_some())
             .map(|picker| picker.session_id);
-        let can_drag = controller.sessions().len() > 1 || !controller.folders().is_empty();
         let active_sidebar_drag = self
             .sidebar_drag
             .as_ref()
-            .filter(|drag| can_drag && controller.session(drag.dragged_session_id).is_some());
+            .filter(|drag| is_sidebar_drag_valid(controller, drag));
         render_sidebar_panel(
             controller,
             &mut self.buddies,
@@ -12434,11 +12490,10 @@ impl Render for CockpitShell {
             .absolute()
             .size_0()
         });
-        let can_drag = controller.sessions().len() > 1 || !controller.folders().is_empty();
         let active_sidebar_drag = self
             .sidebar_drag
             .as_ref()
-            .filter(|drag| can_drag && controller.session(drag.dragged_session_id).is_some());
+            .filter(|drag| is_sidebar_drag_valid(controller, drag));
         let sidebar_drag_capture = active_sidebar_drag.map(|drag| {
             let move_entity = cx.entity().clone();
             let up_entity = cx.entity().clone();
@@ -14437,7 +14492,7 @@ fn handle_buddy_picker_key(
     outcome
 }
 
-/// Cancels an armed or active Sidebar Session drag on unmodified `Escape`, returning `true` when consumed.
+/// Cancels an armed or active Sidebar Session or Folder drag on unmodified `Escape`, returning `true` when consumed.
 fn handle_sidebar_drag_escape_key(
     sidebar_drag: &mut Option<SessionDragReorderState>,
     key: &str,
@@ -14638,19 +14693,38 @@ fn estimate_sidebar_context_menu_height(entries: &[SidebarContextMenuEntry]) -> 
     estimate_terminal_context_menu_height(item_count, divider_count)
 }
 
+/// Returns `true` when `drag` still references a live, draggable Session or Folder in `controller` (`RULE-027`).
+fn is_sidebar_drag_valid(
+    controller: &CockpitController,
+    drag: &SessionDragReorderState,
+) -> bool {
+    match &drag.source {
+        SidebarDragSource::Session(session_id) => {
+            (controller.sessions().len() > 1 || !controller.folders().is_empty())
+                && controller.session(*session_id).is_some()
+        }
+        SidebarDragSource::Folder(folder_id) => {
+            controller.folders().len() > 1 && controller.folder(folder_id).is_some()
+        }
+    }
+}
+
 /// Outcome returned by `commit_sidebar_drag_drop` when finalizing a Left Sessions Sidebar drag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SidebarDragCommitOutcome {
-    /// Drag was sub-threshold, canceled, or landed on a no-op slot with unchanged folder membership.
+    /// Drag was sub-threshold (Session), canceled, or landed on a no-op slot with unchanged folder membership.
     NoOp,
-    /// Reordered a Session and/or moved it into or out of a folder.
+    /// Reordered a Session or Folder, and/or moved a Session into or out of a folder.
     Moved,
     /// Grouped two root Sessions into a newly created folder (`folder_id`) so the shell can open inline rename on it.
     CreatedFolder(String),
+    /// Folder press released below `SESSION_DRAG_THRESHOLD_PX`, so the shell should toggle `folder_id` collapsed/expanded.
+    ToggleFolder(String),
 }
 
-/// Completes a Sidebar Session drag on mouse-up: clears `sidebar_drag`, applies `InsertBefore`,
-/// `GroupWithSession`, or `IntoFolder`, and switches persistence tracking to manual order on change.
+/// Completes a Sidebar Session or Folder drag on mouse-up: clears `sidebar_drag`, applies `InsertBefore`,
+/// `GroupWithSession`, `IntoFolder`, `InsertFolderBefore`, or sub-threshold `ToggleFolder`, and switches
+/// Session persistence tracking to manual order on Session changes.
 fn commit_sidebar_drag_drop<S: SessionBackend, T: TerminalBackend>(
     sidebar_drag: &mut Option<SessionDragReorderState>,
     runtime: &mut CockpitRuntime<S, T>,
@@ -14660,72 +14734,109 @@ fn commit_sidebar_drag_drop<S: SessionBackend, T: TerminalBackend>(
     let Some(drag) = sidebar_drag.take() else {
         return Ok(SidebarDragCommitOutcome::NoOp);
     };
-    let Some(drop_target) = drag.active_drop_target().cloned() else {
-        return Ok(SidebarDragCommitOutcome::NoOp);
-    };
-    let sessions = runtime.controller().sessions();
-    let session_count = sessions.len();
-    let Some(current_source_index) = sessions
-        .iter()
-        .position(|session| session.id == drag.dragged_session_id)
-    else {
-        return Ok(SidebarDragCommitOutcome::NoOp);
-    };
 
-    match drop_target {
-        SidebarDropTarget::GroupWithSession(target_session_id) => {
-            if runtime.controller().session(target_session_id).is_none()
-                || target_session_id == drag.dragged_session_id
-            {
+    match drag.source.clone() {
+        SidebarDragSource::Folder(dragged_folder_id) => {
+            let folders = runtime.controller().folders();
+            let folder_count = folders.len();
+            let Some(current_source_index) = folders
+                .iter()
+                .position(|folder| folder.id == dragged_folder_id)
+            else {
                 return Ok(SidebarDragCommitOutcome::NoOp);
-            }
-            let folder = runtime.group_sessions_into_folder(
-                drag.dragged_session_id,
-                target_session_id,
-                DEFAULT_NEW_FOLDER_NAME,
-            )?;
-            *user_reordered_sessions = true;
-            live_saved_session_slots.clear();
-            Ok(SidebarDragCommitOutcome::CreatedFolder(folder.id))
-        }
-        SidebarDropTarget::IntoFolder(folder_id) => {
-            if runtime.controller().folder(&folder_id).is_none() {
-                return Ok(SidebarDragCommitOutcome::NoOp);
-            }
-            let folder_changed =
-                runtime.set_session_folder(drag.dragged_session_id, Some(&folder_id))?;
-            let expanded_changed = runtime.set_folder_collapsed(&folder_id, false)?;
-            if folder_changed || expanded_changed {
-                *user_reordered_sessions = true;
-                live_saved_session_slots.clear();
-                Ok(SidebarDragCommitOutcome::Moved)
-            } else {
-                Ok(SidebarDragCommitOutcome::NoOp)
-            }
-        }
-        SidebarDropTarget::InsertBefore {
-            session_slot_index,
-            target_folder_id,
-            ..
-        } => {
-            let valid_target_folder = target_folder_id
-                .as_deref()
-                .filter(|folder_id| runtime.controller().folder(folder_id).is_some());
-            let folder_changed =
-                runtime.set_session_folder(drag.dragged_session_id, valid_target_folder)?;
-            let order_changed = if let Some(target_index) =
-                drop_slot_to_target_index(current_source_index, session_slot_index, session_count)
-            {
-                runtime.reorder_session(drag.dragged_session_id, target_index)?
-            } else {
-                false
             };
-            if folder_changed || order_changed {
-                *user_reordered_sessions = true;
-                live_saved_session_slots.clear();
+            if !drag.is_dragging {
+                return Ok(SidebarDragCommitOutcome::ToggleFolder(dragged_folder_id));
+            }
+            let Some(SidebarDropTarget::InsertFolderBefore {
+                folder_slot_index, ..
+            }) = drag.active_drop_target()
+            else {
+                return Ok(SidebarDragCommitOutcome::NoOp);
+            };
+            let Some(target_index) =
+                drop_slot_to_target_index(current_source_index, *folder_slot_index, folder_count)
+            else {
+                return Ok(SidebarDragCommitOutcome::NoOp);
+            };
+            if runtime.reorder_folder(&dragged_folder_id, target_index)? {
                 Ok(SidebarDragCommitOutcome::Moved)
             } else {
                 Ok(SidebarDragCommitOutcome::NoOp)
+            }
+        }
+        SidebarDragSource::Session(dragged_session_id) => {
+            let Some(drop_target) = drag.active_drop_target().cloned() else {
+                return Ok(SidebarDragCommitOutcome::NoOp);
+            };
+            let sessions = runtime.controller().sessions();
+            let session_count = sessions.len();
+            let Some(current_source_index) = sessions
+                .iter()
+                .position(|session| session.id == dragged_session_id)
+            else {
+                return Ok(SidebarDragCommitOutcome::NoOp);
+            };
+
+            match drop_target {
+                SidebarDropTarget::GroupWithSession(target_session_id) => {
+                    if runtime.controller().session(target_session_id).is_none()
+                        || target_session_id == dragged_session_id
+                    {
+                        return Ok(SidebarDragCommitOutcome::NoOp);
+                    }
+                    let folder = runtime.group_sessions_into_folder(
+                        dragged_session_id,
+                        target_session_id,
+                        DEFAULT_NEW_FOLDER_NAME,
+                    )?;
+                    *user_reordered_sessions = true;
+                    live_saved_session_slots.clear();
+                    Ok(SidebarDragCommitOutcome::CreatedFolder(folder.id))
+                }
+                SidebarDropTarget::IntoFolder(folder_id) => {
+                    if runtime.controller().folder(&folder_id).is_none() {
+                        return Ok(SidebarDragCommitOutcome::NoOp);
+                    }
+                    let folder_changed =
+                        runtime.set_session_folder(dragged_session_id, Some(&folder_id))?;
+                    let expanded_changed = runtime.set_folder_collapsed(&folder_id, false)?;
+                    if folder_changed || expanded_changed {
+                        *user_reordered_sessions = true;
+                        live_saved_session_slots.clear();
+                        Ok(SidebarDragCommitOutcome::Moved)
+                    } else {
+                        Ok(SidebarDragCommitOutcome::NoOp)
+                    }
+                }
+                SidebarDropTarget::InsertBefore {
+                    session_slot_index,
+                    target_folder_id,
+                    ..
+                } => {
+                    let valid_target_folder = target_folder_id
+                        .as_deref()
+                        .filter(|folder_id| runtime.controller().folder(folder_id).is_some());
+                    let folder_changed =
+                        runtime.set_session_folder(dragged_session_id, valid_target_folder)?;
+                    let order_changed = if let Some(target_index) = drop_slot_to_target_index(
+                        current_source_index,
+                        session_slot_index,
+                        session_count,
+                    ) {
+                        runtime.reorder_session(dragged_session_id, target_index)?
+                    } else {
+                        false
+                    };
+                    if folder_changed || order_changed {
+                        *user_reordered_sessions = true;
+                        live_saved_session_slots.clear();
+                        Ok(SidebarDragCommitOutcome::Moved)
+                    } else {
+                        Ok(SidebarDragCommitOutcome::NoOp)
+                    }
+                }
+                SidebarDropTarget::InsertFolderBefore { .. } => Ok(SidebarDragCommitOutcome::NoOp),
             }
         }
     }
@@ -17352,6 +17463,140 @@ mod tests {
             runtime.controller().session(s2).and_then(|s| s.folder_id.as_deref()),
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn commit_sidebar_drag_drop_reorders_folders_toggles_sub_threshold_and_suppresses_noops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut runtime = build_sim_runtime()?;
+        let s1 = runtime.spawn_local_session("One".into(), None)?;
+        let f1 = runtime.create_folder("Alpha")?;
+        let f2 = runtime.create_folder("Beta")?;
+        let f3 = runtime.create_folder("Gamma")?;
+        runtime.set_session_folder(s1, Some(&f1.id))?;
+
+        let spans = vec![
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::FolderHeader {
+                    folder_id: f1.id.clone(),
+                },
+                top_y_px: 40.0,
+                bottom_y_px: 70.0,
+            },
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::SessionRow {
+                    session_id: s1,
+                    session_index: 0,
+                    folder_id: Some(f1.id.clone()),
+                },
+                top_y_px: 74.0,
+                bottom_y_px: 114.0,
+            },
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::FolderHeader {
+                    folder_id: f2.id.clone(),
+                },
+                top_y_px: 118.0,
+                bottom_y_px: 148.0,
+            },
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::FolderHeader {
+                    folder_id: f3.id.clone(),
+                },
+                top_y_px: 152.0,
+                bottom_y_px: 182.0,
+            },
+        ];
+
+        let mut live_saved_slots = HashMap::from([(s1, 0usize)]);
+        let mut user_reordered = false;
+
+        let mut sub_threshold_drag = SessionDragReorderState::begin_folder(f1.id.clone(), 0, 55.0);
+        if let Some(drag) = sub_threshold_drag.as_mut() {
+            assert!(!drag.update_pointer(59.0, &spans, 3));
+        }
+        assert_eq!(
+            commit_sidebar_drag_drop(
+                &mut sub_threshold_drag,
+                &mut runtime,
+                &mut live_saved_slots,
+                &mut user_reordered,
+            )?,
+            SidebarDragCommitOutcome::ToggleFolder(f1.id.clone())
+        );
+        assert!(sub_threshold_drag.is_none());
+        assert_eq!(live_saved_slots.len(), 1);
+
+        let mut adjacent_noop_drag = SessionDragReorderState::begin_folder(f1.id.clone(), 0, 55.0);
+        if let Some(drag) = adjacent_noop_drag.as_mut() {
+            assert!(drag.update_pointer(62.0, &spans, 3));
+            assert_eq!(drag.active_drop_target(), None);
+        }
+        assert_eq!(
+            commit_sidebar_drag_drop(
+                &mut adjacent_noop_drag,
+                &mut runtime,
+                &mut live_saved_slots,
+                &mut user_reordered,
+            )?,
+            SidebarDragCommitOutcome::NoOp
+        );
+        assert!(adjacent_noop_drag.is_none());
+
+        let mut move_up_drag = SessionDragReorderState::begin_folder(f3.id.clone(), 2, 167.0);
+        if let Some(drag) = move_up_drag.as_mut() {
+            assert!(drag.update_pointer(45.0, &spans, 3));
+            assert_eq!(
+                drag.active_drop_target(),
+                Some(&SidebarDropTarget::InsertFolderBefore {
+                    display_slot: 0,
+                    folder_slot_index: 0,
+                })
+            );
+        }
+        assert_eq!(
+            commit_sidebar_drag_drop(
+                &mut move_up_drag,
+                &mut runtime,
+                &mut live_saved_slots,
+                &mut user_reordered,
+            )?,
+            SidebarDragCommitOutcome::Moved
+        );
+        assert_eq!(
+            runtime
+                .controller()
+                .folders()
+                .iter()
+                .map(|folder| folder.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![f3.id.as_str(), f1.id.as_str(), f2.id.as_str()]
+        );
+        assert_eq!(live_saved_slots.len(), 1);
+
+        let mut missing_folder_drag =
+            SessionDragReorderState::begin_folder("folder-999", 0, 55.0);
+        if let Some(drag) = missing_folder_drag.as_mut() {
+            assert!(drag.update_pointer(175.0, &spans, 3));
+        }
+        assert_eq!(
+            commit_sidebar_drag_drop(
+                &mut missing_folder_drag,
+                &mut runtime,
+                &mut live_saved_slots,
+                &mut user_reordered,
+            )?,
+            SidebarDragCommitOutcome::NoOp
+        );
+
+        let mut escape_drag = SessionDragReorderState::begin_folder(f2.id.clone(), 2, 167.0);
+        assert!(handle_sidebar_drag_escape_key(
+            &mut escape_drag,
+            "escape",
+            key_modifiers(false, false, false, false),
+        ));
+        assert!(escape_drag.is_none());
         Ok(())
     }
 

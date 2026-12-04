@@ -476,6 +476,15 @@ where
         self.controller.delete_folder(folder_id)
     }
 
+    /// Moves `folder_id` to `target_index` (clamped to the last valid folder slot) in Sidebar display order.
+    pub fn reorder_folder(
+        &mut self,
+        folder_id: &str,
+        target_index: usize,
+    ) -> Result<bool, CoreError> {
+        self.controller.reorder_folder(folder_id, target_index)
+    }
+
     /// Focuses the given Session and emits DECSET 1004 focus transitions where enabled.
     pub fn focus_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
         self.controller.focus_session(session_id)?;

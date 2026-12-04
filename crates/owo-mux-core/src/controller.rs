@@ -359,6 +359,28 @@ impl CockpitController {
         Ok(ungrouped_count)
     }
 
+    /// Moves `folder_id` to `target_index` (clamped to the last valid folder slot) in Sidebar display order.
+    ///
+    /// Returns `Ok(true)` when the display order changed, `Ok(false)` on a no-op, or `Err(CoreError::UnknownFolder)` if `folder_id` is absent.
+    pub fn reorder_folder(
+        &mut self,
+        folder_id: &str,
+        target_index: usize,
+    ) -> Result<bool, CoreError> {
+        let current_index = self
+            .folders
+            .iter()
+            .position(|folder| folder.id == folder_id)
+            .ok_or_else(|| CoreError::UnknownFolder(folder_id.to_string()))?;
+        let clamped_target = target_index.min(self.folders.len().saturating_sub(1));
+        if current_index == clamped_target {
+            return Ok(false);
+        }
+        let folder = self.folders.remove(current_index);
+        self.folders.insert(clamped_target, folder);
+        Ok(true)
+    }
+
     /// Returns all Buddies paired with active Sessions.
     pub fn buddies(&self) -> &[Buddy] {
         &self.buddies

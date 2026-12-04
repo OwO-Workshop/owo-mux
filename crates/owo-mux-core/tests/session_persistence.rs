@@ -1,6 +1,6 @@
 #![cfg(feature = "sim")]
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +9,8 @@ use owo_mux_core::{
     BuddyIconId, BuddySpecies, BuddyStateController, CockpitRuntime, CoreError, Host, HostId,
     IconPackId, PersistedSession, PersistedSessionsState, SessionId, SessionPersistenceError,
     SidebarMode, SimSessionBackend, SimTerminalBackend, TerminalSize, TicketId,
-    apply_restored_session_metadata, capture_persisted_sessions, clear_dismissed_remote_pane,
+    apply_restored_session_metadata, capture_persisted_sessions,
+    capture_persisted_sessions_preserving_order, clear_dismissed_remote_pane,
     default_sessions_state_path, is_remote_pane_dismissed, load_sessions_state,
     parse_sessions_state, record_dismissed_remote_pane, resolve_restored_working_directory,
     save_sessions_state_atomic, serialize_sessions_state, should_auto_adopt_discovered_remote_pane,
@@ -1050,5 +1051,91 @@ fn sessions_state_persists_folders_backward_compatibly_and_normalizes_dangling_f
     );
     assert_eq!(restored_runtime.controller().sessions().len(), 1);
     let _ = local_id;
+    Ok(())
+}
+
+#[test]
+fn reordered_folders_round_trip_through_sessions_json_and_remote_adoption()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut runtime = build_sim_runtime()?;
+    let buddies = BuddyStateController::new();
+    let devbox_id = HostId::new("devbox");
+    let s_local = runtime.spawn_local_session("local-api".into(), None)?;
+
+    let f_alpha = runtime.create_folder("Alpha")?;
+    let f_beta = runtime.create_folder("Beta")?;
+    let f_gamma = runtime.create_folder("Gamma")?;
+    runtime.set_folder_collapsed(&f_beta.id, true)?;
+    runtime.set_session_folder(s_local, Some(&f_alpha.id))?;
+
+    assert!(runtime.reorder_folder(&f_gamma.id, 0)?);
+    assert!(runtime.reorder_folder(&f_alpha.id, 2)?);
+
+    let pending_remote = vec![(
+        1usize,
+        PersistedSession {
+            host_id: devbox_id.clone(),
+            title: "remote-worker".into(),
+            working_directory: Some("/srv/app".into()),
+            linked_ticket_id: None,
+            buddy_species: None,
+            buddy_icon: None,
+            buddy_note: None,
+            active: false,
+            tmux_pane_id: Some("%21".into()),
+            folder_id: Some(f_gamma.id.clone()),
+        },
+    )];
+    let live_saved_slots = HashMap::from([(s_local, 0usize)]);
+
+    let captured = capture_persisted_sessions_preserving_order(
+        runtime.controller(),
+        &buddies,
+        &pending_remote,
+        &live_saved_slots,
+        |_| None,
+    );
+    let serialized = serialize_sessions_state(&captured);
+    let reparsed = parse_sessions_state(&serialized)?;
+    assert_eq!(
+        reparsed
+            .folders
+            .iter()
+            .map(|folder| (folder.id.as_str(), folder.name.as_str(), folder.collapsed))
+            .collect::<Vec<_>>(),
+        vec![
+            (f_gamma.id.as_str(), "Gamma", false),
+            (f_beta.id.as_str(), "Beta", true),
+            (f_alpha.id.as_str(), "Alpha", false),
+        ]
+    );
+
+    let mut restored_runtime = build_sim_runtime()?;
+    let mut restored_buddies = BuddyStateController::new();
+    restored_runtime.restore_folders(reparsed.folders.clone());
+    let adopted_remote = restored_runtime.adopt_session(&devbox_id, "remote-worker".into(), None)?;
+    apply_restored_session_metadata(
+        &mut restored_runtime,
+        &mut restored_buddies,
+        adopted_remote,
+        &reparsed.sessions[1],
+    )?;
+
+    assert_eq!(
+        restored_runtime
+            .controller()
+            .folders()
+            .iter()
+            .map(|folder| folder.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![f_gamma.id.as_str(), f_beta.id.as_str(), f_alpha.id.as_str()]
+    );
+    assert_eq!(
+        restored_runtime
+            .controller()
+            .session(adopted_remote)
+            .and_then(|session| session.folder_id.as_deref()),
+        Some(f_gamma.id.as_str())
+    );
     Ok(())
 }

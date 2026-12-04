@@ -561,3 +561,81 @@ fn group_sessions_into_folder_creates_expanded_folder_groups_in_order_and_reject
     );
     Ok(())
 }
+
+#[test]
+fn reorder_folder_moves_up_down_clamps_bounds_and_rejects_unknown_folders() -> Result<(), CoreError>
+{
+    let mut controller = CockpitController::new(local_host());
+    let local_id = HostId::new("local");
+
+    assert_eq!(
+        controller.reorder_folder("folder-missing", 0),
+        Err(CoreError::UnknownFolder("folder-missing".into()))
+    );
+
+    let f1 = controller.create_folder("Alpha")?;
+    assert!(!controller.reorder_folder(&f1.id, 0)?);
+    assert!(!controller.reorder_folder(&f1.id, 99)?);
+
+    let f2 = controller.create_folder("Beta")?;
+    let f3 = controller.create_folder("Gamma")?;
+    let s1 = controller.create_session(&local_id, "api".into(), None)?;
+    let s2 = controller.create_session(&local_id, "web".into(), None)?;
+    controller.set_session_folder(s1, Some(&f1.id))?;
+    controller.set_session_folder(s2, Some(&f3.id))?;
+    controller.set_folder_collapsed(&f2.id, true)?;
+
+    assert!(controller.reorder_folder(&f3.id, 0)?);
+    assert_eq!(
+        controller
+            .folders()
+            .iter()
+            .map(|folder| folder.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![f3.id.as_str(), f1.id.as_str(), f2.id.as_str()]
+    );
+    assert!(!controller.reorder_folder(&f3.id, 0)?);
+
+    assert!(controller.reorder_folder(&f3.id, usize::MAX)?);
+    assert_eq!(
+        controller
+            .folders()
+            .iter()
+            .map(|folder| folder.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![f1.id.as_str(), f2.id.as_str(), f3.id.as_str()]
+    );
+
+    assert!(controller.reorder_folder(&f1.id, 1)?);
+    assert_eq!(
+        controller
+            .folders()
+            .iter()
+            .map(|folder| folder.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![f2.id.as_str(), f1.id.as_str(), f3.id.as_str()]
+    );
+
+    assert_eq!(
+        controller.reorder_folder("folder-999", 1),
+        Err(CoreError::UnknownFolder("folder-999".into()))
+    );
+    assert_eq!(
+        controller
+            .folders()
+            .iter()
+            .map(|folder| folder.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![f2.id.as_str(), f1.id.as_str(), f3.id.as_str()]
+    );
+    assert!(controller.folder(&f2.id).is_some_and(|f| f.collapsed));
+    assert_eq!(
+        controller.session(s1).and_then(|s| s.folder_id.as_deref()),
+        Some(f1.id.as_str())
+    );
+    assert_eq!(
+        controller.session(s2).and_then(|s| s.folder_id.as_deref()),
+        Some(f3.id.as_str())
+    );
+    Ok(())
+}
