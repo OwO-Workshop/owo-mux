@@ -872,10 +872,11 @@ pub fn parse_panel_slot(tool: &str, raw: &str) -> Result<PanelSlot, ControlError
         "terminal" => Ok(PanelSlot::Terminal),
         "tickets" => Ok(PanelSlot::Tickets),
         "artifact" | "artifacts" => Ok(PanelSlot::Artifact),
+        "transcript" | "transcripts" => Ok(PanelSlot::Transcripts),
         _ => Err(ControlError::InvalidParams {
             tool: tool.into(),
             message: format!(
-                "unknown panel slot `{raw}` (expected sidebar, buddies, terminal, tickets, or artifact)"
+                "unknown panel slot `{raw}` (expected sidebar, buddies, terminal, tickets, artifact, or transcripts)"
             ),
         }),
     }
@@ -1416,14 +1417,17 @@ pub fn parse_sidebar_mode_arg(tool: &str, raw: &str) -> Result<SidebarMode, Cont
     parse_default_sidebar_mode_arg(tool, raw).map(DefaultSidebarMode::to_sidebar_mode)
 }
 
-/// Parses a right-drawer tab argument (`tickets` or `artifacts`/`artifact`) (`RULE-027`).
+/// Parses a right-drawer tab argument (`tickets`, `artifacts`/`artifact`, or `transcripts`) (`RULE-027`).
 pub fn parse_right_drawer_tab_arg(tool: &str, raw: &str) -> Result<RightDrawerTab, ControlError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "tickets" => Ok(RightDrawerTab::Tickets),
         "artifact" | "artifacts" => Ok(RightDrawerTab::Artifact),
+        "transcript" | "transcripts" => Ok(RightDrawerTab::Transcripts),
         _ => Err(ControlError::InvalidParams {
             tool: tool.into(),
-            message: format!("unknown right drawer tab `{raw}` (expected tickets or artifacts)"),
+            message: format!(
+                "unknown right drawer tab `{raw}` (expected tickets, artifacts, or transcripts)"
+            ),
         }),
     }
 }
@@ -1545,6 +1549,7 @@ impl UiNavigationTarget {
             Self::SidebarMode(SidebarMode::Condensed) => "condensed",
             Self::RightTab(RightDrawerTab::Tickets) => "tickets",
             Self::RightTab(RightDrawerTab::Artifact) => "artifacts",
+            Self::RightTab(RightDrawerTab::Transcripts) => "transcripts",
         }
     }
 }
@@ -4229,6 +4234,7 @@ pub fn apply_layout_to_runtime<S: SessionBackend, T: TerminalBackend>(
         runtime.set_panel_visible(PanelSlot::BuddiesSliver, preset_buddies)?;
         runtime.set_panel_visible(PanelSlot::Tickets, preset_tickets)?;
         runtime.set_panel_visible(PanelSlot::Artifact, preset_artifact)?;
+        runtime.set_panel_visible(PanelSlot::Transcripts, false)?;
     }
     if let Some(visible) = buddies_sliver {
         runtime.set_panel_visible(PanelSlot::BuddiesSliver, visible)?;
@@ -4262,6 +4268,9 @@ pub fn handle_removed_keep_alive_popover(
 
 /// Derives the active named `LayoutPreset` from current panel visibilities, or `None` when custom.
 pub fn detect_layout_preset(controller: &CockpitController) -> Option<LayoutPreset> {
+    if controller.is_panel_visible(PanelSlot::Transcripts) {
+        return None;
+    }
     let current = (
         controller.is_panel_visible(PanelSlot::Sidebar),
         controller.is_panel_visible(PanelSlot::BuddiesSliver),
@@ -4279,11 +4288,12 @@ pub fn detect_layout_preset(controller: &CockpitController) -> Option<LayoutPres
     }
 }
 
-/// Wire identifier for a `RightDrawerTab` (`"tickets"` or `"artifact"`).
+/// Wire identifier for a `RightDrawerTab` (`"tickets"`, `"artifact"`, or `"transcripts"`).
 const fn right_drawer_tab_wire_name(tab: RightDrawerTab) -> &'static str {
     match tab {
         RightDrawerTab::Tickets => "tickets",
         RightDrawerTab::Artifact => "artifact",
+        RightDrawerTab::Transcripts => "transcripts",
     }
 }
 
@@ -4317,6 +4327,10 @@ pub fn serialize_layout_payload(controller: &CockpitController) -> JsonValue {
     out.insert(
         "artifact".into(),
         JsonValue::Bool(controller.is_panel_visible(PanelSlot::Artifact)),
+    );
+    out.insert(
+        "transcripts".into(),
+        JsonValue::Bool(controller.is_panel_visible(PanelSlot::Transcripts)),
     );
     out.insert(
         "right_drawer_tab".into(),
@@ -4731,6 +4745,7 @@ pub fn serialize_ui_state_payload(ui: &UiStateSnapshot) -> JsonValue {
         match ui.right_tab {
             Some(RightDrawerTab::Tickets) => JsonValue::String("tickets".into()),
             Some(RightDrawerTab::Artifact) => JsonValue::String("artifacts".into()),
+            Some(RightDrawerTab::Transcripts) => JsonValue::String("transcripts".into()),
             None => JsonValue::Null,
         },
     );

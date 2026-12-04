@@ -84,6 +84,12 @@ impl CockpitController {
                 title: "Artifact".into(),
                 visible: false,
             },
+            Panel {
+                id: PanelId::new("transcripts"),
+                slot: PanelSlot::Transcripts,
+                title: "Transcripts".into(),
+                visible: false,
+            },
         ];
 
         Self {
@@ -413,7 +419,9 @@ impl CockpitController {
 
     /// Returns the currently visible tab inside the unified right drawer, or `None` when collapsed.
     pub fn active_right_drawer_tab(&self) -> Option<RightDrawerTab> {
-        if self.is_panel_visible(PanelSlot::Artifact) {
+        if self.is_panel_visible(PanelSlot::Transcripts) {
+            Some(RightDrawerTab::Transcripts)
+        } else if self.is_panel_visible(PanelSlot::Artifact) {
             Some(RightDrawerTab::Artifact)
         } else if self.is_panel_visible(PanelSlot::Tickets) {
             Some(RightDrawerTab::Tickets)
@@ -876,17 +884,25 @@ impl CockpitController {
         panel.visible = visible;
         if visible {
             let right_drawer_switch = match slot {
-                PanelSlot::Tickets => Some((PanelSlot::Artifact, RightDrawerTab::Tickets)),
-                PanelSlot::Artifact => Some((PanelSlot::Tickets, RightDrawerTab::Artifact)),
+                PanelSlot::Tickets => Some((
+                    [PanelSlot::Artifact, PanelSlot::Transcripts],
+                    RightDrawerTab::Tickets,
+                )),
+                PanelSlot::Artifact => Some((
+                    [PanelSlot::Tickets, PanelSlot::Transcripts],
+                    RightDrawerTab::Artifact,
+                )),
+                PanelSlot::Transcripts => Some((
+                    [PanelSlot::Tickets, PanelSlot::Artifact],
+                    RightDrawerTab::Transcripts,
+                )),
                 PanelSlot::Sidebar | PanelSlot::BuddiesSliver | PanelSlot::Terminal => None,
             };
-            if let Some((sibling_slot, active_tab)) = right_drawer_switch {
-                if let Some(sibling) = self
-                    .panels
-                    .iter_mut()
-                    .find(|candidate| candidate.slot == sibling_slot)
-                {
-                    sibling.visible = false;
+            if let Some((sibling_slots, active_tab)) = right_drawer_switch {
+                for panel in &mut self.panels {
+                    if sibling_slots.contains(&panel.slot) {
+                        panel.visible = false;
+                    }
                 }
                 self.last_right_drawer_tab = active_tab;
             }
@@ -894,7 +910,14 @@ impl CockpitController {
         Ok(visible)
     }
 
-    /// Opens the unified right drawer on `tab`, hiding the sibling right-drawer tab.
+    /// Resets `last_right_drawer_tab` back to `Tickets` when it points at a disabled `Transcripts` tab.
+    pub fn reset_last_right_drawer_tab_if_transcripts(&mut self) {
+        if self.last_right_drawer_tab == RightDrawerTab::Transcripts {
+            self.last_right_drawer_tab = RightDrawerTab::Tickets;
+        }
+    }
+
+    /// Opens the unified right drawer on `tab`, hiding sibling right-drawer tabs.
     pub fn select_right_drawer_tab(&mut self, tab: RightDrawerTab) -> Result<(), CoreError> {
         self.set_panel_visible(tab.panel_slot(), true)?;
         Ok(())
@@ -906,6 +929,7 @@ impl CockpitController {
             self.last_right_drawer_tab = active;
             self.set_panel_visible(PanelSlot::Tickets, false)?;
             self.set_panel_visible(PanelSlot::Artifact, false)?;
+            self.set_panel_visible(PanelSlot::Transcripts, false)?;
             Ok(None)
         } else {
             let tab = self.last_right_drawer_tab;

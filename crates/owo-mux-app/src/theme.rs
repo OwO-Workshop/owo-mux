@@ -158,6 +158,7 @@ pub const fn default_right_drawer_width_px(tab: RightDrawerTab) -> f32 {
     match tab {
         RightDrawerTab::Tickets => TICKETS_PANEL_WIDTH_PX,
         RightDrawerTab::Artifact => ARTIFACT_PANEL_WIDTH_PX,
+        RightDrawerTab::Transcripts => TICKETS_PANEL_WIDTH_PX,
     }
 }
 

@@ -443,7 +443,7 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
             .get("panels")
             .and_then(JsonValue::as_array)
             .map(<[_]>::len),
-        Some(5)
+        Some(6)
     );
 
     let mut url_args = BTreeMap::new();

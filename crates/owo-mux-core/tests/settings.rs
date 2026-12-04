@@ -254,6 +254,8 @@ fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissio
                             notifications: owo_mux_core::NotificationSettings::default(),
                             status_bar: owo_mux_core::StatusBarSettings::default(),
                             easter_egg_packs_unlocked: false,
+                            hide_uninstalled_addons: false,
+                            speak_transcripts_tab: false,
                         };
                         let serialized = serialize_app_settings(&expected);
                         assert!(serialized.ends_with('\n'));
@@ -304,6 +306,8 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
             notifications: owo_mux_core::NotificationSettings::default(),
             status_bar: owo_mux_core::StatusBarSettings::default(),
             easter_egg_packs_unlocked: false,
+            hide_uninstalled_addons: false,
+            speak_transcripts_tab: false,
         }
     );
 

@@ -259,6 +259,8 @@ pub enum PanelSlot {
     Tickets,
     /// Artifacts (`WKWebView`) tab inside the unified collapsible right-hand drawer.
     Artifact,
+    /// Opt-in read-only `OwO Speak` encrypted Transcripts tab inside the unified right-hand drawer.
+    Transcripts,
 }
 
 impl PanelSlot {
@@ -270,6 +272,7 @@ impl PanelSlot {
             Self::Terminal => "terminal",
             Self::Tickets => "tickets",
             Self::Artifact => "artifact",
+            Self::Transcripts => "transcripts",
         }
     }
 }
@@ -281,6 +284,8 @@ pub enum RightDrawerTab {
     Tickets,
     /// Docked `WKWebView` viewer for URLs, local HTML/CSS/SVG, and WASM modules.
     Artifact,
+    /// Opt-in read-only `OwO Speak` encrypted Transcripts viewer over local `AF_UNIX` IPC.
+    Transcripts,
 }
 
 impl RightDrawerTab {
@@ -289,6 +294,7 @@ impl RightDrawerTab {
         match self {
             Self::Tickets => PanelSlot::Tickets,
             Self::Artifact => PanelSlot::Artifact,
+            Self::Transcripts => PanelSlot::Transcripts,
         }
     }
 
@@ -297,6 +303,7 @@ impl RightDrawerTab {
         match self {
             Self::Tickets => "Tickets",
             Self::Artifact => "Artifacts",
+            Self::Transcripts => "Transcripts",
         }
     }
 }

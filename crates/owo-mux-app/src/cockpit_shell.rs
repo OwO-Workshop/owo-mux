@@ -18,34 +18,34 @@ use gpui::{
     prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
-    ActiveAssetSelections, ActiveRepoResolution, AgentRegistry, AgySessionContext, AmbientPreset,
-    AmbientSliverState, AppSettings, ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget,
-    AssetRegistry, AttentionColorUpdate, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger,
-    CockpitController, CockpitRuntime, CockpitStateSnapshot, ControlCommand, ControlError,
-    CoreError, CustomAmbientSpec, CustomBuddyCharacter, CycleDirection, DEFAULT_AGENT_FALLBACK,
+    ActiveAssetSelections, ActiveRepoResolution, AddonHandoffAction, AgentRegistry,
+    AgySessionContext, AmbientPreset, AmbientSliverState, AppSettings, ArtifactResolver,
+    ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate, BridgesConfig,
+    BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
+    CockpitStateSnapshot, ControlCommand, ControlError, CoreError, CustomAmbientSpec,
+    CustomBuddyCharacter, CycleDirection, DEFAULT_AGENT_FALLBACK, DEFAULT_SPEAK_LIST_LIMIT,
     DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode,
     DetectedAgentKind, DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot,
-    DispatchPlan,
-    DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, FocusTarget, Host,
+    DispatchPlan, DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, FocusTarget, Host,
     HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
     KeyModifiers, LayoutPreset, LocalBuddyPack, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig,
-    McpPolicy, NotificationSettingsUpdate, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction,
-    PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter,
-    PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion, PumpOutcome,
-    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab,
-    STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow,
-    SessionBackend,
-    SessionHistory, SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
-    SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot,
-    SidebarMode, SmartCopyTarget, StatusBarInput, StatusBarSettingsUpdate,
-    TERMINAL_FONT_SIZE_STEP_PX, TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend,
-    TerminalBridgeConfig, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
-    TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot, ThemeColors,
-    ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase,
-    TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, ToastActionButton, ToastCenter,
-    ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest, UiHeartbeat,
-    UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UsageCacheState, WindowsStateSnapshot,
+    McpPolicy, NotificationSettingsUpdate, OwOAddonId, OwoMuxConfig, PaletteActionKind,
+    PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
+    PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion,
+    PumpOutcome, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab,
+    RightDrawerVisibility, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS,
+    ScreenshotWindow, SessionBackend, SessionHistory, SessionHistoryEntry, SessionHistoryError,
+    SessionId, SessionStatus, SessionTerminalTextSnapshot, SessionTrackerAction,
+    SessionTrackerItem, SettingsStateSnapshot, SidebarMode, SmartCopyTarget, SpeakBridgeError,
+    SpeakBridgePort, StatusBarInput, StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
+    TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalKeyInput,
+    TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize,
+    TerminalSnapshot, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId,
+    TicketRecord, TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo,
+    ToastActionButton, ToastCenter, ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome,
+    ToastRequest, UiHeartbeat, UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem,
+    UnixSpeakBridgeClient, UsageCacheState, WindowsStateSnapshot,
     add_remote_host_to_config_path_with_legacy, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
     artifact_kind_wire_name, build_attach_pane_palette_item, build_reopen_session_palette_item,
@@ -57,14 +57,14 @@ use owo_mux_core::{
     encode_primary_screen_cmd_shortcut, execute_get_session_status, execute_list_sessions,
     execute_read_terminal, execute_send_keys, expand_tilde_path, extract_logical_line_at,
     extract_word_at, file_url_to_html_path, format_dropped_paths, format_shell_path, group_tickets,
-    handle_removed_keep_alive_popover, is_safe_openable_url, is_ticket_sync_stale,
-    is_valid_agent_command, load_ambient_state, load_app_settings_or_default, load_session_history,
-    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
-    normalize_html_artifact_path, parse_local_pack_character_id, persisted_adoption_target_index,
-    plan_worktree_dispatch_with_registry, project_status_bar_with_context,
-    record_dismissed_remote_pane,
+    handle_removed_keep_alive_popover, is_owo_control_installed, is_safe_openable_url,
+    is_ticket_sync_stale, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
+    load_session_history, load_sessions_state, match_configured_repo_for_dir,
+    merge_repo_ticket_records, normalize_html_artifact_path, parse_local_pack_character_id,
+    persisted_adoption_target_index, plan_worktree_dispatch_with_registry,
+    project_status_bar_with_context, record_dismissed_remote_pane,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
-    resolve_active_session_repo, resolve_relative_artifact_path,
+    resolve_active_session_repo, resolve_addon_handoff, resolve_relative_artifact_path,
     resolve_restored_working_directory, resolve_session_tracker_action, resolve_smart_copy_target,
     resolve_target_session_id, serialize_ambient_state, serialize_ambients_list_payload,
     serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
@@ -83,9 +83,7 @@ use crate::app_adapters::{
     AppBellPlayer, AppPowerAssertion, AppSessionBackend, AppTerminalBackend,
 };
 use crate::buddy_sprites::{decode_pack_strip_png, decode_rgba_png};
-use crate::control_socket::{
-    self, PtyPidProvider, UnixControlListener,
-};
+use crate::control_socket::{self, PtyPidProvider, UnixControlListener};
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::file_index::{
     FileCacheStatus, FileIndexCache, FileIndexTarget, RemoteFileIndexTarget, WorkspaceFileIndex,
@@ -98,22 +96,24 @@ use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_enviro
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
 use crate::panels::{
-    AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps, ArtifactPanelHost,
-    ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState, BuddyCharacterPickerState,
-    BuddyCharacterPickerViewport, CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome,
-    MonitorHostPill, PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
-    RightDrawerSliverProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
-    SessionTrackerState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
-    SidebarItemSpan, SystemMonitorRenderProps, SystemMonitorState, TicketDetailModalState,
-    TicketsPanelState, ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session,
-    apply_buddy_picker_sprite, compute_artifact_preview_layout, detect_completed_tickets,
-    detect_installed_agents, drop_slot_to_target_index, error_should_offer_configure_hosts,
-    render_ambient_sliver, render_ambient_style_popover_overlay, render_buddy_character_picker,
-    render_command_palette, render_right_drawer, render_right_drawer_sliver,
-    render_runbook_step_popover, render_session_tracker, render_sidebar_panel, render_status_bar,
-    render_system_monitor_modal, render_ticket_detail_modal, render_tickets_kanban_modal,
-    render_toast_overlay, select_buddy_picker_custom_tab, select_buddy_picker_local_pack,
-    select_buddy_picker_pack, toggle_buddy_character_picker_with_local_pack,
+    AddonsPanelState, AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps,
+    ArtifactPanelHost, ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState,
+    BuddyCharacterPickerState, BuddyCharacterPickerViewport, CommandPaletteState,
+    DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome, MonitorHostPill, PREVIEW_HOVER_DEBOUNCE_MS,
+    PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps, RightDrawerSliverProps, RunbookPopoverViewport,
+    STATUS_BAR_HEIGHT_PX, SessionDragReorderState, SessionTrackerState, SidebarContextMenuTarget,
+    SidebarDragSource, SidebarDropTarget, SidebarItemSpan, SystemMonitorRenderProps,
+    SystemMonitorState, TicketDetailModalState, TicketsPanelState, TranscriptsPanelState,
+    ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
+    compute_artifact_preview_layout, detect_completed_tickets, detect_installed_agents,
+    drop_slot_to_target_index, error_should_offer_configure_hosts,
+    render_addon_install_sheet_overlay, render_addons_popover_overlay, render_ambient_sliver,
+    render_ambient_style_popover_overlay, render_buddy_character_picker, render_command_palette,
+    render_right_drawer, render_right_drawer_sliver, render_runbook_step_popover,
+    render_session_tracker, render_sidebar_panel, render_status_bar, render_system_monitor_modal,
+    render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
+    select_buddy_picker_custom_tab, select_buddy_picker_local_pack, select_buddy_picker_pack,
+    toggle_buddy_character_picker_with_local_pack,
 };
 use crate::persistence_worker::PersistenceWorker;
 use crate::remote_artifact::{
@@ -132,8 +132,9 @@ use crate::sidebar_rename::{InlineSidebarRename, InlineSidebarRenameOutcome, Sid
 #[cfg(any(test, feature = "sim-harness"))]
 use crate::sim_fixture::{BuiltSimRuntime, SimFixture, SimTempArtifactDir};
 use crate::system_metrics::{
-    MetricsHostTarget, collect_metrics_for_host, collect_usage_and_agy_context_for_host,
-    current_epoch_secs,
+    MetricsHostTarget, collect_metrics_for_host_with_override,
+    collect_usage_and_agy_context_for_host_with_override, current_epoch_secs,
+    local_usage_cache_file_present,
 };
 use crate::terminal_bridge::TerminalBridgeController;
 use crate::terminal_canvas::{
@@ -827,6 +828,14 @@ pub struct CockpitShell {
     /// Owned RAII handle retaining temporary local sample HTML artifacts for the lifetime of a simulated shell.
     #[cfg(any(test, feature = "sim-harness"))]
     _sim_artifact_temp_dir: Option<Arc<SimTempArtifactDir>>,
+    /// Parsed `[bridges]` and `[ui].hide_uninstalled_addons` configuration from `mux.toml`.
+    bridges_config: BridgesConfig,
+    /// Quiet `+` Add-ons popover and zero-network local install sheet UI state.
+    addons_panel: AddonsPanelState,
+    /// Opt-in read-only `OwO Speak` `Transcripts` right-drawer tab state.
+    transcripts_panel: TranscriptsPanelState,
+    /// Active E-core background task querying `OwO Speak` `control.sock` on demand.
+    speak_fetch_task: Option<Task<()>>,
 }
 
 /// Pre-validated simulated shell state produced prior to infallible GPUI entity creation (`RULE-025`).
@@ -942,6 +951,15 @@ impl CockpitShell {
             }
         };
         let terminal_bridge = TerminalBridgeController::start_if_enabled(terminal_bridge_config);
+        let bridges_config = match BridgesConfig::load_default() {
+            Ok(config) => config,
+            Err(err) => {
+                if last_error.is_none() {
+                    last_error = Some(err.to_string());
+                }
+                BridgesConfig::default()
+            }
+        };
         let scrubbed_env_vars = tickets_config.agents.all_scrub_env_vars();
         let extra_telemetry_keywords = tickets_config.agents.all_telemetry_keywords();
         let installed_agents = detect_installed_agents(&tickets_config.agents);
@@ -1467,6 +1485,10 @@ impl CockpitShell {
             sim_epoch_ms: 0,
             #[cfg(any(test, feature = "sim-harness"))]
             _sim_artifact_temp_dir: None,
+            bridges_config,
+            addons_panel: AddonsPanelState::default(),
+            transcripts_panel: TranscriptsPanelState::default(),
+            speak_fetch_task: None,
         };
         if shell.keep_alive.is_enabled() {
             shell.sync_keep_alive_power_observer();
@@ -1817,6 +1839,10 @@ impl CockpitShell {
             sim_system_metrics,
             sim_epoch_ms,
             _sim_artifact_temp_dir: artifact_temp_dir,
+            bridges_config: BridgesConfig::default(),
+            addons_panel: AddonsPanelState::default(),
+            transcripts_panel: TranscriptsPanelState::default(),
+            speak_fetch_task: None,
         }
     }
 
@@ -2863,12 +2889,10 @@ impl CockpitShell {
                         let Some(character) = self.resolve_custom_or_pack_character(buddy_id)
                         else {
                             return (
-                                Err(ControlError::Asset(
-                                    owo_mux_core::AssetError::NotFound {
-                                        category: owo_mux_core::AssetCategory::Buddy,
-                                        id: buddy_id.clone(),
-                                    },
-                                )),
+                                Err(ControlError::Asset(owo_mux_core::AssetError::NotFound {
+                                    category: owo_mux_core::AssetCategory::Buddy,
+                                    id: buddy_id.clone(),
+                                })),
                                 false,
                             );
                         };
@@ -3018,21 +3042,34 @@ impl CockpitShell {
                 )),
                 false,
             ),
-            ControlCommand::TogglePanel { slot } => match self.runtime.toggle_panel(slot) {
-                Ok(visible) => {
-                    self.sync_right_drawer_side_effects(cx);
-                    self.last_error = None;
-                    let mut out = BTreeMap::new();
-                    out.insert("slot".into(), JsonValue::String(slot.as_str().into()));
-                    out.insert("visible".into(), JsonValue::Bool(visible));
-                    out.insert(
-                        "layout".into(),
-                        serialize_layout_payload(self.runtime.controller()),
+            ControlCommand::TogglePanel { slot } => {
+                if slot == PanelSlot::Transcripts && !self.effective_speak_transcripts_enabled() {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "OwO Speak Transcripts tab is disabled (opt-in required)".into(),
+                        )),
+                        false,
                     );
-                    (Ok(JsonValue::Object(out)), true)
                 }
-                Err(err) => (Err(ControlError::Core(err)), false),
-            },
+                match self.runtime.toggle_panel(slot) {
+                    Ok(visible) => {
+                        self.sync_right_drawer_side_effects(cx);
+                        if slot == PanelSlot::Transcripts && visible {
+                            self.refresh_speak_transcripts(cx);
+                        }
+                        self.last_error = None;
+                        let mut out = BTreeMap::new();
+                        out.insert("slot".into(), JsonValue::String(slot.as_str().into()));
+                        out.insert("visible".into(), JsonValue::Bool(visible));
+                        out.insert(
+                            "layout".into(),
+                            serialize_layout_payload(self.runtime.controller()),
+                        );
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Core(err)), false),
+                }
+            }
             ControlCommand::ResetLayout => match self.apply_reset_layout(cx) {
                 Ok(layout) => (Ok(layout), true),
                 Err(err) => (Err(err), false),
@@ -3315,10 +3352,7 @@ impl CockpitShell {
                     cx.notify();
                     let mut out = BTreeMap::new();
                     out.insert("deleted".into(), JsonValue::String(removed.id));
-                    out.insert(
-                        "reset_to_builtin".into(),
-                        JsonValue::Bool(reset_to_builtin),
-                    );
+                    out.insert("reset_to_builtin".into(), JsonValue::Bool(reset_to_builtin));
                     (Ok(JsonValue::Object(out)), true)
                 }
                 Err(err) => (Err(ControlError::Asset(err)), false),
@@ -3365,10 +3399,7 @@ impl CockpitShell {
                     cx.notify();
                     let mut out = BTreeMap::new();
                     out.insert("deleted".into(), JsonValue::String(removed.id));
-                    out.insert(
-                        "reset_to_builtin".into(),
-                        JsonValue::Bool(reset_to_builtin),
-                    );
+                    out.insert("reset_to_builtin".into(), JsonValue::Bool(reset_to_builtin));
                     (Ok(JsonValue::Object(out)), true)
                 }
                 Err(err) => (Err(ControlError::Asset(err)), false),
@@ -3395,12 +3426,10 @@ impl CockpitShell {
                             && let Err(reason) = decode_custom_buddy_png(bytes)
                         {
                             return (
-                                Err(ControlError::Asset(
-                                    owo_mux_core::AssetError::Validation {
-                                        category: owo_mux_core::AssetCategory::Buddy,
-                                        message: format!("invalid PNG frame: {reason}"),
-                                    },
-                                )),
+                                Err(ControlError::Asset(owo_mux_core::AssetError::Validation {
+                                    category: owo_mux_core::AssetCategory::Buddy,
+                                    message: format!("invalid PNG frame: {reason}"),
+                                })),
                                 false,
                             );
                         }
@@ -3510,12 +3539,10 @@ impl CockpitShell {
                     }
                     let Some(character) = self.resolve_custom_or_pack_character(&id) else {
                         return (
-                            Err(ControlError::Asset(
-                                owo_mux_core::AssetError::NotFound {
-                                    category: owo_mux_core::AssetCategory::Buddy,
-                                    id,
-                                },
-                            )),
+                            Err(ControlError::Asset(owo_mux_core::AssetError::NotFound {
+                                category: owo_mux_core::AssetCategory::Buddy,
+                                id,
+                            })),
                             false,
                         );
                     };
@@ -4787,6 +4814,7 @@ impl CockpitShell {
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
         self.tickets.dismiss_runbook_popover();
+        self.addons_panel.dismiss_all();
         self.dismiss_artifact_hover_preview_internal();
     }
 
@@ -6120,11 +6148,23 @@ impl CockpitShell {
                 )
             }
             UiNavigationTarget::RightTab(tab) => {
+                if tab == RightDrawerTab::Transcripts && !self.effective_speak_transcripts_enabled()
+                {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "OwO Speak Transcripts tab is disabled (opt-in required)".into(),
+                        )),
+                        false,
+                    );
+                }
                 if let Err(err) = self.runtime.select_right_drawer_tab(tab) {
                     return (Err(ControlError::Core(err)), false);
                 }
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
+                if tab == RightDrawerTab::Transcripts {
+                    self.refresh_speak_transcripts(cx);
+                }
                 cx.notify();
                 let ui = self.ui_state_snapshot(cx);
                 let windows = self.windows_state_snapshot(cx);
@@ -6246,6 +6286,8 @@ impl CockpitShell {
             keep_alive_headline: keep_alive_summary.headline,
             notifications: self.app_settings.notifications,
             status_bar: self.app_settings.status_bar,
+            hide_uninstalled_addons: self.effective_hide_uninstalled_addons(),
+            speak_transcripts_tab: self.effective_speak_transcripts_enabled(),
             session_override_count,
             hosts,
         }
@@ -6647,11 +6689,23 @@ impl CockpitShell {
     }
 
     /// Returns `true` strictly when the Bottom Status Bar should run its 10 s background usage/context refresher (0 Hz otherwise).
-    const fn status_bar_needs_usage_polling(&self) -> bool {
-        self.window_is_active
-            && self.app_settings.status_bar.visible
-            && (self.app_settings.status_bar.needs_usage_cache()
-                || self.app_settings.status_bar.show_context_window)
+    fn status_bar_needs_usage_polling(&self) -> bool {
+        if !self.window_is_active || !self.app_settings.status_bar.visible {
+            return false;
+        }
+        if self.active_agy_context_session().is_some() {
+            return true;
+        }
+        if !self.bridges_config.usage_pill_enabled
+            || !self.app_settings.status_bar.needs_usage_cache()
+        {
+            return false;
+        }
+        let target_host_id = self.active_status_bar_host_id();
+        if target_host_id == *self.runtime.local_host_id() {
+            return local_usage_cache_file_present(self.bridges_config.usage_tsv_path.as_deref());
+        }
+        true
     }
 
     /// Returns the Host ID of the currently active Session, falling back to the local Host when no Session is active.
@@ -6725,6 +6779,7 @@ impl CockpitShell {
             .get(&target_host_id)
             .and_then(|cached| cached.remaining_throttle_delay(interval, now));
 
+        let usage_override = self.bridges_config.usage_tsv_path.clone();
         self.status_bar_usage_poll_task = Some(cx.spawn(async move |this, cx| {
             if let Some(delay) = initial_delay
                 && !delay.is_zero()
@@ -6738,18 +6793,38 @@ impl CockpitShell {
                     .ok()
                     .flatten();
                 let agy_cwd_for_poll = active_agy_target.as_ref().map(|(_, cwd)| cwd.clone());
+                let override_for_poll = usage_override.clone();
                 let result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                    collect_usage_and_agy_context_for_host(
+                    collect_usage_and_agy_context_for_host_with_override(
                         &target_for_poll,
                         agy_cwd_for_poll.as_deref(),
+                        override_for_poll.as_deref(),
                     )
                 })
                 .await;
 
                 let keep_polling = this.update(cx, |shell, cx| {
-                    if shell.status_bar_usage_poll_generation != generation
-                        || !shell.status_bar_needs_usage_polling()
-                    {
+                    if shell.status_bar_usage_poll_generation != generation {
+                        return false;
+                    }
+                    if !shell.status_bar_needs_usage_polling() {
+                        shell.status_bar_usage_poll_task = None;
+                        shell.status_bar_usage_poll_host_id = None;
+                        if CachedHostUsage::record_success(
+                            &mut shell.status_bar_usage_by_host,
+                            target_host_id.clone(),
+                            UsageCacheState::Missing,
+                            current_epoch_secs(),
+                            Instant::now(),
+                        ) {
+                            shell.notify_panels(
+                                route_panel_dirty_mask(FrameDirtyInputs {
+                                    status_bar_changed: true,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                        }
                         return false;
                     }
                     let poll_now = Instant::now();
@@ -7620,10 +7695,16 @@ impl CockpitShell {
 
     /// Collapses the unified right drawer into its 32 px sliver or reopens it on its last active tab.
     pub(crate) fn toggle_right_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.effective_speak_transcripts_enabled() {
+            self.runtime.reset_last_right_drawer_tab_if_transcripts();
+        }
         match self.runtime.toggle_right_drawer() {
             Ok(active_tab) => {
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
+                if active_tab == Some(RightDrawerTab::Transcripts) {
+                    self.refresh_speak_transcripts(cx);
+                }
                 if active_tab != Some(RightDrawerTab::Artifact) {
                     self.focus_handle.focus(window);
                 }
@@ -7635,18 +7716,383 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Opens the unified right drawer on `tab` (`Tickets` or `Artifacts`), hiding the sibling tab cleanly.
+    /// Returns `true` when the opt-in `OwO Speak` `Transcripts` right-drawer tab is enabled (`false` by default).
+    const fn effective_speak_transcripts_enabled(&self) -> bool {
+        self.app_settings.speak_transcripts_tab || self.bridges_config.speak_transcripts_tab
+    }
+
+    /// Returns `true` when the purist `hide_uninstalled_addons` toggle hides the quiet `+` button.
+    const fn effective_hide_uninstalled_addons(&self) -> bool {
+        self.app_settings.hide_uninstalled_addons || self.bridges_config.hide_uninstalled_addons
+    }
+
+    /// Computes the active right-drawer tab visibility and quiet `+` slot policy.
+    const fn right_drawer_visibility(&self) -> RightDrawerVisibility {
+        RightDrawerVisibility {
+            speak_transcripts_enabled: self.effective_speak_transcripts_enabled(),
+            hide_uninstalled_addons: self.effective_hide_uninstalled_addons(),
+        }
+    }
+
+    /// Toggles the dismissible `+` Add-ons popover anchored below the Right Drawer header.
+    pub(crate) fn toggle_addons_popover(&mut self, cx: &mut Context<Self>) {
+        let next_open = !self.addons_panel.popover_open;
+        self.dismiss_transient_overlays();
+        if next_open {
+            let home = std::env::var("HOME").ok().map(PathBuf::from);
+            self.addons_panel
+                .refresh_installed_statuses(home.as_deref());
+        }
+        self.addons_panel.popover_open = next_open;
+        self.sync_modal_webview_occlusion();
+        cx.notify();
+    }
+
+    /// Dismisses both the `+` Add-ons popover and zero-network local install sheet.
+    pub(crate) fn dismiss_addons_overlays(&mut self, cx: &mut Context<Self>) {
+        if self.addons_panel.dismiss_all() {
+            self.sync_modal_webview_occlusion();
+            cx.notify();
+        }
+    }
+
+    /// Toggles the `hide_uninstalled_addons` preference, persists `settings.json`, and updates the Right Drawer.
+    pub(crate) fn set_hide_uninstalled_addons(&mut self, hide: bool, cx: &mut Context<Self>) {
+        self.app_settings.hide_uninstalled_addons = hide;
+        if !hide {
+            self.bridges_config.hide_uninstalled_addons = false;
+        }
+        if hide {
+            self.addons_panel.popover_open = false;
+        }
+        self.persist_settings_now();
+        self.sync_modal_webview_occlusion();
+        cx.notify();
+    }
+
+    /// Toggles the opt-in `OwO Speak` `Transcripts` tab (fail-closed OFF by default) and clears cached data when disabled.
+    pub(crate) fn set_speak_transcripts_tab(
+        &mut self,
+        enabled: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_settings.speak_transcripts_tab = enabled;
+        if !enabled {
+            self.bridges_config.speak_transcripts_tab = false;
+            self.speak_fetch_task = None;
+            self.transcripts_panel.clear();
+            self.runtime.reset_last_right_drawer_tab_if_transcripts();
+            if self.runtime.controller().active_right_drawer_tab()
+                == Some(RightDrawerTab::Transcripts)
+            {
+                if let Err(err) = self
+                    .runtime
+                    .select_right_drawer_tab(RightDrawerTab::Tickets)
+                {
+                    self.last_error = Some(err.to_string());
+                } else {
+                    self.sync_right_drawer_side_effects(cx);
+                }
+            }
+        } else {
+            self.addons_panel.popover_open = false;
+            match self
+                .runtime
+                .select_right_drawer_tab(RightDrawerTab::Transcripts)
+            {
+                Ok(()) => {
+                    self.last_error = None;
+                    self.sync_right_drawer_side_effects(cx);
+                    self.refresh_speak_transcripts(cx);
+                    if let Some(main_window) = window {
+                        self.focus_handle.focus(main_window);
+                    }
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                }
+            }
+        }
+        self.persist_settings_now();
+        self.sync_modal_webview_occlusion();
+        cx.notify();
+    }
+
+    /// Handles clicking `"Install…"` on an uninstalled first-party sibling add-on with strict zero-network handoff.
+    pub(crate) fn handle_addon_install_click(
+        &mut self,
+        addon: OwOAddonId,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let home = std::env::var("HOME").ok().map(PathBuf::from);
+        let control_installed = is_owo_control_installed(home.as_deref());
+        match resolve_addon_handoff(addon, control_installed) {
+            AddonHandoffAction::OpenOwOControl { url } => {
+                self.addons_panel.dismiss_all();
+                self.sync_modal_webview_occlusion();
+                cx.open_url(url);
+                self.push_toast(
+                    ToastRequest::new(
+                        ToastKind::Info,
+                        format!("Opened {} in OwO Control", addon.display_name()),
+                    ),
+                    cx,
+                );
+            }
+            AddonHandoffAction::LocalInstallSheet { addon, .. } => {
+                self.addons_panel.popover_open = false;
+                self.addons_panel.local_install_sheet = Some(addon);
+                self.sync_modal_webview_occlusion();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens a fresh local shell PTY tab pre-typed (NEVER auto-executed) with `addon.brew_install_command()`.
+    pub(crate) fn open_pretyped_addon_terminal(
+        &mut self,
+        addon: OwOAddonId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let brew_cmd = addon.brew_install_command();
+        self.addons_panel.dismiss_all();
+        self.sync_modal_webview_occlusion();
+        let title = format!("Install {}", addon.display_name());
+        let spawn_result = self.runtime.spawn_local_session(title, None);
+        if let Ok(session_id) = spawn_result {
+            match execute_send_keys(
+                &mut self.runtime,
+                Some(session_id),
+                brew_cmd.to_string(),
+                &[],
+                false,
+                false,
+            ) {
+                Ok(_) => {
+                    self.snapshot_dirty = true;
+                    self.push_toast(
+                        ToastRequest::new(
+                            ToastKind::Info,
+                            format!(
+                                "Pre-typed brew command for {} — press Enter to run",
+                                addon.display_name()
+                            ),
+                        ),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    self.push_toast(
+                        ToastRequest::new(
+                            ToastKind::Error,
+                            format!("Opened shell but failed to pre-type brew command: {err}"),
+                        ),
+                        cx,
+                    );
+                }
+            }
+        }
+        self.finish_session_spawn(spawn_result, window, cx);
+    }
+
+    /// Copies the compile-time `brew install` command for `addon` to the macOS clipboard.
+    pub(crate) fn copy_addon_brew_command(&mut self, addon: OwOAddonId, cx: &mut Context<Self>) {
+        let brew_cmd = addon.brew_install_command().to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(brew_cmd));
+        self.push_toast(
+            ToastRequest::new(
+                ToastKind::Success,
+                format!("Copied brew command for {}", addon.display_name()),
+            ),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Builds a hardened `UnixSpeakBridgeClient` resolved from `$HOME` and `[bridges] speak_socket_path`.
+    fn build_speak_client(&self) -> Option<UnixSpeakBridgeClient> {
+        let home = std::env::var("HOME").ok()?;
+        if home.trim().is_empty() {
+            return None;
+        }
+        Some(UnixSpeakBridgeClient::from_home(
+            Path::new(&home),
+            self.bridges_config.speak_socket_path.as_deref(),
+        ))
+    }
+
+    /// Queries `OwO Speak` status and bounded transcript list on Apple Silicon E-cores (`ThreadQosClass::Utility`).
+    pub(crate) fn refresh_speak_transcripts(&mut self, cx: &mut Context<Self>) {
+        if !self.effective_speak_transcripts_enabled() {
+            self.transcripts_panel.clear();
+            self.speak_fetch_task = None;
+            return;
+        }
+        let Some(client) = self.build_speak_client() else {
+            self.transcripts_panel.loading = false;
+            self.transcripts_panel.status = None;
+            self.transcripts_panel.unavailable_message =
+                Some("HOME directory unavailable for OwO Speak control.sock".to_string());
+            cx.notify();
+            return;
+        };
+        self.transcripts_panel.generation = self.transcripts_panel.generation.wrapping_add(1);
+        let generation = self.transcripts_panel.generation;
+        self.transcripts_panel.loading = true;
+        self.transcripts_panel.security_error = None;
+        self.transcripts_panel.unavailable_message = None;
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+
+        self.speak_fetch_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                let status = client.fetch_status()?;
+                let page = client.list_transcripts(0, DEFAULT_SPEAK_LIST_LIMIT)?;
+                Ok::<_, SpeakBridgeError>((status, page))
+            })
+            .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                if shell.transcripts_panel.generation != generation
+                    || !shell.effective_speak_transcripts_enabled()
+                {
+                    return;
+                }
+                shell.transcripts_panel.loading = false;
+                match outcome {
+                    Ok((status, page)) => {
+                        shell.transcripts_panel.status = Some(status);
+                        shell.transcripts_panel.transcripts = page.transcripts;
+                        shell.transcripts_panel.unavailable_message = None;
+                        shell.transcripts_panel.security_error = None;
+                    }
+                    Err(SpeakBridgeError::Unavailable(msg)) => {
+                        shell.transcripts_panel.status = None;
+                        shell.transcripts_panel.transcripts.clear();
+                        shell.transcripts_panel.selected_detail = None;
+                        shell.transcripts_panel.unavailable_message = Some(msg);
+                        shell.transcripts_panel.security_error = None;
+                    }
+                    Err(SpeakBridgeError::SecurityViolation(msg)) => {
+                        shell.transcripts_panel.status = None;
+                        shell.transcripts_panel.transcripts.clear();
+                        shell.transcripts_panel.selected_detail = None;
+                        shell.transcripts_panel.security_error = Some(msg);
+                    }
+                    Err(err) => {
+                        shell.transcripts_panel.status = None;
+                        shell.transcripts_panel.selected_detail = None;
+                        shell.transcripts_panel.unavailable_message = Some(err.to_string());
+                    }
+                }
+                shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+            });
+        }));
+    }
+
+    /// Fetches a single decrypted `OwO Speak` transcript over `control.sock` on Apple Silicon E-cores.
+    pub(crate) fn open_speak_transcript(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.effective_speak_transcripts_enabled() {
+            return;
+        }
+        let Some(client) = self.build_speak_client() else {
+            return;
+        };
+        self.transcripts_panel.generation = self.transcripts_panel.generation.wrapping_add(1);
+        let generation = self.transcripts_panel.generation;
+        self.transcripts_panel.loading = true;
+        self.transcripts_panel.unavailable_message = None;
+        self.transcripts_panel.security_error = None;
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+
+        self.speak_fetch_task = Some(cx.spawn(async move |this, cx| {
+            let outcome =
+                spawn_on_qos_queue(ThreadQosClass::Utility, move || client.get_transcript(&id))
+                    .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                if shell.transcripts_panel.generation != generation
+                    || !shell.effective_speak_transcripts_enabled()
+                {
+                    return;
+                }
+                shell.transcripts_panel.loading = false;
+                match outcome {
+                    Ok(detail) => {
+                        shell.transcripts_panel.selected_detail = Some(detail);
+                        shell.transcripts_panel.security_error = None;
+                        shell.transcripts_panel.unavailable_message = None;
+                    }
+                    Err(SpeakBridgeError::Unavailable(msg)) => {
+                        shell.transcripts_panel.status = None;
+                        shell.transcripts_panel.transcripts.clear();
+                        shell.transcripts_panel.selected_detail = None;
+                        shell.transcripts_panel.unavailable_message = Some(msg);
+                        shell.transcripts_panel.security_error = None;
+                    }
+                    Err(SpeakBridgeError::SecurityViolation(msg)) => {
+                        shell.transcripts_panel.status = None;
+                        shell.transcripts_panel.transcripts.clear();
+                        shell.transcripts_panel.selected_detail = None;
+                        shell.transcripts_panel.security_error = Some(msg);
+                    }
+                    Err(err) => {
+                        shell.transcripts_panel.selected_detail = None;
+                        shell.transcripts_panel.unavailable_message = Some(err.to_string());
+                    }
+                }
+                shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+            });
+        }));
+    }
+
+    /// Closes the open transcript detail viewer, cancels any in-flight detail fetch, and returns to the list.
+    pub(crate) fn close_speak_transcript_detail(&mut self, cx: &mut Context<Self>) {
+        self.transcripts_panel.generation = self.transcripts_panel.generation.wrapping_add(1);
+        self.speak_fetch_task = None;
+        self.transcripts_panel.loading = false;
+        self.transcripts_panel.close_detail();
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+    }
+
+    /// Copies a read-only `OwO Speak` transcript snippet to the macOS clipboard.
+    pub(crate) fn copy_speak_transcript_snippet(
+        &mut self,
+        snippet: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(snippet));
+        self.push_toast(
+            ToastRequest::new(ToastKind::Success, "Copied transcript snippet"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Opens the unified right drawer on `tab` (`Tickets`, `Artifacts`, or opt-in `Transcripts`), hiding sibling tabs cleanly.
     pub(crate) fn select_right_drawer_tab(
         &mut self,
         tab: RightDrawerTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.runtime.select_right_drawer_tab(tab) {
+        let effective_tab =
+            if tab == RightDrawerTab::Transcripts && !self.effective_speak_transcripts_enabled() {
+                RightDrawerTab::Tickets
+            } else {
+                tab
+            };
+        match self.runtime.select_right_drawer_tab(effective_tab) {
             Ok(()) => {
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
-                if tab == RightDrawerTab::Tickets {
+                if effective_tab == RightDrawerTab::Transcripts {
+                    self.refresh_speak_transcripts(cx);
+                }
+                if effective_tab != RightDrawerTab::Artifact {
                     self.focus_handle.focus(window);
                 }
             }
@@ -10567,6 +11013,11 @@ impl CockpitShell {
             self.handle_tickets_modal_key_down(event, window, cx);
             return;
         }
+        if self.addons_panel.has_overlay_open() && event.keystroke.key == "escape" {
+            cx.stop_propagation();
+            self.dismiss_addons_overlays(cx);
+            return;
+        }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
 
@@ -11771,6 +12222,7 @@ impl CockpitShell {
             || self.kanban_modal.is_visible()
             || self.ticket_detail_modal.is_visible()
             || self.close_confirm_modal.is_some()
+            || self.addons_panel.has_overlay_open()
     }
 
     /// Pauses the native ambient bar and hides/restores the docked Artifact `WKWebView`
@@ -11937,13 +12389,19 @@ impl CockpitShell {
             return;
         };
         let initial_prev_ticks = monitor.last_cpu_ticks(target.host_id());
+        let usage_override = self.bridges_config.usage_tsv_path.clone();
         self.system_monitor_poll_task = Some(cx.spawn(async move |this, cx| {
             let mut prev_ticks = initial_prev_ticks;
             loop {
                 let target_for_poll = target.clone();
                 let ticks_for_poll = prev_ticks.clone();
+                let override_for_poll = usage_override.clone();
                 let result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                    collect_metrics_for_host(&target_for_poll, ticks_for_poll.as_ref())
+                    collect_metrics_for_host_with_override(
+                        &target_for_poll,
+                        ticks_for_poll.as_ref(),
+                        override_for_poll.as_deref(),
+                    )
                 })
                 .await;
 
@@ -11957,14 +12415,16 @@ impl CockpitShell {
                     match result {
                         Ok(snapshot) => {
                             prev_ticks = snapshot.raw_cpu_ticks.clone();
-                            shell.status_bar_usage_by_host.insert(
-                                snapshot.host_id.clone(),
-                                CachedHostUsage::from_collected(
-                                    snapshot.agent_usage.clone(),
-                                    snapshot.collected_at_epoch_secs,
-                                    Instant::now(),
-                                ),
-                            );
+                            if shell.bridges_config.usage_pill_enabled {
+                                shell.status_bar_usage_by_host.insert(
+                                    snapshot.host_id.clone(),
+                                    CachedHostUsage::from_collected(
+                                        snapshot.agent_usage.clone(),
+                                        snapshot.collected_at_epoch_secs,
+                                        Instant::now(),
+                                    ),
+                                );
+                            }
                             monitor.apply_snapshot(snapshot);
                         }
                         Err(err) => {
@@ -13851,8 +14311,11 @@ impl CockpitShell {
                 RightDrawerSliverProps {
                     tickets_count: self.tickets.cached_grouped.total_count(),
                     artifacts_count: self.runtime.active_session_artifacts().len(),
+                    transcripts_count: self.transcripts_panel.transcripts.len(),
+                    speak_transcripts_enabled: self.effective_speak_transcripts_enabled(),
                     tickets_syncing: self.tickets.is_syncing(),
                     artifacts_loading: self.remote_artifact_fetch.in_flight_label().is_some(),
+                    transcripts_loading: self.transcripts_panel.loading,
                 },
                 self.theme_colors,
                 cx,
@@ -13895,11 +14358,15 @@ impl CockpitShell {
             layout: preview_layout,
         });
         let now_ms = self.elapsed_ms();
+        let visibility = self.right_drawer_visibility();
+        let addons_popover_open = self.addons_panel.popover_open;
         let controller = self.runtime.controller();
         render_right_drawer(
             controller,
             RightDrawerProps {
                 active_tab,
+                visibility,
+                addons_popover_open,
                 width_px: drawer_width_px,
                 is_resizing: self.right_drawer_resize.is_dragging(),
                 tickets: &self.tickets,
@@ -13912,6 +14379,7 @@ impl CockpitShell {
                     show_configure_hosts: self.artifact_panel.show_configure_hosts(),
                     preview,
                 },
+                transcripts: &self.transcripts_panel,
             },
             self.theme_colors,
             cx,
@@ -13942,6 +14410,12 @@ impl CockpitShell {
                 Some(cached) => (&cached.state, cached.estimated_now_epoch_secs()),
                 None => (&UsageCacheState::Missing, current_epoch_secs()),
             };
+        let mut effective_status_bar = self.app_settings.status_bar;
+        if !self.bridges_config.usage_pill_enabled {
+            effective_status_bar.show_5h_quota = false;
+            effective_status_bar.show_7d_quota = false;
+            effective_status_bar.show_pace = false;
+        }
         let agy_context = active_session.and_then(|session| {
             if session.detected_agent == DetectedAgentKind::GeminiAntigravity
                 && !self.runtime.has_primary_context_telemetry(session.id)
@@ -13953,7 +14427,7 @@ impl CockpitShell {
         });
         project_status_bar_with_context(
             &StatusBarInput {
-                settings: self.app_settings.status_bar,
+                settings: effective_status_bar,
                 telemetry,
                 usage: usage_state,
                 now_epoch_secs: usage_now_epoch_secs,
@@ -14548,6 +15022,17 @@ impl Render for CockpitShell {
                     colors,
                     cx,
                 ))
+            })
+            .when(self.addons_panel.popover_open, |el| {
+                el.child(render_addons_popover_overlay(
+                    &self.addons_panel,
+                    self.effective_speak_transcripts_enabled(),
+                    colors,
+                    cx,
+                ))
+            })
+            .when_some(self.addons_panel.local_install_sheet, |el, addon| {
+                el.child(render_addon_install_sheet_overlay(addon, colors, cx))
             })
             .when_some(toast_overlay, |el, overlay| {
                 if toast_right_inset_px > 0.0 {

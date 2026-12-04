@@ -1,13 +1,18 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
 
 use crate::domain::{HostId, SessionTelemetry};
 use crate::error::CoreError;
 use crate::input::shell_single_quote;
 use crate::json::{JsonValue, parse_json};
 use crate::settings::StatusBarSettings;
+use crate::terminal_bridge::{
+    OWO_TOKEN_ALERT_HEX, OWO_TOKEN_HAPPY_HEX, OWO_TOKEN_IDLE_HEX, OWO_TOKEN_WORKING_HEX,
+};
 
 /// Load percentage below which CPU, memory, and storage bars render in green (`< 60%`).
 const LOAD_WARN_THRESHOLD_PERCENT: f32 = 60.0;
@@ -41,6 +46,22 @@ const STATUS_BAR_PLAN_RED_MIN_PERCENT: u8 = 80;
 const STATUS_BAR_SEGMENT_SEPARATOR: &str = " \u{00b7} ";
 /// Short initial CPU tick sampling window in milliseconds when no prior tick sample exists for a Host.
 pub const SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS: u64 = 120;
+/// Maximum byte size accepted when reading `$OWO_HOME/cache/usage.txt` fail-closed (`4 KiB`).
+pub const MAX_USAGE_CACHE_FILE_BYTES: usize = 4_096;
+/// Maximum Unicode scalar count retained for a reset countdown string (`3h36m`, `6d8h`).
+const MAX_USAGE_RESET_CHARS: usize = 32;
+/// macOS `<sys/fcntl.h>` `O_NOFOLLOW` refusing to follow symlinks atomically on `open(2)`.
+#[cfg(target_os = "macos")]
+const MACOS_O_NOFOLLOW: i32 = 0x0000_0100;
+/// macOS `<sys/fcntl.h>` `O_NONBLOCK` preventing blocking on unexpected FIFOs during `open(2)`.
+#[cfg(target_os = "macos")]
+const MACOS_O_NONBLOCK: i32 = 0x0000_0004;
+/// Canonical relative directory name for `$OWO_HOME` under `$HOME` (`~/.owo`).
+const CANONICAL_OWO_HOME_DIR_NAME: &str = ".owo";
+/// Legacy relative directory name for `$OWO_HOME` fallback under `$HOME` (`~/context`).
+const LEGACY_OWO_HOME_DIR_NAME: &str = "context";
+/// Relative path under `$OWO_HOME` holding the passive `OwO Monitor` / statusline usage TSV row.
+const OWO_HOME_USAGE_RELATIVE_PATH: &str = "cache/usage.txt";
 /// Primary relative path under `$HOME` checked for cached agent usage TSV data.
 const PRIMARY_USAGE_CACHE_RELATIVE_PATH: &str = "context/cache/usage.txt";
 /// Fallback relative path under `$HOME` checked when the primary usage cache is absent.
@@ -408,6 +429,55 @@ pub fn usage_percent(used: u64, total: u64) -> f32 {
     ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
 }
 
+/// Maps signed `pace_percent` and staleness to its canonical `owo-spec/tokens/tokens.json` hex color.
+pub const fn pace_state_token_hex(pace_percent: i32, stale: bool) -> &'static str {
+    if stale {
+        return OWO_TOKEN_IDLE_HEX;
+    }
+    match classify_pace_mood(pace_percent) {
+        PaceMood::Coasting | PaceMood::OnPace => OWO_TOKEN_HAPPY_HEX,
+        PaceMood::BurningFast => OWO_TOKEN_WORKING_HEX,
+        PaceMood::TorchingIt => OWO_TOKEN_ALERT_HEX,
+    }
+}
+
+/// Validates an absolute, control-char-free, traversal-free directory path supplied via `$OWO_HOME`.
+fn sanitize_owo_home_env(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw?.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+/// Resolves `$OWO_HOME` using the canonical 4-step precedence from `HARN-02`:
+/// 1. Explicit valid `$OWO_HOME` env override (trailing slash stripped),
+/// 2. `<home>/.owo` if it exists,
+/// 3. `<home>/context` if it exists (legacy fallback),
+/// 4. `<home>/.owo` default.
+pub fn resolve_owo_home_from_env(owo_home_env: Option<&str>, home_dir: &Path) -> PathBuf {
+    if let Some(explicit) = sanitize_owo_home_env(owo_home_env) {
+        return explicit;
+    }
+    let canonical = home_dir.join(CANONICAL_OWO_HOME_DIR_NAME);
+    if canonical.exists() {
+        return canonical;
+    }
+    let legacy = home_dir.join(LEGACY_OWO_HOME_DIR_NAME);
+    if legacy.exists() {
+        return legacy;
+    }
+    canonical
+}
+
 /// Returns the ordered `[primary, fallback]` usage cache paths under `home_dir`.
 pub fn usage_cache_candidate_paths(home_dir: &Path) -> [PathBuf; 2] {
     [
@@ -416,10 +486,91 @@ pub fn usage_cache_candidate_paths(home_dir: &Path) -> [PathBuf; 2] {
     ]
 }
 
+/// Resolves ordered passive usage TSV candidate paths honoring optional explicit override, `$OWO_HOME`,
+/// `~/.owo`, `~/context`, and legacy `~/.claude/statusline`.
+///
+/// When `explicit_override` is `Some`, returns only that configured path so a misconfigured or unsafe
+/// override fails closed rather than silently falling back to default paths.
+pub fn usage_cache_candidate_paths_with_env(
+    owo_home_env: Option<&str>,
+    home_dir: &Path,
+    explicit_override: Option<&Path>,
+) -> Vec<PathBuf> {
+    if let Some(explicit) = explicit_override {
+        return vec![explicit.to_path_buf()];
+    }
+    let mut candidates = Vec::with_capacity(4);
+    let mut push_unique = |candidate: PathBuf| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    if let Some(owo_home) = sanitize_owo_home_env(owo_home_env) {
+        push_unique(owo_home.join(OWO_HOME_USAGE_RELATIVE_PATH));
+    }
+    push_unique(
+        home_dir
+            .join(CANONICAL_OWO_HOME_DIR_NAME)
+            .join(OWO_HOME_USAGE_RELATIVE_PATH),
+    );
+    push_unique(home_dir.join(PRIMARY_USAGE_CACHE_RELATIVE_PATH));
+    push_unique(home_dir.join(FALLBACK_USAGE_CACHE_RELATIVE_PATH));
+    candidates
+}
+
+/// Strips control characters and caps length for untrusted usage TSV reset countdown labels.
+fn sanitize_usage_reset_field(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_USAGE_RESET_CHARS)
+        .collect()
+}
+
+/// Opens `path` with `O_NOFOLLOW | O_NONBLOCK`, verifies `fstat` regular file, and performs a bounded `<= MAX_USAGE_CACHE_FILE_BYTES` read.
+///
+/// Returns `Ok(None)` when `path` does not exist, `Ok(Some(text))` on valid bounded UTF-8 read,
+/// or `Err(())` when `path` is a symlink, non-regular file, oversized, or unreadable.
+fn read_usage_cache_file_hardened(path: &Path) -> Result<Option<String>, ()> {
+    if path
+        .to_str()
+        .is_some_and(|raw| raw.bytes().any(|b| b.is_ascii_control()))
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    options.custom_flags(MACOS_O_NOFOLLOW | MACOS_O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let metadata = file.metadata().map_err(|_| ())?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_USAGE_CACHE_FILE_BYTES as u64 {
+        return Err(());
+    }
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(metadata.len())
+            .unwrap_or(MAX_USAGE_CACHE_FILE_BYTES)
+            .min(MAX_USAGE_CACHE_FILE_BYTES),
+    );
+    let mut limited = file.take((MAX_USAGE_CACHE_FILE_BYTES as u64).saturating_add(1));
+    limited.read_to_end(&mut bytes).map_err(|_| ())?;
+    if bytes.len() > MAX_USAGE_CACHE_FILE_BYTES {
+        return Err(());
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| ())
+}
+
 /// Parses a 6-field tab-separated agent usage cache row (`epoch\t5h%\t5h_reset\t7d%\t7d_reset\tpace`).
 ///
 /// Returns `None` when fewer than 6 tab-separated fields exist, numeric fields fail to parse,
-/// or percentage values are non-finite.
+/// or percentage values are non-finite. Strips control characters from reset strings.
 pub fn parse_usage_tsv(raw: &str) -> Option<AgentUsageMetrics> {
     let line = raw
         .lines()
@@ -439,26 +590,26 @@ pub fn parse_usage_tsv(raw: &str) -> Option<AgentUsageMetrics> {
     Some(AgentUsageMetrics {
         epoch_secs,
         five_hour_percent: five_hour_percent.clamp(0.0, 100.0),
-        five_hour_reset: fields[2].trim().to_string(),
+        five_hour_reset: sanitize_usage_reset_field(fields[2]),
         seven_day_percent: seven_day_percent.clamp(0.0, 100.0),
-        seven_day_reset: fields[4].trim().to_string(),
+        seven_day_reset: sanitize_usage_reset_field(fields[4]),
         pace_percent,
     })
 }
 
-/// Reads and parses the agent usage cache under `home_dir`, checking primary before fallback (`PROG-074`).
-pub fn load_usage_cache_from_home(home_dir: &Path) -> UsageCacheState {
+/// Reads and parses the first readable usage cache from `candidates` using `O_NOFOLLOW`, regular-file `fstat`, and bounded reads (`RULE-027`).
+fn load_usage_cache_from_candidates(candidates: &[PathBuf]) -> UsageCacheState {
     let mut saw_existing_file = false;
-    for path in usage_cache_candidate_paths(home_dir) {
-        match fs::read_to_string(&path) {
-            Ok(contents) => {
+    for path in candidates {
+        match read_usage_cache_file_hardened(path) {
+            Ok(Some(contents)) => {
                 saw_existing_file = true;
                 if let Some(parsed) = parse_usage_tsv(&contents) {
                     return UsageCacheState::Available(parsed);
                 }
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(_) => {
+            Ok(None) => {}
+            Err(()) => {
                 saw_existing_file = true;
             }
         }
@@ -468,6 +619,23 @@ pub fn load_usage_cache_from_home(home_dir: &Path) -> UsageCacheState {
     } else {
         UsageCacheState::Missing
     }
+}
+
+/// Reads and parses the agent usage cache under `home_dir`, checking primary before fallback (`PROG-074`).
+pub fn load_usage_cache_from_home(home_dir: &Path) -> UsageCacheState {
+    let candidates = usage_cache_candidate_paths(home_dir);
+    load_usage_cache_from_candidates(&candidates)
+}
+
+/// Reads and parses the passive `$OWO_HOME/cache/usage.txt` cache across the 4-step resolver (`$OWO_HOME` -> `~/.owo` -> `~/context` -> legacy).
+pub fn load_usage_cache_from_env(
+    owo_home_env: Option<&str>,
+    home_dir: &Path,
+    explicit_override: Option<&Path>,
+) -> UsageCacheState {
+    let candidates =
+        usage_cache_candidate_paths_with_env(owo_home_env, home_dir, explicit_override);
+    load_usage_cache_from_candidates(&candidates)
 }
 
 /// Parses per-core CPU tick lines emitted by either macOS Mach probes (`cpuN user sys idle nice`)
@@ -1258,18 +1426,22 @@ pub fn project_status_bar_with_context(
     })
 }
 
-/// Shared POSIX shell fragment emitting `===USAGE===` from primary or fallback usage cache paths,
-/// and optionally emitting `===AGY_USAGE===` via `agy usage --json` when the cache is missing,
-/// unreadable, or stale (`> USAGE_STALE_THRESHOLD_SECS`) (`RULE-027`).
+/// Shared POSIX shell fragment emitting `===USAGE===` from `$OWO_HOME`, `~/.owo`, `~/context`,
+/// or legacy usage cache paths, and optionally emitting `===AGY_USAGE===` via `agy usage --json`
+/// when the cache is missing, unreadable, or stale (`> USAGE_STALE_THRESHOLD_SECS`) (`RULE-027`).
 fn remote_usage_cache_shell_snippet(include_agy_usage_fallback: bool) -> String {
     if !include_agy_usage_fallback {
         return format!(
             "echo '{REMOTE_METRICS_SECTION_USAGE}'; \
-            if [ -s \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+            if [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\" ]; then \
+                cat \"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\" 2>/dev/null; \
+            elif [ -s \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\" ]; then \
+                cat \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\" 2>/dev/null; \
+            elif [ -s \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
                 cat \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
             elif [ -s \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
                 cat \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
-            elif [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+            elif [ -e \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
                 true; \
             else \
                 echo '{REMOTE_USAGE_MISSING_SENTINEL}'; \
@@ -1280,13 +1452,19 @@ fn remote_usage_cache_shell_snippet(include_agy_usage_fallback: bool) -> String 
     format!(
         "echo '{REMOTE_METRICS_SECTION_USAGE}'; \
         USAGE_FILE=''; \
-        if [ -s \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+        if [ -n \"${{OWO_HOME:-}}\" ] && [ -s \"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\" ]; then \
+            USAGE_FILE=\"$OWO_HOME/{OWO_HOME_USAGE_RELATIVE_PATH}\"; \
+            cat \"$USAGE_FILE\" 2>/dev/null; \
+        elif [ -s \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\" ]; then \
+            USAGE_FILE=\"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\"; \
+            cat \"$USAGE_FILE\" 2>/dev/null; \
+        elif [ -s \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
             USAGE_FILE=\"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\"; \
             cat \"$USAGE_FILE\" 2>/dev/null; \
         elif [ -s \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
             USAGE_FILE=\"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\"; \
             cat \"$USAGE_FILE\" 2>/dev/null; \
-        elif [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+        elif [ -e \"$HOME/{CANONICAL_OWO_HOME_DIR_NAME}/{OWO_HOME_USAGE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
             true; \
         else \
             echo '{REMOTE_USAGE_MISSING_SENTINEL}'; \

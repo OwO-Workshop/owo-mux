@@ -1,5 +1,7 @@
-use owo_mux_core::{StatusBarSegment, StatusBarTone, StatusBarView, ThemeColors};
 use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
+use owo_mux_core::{
+    StatusBarSegment, StatusBarSegmentKind, StatusBarTone, StatusBarView, ThemeColors,
+};
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
@@ -25,13 +27,24 @@ pub(crate) const fn status_bar_tone_color(tone: StatusBarTone, colors: ThemeColo
 }
 
 /// Renders one telemetry or plan-quota segment (`prefix`, tone-colored `value`, and optional dim `suffix`).
+///
+/// Renders `StatusBarSegmentKind::Pace` as a crisp rounded badge using `tokens.json` state colors.
 fn render_status_bar_segment(segment: &StatusBarSegment, colors: ThemeColors) -> impl IntoElement {
     let value_color = status_bar_tone_color(segment.tone, colors);
+    let is_pace_badge = segment.kind == StatusBarSegmentKind::Pace;
     div()
         .flex_shrink_0()
         .flex()
         .items_center()
         .gap_0p5()
+        .when(is_pace_badge, |el| {
+            el.h(px(STATUS_BAR_PILL_HEIGHT_PX))
+                .px_1p5()
+                .rounded_sm()
+                .bg(rgb(colors.bg_surface))
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+        })
         .when(!segment.prefix.is_empty(), |el| {
             el.child(
                 div()
