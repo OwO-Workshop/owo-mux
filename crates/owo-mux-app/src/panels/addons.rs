@@ -124,24 +124,17 @@ pub(crate) fn is_addon_locally_installed(
     }
 }
 
-/// Extracts a concise single-line sanitized diagnostic from subprocess stderr/stdout without panicking (`RULE-025`).
-pub(crate) fn sanitize_lifecycle_error_output(
-    stderr: &[u8],
-    stdout: &[u8],
-    fallback: &str,
-) -> String {
-    let stderr_text = String::from_utf8_lossy(stderr);
-    let stdout_text = String::from_utf8_lossy(stdout);
-    let first_line = stderr_text
-        .lines()
-        .chain(stdout_text.lines())
-        .map(str::trim)
-        .find(|line| !line.is_empty());
-    let Some(raw) = first_line else {
-        return fallback.to_string();
-    };
+/// Returns `true` when `line` starts with ASCII `prefix` regardless of case without panicking on UTF-8 boundaries.
+fn starts_with_ignore_ascii_case(line: &str, prefix: &str) -> bool {
+    line.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Normalizes a single subprocess output line by collapsing control chars/whitespace and capping length.
+fn clean_lifecycle_error_line(raw: &str) -> String {
     let mut cleaned = String::new();
     let mut prev_space = false;
+    let mut char_count = 0usize;
     for ch in raw.chars() {
         let mapped = if ch.is_control() { ' ' } else { ch };
         if mapped == ' ' {
@@ -154,16 +147,44 @@ pub(crate) fn sanitize_lifecycle_error_output(
             prev_space = false;
             cleaned.push(mapped);
         }
-        if cleaned.chars().count() >= MAX_LIFECYCLE_ERROR_CHARS {
+        char_count += 1;
+        if char_count >= MAX_LIFECYCLE_ERROR_CHARS {
             break;
         }
     }
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed.to_string()
+    cleaned.trim().to_string()
+}
+
+/// Extracts a concise single-line sanitized diagnostic from subprocess stderr/stdout without panicking (`RULE-025`).
+pub(crate) fn sanitize_lifecycle_error_output(
+    stderr: &[u8],
+    stdout: &[u8],
+    fallback: &str,
+) -> String {
+    let stderr_text = String::from_utf8_lossy(stderr);
+    let stdout_text = String::from_utf8_lossy(stdout);
+    let mut last_non_banner: Option<String> = None;
+    let mut last_non_empty: Option<String> = None;
+
+    for raw in stderr_text.lines().chain(stdout_text.lines()) {
+        let cleaned = clean_lifecycle_error_line(raw);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if starts_with_ignore_ascii_case(&cleaned, "error:") {
+            return cleaned;
+        }
+        let is_banner_or_warning =
+            cleaned.starts_with("==>") || starts_with_ignore_ascii_case(&cleaned, "warning:");
+        if !is_banner_or_warning {
+            last_non_banner = Some(cleaned.clone());
+        }
+        last_non_empty = Some(cleaned);
     }
+
+    last_non_banner
+        .or(last_non_empty)
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// Renders the inline install card directly under the flush Context Tile Grid when `Dictation` is selected and `OwO Speak` is not installed.
@@ -647,10 +668,54 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_lifecycle_error_output_picks_first_clean_line_or_fallback() {
+    fn sanitize_lifecycle_error_output_extracts_error_line_and_skips_homebrew_banners() {
         assert_eq!(
-            sanitize_lifecycle_error_output(b"\n  Error:\x07  cask not found \nsecond", b"", "fallback"),
+            sanitize_lifecycle_error_output(
+                b"\n  Error:\x07  cask not found \nsecond",
+                b"",
+                "fallback"
+            ),
             "Error: cask not found"
+        );
+        assert_eq!(
+            sanitize_lifecycle_error_output(
+                b"==> Auto-updating Homebrew...\nWarning: something\nError: Cask 'foo' is unavailable\n",
+                b"",
+                "fallback"
+            ),
+            "Error: Cask 'foo' is unavailable"
+        );
+        assert_eq!(
+            sanitize_lifecycle_error_output(
+                b"==> Auto-updating Homebrew...\nwarning: outdated tap\nerror: lowercase error line\nError: second error\n",
+                b"",
+                "fallback"
+            ),
+            "error: lowercase error line"
+        );
+        assert_eq!(
+            sanitize_lifecycle_error_output(
+                b"==> Auto-updating Homebrew...\nWarning: something\nfirst detail\nlast actionable detail\n",
+                b"",
+                "fallback"
+            ),
+            "last actionable detail"
+        );
+        assert_eq!(
+            sanitize_lifecycle_error_output(
+                b"==> Auto-updating Homebrew...\n",
+                b"Error: stdout cask failure\n",
+                "fallback"
+            ),
+            "Error: stdout cask failure"
+        );
+        assert_eq!(
+            sanitize_lifecycle_error_output(
+                b"==> Auto-updating Homebrew...\nWarning: only banners\n",
+                b"",
+                "fallback"
+            ),
+            "Warning: only banners"
         );
         assert_eq!(
             sanitize_lifecycle_error_output(b"   \n", b"stdout failure", "fallback"),

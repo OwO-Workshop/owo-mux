@@ -8965,9 +8965,11 @@ impl CockpitShell {
         )
     }
 
-    /// Returns `true` when the `OwO Control` Context Tile is visible in the flush top tile grid.
+    /// Returns `true` when the `OwO Control` Context Tile is visible in the flush top tile grid
+    /// (only when locally installed and not hidden, since standalone `OwO Control.app` is retired).
     const fn effective_control_tile_visible(&self) -> bool {
         !self.app_settings.control_tile_hidden
+            && self.addons_state.is_installed(OwOAddonId::Control)
     }
 
     /// Sets the persisted `OwO Speak` `Dictation` tile visibility mode (`Auto`, `Always`, or `Hidden`).
@@ -9170,8 +9172,7 @@ impl CockpitShell {
                         }
                     }
                 };
-                let output = std::process::Command::new(&resolved_program)
-                    .args(cmd.args)
+                let output = build_addon_lifecycle_process(&resolved_program, cmd.program, cmd.args)
                     .output()
                     .map_err(|err| format!("failed to run `{}`: {err}", cmd.program))?;
                 if output.status.success() {
@@ -19646,6 +19647,26 @@ struct LocalArtifactReconcileOutcome {
     restored_count: usize,
 }
 
+/// Builds the subprocess `Command` for an add-on lifecycle action, disabling Homebrew auto-updates and env hints for `brew`.
+fn build_addon_lifecycle_process(
+    resolved_program: &Path,
+    program_name: &str,
+    args: &[&str],
+) -> std::process::Command {
+    let mut command = std::process::Command::new(resolved_program);
+    command.args(args);
+    if program_name == "brew"
+        || resolved_program
+            .file_name()
+            .is_some_and(|name| name == "brew")
+    {
+        command
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+            .env("HOMEBREW_NO_ENV_HINTS", "1");
+    }
+    command
+}
+
 /// Searches `PATH` and standard macOS Homebrew binary prefixes for an executable named `program` (zero shell interpolation).
 fn resolve_executable_path(program: &str, fallback_dirs: &[&str]) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -23650,5 +23671,39 @@ command = "true"
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn build_addon_lifecycle_process_disables_homebrew_auto_update_only_for_brew() {
+        let brew_cmd = build_addon_lifecycle_process(
+            Path::new("/opt/homebrew/bin/brew"),
+            "brew",
+            &["install", "--cask", "owo-workshop/tap/owo-speak"],
+        );
+        let brew_envs: Vec<(String, Option<String>)> = brew_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            brew_envs.contains(&(
+                "HOMEBREW_NO_AUTO_UPDATE".to_string(),
+                Some("1".to_string())
+            ))
+        );
+        assert!(
+            brew_envs.contains(&("HOMEBREW_NO_ENV_HINTS".to_string(), Some("1".to_string())))
+        );
+
+        let owo_cmd = build_addon_lifecycle_process(
+            Path::new("/opt/homebrew/bin/owo"),
+            "owo",
+            &["install", "speak"],
+        );
+        assert_eq!(owo_cmd.get_envs().count(), 0);
     }
 }
