@@ -493,7 +493,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(43)
+            Some(45)
         );
         assert_eq!(
             responses[3]
@@ -597,7 +597,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(55)
+            Some(57)
         );
         assert_eq!(
             responses[1]
@@ -637,7 +637,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(55)
+            Some(57)
         );
         assert_eq!(
             responses[1]
@@ -5652,6 +5652,102 @@ fn cli_settings_update_and_set_debug_mode_parity_and_validation() -> TestResult 
             flag: "--debug-mode",
             ..
         })
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn cli_debug_hud_and_bench_commands_parse_and_validate() -> TestResult {
+    let toggle = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "debug".into(),
+        "hud".into(),
+    ])?;
+    assert_eq!(
+        toggle,
+        CliCommand::Ctl {
+            command: ControlCommand::ToggleDebugHud { open: None },
+            socket_path: None,
+        }
+    );
+
+    let open_true = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "debug".into(),
+        "hud".into(),
+        "--open".into(),
+        "true".into(),
+    ])?;
+    assert_eq!(
+        open_true,
+        CliCommand::Ctl {
+            command: ControlCommand::ToggleDebugHud { open: Some(true) },
+            socket_path: None,
+        }
+    );
+
+    let open_false = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "debug".into(),
+        "hud".into(),
+        "--open=false".into(),
+    ])?;
+    assert_eq!(
+        open_false,
+        CliCommand::Ctl {
+            command: ControlCommand::ToggleDebugHud { open: Some(false) },
+            socket_path: None,
+        }
+    );
+
+    let bench = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "debug".into(),
+        "bench".into(),
+    ])?;
+    assert_eq!(
+        bench,
+        CliCommand::Ctl {
+            command: ControlCommand::RunDebugBenchmark,
+            socket_path: None,
+        }
+    );
+
+    let ui_hud = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "ui".into(),
+        "debug-hud".into(),
+        "open".into(),
+    ])?;
+    assert_eq!(
+        ui_hud,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::DebugHud { open: true },
+            },
+            socket_path: None,
+        }
+    );
+
+    let dup = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "debug".into(),
+        "hud".into(),
+        "--open".into(),
+        "true".into(),
+        "--open".into(),
+        "false".into(),
+    ]);
+    assert!(matches!(
+        dup,
+        Err(CliError::InvalidValue { flag: "--open", .. })
     ));
 
     Ok(())

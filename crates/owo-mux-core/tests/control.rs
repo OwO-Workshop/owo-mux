@@ -290,7 +290,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 43);
+    assert_eq!(tool_names.len(), 45);
     for expected in [
         "get_state",
         "get_settings",
@@ -300,6 +300,8 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "send_toast",
         "dismiss_toasts",
         "navigate_ui",
+        "toggle_debug_hud",
+        "run_debug_benchmark",
         "list_panels",
         "toggle_panel",
         "reset_layout",
@@ -375,7 +377,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 55);
+    assert_eq!(opt_in_names.len(), 57);
     for orchestrate_tool in [
         "create_session",
         "dispatch_ticket",
@@ -6243,6 +6245,191 @@ fn mcp_debug_mode_defaults_off_toggles_in_customize_tier_and_exposes_in_get_stat
     assert_eq!(
         debug_prop.get("type").and_then(JsonValue::as_str),
         Some("boolean")
+    );
+
+    Ok(())
+}
+
+#[test]
+fn mcp_debug_hud_and_benchmark_gate_fail_closed_and_track_state() -> TestResult {
+    let mut server = McpServer::new(
+        McpPolicy::default(),
+        SimControlServer::new_with_local_session()?,
+    );
+
+    let denied_hud = call_tool(
+        &mut server,
+        101,
+        "toggle_debug_hud",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    assert_eq!(
+        denied_hud
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let denied_hud_text = denied_hud
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(JsonValue::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("text"))
+        .and_then(JsonValue::as_str)
+        .ok_or("missing error text for gated toggle_debug_hud")?;
+    assert!(
+        denied_hud_text.contains("enable Debug Mode first"),
+        "unexpected gated HUD error: {denied_hud_text}"
+    );
+
+    let denied_bench = call_tool(
+        &mut server,
+        102,
+        "run_debug_benchmark",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    assert_eq!(
+        denied_bench
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut nav_denied_args = BTreeMap::new();
+    nav_denied_args.insert("target".into(), JsonValue::String("debug_hud".into()));
+    nav_denied_args.insert("action".into(), JsonValue::String("open".into()));
+    let denied_nav = call_tool(
+        &mut server,
+        103,
+        "navigate_ui",
+        JsonValue::Object(nav_denied_args),
+    )?;
+    assert_eq!(
+        denied_nav
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut enable_args = BTreeMap::new();
+    enable_args.insert("debug_mode".into(), JsonValue::Bool(true));
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        104,
+        "update_settings",
+        JsonValue::Object(enable_args),
+    )?)?;
+
+    let toggled_on = extract_tool_payload(&call_tool(
+        &mut server,
+        105,
+        "toggle_debug_hud",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        toggled_on.get("debug_hud_open").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let state_open = extract_tool_payload(&call_tool(
+        &mut server,
+        106,
+        "get_state",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        state_open.get("debug_hud_open").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        state_open
+            .get("ui")
+            .and_then(|u| u.get("debug_hud_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let bench_report = extract_tool_payload(&call_tool(
+        &mut server,
+        107,
+        "run_debug_benchmark",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    let bench_results = bench_report
+        .get("results")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing benchmark results array")?;
+    assert_eq!(bench_results.len(), 4);
+
+    let mut close_args = BTreeMap::new();
+    close_args.insert("open".into(), JsonValue::Bool(false));
+    let closed_hud = extract_tool_payload(&call_tool(
+        &mut server,
+        108,
+        "toggle_debug_hud",
+        JsonValue::Object(close_args),
+    )?)?;
+    assert_eq!(
+        closed_hud.get("debug_hud_open").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut nav_open_args = BTreeMap::new();
+    nav_open_args.insert("target".into(), JsonValue::String("debug_hud".into()));
+    nav_open_args.insert("action".into(), JsonValue::String("open".into()));
+    let nav_opened = extract_tool_payload(&call_tool(
+        &mut server,
+        109,
+        "navigate_ui",
+        JsonValue::Object(nav_open_args),
+    )?)?;
+    assert_eq!(
+        nav_opened
+            .get("ui")
+            .and_then(|u| u.get("debug_hud_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut disable_args = BTreeMap::new();
+    disable_args.insert("debug_mode".into(), JsonValue::Bool(false));
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        110,
+        "update_settings",
+        JsonValue::Object(disable_args),
+    )?)?;
+    let state_after_disable = extract_tool_payload(&call_tool(
+        &mut server,
+        111,
+        "get_state",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        state_after_disable
+            .get("debug_hud_open")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let tools_resp = call_mcp(&mut server, r#"{"jsonrpc":"2.0","id":112,"method":"tools/list"}"#)?;
+    let tools = tools_resp
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing tools array")?;
+    assert!(
+        tools
+            .iter()
+            .any(|t| t.get("name").and_then(JsonValue::as_str) == Some("toggle_debug_hud"))
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t.get("name").and_then(JsonValue::as_str) == Some("run_debug_benchmark"))
     );
 
     Ok(())

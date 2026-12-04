@@ -903,6 +903,10 @@ pub enum PaletteActionKind {
     ResetLayout,
     /// Toggles developer Debug Mode (gating the F3 performance HUD and in-app benchmarks).
     ToggleDebugMode,
+    /// Toggles the Minecraft F3-style live performance HUD overlay (requires Debug Mode).
+    ToggleDebugHud,
+    /// Runs the repeatable in-app performance benchmark suite (requires Debug Mode).
+    RunDebugBenchmark,
 }
 
 /// Artifact and WASM Panel actions surfaced in the Command Palette.

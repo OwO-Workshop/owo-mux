@@ -216,8 +216,11 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl ui command-palette (open [--query <text>] | close)
   owo-mux ctl ui icon-picker (open [--session <id>] | close)
   owo-mux ctl ui ambient-picker (open | close)
+  owo-mux ctl ui debug-hud (open | close)
   owo-mux ctl ui sidebar-mode (expanded | condensed)
   owo-mux ctl ui right-tab (tickets | artifacts)
+  owo-mux ctl debug hud [--open <bool>]
+  owo-mux ctl debug bench
   owo-mux ctl screenshot [--window main|settings] [--open] [--output <path>]
 
 Send Keys:
@@ -390,6 +393,7 @@ fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
         "settings" => parse_ctl_settings_args(cursor, socket_path),
         "toast" => parse_ctl_toast_args(cursor, socket_path),
         "ui" => parse_ctl_ui_args(cursor, socket_path),
+        "debug" => parse_ctl_debug_args(cursor, socket_path),
         "screenshot" => parse_ctl_screenshot_args(cursor, socket_path),
         _ => Err(CliError::UnknownArgument {
             command: "owo-mux ctl",
@@ -3416,6 +3420,12 @@ fn parse_ctl_ui_args(
             cursor,
             socket_path,
         ),
+        "debug-hud" | "debug_hud" => parse_ctl_ui_open_close(
+            "owo-mux ctl ui debug-hud",
+            |open| UiNavigationTarget::DebugHud { open },
+            cursor,
+            socket_path,
+        ),
         "ticket-detail" | "ticket_detail" => parse_ctl_ui_ticket_target(
             "owo-mux ctl ui ticket-detail",
             "ticket-detail open",
@@ -3485,6 +3495,63 @@ fn parse_ctl_ui_args(
             argument: target,
         }),
     }
+}
+
+/// Parses `owo-mux ctl debug (hud [--open <bool>] | bench)`.
+fn parse_ctl_debug_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let subcommand =
+        match consume_subcommand_token("owo-mux ctl debug", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+
+    match subcommand.as_str() {
+        "hud" => parse_ctl_debug_hud(cursor, socket_path),
+        "bench" => parse_ctl_no_arg_command(
+            "owo-mux ctl debug bench",
+            ControlCommand::RunDebugBenchmark,
+            cursor,
+            socket_path,
+        ),
+        _ => Err(CliError::UnknownArgument {
+            command: "owo-mux ctl debug",
+            argument: subcommand,
+        }),
+    }
+}
+
+/// Parses `owo-mux ctl debug hud [--open <bool>]`.
+fn parse_ctl_debug_hud(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut open: Option<bool> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--open", &mut cursor)? {
+            reject_duplicate_option(&open, "--open")?;
+            open = Some(parse_cli_bool("--open", &value)?);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "owo-mux ctl debug hud",
+            argument: arg,
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::ToggleDebugHud { open },
+        socket_path,
+    })
 }
 
 /// Parses `owo-mux ctl ui open --surface <config|mux|speak|hardware|harness|install|approve>` (or positional `<surface>`).

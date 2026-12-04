@@ -1046,6 +1046,8 @@ pub enum ShotDeltaKind {
     SpeakDictationTab,
     /// Center Stage switched from Terminal to `owo-ui://mux/` (`Settings` active in Left Sidebar `MENUS`) (`16`).
     CenterStageOwOUi,
+    /// Minecraft F3-style translucent Debug HUD overlay + live frame graph + benchmark card over Terminal (`17`).
+    DebugF3Hud,
 }
 
 /// Evaluates dimension and delta invariants for a non-baseline smoke shot compared to `baseline`.
@@ -1198,6 +1200,21 @@ pub fn evaluate_delta_shot_checks(
             )?);
             checks.push(check_panel_non_blank(
                 "center_stage_owo_ui_not_blank",
+                candidate,
+                regions.terminal,
+            )?);
+            return Ok(checks);
+        }
+        ShotDeltaKind::DebugF3Hud => {
+            checks.push(check_region_delta(
+                "debug_f3_hud_terminal_overlay_delta",
+                baseline,
+                candidate,
+                regions.terminal,
+                MIN_POPOVER_OVERLAY_DIFF_RATIO,
+            )?);
+            checks.push(check_panel_non_blank(
+                "debug_f3_hud_terminal_not_blank",
                 candidate,
                 regions.terminal,
             )?);
