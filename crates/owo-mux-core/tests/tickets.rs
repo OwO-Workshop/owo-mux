@@ -2002,3 +2002,229 @@ fn project_ticket_status_bar_filters_closed_fallback_blockers_and_handles_non_as
     assert_eq!(blocked_view.open_blocker_numbers, vec![13]);
     Ok(())
 }
+
+#[test]
+fn runbook_in_progress_predicate_handles_steps_labels_and_human_triage_precedence()
+-> Result<(), CoreError> {
+    let repo = RepoSlug::parse("owo-workshop/owo-mux")?;
+
+    let mut step1 = sample_ticket(&repo, 1, "Plan step");
+    step1.labels = vec!["runbook:01-plan".into()];
+    assert!(step1.is_runbook_in_progress());
+
+    let mut step7 = sample_ticket(&repo, 7, "PR step");
+    step7.labels = vec![READY_FOR_AGENT_LABEL.into(), "runbook:07-pr".into()];
+    assert!(step7.is_runbook_in_progress());
+
+    let mut step12 = sample_ticket(&repo, 12, "Comment cleanup step");
+    step12.labels = vec!["runbook:12-comment-cleanup".into()];
+    assert!(step12.is_runbook_in_progress());
+
+    let mut step13_human = sample_ticket(&repo, 13, "Human review");
+    step13_human.labels = vec![
+        READY_FOR_HUMAN_LABEL.into(),
+        "runbook:13-human-review".into(),
+    ];
+    assert!(!step13_human.is_runbook_in_progress());
+
+    let mut step13_plain = sample_ticket(&repo, 14, "Step 13 without triage label");
+    step13_plain.labels = vec!["runbook:13-human-review".into()];
+    assert!(!step13_plain.is_runbook_in_progress());
+
+    let mut step14_custom = sample_ticket(&repo, 15, "Custom step above 12");
+    step14_custom.labels = vec!["runbook:14-post-release".into()];
+    assert!(!step14_custom.is_runbook_in_progress());
+
+    let mut multi_to_13 = sample_ticket(&repo, 16, "Highest step is 13");
+    multi_to_13.labels = vec!["runbook:07-pr".into(), "runbook:13-human-review".into()];
+    assert!(!multi_to_13.is_runbook_in_progress());
+
+    let mut in_progress_label = sample_ticket(&repo, 17, "Explicit in-progress");
+    in_progress_label.labels = vec!["IN-PROGRESS".into()];
+    assert!(in_progress_label.is_runbook_in_progress());
+
+    let mut status_in_progress = sample_ticket(&repo, 18, "Namespaced in-progress");
+    status_in_progress.labels = vec!["Status:In-Progress".into()];
+    assert!(status_in_progress.is_runbook_in_progress());
+
+    let mut step7_triage = sample_ticket(&repo, 19, "Runbook paused for triage");
+    step7_triage.labels = vec!["runbook:07-pr".into(), NEEDS_TRIAGE_LABEL.into()];
+    assert!(!step7_triage.is_runbook_in_progress());
+
+    let mut in_progress_info = sample_ticket(&repo, 20, "In-progress waiting on info");
+    in_progress_info.labels = vec!["in-progress".into(), NEEDS_INFO_LABEL.into()];
+    assert!(!in_progress_info.is_runbook_in_progress());
+
+    let mut ready_only = sample_ticket(&repo, 21, "Ready for agent only");
+    ready_only.labels = vec![READY_FOR_AGENT_LABEL.into()];
+    assert!(!ready_only.is_runbook_in_progress());
+
+    Ok(())
+}
+
+#[test]
+fn drawer_and_kanban_classify_active_runbook_steps_respect_blockers_and_sort_linked_first()
+-> Result<(), CoreError> {
+    let repo_a = RepoSlug::parse("owo-workshop/owo-mux")?;
+    let repo_b = RepoSlug::parse("owo-workshop/side-repo")?;
+
+    let mut runbook_pr = sample_ticket(&repo_a, 5, "Unlinked runbook step 7");
+    runbook_pr.labels = vec![READY_FOR_AGENT_LABEL.into(), "runbook:07-pr".into()];
+
+    let mut explicit_in_progress = sample_ticket(&repo_b, 2, "Unlinked explicit in-progress");
+    explicit_in_progress.labels = vec!["in-progress".into()];
+
+    let mut status_in_progress = sample_ticket(&repo_a, 8, "Unlinked status:in-progress");
+    status_in_progress.labels = vec!["Status:In-Progress".into()];
+
+    let linked_later_number = sample_ticket(&repo_a, 20, "Linked live session higher number");
+    let linked_other_repo = sample_ticket(&repo_b, 10, "Linked live session side repo");
+
+    let mut human_review = sample_ticket(&repo_a, 30, "Step 13 awaiting human review");
+    human_review.labels = vec![
+        "runbook:13-human-review".into(),
+        READY_FOR_HUMAN_LABEL.into(),
+    ];
+
+    let mut blocked_runbook = sample_ticket(&repo_a, 31, "Blocked even with runbook step 3");
+    blocked_runbook.labels = vec!["runbook:03-implement".into()];
+    blocked_runbook.blocked_by_numbers = vec![40];
+
+    let mut blocked_linked_runbook = sample_ticket(
+        &repo_a,
+        32,
+        "Blocked with runbook but linked to live session",
+    );
+    blocked_linked_runbook.labels = vec!["runbook:03-implement".into()];
+    blocked_linked_runbook.blocked_by_numbers = vec![40];
+
+    let mut ready_frontier = sample_ticket(&repo_a, 40, "Unlinked ready-for-agent frontier");
+    ready_frontier.labels = vec![READY_FOR_AGENT_LABEL.into()];
+
+    let records = vec![
+        runbook_pr,
+        explicit_in_progress,
+        status_in_progress,
+        linked_later_number,
+        linked_other_repo,
+        human_review,
+        blocked_runbook,
+        blocked_linked_runbook,
+        ready_frontier,
+    ];
+
+    let mut linked_sessions = HashMap::new();
+    linked_sessions.insert(repo_a.ticket_id(20), SessionId::new(1));
+    linked_sessions.insert(repo_b.ticket_id(10), SessionId::new(2));
+    linked_sessions.insert(repo_a.ticket_id(32), SessionId::new(3));
+
+    let mut session_statuses = HashMap::new();
+    session_statuses.insert(SessionId::new(1), SessionStatus::Running);
+    session_statuses.insert(SessionId::new(2), SessionStatus::Stopped);
+    session_statuses.insert(SessionId::new(3), SessionStatus::Running);
+
+    let drawer = group_tickets(
+        &records,
+        &linked_sessions,
+        TicketFilter::AllWatchedRepos,
+        Some(&repo_a),
+    );
+    let drawer_active: Vec<(String, u64, Option<SessionId>, TicketState, u32)> = drawer
+        .active
+        .iter()
+        .map(|item| {
+            (
+                item.record.repository.name().to_string(),
+                item.record.number,
+                item.linked_session_id,
+                item.state,
+                item.active_blocker_count,
+            )
+        })
+        .collect();
+    assert_eq!(
+        drawer_active,
+        vec![
+            (
+                "owo-mux".to_string(),
+                20,
+                Some(SessionId::new(1)),
+                TicketState::Active,
+                0,
+            ),
+            (
+                "owo-mux".to_string(),
+                32,
+                Some(SessionId::new(3)),
+                TicketState::Active,
+                1,
+            ),
+            (
+                "side-repo".to_string(),
+                10,
+                Some(SessionId::new(2)),
+                TicketState::Active,
+                0,
+            ),
+            ("owo-mux".to_string(), 5, None, TicketState::Active, 0),
+            ("owo-mux".to_string(), 8, None, TicketState::Active, 0),
+            ("side-repo".to_string(), 2, None, TicketState::Active, 0),
+        ]
+    );
+    let drawer_blocked: Vec<u64> = drawer.blocked.iter().map(|t| t.record.number).collect();
+    assert_eq!(drawer_blocked, vec![31]);
+    let drawer_frontier: Vec<u64> = drawer.frontier.iter().map(|t| t.record.number).collect();
+    assert_eq!(drawer_frontier, vec![40, 30]);
+
+    let drawer_active_filter = group_tickets(
+        &records,
+        &linked_sessions,
+        TicketFilter::Active,
+        Some(&repo_a),
+    );
+    assert_eq!(drawer_active_filter.active.len(), 6);
+    assert!(drawer_active_filter.frontier.is_empty());
+    assert!(drawer_active_filter.blocked.is_empty());
+
+    let kanban = project_kanban_columns(
+        &records,
+        &linked_sessions,
+        &session_statuses,
+        TicketFilter::AllWatchedRepos,
+        Some(&repo_a),
+    );
+    let kanban_active: Vec<(String, u64, Option<SessionId>, TicketState, u32)> = kanban
+        .active
+        .iter()
+        .map(|card| {
+            (
+                card.grouped.record.repository.name().to_string(),
+                card.grouped.record.number,
+                card.grouped.linked_session_id,
+                card.grouped.state,
+                card.grouped.active_blocker_count,
+            )
+        })
+        .collect();
+    assert_eq!(kanban_active, drawer_active);
+    let kanban_needs_human: Vec<u64> = kanban
+        .needs_human
+        .iter()
+        .map(|card| card.grouped.record.number)
+        .collect();
+    assert_eq!(kanban_needs_human, vec![30]);
+    let kanban_blocked: Vec<u64> = kanban
+        .blocked
+        .iter()
+        .map(|card| card.grouped.record.number)
+        .collect();
+    assert_eq!(kanban_blocked, vec![31]);
+    let kanban_frontier: Vec<u64> = kanban
+        .frontier
+        .iter()
+        .map(|card| card.grouped.record.number)
+        .collect();
+    assert_eq!(kanban_frontier, vec![40]);
+
+    Ok(())
+}
