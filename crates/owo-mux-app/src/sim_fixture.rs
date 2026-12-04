@@ -936,6 +936,7 @@ fn build_showcase_metrics(
         seven_day_percent: 54.0,
         seven_day_reset: "4d11h".into(),
         pace_percent: 6,
+        five_hour_disabled: false,
     };
     let remote_usage = AgentUsageMetrics {
         epoch_secs: DEFAULT_SIM_EPOCH_SECS.saturating_sub(45),
@@ -944,6 +945,7 @@ fn build_showcase_metrics(
         seven_day_percent: 71.0,
         seven_day_reset: "3d04h".into(),
         pace_percent: -7,
+        five_hour_disabled: false,
     };
 
     let mut map = BTreeMap::new();

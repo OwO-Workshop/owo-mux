@@ -6,15 +6,16 @@ use std::thread;
 use std::time::Duration;
 
 use owo_mux_core::{
-    AgentUsageMetrics, AgySessionContext, AgyUsageThrottleCache, CoreError, CpuMetrics,
-    CpuTicksSample, DEFAULT_TOP_MEMORY_PROCESS_LIMIT, HostId, RemoteHostConfig,
+    AgyQuotaSnapshot, AgySessionContext, AgyUsageThrottleCache, CoreError, CpuMetrics,
+    CpuTicksSample, DEFAULT_TOP_MEMORY_PROCESS_LIMIT, HostId, QuotaProvider, RemoteHostConfig,
     SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS, SystemMetricsSnapshot, UsageCacheState,
-    build_remote_metrics_collection_script_with_agy, build_remote_usage_cache_script_with_options,
-    build_ssh_multiplexed_command_args, compute_cpu_metrics, current_epoch_ms,
-    expand_tilde_path_with_home, load_agy_session_context_from_home, load_usage_cache_from_env,
-    parse_agy_usage_json, parse_collected_metrics_output_with_agy,
-    parse_collected_usage_and_context_output, parse_df_storage, parse_ps_memory_by_process,
-    parse_top_cpu_usage, resolve_owo_home_from_env, usage_cache_candidate_paths_with_env,
+    build_remote_metrics_collection_script_with_agy_mode,
+    build_remote_usage_cache_script_for_provider, build_ssh_multiplexed_command_args,
+    compute_cpu_metrics, current_epoch_ms, expand_tilde_path_with_home,
+    load_agy_session_context_from_home, load_usage_cache_from_env, parse_agy_usage_pools_json,
+    parse_collected_metrics_output_with_agy, parse_collected_usage_and_context_output,
+    parse_df_storage, parse_ps_memory_by_process, parse_top_cpu_usage, resolve_owo_home_from_env,
+    usage_cache_candidate_paths_with_env,
 };
 
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
@@ -92,7 +93,31 @@ pub fn collect_metrics_for_host_with_override(
     }
 }
 
-/// Collects live CPU/RAM/Disk `SystemMetricsSnapshot` plus optional agent usage and `agy` session context
+/// Provider-isolated plan quota result collected for a single `(HostId, QuotaProvider)`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProviderQuotaResult {
+    /// Claude `usage.txt` cache reading (`QuotaProvider::Claude`); never falls back to `agy`.
+    Claude(UsageCacheState),
+    /// Antigravity multi-pool `agy usage --json` snapshot (`QuotaProvider::Antigravity`); never overridden by `usage.txt`.
+    Antigravity(Option<AgyQuotaSnapshot>),
+    /// Codex or non-plan provider (no subscription plan quota fetched).
+    None,
+}
+
+/// Result of a `⌘R` full Host refresh collecting CPU/RAM/Disk plus separate Claude and Antigravity quota payloads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FullRefreshMetricsResult {
+    /// Latest CPU/RAM/Disk system snapshot (`agent_usage` reflects Claude `usage.txt` only).
+    pub snapshot: SystemMetricsSnapshot,
+    /// Isolated Claude `usage.txt` reading when `collect_usage` was enabled.
+    pub claude_usage: Option<UsageCacheState>,
+    /// Isolated Antigravity multi-pool quota snapshot when `collect_usage` was enabled.
+    pub agy_quota: Option<AgyQuotaSnapshot>,
+    /// Direct `agy` session transcript context for the active `agy` session cwd, if requested.
+    pub agy_context: Option<AgySessionContext>,
+}
+
+/// Collects live CPU/RAM/Disk `SystemMetricsSnapshot` plus optional Claude `usage.txt` and `agy` session context
 /// for the Bottom Status Bar on Apple Silicon E-cores (`ThreadQosClass::Utility`).
 ///
 /// Reuses `previous_cpu_ticks` for zero-sleep CPU deltas. When `collect_usage` is `false`, skips reading
@@ -104,7 +129,106 @@ pub fn collect_status_bar_metrics_for_host(
     active_agy_cwd: Option<&str>,
     explicit_usage_override: Option<&str>,
 ) -> Result<(SystemMetricsSnapshot, Option<AgySessionContext>), CoreError> {
+    let provider = if active_agy_cwd.is_some() {
+        QuotaProvider::Antigravity
+    } else if collect_usage {
+        QuotaProvider::Claude
+    } else {
+        QuotaProvider::None
+    };
+    let (snapshot, _quota, agy_context) = collect_status_bar_metrics_for_host_and_provider(
+        target,
+        previous_cpu_ticks,
+        provider,
+        collect_usage,
+        active_agy_cwd,
+        explicit_usage_override,
+    )?;
+    Ok((snapshot, agy_context))
+}
+
+/// Collects live CPU/RAM/Disk `SystemMetricsSnapshot`, strictly provider-isolated plan quota for `provider`,
+/// and optional direct `agy` session context on Apple Silicon E-cores (`ThreadQosClass::Utility`).
+pub fn collect_status_bar_metrics_for_host_and_provider(
+    target: &MetricsHostTarget,
+    previous_cpu_ticks: Option<&CpuTicksSample>,
+    provider: QuotaProvider,
+    collect_usage: bool,
+    active_agy_cwd: Option<&str>,
+    explicit_usage_override: Option<&str>,
+) -> Result<(SystemMetricsSnapshot, ProviderQuotaResult, Option<AgySessionContext>), CoreError> {
     let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+    let now_epoch_secs = current_epoch_secs();
+    match target {
+        MetricsHostTarget::Local { host_id } => {
+            let collect_claude = collect_usage && provider == QuotaProvider::Claude;
+            let snapshot = collect_local_metrics_with_options(
+                host_id.clone(),
+                previous_cpu_ticks,
+                explicit_usage_override,
+                collect_claude,
+            )?;
+            let agy_quota = if collect_usage && provider == QuotaProvider::Antigravity {
+                collect_local_agy_quota(host_id, now_epoch_secs)
+            } else {
+                None
+            };
+            let quota = if collect_usage {
+                resolve_provider_quota_isolated(provider, snapshot.agent_usage.clone(), agy_quota)
+            } else {
+                ProviderQuotaResult::None
+            };
+            let agy_context = read_local_agy_session_context(active_agy_cwd);
+            Ok((snapshot, quota, agy_context))
+        }
+        MetricsHostTarget::RemoteSsh {
+            host_id,
+            ssh_alias,
+            remote_config,
+        } => {
+            let collect_claude = collect_usage && provider == QuotaProvider::Claude;
+            let collect_agy = collect_usage && provider == QuotaProvider::Antigravity;
+            let (snapshot, agy_quota) = collect_remote_metrics_and_agy_quota(
+                host_id.clone(),
+                ssh_alias,
+                remote_config.as_deref(),
+                previous_cpu_ticks,
+                collect_claude,
+                collect_agy,
+            )?;
+            let quota = if collect_usage {
+                resolve_provider_quota_isolated(provider, snapshot.agent_usage.clone(), agy_quota)
+            } else {
+                ProviderQuotaResult::None
+            };
+            let agy_context = if active_agy_cwd.is_some() {
+                let (_, _, ctx) = collect_provider_usage_and_agy_context_for_host(
+                    target,
+                    QuotaProvider::Antigravity,
+                    false,
+                    active_agy_cwd,
+                    explicit_usage_override,
+                )?;
+                ctx
+            } else {
+                None
+            };
+            Ok((snapshot, quota, agy_context))
+        }
+    }
+}
+
+/// Collects a full `⌘R` Host refresh returning CPU/RAM/Disk plus strictly separated Claude `usage.txt`
+/// and Antigravity multi-pool quota caches (refreshing both providers independently without bleed).
+pub fn collect_full_refresh_metrics_for_host(
+    target: &MetricsHostTarget,
+    previous_cpu_ticks: Option<&CpuTicksSample>,
+    collect_usage: bool,
+    active_agy_cwd: Option<&str>,
+    explicit_usage_override: Option<&str>,
+) -> Result<FullRefreshMetricsResult, CoreError> {
+    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+    let now_epoch_secs = current_epoch_secs();
     match target {
         MetricsHostTarget::Local { host_id } => {
             let snapshot = collect_local_metrics_with_options(
@@ -113,24 +237,39 @@ pub fn collect_status_bar_metrics_for_host(
                 explicit_usage_override,
                 collect_usage,
             )?;
+            let claude_usage = collect_usage.then(|| snapshot.agent_usage.clone());
+            let agy_quota = if collect_usage {
+                collect_local_agy_quota(host_id, now_epoch_secs)
+            } else {
+                None
+            };
             let agy_context = read_local_agy_session_context(active_agy_cwd);
-            Ok((snapshot, agy_context))
+            Ok(FullRefreshMetricsResult {
+                snapshot,
+                claude_usage,
+                agy_quota,
+                agy_context,
+            })
         }
         MetricsHostTarget::RemoteSsh {
             host_id,
             ssh_alias,
             remote_config,
         } => {
-            let snapshot = collect_remote_metrics_with_options(
+            let (snapshot, agy_quota) = collect_remote_metrics_and_agy_quota(
                 host_id.clone(),
                 ssh_alias,
                 remote_config.as_deref(),
                 previous_cpu_ticks,
                 collect_usage,
+                collect_usage,
             )?;
+            let claude_usage = collect_usage.then(|| snapshot.agent_usage.clone());
             let agy_context = if active_agy_cwd.is_some() {
-                collect_usage_and_agy_context_for_host_with_override(
+                collect_provider_usage_and_agy_context_for_host(
                     target,
+                    QuotaProvider::Antigravity,
+                    false,
                     active_agy_cwd,
                     explicit_usage_override,
                 )
@@ -139,7 +278,12 @@ pub fn collect_status_bar_metrics_for_host(
             } else {
                 None
             };
-            Ok((snapshot, agy_context))
+            Ok(FullRefreshMetricsResult {
+                snapshot,
+                claude_usage,
+                agy_quota,
+                agy_context,
+            })
         }
     }
 }
@@ -182,18 +326,18 @@ impl AgyUsageProbeGuard {
         }
     }
 
-    /// Finalizes the probe slot, recording a cooldown attempt only when `agy_attempted` is `true`.
-    fn finish(
+    /// Finalizes the probe slot with a multi-pool `AgyQuotaSnapshot`, recording a cooldown attempt only when `agy_attempted` is `true`.
+    fn finish_snapshot(
         mut self,
         agy_attempted: bool,
-        metrics: Option<AgentUsageMetrics>,
+        snapshot: Option<AgyQuotaSnapshot>,
         local_now_epoch_secs: i64,
     ) {
         self.finished = true;
         let mut cache = agy_usage_throttle_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.finish_probe(&self.host_id, agy_attempted, metrics, local_now_epoch_secs);
+        cache.finish_probe_snapshot(&self.host_id, agy_attempted, snapshot, local_now_epoch_secs);
     }
 }
 
@@ -208,15 +352,15 @@ impl Drop for AgyUsageProbeGuard {
     }
 }
 
-/// Returns the cached `agy usage --json` metrics for `host_id`, if any have been collected.
-fn cached_agy_usage_for_host(host_id: &HostId) -> Option<AgentUsageMetrics> {
+/// Returns the cached multi-pool `AgyQuotaSnapshot` for `host_id`, if any has been collected.
+fn cached_agy_quota_for_host(host_id: &HostId) -> Option<AgyQuotaSnapshot> {
     let cache = agy_usage_throttle_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.cached_metrics(host_id).cloned()
+    cache.cached_snapshot(host_id).cloned()
 }
 
-/// Clears the 60 s `agy usage --json` fallback cooldown for `host_id` so an explicit refresh probes immediately.
+/// Clears the 60 s `agy usage --json` cooldown for `host_id` so an explicit refresh probes immediately.
 pub fn invalidate_agy_usage_cache_for_host(host_id: &HostId) {
     let mut cache = agy_usage_throttle_cache()
         .lock()
@@ -224,20 +368,12 @@ pub fn invalidate_agy_usage_cache_for_host(host_id: &HostId) {
     cache.clear_host_cooldown(host_id);
 }
 
-/// Clears the 60 s `agy usage --json` fallback cooldown across every Host so an explicit `⌘R` refresh probes immediately.
+/// Clears the 60 s `agy usage --json` cooldown across every Host so an explicit `⌘R` refresh probes immediately.
 pub fn invalidate_all_agy_usage_caches() {
     let mut cache = agy_usage_throttle_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.clear_all_cooldowns();
-}
-
-/// Returns `true` when `usage.txt` cache state is missing, unreadable, or stale (`> 300 s`) and should fall back to `agy usage --json`.
-const fn usage_cache_needs_agy_fallback(state: &UsageCacheState, now_epoch_secs: i64) -> bool {
-    match state {
-        UsageCacheState::Available(usage) => usage.is_stale(now_epoch_secs),
-        UsageCacheState::Missing | UsageCacheState::Unreadable => true,
-    }
 }
 
 /// Returns `true` when `path` points to a regular executable file on this OS.
@@ -346,57 +482,56 @@ fn read_local_usage_cache(explicit_override: Option<&str>) -> UsageCacheState {
     load_usage_cache_from_env(owo_home.as_deref(), &home_path, explicit.as_deref())
 }
 
-/// Resolves local Host usage: uses fresh `usage.txt` first, falling back to throttled `agy usage --json` (`RULE-027`).
-fn resolve_local_usage_with_agy_fallback(
-    host_id: &HostId,
-    file_usage: UsageCacheState,
-    now_epoch_secs: i64,
-) -> UsageCacheState {
-    if !usage_cache_needs_agy_fallback(&file_usage, now_epoch_secs) {
-        return file_usage;
+/// Selects strictly the requested provider's quota payload without ever bleeding across providers (`RULE-027`).
+fn resolve_provider_quota_isolated(
+    provider: QuotaProvider,
+    claude_file_usage: UsageCacheState,
+    agy_quota: Option<AgyQuotaSnapshot>,
+) -> ProviderQuotaResult {
+    match provider {
+        QuotaProvider::Claude => ProviderQuotaResult::Claude(claude_file_usage),
+        QuotaProvider::Antigravity => ProviderQuotaResult::Antigravity(agy_quota),
+        QuotaProvider::Codex | QuotaProvider::None => ProviderQuotaResult::None,
     }
+}
+
+/// Collects local Antigravity multi-pool quota via throttled `agy usage --json` (`RULE-027`).
+///
+/// Strictly isolated to `QuotaProvider::Antigravity`: never reads or falls back to Claude `usage.txt`.
+fn collect_local_agy_quota(host_id: &HostId, now_epoch_secs: i64) -> Option<AgyQuotaSnapshot> {
     if let Some(guard) = AgyUsageProbeGuard::begin(host_id.clone(), now_epoch_secs) {
         let parsed = resolve_local_agy_binary()
             .and_then(|binary| run_local_command_path(&binary, &["usage", "--json"]))
-            .and_then(|stdout| parse_agy_usage_json(&stdout, now_epoch_secs));
-        guard.finish(true, parsed.clone(), current_epoch_secs());
+            .and_then(|stdout| parse_agy_usage_pools_json(&stdout, now_epoch_secs));
+        guard.finish_snapshot(true, parsed.clone(), current_epoch_secs());
         if let Some(fresh) = parsed {
-            return UsageCacheState::Available(fresh);
+            return Some(fresh);
         }
     }
-    if let Some(cached) = cached_agy_usage_for_host(host_id) {
-        return UsageCacheState::Available(cached);
-    }
-    file_usage
+    cached_agy_quota_for_host(host_id)
 }
 
-/// Reconciles remote `===USAGE===` and optional `===AGY_USAGE===` sections with the per-Host 60 s throttle cache (`RULE-027`).
-fn resolve_remote_usage_with_agy_cache(
+/// Reconciles a remote `===AGY_USAGE===` multi-pool probe with the per-Host 60 s Antigravity throttle cache (`RULE-027`).
+///
+/// Strictly isolated to `QuotaProvider::Antigravity`: never reads or gets overridden by Claude `usage.txt`.
+fn resolve_remote_agy_quota_with_cache(
     host_id: &HostId,
-    file_usage: UsageCacheState,
-    remote_epoch_secs: i64,
     agy_usage_attempted: bool,
-    agy_usage: Option<AgentUsageMetrics>,
+    agy_quota: Option<AgyQuotaSnapshot>,
     probe_guard: Option<AgyUsageProbeGuard>,
     local_now_epoch_secs: i64,
-) -> UsageCacheState {
+) -> Option<AgyQuotaSnapshot> {
     if let Some(guard) = probe_guard {
-        guard.finish(
+        guard.finish_snapshot(
             agy_usage_attempted,
-            agy_usage.clone(),
+            agy_quota.clone(),
             local_now_epoch_secs,
         );
     }
-    if !usage_cache_needs_agy_fallback(&file_usage, remote_epoch_secs) {
-        return file_usage;
+    if let Some(fresh) = agy_quota {
+        return Some(fresh);
     }
-    if let Some(fresh) = agy_usage {
-        return UsageCacheState::Available(fresh);
-    }
-    if let Some(cached) = cached_agy_usage_for_host(host_id) {
-        return UsageCacheState::Available(cached);
-    }
-    file_usage
+    cached_agy_quota_for_host(host_id)
 }
 
 /// Reads local `agy` session transcript context for `active_cwd` under `$HOME`, if present.
@@ -444,12 +579,104 @@ fn run_remote_ssh_script(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Collects the agent usage state (with throttled `agy usage --json` fallback), Host wall-clock epoch,
-/// and optional direct `agy` per-session transcript context for `active_cwd` on Apple Silicon E-cores (`ThreadQosClass::Utility`).
+/// Collects strictly provider-isolated plan quota, Host wall-clock epoch, and optional direct `agy`
+/// per-session transcript context for `active_cwd` on Apple Silicon E-cores (`ThreadQosClass::Utility`).
 ///
-/// Local reads resolve `$OWO_HOME/cache/usage.txt` -> `~/.owo/cache/usage.txt` -> `~/context/cache/usage.txt`
-/// -> `~/.claude/statusline/usage.txt` before falling back to `agy usage --json`. Remote SSH reads
-/// piggyback both fallback usage and `agy` transcript tail extraction onto a single warm multiplexed SSH round trip.
+/// `QuotaProvider::Claude` reads only `usage.txt` and never falls back to `agy usage --json`;
+/// `QuotaProvider::Antigravity` queries throttled `agy usage --json` and never reads `usage.txt`;
+/// `QuotaProvider::Codex` and `QuotaProvider::None` perform zero quota probes.
+pub fn collect_provider_usage_and_agy_context_for_host(
+    target: &MetricsHostTarget,
+    provider: QuotaProvider,
+    collect_usage: bool,
+    active_cwd: Option<&str>,
+    explicit_override: Option<&str>,
+) -> Result<(ProviderQuotaResult, i64, Option<AgySessionContext>), CoreError> {
+    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+    let now_epoch_secs = current_epoch_secs();
+    match target {
+        MetricsHostTarget::Local { host_id } => {
+            let quota = if !collect_usage {
+                ProviderQuotaResult::None
+            } else {
+                match provider {
+                    QuotaProvider::Claude => {
+                        ProviderQuotaResult::Claude(read_local_usage_cache(explicit_override))
+                    }
+                    QuotaProvider::Antigravity => {
+                        ProviderQuotaResult::Antigravity(collect_local_agy_quota(
+                            host_id,
+                            now_epoch_secs,
+                        ))
+                    }
+                    QuotaProvider::Codex | QuotaProvider::None => ProviderQuotaResult::None,
+                }
+            };
+            let agy_context = read_local_agy_session_context(active_cwd);
+            Ok((quota, now_epoch_secs, agy_context))
+        }
+        MetricsHostTarget::RemoteSsh {
+            host_id,
+            ssh_alias,
+            remote_config,
+        } => {
+            let want_agy_usage = collect_usage && provider == QuotaProvider::Antigravity;
+            let want_claude_usage = collect_usage && provider == QuotaProvider::Claude;
+            let want_context = active_cwd
+                .map(str::trim)
+                .is_some_and(|dir| !dir.is_empty());
+            if !want_agy_usage && !want_claude_usage && !want_context {
+                return Ok((ProviderQuotaResult::None, now_epoch_secs, None));
+            }
+            let probe_guard = if want_agy_usage {
+                AgyUsageProbeGuard::begin(host_id.clone(), now_epoch_secs)
+            } else {
+                None
+            };
+            let effective_provider = if want_claude_usage {
+                QuotaProvider::Claude
+            } else if want_agy_usage || want_context {
+                QuotaProvider::Antigravity
+            } else {
+                QuotaProvider::None
+            };
+            let script = build_remote_usage_cache_script_for_provider(
+                active_cwd,
+                effective_provider,
+                probe_guard.is_some(),
+            );
+            let stdout = run_remote_ssh_script(
+                "collect_provider_usage_and_agy_context_for_host",
+                ssh_alias,
+                remote_config.as_deref(),
+                &script,
+            )?;
+            let probe = parse_collected_usage_and_context_output(&stdout, now_epoch_secs);
+            let quota = if !collect_usage {
+                ProviderQuotaResult::None
+            } else {
+                match provider {
+                    QuotaProvider::Claude => ProviderQuotaResult::Claude(probe.usage_cache),
+                    QuotaProvider::Antigravity => {
+                        let resolved = resolve_remote_agy_quota_with_cache(
+                            host_id,
+                            probe.agy_usage_attempted,
+                            probe.agy_quota,
+                            probe_guard,
+                            current_epoch_secs(),
+                        );
+                        ProviderQuotaResult::Antigravity(resolved)
+                    }
+                    QuotaProvider::Codex | QuotaProvider::None => ProviderQuotaResult::None,
+                }
+            };
+            Ok((quota, probe.epoch_secs, probe.agy_context))
+        }
+    }
+}
+
+/// Collects the Claude `usage.txt` cache state, Host wall-clock epoch, and optional direct `agy`
+/// per-session transcript context for `active_cwd` on Apple Silicon E-cores (`ThreadQosClass::Utility`).
 pub fn collect_usage_and_agy_context_for_host(
     target: &MetricsHostTarget,
     active_cwd: Option<&str>,
@@ -463,49 +690,21 @@ pub fn collect_usage_and_agy_context_for_host_with_override(
     active_cwd: Option<&str>,
     explicit_override: Option<&str>,
 ) -> Result<(UsageCacheState, i64, Option<AgySessionContext>), CoreError> {
-    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
-    let now_epoch_secs = current_epoch_secs();
-    match target {
-        MetricsHostTarget::Local { host_id } => {
-            let file_usage = read_local_usage_cache(explicit_override);
-            let usage = if explicit_override.is_some() {
-                file_usage
-            } else {
-                resolve_local_usage_with_agy_fallback(host_id, file_usage, now_epoch_secs)
-            };
-            let agy_context = read_local_agy_session_context(active_cwd);
-            Ok((usage, now_epoch_secs, agy_context))
-        }
-        MetricsHostTarget::RemoteSsh {
-            host_id,
-            ssh_alias,
-            remote_config,
-        } => {
-            let probe_guard = AgyUsageProbeGuard::begin(host_id.clone(), now_epoch_secs);
-            let script =
-                build_remote_usage_cache_script_with_options(active_cwd, probe_guard.is_some());
-            let stdout = run_remote_ssh_script(
-                "collect_usage_and_agy_context_for_host",
-                ssh_alias,
-                remote_config.as_deref(),
-                &script,
-            )?;
-            let probe = parse_collected_usage_and_context_output(&stdout, now_epoch_secs);
-            let usage = resolve_remote_usage_with_agy_cache(
-                host_id,
-                probe.usage_cache,
-                probe.epoch_secs,
-                probe.agy_usage_attempted,
-                probe.agy_usage,
-                probe_guard,
-                current_epoch_secs(),
-            );
-            Ok((usage, probe.epoch_secs, probe.agy_context))
-        }
-    }
+    let (quota, epoch_secs, agy_context) = collect_provider_usage_and_agy_context_for_host(
+        target,
+        QuotaProvider::Claude,
+        true,
+        active_cwd,
+        explicit_override,
+    )?;
+    let usage = match quota {
+        ProviderQuotaResult::Claude(state) => state,
+        ProviderQuotaResult::Antigravity(_) | ProviderQuotaResult::None => UsageCacheState::Missing,
+    };
+    Ok((usage, epoch_secs, agy_context))
 }
 
-/// Collects only the agent usage cache TSV (with throttled `agy usage --json` fallback) and Host wall-clock epoch
+/// Collects only the Claude `usage.txt` cache TSV and Host wall-clock epoch
 /// for `target` on Apple Silicon E-cores (`ThreadQosClass::Utility`).
 pub fn collect_usage_cache_for_host(
     target: &MetricsHostTarget,
@@ -569,12 +768,7 @@ fn collect_local_metrics_with_options(
     let storage = parse_df_storage(&df_raw);
 
     let agent_usage = if collect_usage {
-        let file_usage = read_local_usage_cache(explicit_usage_override);
-        if explicit_usage_override.is_some() {
-            file_usage
-        } else {
-            resolve_local_usage_with_agy_fallback(&host_id, file_usage, collected_at_epoch_secs)
-        }
+        read_local_usage_cache(explicit_usage_override)
     } else {
         UsageCacheState::Missing
     };
@@ -621,6 +815,8 @@ fn collect_local_memory() -> owo_mux_core::MemoryMetrics {
 }
 
 /// Collects live metrics from a remote Host over its warm batch-mode OpenSSH connection (`RULE-027`).
+///
+/// Strictly isolates Claude `usage.txt` (`snapshot.agent_usage`) from Antigravity multi-pool quota.
 fn collect_remote_metrics_with_options(
     host_id: HostId,
     ssh_alias: &str,
@@ -628,15 +824,37 @@ fn collect_remote_metrics_with_options(
     previous_cpu_ticks: Option<&CpuTicksSample>,
     collect_usage: bool,
 ) -> Result<SystemMetricsSnapshot, CoreError> {
+    let (snapshot, _agy_quota) = collect_remote_metrics_and_agy_quota(
+        host_id,
+        ssh_alias,
+        remote_config,
+        previous_cpu_ticks,
+        collect_usage,
+        false,
+    )?;
+    Ok(snapshot)
+}
+
+/// Collects live remote CPU/RAM/Disk metrics along with independently isolated Claude `usage.txt`
+/// (`snapshot.agent_usage`) and optional Antigravity multi-pool `AgyQuotaSnapshot` in one SSH round trip.
+fn collect_remote_metrics_and_agy_quota(
+    host_id: HostId,
+    ssh_alias: &str,
+    remote_config: Option<&RemoteHostConfig>,
+    previous_cpu_ticks: Option<&CpuTicksSample>,
+    collect_claude_usage: bool,
+    collect_agy_quota: bool,
+) -> Result<(SystemMetricsSnapshot, Option<AgyQuotaSnapshot>), CoreError> {
     let local_now = current_epoch_secs();
-    let probe_guard = if collect_usage {
+    let probe_guard = if collect_agy_quota {
         AgyUsageProbeGuard::begin(host_id.clone(), local_now)
     } else {
         None
     };
-    let script = build_remote_metrics_collection_script_with_agy(
+    let script = build_remote_metrics_collection_script_with_agy_mode(
         previous_cpu_ticks.is_none(),
         probe_guard.is_some(),
+        true,
     );
     let stdout = run_remote_ssh_script("collect_remote_metrics", ssh_alias, remote_config, &script)?;
     let mut probe = parse_collected_metrics_output_with_agy(
@@ -645,21 +863,21 @@ fn collect_remote_metrics_with_options(
         previous_cpu_ticks,
         local_now,
     )?;
-    if collect_usage {
-        let resolved_usage = resolve_remote_usage_with_agy_cache(
-            &host_id,
-            probe.snapshot.agent_usage,
-            probe.snapshot.collected_at_epoch_secs,
-            probe.agy_usage_attempted,
-            probe.agy_usage,
-            probe_guard,
-            current_epoch_secs(),
-        );
-        probe.snapshot.agent_usage = resolved_usage;
-    } else {
+    if !collect_claude_usage {
         probe.snapshot.agent_usage = UsageCacheState::Missing;
     }
-    Ok(probe.snapshot)
+    let agy_quota = if collect_agy_quota {
+        resolve_remote_agy_quota_with_cache(
+            &host_id,
+            probe.agy_usage_attempted,
+            probe.agy_quota,
+            probe_guard,
+            current_epoch_secs(),
+        )
+    } else {
+        None
+    };
+    Ok((probe.snapshot, agy_quota))
 }
 
 #[cfg(target_os = "macos")]
@@ -759,14 +977,18 @@ mod tests {
     use std::ffi::OsString;
     use std::fs;
 
-    use owo_mux_core::{AgentUsageMetrics, HostId, UsageCacheState};
+    use owo_mux_core::{
+        AgentUsageMetrics, AgyQuotaPool, AgyQuotaPoolKind, AgyQuotaSnapshot, HostId,
+        QuotaProvider, QuotaWindowState, UsageCacheState,
+    };
 
     use super::{
-        AgyUsageProbeGuard, MetricsHostTarget, collect_metrics_for_host,
-        collect_status_bar_metrics_for_host, collect_usage_and_agy_context_for_host,
-        collect_usage_cache_for_host, invalidate_agy_usage_cache_for_host,
-        invalidate_all_agy_usage_caches, resolve_agy_binary_from,
-        resolve_remote_usage_with_agy_cache,
+        AgyUsageProbeGuard, MetricsHostTarget, ProviderQuotaResult, collect_metrics_for_host,
+        collect_provider_usage_and_agy_context_for_host, collect_status_bar_metrics_for_host,
+        collect_usage_and_agy_context_for_host, collect_usage_cache_for_host,
+        invalidate_agy_usage_cache_for_host, invalidate_all_agy_usage_caches,
+        resolve_agy_binary_from, resolve_provider_quota_isolated,
+        resolve_remote_agy_quota_with_cache,
     };
 
     #[test]
@@ -834,59 +1056,121 @@ mod tests {
     }
 
     #[test]
-    fn reconciles_remote_usage_fallback_and_60s_per_host_cache() {
-        let host = HostId::new("remote-agy-fallback-test-host");
-        let agy_metrics = AgentUsageMetrics {
+    fn isolates_claude_antigravity_codex_and_shell_quotas_without_cross_provider_bleed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host = HostId::new("remote-provider-isolation-test-host");
+        let agy_snapshot = AgyQuotaSnapshot {
             epoch_secs: 2_000,
-            five_hour_percent: 32.0,
-            five_hour_reset: "3h43m".into(),
-            seven_day_percent: 49.0,
-            seven_day_reset: "6d12h".into(),
-            pace_percent: -42,
+            pools: vec![
+                AgyQuotaPool {
+                    kind: AgyQuotaPoolKind::Gemini,
+                    name: "Gemini Models".into(),
+                    five_hour_state: QuotaWindowState::Disabled,
+                    seven_day_state: QuotaWindowState::Active(100),
+                    usage: AgentUsageMetrics {
+                        epoch_secs: 2_000,
+                        five_hour_percent: 0.0,
+                        five_hour_reset: String::new(),
+                        seven_day_percent: 100.0,
+                        seven_day_reset: "3d".into(),
+                        pace_percent: -52,
+                        five_hour_disabled: true,
+                    },
+                    has_real_reset: true,
+                },
+                AgyQuotaPool {
+                    kind: AgyQuotaPoolKind::ThirdParty,
+                    name: "Claude and GPT models".into(),
+                    five_hour_state: QuotaWindowState::Active(0),
+                    seven_day_state: QuotaWindowState::Active(4),
+                    usage: AgentUsageMetrics {
+                        epoch_secs: 2_000,
+                        five_hour_percent: 0.0,
+                        five_hour_reset: String::new(),
+                        seven_day_percent: 4.0,
+                        seven_day_reset: "6d".into(),
+                        pace_percent: 10,
+                        five_hour_disabled: false,
+                    },
+                    has_real_reset: true,
+                },
+            ],
         };
         let guard = AgyUsageProbeGuard::begin(host.clone(), 2_000);
         assert!(guard.is_some());
-        let resolved = resolve_remote_usage_with_agy_cache(
+        let resolved_agy = resolve_remote_agy_quota_with_cache(
             &host,
-            UsageCacheState::Missing,
-            2_000,
             true,
-            Some(agy_metrics.clone()),
+            Some(agy_snapshot.clone()),
             guard,
             2_000,
         );
-        assert_eq!(resolved, UsageCacheState::Available(agy_metrics.clone()));
+        assert_eq!(resolved_agy, Some(agy_snapshot.clone()));
 
         assert!(AgyUsageProbeGuard::begin(host.clone(), 2_030).is_none());
-        let throttled = resolve_remote_usage_with_agy_cache(
-            &host,
-            UsageCacheState::Missing,
-            2_030,
-            false,
-            None,
-            None,
-            2_030,
-        );
-        assert_eq!(throttled, UsageCacheState::Available(agy_metrics));
+        let throttled_agy =
+            resolve_remote_agy_quota_with_cache(&host, false, None, None, 2_030);
+        assert_eq!(throttled_agy, Some(agy_snapshot.clone()));
 
-        let fresh_file = AgentUsageMetrics {
+        let claude_missing = resolve_provider_quota_isolated(
+            QuotaProvider::Claude,
+            UsageCacheState::Missing,
+            Some(agy_snapshot.clone()),
+        );
+        assert_eq!(
+            claude_missing,
+            ProviderQuotaResult::Claude(UsageCacheState::Missing)
+        );
+
+        let claude_fresh = AgentUsageMetrics {
             epoch_secs: 2_025,
             five_hour_percent: 10.0,
             five_hour_reset: "4h".into(),
             seven_day_percent: 5.0,
             seven_day_reset: "6d".into(),
             pace_percent: 2,
+            five_hour_disabled: false,
         };
-        let file_wins = resolve_remote_usage_with_agy_cache(
-            &host,
-            UsageCacheState::Available(fresh_file.clone()),
-            2_030,
-            false,
-            None,
-            None,
-            2_030,
+        let agy_never_overridden = resolve_provider_quota_isolated(
+            QuotaProvider::Antigravity,
+            UsageCacheState::Available(claude_fresh.clone()),
+            Some(agy_snapshot.clone()),
         );
-        assert_eq!(file_wins, UsageCacheState::Available(fresh_file));
+        assert_eq!(
+            agy_never_overridden,
+            ProviderQuotaResult::Antigravity(Some(agy_snapshot.clone()))
+        );
+
+        assert_eq!(
+            resolve_provider_quota_isolated(
+                QuotaProvider::Codex,
+                UsageCacheState::Available(claude_fresh.clone()),
+                Some(agy_snapshot.clone()),
+            ),
+            ProviderQuotaResult::None
+        );
+        assert_eq!(
+            resolve_provider_quota_isolated(
+                QuotaProvider::None,
+                UsageCacheState::Available(claude_fresh),
+                Some(agy_snapshot),
+            ),
+            ProviderQuotaResult::None
+        );
+
+        let local_target = MetricsHostTarget::Local {
+            host_id: HostId::new("local"),
+        };
+        let (shell_quota, _, shell_ctx) = collect_provider_usage_and_agy_context_for_host(
+            &local_target,
+            QuotaProvider::None,
+            true,
+            None,
+            None,
+        )?;
+        assert_eq!(shell_quota, ProviderQuotaResult::None);
+        assert!(shell_ctx.is_none());
+        Ok(())
     }
 
     #[test]
@@ -934,10 +1218,10 @@ mod tests {
 
         let guard_a = AgyUsageProbeGuard::begin(host_a.clone(), 10_000)
             .ok_or("expected initial host_a guard")?;
-        guard_a.finish(true, None, 10_000);
+        guard_a.finish_snapshot(true, None, 10_000);
         let guard_b = AgyUsageProbeGuard::begin(host_b.clone(), 10_000)
             .ok_or("expected initial host_b guard")?;
-        guard_b.finish(true, None, 10_000);
+        guard_b.finish_snapshot(true, None, 10_000);
 
         assert!(AgyUsageProbeGuard::begin(host_a.clone(), 10_010).is_none());
         assert!(AgyUsageProbeGuard::begin(host_b.clone(), 10_010).is_none());
@@ -946,7 +1230,7 @@ mod tests {
         let reprobe_a = AgyUsageProbeGuard::begin(host_a.clone(), 10_010)
             .ok_or("expected host_a reprobe after targeted invalidation")?;
         assert!(AgyUsageProbeGuard::begin(host_b.clone(), 10_010).is_none());
-        reprobe_a.finish(true, None, 10_010);
+        reprobe_a.finish_snapshot(true, None, 10_010);
 
         assert!(AgyUsageProbeGuard::begin(host_a.clone(), 10_020).is_none());
         invalidate_all_agy_usage_caches();
