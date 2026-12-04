@@ -7,8 +7,8 @@ use gpui::{
     SharedString, Window, canvas, div, img, prelude::*, pulsating_between, px, rgb, rgba,
 };
 use owo_mux_core::{
-    CockpitController, ContextUsageLevel, Host, HostId, HostKind, PanelSlot, Session, SessionId,
-    SessionStatus, SidebarMenuItem, SidebarMode, ThemeColors,
+    CockpitController, ContextUsageLevel, Host, HostId, HostKind, OwOUiSurface, PanelSlot, Session,
+    SessionId, SessionStatus, SidebarMenuItem, SidebarMenuTarget, SidebarMode, ThemeColors,
 };
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
@@ -60,6 +60,14 @@ const DROP_EDGE_BAND_FRACTION: f32 = 0.25;
 const FOLDER_STATUS_DOT_PX: f32 = 7.0;
 /// Logical height in pixels of a compact clickable folder tile in the Condensed icon rail.
 const CONDENSED_FOLDER_TILE_HEIGHT_PX: f32 = 30.0;
+/// Logical width and height in pixels of the framed icon badge inside an Expanded Sidebar menu/app card.
+const SIDEBAR_MENU_ICON_BADGE_PX: f32 = 26.0;
+/// Logical width and height in pixels of the crisp geometric icon centered inside Sidebar menu/app badges.
+const SIDEBAR_MENU_ICON_SIZE_PX: f32 = 14.0;
+/// Logical width in pixels of the centered subtle horizontal divider above menu buttons in the Condensed rail.
+const CONDENSED_MENU_DIVIDER_WIDTH_PX: f32 = 22.0;
+/// Logical width and height in pixels of each framed menu/app icon button inside the Condensed rail list.
+const CONDENSED_MENU_BUTTON_SIZE_PX: f32 = 30.0;
 /// Compact overlay badge copy shown on a root Session row while hovering its center drop zone to create a folder.
 const GROUP_INTO_FOLDER_BADGE_LABEL: &str = "Group into folder";
 
@@ -1610,20 +1618,209 @@ fn render_shortcut_strip(
     strip
 }
 
-/// Renders one clickable Left Sidebar `MENUS` or `APPS` row in Expanded mode.
-fn render_expanded_sidebar_menu_row(
+/// Pure geometric icon variant rendered inside Sidebar menu and app cards (`RULE-027`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarMenuIconKind {
+    /// Two horizontal settings sliders (`OwOUiSurface::Mux`).
+    Sliders,
+    /// 2×2 module grid (`OwOUiSurface::Config`).
+    ModuleGrid,
+    /// 4-bar audio waveform (`OwOUiSurface::Speak`).
+    Waveform,
+    /// Framed chip/board icon (`OwOUiSurface::Hardware`).
+    HardwareChip,
+    /// 3-row checklist icon (`OwOUiSurface::Harness`).
+    Checklist,
+    /// Crisp downward install glyph (`OwOUiSurface::Install`).
+    InstallArrow,
+    /// Crisp approval checkmark glyph (`OwOUiSurface::Approve`).
+    Checkmark,
+    /// Folded-page document icon (`SidebarMenuTarget::ActiveArtifact`).
+    DocumentPage,
+    /// Minimal app launcher window frame (`SidebarMenuTarget::ConfiguredApp`).
+    AppWindow,
+}
+
+/// Maps a `SidebarMenuTarget` to its crisp 14×14 px geometric icon variant (`RULE-024`, `RULE-027`).
+const fn sidebar_menu_icon_kind(target: &SidebarMenuTarget) -> SidebarMenuIconKind {
+    match target {
+        SidebarMenuTarget::OwOUi(OwOUiSurface::Mux) => SidebarMenuIconKind::Sliders,
+        SidebarMenuTarget::OwOUi(OwOUiSurface::Config) => SidebarMenuIconKind::ModuleGrid,
+        SidebarMenuTarget::OwOUi(OwOUiSurface::Speak) => SidebarMenuIconKind::Waveform,
+        SidebarMenuTarget::OwOUi(OwOUiSurface::Hardware) => SidebarMenuIconKind::HardwareChip,
+        SidebarMenuTarget::OwOUi(OwOUiSurface::Harness) => SidebarMenuIconKind::Checklist,
+        SidebarMenuTarget::OwOUi(OwOUiSurface::Install) => SidebarMenuIconKind::InstallArrow,
+        SidebarMenuTarget::OwOUi(OwOUiSurface::Approve) => SidebarMenuIconKind::Checkmark,
+        SidebarMenuTarget::ActiveArtifact { .. } => SidebarMenuIconKind::DocumentPage,
+        SidebarMenuTarget::ConfiguredApp { .. } => SidebarMenuIconKind::AppWindow,
+    }
+}
+
+/// Returns the subtle muted kind subtitle rendered on line 2 of an Expanded Sidebar menu or app card (`RULE-024`, `RULE-027`).
+fn sidebar_menu_item_subtitle(target: &SidebarMenuTarget) -> String {
+    match target {
+        SidebarMenuTarget::OwOUi(OwOUiSurface::Mux) => {
+            format!("menu {SIDEBAR_META_SEPARATOR} settings")
+        }
+        SidebarMenuTarget::OwOUi(surface) => {
+            format!("menu {SIDEBAR_META_SEPARATOR} {}", surface.as_str())
+        }
+        SidebarMenuTarget::ActiveArtifact { .. } => {
+            format!("menu {SIDEBAR_META_SEPARATOR} artifact")
+        }
+        SidebarMenuTarget::ConfiguredApp { .. } => {
+            format!("app {SIDEBAR_META_SEPARATOR} launcher")
+        }
+    }
+}
+
+/// Renders one crisp 14×14 px pure-GPUI geometric icon for a Sidebar menu or app entry (`RULE-027`).
+fn render_sidebar_menu_icon(target: &SidebarMenuTarget, color: u32) -> AnyElement {
+    match sidebar_menu_icon_kind(target) {
+        SidebarMenuIconKind::Sliders => div()
+            .flex_shrink_0()
+            .size(px(SIDEBAR_MENU_ICON_SIZE_PX))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .relative()
+                    .w(px(12.0))
+                    .h(px(4.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(1.5))
+                            .rounded(px(1.0))
+                            .bg(rgb(color)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(2.0))
+                            .size(px(4.0))
+                            .rounded(px(1.0))
+                            .bg(rgb(color)),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(12.0))
+                    .h(px(4.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(1.5))
+                            .rounded(px(1.0))
+                            .bg(rgb(color)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(2.0))
+                            .size(px(4.0))
+                            .rounded(px(1.0))
+                            .bg(rgb(color)),
+                    ),
+            )
+            .into_any_element(),
+        SidebarMenuIconKind::ModuleGrid => super::render_module_grid_icon(color).into_any_element(),
+        SidebarMenuIconKind::Waveform => super::render_waveform_icon(color).into_any_element(),
+        SidebarMenuIconKind::HardwareChip => div()
+            .flex_shrink_0()
+            .size(px(SIDEBAR_MENU_ICON_SIZE_PX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(px(10.0))
+                    .rounded(px(2.0))
+                    .border_1()
+                    .border_color(rgb(color))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(4.0)).rounded(px(1.0)).bg(rgb(color))),
+            )
+            .into_any_element(),
+        SidebarMenuIconKind::Checklist => super::render_checklist_icon(color).into_any_element(),
+        SidebarMenuIconKind::InstallArrow => div()
+            .flex_shrink_0()
+            .size(px(SIDEBAR_MENU_ICON_SIZE_PX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(color))
+            .child("↓")
+            .into_any_element(),
+        SidebarMenuIconKind::Checkmark => div()
+            .flex_shrink_0()
+            .size(px(SIDEBAR_MENU_ICON_SIZE_PX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(color))
+            .child("✓")
+            .into_any_element(),
+        SidebarMenuIconKind::DocumentPage => {
+            super::render_document_page_icon(color).into_any_element()
+        }
+        SidebarMenuIconKind::AppWindow => div()
+            .flex_shrink_0()
+            .size(px(SIDEBAR_MENU_ICON_SIZE_PX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(12.0))
+                    .h(px(10.0))
+                    .rounded(px(2.0))
+                    .border_1()
+                    .border_color(rgb(color))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(div().w_full().h(px(3.0)).bg(rgb(color))),
+            )
+            .into_any_element(),
+    }
+}
+
+/// Renders one Session-style menu or configured app card directly inside the scrollable Expanded `session_list`.
+fn render_expanded_sidebar_menu_card(
     item: &SidebarMenuItem,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
     let target = item.target.clone();
     let active = item.active;
+    let icon_color = if active {
+        colors.accent_primary
+    } else {
+        colors.text_secondary
+    };
+    let subtitle = sidebar_menu_item_subtitle(&item.target);
+
     div()
         .id(SharedString::from(item.id.clone()))
         .w_full()
         .flex_shrink_0()
         .px_2()
-        .py_1()
+        .py_1p5()
         .rounded_md()
         .cursor_pointer()
         .border_1()
@@ -1637,14 +1834,19 @@ fn render_expanded_sidebar_menu_row(
         } else {
             rgb(colors.bg_panel)
         })
-        .hover(|style| {
+        .hover(move |style| {
             style
                 .bg(rgb(colors.bg_surface_hover))
-                .text_color(rgb(colors.text_primary))
+                .border_color(rgb(if active {
+                    colors.border_accent
+                } else {
+                    colors.border_subtle
+                }))
         })
         .tooltip(simple_tooltip_builder(item.tooltip.clone(), colors))
         .flex()
         .items_center()
+        .justify_between()
         .gap_1p5()
         .on_mouse_down(
             MouseButton::Left,
@@ -1655,157 +1857,145 @@ fn render_expanded_sidebar_menu_row(
         )
         .child(
             div()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(if active {
-                    rgb(colors.accent_primary)
-                } else {
-                    rgb(colors.text_muted)
-                })
-                .child(item.glyph),
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(SIDEBAR_BUDDY_BUTTON_SIZE_PX))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(SIDEBAR_MENU_ICON_BADGE_PX))
+                                .rounded_md()
+                                .bg(rgb(if active {
+                                    colors.bg_window
+                                } else {
+                                    colors.bg_surface
+                                }))
+                                .border_1()
+                                .border_color(rgb(if active {
+                                    colors.border_accent
+                                } else {
+                                    colors.border_subtle
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(render_sidebar_menu_icon(&item.target, icon_color)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .line_height(px(SIDEBAR_TITLE_LINE_HEIGHT_PX))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(rgb(if active {
+                                    colors.text_primary
+                                } else {
+                                    colors.text_secondary
+                                }))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(item.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(theme::SIDEBAR_META_FONT_PX))
+                                .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX))
+                                .text_color(rgb(colors.text_muted))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(subtitle),
+                        ),
+                ),
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .flex_shrink_0()
+                .px_1()
                 .text_xs()
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
+                .text_color(rgb(if active {
+                    colors.text_primary
                 } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if active {
-                    rgb(colors.text_primary)
-                } else {
-                    rgb(colors.text_secondary)
-                })
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(item.label.clone()),
+                    colors.text_muted
+                }))
+                .child("›"),
         )
         .into_any_element()
 }
 
-/// Renders the Left Sidebar `MENUS` section (and optional `APPS` launchers when configured) below `SESSIONS` in Expanded mode (always above the `24 px` shortcut footer).
-fn render_expanded_sidebar_menus(
-    menu_items: &[SidebarMenuItem],
-    app_menu_items: &[SidebarMenuItem],
+/// Renders one compact framed menu or configured app icon button inside the scrollable Condensed rail `session_list`.
+fn render_condensed_sidebar_menu_button(
+    item: &SidebarMenuItem,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
-    let mut section = div()
-        .id("sidebar-menus-section")
+    let target = item.target.clone();
+    let active = item.active;
+    let icon_color = if active {
+        colors.accent_primary
+    } else {
+        colors.text_secondary
+    };
+
+    div()
+        .id(SharedString::from(format!("condensed-{}", item.id)))
         .flex_shrink_0()
-        .w_full()
-        .border_t_1()
-        .border_color(rgb(colors.border_subtle))
-        .px_2()
-        .pt_1p5()
-        .pb_1p5()
+        .size(px(CONDENSED_MENU_BUTTON_SIZE_PX))
+        .rounded_md()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if active {
+            rgb(colors.border_accent)
+        } else {
+            rgb(colors.border_subtle)
+        })
+        .bg(if active {
+            rgb(colors.bg_surface_active)
+        } else {
+            rgb(colors.bg_surface)
+        })
+        .hover(|style| {
+            style
+                .bg(rgb(colors.bg_surface_hover))
+                .border_color(rgb(colors.border_accent))
+        })
+        .tooltip(simple_tooltip_builder(item.tooltip.clone(), colors))
         .flex()
-        .flex_col()
-        .gap_0p5()
-        .child(
-            div()
-                .px_1()
-                .pb_0p5()
-                .text_size(px(theme::SIDEBAR_META_FONT_PX))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.text_muted))
-                .child("MENUS"),
-        );
-
-    for item in menu_items {
-        section = section.child(render_expanded_sidebar_menu_row(item, colors, cx));
-    }
-
-    if !app_menu_items.is_empty() {
-        section = section.child(
-            div()
-                .px_1()
-                .pt_1()
-                .pb_0p5()
-                .text_size(px(theme::SIDEBAR_META_FONT_PX))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.text_muted))
-                .child("APPS"),
-        );
-        for item in app_menu_items {
-            section = section.child(render_expanded_sidebar_menu_row(item, colors, cx));
-        }
-    }
-
-    section.into_any_element()
-}
-
-/// Renders compact icon-only `MENUS` and configured `APPS` buttons in Condensed rail mode right above the bottom footer controls.
-fn render_condensed_sidebar_menus(
-    menu_items: &[SidebarMenuItem],
-    app_menu_items: &[SidebarMenuItem],
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> AnyElement {
-    let mut stack = div()
-        .id("sidebar-condensed-menus-section")
-        .flex_shrink_0()
-        .w_full()
-        .border_t_1()
-        .border_color(rgb(colors.border_subtle))
-        .py_1()
-        .px_1()
-        .flex()
-        .flex_col()
         .items_center()
-        .gap_1();
-
-    for item in menu_items.iter().chain(app_menu_items.iter()) {
-        let target = item.target.clone();
-        let active = item.active;
-        let btn = div()
-            .id(SharedString::from(format!("condensed-{}", item.id)))
-            .flex_shrink_0()
-            .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-            .h(px(26.0))
-            .rounded_md()
-            .cursor_pointer()
-            .border_1()
-            .border_color(if active {
-                rgb(colors.border_accent)
-            } else {
-                rgb(colors.border_subtle)
-            })
-            .bg(if active {
-                rgb(colors.bg_surface_active)
-            } else {
-                rgb(colors.bg_surface)
-            })
-            .hover(|style| {
-                style
-                    .bg(rgb(colors.bg_surface_hover))
-                    .border_color(rgb(colors.border_accent))
-            })
-            .tooltip(simple_tooltip_builder(item.tooltip.clone(), colors))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_xs()
-            .text_color(if active {
-                rgb(colors.accent_primary)
-            } else {
-                rgb(colors.text_secondary)
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |shell, _, window, cx| {
-                    cx.stop_propagation();
-                    shell.activate_sidebar_menu_target(target.clone(), window, cx);
-                }),
-            )
-            .child(item.glyph);
-        stack = stack.child(btn);
-    }
-
-    stack.into_any_element()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.activate_sidebar_menu_target(target.clone(), window, cx);
+            }),
+        )
+        .child(render_sidebar_menu_icon(&item.target, icon_color))
+        .into_any_element()
 }
 
 /// Renders the compact 60 px Condensed icon-only Sessions rail with a clean header expand toggle,
@@ -2227,6 +2417,22 @@ fn render_condensed_sidebar_panel(
         );
     }
 
+    if !menu_items.is_empty() || !app_menu_items.is_empty() {
+        session_list = session_list.child(
+            div()
+                .id("sidebar-condensed-menu-divider")
+                .flex_shrink_0()
+                .w(px(CONDENSED_MENU_DIVIDER_WIDTH_PX))
+                .h(px(1.0))
+                .my_1()
+                .bg(rgb(colors.border_subtle)),
+        );
+        for item in menu_items.iter().chain(app_menu_items.iter()) {
+            session_list =
+                session_list.child(render_condensed_sidebar_menu_button(item, colors, cx));
+        }
+    }
+
     let footer_controls = render_condensed_sidebar_footer_controls(
         controller,
         right_drawer_hidden,
@@ -2306,14 +2512,6 @@ fn render_condensed_sidebar_panel(
                 ),
         )
         .child(session_list)
-        .when(!menu_items.is_empty() || !app_menu_items.is_empty(), |el| {
-            el.child(render_condensed_sidebar_menus(
-                menu_items,
-                app_menu_items,
-                colors,
-                cx,
-            ))
-        })
         .child(footer_controls);
 
     div()
@@ -2977,6 +3175,22 @@ pub(crate) fn render_sidebar_panel(
         );
     }
 
+    if !menu_items.is_empty() || !app_menu_items.is_empty() {
+        session_list = session_list.child(
+            div()
+                .id("sidebar-menu-divider")
+                .flex_shrink_0()
+                .h(px(1.0))
+                .mx_1()
+                .my_1()
+                .bg(rgb(colors.border_subtle)),
+        );
+        for item in menu_items.iter().chain(app_menu_items.iter()) {
+            session_list =
+                session_list.child(render_expanded_sidebar_menu_card(item, colors, cx));
+        }
+    }
+
     let mut host_carousel_row = div()
         .id("sidebar-host-carousel")
         .flex_1()
@@ -3169,14 +3383,6 @@ pub(crate) fn render_sidebar_panel(
                 ),
         )
         .child(session_list)
-        .when(!menu_items.is_empty() || !app_menu_items.is_empty(), |el| {
-            el.child(render_expanded_sidebar_menus(
-                menu_items,
-                app_menu_items,
-                colors,
-                cx,
-            ))
-        })
         .child(render_shortcut_strip(
             right_drawer_hidden,
             now_ms,
@@ -4748,5 +4954,141 @@ mod tests {
             saw_phase_difference,
             "expected distinct sessions to breathe with independent SplitMix64 phases"
         );
+    }
+
+    #[test]
+    fn sidebar_menu_subtitles_and_icons_cover_all_targets_and_integrate_into_session_list()
+    -> Result<(), owo_mux_core::CoreError> {
+        use std::path::PathBuf;
+
+        use owo_mux_core::{OwOUiSurface, SidebarMenuTarget};
+
+        assert_eq!(
+            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Mux)),
+            "menu · settings"
+        );
+        assert_eq!(
+            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Config)),
+            "menu · config"
+        );
+        assert_eq!(
+            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Speak)),
+            "menu · speak"
+        );
+        assert_eq!(
+            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Hardware)),
+            "menu · hardware"
+        );
+        assert_eq!(
+            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Harness)),
+            "menu · harness"
+        );
+        assert_eq!(
+            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Install)),
+            "menu · install"
+        );
+        assert_eq!(
+            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Approve)),
+            "menu · approve"
+        );
+        assert_eq!(
+            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::ActiveArtifact {
+                path: PathBuf::from("/workspace/report.html"),
+                title: "Audit Report".into(),
+            }),
+            "menu · artifact"
+        );
+        assert_eq!(
+            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::ConfiguredApp {
+                app_id: "viewer".into(),
+            }),
+            "app · launcher"
+        );
+
+        assert_eq!(
+            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Mux)),
+            super::SidebarMenuIconKind::Sliders
+        );
+        assert_eq!(
+            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Config)),
+            super::SidebarMenuIconKind::ModuleGrid
+        );
+        assert_eq!(
+            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Speak)),
+            super::SidebarMenuIconKind::Waveform
+        );
+        assert_eq!(
+            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Hardware)),
+            super::SidebarMenuIconKind::HardwareChip
+        );
+        assert_eq!(
+            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Harness)),
+            super::SidebarMenuIconKind::Checklist
+        );
+        assert_eq!(
+            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Install)),
+            super::SidebarMenuIconKind::InstallArrow
+        );
+        assert_eq!(
+            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Approve)),
+            super::SidebarMenuIconKind::Checkmark
+        );
+        assert_eq!(
+            super::sidebar_menu_icon_kind(&SidebarMenuTarget::ActiveArtifact {
+                path: PathBuf::from("/workspace/report.html"),
+                title: "Audit Report".into(),
+            }),
+            super::SidebarMenuIconKind::DocumentPage
+        );
+        assert_eq!(
+            super::sidebar_menu_icon_kind(&SidebarMenuTarget::ConfiguredApp {
+                app_id: "viewer".into(),
+            }),
+            super::SidebarMenuIconKind::AppWindow
+        );
+
+        const {
+            assert!(super::SIDEBAR_MENU_ICON_BADGE_PX == 26.0);
+            assert!(super::CONDENSED_MENU_DIVIDER_WIDTH_PX == 22.0);
+            assert!(super::CONDENSED_MENU_BUTTON_SIZE_PX == 30.0);
+        }
+
+        let sidebar_prod = include_str!("sidebar.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
+        assert!(
+            !sidebar_prod.contains("sidebar-menus-section"),
+            "pinned bottom Expanded MENUS shelf must be removed"
+        );
+        assert!(
+            !sidebar_prod.contains("sidebar-condensed-menus-section"),
+            "pinned bottom Condensed MENUS shelf must be removed"
+        );
+        assert!(
+            !sidebar_prod.contains(".child(\"MENUS\")"),
+            "MENUS heading text must not be rendered"
+        );
+        assert!(
+            !sidebar_prod.contains(".child(\"APPS\")"),
+            "APPS heading text must not be rendered"
+        );
+        assert!(
+            sidebar_prod.contains("sidebar-menu-divider"),
+            "Expanded session_list must include subtle thin menu divider"
+        );
+        assert!(
+            sidebar_prod.contains("sidebar-condensed-menu-divider"),
+            "Condensed session_list must include subtle centered menu divider"
+        );
+        assert!(
+            sidebar_prod.contains(".child(\"›\")"),
+            "Expanded menu card must render a subtle trailing › chevron"
+        );
+        assert!(
+            !sidebar_prod.contains(".truncate("),
+            "GPUI 0.2.2 forbids .truncate() in sidebar.rs"
+        );
+        Ok(())
     }
 }
