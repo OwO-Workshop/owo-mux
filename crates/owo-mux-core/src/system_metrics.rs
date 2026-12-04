@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::agent_detect::DetectedAgentKind;
 use crate::domain::{HostId, SessionTelemetry};
@@ -11,9 +12,11 @@ use crate::error::CoreError;
 use crate::input::shell_single_quote;
 use crate::json::{JsonValue, parse_json};
 use crate::settings::StatusBarSettings;
+use crate::telemetry::merge_session_telemetry;
 use crate::terminal_bridge::{
     OWO_TOKEN_ALERT_HEX, OWO_TOKEN_HAPPY_HEX, OWO_TOKEN_IDLE_HEX, OWO_TOKEN_WORKING_HEX,
 };
+use crate::tmux_control::validate_pane_id;
 
 /// Load percentage below which CPU, memory, and storage bars render in green (`< 60%`).
 const LOAD_WARN_THRESHOLD_PERCENT: f32 = 60.0;
@@ -95,8 +98,34 @@ const REMOTE_METRICS_SECTION_USAGE: &str = "===USAGE===";
 const REMOTE_METRICS_SECTION_AGY_USAGE: &str = "===AGY_USAGE===";
 /// Delimiter marking the direct `agy` per-session transcript context section.
 const REMOTE_METRICS_SECTION_AGY_CONTEXT: &str = "===AGY_CONTEXT===";
+/// Delimiter marking the direct Codex CLI `rollout-*.jsonl` numeric telemetry section.
+const REMOTE_METRICS_SECTION_CODEX_TELEMETRY: &str = "===CODEX_TELEMETRY===";
+/// Delimiter marking the direct Claude Code JSONL fallback context section.
+const REMOTE_METRICS_SECTION_CLAUDE_CONTEXT: &str = "===CLAUDE_CONTEXT===";
+/// Delimiter marking the direct Gemini CLI chat JSON fallback context section.
+const REMOTE_METRICS_SECTION_GEMINI_CONTEXT: &str = "===GEMINI_CONTEXT===";
 /// Sentinel emitted in the remote `===USAGE===` section when neither cache path exists.
 const REMOTE_USAGE_MISSING_SENTINEL: &str = "__OWO_MUX_USAGE_MISSING__";
+/// Minimum character length accepted for an `agy` `--conversation=<UUID>` identifier (`PROG-051`).
+const AGY_CONVERSATION_UUID_MIN_LEN: usize = 8;
+/// Maximum character length accepted for an `agy` `--conversation=<UUID>` identifier (`PROG-051`).
+const AGY_CONVERSATION_UUID_MAX_LEN: usize = 64;
+/// Fallback context window in tokens for Codex CLI models when `model_context_window` is omitted (`PROG-051`).
+const CODEX_DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
+/// Relative directory under `$HOME` storing Codex CLI rollout JSONL logs (`PROG-051`).
+const CODEX_SESSIONS_RELATIVE_PATH: &str = ".codex/sessions";
+/// Bounded leading bytes inspected from a Codex rollout file to match `session_meta.payload.cwd` (`PROG-051`).
+const CODEX_HEAD_SCAN_BYTES: usize = 4_096;
+/// Maximum number of most recently modified Codex rollout files inspected per probe (`PROG-051`).
+const CODEX_MAX_RECENT_ROLLOUTS: usize = 12;
+/// Maximum directory depth walked beneath `~/.codex/sessions` (`YYYY/MM/DD/rollout-*.jsonl`) (`PROG-051`).
+const CODEX_MAX_WALK_DEPTH: usize = 4;
+/// Relative directory under `$HOME` storing Claude Code per-project JSONL transcripts (`PROG-051`).
+const CLAUDE_PROJECTS_RELATIVE_PATH: &str = ".claude/projects";
+/// Relative directory under `$HOME` storing Gemini CLI per-project chat JSON logs (`PROG-051`).
+const GEMINI_TMP_RELATIVE_PATH: &str = ".gemini/tmp";
+/// Upper bound in bytes accepted when reading a Gemini CLI chat JSON document (`4 MiB`) (`PROG-051`).
+const MAX_GEMINI_CHAT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Minimum cooldown in seconds between `agy usage --json` fallback polls per Host so 10 s / 1 s UI timers never spam quota RPCs (`PROG-051`).
 pub const AGY_USAGE_POLL_COOLDOWN_SECS: i64 = 60;
 /// Maximum number of trailing bytes read from an `agy` session `transcript.jsonl` log (`64 KiB`, enough for recent model turns without loading full transcripts) (`PROG-051`).
@@ -1255,6 +1284,8 @@ pub enum StatusBarSegmentKind {
     ContextWindow,
     /// Running subagent count (`⚡ 2`, omitted when `None` or `0`).
     Subagents,
+    /// Cumulative USD session cost for API-billed agents (`$0.42`).
+    SessionCost,
     /// Subtle inline quota pool label (`Gem` or `3P`) rendered dim for multi-pool `agy` quotas.
     QuotaPool,
     /// Five-hour plan quota and optional condensed reset countdown (`5h 32% (3h)` or dim `5h off`).
@@ -1451,6 +1482,21 @@ fn format_plan_reset_suffix(raw_reset: &str) -> Option<String> {
     Some(format!("({condensed})"))
 }
 
+/// Combines optional `model_label` and `effort_label` into `<Model>·<effort>` without duplicating an existing `·` suffix.
+fn format_telemetry_model_and_effort(
+    model_label: Option<&str>,
+    effort_label: Option<&str>,
+) -> Option<String> {
+    let model = model_label.map(str::trim).filter(|label| !label.is_empty())?;
+    let effort = effort_label
+        .map(str::trim)
+        .filter(|label| !label.is_empty());
+    match effort {
+        Some(level) if !model.contains('\u{00b7}') => Some(format!("{model}\u{00b7}{level}")),
+        _ => Some(model.to_string()),
+    }
+}
+
 /// Projects `StatusBarInput` into a `StatusBarView`, returning `None` when `settings.visible == false`.
 pub fn project_status_bar(input: &StatusBarInput<'_>) -> Option<StatusBarView> {
     project_status_bar_with_context_and_pool(input, None, None)
@@ -1476,28 +1522,60 @@ pub fn project_status_bar_with_context_and_pool(
     agy_context: Option<&AgySessionContext>,
     quota_pool_badge: Option<&str>,
 ) -> Option<StatusBarView> {
+    project_status_bar_for_agent(
+        input,
+        DetectedAgentKind::GeminiAntigravity,
+        agy_context,
+        quota_pool_badge,
+    )
+}
+
+/// Projects `StatusBarInput` tailored cleanly to `agent_kind`, returning `None` when `settings.visible == false`.
+///
+/// Layouts by agent:
+/// - `ClaudeCode`: `Model·effort · ctx % tok · ⚡ sub · 5h · 7d · pace`
+/// - `GeminiAntigravity`: `Model·effort · ctx % tok · ⚡ sub · Gem/3P · 5h (or dim 5h off) · 7d · pace`
+/// - `Codex`: `Model · ctx % tok · ⚡ sub · 5h · 7d · pace` (omits `plan n/a` when rate limits are absent)
+/// - `GeminiCli`: `Model · ctx % tok · ⚡ sub` (no subscription plan quota)
+/// - `OpenCli`: `Model · ctx % tok · ⚡ sub · $cost` (no subscription plan quota)
+/// - `Shell`: quiet bar (`CPU · RAM · Disk` pill only, plus `⚡ sub` if explicitly > 0)
+pub fn project_status_bar_for_agent(
+    input: &StatusBarInput<'_>,
+    agent_kind: DetectedAgentKind,
+    agy_context: Option<&AgySessionContext>,
+    quota_pool_badge: Option<&str>,
+) -> Option<StatusBarView> {
     if !input.settings.visible {
         return None;
     }
 
     let mut segments = Vec::new();
+    let is_shell = agent_kind == DetectedAgentKind::Shell;
 
-    if input.settings.show_context_window
-        && let Some(model_label) = agy_context
-            .and_then(|ctx| ctx.model_label.as_deref())
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
+    if !is_shell
+        && input.settings.show_context_window
+        && let Some(model_label) = format_telemetry_model_and_effort(
+            input.telemetry.model_label.as_deref(),
+            input.telemetry.effort_label.as_deref(),
+        )
+        .or_else(|| {
+            agy_context
+                .and_then(|ctx| ctx.model_label.as_deref())
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .map(ToString::to_string)
+        })
     {
         segments.push(StatusBarSegment {
             kind: StatusBarSegmentKind::Model,
             prefix: String::new(),
-            value: model_label.to_string(),
+            value: model_label,
             suffix: None,
             tone: StatusBarTone::Neutral,
         });
     }
 
-    if input.settings.show_context_window {
+    if !is_shell && input.settings.show_context_window {
         let effective_ctx_pct = input
             .telemetry
             .context_used_percent
@@ -1505,13 +1583,19 @@ pub fn project_status_bar_with_context_and_pool(
         match effective_ctx_pct {
             Some(raw_pct) => {
                 let pct = raw_pct.min(100);
-                let token_suffix = agy_context.and_then(|ctx| {
-                    let tokens_match = input.telemetry.context_used_percent.is_none()
-                        || input.telemetry.context_used_percent
-                            == Some(ctx.context_used_percent.min(100));
-                    (tokens_match && !ctx.formatted_tokens.is_empty())
-                        .then(|| ctx.formatted_tokens.clone())
-                });
+                let token_suffix = input
+                    .telemetry
+                    .context_tokens
+                    .map(format_compact_tokens)
+                    .or_else(|| {
+                        agy_context.and_then(|ctx| {
+                            let tokens_match = input.telemetry.context_used_percent.is_none()
+                                || input.telemetry.context_used_percent
+                                    == Some(ctx.context_used_percent.min(100));
+                            (tokens_match && !ctx.formatted_tokens.is_empty())
+                                .then(|| ctx.formatted_tokens.clone())
+                        })
+                    });
                 segments.push(StatusBarSegment {
                     kind: StatusBarSegmentKind::ContextWindow,
                     prefix: "ctx".to_string(),
@@ -1545,13 +1629,36 @@ pub fn project_status_bar_with_context_and_pool(
         });
     }
 
-    if input.settings.needs_usage_cache() {
+    if agent_kind == DetectedAgentKind::OpenCli
+        && let Some(cost_label) = input.telemetry.format_usd()
+    {
+        segments.push(StatusBarSegment {
+            kind: StatusBarSegmentKind::SessionCost,
+            prefix: String::new(),
+            value: cost_label,
+            suffix: None,
+            tone: StatusBarTone::Neutral,
+        });
+    }
+
+    let show_plan_quota = matches!(
+        agent_kind,
+        DetectedAgentKind::ClaudeCode
+            | DetectedAgentKind::GeminiAntigravity
+            | DetectedAgentKind::Codex
+    );
+    if show_plan_quota && input.settings.needs_usage_cache() {
         match input.usage {
             UsageCacheState::Available(usage) => {
-                if let Some(badge) = quota_pool_badge
-                    .map(str::trim)
-                    .filter(|label| !label.is_empty())
-                {
+                let effective_pool_badge = (agent_kind == DetectedAgentKind::GeminiAntigravity)
+                    .then(|| {
+                        quota_pool_badge
+                            .or(input.telemetry.quota_pool_label.as_deref())
+                            .map(str::trim)
+                            .filter(|label| !label.is_empty())
+                    })
+                    .flatten();
+                if let Some(badge) = effective_pool_badge {
                     segments.push(StatusBarSegment {
                         kind: StatusBarSegmentKind::QuotaPool,
                         prefix: String::new(),
@@ -1621,13 +1728,15 @@ pub fn project_status_bar_with_context_and_pool(
                 }
             }
             UsageCacheState::Missing | UsageCacheState::Unreadable => {
-                segments.push(StatusBarSegment {
-                    kind: StatusBarSegmentKind::PlanUnavailable,
-                    prefix: String::new(),
-                    value: "plan n/a".to_string(),
-                    suffix: None,
-                    tone: StatusBarTone::Dim,
-                });
+                if agent_kind != DetectedAgentKind::Codex {
+                    segments.push(StatusBarSegment {
+                        kind: StatusBarSegmentKind::PlanUnavailable,
+                        prefix: String::new(),
+                        value: "plan n/a".to_string(),
+                        suffix: None,
+                        tone: StatusBarTone::Dim,
+                    });
+                }
             }
         }
     }
@@ -1757,34 +1866,121 @@ fn remote_usage_cache_shell_snippet(include_agy_usage_fallback: bool) -> String 
     )
 }
 
+/// Returns `true` when `socket` is a safe single `tmux -L` socket name token (`[A-Za-z0-9._-]`).
+fn is_safe_tmux_socket_name(socket: &str) -> bool {
+    !socket.is_empty()
+        && socket != "."
+        && socket != ".."
+        && socket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// Builds a remote POSIX shell fragment emitting `===AGY_CONTEXT===` with the latest model-turn
 /// token JSON object for `active_cwd`, safely single-quote escaping `active_cwd` as `sys.argv[1]`.
 fn remote_agy_context_shell_snippet(active_cwd: &str) -> String {
+    remote_agy_context_shell_snippet_with_pane(active_cwd, None, None)
+}
+
+/// Builds a remote POSIX shell fragment emitting `===AGY_CONTEXT===`, preferring per-pane
+/// `--conversation=<UUID>` argv resolution via `tmux_pane_id` before falling back to
+/// symlink-safe `last_conversations.json` with newest-transcript mtime tie-breaking.
+fn remote_agy_context_shell_snippet_with_pane(
+    active_cwd: &str,
+    tmux_pane_id: Option<&str>,
+    tmux_socket: Option<&str>,
+) -> String {
     let quoted_cwd = shell_single_quote(active_cwd);
+    let valid_pane = tmux_pane_id
+        .map(str::trim)
+        .filter(|pane| validate_pane_id(pane).is_ok())
+        .unwrap_or("");
+    let valid_socket = tmux_socket
+        .map(str::trim)
+        .filter(|sock| is_safe_tmux_socket_name(sock))
+        .unwrap_or("");
+    let quoted_pane = shell_single_quote(valid_pane);
+    let quoted_socket = shell_single_quote(valid_socket);
     let python_script = format!(
-        r#"import json,os,sys
+        r##"import json,os,subprocess,sys
 cwd=os.path.expanduser(sys.argv[1]).rstrip("/") or "/"
+pane=sys.argv[2] if len(sys.argv)>2 else ""
+sock=sys.argv[3] if len(sys.argv)>3 else ""
 try: canon_cwd=os.path.realpath(cwd)
 except OSError: canon_cwd=cwd
 home=os.path.expanduser("~")
-idx_path=os.path.join(home,".gemini","antigravity-cli","cache","last_conversations.json")
-try:
-    with open(idx_path,"r",encoding="utf-8") as f: data=json.load(f)
-except Exception: sys.exit(0)
-if not isinstance(data,dict): sys.exit(0)
-cid=data.get(cwd) or data.get(canon_cwd)
-if not isinstance(cid,str):
-    for k,v in data.items():
-        if not isinstance(k,str) or not isinstance(v,str): continue
-        nk=k.rstrip("/") or "/"
-        if nk==cwd or nk==canon_cwd:
-            cid=v; break
-        try:
-            if os.path.realpath(k)==canon_cwd:
-                cid=v; break
-        except OSError: pass
+hexchars=set("0123456789abcdefABCDEF")
+def valid_uuid(v):
+    return {AGY_CONVERSATION_UUID_MIN_LEN}<=len(v)<={AGY_CONVERSATION_UUID_MAX_LEN} and all(c in hexchars or c=="-" for c in v) and any(c in hexchars for c in v)
+def strip_q(v):
+    sq=chr(39); dq=chr(34)
+    if len(v)>=2 and ((v[0]==sq and v[-1]==sq) or (v[0]==dq and v[-1]==dq)): return v[1:-1]
+    return v
+def argv_cid(args):
+    toks=args.split(); found=None; i=0
+    while i<len(toks):
+        t=toks[i]
+        if t.startswith("--conversation="):
+            cand=strip_q(t[15:])
+            if valid_uuid(cand): found=cand
+        elif t=="--conversation" and i+1<len(toks):
+            cand=strip_q(toks[i+1])
+            if valid_uuid(cand): found=cand; i+=1
+        i+=1
+    return found
+cid=None
+if pane:
+    try:
+        cmd=["tmux"]+((["-L",sock]) if sock else [])+["display-message","-p","-t",pane,"#{{pane_pid}}"]
+        pid_s=subprocess.check_output(cmd,stderr=subprocess.DEVNULL,timeout=2).decode("utf-8","replace").strip()
+        root_pid=int(pid_s)
+        ps_out=subprocess.check_output(["ps","-axo","pid=,ppid=,args="],stderr=subprocess.DEVNULL,timeout=2).decode("utf-8","replace")
+        children={{}}; args_map={{}}
+        for ln in ps_out.splitlines():
+            parts=ln.strip().split(None,2)
+            if len(parts)<3: continue
+            try: p,pp=int(parts[0]),int(parts[1])
+            except ValueError: continue
+            args_map[p]=parts[2]; children.setdefault(pp,[]).append(p)
+        q=[root_pid]; seen=set()
+        while q:
+            cur=q.pop(0)
+            if cur in seen: continue
+            seen.add(cur)
+            hit=argv_cid(args_map.get(cur,""))
+            if hit: cid=hit
+            q.extend(children.get(cur,[]))
+    except Exception: pass
+def transcript_path(c):
+    return os.path.join(home,".gemini","antigravity-cli","brain",c,".system_generated","logs","transcript.jsonl")
+if not cid:
+    idx_path=os.path.join(home,".gemini","antigravity-cli","cache","last_conversations.json")
+    try:
+        with open(idx_path,"r",encoding="utf-8") as f: data=json.load(f)
+    except Exception: data=None
+    if isinstance(data,dict):
+        cands=[]
+        def add_cand(v):
+            if isinstance(v,str) and v and "/" not in v and "\\" not in v and ".." not in v and v not in cands: cands.append(v)
+        for k in (cwd,canon_cwd): add_cand(data.get(k))
+        for k,v in data.items():
+            if not isinstance(k,str) or not isinstance(v,str): continue
+            nk=k.rstrip("/") or "/"
+            if nk==cwd or nk==canon_cwd: add_cand(v)
+            else:
+                try:
+                    if os.path.realpath(k)==canon_cwd: add_cand(v)
+                except OSError: pass
+        if len(cands)==1: cid=cands[0]
+        elif len(cands)>1:
+            best=None
+            for c in cands:
+                try: mt=os.path.getmtime(transcript_path(c))
+                except OSError: mt=-1.0
+                if best is None or mt>best[0]: best=(mt,c)
+            if best is not None: cid=best[1]
 if not isinstance(cid,str) or not cid or "/" in cid or "\\" in cid or ".." in cid: sys.exit(0)
-tp=os.path.join(home,".gemini","antigravity-cli","brain",cid,".system_generated","logs","transcript.jsonl")
+tp=transcript_path(cid)
 try:
     with open(tp,"rb") as f:
         f.seek(0,2); sz=f.tell()
@@ -1802,10 +1998,243 @@ for line in reversed(tail.splitlines()):
         if isinstance(cr,(int,float)) and not isinstance(cr,bool): out["cache_read_tokens"]=int(cr)
         m=obj.get("model")
         if isinstance(m,str): out["model"]=m
-        print(json.dumps(out)); break"#
+        print(json.dumps(out)); break"##
     );
     format!(
-        "echo '{REMOTE_METRICS_SECTION_AGY_CONTEXT}'; python3 -c '{python_script}' {quoted_cwd} 2>/dev/null || true"
+        "echo '{REMOTE_METRICS_SECTION_AGY_CONTEXT}'; python3 -c '{python_script}' {quoted_cwd} {quoted_pane} {quoted_socket} 2>/dev/null || true"
+    )
+}
+
+/// Builds a remote POSIX shell fragment emitting `===CODEX_TELEMETRY===` with strictly numeric
+/// `last_token_usage`, `model_context_window`, `rate_limits`, and `model` fields from `~/.codex/sessions`.
+fn remote_codex_telemetry_shell_snippet(active_cwd: &str) -> String {
+    let quoted_cwd = shell_single_quote(active_cwd);
+    let python_script = format!(
+        r#"import json,os,sys
+cwd=os.path.expanduser(sys.argv[1]).rstrip("/") or "/"
+try: canon_cwd=os.path.realpath(cwd)
+except OSError: canon_cwd=cwd
+base=os.path.join(os.path.expanduser("~"),".codex","sessions")
+if not os.path.isdir(base): sys.exit(0)
+files=[]
+for root,dirs,names in os.walk(base):
+    rel=os.path.relpath(root,base)
+    depth=0 if rel=="." else rel.count(os.sep)+1
+    if depth>{CODEX_MAX_WALK_DEPTH}: dirs[:]=[]; continue
+    for n in names:
+        if n.startswith("rollout-") and n.endswith(".jsonl"):
+            p=os.path.join(root,n)
+            try: files.append((os.path.getmtime(p),p))
+            except OSError: pass
+files.sort(reverse=True)
+def match_cwd(val):
+    if not isinstance(val,str) or not val.strip(): return False
+    nv=val.strip().rstrip("/") or "/"
+    if nv==cwd or nv==canon_cwd: return True
+    try: return os.path.realpath(nv)==canon_cwd
+    except OSError: return False
+target=None; head_model=None; head_effort=None
+for _,p in files[:{CODEX_MAX_RECENT_ROLLOUTS}]:
+    try:
+        with open(p,"rb") as f: head=f.read({CODEX_HEAD_SCAN_BYTES}).decode("utf-8","replace")
+    except OSError: continue
+    matched=False; hm=None; he=None
+    for ln in head.splitlines():
+        s=ln.strip()
+        if not s.startswith("{{"): continue
+        try: obj=json.loads(s)
+        except Exception: continue
+        pay=obj.get("payload") if isinstance(obj.get("payload"),dict) else obj
+        if isinstance(pay,dict):
+            if match_cwd(pay.get("cwd")): matched=True
+            if isinstance(pay.get("model"),str) and hm is None: hm=pay.get("model")
+            if isinstance(pay.get("effort"),str) and he is None: he=pay.get("effort")
+    if matched:
+        target=p; head_model=hm; head_effort=he; break
+if not target: sys.exit(0)
+try:
+    with open(target,"rb") as f:
+        f.seek(0,2); sz=f.tell()
+        f.seek(max(0,sz-{AGY_TRANSCRIPT_TAIL_BYTES}))
+        tail=f.read().decode("utf-8","replace")
+except OSError: sys.exit(0)
+last_info=None; last_rl=None; model=head_model; effort=head_effort
+for ln in reversed(tail.splitlines()):
+    s=ln.strip()
+    if not s.startswith("{{"): continue
+    try: obj=json.loads(s)
+    except Exception: continue
+    t=obj.get("type"); pay=obj.get("payload") if isinstance(obj.get("payload"),dict) else obj
+    if not isinstance(pay,dict): continue
+    pt=pay.get("type")
+    if t in ("turn_context","session_meta"):
+        if model is None and isinstance(pay.get("model"),str): model=pay.get("model")
+        if effort is None and isinstance(pay.get("effort"),str): effort=pay.get("effort")
+    if pt=="token_count" or t=="token_count":
+        info=pay.get("info")
+        if last_info is None and isinstance(info,dict) and isinstance(info.get("last_token_usage"),dict):
+            ltu=info["last_token_usage"]
+            clean_ltu={{k:int(ltu[k]) for k in ("input_tokens","cached_input_tokens","output_tokens","total_tokens") if isinstance(ltu.get(k),(int,float)) and not isinstance(ltu.get(k),bool)}}
+            if clean_ltu:
+                last_info={{"last_token_usage":clean_ltu}}
+                cw=info.get("model_context_window")
+                if isinstance(cw,(int,float)) and not isinstance(cw,bool): last_info["model_context_window"]=int(cw)
+        rl=pay.get("rate_limits")
+        if last_rl is None and isinstance(rl,dict):
+            clean_rl={{}}
+            for wk in ("primary","secondary"):
+                w=rl.get(wk)
+                if isinstance(w,dict) and isinstance(w.get("used_percent"),(int,float)) and not isinstance(w.get("used_percent"),bool):
+                    cw={{"used_percent":float(w["used_percent"])}}
+                    ra=w.get("resets_at")
+                    if isinstance(ra,(int,float)) and not isinstance(ra,bool): cw["resets_at"]=int(ra)
+                    elif isinstance(ra,str): cw["resets_at"]=ra
+                    clean_rl[wk]=cw
+            if clean_rl: last_rl=clean_rl
+    if last_info is not None and last_rl is not None and model is not None: break
+if model or effort:
+    meta={{}}
+    if model: meta["model"]=model
+    if effort: meta["effort"]=effort
+    print(json.dumps({{"type":"turn_context","payload":meta}}))
+if last_info is not None or last_rl is not None:
+    pay={{"type":"token_count"}}
+    if last_info is not None: pay["info"]=last_info
+    if last_rl is not None: pay["rate_limits"]=last_rl
+    print(json.dumps({{"type":"event_msg","payload":pay}}))"#
+    );
+    format!(
+        "echo '{REMOTE_METRICS_SECTION_CODEX_TELEMETRY}'; python3 -c '{python_script}' {quoted_cwd} 2>/dev/null || true"
+    )
+}
+
+/// Builds a remote POSIX shell fragment emitting `===CLAUDE_CONTEXT===` with strictly numeric
+/// last-assistant `message.usage` and `message.model` from `~/.claude/projects/<encoded-cwd>/*.jsonl`.
+fn remote_claude_context_shell_snippet(active_cwd: &str) -> String {
+    let quoted_cwd = shell_single_quote(active_cwd);
+    let python_script = format!(
+        r#"import json,os,sys
+cwd=os.path.expanduser(sys.argv[1]).rstrip("/") or "/"
+try: canon_cwd=os.path.realpath(cwd)
+except OSError: canon_cwd=cwd
+base=os.path.join(os.path.expanduser("~"),".claude","projects")
+if not os.path.isdir(base): sys.exit(0)
+def enc_all(p): return "".join(c if (c.isalnum() or c=="-") else "-" for c in p)
+def enc_slash(p): return p.replace("/","-")
+cand_dirs=[]
+for p in (cwd,canon_cwd):
+    for d in (enc_all(p),enc_slash(p)):
+        full=os.path.join(base,d)
+        if os.path.isdir(full) and full not in cand_dirs: cand_dirs.append(full)
+files=[]
+for d in cand_dirs:
+    try:
+        for n in os.listdir(d):
+            if n.endswith(".jsonl"):
+                fp=os.path.join(d,n)
+                try: files.append((os.path.getmtime(fp),fp))
+                except OSError: pass
+    except OSError: pass
+files.sort(reverse=True)
+for _,fp in files[:4]:
+    try:
+        with open(fp,"rb") as f:
+            f.seek(0,2); sz=f.tell()
+            f.seek(max(0,sz-{AGY_TRANSCRIPT_TAIL_BYTES}))
+            tail=f.read().decode("utf-8","replace")
+    except OSError: continue
+    for ln in reversed(tail.splitlines()):
+        s=ln.strip()
+        if not s.startswith("{{"): continue
+        try: obj=json.loads(s)
+        except Exception: continue
+        if obj.get("isSidechain") is True: continue
+        if obj.get("type") not in (None,"assistant"): continue
+        msg=obj.get("message")
+        if not isinstance(msg,dict): continue
+        m=msg.get("model")
+        if isinstance(m,str) and m.strip()=="<synthetic>": continue
+        u=msg.get("usage")
+        if not isinstance(u,dict): continue
+        cu={{k:int(u[k]) for k in ("input_tokens","cache_creation_input_tokens","cache_read_input_tokens") if isinstance(u.get(k),(int,float)) and not isinstance(u.get(k),bool)}}
+        if not cu: continue
+        out_msg={{"usage":cu}}
+        if isinstance(m,str): out_msg["model"]=m
+        print(json.dumps({{"type":"assistant","message":out_msg}})); sys.exit(0)"#
+    );
+    format!(
+        "echo '{REMOTE_METRICS_SECTION_CLAUDE_CONTEXT}'; python3 -c '{python_script}' {quoted_cwd} 2>/dev/null || true"
+    )
+}
+
+/// Builds a remote POSIX shell fragment emitting `===GEMINI_CONTEXT===` with strictly numeric
+/// last-turn `tokens.input` and `model` from `~/.gemini/tmp/*/chats/*.json`.
+fn remote_gemini_cli_context_shell_snippet(active_cwd: &str) -> String {
+    let quoted_cwd = shell_single_quote(active_cwd);
+    let python_script = format!(
+        r#"import hashlib,json,os,sys
+cwd=os.path.expanduser(sys.argv[1]).rstrip("/") or "/"
+try: canon_cwd=os.path.realpath(cwd)
+except OSError: canon_cwd=cwd
+base=os.path.join(os.path.expanduser("~"),".gemini","tmp")
+if not os.path.isdir(base): sys.exit(0)
+hashes={{hashlib.sha256(p.encode("utf-8")).hexdigest() for p in (cwd,canon_cwd)}}
+chat_dirs=[]
+try: entries=os.listdir(base)
+except OSError: entries=[]
+for name in entries:
+    d=os.path.join(base,name)
+    cd=os.path.join(d,"chats")
+    if not os.path.isdir(cd): continue
+    matched=name in hashes
+    if not matched:
+        pr=os.path.join(d,".project_root")
+        try:
+            with open(pr,"r",encoding="utf-8") as f: root_p=f.read().strip().rstrip("/") or "/"
+            matched=(root_p==cwd or root_p==canon_cwd)
+            if not matched:
+                try: matched=os.path.realpath(root_p)==canon_cwd
+                except OSError: pass
+        except OSError: pass
+    if matched: chat_dirs.append(cd)
+files=[]
+for cd in chat_dirs:
+    try:
+        for n in os.listdir(cd):
+            if n.endswith(".json"):
+                fp=os.path.join(cd,n)
+                try:
+                    st=os.stat(fp)
+                    if st.st_size<={MAX_GEMINI_CHAT_FILE_BYTES}: files.append((st.st_mtime,fp))
+                except OSError: pass
+    except OSError: pass
+files.sort(reverse=True)
+for _,fp in files[:4]:
+    try:
+        with open(fp,"r",encoding="utf-8") as f: data=json.load(f)
+    except Exception: continue
+    if not isinstance(data,dict): continue
+    msgs=data.get("messages")
+    if not isinstance(msgs,list): continue
+    rm=data.get("model") if isinstance(data.get("model"),str) else None
+    for msg in reversed(msgs):
+        if not isinstance(msg,dict): continue
+        toks=msg.get("tokens"); um=msg.get("usageMetadata") or msg.get("usage_metadata")
+        inp=None
+        if isinstance(toks,dict) and isinstance(toks.get("input"),(int,float)) and not isinstance(toks.get("input"),bool):
+            inp=int(toks["input"])
+        elif isinstance(um,dict) and isinstance(um.get("promptTokenCount"),(int,float)) and not isinstance(um.get("promptTokenCount"),bool):
+            inp=int(um["promptTokenCount"])
+        elif isinstance(msg.get("promptTokenCount"),(int,float)) and not isinstance(msg.get("promptTokenCount"),bool):
+            inp=int(msg["promptTokenCount"])
+        if inp is not None:
+            m=msg.get("model") if isinstance(msg.get("model"),str) else rm
+            entry={{"tokens":{{"input":inp}}}}
+            if m: entry["model"]=m
+            print(json.dumps({{"messages":[entry]}})); sys.exit(0)"#
+    );
+    format!(
+        "echo '{REMOTE_METRICS_SECTION_GEMINI_CONTEXT}'; python3 -c '{python_script}' {quoted_cwd} 2>/dev/null || true"
     )
 }
 
@@ -1876,6 +2305,60 @@ pub fn build_remote_usage_cache_script_for_provider(
     script
 }
 
+/// Builds an agent-aware remote POSIX shell probe fetching provider-isolated quota and per-pane /
+/// per-agent structured numeric telemetry in a single SSH round trip (`RULE-027`).
+pub fn build_remote_usage_cache_script_for_agent(
+    agent: DetectedAgentKind,
+    active_cwd: Option<&str>,
+    tmux_pane_id: Option<&str>,
+    tmux_socket: Option<&str>,
+    include_usage: bool,
+    include_agy_usage: bool,
+) -> String {
+    let mut script = format!("echo '{REMOTE_METRICS_SECTION_EPOCH}'; date +%s 2>/dev/null");
+    let clean_cwd = active_cwd.map(str::trim).filter(|dir| !dir.is_empty());
+    match agent {
+        DetectedAgentKind::ClaudeCode => {
+            if include_usage {
+                script.push_str("; ");
+                script.push_str(&remote_usage_cache_shell_snippet(false));
+            }
+            if let Some(cwd) = clean_cwd {
+                script.push_str("; ");
+                script.push_str(&remote_claude_context_shell_snippet(cwd));
+            }
+        }
+        DetectedAgentKind::GeminiAntigravity => {
+            if include_usage && include_agy_usage {
+                script.push_str("; ");
+                script.push_str(&remote_agy_usage_unconditional_shell_snippet());
+            }
+            if let Some(cwd) = clean_cwd {
+                script.push_str("; ");
+                script.push_str(&remote_agy_context_shell_snippet_with_pane(
+                    cwd,
+                    tmux_pane_id,
+                    tmux_socket,
+                ));
+            }
+        }
+        DetectedAgentKind::Codex => {
+            if let Some(cwd) = clean_cwd {
+                script.push_str("; ");
+                script.push_str(&remote_codex_telemetry_shell_snippet(cwd));
+            }
+        }
+        DetectedAgentKind::GeminiCli => {
+            if let Some(cwd) = clean_cwd {
+                script.push_str("; ");
+                script.push_str(&remote_gemini_cli_context_shell_snippet(cwd));
+            }
+        }
+        DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => {}
+    }
+    script
+}
+
 /// Parses the `===USAGE===` section from a delimited remote probe payload (`RULE-027`).
 fn parse_usage_cache_section(sections: &BTreeMap<&str, String>) -> UsageCacheState {
     let usage_raw = sections
@@ -1926,6 +2409,12 @@ pub struct RemoteUsageProbeResult {
     pub agy_quota: Option<AgyQuotaSnapshot>,
     /// Parsed direct `agy` session transcript context from `===AGY_CONTEXT===`, when available.
     pub agy_context: Option<AgySessionContext>,
+    /// Parsed Codex CLI `rollout-*.jsonl` context and rate limits from `===CODEX_TELEMETRY===`, when available.
+    pub codex_telemetry: Option<CodexSessionTelemetry>,
+    /// Parsed Claude Code JSONL fallback context from `===CLAUDE_CONTEXT===`, when available.
+    pub claude_context: Option<AgentContextSnapshot>,
+    /// Parsed Gemini CLI chat JSON fallback context from `===GEMINI_CONTEXT===`, when available.
+    pub gemini_context: Option<AgentContextSnapshot>,
 }
 
 /// Parsed output of a remote `⌘S` System Monitor probe including optional `===AGY_USAGE===` fallback data.
@@ -1963,6 +2452,15 @@ pub fn parse_collected_usage_and_context_output(
     let agy_context = sections
         .get(REMOTE_METRICS_SECTION_AGY_CONTEXT)
         .and_then(|body| parse_agy_transcript_context(body));
+    let codex_telemetry = sections
+        .get(REMOTE_METRICS_SECTION_CODEX_TELEMETRY)
+        .and_then(|body| parse_codex_rollout_tail(body));
+    let claude_context = sections
+        .get(REMOTE_METRICS_SECTION_CLAUDE_CONTEXT)
+        .and_then(|body| parse_claude_transcript_tail(body));
+    let gemini_context = sections
+        .get(REMOTE_METRICS_SECTION_GEMINI_CONTEXT)
+        .and_then(|body| parse_gemini_cli_chat_usage(body));
     RemoteUsageProbeResult {
         usage_cache,
         epoch_secs,
@@ -1970,6 +2468,9 @@ pub fn parse_collected_usage_and_context_output(
         agy_usage,
         agy_quota,
         agy_context,
+        codex_telemetry,
+        claude_context,
+        gemini_context,
     }
 }
 
@@ -2083,6 +2584,9 @@ fn split_delimited_sections(raw: &str) -> BTreeMap<&str, String> {
             REMOTE_METRICS_SECTION_USAGE => Some(REMOTE_METRICS_SECTION_USAGE),
             REMOTE_METRICS_SECTION_AGY_USAGE => Some(REMOTE_METRICS_SECTION_AGY_USAGE),
             REMOTE_METRICS_SECTION_AGY_CONTEXT => Some(REMOTE_METRICS_SECTION_AGY_CONTEXT),
+            REMOTE_METRICS_SECTION_CODEX_TELEMETRY => Some(REMOTE_METRICS_SECTION_CODEX_TELEMETRY),
+            REMOTE_METRICS_SECTION_CLAUDE_CONTEXT => Some(REMOTE_METRICS_SECTION_CLAUDE_CONTEXT),
+            REMOTE_METRICS_SECTION_GEMINI_CONTEXT => Some(REMOTE_METRICS_SECTION_GEMINI_CONTEXT),
             _ => None,
         };
         if let Some(header) = matched_header {
@@ -2226,6 +2730,173 @@ pub struct AgySessionContext {
     pub formatted_tokens: String,
     /// Optional formatted model and effort label (for example `"Gemini 4 Neon·high"`).
     pub model_label: Option<String>,
+}
+
+impl AgySessionContext {
+    /// Projects this `agy` transcript snapshot into a unified `AgentContextSnapshot`.
+    pub fn to_agent_context_snapshot(&self) -> AgentContextSnapshot {
+        let context_window = if self.context_used_percent > 0 {
+            let inferred = ((self.context_tokens as f64) * 100.0
+                / f64::from(self.context_used_percent))
+            .round() as u64;
+            if inferred <= 300_000 {
+                AGY_CONTEXT_WINDOW_CLAUDE_200K
+            } else {
+                AGY_CONTEXT_WINDOW_DEFAULT
+            }
+        } else {
+            AGY_CONTEXT_WINDOW_DEFAULT
+        };
+        AgentContextSnapshot {
+            context_used_percent: self.context_used_percent,
+            context_tokens: self.context_tokens,
+            context_window,
+            formatted_tokens: self.formatted_tokens.clone(),
+            model_label: self.model_label.clone(),
+            effort_label: None,
+            raw_model: self.model_label.clone(),
+        }
+    }
+}
+
+/// Structured read-only context occupancy and model metadata parsed from an agent's local store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentContextSnapshot {
+    /// Rounded percentage of the model's context window currently filled (`0..=100`).
+    pub context_used_percent: u8,
+    /// Prompt/context tokens currently occupied on the latest turn.
+    pub context_tokens: u64,
+    /// Model context window capacity in tokens used to compute `context_used_percent`.
+    pub context_window: u64,
+    /// Compact human-readable token count (`999`, `82k`, `268k`, `1.2M`).
+    pub formatted_tokens: String,
+    /// Optional formatted model display label (for example `"Claude Opus 4.6"`, `"Gemini 2.5 Pro"`).
+    pub model_label: Option<String>,
+    /// Optional reasoning/effort tier label when reported separately (for example `"high"`).
+    pub effort_label: Option<String>,
+    /// Optional raw unformatted model identifier for pool classification (for example `"claude-opus-4-6"`).
+    pub raw_model: Option<String>,
+}
+
+impl AgentContextSnapshot {
+    /// Converts this structured store snapshot into a Tier-2 `SessionTelemetry` for per-field merging.
+    pub fn to_session_telemetry(&self) -> SessionTelemetry {
+        SessionTelemetry {
+            context_used_percent: Some(self.context_used_percent.min(100)),
+            active_subagents: None,
+            model_label: self.model_label.clone(),
+            effort_label: self.effort_label.clone(),
+            context_tokens: Some(self.context_tokens),
+            context_window: (self.context_window > 0).then_some(self.context_window),
+            session_cost_microdollars: None,
+            quota_pool_label: None,
+        }
+    }
+}
+
+/// Merges Tier-1 (`primary` OSC/statusline) telemetry with an optional Tier-2 structured store
+/// `AgentContextSnapshot` field by field (`RULE-027`).
+///
+/// Tier-1 fields always win when present; Tier-2 fills any missing `model_label`, `effort_label`,
+/// `context_used_percent`, `context_window`, or `context_tokens` (suppressing mismatched `context_tokens`
+/// only when Tier-1 reports a different `context_used_percent` than the structured store).
+pub fn merge_session_telemetry_with_structured(
+    primary: SessionTelemetry,
+    structured: Option<&AgentContextSnapshot>,
+) -> SessionTelemetry {
+    let Some(snapshot) = structured else {
+        return primary;
+    };
+    let mut fallback = snapshot.to_session_telemetry();
+    if let Some(primary_pct) = primary.context_used_percent
+        && primary_pct.min(100) != snapshot.context_used_percent.min(100)
+    {
+        fallback.context_tokens = None;
+    }
+    merge_session_telemetry(primary, fallback)
+}
+
+/// One rolling rate-limit window parsed from a Codex CLI `rollout-*.jsonl` `token_count` event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CodexRateLimitWindow {
+    /// Clamped percentage of this quota window used (`0.0..=100.0`).
+    pub used_percent: f32,
+    /// Optional UTC Unix epoch timestamp in seconds when this window resets.
+    pub resets_at_epoch_secs: Option<i64>,
+}
+
+/// Structured context occupancy, model metadata, and rolling quota windows parsed from Codex CLI `rollout-*.jsonl`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexSessionTelemetry {
+    /// Latest turn context occupancy and model metadata, when a `token_count` `last_token_usage` event exists.
+    pub context: Option<AgentContextSnapshot>,
+    /// Five-hour primary rolling quota window (`rate_limits.primary`), when present.
+    pub primary_rate_limit: Option<CodexRateLimitWindow>,
+    /// Seven-day secondary rolling quota window (`rate_limits.secondary`), when present.
+    pub secondary_rate_limit: Option<CodexRateLimitWindow>,
+    /// Optional raw model identifier from `turn_context` / `session_meta`.
+    pub model: Option<String>,
+}
+
+impl CodexSessionTelemetry {
+    /// Projects Codex `rate_limits.primary` (5h) and `rate_limits.secondary` (7d) into `AgentUsageMetrics`
+    /// relative to `now_epoch_secs`, returning `None` when no rate-limit windows were reported (e.g. API key mode).
+    pub fn to_usage_metrics(&self, now_epoch_secs: i64) -> Option<AgentUsageMetrics> {
+        if self.primary_rate_limit.is_none() && self.secondary_rate_limit.is_none() {
+            return None;
+        }
+        let (five_hour_percent, five_hour_reset, five_hour_disabled) = match self.primary_rate_limit
+        {
+            Some(window) => (
+                window.used_percent.clamp(0.0, 100.0),
+                format_reset_countdown(window.resets_at_epoch_secs, now_epoch_secs),
+                false,
+            ),
+            None => (0.0, String::new(), true),
+        };
+        let (seven_day_percent, seven_day_reset, seven_day_reset_epoch) =
+            match self.secondary_rate_limit {
+                Some(window) => (
+                    window.used_percent.clamp(0.0, 100.0),
+                    format_reset_countdown(window.resets_at_epoch_secs, now_epoch_secs),
+                    window.resets_at_epoch_secs,
+                ),
+                None => (0.0, String::new(), None),
+            };
+        let pace_percent = compute_weekly_pace_percent(
+            f64::from(seven_day_percent),
+            seven_day_reset_epoch,
+            now_epoch_secs,
+        );
+        Some(AgentUsageMetrics {
+            epoch_secs: now_epoch_secs,
+            five_hour_percent,
+            five_hour_reset,
+            seven_day_percent,
+            seven_day_reset,
+            pace_percent,
+            five_hour_disabled,
+        })
+    }
+}
+
+/// Computes signed 7-day burn pace delta relative to an even weekly burn curve (`RULE-027`).
+fn compute_weekly_pace_percent(
+    seven_day_used: f64,
+    seven_day_reset_epoch: Option<i64>,
+    now_epoch_secs: i64,
+) -> i32 {
+    match seven_day_reset_epoch.filter(|&ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS) {
+        Some(reset_7d_epoch) => {
+            let remaining_secs = reset_7d_epoch.saturating_sub(now_epoch_secs);
+            let elapsed_secs = SECS_PER_WEEK
+                .saturating_sub(remaining_secs)
+                .clamp(0, SECS_PER_WEEK);
+            let expected_used = (elapsed_secs as f64 / SECS_PER_WEEK as f64) * 100.0;
+            (expected_used - seven_day_used).round() as i32
+        }
+        None => 0,
+    }
 }
 
 /// Returns `true` when `year` is a proleptic Gregorian leap year.
@@ -2599,19 +3270,8 @@ pub fn parse_agy_usage_pools_json(
             || seven_day_reset_epoch.is_some_and(|ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS);
         let five_hour_reset = format_reset_countdown(five_hour_reset_epoch, now_epoch_secs);
         let seven_day_reset = format_reset_countdown(seven_day_reset_epoch, now_epoch_secs);
-        let pace_percent = match seven_day_reset_epoch
-            .filter(|&ts| ts > AGY_USAGE_EPOCH_MIN_VALID_SECS)
-        {
-            Some(reset_7d_epoch) => {
-                let remaining_secs = reset_7d_epoch.saturating_sub(now_epoch_secs);
-                let elapsed_secs = SECS_PER_WEEK
-                    .saturating_sub(remaining_secs)
-                    .clamp(0, SECS_PER_WEEK);
-                let expected_used = (elapsed_secs as f64 / SECS_PER_WEEK as f64) * 100.0;
-                (expected_used - seven_day_used).round() as i32
-            }
-            None => 0,
-        };
+        let pace_percent =
+            compute_weekly_pace_percent(seven_day_used, seven_day_reset_epoch, now_epoch_secs);
         let kind = classify_agy_quota_pool(&group_name, &bucket_ids);
         pools.push(AgyQuotaPool {
             kind,
@@ -2685,6 +3345,9 @@ pub fn agy_context_window_for_model(model: Option<&str>) -> u64 {
     if lower.starts_with("gemini-") {
         return AGY_CONTEXT_WINDOW_DEFAULT;
     }
+    if lower.contains("[1m]") {
+        return AGY_CONTEXT_WINDOW_CLAUDE_1M;
+    }
     if let Some(version_suffix) = lower
         .strip_prefix("claude-opus-")
         .or_else(|| lower.strip_prefix("claude-sonnet-"))
@@ -2713,14 +3376,19 @@ pub fn format_compact_tokens(tokens: u64) -> String {
     }
 }
 
-/// Formats an `agy` transcript model identifier into a compact Status Bar label
-/// (for example `"gemini-4-neon-high"` -> `"Gemini 4 Neon·high"`, `"claude-opus-5-5-high"` -> `"Claude Opus 5.5·high"`).
-pub fn format_agy_model_label(raw_model: &str) -> Option<String> {
+/// Strips optional `[1m]` context tags and trailing 8-digit release date tokens (`20250929`)
+/// before formatting a raw model identifier into `(base_label, optional_effort)`.
+fn split_agent_model_label_and_effort(raw_model: &str) -> Option<(String, Option<String>)> {
     let trimmed = raw_model.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let mut parts: Vec<&str> = trimmed
+    let without_tag = trimmed
+        .split('[')
+        .next()
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let mut parts: Vec<&str> = without_tag
         .split('-')
         .filter(|segment| !segment.is_empty())
         .collect();
@@ -2737,6 +3405,14 @@ pub fn format_agy_model_label(raw_model: &str) -> Option<String> {
     } else {
         None
     };
+    if parts.len() >= 2
+        && let Some(&last) = parts.last()
+        && last.len() == 8
+        && last.starts_with("20")
+        && last.bytes().all(|b| b.is_ascii_digit())
+    {
+        parts.pop();
+    }
 
     let mut display_words: Vec<String> = Vec::with_capacity(parts.len());
     let mut idx = 0usize;
@@ -2760,6 +3436,13 @@ pub fn format_agy_model_label(raw_model: &str) -> Option<String> {
     if base.is_empty() {
         return None;
     }
+    Some((base, effort))
+}
+
+/// Formats an `agy` transcript model identifier into a compact Status Bar label
+/// (for example `"gemini-4-neon-high"` -> `"Gemini 4 Neon·high"`, `"claude-opus-5-5-high"` -> `"Claude Opus 5.5·high"`).
+pub fn format_agy_model_label(raw_model: &str) -> Option<String> {
+    let (base, effort) = split_agent_model_label_and_effort(raw_model)?;
     match effort {
         Some(level) => Some(format!("{base}\u{00b7}{level}")),
         None => Some(base),
@@ -2836,7 +3519,171 @@ fn is_safe_agy_conversation_id(conversation_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-/// Resolves the `agy` conversation UUID for `cwd` from `last_conversations.json`, matching raw paths,
+/// Returns `true` when `raw` is a strictly valid hex-dash `agy` conversation UUID (`[0-9a-fA-F-]`, length `8..=64`, zero traversal).
+fn is_valid_agy_conversation_uuid(raw: &str) -> bool {
+    let len = raw.len();
+    (AGY_CONVERSATION_UUID_MIN_LEN..=AGY_CONVERSATION_UUID_MAX_LEN).contains(&len)
+        && raw.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && raw.bytes().any(|b| b.is_ascii_hexdigit())
+}
+
+/// Strips one matching pair of surrounding single or double ASCII quotes from an argv token.
+fn strip_matching_quotes(token: &str) -> &str {
+    let bytes = token.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        &token[1..token.len() - 1]
+    } else {
+        token
+    }
+}
+
+/// Extracts a validated `--conversation=<UUID>` or `--conversation <UUID>` identifier from a process argv string.
+///
+/// Rejects path traversal, slashes, invalid characters, and short `-c` flags to avoid false positives.
+pub fn extract_agy_conversation_id_from_argv(argv: &str) -> Option<String> {
+    let tokens: Vec<&str> = argv.split_whitespace().collect();
+    let mut found: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let token = tokens[idx];
+        if let Some(raw_value) = token.strip_prefix("--conversation=") {
+            let candidate = strip_matching_quotes(raw_value);
+            if is_valid_agy_conversation_uuid(candidate) {
+                found = Some(candidate.to_string());
+            }
+        } else if token == "--conversation"
+            && let Some(&next) = tokens.get(idx + 1)
+        {
+            let candidate = strip_matching_quotes(next);
+            if is_valid_agy_conversation_uuid(candidate) {
+                found = Some(candidate.to_string());
+                idx += 1;
+            }
+        }
+        idx += 1;
+    }
+    found
+}
+
+/// Extracts a validated `--conversation=<UUID>` from `root_pid` or any descendant process inside
+/// `ps -axo pid=,ppid=,args=` output, isolating parallel `agy` panes sharing one repository (`PROG-038`).
+pub fn extract_agy_conversation_id_from_ps_tree(ps_output: &str, root_pid: u32) -> Option<String> {
+    let mut children_by_ppid: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut args_by_pid: BTreeMap<u32, &str> = BTreeMap::new();
+
+    for line in ps_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(first_ws) = trimmed.find(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = trimmed[..first_ws].parse::<u32>() else {
+            continue;
+        };
+        let after_pid = trimmed[first_ws..].trim_start();
+        let Some(second_ws) = after_pid.find(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(ppid) = after_pid[..second_ws].parse::<u32>() else {
+            continue;
+        };
+        let args = after_pid[second_ws..].trim_start();
+        if args.is_empty() {
+            continue;
+        }
+        args_by_pid.insert(pid, args);
+        children_by_ppid.entry(ppid).or_default().push(pid);
+    }
+
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    let mut found: Option<String> = None;
+    queue.push_back(root_pid);
+
+    while let Some(pid) = queue.pop_front() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        if let Some(&args) = args_by_pid.get(&pid)
+            && let Some(cid) = extract_agy_conversation_id_from_argv(args)
+        {
+            found = Some(cid);
+        }
+        if let Some(children) = children_by_ppid.get(&pid) {
+            for &child in children {
+                if !visited.contains(&child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Resolves all distinct safe `agy` conversation UUIDs matching `cwd` from `last_conversations.json`,
+/// checking raw paths, normalized paths without trailing slashes, `canonical_cwd`, and canonicalized keys (`PROG-038`).
+pub fn resolve_agy_conversation_ids_from_map<F>(
+    index_json: &str,
+    cwd: &str,
+    canonical_cwd: Option<&str>,
+    canonicalize: F,
+) -> Vec<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let normalized_cwd = normalize_workspace_path_key(cwd);
+    if normalized_cwd.is_empty() {
+        return Vec::new();
+    }
+    let normalized_canon = canonical_cwd.map(normalize_workspace_path_key);
+    let Ok(parsed) = parse_json(index_json.trim()) else {
+        return Vec::new();
+    };
+    let Some(map) = parsed.as_object() else {
+        return Vec::new();
+    };
+
+    let mut matches = Vec::new();
+    let mut push_unique = |cid: &str| {
+        if is_safe_agy_conversation_id(cid) && !matches.iter().any(|existing| existing == cid) {
+            matches.push(cid.to_string());
+        }
+    };
+
+    for candidate_key in [Some(cwd.trim()), Some(normalized_cwd), normalized_canon]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(cid) = map.get(candidate_key).and_then(JsonValue::as_str) {
+            push_unique(cid);
+        }
+    }
+
+    for (key, value) in map {
+        let Some(cid) = value.as_str().filter(|id| is_safe_agy_conversation_id(id)) else {
+            continue;
+        };
+        let norm_key = normalize_workspace_path_key(key);
+        if norm_key == normalized_cwd || normalized_canon == Some(norm_key) {
+            push_unique(cid);
+            continue;
+        }
+        if let Some(target_canon) = normalized_canon
+            && let Some(key_canon) = canonicalize(key)
+            && normalize_workspace_path_key(&key_canon) == target_canon
+        {
+            push_unique(cid);
+        }
+    }
+    matches
+}
+
+/// Resolves the first `agy` conversation UUID for `cwd` from `last_conversations.json`, matching raw paths,
 /// normalized paths without trailing slashes, `canonical_cwd`, and canonicalized index keys (`PROG-038`).
 pub fn resolve_agy_conversation_id_from_map<F>(
     index_json: &str,
@@ -2847,46 +3694,56 @@ pub fn resolve_agy_conversation_id_from_map<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let normalized_cwd = normalize_workspace_path_key(cwd);
-    if normalized_cwd.is_empty() {
-        return None;
-    }
-    let normalized_canon = canonical_cwd.map(normalize_workspace_path_key);
-    let parsed = parse_json(index_json.trim()).ok()?;
-    let map = parsed.as_object()?;
-
-    for candidate_key in [Some(cwd.trim()), Some(normalized_cwd), normalized_canon]
+    resolve_agy_conversation_ids_from_map(index_json, cwd, canonical_cwd, canonicalize)
         .into_iter()
-        .flatten()
-    {
-        if let Some(cid) = map.get(candidate_key).and_then(JsonValue::as_str)
-            && is_safe_agy_conversation_id(cid)
-        {
-            return Some(cid.to_string());
-        }
-    }
-
-    for (key, value) in map {
-        let Some(cid) = value.as_str().filter(|id| is_safe_agy_conversation_id(id)) else {
-            continue;
-        };
-        let norm_key = normalize_workspace_path_key(key);
-        if norm_key == normalized_cwd || normalized_canon == Some(norm_key) {
-            return Some(cid.to_string());
-        }
-        if let Some(target_canon) = normalized_canon
-            && let Some(key_canon) = canonicalize(key)
-            && normalize_workspace_path_key(&key_canon) == target_canon
-        {
-            return Some(cid.to_string());
-        }
-    }
-    None
+        .next()
 }
 
-/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of the active `agy` conversation transcript under `home_dir`
-/// for `cwd`, resolving symlink aliases via `fs::canonicalize`.
-pub fn load_agy_session_context_from_home(home_dir: &Path, cwd: &str) -> Option<AgySessionContext> {
+/// Reads at most the trailing `max_bytes` of `path` into a lossy UTF-8 string without loading full logs (`RULE-027`).
+fn read_file_tail_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let tail_start = file_len.saturating_sub(max_bytes as u64);
+    file.seek(SeekFrom::Start(tail_start)).ok()?;
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(file_len.saturating_sub(tail_start))
+            .unwrap_or(max_bytes)
+            .min(max_bytes),
+    );
+    file.take(max_bytes as u64).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of a specific validated `agy` `conversation_id` under `home_dir`.
+pub fn load_agy_session_context_for_conversation_from_home(
+    home_dir: &Path,
+    conversation_id: &str,
+) -> Option<AgySessionContext> {
+    if !is_safe_agy_conversation_id(conversation_id) {
+        return None;
+    }
+    let transcript_path = home_dir
+        .join(AGY_BRAIN_RELATIVE_PATH)
+        .join(conversation_id)
+        .join(AGY_TRANSCRIPT_LOG_RELATIVE_PATH);
+    let tail_text = read_file_tail_bounded(&transcript_path, AGY_TRANSCRIPT_TAIL_BYTES)?;
+    parse_agy_transcript_context(&tail_text)
+}
+
+/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of an `agy` conversation transcript under `home_dir`,
+/// preferring `explicit_conversation_id` (from per-pane `--conversation=<UUID>` argv) before falling back
+/// to symlink-safe `last_conversations.json` with newest-`transcript.jsonl` mtime tie-breaking.
+pub fn load_agy_session_context_from_home_with_conversation(
+    home_dir: &Path,
+    cwd: &str,
+    explicit_conversation_id: Option<&str>,
+) -> Option<AgySessionContext> {
+    if let Some(cid) = explicit_conversation_id.map(str::trim)
+        && let Some(context) = load_agy_session_context_for_conversation_from_home(home_dir, cid)
+    {
+        return Some(context);
+    }
+
     let trimmed_cwd = cwd.trim();
     if trimmed_cwd.is_empty() {
         return None;
@@ -2896,7 +3753,7 @@ pub fn load_agy_session_context_from_home(home_dir: &Path, cwd: &str) -> Option<
     let canonical_cwd = fs::canonicalize(trimmed_cwd)
         .ok()
         .and_then(|path| path.to_str().map(ToString::to_string));
-    let conversation_id = resolve_agy_conversation_id_from_map(
+    let mut candidate_ids = resolve_agy_conversation_ids_from_map(
         &index_json,
         trimmed_cwd,
         canonical_cwd.as_deref(),
@@ -2905,26 +3762,739 @@ pub fn load_agy_session_context_from_home(home_dir: &Path, cwd: &str) -> Option<
                 .ok()
                 .and_then(|path| path.to_str().map(ToString::to_string))
         },
-    )?;
-
-    let transcript_path = home_dir
-        .join(AGY_BRAIN_RELATIVE_PATH)
-        .join(&conversation_id)
-        .join(AGY_TRANSCRIPT_LOG_RELATIVE_PATH);
-    let mut file = File::open(transcript_path).ok()?;
-    let file_len = file.metadata().ok()?.len();
-    let tail_start = file_len.saturating_sub(AGY_TRANSCRIPT_TAIL_BYTES as u64);
-    file.seek(SeekFrom::Start(tail_start)).ok()?;
-    let mut bytes = Vec::with_capacity(
-        usize::try_from(file_len.saturating_sub(tail_start))
-            .unwrap_or(AGY_TRANSCRIPT_TAIL_BYTES)
-            .min(AGY_TRANSCRIPT_TAIL_BYTES),
     );
-    file.take(AGY_TRANSCRIPT_TAIL_BYTES as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let tail_text = String::from_utf8_lossy(&bytes);
-    parse_agy_transcript_context(&tail_text)
+    if candidate_ids.is_empty() {
+        return None;
+    }
+    if candidate_ids.len() > 1 {
+        let mut ranked: Vec<(Option<SystemTime>, usize, String)> = candidate_ids
+            .into_iter()
+            .enumerate()
+            .map(|(order, cid)| {
+                let transcript_path = home_dir
+                    .join(AGY_BRAIN_RELATIVE_PATH)
+                    .join(&cid)
+                    .join(AGY_TRANSCRIPT_LOG_RELATIVE_PATH);
+                let mtime = fs::metadata(transcript_path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok());
+                (mtime, order, cid)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        candidate_ids = ranked.into_iter().map(|(_, _, cid)| cid).collect();
+    }
+    for cid in candidate_ids {
+        if let Some(context) = load_agy_session_context_for_conversation_from_home(home_dir, &cid) {
+            return Some(context);
+        }
+    }
+    None
+}
+
+/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of the active `agy` conversation transcript under `home_dir`
+/// for `cwd`, resolving symlink aliases via `fs::canonicalize` and preferring the newest transcript on duplicates.
+pub fn load_agy_session_context_from_home(home_dir: &Path, cwd: &str) -> Option<AgySessionContext> {
+    load_agy_session_context_from_home_with_conversation(home_dir, cwd, None)
+}
+
+/// Computes rounded context occupancy percentage (`0..=100`) from `(tokens, window)`.
+fn compute_context_percent(tokens: u64, window: u64) -> u8 {
+    if window == 0 {
+        return 0;
+    }
+    ((tokens as f64 / window as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8
+}
+
+/// Parses an integer Unix epoch or RFC-3339 string `resets_at` field from Codex rate-limit JSON.
+fn parse_codex_resets_at(value: Option<&JsonValue>) -> Option<i64> {
+    let val = value?;
+    val.as_i64()
+        .or_else(|| val.as_str().and_then(parse_rfc3339_utc_epoch))
+}
+
+/// Parses one Codex `rate_limits.primary` or `rate_limits.secondary` JSON object.
+fn parse_codex_rate_limit_window(value: Option<&JsonValue>) -> Option<CodexRateLimitWindow> {
+    let obj = value?;
+    let used = obj.get("used_percent").and_then(JsonValue::as_f64)?;
+    if !used.is_finite() {
+        return None;
+    }
+    Some(CodexRateLimitWindow {
+        used_percent: (used as f32).clamp(0.0, 100.0),
+        resets_at_epoch_secs: parse_codex_resets_at(obj.get("resets_at")),
+    })
+}
+
+/// Parses the trailing slice of a Codex CLI `rollout-*.jsonl` log for strictly numeric last-turn
+/// context occupancy (`info.last_token_usage`, never cumulative `total_token_usage`), `model_context_window`,
+/// `rate_limits.primary`/`secondary`, and `model`/`effort` metadata.
+pub fn parse_codex_rollout_tail(jsonl_tail: &str) -> Option<CodexSessionTelemetry> {
+    let mut raw_model: Option<String> = None;
+    let mut explicit_effort: Option<String> = None;
+    let mut last_tokens: Option<u64> = None;
+    let mut context_window: Option<u64> = None;
+    let mut primary_rate_limit: Option<CodexRateLimitWindow> = None;
+    let mut secondary_rate_limit: Option<CodexRateLimitWindow> = None;
+
+    for line in jsonl_tail.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(root) = parse_json(trimmed) else {
+            continue;
+        };
+        let top_type = root.get("type").and_then(JsonValue::as_str);
+        let payload = root.get("payload").unwrap_or(&root);
+        let payload_type = payload.get("type").and_then(JsonValue::as_str);
+
+        if matches!(top_type, Some("turn_context" | "session_meta")) {
+            if raw_model.is_none()
+                && let Some(model) = payload
+                    .get("model")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+            {
+                raw_model = Some(model.to_string());
+            }
+            if explicit_effort.is_none()
+                && let Some(effort) = payload
+                    .get("effort")
+                    .and_then(JsonValue::as_str)
+                    .or_else(|| {
+                        payload
+                            .get("collaboration_mode")
+                            .and_then(|cm| cm.get("settings"))
+                            .and_then(|s| s.get("reasoning_effort"))
+                            .and_then(JsonValue::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+            {
+                explicit_effort = Some(effort.to_ascii_lowercase());
+            }
+        }
+
+        if payload_type == Some("token_count") || top_type == Some("token_count") {
+            if last_tokens.is_none()
+                && let Some(info) = payload.get("info")
+                && let Some(last_usage) = info.get("last_token_usage")
+            {
+                let input = last_usage.get("input_tokens").and_then(JsonValue::as_u64);
+                let cached = last_usage
+                    .get("cached_input_tokens")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0);
+                let total = last_usage.get("total_tokens").and_then(JsonValue::as_u64);
+                let occupied = match total {
+                    Some(t) if t > 0 => Some(t),
+                    _ => input
+                        .map(|inp| inp.saturating_add(cached))
+                        .or_else(|| (cached > 0).then_some(cached))
+                        .or(total),
+                };
+                if let Some(tokens) = occupied {
+                    last_tokens = Some(tokens);
+                    context_window = info
+                        .get("model_context_window")
+                        .and_then(JsonValue::as_u64)
+                        .filter(|&w| w > 0);
+                }
+            }
+            if primary_rate_limit.is_none()
+                && secondary_rate_limit.is_none()
+                && let Some(rate_limits) = payload.get("rate_limits")
+            {
+                let primary = parse_codex_rate_limit_window(rate_limits.get("primary"));
+                let secondary = parse_codex_rate_limit_window(rate_limits.get("secondary"));
+                if primary.is_some() || secondary.is_some() {
+                    primary_rate_limit = primary;
+                    secondary_rate_limit = secondary;
+                }
+            }
+        }
+    }
+
+    if last_tokens.is_none() && primary_rate_limit.is_none() && secondary_rate_limit.is_none() {
+        return None;
+    }
+
+    let (model_label, parsed_effort) = match raw_model
+        .as_deref()
+        .and_then(split_agent_model_label_and_effort)
+    {
+        Some((label, eff)) => (Some(label), eff),
+        None => (None, None),
+    };
+    let effort_label = explicit_effort.or(parsed_effort);
+
+    let context = last_tokens.map(|tokens| {
+        let window = context_window.unwrap_or(CODEX_DEFAULT_CONTEXT_WINDOW);
+        AgentContextSnapshot {
+            context_used_percent: compute_context_percent(tokens, window),
+            context_tokens: tokens,
+            context_window: window,
+            formatted_tokens: format_compact_tokens(tokens),
+            model_label,
+            effort_label,
+            raw_model: raw_model.clone(),
+        }
+    });
+
+    Some(CodexSessionTelemetry {
+        context,
+        primary_rate_limit,
+        secondary_rate_limit,
+        model: raw_model,
+    })
+}
+
+/// Recursively collects `(mtime, path)` for `rollout-*.jsonl` files under `dir` up to `max_depth`.
+fn collect_codex_rollout_files(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(Option<SystemTime>, PathBuf)>,
+) {
+    if depth > CODEX_MAX_WALK_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_codex_rollout_files(&path, depth + 1, out);
+        } else if file_type.is_file()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with("rollout-")
+            && name.ends_with(".jsonl")
+        {
+            let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+            out.push((mtime, path));
+        }
+    }
+}
+
+/// Returns `true` when `candidate_cwd` matches `normalized_cwd` or `canonical_cwd` (symlink-safe).
+fn workspace_paths_match(
+    candidate_cwd: &str,
+    normalized_cwd: &str,
+    canonical_cwd: Option<&str>,
+) -> bool {
+    let norm_cand = normalize_workspace_path_key(candidate_cwd);
+    if norm_cand.is_empty() {
+        return false;
+    }
+    if norm_cand == normalized_cwd || canonical_cwd == Some(norm_cand) {
+        return true;
+    }
+    if let Some(target_canon) = canonical_cwd
+        && let Ok(cand_canon_path) = fs::canonicalize(norm_cand)
+        && let Some(cand_canon) = cand_canon_path.to_str()
+    {
+        return normalize_workspace_path_key(cand_canon) == target_canon;
+    }
+    false
+}
+
+/// Reads the newest Codex CLI `rollout-*.jsonl` under `home_dir/.codex/sessions` matching `cwd`
+/// (symlink-safe), extracting strictly numeric context occupancy and 5h/7d rate limits.
+pub fn load_codex_session_telemetry_from_home(
+    home_dir: &Path,
+    cwd: &str,
+) -> Option<CodexSessionTelemetry> {
+    let normalized_cwd = normalize_workspace_path_key(cwd);
+    if normalized_cwd.is_empty() {
+        return None;
+    }
+    let canonical_cwd = fs::canonicalize(normalized_cwd)
+        .ok()
+        .and_then(|path| path.to_str().map(ToString::to_string));
+    let canonical_norm = canonical_cwd
+        .as_deref()
+        .map(normalize_workspace_path_key);
+
+    let sessions_dir = home_dir.join(CODEX_SESSIONS_RELATIVE_PATH);
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    let mut files = Vec::new();
+    collect_codex_rollout_files(&sessions_dir, 0, &mut files);
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    for (_, path) in files.into_iter().take(CODEX_MAX_RECENT_ROLLOUTS) {
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let mut head_bytes = Vec::with_capacity(CODEX_HEAD_SCAN_BYTES);
+        if file
+            .take(CODEX_HEAD_SCAN_BYTES as u64)
+            .read_to_end(&mut head_bytes)
+            .is_err()
+        {
+            continue;
+        }
+        let head_text = String::from_utf8_lossy(&head_bytes);
+        let mut matched = false;
+        let mut head_model: Option<String> = None;
+        let mut head_effort: Option<String> = None;
+        for line in head_text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(obj) = parse_json(trimmed) else {
+                continue;
+            };
+            let payload = obj.get("payload").unwrap_or(&obj);
+            if let Some(entry_cwd) = payload.get("cwd").and_then(JsonValue::as_str)
+                && workspace_paths_match(entry_cwd, normalized_cwd, canonical_norm)
+            {
+                matched = true;
+            }
+            if head_model.is_none()
+                && let Some(model) = payload
+                    .get("model")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+            {
+                head_model = Some(model.to_string());
+            }
+            if head_effort.is_none()
+                && let Some(effort) = payload
+                    .get("effort")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+            {
+                head_effort = Some(effort.to_ascii_lowercase());
+            }
+        }
+        if !matched {
+            continue;
+        }
+        let Some(tail_text) = read_file_tail_bounded(&path, AGY_TRANSCRIPT_TAIL_BYTES) else {
+            continue;
+        };
+        if let Some(mut parsed) = parse_codex_rollout_tail(&tail_text) {
+            if parsed.model.is_none() && head_model.is_some() {
+                parsed.model = head_model.clone();
+                if let Some(ctx) = parsed.context.as_mut() {
+                    if let Some((label, eff)) = head_model
+                        .as_deref()
+                        .and_then(split_agent_model_label_and_effort)
+                    {
+                        ctx.model_label = Some(label);
+                        if ctx.effort_label.is_none() {
+                            ctx.effort_label = head_effort.or(eff);
+                        }
+                    }
+                    ctx.raw_model = head_model;
+                }
+            }
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+/// Parses the trailing slice of a Claude Code project JSONL log bottom-up for the latest non-sidechain
+/// assistant turn carrying numeric `message.usage` (`input_tokens + cache_creation_input_tokens +
+/// cache_read_input_tokens`) and `message.model`.
+pub fn parse_claude_transcript_tail(jsonl_tail: &str) -> Option<AgentContextSnapshot> {
+    for line in jsonl_tail.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(root) = parse_json(trimmed) else {
+            continue;
+        };
+        if root.get("isSidechain").and_then(JsonValue::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(kind) = root.get("type").and_then(JsonValue::as_str)
+            && kind != "assistant"
+        {
+            continue;
+        }
+        let Some(message) = root.get("message") else {
+            continue;
+        };
+        let raw_model = message
+            .get("model")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        if raw_model == Some("<synthetic>") {
+            continue;
+        }
+        let Some(usage) = message.get("usage") else {
+            continue;
+        };
+        let input_tokens = usage.get("input_tokens").and_then(JsonValue::as_u64);
+        let cache_creation = usage
+            .get("cache_creation_input_tokens")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let cache_read = usage
+            .get("cache_read_input_tokens")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        if input_tokens.is_none() && cache_creation == 0 && cache_read == 0 {
+            continue;
+        }
+        let context_tokens = input_tokens
+            .unwrap_or(0)
+            .saturating_add(cache_creation)
+            .saturating_add(cache_read);
+        let context_window = agy_context_window_for_model(raw_model);
+        let (model_label, effort_label) = match raw_model.and_then(split_agent_model_label_and_effort)
+        {
+            Some((label, eff)) => (Some(label), eff),
+            None => (None, None),
+        };
+        return Some(AgentContextSnapshot {
+            context_used_percent: compute_context_percent(context_tokens, context_window),
+            context_tokens,
+            context_window,
+            formatted_tokens: format_compact_tokens(context_tokens),
+            model_label,
+            effort_label,
+            raw_model: raw_model.map(ToString::to_string),
+        });
+    }
+    None
+}
+
+/// Encodes a POSIX workspace path into Claude Code's `~/.claude/projects/<encoded-cwd>` directory slug.
+fn encode_claude_project_dir_candidates(path: &str) -> [String; 2] {
+    let all_non_alnum: String = path
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slashes_only = path.replace('/', "-");
+    [all_non_alnum, slashes_only]
+}
+
+/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of the newest Claude Code JSONL transcript under
+/// `home_dir/.claude/projects/<encoded-cwd>/*.jsonl`, matching both literal and canonicalized `cwd`.
+pub fn load_claude_session_context_from_home(
+    home_dir: &Path,
+    cwd: &str,
+) -> Option<AgentContextSnapshot> {
+    let normalized_cwd = normalize_workspace_path_key(cwd);
+    if normalized_cwd.is_empty() {
+        return None;
+    }
+    let canonical_cwd = fs::canonicalize(normalized_cwd)
+        .ok()
+        .and_then(|path| path.to_str().map(ToString::to_string));
+    let projects_root = home_dir.join(CLAUDE_PROJECTS_RELATIVE_PATH);
+    if !projects_root.is_dir() {
+        return None;
+    }
+
+    let mut project_dirs = Vec::new();
+    for raw_path in [
+        Some(normalized_cwd),
+        canonical_cwd.as_deref().map(normalize_workspace_path_key),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for encoded in encode_claude_project_dir_candidates(raw_path) {
+            let candidate = projects_root.join(encoded);
+            if candidate.is_dir() && !project_dirs.contains(&candidate) {
+                project_dirs.push(candidate);
+            }
+        }
+    }
+
+    let mut jsonl_files: Vec<(Option<SystemTime>, PathBuf)> = Vec::new();
+    for dir in project_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
+                && entry.file_type().is_ok_and(|ft| ft.is_file())
+            {
+                let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+                jsonl_files.push((mtime, path));
+            }
+        }
+    }
+    jsonl_files.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    for (_, path) in jsonl_files.into_iter().take(4) {
+        if let Some(tail) = read_file_tail_bounded(&path, AGY_TRANSCRIPT_TAIL_BYTES)
+            && let Some(parsed) = parse_claude_transcript_tail(&tail)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+/// Parses a Gemini CLI chat JSON document for the last model turn's numeric prompt token count
+/// (`tokens.input` or `usageMetadata.promptTokenCount`) and `model`, computing `context_used_percent`
+/// against the 1M Gemini context window.
+pub fn parse_gemini_cli_chat_usage(json_text: &str) -> Option<AgentContextSnapshot> {
+    let trimmed = json_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let root = parse_json(trimmed).ok()?;
+    let root_model = root
+        .get("model")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+
+    let messages = root
+        .get("messages")
+        .or_else(|| root.get("history"))
+        .and_then(JsonValue::as_array)?;
+
+    for message in messages.iter().rev() {
+        let tokens_input = message
+            .get("tokens")
+            .and_then(|toks| {
+                toks.get("input")
+                    .or_else(|| toks.get("promptTokenCount"))
+                    .and_then(JsonValue::as_u64)
+            })
+            .or_else(|| {
+                message
+                    .get("usageMetadata")
+                    .or_else(|| message.get("usage_metadata"))
+                    .and_then(|meta| {
+                        meta.get("promptTokenCount")
+                            .or_else(|| meta.get("prompt_token_count"))
+                            .and_then(JsonValue::as_u64)
+                    })
+            })
+            .or_else(|| message.get("promptTokenCount").and_then(JsonValue::as_u64));
+        let Some(context_tokens) = tokens_input else {
+            continue;
+        };
+        let raw_model = message
+            .get("model")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .or(root_model);
+        let context_window = AGY_CONTEXT_WINDOW_DEFAULT;
+        let (model_label, effort_label) = match raw_model.and_then(split_agent_model_label_and_effort)
+        {
+            Some((label, eff)) => (Some(label), eff),
+            None => (None, None),
+        };
+        return Some(AgentContextSnapshot {
+            context_used_percent: compute_context_percent(context_tokens, context_window),
+            context_tokens,
+            context_window,
+            formatted_tokens: format_compact_tokens(context_tokens),
+            model_label,
+            effort_label,
+            raw_model: raw_model.map(ToString::to_string),
+        });
+    }
+    None
+}
+
+/// Computes lowercase SHA-256 hex digest (FIPS 180-4) for matching Gemini CLI `~/.gemini/tmp/<hash>` directories without external dependencies.
+fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
+        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
+        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
+        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
+        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
+        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(input.len() + 72);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (idx, word) in w.iter_mut().take(16).enumerate() {
+            let base = idx * 4;
+            *word = u32::from_be_bytes([
+                chunk[base],
+                chunk[base + 1],
+                chunk[base + 2],
+                chunk[base + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+/// Reads the newest bounded Gemini CLI chat JSON file under `home_dir/.gemini/tmp/*/chats/*.json`
+/// matching `cwd` (via `.project_root` or SHA-256 project hash, symlink-safe).
+pub fn load_gemini_cli_session_context_from_home(
+    home_dir: &Path,
+    cwd: &str,
+) -> Option<AgentContextSnapshot> {
+    let normalized_cwd = normalize_workspace_path_key(cwd);
+    if normalized_cwd.is_empty() {
+        return None;
+    }
+    let canonical_cwd = fs::canonicalize(normalized_cwd)
+        .ok()
+        .and_then(|path| path.to_str().map(ToString::to_string));
+    let canonical_norm = canonical_cwd
+        .as_deref()
+        .map(normalize_workspace_path_key);
+    let tmp_root = home_dir.join(GEMINI_TMP_RELATIVE_PATH);
+    if !tmp_root.is_dir() {
+        return None;
+    }
+
+    let mut target_hashes = HashSet::new();
+    target_hashes.insert(sha256_hex(normalized_cwd.as_bytes()));
+    if let Some(canon) = canonical_norm {
+        target_hashes.insert(sha256_hex(canon.as_bytes()));
+    }
+
+    let mut chat_dirs = Vec::new();
+    let Ok(entries) = fs::read_dir(&tmp_root) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let dir_path = entry.path();
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let chats_dir = dir_path.join("chats");
+        if !chats_dir.is_dir() {
+            continue;
+        }
+        let hash_match = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| target_hashes.contains(name));
+        let root_match = if hash_match {
+            true
+        } else {
+            fs::read_to_string(dir_path.join(".project_root"))
+                .ok()
+                .is_some_and(|root_raw| {
+                    workspace_paths_match(&root_raw, normalized_cwd, canonical_norm)
+                })
+        };
+        if root_match {
+            chat_dirs.push(chats_dir);
+        }
+    }
+
+    let mut chat_files: Vec<(Option<SystemTime>, PathBuf)> = Vec::new();
+    for chats_dir in chat_dirs {
+        let Ok(entries) = fs::read_dir(chats_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("json")
+                && entry.file_type().is_ok_and(|ft| ft.is_file())
+                && let Ok(meta) = entry.metadata()
+                && meta.len() <= MAX_GEMINI_CHAT_FILE_BYTES
+            {
+                chat_files.push((meta.modified().ok(), path));
+            }
+        }
+    }
+    chat_files.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    for (_, path) in chat_files.into_iter().take(4) {
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_GEMINI_CHAT_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+            || (bytes.len() as u64) > MAX_GEMINI_CHAT_FILE_BYTES
+        {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(parsed) = parse_gemini_cli_chat_usage(&text) {
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 /// Per-Host in-memory throttle state ensuring `agy usage --json` runs at most once every

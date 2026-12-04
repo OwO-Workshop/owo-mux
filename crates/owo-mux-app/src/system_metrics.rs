@@ -6,16 +6,20 @@ use std::thread;
 use std::time::Duration;
 
 use owo_mux_core::{
-    AgyQuotaSnapshot, AgySessionContext, AgyUsageThrottleCache, CoreError, CpuMetrics,
-    CpuTicksSample, DEFAULT_TOP_MEMORY_PROCESS_LIMIT, HostId, QuotaProvider, RemoteHostConfig,
+    AgentContextSnapshot, AgentUsageMetrics, AgyQuotaSnapshot, AgySessionContext,
+    AgyUsageThrottleCache, CoreError, CpuMetrics, CpuTicksSample, DEFAULT_TOP_MEMORY_PROCESS_LIMIT,
+    DetectedAgentKind, HostId, QuotaProvider, RemoteHostConfig,
     SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS, SystemMetricsSnapshot, UsageCacheState,
     build_remote_metrics_collection_script_with_agy_mode,
-    build_remote_usage_cache_script_for_provider, build_ssh_multiplexed_command_args,
-    compute_cpu_metrics, current_epoch_ms, expand_tilde_path_with_home,
-    load_agy_session_context_from_home, load_usage_cache_from_env, parse_agy_usage_pools_json,
-    parse_collected_metrics_output_with_agy, parse_collected_usage_and_context_output,
-    parse_df_storage, parse_ps_memory_by_process, parse_top_cpu_usage, resolve_owo_home_from_env,
-    usage_cache_candidate_paths_with_env,
+    build_remote_usage_cache_script_for_agent, build_remote_usage_cache_script_for_provider,
+    build_ssh_multiplexed_command_args, compute_cpu_metrics, current_epoch_ms,
+    expand_tilde_path_with_home, extract_agy_conversation_id_from_ps_tree,
+    load_agy_session_context_from_home, load_agy_session_context_from_home_with_conversation,
+    load_claude_session_context_from_home, load_codex_session_telemetry_from_home,
+    load_gemini_cli_session_context_from_home, load_usage_cache_from_env,
+    parse_agy_usage_pools_json, parse_collected_metrics_output_with_agy,
+    parse_collected_usage_and_context_output, parse_df_storage, parse_ps_memory_by_process,
+    parse_top_cpu_usage, resolve_owo_home_from_env, usage_cache_candidate_paths_with_env,
 };
 
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
@@ -93,6 +97,20 @@ pub fn collect_metrics_for_host_with_override(
     }
 }
 
+/// Per-session descriptor passed to E-core background status-bar probes so local and remote
+/// readers resolve per-pane `agy` UUIDs and agent-specific structured stores (`codex`, `claude`, `gemini`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentProbeTarget {
+    /// Detected coding agent running in the session.
+    pub agent: DetectedAgentKind,
+    /// Active working directory of the session.
+    pub cwd: String,
+    /// Optional local pane shell PID (`tmux #{pane_pid}`) for per-pane `--conversation=<UUID>` argv inspection.
+    pub pane_pid: Option<u32>,
+    /// Optional validated `tmux` pane identifier (for example `"%17"`) for remote SSH per-pane argv inspection.
+    pub tmux_pane_id: Option<String>,
+}
+
 /// Provider-isolated plan quota result collected for a single `(HostId, QuotaProvider)`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderQuotaResult {
@@ -100,11 +118,14 @@ pub enum ProviderQuotaResult {
     Claude(UsageCacheState),
     /// Antigravity multi-pool `agy usage --json` snapshot (`QuotaProvider::Antigravity`); never overridden by `usage.txt`.
     Antigravity(Option<AgyQuotaSnapshot>),
-    /// Codex or non-plan provider (no subscription plan quota fetched).
+    /// Codex CLI structured `rollout-*.jsonl` `rate_limits.primary`/`secondary` quota (`QuotaProvider::Codex`).
+    Codex(UsageCacheState),
+    /// Non-plan provider (no subscription plan quota fetched).
     None,
 }
 
-/// Result of a `⌘R` full Host refresh collecting CPU/RAM/Disk plus separate Claude and Antigravity quota payloads.
+/// Result of a `⌘R` full Host refresh collecting CPU/RAM/Disk plus isolated provider quota payloads
+/// and active-session structured context telemetry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FullRefreshMetricsResult {
     /// Latest CPU/RAM/Disk system snapshot (`agent_usage` reflects Claude `usage.txt` only).
@@ -113,8 +134,10 @@ pub struct FullRefreshMetricsResult {
     pub claude_usage: Option<UsageCacheState>,
     /// Isolated Antigravity multi-pool quota snapshot when `collect_usage` was enabled.
     pub agy_quota: Option<AgyQuotaSnapshot>,
-    /// Direct `agy` session transcript context for the active `agy` session cwd, if requested.
-    pub agy_context: Option<AgySessionContext>,
+    /// Isolated Codex `rollout-*.jsonl` rate-limit reading when the active session runs Codex.
+    pub codex_usage: Option<UsageCacheState>,
+    /// Structured read-only context snapshot (`agy`, `codex`, `claude`, or `gemini`) for the active session.
+    pub agent_context: Option<AgentContextSnapshot>,
 }
 
 /// Collects live CPU/RAM/Disk `SystemMetricsSnapshot` plus optional Claude `usage.txt` and `agy` session context
@@ -218,13 +241,113 @@ pub fn collect_status_bar_metrics_for_host_and_provider(
     }
 }
 
-/// Collects a full `⌘R` Host refresh returning CPU/RAM/Disk plus strictly separated Claude `usage.txt`
-/// and Antigravity multi-pool quota caches (refreshing both providers independently without bleed).
+/// Collects live CPU/RAM/Disk `SystemMetricsSnapshot`, strictly provider-isolated plan quota for `provider`,
+/// and agent-aware structured context (`agy` per-pane UUID, `codex`, `claude`, `gemini`) on Apple Silicon E-cores (`ThreadQosClass::Utility`).
+pub fn collect_status_bar_metrics_for_host_and_agent(
+    target: &MetricsHostTarget,
+    previous_cpu_ticks: Option<&CpuTicksSample>,
+    provider: QuotaProvider,
+    collect_usage: bool,
+    agent_target: Option<&AgentProbeTarget>,
+    explicit_usage_override: Option<&str>,
+) -> Result<
+    (
+        SystemMetricsSnapshot,
+        ProviderQuotaResult,
+        Option<AgentContextSnapshot>,
+    ),
+    CoreError,
+> {
+    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+    let now_epoch_secs = current_epoch_secs();
+    match target {
+        MetricsHostTarget::Local { host_id } => {
+            let collect_claude = collect_usage && provider == QuotaProvider::Claude;
+            let snapshot = collect_local_metrics_with_options(
+                host_id.clone(),
+                previous_cpu_ticks,
+                explicit_usage_override,
+                collect_claude,
+            )?;
+            let agy_quota = if collect_usage && provider == QuotaProvider::Antigravity {
+                collect_local_agy_quota(host_id, now_epoch_secs)
+            } else {
+                None
+            };
+            let (agent_context, codex_usage) = agent_target
+                .map(|probe| read_local_agent_context_and_codex_quota(probe, now_epoch_secs))
+                .unwrap_or((None, None));
+            let quota = if collect_usage {
+                resolve_provider_quota_isolated_with_codex(
+                    provider,
+                    snapshot.agent_usage.clone(),
+                    agy_quota,
+                    codex_usage,
+                )
+            } else {
+                ProviderQuotaResult::None
+            };
+            Ok((snapshot, quota, agent_context))
+        }
+        MetricsHostTarget::RemoteSsh {
+            host_id,
+            ssh_alias,
+            remote_config,
+        } => {
+            let collect_claude = collect_usage && provider == QuotaProvider::Claude;
+            let collect_agy = collect_usage && provider == QuotaProvider::Antigravity;
+            let (snapshot, agy_quota) = collect_remote_metrics_and_agy_quota(
+                host_id.clone(),
+                ssh_alias,
+                remote_config.as_deref(),
+                previous_cpu_ticks,
+                collect_claude,
+                collect_agy,
+            )?;
+            let (codex_usage, agent_context) = if let Some(probe) = agent_target {
+                let (remote_quota, _, ctx) = collect_provider_usage_and_agent_context_for_host(
+                    target,
+                    if probe.agent == DetectedAgentKind::Codex && collect_usage {
+                        QuotaProvider::Codex
+                    } else {
+                        QuotaProvider::None
+                    },
+                    probe.agent == DetectedAgentKind::Codex && collect_usage,
+                    Some(probe),
+                    explicit_usage_override,
+                )?;
+                let codex_metrics = match remote_quota {
+                    ProviderQuotaResult::Codex(UsageCacheState::Available(metrics)) => {
+                        Some(metrics)
+                    }
+                    _ => None,
+                };
+                (codex_metrics, ctx)
+            } else {
+                (None, None)
+            };
+            let quota = if collect_usage {
+                resolve_provider_quota_isolated_with_codex(
+                    provider,
+                    snapshot.agent_usage.clone(),
+                    agy_quota,
+                    codex_usage,
+                )
+            } else {
+                ProviderQuotaResult::None
+            };
+            Ok((snapshot, quota, agent_context))
+        }
+    }
+}
+
+/// Collects a full `⌘R` Host refresh returning CPU/RAM/Disk plus strictly separated Claude, Antigravity,
+/// and Codex quota caches and active-session structured context telemetry.
 pub fn collect_full_refresh_metrics_for_host(
     target: &MetricsHostTarget,
     previous_cpu_ticks: Option<&CpuTicksSample>,
     collect_usage: bool,
-    active_agy_cwd: Option<&str>,
+    agent_target: Option<&AgentProbeTarget>,
     explicit_usage_override: Option<&str>,
 ) -> Result<FullRefreshMetricsResult, CoreError> {
     let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
@@ -243,12 +366,18 @@ pub fn collect_full_refresh_metrics_for_host(
             } else {
                 None
             };
-            let agy_context = read_local_agy_session_context(active_agy_cwd);
+            let (agent_context, codex_metrics) = agent_target
+                .map(|probe| read_local_agent_context_and_codex_quota(probe, now_epoch_secs))
+                .unwrap_or((None, None));
+            let codex_usage = (collect_usage
+                && agent_target.is_some_and(|p| p.agent == DetectedAgentKind::Codex))
+            .then(|| codex_metrics.map_or(UsageCacheState::Missing, UsageCacheState::Available));
             Ok(FullRefreshMetricsResult {
                 snapshot,
                 claude_usage,
                 agy_quota,
-                agy_context,
+                codex_usage,
+                agent_context,
             })
         }
         MetricsHostTarget::RemoteSsh {
@@ -265,24 +394,37 @@ pub fn collect_full_refresh_metrics_for_host(
                 collect_usage,
             )?;
             let claude_usage = collect_usage.then(|| snapshot.agent_usage.clone());
-            let agy_context = if active_agy_cwd.is_some() {
-                collect_provider_usage_and_agy_context_for_host(
+            let (codex_usage, agent_context) = if let Some(probe) = agent_target {
+                let want_codex = collect_usage && probe.agent == DetectedAgentKind::Codex;
+                match collect_provider_usage_and_agent_context_for_host(
                     target,
-                    QuotaProvider::Antigravity,
-                    false,
-                    active_agy_cwd,
+                    if want_codex {
+                        QuotaProvider::Codex
+                    } else {
+                        QuotaProvider::None
+                    },
+                    want_codex,
+                    Some(probe),
                     explicit_usage_override,
-                )
-                .ok()
-                .and_then(|(_, _, ctx)| ctx)
+                ) {
+                    Ok((quota, _, ctx)) => {
+                        let codex_state = match quota {
+                            ProviderQuotaResult::Codex(state) if want_codex => Some(state),
+                            _ => None,
+                        };
+                        (codex_state, ctx)
+                    }
+                    Err(_) => (None, None),
+                }
             } else {
-                None
+                (None, None)
             };
             Ok(FullRefreshMetricsResult {
                 snapshot,
                 claude_usage,
                 agy_quota,
-                agy_context,
+                codex_usage,
+                agent_context,
             })
         }
     }
@@ -488,10 +630,25 @@ fn resolve_provider_quota_isolated(
     claude_file_usage: UsageCacheState,
     agy_quota: Option<AgyQuotaSnapshot>,
 ) -> ProviderQuotaResult {
+    resolve_provider_quota_isolated_with_codex(provider, claude_file_usage, agy_quota, None)
+}
+
+/// Selects strictly the requested provider's quota payload (including isolated Codex rollout rate limits)
+/// without ever bleeding quota across providers (`RULE-027`).
+fn resolve_provider_quota_isolated_with_codex(
+    provider: QuotaProvider,
+    claude_file_usage: UsageCacheState,
+    agy_quota: Option<AgyQuotaSnapshot>,
+    codex_usage: Option<AgentUsageMetrics>,
+) -> ProviderQuotaResult {
     match provider {
         QuotaProvider::Claude => ProviderQuotaResult::Claude(claude_file_usage),
         QuotaProvider::Antigravity => ProviderQuotaResult::Antigravity(agy_quota),
-        QuotaProvider::Codex | QuotaProvider::None => ProviderQuotaResult::None,
+        QuotaProvider::Codex => match codex_usage {
+            Some(metrics) => ProviderQuotaResult::Codex(UsageCacheState::Available(metrics)),
+            None => ProviderQuotaResult::None,
+        },
+        QuotaProvider::None => ProviderQuotaResult::None,
     }
 }
 
@@ -544,6 +701,188 @@ pub(crate) fn read_local_agy_session_context(active_cwd: Option<&str>) -> Option
         .ok()
         .filter(|home| !home.trim().is_empty())?;
     load_agy_session_context_from_home(Path::new(&home), cwd)
+}
+
+/// Resolves a local pane's `--conversation=<UUID>` from its process subtree via `ps -axo pid=,ppid=,args=`.
+fn resolve_local_agy_conversation_id_for_pid(pane_pid: Option<u32>) -> Option<String> {
+    let pid = pane_pid.filter(|&id| id > 0)?;
+    let ps_output = run_local_command("ps", &["-axo", "pid=,ppid=,args="])?;
+    extract_agy_conversation_id_from_ps_tree(&ps_output, pid)
+}
+
+/// Reads local structured read-only context telemetry (and Codex 5h/7d rate limits) for `target`
+/// under `$HOME` on the current E-core utility thread (`RULE-027`).
+pub(crate) fn read_local_agent_context_and_codex_quota(
+    target: &AgentProbeTarget,
+    now_epoch_secs: i64,
+) -> (Option<AgentContextSnapshot>, Option<AgentUsageMetrics>) {
+    let cwd = target.cwd.trim();
+    if cwd.is_empty() {
+        return (None, None);
+    }
+    let Some(home) = std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.trim().is_empty())
+    else {
+        return (None, None);
+    };
+    let home_path = Path::new(&home);
+    match target.agent {
+        DetectedAgentKind::GeminiAntigravity => {
+            let explicit_cid = resolve_local_agy_conversation_id_for_pid(target.pane_pid);
+            let ctx = load_agy_session_context_from_home_with_conversation(
+                home_path,
+                cwd,
+                explicit_cid.as_deref(),
+            )
+            .map(|agy| agy.to_agent_context_snapshot());
+            (ctx, None)
+        }
+        DetectedAgentKind::Codex => {
+            let Some(codex) = load_codex_session_telemetry_from_home(home_path, cwd) else {
+                return (None, None);
+            };
+            let usage = codex.to_usage_metrics(now_epoch_secs);
+            (codex.context, usage)
+        }
+        DetectedAgentKind::ClaudeCode => (load_claude_session_context_from_home(home_path, cwd), None),
+        DetectedAgentKind::GeminiCli => (
+            load_gemini_cli_session_context_from_home(home_path, cwd),
+            None,
+        ),
+        DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => (None, None),
+    }
+}
+
+/// Collects strictly provider-isolated plan quota, Host wall-clock epoch, and agent-specific structured
+/// context (`agy` per-pane UUID, `codex`, `claude`, `gemini`) on Apple Silicon E-cores (`ThreadQosClass::Utility`).
+pub fn collect_provider_usage_and_agent_context_for_host(
+    target: &MetricsHostTarget,
+    provider: QuotaProvider,
+    collect_usage: bool,
+    agent_target: Option<&AgentProbeTarget>,
+    explicit_override: Option<&str>,
+) -> Result<(ProviderQuotaResult, i64, Option<AgentContextSnapshot>), CoreError> {
+    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+    let now_epoch_secs = current_epoch_secs();
+    match target {
+        MetricsHostTarget::Local { host_id } => {
+            let (agent_context, codex_usage) = agent_target
+                .map(|probe| read_local_agent_context_and_codex_quota(probe, now_epoch_secs))
+                .unwrap_or((None, None));
+            let quota = if !collect_usage {
+                ProviderQuotaResult::None
+            } else {
+                match provider {
+                    QuotaProvider::Claude => {
+                        ProviderQuotaResult::Claude(read_local_usage_cache(explicit_override))
+                    }
+                    QuotaProvider::Antigravity => {
+                        ProviderQuotaResult::Antigravity(collect_local_agy_quota(
+                            host_id,
+                            now_epoch_secs,
+                        ))
+                    }
+                    QuotaProvider::Codex => ProviderQuotaResult::Codex(
+                        codex_usage.map_or(UsageCacheState::Missing, UsageCacheState::Available),
+                    ),
+                    QuotaProvider::None => ProviderQuotaResult::None,
+                }
+            };
+            Ok((quota, now_epoch_secs, agent_context))
+        }
+        MetricsHostTarget::RemoteSsh {
+            host_id,
+            ssh_alias,
+            remote_config,
+        } => {
+            let effective_agent = agent_target.map(|t| t.agent).unwrap_or(match provider {
+                QuotaProvider::Claude => DetectedAgentKind::ClaudeCode,
+                QuotaProvider::Antigravity => DetectedAgentKind::GeminiAntigravity,
+                QuotaProvider::Codex => DetectedAgentKind::Codex,
+                QuotaProvider::None => DetectedAgentKind::Shell,
+            });
+            let active_cwd = agent_target
+                .map(|t| t.cwd.as_str())
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty());
+            let want_agy_usage = collect_usage && provider == QuotaProvider::Antigravity;
+            let want_claude_usage = collect_usage && provider == QuotaProvider::Claude;
+            let want_codex_usage = collect_usage && provider == QuotaProvider::Codex;
+            let want_context = active_cwd.is_some()
+                && matches!(
+                    effective_agent,
+                    DetectedAgentKind::GeminiAntigravity
+                        | DetectedAgentKind::Codex
+                        | DetectedAgentKind::ClaudeCode
+                        | DetectedAgentKind::GeminiCli
+                );
+            if !want_agy_usage && !want_claude_usage && !want_codex_usage && !want_context {
+                return Ok((ProviderQuotaResult::None, now_epoch_secs, None));
+            }
+            let probe_guard = if want_agy_usage {
+                AgyUsageProbeGuard::begin(host_id.clone(), now_epoch_secs)
+            } else {
+                None
+            };
+            let tmux_pane_id = agent_target.and_then(|t| t.tmux_pane_id.as_deref());
+            let tmux_socket = remote_config
+                .as_deref()
+                .and_then(|cfg| cfg.tmux_socket.as_deref());
+            let script = build_remote_usage_cache_script_for_agent(
+                effective_agent,
+                active_cwd,
+                tmux_pane_id,
+                tmux_socket,
+                collect_usage,
+                probe_guard.is_some(),
+            );
+            let stdout = run_remote_ssh_script(
+                "collect_provider_usage_and_agent_context_for_host",
+                ssh_alias,
+                remote_config.as_deref(),
+                &script,
+            )?;
+            let probe = parse_collected_usage_and_context_output(&stdout, now_epoch_secs);
+            let agent_context = match effective_agent {
+                DetectedAgentKind::GeminiAntigravity => {
+                    probe.agy_context.map(|ctx| ctx.to_agent_context_snapshot())
+                }
+                DetectedAgentKind::Codex => {
+                    probe.codex_telemetry.as_ref().and_then(|t| t.context.clone())
+                }
+                DetectedAgentKind::ClaudeCode => probe.claude_context,
+                DetectedAgentKind::GeminiCli => probe.gemini_context,
+                DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => None,
+            };
+            let quota = if !collect_usage {
+                ProviderQuotaResult::None
+            } else {
+                match provider {
+                    QuotaProvider::Claude => ProviderQuotaResult::Claude(probe.usage_cache),
+                    QuotaProvider::Antigravity => {
+                        let resolved = resolve_remote_agy_quota_with_cache(
+                            host_id,
+                            probe.agy_usage_attempted,
+                            probe.agy_quota,
+                            probe_guard,
+                            current_epoch_secs(),
+                        );
+                        ProviderQuotaResult::Antigravity(resolved)
+                    }
+                    QuotaProvider::Codex => {
+                        let codex_state = probe
+                            .codex_telemetry
+                            .and_then(|tel| tel.to_usage_metrics(probe.epoch_secs))
+                            .map_or(UsageCacheState::Missing, UsageCacheState::Available);
+                        ProviderQuotaResult::Codex(codex_state)
+                    }
+                    QuotaProvider::None => ProviderQuotaResult::None,
+                }
+            };
+            Ok((quota, probe.epoch_secs, agent_context))
+        }
+    }
 }
 
 /// Executes a remote POSIX shell probe over a Host's warm multiplexed SSH connection and returns stdout (`RULE-027`).
@@ -699,7 +1038,9 @@ pub fn collect_usage_and_agy_context_for_host_with_override(
     )?;
     let usage = match quota {
         ProviderQuotaResult::Claude(state) => state,
-        ProviderQuotaResult::Antigravity(_) | ProviderQuotaResult::None => UsageCacheState::Missing,
+        ProviderQuotaResult::Antigravity(_)
+        | ProviderQuotaResult::Codex(_)
+        | ProviderQuotaResult::None => UsageCacheState::Missing,
     };
     Ok((usage, epoch_secs, agy_context))
 }
