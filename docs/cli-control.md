@@ -33,9 +33,9 @@ allow_orchestrate = false
 OwO Mux separates local CLI automation from untrusted agent MCP sessions on the same `0o600` socket:
 
 - **`owo-mux health`** sends JSON-RPC `"health"`, answered directly from a lock-free `UiHeartbeat` (plus a dedicated 4-slot overflow pool) without touching or blocking on the GPUI main thread (`PROG-013`).
-- **`owo-mux ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 47-command CLI allowlist with full parameter validation before any mutation (`PROG-064`), including `owo-mux ctl screenshot` backed by in-process macOS Metal `CAMetalLayer` capture (with `OWO_MUX_SCREENCAPTURE_BIN` override / `/usr/sbin/screencapture` fallback). On macOS, `control.sock` verifies peer effective UID via `getpeereid()` and inspects connecting peer process ancestry (`LOCAL_PEERPID` + `PROC_PIDTBSDINFO`) against OwO Mux's own PTY / isolated local `tmux` PIDs: external human terminals and `OwO Helper.app` (`3-key Claude`) work out of the box without `--allow-orchestrate`, while `ctl/call` orchestrate-tier mutations (`send_keys`, `read_terminal`, `create_session`, `close_session`, `dispatch_ticket`, `quit`, `update_settings.dangerously_skip_permissions`) originating from inside an active OwO Mux PTY are rejected fail-closed unless `allow_orchestrate = true`.
+- **`owo-mux ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 49-command CLI allowlist with full parameter validation before any mutation (`PROG-064`), including `owo-mux ctl screenshot` backed by in-process macOS Metal `CAMetalLayer` capture (with `OWO_MUX_SCREENCAPTURE_BIN` override / `/usr/sbin/screencapture` fallback). On macOS, `control.sock` verifies peer effective UID via `getpeereid()` and inspects connecting peer process ancestry (`LOCAL_PEERPID` + `PROC_PIDTBSDINFO`) against OwO Mux's own PTY / isolated local `tmux` PIDs: external human terminals and `OwO Helper.app` (`3-key Claude`) work out of the box without `--allow-orchestrate`, while `ctl/call` orchestrate-tier mutations (`send_keys`, `read_terminal`, `create_session`, `close_session`, `dispatch_ticket`, `quit`, `update_settings.dangerously_skip_permissions`) originating from inside an active OwO Mux PTY are rejected fail-closed unless `allow_orchestrate = true`.
 - **`owo-mux mcp`** sends JSON-RPC `"tools/call"`, strictly enforcing `McpPolicy` fail-closed:
-  - **Default (`read` + `customize`, 39 tools):** `get_state`, `get_settings`, `update_settings`, `send_toast`, `dismiss_toasts`, `navigate_ui`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `create_palette`, `list_palettes`, `delete_palette`, `create_ambient`, `list_ambients`, `delete_ambient`, `create_buddy_sprite`, `list_buddy_sprites`, `delete_buddy_sprite`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
+  - **Default (`read` + `customize`, 41 tools):** `get_state`, `get_settings`, `update_settings`, `list_terminal_themes`, `import_ghostty_config`, `send_toast`, `dismiss_toasts`, `navigate_ui`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `create_palette`, `list_palettes`, `delete_palette`, `create_ambient`, `list_ambients`, `delete_ambient`, `create_buddy_sprite`, `list_buddy_sprites`, `delete_buddy_sprite`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
   - **Opt-in (`orchestrate`, 12 tools — disabled by default):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `capture_screenshot`, `quit`. Enabling requires `[mcp] allow_orchestrate = true` (or `--allow-orchestrate` on both `owo-mux` and `owo-mux mcp`).
 
 ## Exit Codes & Error Envelope
@@ -432,6 +432,31 @@ owo-mux ctl settings set \
   [--show-inline-buddies <true|false>] \
   [--default-sidebar-mode <expanded|condensed>] \
   [--terminal-font-size <9..=28>] \
+  [--terminal-font-family <name>] \
+  [--terminal-line-height <100..=200>] \
+  [--terminal-ligatures <true|false>] \
+  [--terminal-cursor-style <block|bar|underline|block_hollow>] \
+  [--terminal-cursor-blink <true|false|default>] \
+  [--terminal-cursor-opacity <10..=100>] \
+  [--terminal-cursor-color <#RRGGBB|default>] \
+  [--terminal-cursor-text-color <#RRGGBB|default>] \
+  [--terminal-palette <theme_default|ghostty_default|catppuccin_mocha|tokyo_night|gruvbox_dark|nord|dracula|one_dark|rose_pine|solarized_dark|solarized_light>] \
+  [--terminal-bg <#RRGGBB|default>] \
+  [--terminal-fg <#RRGGBB|default>] \
+  [--terminal-selection-bg <#RRGGBB|default>] \
+  [--terminal-selection-fg <#RRGGBB|default>] \
+  [--terminal-bold-is-bright <true|false>] \
+  [--terminal-min-contrast <1.0..=21.0>] \
+  [--terminal-padding-x <0..=48>] \
+  [--terminal-padding-y <0..=48>] \
+  [--terminal-scrollback-bytes <0..=104857600>] \
+  [--terminal-scroll-multiplier <1..=10>] \
+  [--terminal-copy-on-select <true|false>] \
+  [--terminal-option-as-alt <true|false>] \
+  [--terminal-mouse-hide-while-typing <true|false>] \
+  [--terminal-clipboard-write <allow|deny>] \
+  [--terminal-json <json>] \
+  [--reset-terminal] \
   [--ambient-visible <true|false>] \
   [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|custom_id>] \
   [--dangerously-skip-permissions <true|false>] \
@@ -455,6 +480,8 @@ owo-mux ctl settings set \
   [--status-bar-show-pace <true|false>] \
   [--status-bar-show-subagents <true|false>] \
   [--status-bar-show-system-summary <true|false>]
+owo-mux ctl settings import-ghostty [--path <file>] [--dry-run]
+owo-mux ctl settings terminal-themes
 ```
 
 - `settings get` (`get_settings`, `CapabilityTier::Read`) and `settings set` (`update_settings`, `CapabilityTier::Customize`) return the full persisted preferences object:
@@ -500,6 +527,34 @@ owo-mux ctl settings set \
     "show_system_summary": true,
     "visible": true
   },
+  "terminal": {
+    "ansi_palette_overrides": {},
+    "ansi_palette_preset": "theme_default",
+    "background_color": null,
+    "bold_is_bright": false,
+    "clipboard_write_policy": "allow",
+    "copy_on_select": false,
+    "cursor_blink": null,
+    "cursor_color": null,
+    "cursor_opacity_percent": 65,
+    "cursor_style": "block",
+    "cursor_text_color": null,
+    "font_family": "Menlo",
+    "font_features": [],
+    "font_ligatures": false,
+    "font_size_px": 16,
+    "foreground_color": null,
+    "line_height_percent": 146,
+    "macos_option_as_alt": true,
+    "minimum_contrast_tenths": 10,
+    "mouse_hide_while_typing": false,
+    "mouse_scroll_multiplier": 3,
+    "padding_x_px": 10,
+    "padding_y_px": 10,
+    "scrollback_limit_bytes": 10485760,
+    "selection_background": null,
+    "selection_foreground": null
+  },
   "terminal_font_size_px": 16,
   "theme_preset": "monochrome_dark"
 }
@@ -509,6 +564,9 @@ owo-mux ctl settings set \
 - `--apply-to-all` clears all per-Session Buddy sprite overrides immediately so every open Session uses the active Icon Pack (preserving custom Buddy notes).
 - Pass `--attention-color default` (or JSON `"default"` / `null` in MCP) to clear the custom Needs-Attention override back to the active theme preset's default. The same `#RRGGBB`, named swatch, or `"default"` / `null` syntax works for `--toast-info-color`, `--toast-attention-color`, `--toast-error-color`, and `--toast-success-color`.
 - MCP `update_settings` (`customize` tier) accepts both flat `status_bar_*` booleans (`status_bar_visible`, `status_bar_show_context_window`, `status_bar_show_5h_quota`, `status_bar_show_7d_quota`, `status_bar_show_pace`, `status_bar_show_subagents`, `status_bar_show_system_summary`) and an optional nested `status_bar` object with the corresponding unprefixed keys (`visible`, `show_context_window`, etc.).
+- MCP `update_settings` also accepts a nested `terminal` object covering all 26 Ghostty-compatible terminal preferences plus optional `reset_terminal_defaults: true` (resets terminal preferences to defaults before applying sibling `terminal` / `terminal_font_size_px` fields). Specifying both top-level `terminal_font_size_px` and `terminal.font_size_px` in the same call is rejected fail-closed, as are unknown keys and out-of-range numeric values.
+- `settings terminal-themes` (`list_terminal_themes`, `CapabilityTier::Read`) returns `{"active_preset": "<slug>", "presets": [{"id", "label", "is_light", "background", "foreground", "cursor", "selection_background", "selection_foreground", "palette_16": ["#RRGGBB"; 16]}]}` for all 11 built-in 16-color terminal schemes.
+- `settings import-ghostty [--path <file>] [--dry-run]` (`import_ghostty_config`, `CapabilityTier::Customize`; MCP also supports inline `content` mutually exclusive with `path`) probes `~/.config/ghostty/config` then `~/Library/Application Support/com.mitchellh.ghostty/config` when omitted, rejects symlinks / non-regular files / files > 256 KiB fail-closed, and returns `{"applied": true|false, "source": "...", "applied_keys": [...], "ignored_keys": [...], "warnings": [...], "settings": {...}}`.
 - Updating `dangerously_skip_permissions` via MCP `update_settings` requires the opt-in `orchestrate` tier (`--allow-orchestrate` or `[mcp] allow_orchestrate = true`), while local `owo-mux ctl settings set --dangerously-skip-permissions <true|false>` is always permitted.
 
 ### 8b. Toast Notifications & Bell (`customize` tier)
@@ -533,7 +591,7 @@ Maps to MCP `send_toast` and `dismiss_toasts` (`CapabilityTier::Customize`, enab
 ### 9. UI Navigation
 
 ```bash
-owo-mux ctl ui settings (open | close)
+owo-mux ctl ui settings (open [--tab <appearance|terminal|workspace|alerts|hosts>] | close)
 owo-mux ctl ui kanban (open | close)
 owo-mux ctl ui system-monitor (open | close)
 owo-mux ctl ui session-tracker (open | close)
@@ -561,6 +619,7 @@ Maps to MCP `navigate_ui` (`CapabilityTier::Customize`). Every command returns t
     "runbook_popover_ticket_id": null,
     "session_tracker_open": false,
     "settings_open": true,
+    "settings_tab": "terminal",
     "sidebar_mode": "expanded",
     "system_monitor_open": false,
     "ticket_detail_id": null

@@ -21,22 +21,27 @@ use owo_mux_core::{
     DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
     DefaultSidebarMode, FocusTarget, HealthReport, HealthStatus, HostId, IconPackId,
     JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset,
-    MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, McpConfig, McpPolicy,
-    McpServer, NotificationSettingsUpdate, PopoverAction, RepoSlug, RightDrawerTab,
-    ScreenshotWindow, SessionId, SessionStatus, SidebarMode, StatusBarSettingsUpdate,
-    ThemeOverrides, ThemePreset, TicketId, TicketState, ToastActionRequest, ToastId, ToastKind,
-    UiHeartbeat, UiNavigationTarget, classify_peer_origin_with_tty, current_epoch_ms,
-    decode_control_health_response, decode_control_socket_response, encode_control_ctl_request,
-    encode_control_health_request, encode_control_socket_request, expand_tilde_path,
-    handle_control_socket_line_with_health_and_origin, is_valid_agent_command, jsonrpc_error_line,
-    parse_ambient_or_custom_arg, parse_attention_color_spec, parse_default_sidebar_mode_arg,
-    parse_json, parse_one_based_index_str, parse_panel_slot, parse_right_drawer_tab_arg,
-    parse_session_id_str, parse_session_status, parse_sidebar_mode_arg,
-    parse_terminal_font_size_f64, parse_terminal_key_name, parse_theme_or_custom_palette_arg,
-    parse_ticket_filter, parse_ticket_state, parse_toast_action_arg,
-    parse_toast_auto_dismiss_secs_f64, session_id_to_json, validate_asset_id,
-    validate_custom_ambient_id, validate_custom_palette_id, validate_unix_socket_path,
-    validate_wasm_panel_id,
+    MAX_CONTROL_MESSAGE_BYTES, MAX_CURSOR_OPACITY_PERCENT, MAX_MINIMUM_CONTRAST_TENTHS,
+    MAX_MOUSE_SCROLL_MULTIPLIER, MAX_SCROLLBACK_LIMIT_BYTES, MAX_SEND_KEY_EVENTS,
+    MAX_SEND_KEYS_BYTES, MAX_TERMINAL_LINE_HEIGHT_PERCENT, MAX_TERMINAL_PADDING_PX,
+    MIN_CURSOR_OPACITY_PERCENT, MIN_MINIMUM_CONTRAST_TENTHS, MIN_MOUSE_SCROLL_MULTIPLIER,
+    MIN_TERMINAL_LINE_HEIGHT_PERCENT, MIN_TERMINAL_PADDING_PX, McpConfig, McpPolicy, McpServer,
+    NotificationSettingsUpdate, PopoverAction, RepoSlug, RightDrawerTab, ScreenshotWindow,
+    SessionId, SessionStatus, SettingsTab, SidebarMode, StatusBarSettingsUpdate,
+    TerminalClipboardWritePolicy, TerminalCursorStyle, TerminalPalettePreset,
+    TerminalSettingsUpdate, ThemeOverrides, ThemePreset, TicketId, TicketState, ToastActionRequest,
+    ToastId, ToastKind, UiHeartbeat, UiNavigationTarget, classify_peer_origin_with_tty,
+    current_epoch_ms, decode_control_health_response, decode_control_socket_response,
+    encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
+    expand_tilde_path, handle_control_socket_line_with_health_and_origin, is_valid_agent_command,
+    jsonrpc_error_line, parse_ambient_or_custom_arg, parse_attention_color_spec,
+    parse_default_sidebar_mode_arg, parse_hex_rgb_color, parse_json, parse_one_based_index_str,
+    parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str, parse_session_status,
+    parse_sidebar_mode_arg, parse_terminal_font_size_f64, parse_terminal_key_name,
+    parse_terminal_settings_update_strict, parse_theme_or_custom_palette_arg, parse_ticket_filter,
+    parse_ticket_state, parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64,
+    session_id_to_json, validate_asset_id, validate_custom_ambient_id, validate_custom_palette_id,
+    validate_font_family, validate_unix_socket_path, validate_wasm_panel_id,
 };
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
@@ -194,10 +199,12 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl tickets dispatch <ticket_id> [--host <id>] [--agent <profile|cmd>]
   owo-mux ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <profile|cmd> | confirm | cancel)
   owo-mux ctl settings get
-  owo-mux ctl settings set [--theme <preset|custom_id>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <owo_standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|custom_id>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>] [--status-bar-visible <bool>] [--status-bar-show-context-window <bool>] [--status-bar-show-5h-quota <bool>] [--status-bar-show-7d-quota <bool>] [--status-bar-show-pace <bool>] [--status-bar-show-subagents <bool>] [--status-bar-show-system-summary <bool>]
+  owo-mux ctl settings set [--theme <preset|custom_id>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <owo_standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--terminal-font-family <name>] [--terminal-line-height <100..=200>] [--terminal-ligatures <bool>] [--terminal-cursor-style <block|bar|underline|block_hollow>] [--terminal-cursor-blink <bool|default>] [--terminal-cursor-opacity <10..=100>] [--terminal-cursor-color <#RRGGBB|default>] [--terminal-cursor-text-color <#RRGGBB|default>] [--terminal-palette <preset>] [--terminal-bg <#RRGGBB|default>] [--terminal-fg <#RRGGBB|default>] [--terminal-selection-bg <#RRGGBB|default>] [--terminal-selection-fg <#RRGGBB|default>] [--terminal-bold-is-bright <bool>] [--terminal-min-contrast <1.0..=21.0>] [--terminal-padding-x <0..=48>] [--terminal-padding-y <0..=48>] [--terminal-scrollback-bytes <0..=104857600>] [--terminal-scroll-multiplier <1..=10>] [--terminal-copy-on-select <bool>] [--terminal-option-as-alt <bool>] [--terminal-mouse-hide-while-typing <bool>] [--terminal-clipboard-write <allow|deny>] [--terminal-json <json>] [--reset-terminal] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|custom_id>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>] [--status-bar-visible <bool>] [--status-bar-show-context-window <bool>] [--status-bar-show-5h-quota <bool>] [--status-bar-show-7d-quota <bool>] [--status-bar-show-pace <bool>] [--status-bar-show-subagents <bool>] [--status-bar-show-system-summary <bool>]
+  owo-mux ctl settings import-ghostty [--path <file>] [--dry-run]
+  owo-mux ctl settings terminal-themes
   owo-mux ctl toast send [--kind <info|attention|error|success>] --title <text> [--body <text>] [--session <id>] [--action <open_settings|configure>] [--action-label <text>]
   owo-mux ctl toast dismiss [<toast_id>]
-  owo-mux ctl ui settings (open | close)
+  owo-mux ctl ui settings (open [--tab <appearance|terminal|workspace|alerts|hosts>] | close)
   owo-mux ctl ui kanban (open | close)
   owo-mux ctl ui system-monitor (open | close)
   owo-mux ctl ui session-tracker (open | close)
@@ -1681,6 +1688,8 @@ fn parse_ctl_buddies_use(
                 keep_alive_enabled: None,
                 notifications: NotificationSettingsUpdate::default(),
                 status_bar: StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
             },
             socket_path,
         }),
@@ -2245,7 +2254,7 @@ fn parse_ctl_tickets_launcher(
     }
 }
 
-/// Parses `owo-mux ctl settings <get|set> ...`.
+/// Parses `owo-mux ctl settings <get|set|import-ghostty|terminal-themes> ...`.
 fn parse_ctl_settings_args(
     mut cursor: std::vec::IntoIter<String>,
     mut socket_path: Option<PathBuf>,
@@ -2263,11 +2272,289 @@ fn parse_ctl_settings_args(
             socket_path,
         ),
         "set" => parse_ctl_settings_set(cursor, socket_path),
+        "import-ghostty" | "import_ghostty" => parse_ctl_settings_import_ghostty(cursor, socket_path),
+        "terminal-themes" | "terminal_themes" => parse_ctl_no_arg_command(
+            "owo-mux ctl settings terminal-themes",
+            ControlCommand::ListTerminalThemes,
+            cursor,
+            socket_path,
+        ),
         _ => Err(CliError::UnknownArgument {
             command: "owo-mux ctl settings",
             argument: action,
         }),
     }
+}
+
+/// Parses `owo-mux ctl settings import-ghostty [--path <file>] [--dry-run]`.
+fn parse_ctl_settings_import_ghostty(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut path: Option<String> = None;
+    let mut dry_run = false;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg == "--dry-run" {
+            dry_run = true;
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--path", &mut cursor)? {
+            reject_duplicate_option(&path, "--path")?;
+            if value.contains('\0') {
+                return Err(CliError::InvalidValue {
+                    flag: "--path",
+                    message: "path cannot contain NUL bytes".into(),
+                });
+            }
+            path = Some(value);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "owo-mux ctl settings import-ghostty",
+            argument: arg,
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::ImportGhosttyConfig {
+            path,
+            content: None,
+            dry_run,
+        },
+        socket_path,
+    })
+}
+
+/// Parses a CLI nullable `#RRGGBB` color flag (`#RRGGBB`, `RRGGBB`, or `default`/`none`/`null` to clear).
+fn parse_cli_nullable_hex(flag: &'static str, raw: &str) -> Result<Option<u32>, CliError> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "default" | "none" | "null" | "clear") {
+        return Ok(None);
+    }
+    parse_hex_rgb_color(trimmed)
+        .map(Some)
+        .ok_or_else(|| CliError::InvalidValue {
+            flag,
+            message: format!("expected #RRGGBB or default, got `{raw}`"),
+        })
+}
+
+/// Parses a CLI nullable boolean flag (`true`/`false` or `default`/`none`/`null`/`vt` to clear).
+fn parse_cli_nullable_bool(flag: &'static str, raw: &str) -> Result<Option<bool>, CliError> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "default" | "none" | "null" | "vt") {
+        return Ok(None);
+    }
+    parse_cli_bool(flag, raw).map(Some)
+}
+
+/// Parses a CLI integer strictly bounded inside `[min, max]` without silent clamping.
+fn parse_cli_bounded_u16(
+    flag: &'static str,
+    raw: &str,
+    min: u16,
+    max: u16,
+) -> Result<u16, CliError> {
+    let parsed = raw.trim().parse::<u16>().map_err(|_| CliError::InvalidValue {
+        flag,
+        message: format!("expected integer in {min}..={max}, got `{raw}`"),
+    })?;
+    if parsed < min || parsed > max {
+        return Err(CliError::InvalidValue {
+            flag,
+            message: format!("expected integer in {min}..={max}, got `{parsed}`"),
+        });
+    }
+    Ok(parsed)
+}
+
+/// Parses a CLI `u8` integer strictly bounded inside `[min, max]` without silent clamping.
+fn parse_cli_bounded_u8(flag: &'static str, raw: &str, min: u8, max: u8) -> Result<u8, CliError> {
+    let parsed = raw.trim().parse::<u8>().map_err(|_| CliError::InvalidValue {
+        flag,
+        message: format!("expected integer in {min}..={max}, got `{raw}`"),
+    })?;
+    if parsed < min || parsed > max {
+        return Err(CliError::InvalidValue {
+            flag,
+            message: format!("expected integer in {min}..={max}, got `{parsed}`"),
+        });
+    }
+    Ok(parsed)
+}
+
+/// Parses a CLI contrast ratio in `1.0..=21.0` and converts it to tenths (`10..=210`).
+fn parse_cli_min_contrast_tenths(flag: &'static str, raw: &str) -> Result<u16, CliError> {
+    let min_ratio = f64::from(MIN_MINIMUM_CONTRAST_TENTHS) / 10.0;
+    let max_ratio = f64::from(MAX_MINIMUM_CONTRAST_TENTHS) / 10.0;
+    let parsed = raw
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| CliError::InvalidValue {
+            flag,
+            message: format!("expected contrast ratio in {min_ratio:.1}..={max_ratio:.1}, got `{raw}`"),
+        })?;
+    if parsed < min_ratio || parsed > max_ratio {
+        return Err(CliError::InvalidValue {
+            flag,
+            message: format!(
+                "expected contrast ratio in {min_ratio:.1}..={max_ratio:.1}, got `{parsed}`"
+            ),
+        });
+    }
+    let tenths = (parsed * 10.0).round() as u16;
+    Ok(tenths.clamp(MIN_MINIMUM_CONTRAST_TENTHS, MAX_MINIMUM_CONTRAST_TENTHS))
+}
+
+/// Merges a parsed `--terminal-json` patch into flag-populated `target`, rejecting duplicate fields fail-closed.
+fn merge_terminal_json_update(
+    target: &mut TerminalSettingsUpdate,
+    json_update: TerminalSettingsUpdate,
+    flat_font_size: Option<u8>,
+) -> Result<(), CliError> {
+    fn merge_opt<T>(
+        dst: &mut Option<T>,
+        src: Option<T>,
+        field: &str,
+    ) -> Result<(), CliError> {
+        if let Some(val) = src {
+            if dst.is_some() {
+                return Err(CliError::InvalidValue {
+                    flag: "--terminal-json",
+                    message: format!(
+                        "cannot specify `{field}` in both `--terminal-json` and an explicit CLI flag"
+                    ),
+                });
+            }
+            *dst = Some(val);
+        }
+        Ok(())
+    }
+
+    if flat_font_size.is_some() && json_update.font_size_px.is_some() {
+        return Err(CliError::InvalidValue {
+            flag: "--terminal-json",
+            message: "cannot specify both `--terminal-font-size` and `--terminal-json` `font_size_px`"
+                .into(),
+        });
+    }
+
+    merge_opt(&mut target.font_family, json_update.font_family, "font_family")?;
+    merge_opt(&mut target.font_size_px, json_update.font_size_px, "font_size_px")?;
+    merge_opt(
+        &mut target.line_height_percent,
+        json_update.line_height_percent,
+        "line_height_percent",
+    )?;
+    merge_opt(
+        &mut target.font_ligatures,
+        json_update.font_ligatures,
+        "font_ligatures",
+    )?;
+    merge_opt(
+        &mut target.font_features,
+        json_update.font_features,
+        "font_features",
+    )?;
+    merge_opt(
+        &mut target.ansi_palette_preset,
+        json_update.ansi_palette_preset,
+        "ansi_palette_preset",
+    )?;
+    if json_update.clear_ansi_palette_overrides {
+        target.clear_ansi_palette_overrides = true;
+    }
+    for (idx, slot) in json_update.ansi_palette_overrides.into_iter().enumerate() {
+        if let Some(val) = slot {
+            target.ansi_palette_overrides[idx] = Some(val);
+        }
+    }
+    merge_opt(
+        &mut target.background_color,
+        json_update.background_color,
+        "background_color",
+    )?;
+    merge_opt(
+        &mut target.foreground_color,
+        json_update.foreground_color,
+        "foreground_color",
+    )?;
+    merge_opt(
+        &mut target.selection_background,
+        json_update.selection_background,
+        "selection_background",
+    )?;
+    merge_opt(
+        &mut target.selection_foreground,
+        json_update.selection_foreground,
+        "selection_foreground",
+    )?;
+    merge_opt(
+        &mut target.bold_is_bright,
+        json_update.bold_is_bright,
+        "bold_is_bright",
+    )?;
+    merge_opt(
+        &mut target.minimum_contrast_tenths,
+        json_update.minimum_contrast_tenths,
+        "minimum_contrast_tenths",
+    )?;
+    merge_opt(&mut target.cursor_style, json_update.cursor_style, "cursor_style")?;
+    merge_opt(&mut target.cursor_blink, json_update.cursor_blink, "cursor_blink")?;
+    merge_opt(
+        &mut target.cursor_opacity_percent,
+        json_update.cursor_opacity_percent,
+        "cursor_opacity_percent",
+    )?;
+    merge_opt(&mut target.cursor_color, json_update.cursor_color, "cursor_color")?;
+    merge_opt(
+        &mut target.cursor_text_color,
+        json_update.cursor_text_color,
+        "cursor_text_color",
+    )?;
+    merge_opt(&mut target.padding_x_px, json_update.padding_x_px, "padding_x_px")?;
+    merge_opt(&mut target.padding_y_px, json_update.padding_y_px, "padding_y_px")?;
+    merge_opt(
+        &mut target.scrollback_limit_bytes,
+        json_update.scrollback_limit_bytes,
+        "scrollback_limit_bytes",
+    )?;
+    merge_opt(
+        &mut target.mouse_scroll_multiplier,
+        json_update.mouse_scroll_multiplier,
+        "mouse_scroll_multiplier",
+    )?;
+    merge_opt(
+        &mut target.copy_on_select,
+        json_update.copy_on_select,
+        "copy_on_select",
+    )?;
+    merge_opt(
+        &mut target.macos_option_as_alt,
+        json_update.macos_option_as_alt,
+        "macos_option_as_alt",
+    )?;
+    merge_opt(
+        &mut target.mouse_hide_while_typing,
+        json_update.mouse_hide_while_typing,
+        "mouse_hide_while_typing",
+    )?;
+    merge_opt(
+        &mut target.clipboard_write_policy,
+        json_update.clipboard_write_policy,
+        "clipboard_write_policy",
+    )?;
+    Ok(())
 }
 
 /// Parses `owo-mux ctl settings set [options...]`.
@@ -2292,6 +2579,9 @@ fn parse_ctl_settings_set(
     let mut keep_alive_enabled: Option<bool> = None;
     let mut notifications = NotificationSettingsUpdate::default();
     let mut status_bar = StatusBarSettingsUpdate::default();
+    let mut terminal = TerminalSettingsUpdate::default();
+    let mut terminal_json: Option<TerminalSettingsUpdate> = None;
+    let mut reset_terminal_defaults = false;
 
     while let Some(arg) = cursor.next() {
         if arg == "-h" || arg == "--help" {
@@ -2302,6 +2592,10 @@ fn parse_ctl_settings_set(
         }
         if arg == "--apply-to-all" {
             apply_to_all = true;
+            continue;
+        }
+        if arg == "--reset-terminal" {
+            reset_terminal_defaults = true;
             continue;
         }
         if let Some(value) = take_validated_option(&arg, "--theme", &mut cursor)?
@@ -2593,10 +2887,253 @@ fn parse_ctl_settings_set(
                 Some(parse_cli_bool("--status-bar-show-system-summary", &value)?);
             continue;
         }
+        if let Some(value) = take_non_empty_option(&arg, "--terminal-font-family", &mut cursor)? {
+            reject_duplicate_option(&terminal.font_family, "--terminal-font-family")?;
+            terminal.font_family = Some(validate_font_family(&value).map_err(|err| {
+                CliError::InvalidValue {
+                    flag: "--terminal-font-family",
+                    message: err.to_string(),
+                }
+            })?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--terminal-line-height", &mut cursor)? {
+            reject_duplicate_option(&terminal.line_height_percent, "--terminal-line-height")?;
+            terminal.line_height_percent = Some(parse_cli_bounded_u16(
+                "--terminal-line-height",
+                &value,
+                MIN_TERMINAL_LINE_HEIGHT_PERCENT,
+                MAX_TERMINAL_LINE_HEIGHT_PERCENT,
+            )?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--terminal-ligatures", &mut cursor)? {
+            reject_duplicate_option(&terminal.font_ligatures, "--terminal-ligatures")?;
+            terminal.font_ligatures = Some(parse_cli_bool("--terminal-ligatures", &value)?);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--terminal-cursor-style", &mut cursor)? {
+            reject_duplicate_option(&terminal.cursor_style, "--terminal-cursor-style")?;
+            terminal.cursor_style = Some(TerminalCursorStyle::parse(&value).map_err(|err| {
+                CliError::InvalidValue {
+                    flag: "--terminal-cursor-style",
+                    message: err.to_string(),
+                }
+            })?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--terminal-cursor-blink", &mut cursor)? {
+            reject_duplicate_option(&terminal.cursor_blink, "--terminal-cursor-blink")?;
+            terminal.cursor_blink = Some(parse_cli_nullable_bool(
+                "--terminal-cursor-blink",
+                &value,
+            )?);
+            continue;
+        }
+        if let Some(value) =
+            take_validated_option(&arg, "--terminal-cursor-opacity", &mut cursor)?
+        {
+            reject_duplicate_option(&terminal.cursor_opacity_percent, "--terminal-cursor-opacity")?;
+            terminal.cursor_opacity_percent = Some(parse_cli_bounded_u8(
+                "--terminal-cursor-opacity",
+                &value,
+                MIN_CURSOR_OPACITY_PERCENT,
+                MAX_CURSOR_OPACITY_PERCENT,
+            )?);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--terminal-cursor-color", &mut cursor)? {
+            reject_duplicate_option(&terminal.cursor_color, "--terminal-cursor-color")?;
+            terminal.cursor_color =
+                Some(parse_cli_nullable_hex("--terminal-cursor-color", &value)?);
+            continue;
+        }
+        if let Some(value) =
+            take_non_empty_option(&arg, "--terminal-cursor-text-color", &mut cursor)?
+        {
+            reject_duplicate_option(&terminal.cursor_text_color, "--terminal-cursor-text-color")?;
+            terminal.cursor_text_color = Some(parse_cli_nullable_hex(
+                "--terminal-cursor-text-color",
+                &value,
+            )?);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--terminal-palette", &mut cursor)? {
+            reject_duplicate_option(&terminal.ansi_palette_preset, "--terminal-palette")?;
+            terminal.ansi_palette_preset =
+                Some(TerminalPalettePreset::parse(&value).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--terminal-palette",
+                        message: err.to_string(),
+                    }
+                })?);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--terminal-bg", &mut cursor)? {
+            reject_duplicate_option(&terminal.background_color, "--terminal-bg")?;
+            terminal.background_color = Some(parse_cli_nullable_hex("--terminal-bg", &value)?);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--terminal-fg", &mut cursor)? {
+            reject_duplicate_option(&terminal.foreground_color, "--terminal-fg")?;
+            terminal.foreground_color = Some(parse_cli_nullable_hex("--terminal-fg", &value)?);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--terminal-selection-bg", &mut cursor)? {
+            reject_duplicate_option(&terminal.selection_background, "--terminal-selection-bg")?;
+            terminal.selection_background =
+                Some(parse_cli_nullable_hex("--terminal-selection-bg", &value)?);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--terminal-selection-fg", &mut cursor)? {
+            reject_duplicate_option(&terminal.selection_foreground, "--terminal-selection-fg")?;
+            terminal.selection_foreground =
+                Some(parse_cli_nullable_hex("--terminal-selection-fg", &value)?);
+            continue;
+        }
+        if let Some(value) =
+            take_validated_option(&arg, "--terminal-bold-is-bright", &mut cursor)?
+        {
+            reject_duplicate_option(&terminal.bold_is_bright, "--terminal-bold-is-bright")?;
+            terminal.bold_is_bright = Some(parse_cli_bool("--terminal-bold-is-bright", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--terminal-min-contrast", &mut cursor)? {
+            reject_duplicate_option(&terminal.minimum_contrast_tenths, "--terminal-min-contrast")?;
+            terminal.minimum_contrast_tenths = Some(parse_cli_min_contrast_tenths(
+                "--terminal-min-contrast",
+                &value,
+            )?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--terminal-padding-x", &mut cursor)? {
+            reject_duplicate_option(&terminal.padding_x_px, "--terminal-padding-x")?;
+            terminal.padding_x_px = Some(parse_cli_bounded_u16(
+                "--terminal-padding-x",
+                &value,
+                MIN_TERMINAL_PADDING_PX,
+                MAX_TERMINAL_PADDING_PX,
+            )?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--terminal-padding-y", &mut cursor)? {
+            reject_duplicate_option(&terminal.padding_y_px, "--terminal-padding-y")?;
+            terminal.padding_y_px = Some(parse_cli_bounded_u16(
+                "--terminal-padding-y",
+                &value,
+                MIN_TERMINAL_PADDING_PX,
+                MAX_TERMINAL_PADDING_PX,
+            )?);
+            continue;
+        }
+        if let Some(value) =
+            take_validated_option(&arg, "--terminal-scrollback-bytes", &mut cursor)?
+        {
+            reject_duplicate_option(
+                &terminal.scrollback_limit_bytes,
+                "--terminal-scrollback-bytes",
+            )?;
+            let parsed = value.trim().parse::<usize>().map_err(|_| CliError::InvalidValue {
+                flag: "--terminal-scrollback-bytes",
+                message: format!(
+                    "expected integer in 0..={MAX_SCROLLBACK_LIMIT_BYTES}, got `{value}`"
+                ),
+            })?;
+            if parsed > MAX_SCROLLBACK_LIMIT_BYTES {
+                return Err(CliError::InvalidValue {
+                    flag: "--terminal-scrollback-bytes",
+                    message: format!(
+                        "expected integer in 0..={MAX_SCROLLBACK_LIMIT_BYTES}, got `{parsed}`"
+                    ),
+                });
+            }
+            terminal.scrollback_limit_bytes = Some(parsed);
+            continue;
+        }
+        if let Some(value) =
+            take_validated_option(&arg, "--terminal-scroll-multiplier", &mut cursor)?
+        {
+            reject_duplicate_option(
+                &terminal.mouse_scroll_multiplier,
+                "--terminal-scroll-multiplier",
+            )?;
+            terminal.mouse_scroll_multiplier = Some(parse_cli_bounded_u8(
+                "--terminal-scroll-multiplier",
+                &value,
+                MIN_MOUSE_SCROLL_MULTIPLIER,
+                MAX_MOUSE_SCROLL_MULTIPLIER,
+            )?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--terminal-copy-on-select", &mut cursor)?
+        {
+            reject_duplicate_option(&terminal.copy_on_select, "--terminal-copy-on-select")?;
+            terminal.copy_on_select = Some(parse_cli_bool("--terminal-copy-on-select", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--terminal-option-as-alt", &mut cursor)? {
+            reject_duplicate_option(&terminal.macos_option_as_alt, "--terminal-option-as-alt")?;
+            terminal.macos_option_as_alt =
+                Some(parse_cli_bool("--terminal-option-as-alt", &value)?);
+            continue;
+        }
+        if let Some(value) =
+            take_validated_option(&arg, "--terminal-mouse-hide-while-typing", &mut cursor)?
+        {
+            reject_duplicate_option(
+                &terminal.mouse_hide_while_typing,
+                "--terminal-mouse-hide-while-typing",
+            )?;
+            terminal.mouse_hide_while_typing =
+                Some(parse_cli_bool("--terminal-mouse-hide-while-typing", &value)?);
+            continue;
+        }
+        if let Some(value) =
+            take_non_empty_option(&arg, "--terminal-clipboard-write", &mut cursor)?
+        {
+            reject_duplicate_option(
+                &terminal.clipboard_write_policy,
+                "--terminal-clipboard-write",
+            )?;
+            terminal.clipboard_write_policy =
+                Some(TerminalClipboardWritePolicy::parse(&value).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--terminal-clipboard-write",
+                        message: err.to_string(),
+                    }
+                })?);
+            continue;
+        }
+        if let Some(value) = take_raw_option(&arg, "--terminal-json", &mut cursor)? {
+            reject_duplicate_option(&terminal_json, "--terminal-json")?;
+            let parsed_json = parse_json(&value).map_err(|err| CliError::InvalidValue {
+                flag: "--terminal-json",
+                message: format!("invalid JSON: {err}"),
+            })?;
+            let JsonValue::Object(map) = parsed_json else {
+                return Err(CliError::InvalidValue {
+                    flag: "--terminal-json",
+                    message: "expected a JSON object".into(),
+                });
+            };
+            let parsed_update =
+                parse_terminal_settings_update_strict("update_settings", &map).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--terminal-json",
+                        message: err.to_string(),
+                    }
+                })?;
+            terminal_json = Some(parsed_update);
+            continue;
+        }
         return Err(CliError::UnknownArgument {
             command: "owo-mux ctl settings set",
             argument: arg,
         });
+    }
+
+    if let Some(json_update) = terminal_json {
+        merge_terminal_json_update(&mut terminal, json_update, terminal_font_size_px)?;
     }
 
     if theme_preset.is_none()
@@ -2616,6 +3153,8 @@ fn parse_ctl_settings_set(
         && keep_alive_enabled.is_none()
         && notifications.is_empty()
         && status_bar.is_empty()
+        && terminal.is_empty()
+        && !reset_terminal_defaults
     {
         return Err(CliError::InvalidValue {
             flag: "settings set",
@@ -2642,6 +3181,8 @@ fn parse_ctl_settings_set(
             keep_alive_enabled,
             notifications,
             status_bar,
+            terminal: Box::new(terminal),
+            reset_terminal_defaults,
         },
         socket_path,
     })
@@ -2831,12 +3372,7 @@ fn parse_ctl_ui_args(
     };
 
     match target.as_str() {
-        "settings" => parse_ctl_ui_open_close(
-            "owo-mux ctl ui settings",
-            |open| UiNavigationTarget::Settings { open },
-            cursor,
-            socket_path,
-        ),
+        "settings" => parse_ctl_ui_settings(cursor, socket_path),
         "kanban" => parse_ctl_ui_open_close(
             "owo-mux ctl ui kanban",
             |open| UiNavigationTarget::Kanban { open },
@@ -2930,6 +3466,54 @@ fn parse_ctl_ui_args(
             argument: target,
         }),
     }
+}
+
+/// Parses `owo-mux ctl ui settings (open [--tab <appearance|terminal|workspace|alerts|hosts>] | close)`.
+fn parse_ctl_ui_settings(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let raw_action =
+        match consume_subcommand_token("owo-mux ctl ui settings", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+    let open = parse_cli_open_close("<open|close>", &raw_action)?;
+    let mut tab: Option<SettingsTab> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--tab", &mut cursor)? {
+            if !open {
+                return Err(CliError::InvalidValue {
+                    flag: "--tab",
+                    message: "`--tab` is only valid with `settings open`".into(),
+                });
+            }
+            reject_duplicate_option(&tab, "--tab")?;
+            tab = Some(SettingsTab::parse(&value).map_err(|err| CliError::InvalidValue {
+                flag: "--tab",
+                message: err.to_string(),
+            })?);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "owo-mux ctl ui settings",
+            argument: arg,
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::NavigateUi {
+            target: UiNavigationTarget::Settings { open, tab },
+        },
+        socket_path,
+    })
 }
 
 /// Parses a simple `owo-mux ctl ui <target> (open | close)` subcommand (`RULE-027`).
@@ -4131,7 +4715,10 @@ impl UnixControlClient {
             }
             let nav_payload = self.send_command_with(
                 ControlCommand::NavigateUi {
-                    target: UiNavigationTarget::Settings { open: true },
+                    target: UiNavigationTarget::Settings {
+                        open: true,
+                        tab: None,
+                    },
                 },
                 encode,
             )?;

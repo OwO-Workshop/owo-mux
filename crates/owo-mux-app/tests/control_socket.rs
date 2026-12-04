@@ -44,10 +44,11 @@ use owo_mux_core::{
     HealthStatus, Host, HostConnectionStatus, HostId, IconPackId, JSONRPC_CAPABILITY_DENIED,
     JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset, McpPolicy, NotificationSettingsUpdate, PanelSlot,
     PopoverAction, PowerEnvironment, PowerSource, RepoSlug, RightDrawerTab, ScreenshotWindow,
-    SessionBackend, SessionId, SessionOutputEvent, SessionSpawnConfig, SessionStatus, SidebarMode,
-    SimControlServer, StatusBarSettingsUpdate, TerminalSize, ThemeOverrides, ThemePreset,
-    TicketFilter, TicketId, TicketRecord, TicketState, UiHeartbeat, UiNavigationTarget,
-    current_epoch_ms, handle_control_socket_line, parse_json,
+    SessionBackend, SessionId, SessionOutputEvent, SessionSpawnConfig, SessionStatus, SettingsTab,
+    SidebarMode, SimControlServer, StatusBarSettingsUpdate, TerminalClipboardWritePolicy,
+    TerminalCursorStyle, TerminalPalettePreset, TerminalSettingsUpdate, TerminalSize,
+    ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketState, UiHeartbeat,
+    UiNavigationTarget, current_epoch_ms, handle_control_socket_line, parse_json,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -492,7 +493,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(39)
+            Some(41)
         );
         assert_eq!(
             responses[3]
@@ -596,7 +597,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(51)
+            Some(53)
         );
         assert_eq!(
             responses[1]
@@ -636,7 +637,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(51)
+            Some(53)
         );
         assert_eq!(
             responses[1]
@@ -2796,6 +2797,8 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
             },
             socket_path: None,
         }
@@ -2829,6 +2832,8 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
             },
             socket_path: None,
         }
@@ -2862,6 +2867,8 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
             },
             socket_path: None,
         }
@@ -2897,6 +2904,8 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
             },
             socket_path: None,
         }
@@ -2932,6 +2941,8 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
             },
             socket_path: None,
         }
@@ -2967,6 +2978,8 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
             },
             socket_path: None,
         }
@@ -3000,6 +3013,8 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 keep_alive_enabled: Some(false),
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
             },
             socket_path: None,
         }
@@ -3216,7 +3231,10 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
         ])?,
         CliCommand::Ctl {
             command: ControlCommand::NavigateUi {
-                target: UiNavigationTarget::Settings { open: true },
+                target: UiNavigationTarget::Settings {
+                    open: true,
+                    tab: None,
+                },
             },
             socket_path: None,
         }
@@ -3776,6 +3794,8 @@ fn ctl_notification_settings_and_toast_commands_parse_and_execute_end_to_end() -
                     toast_success_color: Some(AttentionColorUpdate::Default),
                 },
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
             },
             socket_path: None,
         }
@@ -3982,6 +4002,8 @@ fn cli_status_bar_settings_flags_parse_validate_and_round_trip_over_socket() -> 
                     show_subagents: Some(true),
                     show_system_summary: Some(false),
                 },
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
             },
             socket_path: None,
         }
@@ -4278,6 +4300,8 @@ fn cli_parses_custom_palettes_ambients_and_buddies_commands_and_rejects_invalid_
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
             },
             socket_path: None,
         }
@@ -4327,6 +4351,8 @@ fn cli_parses_custom_palettes_ambients_and_buddies_commands_and_rejects_invalid_
                 keep_alive_enabled: None,
                 notifications: owo_mux_core::NotificationSettingsUpdate::default(),
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+                terminal: Box::default(),
+                reset_terminal_defaults: false,
             },
             socket_path: None,
         }
@@ -4702,6 +4728,8 @@ fn ctl_call_pty_ancestry_guard_blocks_orchestrate_from_pty_and_allows_external_a
             keep_alive_enabled: None,
             notifications: NotificationSettingsUpdate::default(),
             status_bar: StatusBarSettingsUpdate::default(),
+            terminal: Box::default(),
+            reset_terminal_defaults: false,
         }),
         Err(ControlError::CapabilityDenied { .. })
     ));
@@ -4970,6 +4998,443 @@ fn real_local_pty_child_cannot_invoke_orchestrate_ctl_call_when_allow_orchestrat
         &sock_str,
     ])?;
     assert_eq!(ext_code, Some(0));
+
+    Ok(())
+}
+
+#[test]
+fn ctl_settings_terminal_flags_and_json_parse_and_validate() -> TestResult {
+    let usage = cli_usage_text();
+    for needle in [
+        "--terminal-font-family",
+        "--terminal-line-height",
+        "--terminal-ligatures",
+        "--terminal-cursor-style",
+        "--terminal-cursor-blink",
+        "--terminal-cursor-opacity",
+        "--terminal-cursor-color",
+        "--terminal-cursor-text-color",
+        "--terminal-palette",
+        "--terminal-bg",
+        "--terminal-fg",
+        "--terminal-selection-bg",
+        "--terminal-selection-fg",
+        "--terminal-bold-is-bright",
+        "--terminal-min-contrast",
+        "--terminal-padding-x",
+        "--terminal-padding-y",
+        "--terminal-scrollback-bytes",
+        "--terminal-scroll-multiplier",
+        "--terminal-copy-on-select",
+        "--terminal-option-as-alt",
+        "--terminal-mouse-hide-while-typing",
+        "--terminal-clipboard-write",
+        "--terminal-json",
+        "--reset-terminal",
+        "import-ghostty",
+        "terminal-themes",
+        "--tab",
+    ] {
+        assert!(usage.contains(needle), "cli_usage_text missing {needle}");
+    }
+
+    let parsed = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "settings".into(),
+        "set".into(),
+        "--reset-terminal".into(),
+        "--terminal-font-family".into(),
+        "JetBrains Mono".into(),
+        "--terminal-font-size".into(),
+        "15".into(),
+        "--terminal-line-height".into(),
+        "155".into(),
+        "--terminal-ligatures".into(),
+        "true".into(),
+        "--terminal-cursor-style".into(),
+        "bar".into(),
+        "--terminal-cursor-blink".into(),
+        "true".into(),
+        "--terminal-cursor-opacity".into(),
+        "80".into(),
+        "--terminal-cursor-color".into(),
+        "#F5E0DC".into(),
+        "--terminal-cursor-text-color".into(),
+        "#1E1E2E".into(),
+        "--terminal-palette".into(),
+        "catppuccin_mocha".into(),
+        "--terminal-bg".into(),
+        "#11121D".into(),
+        "--terminal-fg".into(),
+        "#CDD6F4".into(),
+        "--terminal-selection-bg".into(),
+        "#585B70".into(),
+        "--terminal-selection-fg".into(),
+        "#FFFFFF".into(),
+        "--terminal-bold-is-bright".into(),
+        "true".into(),
+        "--terminal-min-contrast".into(),
+        "4.5".into(),
+        "--terminal-padding-x".into(),
+        "12".into(),
+        "--terminal-padding-y".into(),
+        "14".into(),
+        "--terminal-scrollback-bytes".into(),
+        "20971520".into(),
+        "--terminal-scroll-multiplier".into(),
+        "4".into(),
+        "--terminal-copy-on-select".into(),
+        "true".into(),
+        "--terminal-option-as-alt".into(),
+        "false".into(),
+        "--terminal-mouse-hide-while-typing".into(),
+        "true".into(),
+        "--terminal-clipboard-write".into(),
+        "deny".into(),
+    ])?;
+
+    let expected_terminal = TerminalSettingsUpdate {
+        font_family: Some("JetBrains Mono".into()),
+        font_size_px: None,
+        line_height_percent: Some(155),
+        font_ligatures: Some(true),
+        font_features: None,
+        ansi_palette_preset: Some(TerminalPalettePreset::CatppuccinMocha),
+        clear_ansi_palette_overrides: false,
+        ansi_palette_overrides: [None; 16],
+        background_color: Some(Some(0x11121D)),
+        foreground_color: Some(Some(0xCDD6F4)),
+        selection_background: Some(Some(0x585B70)),
+        selection_foreground: Some(Some(0xFFFFFF)),
+        bold_is_bright: Some(true),
+        minimum_contrast_tenths: Some(45),
+        cursor_style: Some(TerminalCursorStyle::Bar),
+        cursor_blink: Some(Some(true)),
+        cursor_opacity_percent: Some(80),
+        cursor_color: Some(Some(0xF5E0DC)),
+        cursor_text_color: Some(Some(0x1E1E2E)),
+        padding_x_px: Some(12),
+        padding_y_px: Some(14),
+        scrollback_limit_bytes: Some(20_971_520),
+        mouse_scroll_multiplier: Some(4),
+        copy_on_select: Some(true),
+        macos_option_as_alt: Some(false),
+        mouse_hide_while_typing: Some(true),
+        clipboard_write_policy: Some(TerminalClipboardWritePolicy::Deny),
+    };
+
+    assert_eq!(
+        parsed,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                custom_palette_id: None,
+                attention_color: None,
+                icon_pack: None,
+                custom_buddy_id: None,
+                apply_to_all: false,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: Some(15),
+                ambient_visible: None,
+                ambient_preset: None,
+                custom_ambient_id: None,
+                dangerously_skip_permissions: None,
+                confirm_close_session: None,
+                keep_alive_enabled: None,
+                notifications: NotificationSettingsUpdate::default(),
+                status_bar: StatusBarSettingsUpdate::default(),
+                terminal: Box::new(expected_terminal),
+                reset_terminal_defaults: true,
+            },
+            socket_path: None,
+        }
+    );
+
+    let reset_only = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "settings".into(),
+        "set".into(),
+        "--reset-terminal".into(),
+    ])?;
+    assert!(matches!(
+        reset_only,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                reset_terminal_defaults: true,
+                ..
+            },
+            ..
+        }
+    ));
+
+    let clear_overrides = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "settings".into(),
+        "set".into(),
+        "--terminal-cursor-blink".into(),
+        "default".into(),
+        "--terminal-bg".into(),
+        "default".into(),
+    ])?;
+    match clear_overrides {
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings { terminal, .. },
+            ..
+        } => {
+            assert_eq!(terminal.cursor_blink, Some(None));
+            assert_eq!(terminal.background_color, Some(None));
+        }
+        other => return Err(format!("unexpected command: {other:?}").into()),
+    }
+
+    let json_parsed = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "settings".into(),
+        "set".into(),
+        "--terminal-json".into(),
+        r##"{"font_family":"Iosevka","font_size_px":14,"ansi_palette_overrides":{"0":"#101010"}}"##
+            .into(),
+    ])?;
+    match json_parsed {
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings { terminal, .. },
+            ..
+        } => {
+            assert_eq!(terminal.font_family.as_deref(), Some("Iosevka"));
+            assert_eq!(terminal.font_size_px, Some(14));
+            assert_eq!(terminal.ansi_palette_overrides[0], Some(Some(0x101010)));
+        }
+        other => return Err(format!("unexpected command: {other:?}").into()),
+    }
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "settings".into(),
+            "terminal-themes".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ListTerminalThemes,
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "settings".into(),
+            "import-ghostty".into(),
+            "--path".into(),
+            "/Users/example/.config/ghostty/config".into(),
+            "--dry-run".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ImportGhosttyConfig {
+                path: Some("/Users/example/.config/ghostty/config".into()),
+                content: None,
+                dry_run: true,
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "settings".into(),
+            "import-ghostty".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ImportGhosttyConfig {
+                path: None,
+                content: None,
+                dry_run: false,
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "ui".into(),
+            "settings".into(),
+            "open".into(),
+            "--tab".into(),
+            "terminal".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::Settings {
+                    open: true,
+                    tab: Some(SettingsTab::Terminal),
+                },
+            },
+            socket_path: None,
+        }
+    );
+
+    for invalid_argv in [
+        vec!["owo-mux", "ctl", "settings", "set", "--terminal-font-size", "16", "--terminal-json", r#"{"font_size_px":14}"#],
+        vec!["owo-mux", "ctl", "settings", "set", "--terminal-palette", "nord", "--terminal-json", r#"{"ansi_palette_preset":"dracula"}"#],
+        vec!["owo-mux", "ctl", "settings", "set", "--terminal-line-height", "99"],
+        vec!["owo-mux", "ctl", "settings", "set", "--terminal-cursor-opacity", "101"],
+        vec!["owo-mux", "ctl", "settings", "set", "--terminal-min-contrast", "0.5"],
+        vec!["owo-mux", "ctl", "settings", "set", "--terminal-min-contrast", "22.0"],
+        vec!["owo-mux", "ctl", "settings", "set", "--terminal-padding-x", "49"],
+        vec!["owo-mux", "ctl", "settings", "set", "--terminal-scroll-multiplier", "11"],
+        vec!["owo-mux", "ctl", "settings", "set", "--terminal-scrollback-bytes", "104857601"],
+        vec!["owo-mux", "ctl", "settings", "set", "--terminal-json", r#"{"unknown_field":true}"#],
+        vec!["owo-mux", "ctl", "ui", "settings", "close", "--tab", "terminal"],
+        vec!["owo-mux", "ctl", "ui", "settings", "open", "--tab", "bogus"],
+    ] {
+        let args: Vec<String> = invalid_argv.into_iter().map(String::from).collect();
+        assert!(
+            matches!(parse_cli_args(args.clone()), Err(CliError::InvalidValue { .. })),
+            "expected InvalidValue for {args:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ctl_terminal_settings_themes_ghostty_import_and_settings_tab_round_trip_over_unix_socket()
+-> TestResult {
+    let dir = ShortTempDir::new("term-ctl")?;
+    let sock = dir.path().join("control.sock");
+    let sim = Arc::new(Mutex::new(SimControlServer::new_with_local_session()?));
+    let sim_cb = Arc::clone(&sim);
+    let _listener = UnixControlListener::bind(sock.clone(), McpPolicy::default(), move |cmd| {
+        let mut guard = sim_cb
+            .lock()
+            .map_err(|_| ControlError::ExecutionFailed("sim lock poisoned".into()))?;
+        guard.execute(cmd)
+    })?;
+    let mut client = UnixControlClient::new(sock);
+
+    let set_cmd = match parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "settings".into(),
+        "set".into(),
+        "--terminal-font-family".into(),
+        "Fira Code".into(),
+        "--terminal-palette".into(),
+        "tokyo_night".into(),
+        "--terminal-cursor-style".into(),
+        "underline".into(),
+    ])? {
+        CliCommand::Ctl { command, .. } => command,
+        other => return Err(format!("unexpected parsed command: {other:?}").into()),
+    };
+    let updated = client.execute_ctl(set_cmd)?;
+    assert_eq!(
+        updated
+            .get("terminal")
+            .and_then(|t| t.get("font_family"))
+            .and_then(JsonValue::as_str),
+        Some("Fira Code")
+    );
+    assert_eq!(
+        updated
+            .get("terminal")
+            .and_then(|t| t.get("ansi_palette_preset"))
+            .and_then(JsonValue::as_str),
+        Some("tokyo_night")
+    );
+
+    let themes = client.execute_ctl(ControlCommand::ListTerminalThemes)?;
+    assert_eq!(
+        themes.get("active_preset").and_then(JsonValue::as_str),
+        Some("tokyo_night")
+    );
+    assert_eq!(
+        themes
+            .get("presets")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len),
+        Some(11)
+    );
+
+    let ghostty_path = dir.path().join("ghostty.conf");
+    fs::write(
+        &ghostty_path,
+        "font-family = JetBrains Mono\nfont-size = 18\ntheme = Gruvbox Dark\n",
+    )?;
+    let dry = client.execute_ctl(ControlCommand::ImportGhosttyConfig {
+        path: Some(ghostty_path.display().to_string()),
+        content: None,
+        dry_run: true,
+    })?;
+    assert_eq!(dry.get("applied").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(
+        dry.get("settings")
+            .and_then(|s| s.get("terminal"))
+            .and_then(|t| t.get("ansi_palette_preset"))
+            .and_then(JsonValue::as_str),
+        Some("gruvbox_dark")
+    );
+
+    let still_tokyo = client.execute_ctl(ControlCommand::GetSettings)?;
+    assert_eq!(
+        still_tokyo
+            .get("terminal")
+            .and_then(|t| t.get("ansi_palette_preset"))
+            .and_then(JsonValue::as_str),
+        Some("tokyo_night")
+    );
+
+    let applied = client.execute_ctl(ControlCommand::ImportGhosttyConfig {
+        path: Some(ghostty_path.display().to_string()),
+        content: None,
+        dry_run: false,
+    })?;
+    assert_eq!(applied.get("applied").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        applied
+            .get("settings")
+            .and_then(|s| s.get("terminal_font_size_px"))
+            .and_then(JsonValue::as_i64),
+        Some(18)
+    );
+
+    let symlink_path = dir.path().join("ghostty-link.conf");
+    symlink(&ghostty_path, &symlink_path)?;
+    let symlink_res = client.execute_ctl(ControlCommand::ImportGhosttyConfig {
+        path: Some(symlink_path.display().to_string()),
+        content: None,
+        dry_run: false,
+    });
+    assert!(matches!(symlink_res, Err(ControlError::ExecutionFailed(_))));
+
+    let nav = client.execute_ctl(ControlCommand::NavigateUi {
+        target: UiNavigationTarget::Settings {
+            open: true,
+            tab: Some(SettingsTab::Terminal),
+        },
+    })?;
+    assert_eq!(
+        nav.get("ui")
+            .and_then(|u| u.get("settings_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        nav.get("ui")
+            .and_then(|u| u.get("settings_tab"))
+            .and_then(JsonValue::as_str),
+        Some("terminal")
+    );
 
     Ok(())
 }
