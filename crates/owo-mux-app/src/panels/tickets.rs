@@ -3453,11 +3453,11 @@ fn render_kanban_column(
         .child(body)
 }
 
-/// Formats the compact linked-Session active-subagent label (`"🤖 <N>"`), returning `None` when no subagents are active (`RULE-027`).
+/// Formats the compact linked-Session active-subagent label (`"⚡ <N>"`), returning `None` when no subagents are active (`RULE-027`).
 fn format_ticket_subagent_badge(active_subagents: Option<u16>) -> Option<String> {
     active_subagents
         .filter(|&count| count > 0)
-        .map(|count| format!("\u{1f916} {count}"))
+        .map(|count| format!("\u{26a1} {count}"))
 }
 
 /// Renders the shared linked-Session buddy sprite, status dot, title, and telemetry row (`host`, context %, active sub-agents) reused across Kanban cards and Ticket Detail (`RULE-027`).
@@ -6166,25 +6166,25 @@ prompt_args = ["--work", "{prompt}"]
     }
 
     #[test]
-    fn ticket_subagent_badge_uses_robot_icon_and_omits_zero_or_none()
+    fn ticket_subagent_badge_uses_lightning_icon_and_omits_zero_or_none()
     -> Result<(), owo_mux_core::CoreError> {
         assert_eq!(super::format_ticket_subagent_badge(None), None);
         assert_eq!(super::format_ticket_subagent_badge(Some(0)), None);
         assert_eq!(
             super::format_ticket_subagent_badge(Some(1)),
-            Some("🤖 1".to_string())
+            Some("⚡ 1".to_string())
         );
         assert_eq!(
             super::format_ticket_subagent_badge(Some(3)),
-            Some("🤖 3".to_string())
+            Some("⚡ 3".to_string())
         );
         let tickets_prod = include_str!("tickets.rs")
             .split("\n#[cfg(test)]\nmod tests")
             .next()
             .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing tickets source"))?;
         assert!(
-            !tickets_prod.contains('⚡') && !tickets_prod.contains("\\u{26a1}"),
-            "tickets panel must use robot icon rather than lightning bolt for subagents"
+            tickets_prod.contains("format!(\"\\u{26a1} {count}\")"),
+            "tickets panel must use lightning icon with space for subagents"
         );
         Ok(())
     }

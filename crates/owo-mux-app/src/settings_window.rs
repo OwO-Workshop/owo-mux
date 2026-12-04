@@ -2689,7 +2689,7 @@ impl SettingsWindow {
                     .child(render_notification_toggle_row(
                         "settings-status-bar-subagents",
                         "Active Subagents",
-                        "Show running subagent badge (🤖 2) when active",
+                        "Show running subagent badge (⚡ 2) when active",
                         sb.show_subagents,
                         colors,
                         cx.listener(move |view, _, _window, cx| {

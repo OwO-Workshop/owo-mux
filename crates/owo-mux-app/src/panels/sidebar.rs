@@ -1139,20 +1139,11 @@ const fn resolve_session_item_palette(
     }
 }
 
-/// Formats the compact right-hand Sidebar active-subagent badge copy (`"🤖 <N>"`), returning `None` when no subagents are active (`RULE-027`).
+/// Formats the compact right-hand Sidebar active-subagent text (`"⚡ <N>"`), returning `None` when no subagents are active (`RULE-027`).
 fn format_sidebar_subagent_badge(active_subagents: Option<u16>) -> Option<String> {
     active_subagents
         .filter(|&count| count > 0)
-        .map(|count| format!("\u{1f916} {count}"))
-}
-
-/// Resolves the background RGB fill for an inline Sidebar subagent badge so active rows keep crisp contrast against `bg_surface_active` (`RULE-024`).
-const fn resolve_subagent_badge_bg_color(is_active: bool, colors: ThemeColors) -> u32 {
-    if is_active {
-        colors.bg_window
-    } else {
-        colors.bg_surface
-    }
+        .map(|count| format!("\u{26a1} {count}"))
 }
 
 /// Formats the rich hover tooltip for a Condensed rail Session tile by reusing `build_sidebar_row_subtitle`,
@@ -2139,7 +2130,6 @@ pub(crate) fn render_sidebar_panel(
         });
         let is_active = active_id == Some(session_id);
         let subagent_badge = format_sidebar_subagent_badge(session.telemetry.active_subagents);
-        let subagent_badge_bg = resolve_subagent_badge_bg_color(is_active, colors);
         let is_group_target = matches!(
             active_drop_target,
             Some(SidebarDropTarget::GroupWithSession(target_id)) if *target_id == session_id
@@ -2310,13 +2300,8 @@ pub(crate) fn render_sidebar_panel(
                             div()
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(subagent_badge_bg))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
                                 .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(colors.border_accent))
                                 .child(badge_label),
                         )
@@ -2898,7 +2883,7 @@ mod tests {
         format_quick_new_session_tooltip, format_sidebar_subagent_badge,
         format_unread_attention_label, group_sidebar_display_items, is_local_host_target,
         normalize_sidebar_note, resolve_default_spawn_host, resolve_session_item_palette,
-        resolve_subagent_badge_bg_color, sidebar_edge_toggle_tooltip,
+        sidebar_edge_toggle_tooltip,
     };
     use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
     use crate::theme::{self, session_status_label};
@@ -2954,7 +2939,7 @@ mod tests {
                 .iter()
                 .all(|seg| !seg.to_ascii_lowercase().contains("lid-safe"))
         );
-        assert!(texts.iter().all(|seg| !seg.contains('⚡') && !seg.contains('🤖')));
+        assert!(texts.iter().all(|seg| !seg.contains('⚡')));
         assert_eq!(remote_full.segments[0].color, colors.context_warn);
         assert_eq!(remote_full.note.as_deref(), Some("running tests now"));
 
@@ -3209,7 +3194,7 @@ mod tests {
             Some(2),
             colors,
         );
-        assert_eq!(remote_attention, "Remote Fuzzer\ndevbox · 42% · 🤖 2");
+        assert_eq!(remote_attention, "Remote Fuzzer\ndevbox · 42% · ⚡ 2");
         assert!(!remote_attention.contains("lid-safe"));
         assert_eq!(
             format_condensed_session_tooltip(
@@ -3991,11 +3976,11 @@ mod tests {
         );
         assert!(
             sidebar_prod.contains("format_sidebar_subagent_badge("),
-            "expanded session row must format active subagent badge via format_sidebar_subagent_badge"
+            "expanded session row must format active subagent text via format_sidebar_subagent_badge"
         );
         assert!(
-            sidebar_prod.contains("resolve_subagent_badge_bg_color("),
-            "expanded session row must resolve active subagent badge background via resolve_subagent_badge_bg_color"
+            !sidebar_prod.contains("resolve_subagent_badge_bg_color"),
+            "expanded session row must not keep unused resolve_subagent_badge_bg_color helper"
         );
         assert!(
             !sidebar_prod.contains("HOST_BADGE_MAX_WIDTH_PX")
@@ -4003,8 +3988,8 @@ mod tests {
             "expanded session row must not render inline Host tag badge"
         );
         assert!(
-            !sidebar_prod.contains('⚡') && !sidebar_prod.contains("\\u{26a1}"),
-            "sidebar must use robot icon rather than lightning bolt for subagents"
+            sidebar_prod.contains("format!(\"\\u{26a1} {count}\")"),
+            "sidebar must use lightning icon with space for subagents"
         );
         let subagent_badge_idx = sidebar_prod
             .find(".when_some(subagent_badge,")
@@ -4019,12 +4004,20 @@ mod tests {
             })?;
         let subagent_badge_window = &sidebar_prod[subagent_badge_idx..close_session_idx];
         assert!(
-            subagent_badge_window.contains(".rounded_sm()")
+            subagent_badge_window.contains(".flex_shrink_0()")
                 && subagent_badge_window.contains(".whitespace_nowrap()")
-                && subagent_badge_window.contains("colors.border_subtle")
+                && subagent_badge_window.contains(".text_xs()")
+                && subagent_badge_window.contains(".font_weight(FontWeight::MEDIUM)")
+                && subagent_badge_window.contains(".text_color(rgb(colors.border_accent))")
+                && !subagent_badge_window.contains(".bg(")
+                && !subagent_badge_window.contains(".border_1()")
+                && !subagent_badge_window.contains(".border_color(")
+                && !subagent_badge_window.contains(".rounded_sm()")
                 && !subagent_badge_window.contains(".rounded_full()")
+                && !subagent_badge_window.contains(".px_1p5()")
+                && !subagent_badge_window.contains(".py_0p5()")
                 && !subagent_badge_window.contains(".truncate()"),
-            "subagent badge must be a non-truncating rounded_sm badge with subtle border"
+            "subagent count must render as plain unboxed inline accent text with no box fill, border, rounding, or truncation"
         );
         let expanded_group_idx = sidebar_prod
             .find(".children(folder_child_rows)")
@@ -4082,30 +4075,12 @@ mod tests {
         assert_eq!(format_sidebar_subagent_badge(Some(0)), None);
         assert_eq!(
             format_sidebar_subagent_badge(Some(1)),
-            Some("🤖 1".to_string())
+            Some("⚡ 1".to_string())
         );
         assert_eq!(
             format_sidebar_subagent_badge(Some(3)),
-            Some("🤖 3".to_string())
+            Some("⚡ 3".to_string())
         );
-    }
-
-    #[test]
-    fn subagent_badge_bg_color_contrasts_with_active_row_across_all_themes() {
-        for preset in ThemePreset::ALL {
-            let colors = ThemeColors::from_preset(preset);
-            let active_bg = resolve_subagent_badge_bg_color(true, colors);
-            assert_eq!(active_bg, colors.bg_window);
-            assert_ne!(
-                active_bg, colors.bg_surface_active,
-                "active subagent badge must remain distinct from bg_surface_active in {:?}",
-                preset
-            );
-            assert_eq!(
-                resolve_subagent_badge_bg_color(false, colors),
-                colors.bg_surface
-            );
-        }
     }
 
     #[test]
