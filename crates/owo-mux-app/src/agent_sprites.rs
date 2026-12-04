@@ -105,6 +105,14 @@ const GEMINI_BLUE: [f32; 3] = [59.0, 130.0, 246.0];
 const GEMINI_VIOLET: [f32; 3] = [139.0, 92.0, 246.0];
 /// Orbiting ice-cyan mini-sparkle RGB for `GeminiAntigravity` (`#E0F2FE`).
 const GEMINI_SPARKLE: [f32; 3] = [224.0, 242.0, 254.0];
+/// Upper-left sapphire gradient stop RGB for `GeminiCli` (`#4285F4`).
+const GEMINI_CLI_SAPPHIRE: [f32; 3] = [66.0, 133.0, 244.0];
+/// Mid-diagonal indigo gradient stop RGB for `GeminiCli` (`#6366F1`).
+const GEMINI_CLI_INDIGO: [f32; 3] = [99.0, 102.0, 241.0];
+/// Lower-right orchid gradient stop RGB for `GeminiCli` (`#D946EF`).
+const GEMINI_CLI_ORCHID: [f32; 3] = [217.0, 70.0, 239.0];
+/// Orbiting lavender mini-sparkle RGB for `GeminiCli` (`#F5D0FE`).
+const GEMINI_CLI_SPARKLE: [f32; 3] = [245.0, 208.0, 254.0];
 
 /// Top isometric ice-cyan facet RGB for `Codex` (`#CFFAFE`).
 const CODEX_ICE: [f32; 3] = [207.0, 250.0, 254.0];
@@ -152,7 +160,8 @@ pub fn render_agent_buddy_bgra(
     let frame = frame_index % AGENT_BUDDY_FRAME_COUNT;
     match agent {
         DetectedAgentKind::ClaudeCode => render_claude_pixel_bgra(pose, frame),
-        DetectedAgentKind::GeminiAntigravity => render_gemini_star_bgra(pose, frame),
+        DetectedAgentKind::GeminiAntigravity => render_gemini_star_bgra(pose, frame, false),
+        DetectedAgentKind::GeminiCli => render_gemini_star_bgra(pose, frame, true),
         DetectedAgentKind::Codex => render_codex_knot_bgra(pose, frame),
         DetectedAgentKind::OpenCli => render_open_cli_buddy_bgra(pose, frame),
         DetectedAgentKind::Shell => render_shell_buddy_bgra(pose, frame),
@@ -517,11 +526,21 @@ fn render_shell_buddy_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
     grid.finish_bgra64(pose, frame)
 }
 
-/// Renders the cyan -> blue -> violet 4-point star with orbiting sparkle (`GeminiAntigravity`).
-fn render_gemini_star_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
+/// Renders the 4-point star with orbiting sparkle (`GeminiAntigravity` cyan-blue-violet or `GeminiCli` sapphire-indigo-orchid).
+fn render_gemini_star_bgra(pose: BuddyPose, frame: usize, is_gemini_cli: bool) -> Vec<u8> {
     let phase = (frame as f32 / FRAME_COUNT_F32) * TAU;
     let sin_p = phase.sin();
     let badge = pose_badge_params(pose, frame);
+    let (stop_a, stop_b, stop_c, sparkle_rgb) = if is_gemini_cli {
+        (
+            GEMINI_CLI_SAPPHIRE,
+            GEMINI_CLI_INDIGO,
+            GEMINI_CLI_ORCHID,
+            GEMINI_CLI_SPARKLE,
+        )
+    } else {
+        (GEMINI_CYAN, GEMINI_BLUE, GEMINI_VIOLET, GEMINI_SPARKLE)
+    };
 
     let (dx, dy, pulse) = match pose {
         BuddyPose::Typing => (0.0, sin_p * 1.8, 1.0 + 0.05 * sin_p),
@@ -533,7 +552,11 @@ fn render_gemini_star_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
     let cy = CANVAS_CENTER_PX + 2.0 + dy;
     let inv_pulse = 1.0 / pulse;
 
-    let orbit_angle = phase - FRAC_PI_6;
+    let orbit_angle = if is_gemini_cli {
+        -phase + FRAC_PI_6
+    } else {
+        phase - FRAC_PI_6
+    };
     let sparkle_x = orbit_angle.cos() * 19.5;
     let sparkle_y = orbit_angle.sin() * 15.5;
     let sparkle_r = 3.2 + 0.6 * (phase * 2.0).cos();
@@ -559,16 +582,16 @@ fn render_gemini_star_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
             let (mut r, mut g, mut b) = if grad_t < 0.5 {
                 let u = grad_t * 2.0;
                 (
-                    lerp(GEMINI_CYAN[0], GEMINI_BLUE[0], u),
-                    lerp(GEMINI_CYAN[1], GEMINI_BLUE[1], u),
-                    lerp(GEMINI_CYAN[2], GEMINI_BLUE[2], u),
+                    lerp(stop_a[0], stop_b[0], u),
+                    lerp(stop_a[1], stop_b[1], u),
+                    lerp(stop_a[2], stop_b[2], u),
                 )
             } else {
                 let u = (grad_t - 0.5) * 2.0;
                 (
-                    lerp(GEMINI_BLUE[0], GEMINI_VIOLET[0], u),
-                    lerp(GEMINI_BLUE[1], GEMINI_VIOLET[1], u),
-                    lerp(GEMINI_BLUE[2], GEMINI_VIOLET[2], u),
+                    lerp(stop_b[0], stop_c[0], u),
+                    lerp(stop_b[1], stop_c[1], u),
+                    lerp(stop_b[2], stop_c[2], u),
                 )
             };
 
@@ -592,9 +615,9 @@ fn render_gemini_star_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
             let sp_outer = aa_coverage(sp_d - 0.9);
             if sp_outer > 0.0 {
                 let sp_fill = aa_coverage(sp_d);
-                let sr = lerp(ink_dim[0], GEMINI_SPARKLE[0] * badge.luma_scale, sp_fill);
-                let sg = lerp(ink_dim[1], GEMINI_SPARKLE[1] * badge.luma_scale, sp_fill);
-                let sb = lerp(ink_dim[2], GEMINI_SPARKLE[2] * badge.luma_scale, sp_fill);
+                let sr = lerp(ink_dim[0], sparkle_rgb[0] * badge.luma_scale, sp_fill);
+                let sg = lerp(ink_dim[1], sparkle_rgb[1] * badge.luma_scale, sp_fill);
+                let sb = lerp(ink_dim[2], sparkle_rgb[2] * badge.luma_scale, sp_fill);
                 composite_over(out_r, out_g, out_b, out_a, sr, sg, sb, sp_outer);
             }
         }

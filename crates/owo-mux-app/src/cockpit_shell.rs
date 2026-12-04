@@ -16607,7 +16607,7 @@ impl CockpitShell {
             .find(|host| host.id == active_host_id)
             .map(|host| host.label.as_str());
         let telemetry = active_session
-            .map(|session| session.telemetry)
+            .map(|session| session.telemetry.clone())
             .unwrap_or_default();
         let (usage_state, usage_now_epoch_secs) =
             match self.status_bar_usage_by_host.get(&active_host_id) {

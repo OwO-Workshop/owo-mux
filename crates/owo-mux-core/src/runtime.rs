@@ -29,7 +29,7 @@ use crate::state_detector::{
 };
 use crate::telemetry::{
     FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, is_builtin_statusline_keyword,
-    parse_footer_telemetry_and_agent_with_keywords,
+    merge_session_telemetry, parse_footer_telemetry_and_agent_with_keywords,
 };
 use crate::terminal::{
     MAX_OSC52_CLIPBOARD_BYTES, ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent,
@@ -2325,21 +2325,18 @@ where
         let osc = self
             .osc_telemetry
             .get(&session_id)
-            .copied()
+            .cloned()
             .unwrap_or_default();
         let footer = self
             .footer_telemetry
             .get(&session_id)
-            .copied()
+            .cloned()
             .unwrap_or_default();
-        let fallback_context = self.fallback_context_percent.get(&session_id).copied();
-        SessionTelemetry {
-            context_used_percent: osc
-                .context_used_percent
-                .or(footer.context_used_percent)
-                .or(fallback_context),
-            active_subagents: osc.active_subagents.or(footer.active_subagents),
-        }
+        let fallback = SessionTelemetry {
+            context_used_percent: self.fallback_context_percent.get(&session_id).copied(),
+            ..SessionTelemetry::default()
+        };
+        merge_session_telemetry(osc, merge_session_telemetry(footer, fallback))
     }
 
     /// Writes `session_id`'s effective telemetry into `CockpitController` and syncs active subagent state into `SessionStateDetector`.
@@ -2349,18 +2346,18 @@ where
         now_ms: u64,
     ) -> Result<bool, CoreError> {
         let effective = self.effective_telemetry(session_id);
+        let active_subagents = effective.active_subagents.unwrap_or(0);
         let mut changed = false;
-        let current = self
+        let current_matches = self
             .controller
             .session(session_id)
-            .map(|session| session.telemetry);
-        if current != Some(effective) {
+            .map(|session| session.telemetry == effective);
+        if current_matches != Some(true) {
             ignore_unknown_session(self.controller.set_session_telemetry(session_id, effective))?;
-            changed |= current.is_some();
+            changed |= current_matches.is_some();
         }
         if let Some(detector) = self.detectors.get_mut(&session_id) {
-            let status = detector
-                .on_active_subagents_changed(effective.active_subagents.unwrap_or(0), now_ms);
+            let status = detector.on_active_subagents_changed(active_subagents, now_ms);
             changed |= self.sync_session_status(session_id, status)?;
         }
         Ok(changed)
@@ -2387,13 +2384,9 @@ where
         now_ms: u64,
     ) -> Result<bool, CoreError> {
         self.idle_shell_sessions.remove(&session_id);
-        let entry = self.osc_telemetry.entry(session_id).or_default();
-        if let Some(percent) = update.context_used_percent {
-            entry.context_used_percent = Some(percent);
-        }
-        if let Some(count) = update.active_subagents {
-            entry.active_subagents = Some(count);
-        }
+        let existing = self.osc_telemetry.remove(&session_id).unwrap_or_default();
+        let merged = merge_session_telemetry(update, existing);
+        self.osc_telemetry.insert(session_id, merged);
         self.sync_session_telemetry(session_id, now_ms)
     }
 

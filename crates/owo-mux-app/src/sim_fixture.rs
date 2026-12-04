@@ -419,6 +419,7 @@ impl SimFixture {
                 telemetry: SessionTelemetry {
                     context_used_percent: Some(42),
                     active_subagents: Some(3),
+                    ..SessionTelemetry::default()
                 },
                 linked_ticket_id: Some(ticket_101_id.clone()),
                 terminal_output: concat!(
@@ -443,6 +444,7 @@ impl SimFixture {
                 telemetry: SessionTelemetry {
                     context_used_percent: Some(68),
                     active_subagents: None,
+                    ..SessionTelemetry::default()
                 },
                 linked_ticket_id: None,
                 terminal_output: concat!(
@@ -463,6 +465,7 @@ impl SimFixture {
                 telemetry: SessionTelemetry {
                     context_used_percent: Some(15),
                     active_subagents: None,
+                    ..SessionTelemetry::default()
                 },
                 linked_ticket_id: None,
                 terminal_output: "\x1b[90mdocs-site (main) $\x1b[0m \r\n".into(),
@@ -479,6 +482,7 @@ impl SimFixture {
                 telemetry: SessionTelemetry {
                     context_used_percent: Some(88),
                     active_subagents: None,
+                    ..SessionTelemetry::default()
                 },
                 linked_ticket_id: None,
                 terminal_output: concat!(
@@ -499,6 +503,7 @@ impl SimFixture {
                 telemetry: SessionTelemetry {
                     context_used_percent: Some(31),
                     active_subagents: Some(1),
+                    ..SessionTelemetry::default()
                 },
                 linked_ticket_id: Some(ticket_102_id.clone()),
                 terminal_output: concat!(
@@ -706,7 +711,7 @@ fn enqueue_session_seed_output(
         let block = format!("📄 Artifact - {title}\r\n{}\r\n", path.display());
         bytes.extend_from_slice(block.as_bytes());
     }
-    let osc_payload = format_osc_7501_seed(seed.status, seed.telemetry);
+    let osc_payload = format_osc_7501_seed(seed.status, &seed.telemetry);
     bytes.extend_from_slice(osc_payload.as_bytes());
 
     let sim_backend = runtime
@@ -717,7 +722,7 @@ fn enqueue_session_seed_output(
 }
 
 /// Encodes a deterministic OSC 7501 status and telemetry escape sequence for `status` and `telemetry`.
-fn format_osc_7501_seed(status: SessionStatus, telemetry: SessionTelemetry) -> String {
+fn format_osc_7501_seed(status: SessionStatus, telemetry: &SessionTelemetry) -> String {
     let state_token = match status {
         SessionStatus::Running => "state=working",
         SessionStatus::NeedsAttention => "state=blocked:kind=permission",

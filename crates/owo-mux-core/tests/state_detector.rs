@@ -804,6 +804,7 @@ fn detector_active_subagents_via_osc_7501_keeps_session_running_until_zero() {
             &TerminalEvent::SessionTelemetry(owo_mux_core::SessionTelemetry {
                 context_used_percent: Some(32),
                 active_subagents: Some(2),
+                ..owo_mux_core::SessionTelemetry::default()
             }),
             1_500,
         ),
@@ -857,6 +858,7 @@ fn detector_active_subagents_via_osc_7501_keeps_session_running_until_zero() {
             &TerminalEvent::SessionTelemetry(owo_mux_core::SessionTelemetry {
                 context_used_percent: Some(35),
                 active_subagents: Some(0),
+                ..owo_mux_core::SessionTelemetry::default()
             }),
             4_000,
         ),
@@ -868,6 +870,7 @@ fn detector_active_subagents_via_osc_7501_keeps_session_running_until_zero() {
             &TerminalEvent::SessionTelemetry(owo_mux_core::SessionTelemetry {
                 context_used_percent: None,
                 active_subagents: Some(1),
+                ..owo_mux_core::SessionTelemetry::default()
             }),
             4_500,
         ),
@@ -890,6 +893,7 @@ fn detector_active_subagents_via_osc_7501_keeps_session_running_until_zero() {
             &TerminalEvent::SessionTelemetry(owo_mux_core::SessionTelemetry {
                 context_used_percent: Some(36),
                 active_subagents: Some(1),
+                ..owo_mux_core::SessionTelemetry::default()
             }),
             5_500,
         ),

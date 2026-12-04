@@ -6,7 +6,7 @@ use owo_mux_core::{
     SessionSpawnConfig, SessionTelemetry, SimSessionBackend, SimTerminalBackend,
     TELEMETRY_POLL_INTERVAL_MS, TerminalBackend, TerminalEvent, TerminalRgb, TerminalSize,
     ThemeColors, ThemePreset, execute_get_session_status, execute_list_sessions,
-    parse_footer_telemetry,
+    merge_session_telemetry, parse_footer_telemetry,
 };
 
 fn build_sim_runtime() -> Result<CockpitRuntime<SimSessionBackend, SimTerminalBackend>, CoreError> {
@@ -147,6 +147,7 @@ fn footer_parser_prefers_bottom_rows_and_rejects_scrollback_false_positives() {
         SessionTelemetry {
             context_used_percent: Some(64),
             active_subagents: Some(3),
+            ..SessionTelemetry::default()
         }
     );
 
@@ -194,6 +195,7 @@ fn osc_7501_parses_standalone_combined_chunked_and_tmux_dcs_telemetry() -> Resul
         vec![TerminalEvent::SessionTelemetry(SessionTelemetry {
             context_used_percent: Some(42),
             active_subagents: Some(2),
+            ..SessionTelemetry::default()
         })]
     );
 
@@ -212,10 +214,12 @@ fn osc_7501_parses_standalone_combined_chunked_and_tmux_dcs_telemetry() -> Resul
             TerminalEvent::SessionTelemetry(SessionTelemetry {
                 context_used_percent: Some(67),
                 active_subagents: Some(3),
+                ..SessionTelemetry::default()
             }),
             TerminalEvent::SessionTelemetry(SessionTelemetry {
                 context_used_percent: Some(100),
                 active_subagents: Some(0),
+                ..SessionTelemetry::default()
             }),
         ]
     );
@@ -244,10 +248,11 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry {
             context_used_percent: Some(28),
             active_subagents: Some(2),
+            ..SessionTelemetry::default()
         })
     );
 
@@ -260,10 +265,11 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry {
             context_used_percent: Some(28),
             active_subagents: Some(2),
+            ..SessionTelemetry::default()
         })
     );
 
@@ -272,10 +278,11 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry {
             context_used_percent: Some(55),
             active_subagents: Some(4),
+            ..SessionTelemetry::default()
         })
     );
 
@@ -287,10 +294,11 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry {
             context_used_percent: Some(72),
             active_subagents: Some(4),
+            ..SessionTelemetry::default()
         })
     );
 
@@ -303,10 +311,11 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry {
             context_used_percent: Some(72),
             active_subagents: Some(1),
+            ..SessionTelemetry::default()
         })
     );
 
@@ -318,7 +327,7 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry::default())
     );
 
@@ -331,10 +340,11 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry {
             context_used_percent: Some(75),
             active_subagents: None,
+            ..SessionTelemetry::default()
         })
     );
 
@@ -346,7 +356,7 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry::default())
     );
 
@@ -359,10 +369,11 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry {
             context_used_percent: Some(31),
             active_subagents: Some(2),
+            ..SessionTelemetry::default()
         })
     );
 
@@ -380,7 +391,7 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry::default())
     );
 
@@ -398,10 +409,11 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry {
             context_used_percent: Some(61),
             active_subagents: Some(2),
+            ..SessionTelemetry::default()
         })
     );
 
@@ -413,7 +425,7 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry::default())
     );
 
@@ -454,7 +466,7 @@ fn runtime_scans_adopted_remote_panes_and_ignores_scrolled_off_scrollback() -> R
         runtime
             .controller()
             .session(adopted_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry::default())
     );
 
@@ -467,10 +479,11 @@ fn runtime_scans_adopted_remote_panes_and_ignores_scrolled_off_scrollback() -> R
         runtime
             .controller()
             .session(adopted_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry {
             context_used_percent: Some(65),
             active_subagents: Some(2),
+            ..SessionTelemetry::default()
         })
     );
 
@@ -590,6 +603,7 @@ fn runtime_re_dirties_on_idle_to_active_transition_clears_on_error_and_rejects_u
             SessionTelemetry {
                 context_used_percent: Some(42),
                 active_subagents: Some(1),
+                ..SessionTelemetry::default()
             }
         ),
         Err(CoreError::UnknownSession(missing_id))
@@ -615,7 +629,7 @@ fn runtime_re_dirties_on_idle_to_active_transition_clears_on_error_and_rejects_u
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry::default())
     );
 
@@ -630,10 +644,11 @@ fn runtime_re_dirties_on_idle_to_active_transition_clears_on_error_and_rejects_u
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry {
             context_used_percent: Some(44),
             active_subagents: Some(2),
+            ..SessionTelemetry::default()
         })
     );
 
@@ -649,7 +664,7 @@ fn runtime_re_dirties_on_idle_to_active_transition_clears_on_error_and_rejects_u
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry::default())
     );
 
@@ -666,7 +681,7 @@ fn runtime_re_dirties_on_idle_to_active_transition_clears_on_error_and_rejects_u
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry::default())
     );
 
@@ -700,10 +715,11 @@ telemetry_keywords = ["mybot-status"]
         runtime
             .controller()
             .session(session_id)
-            .map(|s| s.telemetry),
+            .map(|s| s.telemetry.clone()),
         Some(SessionTelemetry {
             context_used_percent: Some(37),
             active_subagents: Some(2),
+            ..SessionTelemetry::default()
         })
     );
     Ok(())
@@ -724,6 +740,7 @@ fn footer_parser_counts_stacked_agy_agent_tray_rows_and_respects_14_row_tail() {
         SessionTelemetry {
             context_used_percent: Some(31),
             active_subagents: Some(1),
+            ..SessionTelemetry::default()
         }
     );
 
@@ -739,6 +756,7 @@ fn footer_parser_counts_stacked_agy_agent_tray_rows_and_respects_14_row_tail() {
         SessionTelemetry {
             context_used_percent: Some(44),
             active_subagents: Some(2),
+            ..SessionTelemetry::default()
         }
     );
 
@@ -759,6 +777,7 @@ fn footer_parser_counts_stacked_agy_agent_tray_rows_and_respects_14_row_tail() {
         SessionTelemetry {
             context_used_percent: Some(58),
             active_subagents: Some(3),
+            ..SessionTelemetry::default()
         }
     );
 
@@ -771,6 +790,7 @@ fn footer_parser_counts_stacked_agy_agent_tray_rows_and_respects_14_row_tail() {
         SessionTelemetry {
             context_used_percent: Some(22),
             active_subagents: Some(4),
+            ..SessionTelemetry::default()
         }
     );
 
@@ -807,10 +827,11 @@ fn runtime_fallback_context_percent_defers_to_osc_and_footer_and_clears_on_idle_
         runtime
             .controller()
             .session(session_id)
-            .map(|session| session.telemetry),
+            .map(|session| session.telemetry.clone()),
         Some(SessionTelemetry {
             context_used_percent: Some(36),
             active_subagents: None,
+            ..SessionTelemetry::default()
         })
     );
 
@@ -862,7 +883,7 @@ fn runtime_fallback_context_percent_defers_to_osc_and_footer_and_clears_on_idle_
         runtime
             .controller()
             .session(session_id)
-            .map(|session| session.telemetry),
+            .map(|session| session.telemetry.clone()),
         Some(SessionTelemetry::default())
     );
     assert!(!runtime.set_session_fallback_context_percent(session_id, Some(40), 2_700)?);
@@ -870,8 +891,115 @@ fn runtime_fallback_context_percent_defers_to_osc_and_footer_and_clears_on_idle_
         runtime
             .controller()
             .session(session_id)
-            .map(|session| session.telemetry),
+            .map(|session| session.telemetry.clone()),
         Some(SessionTelemetry::default())
     );
     Ok(())
+}
+
+#[test]
+fn footer_parser_rejects_ctx_percent_in_logs_diffs_and_code_while_preserving_statuslines() {
+    let non_statusline_pollution = [
+        "+ ctx 50% in status bar",
+        "- ctx: 42% removed",
+        "+ opus 4.6 │ ctx 50% │ main",
+        "- agy · ctx 50% · main",
+        "Error: ctx 50% exceeded",
+        "WARN context: 42% reached threshold",
+        "ctx 50% in terminal stdout",
+        "context: 42% in build log",
+        r#"assert_eq!(parse("ctx 50%"), Some(50));"#,
+        "// BUG-5a: logs mentioning ctx 50% hijack ctx%",
+        "/* context: 42% comment */",
+        "@@ -10,4 +10,5 @@ ctx 50%",
+        "+ ctx 50%",
+        "let label = \"ctx 50%\";",
+    ];
+    for line in non_statusline_pollution {
+        assert_eq!(
+            parse_footer_telemetry(&[line.to_string()]),
+            SessionTelemetry::default(),
+            "expected non-statusline line to NOT hijack context_used_percent: {line:?}"
+        );
+    }
+
+    let genuine_statuslines: [(&str, Option<u8>); 7] = [
+        ("opus 4.6 │ ctx 27% │ main", Some(27)),
+        ("agy · ctx 31% · main", Some(31)),
+        ("model | ctx 42% | 5h 18%", Some(42)),
+        ("codex • ctx: 55% • 7d 20%", Some(55)),
+        ("tokens | ctx 64% | subagents 2", Some(64)),
+        ("ctx 0%", Some(0)),
+        ("Context: 33%", Some(33)),
+    ];
+    for (line, expected) in genuine_statuslines {
+        assert_eq!(
+            parse_footer_telemetry(&[line.to_string()]).context_used_percent,
+            expected,
+            "expected genuine statusline row to parse: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn merge_session_telemetry_preserves_rich_fields_per_field_and_formats_usd() {
+    let structured_store = SessionTelemetry {
+        context_used_percent: Some(36),
+        active_subagents: None,
+        model_label: Some("Gemini 2.5 Pro".into()),
+        effort_label: Some("high".into()),
+        context_tokens: Some(82_297),
+        context_window: Some(1_000_000),
+        session_cost_microdollars: Some(420_000),
+        quota_pool_label: Some("5h pool".into()),
+    };
+    let footer_update = SessionTelemetry {
+        context_used_percent: Some(51),
+        active_subagents: Some(2),
+        ..SessionTelemetry::default()
+    };
+
+    let merged = merge_session_telemetry(footer_update, structured_store.clone());
+    assert_eq!(merged.context_used_percent, Some(51));
+    assert_eq!(merged.active_subagents, Some(2));
+    assert_eq!(merged.model_label.as_deref(), Some("Gemini 2.5 Pro"));
+    assert_eq!(merged.effort_label.as_deref(), Some("high"));
+    assert_eq!(merged.context_tokens, Some(82_297));
+    assert_eq!(merged.context_window, Some(1_000_000));
+    assert_eq!(merged.session_cost_microdollars, Some(420_000));
+    assert_eq!(merged.quota_pool_label.as_deref(), Some("5h pool"));
+    assert_eq!(merged.format_usd().as_deref(), Some("$0.42"));
+    assert!(!merged.is_empty());
+
+    let primary_rich = SessionTelemetry {
+        model_label: Some("Opus 4.6".into()),
+        session_cost_microdollars: Some(1_235_000),
+        ..SessionTelemetry::default()
+    };
+    let override_merged = merge_session_telemetry(primary_rich, structured_store);
+    assert_eq!(override_merged.context_used_percent, Some(36));
+    assert_eq!(override_merged.model_label.as_deref(), Some("Opus 4.6"));
+    assert_eq!(override_merged.effort_label.as_deref(), Some("high"));
+    assert_eq!(override_merged.format_usd().as_deref(), Some("$1.24"));
+
+    assert_eq!(SessionTelemetry::default().format_usd(), None);
+    assert!(SessionTelemetry::default().is_empty());
+    assert_eq!(
+        SessionTelemetry {
+            session_cost_microdollars: Some(0),
+            ..SessionTelemetry::default()
+        }
+        .format_usd()
+        .as_deref(),
+        Some("$0.00")
+    );
+    assert_eq!(
+        SessionTelemetry {
+            session_cost_microdollars: Some(12_050_000),
+            ..SessionTelemetry::default()
+        }
+        .format_usd()
+        .as_deref(),
+        Some("$12.05")
+    );
 }

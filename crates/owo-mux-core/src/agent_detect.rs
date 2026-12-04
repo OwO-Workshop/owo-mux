@@ -12,8 +12,10 @@ pub const INTERACTIVE_SHELL_COMMANDS: [&str; 4] = ["zsh", "bash", "fish", "sh"];
 pub enum DetectedAgentKind {
     /// Anthropic Claude Code CLI session.
     ClaudeCode,
-    /// Google Gemini CLI or Antigravity (`agy`) session.
+    /// Google Antigravity (`agy`) CLI session.
     GeminiAntigravity,
+    /// Standalone Google Gemini CLI (`gemini`) session.
+    GeminiCli,
     /// OpenAI Codex CLI session.
     Codex,
     /// Open-source CLI coding agent session (`opencode`, `goose`, `aider`).
@@ -24,10 +26,11 @@ pub enum DetectedAgentKind {
 }
 
 impl DetectedAgentKind {
-    /// Ordered roster of all 5 Pack 2 `"Agent (Auto)"` icons.
-    pub const ALL: [Self; 5] = [
+    /// Ordered roster of all 6 Pack 2 `"Agent (Auto)"` icons.
+    pub const ALL: [Self; 6] = [
         Self::ClaudeCode,
         Self::GeminiAntigravity,
+        Self::GeminiCli,
         Self::Codex,
         Self::OpenCli,
         Self::Shell,
@@ -38,9 +41,10 @@ impl DetectedAgentKind {
         match self {
             Self::ClaudeCode => 0,
             Self::GeminiAntigravity => 1,
-            Self::Codex => 2,
-            Self::OpenCli => 3,
-            Self::Shell => 4,
+            Self::GeminiCli => 2,
+            Self::Codex => 3,
+            Self::OpenCli => 4,
+            Self::Shell => 5,
         }
     }
 
@@ -55,6 +59,7 @@ impl DetectedAgentKind {
         match self {
             Self::ClaudeCode => "claude_code",
             Self::GeminiAntigravity => "gemini_antigravity",
+            Self::GeminiCli => "gemini_cli",
             Self::Codex => "codex",
             Self::OpenCli => "open_cli",
             Self::Shell => "shell",
@@ -65,7 +70,8 @@ impl DetectedAgentKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::ClaudeCode => "Claude",
-            Self::GeminiAntigravity => "Gemini",
+            Self::GeminiAntigravity => "Antigravity",
+            Self::GeminiCli => "Gemini CLI",
             Self::Codex => "Codex",
             Self::OpenCli => "Open CLI",
             Self::Shell => "Shell",
@@ -79,9 +85,10 @@ impl DetectedAgentKind {
     pub fn parse(raw: &str) -> Result<Self, BuddyError> {
         match raw {
             "claude_code" | "claude" => return Ok(Self::ClaudeCode),
-            "gemini_antigravity" | "gemini" | "antigravity" | "agy" => {
+            "gemini_antigravity" | "antigravity" | "agy" => {
                 return Ok(Self::GeminiAntigravity);
             }
+            "gemini_cli" | "gemini" => return Ok(Self::GeminiCli),
             "codex" | "openai" => return Ok(Self::Codex),
             "open_cli" | "opencode" | "goose" | "aider" => return Ok(Self::OpenCli),
             "shell" | "terminal" => return Ok(Self::Shell),
@@ -90,7 +97,8 @@ impl DetectedAgentKind {
         let normalized = normalize_identifier(raw);
         match normalized.as_str() {
             "claudecode" | "claude" => Ok(Self::ClaudeCode),
-            "geminiantigravity" | "gemini" | "antigravity" | "agy" => Ok(Self::GeminiAntigravity),
+            "geminiantigravity" | "antigravity" | "agy" => Ok(Self::GeminiAntigravity),
+            "geminicli" | "gemini" => Ok(Self::GeminiCli),
             "codex" | "openai" => Ok(Self::Codex),
             "opencli" | "openagent" | "opencode" | "goose" | "aider" => Ok(Self::OpenCli),
             "shell" | "terminal" | "terminalbuddy" => Ok(Self::Shell),
@@ -136,13 +144,15 @@ pub fn classify_foreground_command(command: &str) -> CommandClassification {
     {
         return CommandClassification::Agent(DetectedAgentKind::ClaudeCode);
     }
-    if matches!(
-        normalized.as_str(),
-        "agy" | "agy-cli" | "gemini" | "gemini-cli" | "antigravity"
-    ) || normalized.starts_with("gemini-cli-")
+    if matches!(normalized.as_str(), "agy" | "agy-cli" | "antigravity")
         || normalized.starts_with("antigravity-")
     {
         return CommandClassification::Agent(DetectedAgentKind::GeminiAntigravity);
+    }
+    if matches!(normalized.as_str(), "gemini" | "gemini-cli")
+        || normalized.starts_with("gemini-cli-")
+    {
+        return CommandClassification::Agent(DetectedAgentKind::GeminiCli);
     }
     if normalized == "codex" || normalized.starts_with("codex-") {
         return CommandClassification::Agent(DetectedAgentKind::Codex);
@@ -162,9 +172,9 @@ const TITLE_TOKEN_RULES: &[(&str, bool, DetectedAgentKind)] = &[
     ("claude-code", true, DetectedAgentKind::ClaudeCode),
     ("claude", true, DetectedAgentKind::ClaudeCode),
     ("antigravity", true, DetectedAgentKind::GeminiAntigravity),
-    ("gemini-cli", true, DetectedAgentKind::GeminiAntigravity),
-    ("gemini", true, DetectedAgentKind::GeminiAntigravity),
     ("agy", true, DetectedAgentKind::GeminiAntigravity),
+    ("gemini-cli", true, DetectedAgentKind::GeminiCli),
+    ("gemini", true, DetectedAgentKind::GeminiCli),
     ("codex-cli", true, DetectedAgentKind::Codex),
     ("codex", true, DetectedAgentKind::Codex),
     ("opencode", true, DetectedAgentKind::OpenCli),
@@ -185,9 +195,10 @@ const FOOTER_TOKEN_RULES: &[(&str, bool, DetectedAgentKind)] = &[
     ("claude-3", false, DetectedAgentKind::ClaudeCode),
     ("claude-4", false, DetectedAgentKind::ClaudeCode),
     ("antigravity", true, DetectedAgentKind::GeminiAntigravity),
-    ("gemini", true, DetectedAgentKind::GeminiAntigravity),
     ("agy", true, DetectedAgentKind::GeminiAntigravity),
-    ("gemini-", false, DetectedAgentKind::GeminiAntigravity),
+    ("gemini-cli", true, DetectedAgentKind::GeminiCli),
+    ("gemini", true, DetectedAgentKind::GeminiCli),
+    ("gemini-", false, DetectedAgentKind::GeminiCli),
     ("codex", true, DetectedAgentKind::Codex),
     ("openai", true, DetectedAgentKind::Codex),
     ("o4-mini", true, DetectedAgentKind::Codex),
