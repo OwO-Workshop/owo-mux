@@ -72,19 +72,75 @@ pub fn collect_metrics_for_host_with_override(
 ) -> Result<SystemMetricsSnapshot, CoreError> {
     let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
     match target {
+        MetricsHostTarget::Local { host_id } => collect_local_metrics_with_options(
+            host_id.clone(),
+            previous_cpu_ticks,
+            explicit_usage_override,
+            true,
+        ),
+        MetricsHostTarget::RemoteSsh {
+            host_id,
+            ssh_alias,
+            remote_config,
+        } => collect_remote_metrics_with_options(
+            host_id.clone(),
+            ssh_alias,
+            remote_config.as_deref(),
+            previous_cpu_ticks,
+            true,
+        ),
+    }
+}
+
+/// Collects live CPU/RAM/Disk `SystemMetricsSnapshot` plus optional agent usage and `agy` session context
+/// for the Bottom Status Bar on Apple Silicon E-cores (`ThreadQosClass::Utility`).
+///
+/// Reuses `previous_cpu_ticks` for zero-sleep CPU deltas. When `collect_usage` is `false`, skips reading
+/// `usage.txt` and never spawns `agy usage --json`.
+pub fn collect_status_bar_metrics_for_host(
+    target: &MetricsHostTarget,
+    previous_cpu_ticks: Option<&CpuTicksSample>,
+    collect_usage: bool,
+    active_agy_cwd: Option<&str>,
+    explicit_usage_override: Option<&str>,
+) -> Result<(SystemMetricsSnapshot, Option<AgySessionContext>), CoreError> {
+    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+    match target {
         MetricsHostTarget::Local { host_id } => {
-            collect_local_metrics(host_id.clone(), previous_cpu_ticks, explicit_usage_override)
+            let snapshot = collect_local_metrics_with_options(
+                host_id.clone(),
+                previous_cpu_ticks,
+                explicit_usage_override,
+                collect_usage,
+            )?;
+            let agy_context = read_local_agy_session_context(active_agy_cwd);
+            Ok((snapshot, agy_context))
         }
         MetricsHostTarget::RemoteSsh {
             host_id,
             ssh_alias,
             remote_config,
-        } => collect_remote_metrics(
-            host_id.clone(),
-            ssh_alias,
-            remote_config.as_deref(),
-            previous_cpu_ticks,
-        ),
+        } => {
+            let snapshot = collect_remote_metrics_with_options(
+                host_id.clone(),
+                ssh_alias,
+                remote_config.as_deref(),
+                previous_cpu_ticks,
+                collect_usage,
+            )?;
+            let agy_context = if active_agy_cwd.is_some() {
+                collect_usage_and_agy_context_for_host_with_override(
+                    target,
+                    active_agy_cwd,
+                    explicit_usage_override,
+                )
+                .ok()
+                .and_then(|(_, _, ctx)| ctx)
+            } else {
+                None
+            };
+            Ok((snapshot, agy_context))
+        }
     }
 }
 
@@ -462,10 +518,11 @@ fn run_local_command(program: &str, args: &[&str]) -> Option<String> {
 }
 
 /// Collects live metrics from the local machine using native Mach CPU ticks + OS tools.
-fn collect_local_metrics(
+fn collect_local_metrics_with_options(
     host_id: HostId,
     previous_cpu_ticks: Option<&CpuTicksSample>,
     explicit_usage_override: Option<&str>,
+    collect_usage: bool,
 ) -> Result<SystemMetricsSnapshot, CoreError> {
     let collected_at_epoch_secs = current_epoch_secs();
     let ticks_first = read_local_cpu_ticks();
@@ -495,11 +552,15 @@ fn collect_local_metrics(
     let df_raw = run_local_command("df", &["-Pk"]).unwrap_or_default();
     let storage = parse_df_storage(&df_raw);
 
-    let file_usage = read_local_usage_cache(explicit_usage_override);
-    let agent_usage = if explicit_usage_override.is_some() {
-        file_usage
+    let agent_usage = if collect_usage {
+        let file_usage = read_local_usage_cache(explicit_usage_override);
+        if explicit_usage_override.is_some() {
+            file_usage
+        } else {
+            resolve_local_usage_with_agy_fallback(&host_id, file_usage, collected_at_epoch_secs)
+        }
     } else {
-        resolve_local_usage_with_agy_fallback(&host_id, file_usage, collected_at_epoch_secs)
+        UsageCacheState::Missing
     };
 
     Ok(SystemMetricsSnapshot {
@@ -544,14 +605,19 @@ fn collect_local_memory() -> owo_mux_core::MemoryMetrics {
 }
 
 /// Collects live metrics from a remote Host over its warm batch-mode OpenSSH connection (`RULE-027`).
-fn collect_remote_metrics(
+fn collect_remote_metrics_with_options(
     host_id: HostId,
     ssh_alias: &str,
     remote_config: Option<&RemoteHostConfig>,
     previous_cpu_ticks: Option<&CpuTicksSample>,
+    collect_usage: bool,
 ) -> Result<SystemMetricsSnapshot, CoreError> {
     let local_now = current_epoch_secs();
-    let probe_guard = AgyUsageProbeGuard::begin(host_id.clone(), local_now);
+    let probe_guard = if collect_usage {
+        AgyUsageProbeGuard::begin(host_id.clone(), local_now)
+    } else {
+        None
+    };
     let script = build_remote_metrics_collection_script_with_agy(
         previous_cpu_ticks.is_none(),
         probe_guard.is_some(),
@@ -563,16 +629,20 @@ fn collect_remote_metrics(
         previous_cpu_ticks,
         local_now,
     )?;
-    let resolved_usage = resolve_remote_usage_with_agy_cache(
-        &host_id,
-        probe.snapshot.agent_usage,
-        probe.snapshot.collected_at_epoch_secs,
-        probe.agy_usage_attempted,
-        probe.agy_usage,
-        probe_guard,
-        current_epoch_secs(),
-    );
-    probe.snapshot.agent_usage = resolved_usage;
+    if collect_usage {
+        let resolved_usage = resolve_remote_usage_with_agy_cache(
+            &host_id,
+            probe.snapshot.agent_usage,
+            probe.snapshot.collected_at_epoch_secs,
+            probe.agy_usage_attempted,
+            probe.agy_usage,
+            probe_guard,
+            current_epoch_secs(),
+        );
+        probe.snapshot.agent_usage = resolved_usage;
+    } else {
+        probe.snapshot.agent_usage = UsageCacheState::Missing;
+    }
     Ok(probe.snapshot)
 }
 
@@ -677,8 +747,8 @@ mod tests {
 
     use super::{
         AgyUsageProbeGuard, MetricsHostTarget, collect_metrics_for_host,
-        collect_usage_and_agy_context_for_host, collect_usage_cache_for_host,
-        resolve_agy_binary_from, resolve_remote_usage_with_agy_cache,
+        collect_status_bar_metrics_for_host, collect_usage_and_agy_context_for_host,
+        collect_usage_cache_for_host, resolve_agy_binary_from, resolve_remote_usage_with_agy_cache,
     };
 
     #[test]
@@ -821,6 +891,20 @@ mod tests {
             second.cpu.per_core_percent.len(),
             first.cpu.per_core_percent.len()
         );
+
+        let (status_snap, agy_ctx) = collect_status_bar_metrics_for_host(
+            &target,
+            second.raw_cpu_ticks.as_ref(),
+            false,
+            None,
+            None,
+        )?;
+        assert_eq!(status_snap.host_id, HostId::new("local"));
+        assert_eq!(status_snap.agent_usage, UsageCacheState::Missing);
+        assert!(status_snap.memory.ram_total_bytes > 0);
+        assert!(!status_snap.storage.is_empty());
+        assert!(status_snap.raw_cpu_ticks.is_some());
+        assert!(agy_ctx.is_none());
         Ok(())
     }
 }

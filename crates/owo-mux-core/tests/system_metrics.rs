@@ -526,11 +526,11 @@ fn mcp_settings_keep_alive_and_navigate_system_monitor_round_trip() -> TestResul
 #[test]
 fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() -> TestResult {
     use owo_mux_core::{
-        STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SessionTelemetry, StatusBarInput,
-        StatusBarSegmentKind, StatusBarSettings, StatusBarTone, build_remote_usage_cache_script,
-        classify_status_bar_context_tone, classify_status_bar_pace_tone,
-        classify_status_bar_plan_tone, format_status_bar_pace, normalize_plan_percent,
-        parse_collected_usage_output, project_status_bar,
+        CpuMetrics, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SessionTelemetry, StatusBarInput,
+        StatusBarSegmentKind, StatusBarSettings, StatusBarTone, SystemMetricsSnapshot,
+        build_remote_usage_cache_script, classify_status_bar_context_tone,
+        classify_status_bar_pace_tone, classify_status_bar_plan_tone, format_status_bar_pace,
+        normalize_plan_percent, parse_collected_usage_output, project_status_bar,
     };
 
     assert_eq!(STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, 10_000);
@@ -583,6 +583,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         now_epoch_secs: 1_000,
         keep_alive_enabled: false,
         active_host_label: None,
+        system_metrics: None,
     })
     .ok_or("expected sanitized usage view")?;
     assert_eq!(sanitized_view.plain_text(), "5h 50% · 7d 0% · pace ±0%");
@@ -609,6 +610,35 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         seven_day_reset: "6d8h".into(),
         pace_percent: 4,
     });
+    let populated_snapshot = SystemMetricsSnapshot {
+        host_id: HostId::new("devbox"),
+        collected_at_epoch_secs: 1_300,
+        cpu: CpuMetrics {
+            global_percent: 34.2,
+            per_core_percent: vec![34.2],
+        },
+        memory: MemoryMetrics {
+            ram_used_bytes: 14,
+            ram_total_bytes: 32,
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
+        },
+        top_processes: Vec::new(),
+        storage: vec![
+            StorageVolume {
+                mount_point: "/Volumes/Extra".into(),
+                used_bytes: 90,
+                total_bytes: 100,
+            },
+            StorageVolume {
+                mount_point: "/".into(),
+                used_bytes: 128,
+                total_bytes: 256,
+            },
+        ],
+        agent_usage: fresh_usage.clone(),
+        raw_cpu_ticks: None,
+    };
     let full_view = project_status_bar(&StatusBarInput {
         settings: StatusBarSettings::default(),
         telemetry: SessionTelemetry {
@@ -619,12 +649,14 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         now_epoch_secs: 1_300,
         keep_alive_enabled: true,
         active_host_label: Some("Dev Box"),
+        system_metrics: Some(&populated_snapshot),
     })
     .ok_or("expected visible status bar view")?;
     assert_eq!(
         full_view.plain_text(),
-        "ctx 27% · 🤖 2 · 5h 32% (3h) · 7d 5% (6d) · pace +4% · ☕ On"
+        "ctx 27% · 🤖 2 · 5h 32% (3h) · 7d 5% (6d) · pace +4% · CPU 34% · RAM 44% · Disk 50%"
     );
+    assert!(!full_view.plain_text().contains('\u{2615}'));
     assert_eq!(full_view.segments.len(), 5);
     assert_eq!(full_view.segments[0].kind, StatusBarSegmentKind::ContextWindow);
     assert_eq!(full_view.segments[0].tone, StatusBarTone::Green);
@@ -639,13 +671,105 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
     let pill = full_view
         .system_pill
         .as_ref()
-        .ok_or("expected Keep Alive pill")?;
-    assert_eq!(pill.label, "☕ On");
+        .ok_or("expected clickable system stats")?;
+    assert_eq!(pill.label, "CPU 34% · RAM 44% · Disk 50%");
     assert_eq!(pill.tone, StatusBarTone::Green);
+    assert_eq!(pill.metrics.len(), 3);
+    assert_eq!(pill.metrics[0].kind, StatusBarSegmentKind::SystemCpu);
+    assert_eq!(pill.metrics[0].prefix, "CPU");
+    assert_eq!(pill.metrics[0].value, "34%");
+    assert_eq!(pill.metrics[0].tone, StatusBarTone::Green);
+    assert_eq!(pill.metrics[1].kind, StatusBarSegmentKind::SystemRam);
+    assert_eq!(pill.metrics[1].prefix, "RAM");
+    assert_eq!(pill.metrics[1].value, "44%");
+    assert_eq!(pill.metrics[1].tone, StatusBarTone::Green);
+    assert_eq!(pill.metrics[2].kind, StatusBarSegmentKind::SystemDisk);
+    assert_eq!(pill.metrics[2].prefix, "Disk");
+    assert_eq!(pill.metrics[2].value, "50%");
+    assert_eq!(pill.metrics[2].tone, StatusBarTone::Green);
     assert_eq!(
         pill.tooltip,
-        "System Monitor (⌘S) · Keep Alive On · Dev Box"
+        "System Monitor (⌘S) · Dev Box · Keep Alive On"
     );
+
+    let threshold_snapshot = SystemMetricsSnapshot {
+        host_id: HostId::new("devbox"),
+        collected_at_epoch_secs: 1_300,
+        cpu: CpuMetrics {
+            global_percent: 59.6,
+            per_core_percent: vec![59.6],
+        },
+        memory: MemoryMetrics {
+            ram_used_bytes: 85,
+            ram_total_bytes: 100,
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
+        },
+        top_processes: Vec::new(),
+        storage: vec![StorageVolume {
+            mount_point: "/Volumes/Data".into(),
+            used_bytes: 59,
+            total_bytes: 100,
+        }],
+        agent_usage: UsageCacheState::Missing,
+        raw_cpu_ticks: None,
+    };
+    let threshold_view = project_status_bar(&StatusBarInput {
+        settings: StatusBarSettings::default(),
+        telemetry: SessionTelemetry::default(),
+        usage: &UsageCacheState::Missing,
+        now_epoch_secs: 1_300,
+        keep_alive_enabled: false,
+        active_host_label: Some("Build Box"),
+        system_metrics: Some(&threshold_snapshot),
+    })
+    .ok_or("expected threshold status bar view")?;
+    let threshold_pill = threshold_view
+        .system_pill
+        .as_ref()
+        .ok_or("expected threshold system stats")?;
+    assert_eq!(threshold_pill.label, "CPU 60% · RAM 85% · Disk 59%");
+    assert_eq!(threshold_pill.metrics[0].tone, StatusBarTone::Yellow);
+    assert_eq!(threshold_pill.metrics[1].tone, StatusBarTone::Red);
+    assert_eq!(threshold_pill.metrics[2].tone, StatusBarTone::Green);
+    assert_eq!(threshold_pill.tone, StatusBarTone::Red);
+    assert_eq!(threshold_pill.tooltip, "System Monitor (⌘S) · Build Box · Keep Alive Off");
+
+    let partial_snapshot = SystemMetricsSnapshot {
+        host_id: HostId::new("partial"),
+        collected_at_epoch_secs: 1_300,
+        cpu: CpuMetrics {
+            global_percent: f32::NAN,
+            per_core_percent: Vec::new(),
+        },
+        memory: MemoryMetrics {
+            ram_used_bytes: 0,
+            ram_total_bytes: 0,
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
+        },
+        top_processes: Vec::new(),
+        storage: Vec::new(),
+        agent_usage: UsageCacheState::Missing,
+        raw_cpu_ticks: None,
+    };
+    let partial_view = project_status_bar(&StatusBarInput {
+        settings: StatusBarSettings::default(),
+        telemetry: SessionTelemetry::default(),
+        usage: &UsageCacheState::Missing,
+        now_epoch_secs: 1_300,
+        keep_alive_enabled: true,
+        active_host_label: Some("   "),
+        system_metrics: Some(&partial_snapshot),
+    })
+    .ok_or("expected partial status bar view")?;
+    let partial_pill = partial_view
+        .system_pill
+        .as_ref()
+        .ok_or("expected partial system stats")?;
+    assert_eq!(partial_pill.label, "CPU -- · RAM -- · Disk --");
+    assert_eq!(partial_pill.tone, StatusBarTone::Dim);
+    assert_eq!(partial_pill.tooltip, "System Monitor (⌘S) · Keep Alive On");
 
     let stale_view = project_status_bar(&StatusBarInput {
         settings: StatusBarSettings::default(),
@@ -657,6 +781,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         now_epoch_secs: 1_301,
         keep_alive_enabled: false,
         active_host_label: None,
+        system_metrics: None,
     })
     .ok_or("expected stale status bar view")?;
     assert_eq!(stale_view.segments[0].tone, StatusBarTone::Red);
@@ -676,9 +801,15 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
     let stale_pill = stale_view
         .system_pill
         .as_ref()
-        .ok_or("expected Keep Alive Off pill")?;
-    assert_eq!(stale_pill.label, "☕ Off");
+        .ok_or("expected fallback system stats")?;
+    assert_eq!(stale_pill.label, "CPU -- · RAM -- · Disk --");
     assert_eq!(stale_pill.tone, StatusBarTone::Dim);
+    assert!(
+        stale_pill
+            .metrics
+            .iter()
+            .all(|metric| metric.value == "--" && metric.tone == StatusBarTone::Dim)
+    );
     assert_eq!(stale_pill.tooltip, "System Monitor (⌘S) · Keep Alive Off");
 
     let missing_view = project_status_bar(&StatusBarInput {
@@ -688,12 +819,14 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         now_epoch_secs: 1_500,
         keep_alive_enabled: true,
         active_host_label: None,
+        system_metrics: None,
     })
     .ok_or("expected missing-usage status bar view")?;
     assert_eq!(
         missing_view.plain_text(),
-        "ctx -- · plan n/a · ☕ On"
+        "ctx -- · plan n/a · CPU -- · RAM -- · Disk --"
     );
+    assert!(!missing_view.plain_text().contains('\u{2615}'));
     assert_eq!(missing_view.segments[0].tone, StatusBarTone::Dim);
     assert_eq!(
         missing_view.segments[1].kind,
@@ -714,6 +847,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         now_epoch_secs: 1_050,
         keep_alive_enabled: true,
         active_host_label: None,
+        system_metrics: Some(&populated_snapshot),
     });
     assert!(hidden.is_none());
 
@@ -749,6 +883,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         now_epoch_secs: 2000,
         keep_alive_enabled: false,
         active_host_label: None,
+        system_metrics: None,
     })
     .ok_or("expected plan-only status bar view")?;
     assert_eq!(
@@ -775,6 +910,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         now_epoch_secs: 2_000,
         keep_alive_enabled: false,
         active_host_label: None,
+        system_metrics: None,
     })
     .ok_or("expected short-unit status bar view")?;
     assert_eq!(
@@ -1244,13 +1380,14 @@ fn projects_status_bar_with_agy_context_tokens_and_model_label_while_preserving_
             now_epoch_secs: 1_010,
             keep_alive_enabled: true,
             active_host_label: Some("Local"),
+            system_metrics: None,
         },
         Some(&agy_ctx),
     )
     .ok_or("expected status bar view with agy context")?;
     assert_eq!(
         with_agy.plain_text(),
-        "Gemini 4 Neon·high · ctx 8% 82k · 5h 32% (3h) · 7d 49% (6d) · pace -42% · ☕ On"
+        "Gemini 4 Neon·high · ctx 8% 82k · 5h 32% (3h) · 7d 49% (6d) · pace -42% · CPU -- · RAM -- · Disk --"
     );
     assert_eq!(with_agy.segments[0].kind, StatusBarSegmentKind::Model);
     assert_eq!(with_agy.segments[0].tone, StatusBarTone::Neutral);
@@ -1268,13 +1405,14 @@ fn projects_status_bar_with_agy_context_tokens_and_model_label_while_preserving_
             now_epoch_secs: 1_010,
             keep_alive_enabled: false,
             active_host_label: None,
+            system_metrics: None,
         },
         Some(&agy_ctx),
     )
     .ok_or("expected fallback view")?;
     assert_eq!(
         fallback_when_telemetry_none.plain_text(),
-        "Gemini 4 Neon·high · ctx 8% 82k · 5h 32% (3h) · 7d 49% (6d) · pace -42% · ☕ Off"
+        "Gemini 4 Neon·high · ctx 8% 82k · 5h 32% (3h) · 7d 49% (6d) · pace -42% · CPU -- · RAM -- · Disk --"
     );
 
     let mismatched_footer_wins = project_status_bar_with_context(
@@ -1288,6 +1426,7 @@ fn projects_status_bar_with_agy_context_tokens_and_model_label_while_preserving_
             now_epoch_secs: 1_010,
             keep_alive_enabled: true,
             active_host_label: None,
+            system_metrics: None,
         },
         Some(&agy_ctx),
     )

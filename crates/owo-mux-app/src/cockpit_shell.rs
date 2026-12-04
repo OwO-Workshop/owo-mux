@@ -138,7 +138,7 @@ use crate::sidebar_rename::{InlineSidebarRename, InlineSidebarRenameOutcome, Sid
 #[cfg(any(test, feature = "sim-harness"))]
 use crate::sim_fixture::{BuiltSimRuntime, SimFixture, SimTempArtifactDir};
 use crate::system_metrics::{
-    MetricsHostTarget, collect_metrics_for_host_with_override,
+    MetricsHostTarget, collect_metrics_for_host_with_override, collect_status_bar_metrics_for_host,
     collect_usage_and_agy_context_for_host_with_override, current_epoch_secs,
     local_usage_cache_file_present,
 };
@@ -829,6 +829,8 @@ pub struct CockpitShell {
     system_monitor_generation: u64,
     /// Per-Host cached agent usage TSV state powering the Bottom Status Bar without blocking the UI thread.
     status_bar_usage_by_host: BTreeMap<HostId, CachedHostUsage>,
+    /// Per-Host latest `SystemMetricsSnapshot` powering Bottom Status Bar CPU/RAM/Disk stats and instant `⌘S` System Monitor opens.
+    last_system_metrics_by_host: BTreeMap<HostId, owo_mux_core::SystemMetricsSnapshot>,
     /// Per-Session cached direct `agy` transcript context (`ctx%`, tokens, model label) powering fallback telemetry.
     status_bar_agy_context_by_session: HashMap<SessionId, AgySessionContext>,
     /// Background 10 s Utility-QoS usage refresh task active strictly while visible, window active, and plan segments enabled (0 Hz otherwise).
@@ -1500,6 +1502,7 @@ impl CockpitShell {
             system_monitor_poll_task: None,
             system_monitor_generation: 0,
             status_bar_usage_by_host: BTreeMap::new(),
+            last_system_metrics_by_host: BTreeMap::new(),
             status_bar_agy_context_by_session: HashMap::new(),
             status_bar_usage_poll_task: None,
             status_bar_usage_poll_host_id: None,
@@ -1860,6 +1863,7 @@ impl CockpitShell {
             system_monitor_poll_task: None,
             system_monitor_generation: 0,
             status_bar_usage_by_host,
+            last_system_metrics_by_host: sim_system_metrics.clone(),
             status_bar_agy_context_by_session: HashMap::new(),
             status_bar_usage_poll_task: None,
             status_bar_usage_poll_host_id: None,
@@ -6760,24 +6764,71 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Returns `true` strictly when the Bottom Status Bar should run its 10 s background usage/context refresher (0 Hz otherwise).
-    fn status_bar_needs_usage_polling(&self) -> bool {
-        if !self.window_is_active || !self.app_settings.status_bar.visible {
-            return false;
-        }
-        if self.active_agy_context_session().is_some() {
-            return true;
-        }
+    /// Returns `true` when the Bottom Status Bar should refresh CPU/RAM/Disk stats for the active Host (0 Hz when hidden or inactive).
+    fn status_bar_needs_system_metrics_polling(&self) -> bool {
+        self.window_is_active
+            && self.app_settings.status_bar.visible
+            && self.app_settings.status_bar.show_system_summary
+    }
+
+    /// Returns `true` when the Bottom Status Bar should refresh plan usage cache rows for `target_host_id`.
+    fn status_bar_needs_plan_usage_polling(&self, target_host_id: &HostId) -> bool {
         if !self.bridges_config.usage_pill_enabled
             || !self.app_settings.status_bar.needs_usage_cache()
         {
             return false;
         }
-        let target_host_id = self.active_status_bar_host_id();
-        if target_host_id == *self.runtime.local_host_id() {
+        if target_host_id == self.runtime.local_host_id() {
             return local_usage_cache_file_present(self.bridges_config.usage_tsv_path.as_deref());
         }
         true
+    }
+
+    /// Returns `true` while the `⌘S` System Monitor modal is actively polling `host_id` at 1 Hz.
+    fn is_system_monitor_polling_host(&self, host_id: &HostId) -> bool {
+        self.system_monitor_poll_task.is_some()
+            && self
+                .system_monitor
+                .as_ref()
+                .is_some_and(|monitor| monitor.selected_host_id() == host_id)
+    }
+
+    /// Returns `true` when `next` changes the rounded CPU %, RAM %, or primary Disk % rendered in the Bottom Status Bar.
+    fn status_bar_system_metrics_changed(
+        previous: Option<&owo_mux_core::SystemMetricsSnapshot>,
+        next: &owo_mux_core::SystemMetricsSnapshot,
+    ) -> bool {
+        let summary = |snap: &owo_mux_core::SystemMetricsSnapshot| {
+            let cpu = snap
+                .cpu
+                .global_percent
+                .is_finite()
+                .then(|| owo_mux_core::normalize_plan_percent(snap.cpu.global_percent));
+            let ram = (snap.memory.ram_total_bytes > 0)
+                .then(|| owo_mux_core::normalize_plan_percent(snap.memory.ram_percent()));
+            let disk = snap
+                .storage
+                .iter()
+                .find(|vol| vol.mount_point == "/" && vol.total_bytes > 0)
+                .or_else(|| snap.storage.iter().find(|vol| vol.total_bytes > 0))
+                .map(|vol| owo_mux_core::normalize_plan_percent(vol.used_percent()));
+            (cpu, ram, disk)
+        };
+        previous.map(summary) != Some(summary(next))
+    }
+
+    /// Returns `true` strictly when the Bottom Status Bar should run its 10 s background usage/system-stats refresher (0 Hz otherwise).
+    fn status_bar_needs_usage_polling(&self) -> bool {
+        if !self.window_is_active || !self.app_settings.status_bar.visible {
+            return false;
+        }
+        if self.app_settings.status_bar.show_system_summary
+            || self.active_agy_context_session().is_some()
+        {
+            return true;
+        }
+        let target_host_id = self.active_status_bar_host_id();
+        self.status_bar_needs_plan_usage_polling(&target_host_id)
     }
 
     /// Returns the Host ID of the currently active Session, falling back to the local Host when no Session is active.
@@ -6826,8 +6877,11 @@ impl CockpitShell {
             return;
         }
         let target_host_id = self.active_status_bar_host_id();
+        let needs_initial_metrics = self.app_settings.status_bar.show_system_summary
+            && !self.last_system_metrics_by_host.contains_key(&target_host_id);
         if self.status_bar_usage_poll_task.is_some()
             && self.status_bar_usage_poll_host_id.as_ref() == Some(&target_host_id)
+            && !needs_initial_metrics
         {
             return;
         }
@@ -6846,10 +6900,13 @@ impl CockpitShell {
 
         let interval = Duration::from_millis(STATUS_BAR_USAGE_REFRESH_INTERVAL_MS);
         let now = Instant::now();
-        let initial_delay = self
-            .status_bar_usage_by_host
-            .get(&target_host_id)
-            .and_then(|cached| cached.remaining_throttle_delay(interval, now));
+        let initial_delay = if needs_initial_metrics {
+            None
+        } else {
+            self.status_bar_usage_by_host
+                .get(&target_host_id)
+                .and_then(|cached| cached.remaining_throttle_delay(interval, now))
+        };
 
         let usage_override = self.bridges_config.usage_tsv_path.clone();
         self.status_bar_usage_poll_task = Some(cx.spawn(async move |this, cx| {
@@ -6860,20 +6917,69 @@ impl CockpitShell {
             }
             loop {
                 let target_for_poll = target.clone();
-                let active_agy_target = this
-                    .read_with(cx, |shell, _| shell.active_agy_context_session())
-                    .ok()
-                    .flatten();
+                let Ok((active_agy_target, need_metrics, need_usage, prev_cpu_ticks)) =
+                    this.read_with(cx, |shell, _| {
+                        let agy_target = shell.active_agy_context_session();
+                        let want_metrics = shell.status_bar_needs_system_metrics_polling()
+                            && !shell.is_system_monitor_polling_host(&target_host_id);
+                        let want_usage = agy_target.is_some()
+                            || shell.status_bar_needs_plan_usage_polling(&target_host_id);
+                        let prev_ticks = shell
+                            .last_system_metrics_by_host
+                            .get(&target_host_id)
+                            .and_then(|snap| snap.raw_cpu_ticks.clone());
+                        (agy_target, want_metrics, want_usage, prev_ticks)
+                    })
+                else {
+                    break;
+                };
                 let agy_cwd_for_poll = active_agy_target.as_ref().map(|(_, cwd)| cwd.clone());
                 let override_for_poll = usage_override.clone();
-                let result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                    collect_usage_and_agy_context_for_host_with_override(
-                        &target_for_poll,
-                        agy_cwd_for_poll.as_deref(),
-                        override_for_poll.as_deref(),
-                    )
-                })
-                .await;
+                struct StatusBarPollOutcome {
+                    snapshot: Option<owo_mux_core::SystemMetricsSnapshot>,
+                    usage: Option<(UsageCacheState, i64)>,
+                    agy_context: Option<AgySessionContext>,
+                }
+                let result: Result<StatusBarPollOutcome, CoreError> = if need_metrics {
+                    spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                        let (snapshot, agy_context) = collect_status_bar_metrics_for_host(
+                            &target_for_poll,
+                            prev_cpu_ticks.as_ref(),
+                            need_usage,
+                            agy_cwd_for_poll.as_deref(),
+                            override_for_poll.as_deref(),
+                        )?;
+                        let usage = need_usage
+                            .then(|| (snapshot.agent_usage.clone(), snapshot.collected_at_epoch_secs));
+                        Ok(StatusBarPollOutcome {
+                            snapshot: Some(snapshot),
+                            usage,
+                            agy_context,
+                        })
+                    })
+                    .await
+                } else if need_usage {
+                    spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                        let (usage, epoch, agy_context) =
+                            collect_usage_and_agy_context_for_host_with_override(
+                                &target_for_poll,
+                                agy_cwd_for_poll.as_deref(),
+                                override_for_poll.as_deref(),
+                            )?;
+                        Ok(StatusBarPollOutcome {
+                            snapshot: None,
+                            usage: Some((usage, epoch)),
+                            agy_context,
+                        })
+                    })
+                    .await
+                } else {
+                    Ok(StatusBarPollOutcome {
+                        snapshot: None,
+                        usage: None,
+                        agy_context: None,
+                    })
+                };
 
                 let keep_polling = this.update(cx, |shell, cx| {
                     if shell.status_bar_usage_poll_generation != generation {
@@ -6906,14 +7012,47 @@ impl CockpitShell {
                             shell.runtime.controller().session(*session_id).is_some()
                         });
                     match result {
-                        Ok((next_state, next_epoch_secs, next_agy_context)) => {
-                            let usage_changed = CachedHostUsage::record_success(
-                                &mut shell.status_bar_usage_by_host,
-                                target_host_id.clone(),
-                                next_state,
-                                next_epoch_secs,
-                                poll_now,
-                            );
+                        Ok(StatusBarPollOutcome {
+                            snapshot: maybe_snapshot,
+                            usage: maybe_usage,
+                            agy_context: next_agy_context,
+                        }) => {
+                            let mut metrics_changed = false;
+                            if let Some(snapshot) = maybe_snapshot {
+                                metrics_changed = Self::status_bar_system_metrics_changed(
+                                    shell.last_system_metrics_by_host.get(&target_host_id),
+                                    &snapshot,
+                                );
+                                shell
+                                    .last_system_metrics_by_host
+                                    .insert(target_host_id.clone(), snapshot);
+                            }
+                            let usage_changed = match maybe_usage {
+                                Some((next_state, next_epoch_secs)) => {
+                                    CachedHostUsage::record_success(
+                                        &mut shell.status_bar_usage_by_host,
+                                        target_host_id.clone(),
+                                        next_state,
+                                        next_epoch_secs,
+                                        poll_now,
+                                    )
+                                }
+                                None if !need_usage
+                                    && target_host_id == *shell.runtime.local_host_id()
+                                    && shell.bridges_config.usage_pill_enabled
+                                    && shell.app_settings.status_bar.needs_usage_cache()
+                                    && !shell.is_system_monitor_polling_host(&target_host_id) =>
+                                {
+                                    CachedHostUsage::record_success(
+                                        &mut shell.status_bar_usage_by_host,
+                                        target_host_id.clone(),
+                                        UsageCacheState::Missing,
+                                        current_epoch_secs(),
+                                        poll_now,
+                                    )
+                                }
+                                None => false,
+                            };
                             let mut context_changed = false;
                             let mut telemetry_changed = false;
                             if let Some((polled_session_id, polled_cwd)) = active_agy_target {
@@ -6967,7 +7106,8 @@ impl CockpitShell {
                                     }
                                 }
                             }
-                            if usage_changed || context_changed || telemetry_changed {
+                            if metrics_changed || usage_changed || context_changed || telemetry_changed
+                            {
                                 shell.notify_panels(
                                     route_panel_dirty_mask(FrameDirtyInputs {
                                         chrome_dirty: telemetry_changed,
@@ -7409,6 +7549,7 @@ impl CockpitShell {
 
         self.remote_host_configs.remove(host_id);
         self.status_bar_usage_by_host.remove(host_id);
+        self.last_system_metrics_by_host.remove(host_id);
         self.pruned_remote_hosts.remove(host_id);
         self.saved_remote_roster_hosts.remove(host_id);
         self.dismissed_remote_panes.remove(host_id);
@@ -12473,7 +12614,11 @@ impl CockpitShell {
             .and_then(|id| controller.session(id))
             .map(|session| session.host_id.clone())
             .unwrap_or_else(|| self.runtime.local_host_id().clone());
-        self.system_monitor = Some(SystemMonitorState::new(initial_host_id));
+        let mut monitor = SystemMonitorState::new(initial_host_id.clone());
+        if let Some(cached) = self.last_system_metrics_by_host.get(&initial_host_id) {
+            monitor.apply_snapshot(cached.clone());
+        }
+        self.system_monitor = Some(monitor);
         self.sync_modal_webview_occlusion();
         self.reschedule_deadline_timer(cx);
         self.restart_system_monitor_poll_task(cx);
@@ -12561,7 +12706,11 @@ impl CockpitShell {
         let Some(target) = self.build_metrics_host_target(&selected_host_id) else {
             return;
         };
-        let initial_prev_ticks = monitor.last_cpu_ticks(target.host_id());
+        let initial_prev_ticks = monitor.last_cpu_ticks(target.host_id()).or_else(|| {
+            self.last_system_metrics_by_host
+                .get(target.host_id())
+                .and_then(|snap| snap.raw_cpu_ticks.clone())
+        });
         let usage_override = self.bridges_config.usage_tsv_path.clone();
         self.system_monitor_poll_task = Some(cx.spawn(async move |this, cx| {
             let mut prev_ticks = initial_prev_ticks;
@@ -12598,6 +12747,9 @@ impl CockpitShell {
                                     ),
                                 );
                             }
+                            shell
+                                .last_system_metrics_by_host
+                                .insert(snapshot.host_id.clone(), snapshot.clone());
                             monitor.apply_snapshot(snapshot);
                         }
                         Err(err) => {
@@ -14599,6 +14751,7 @@ impl CockpitShell {
                 None
             }
         });
+        let system_metrics = self.last_system_metrics_by_host.get(&active_host_id);
         project_status_bar_with_context(
             &StatusBarInput {
                 settings: effective_status_bar,
@@ -14607,6 +14760,7 @@ impl CockpitShell {
                 now_epoch_secs: usage_now_epoch_secs,
                 keep_alive_enabled: self.keep_alive.is_enabled(),
                 active_host_label,
+                system_metrics,
             },
             agy_context,
         )

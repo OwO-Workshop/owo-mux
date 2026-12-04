@@ -1052,8 +1052,9 @@ fn build_showcase_metrics(
 #[cfg(test)]
 mod tests {
     use owo_mux_core::{
-        AmbientSliverState, CoreError, DetectedAgentKind, HostId, SessionStatus, TerminalSize,
-        TicketId, UsageCacheState, project_runbook_progress_popover,
+        AmbientSliverState, CoreError, DetectedAgentKind, HostId, SessionStatus, SessionTelemetry,
+        StatusBarInput, StatusBarSettings, TerminalSize, TicketId, UsageCacheState,
+        project_runbook_progress_popover, project_status_bar,
     };
 
     use super::{DEFAULT_SIM_AMBIENT_PHASE_MS, SimFixture};
@@ -1114,6 +1115,25 @@ mod tests {
                 local_metrics.agent_usage,
                 UsageCacheState::Available(_)
             ));
+            let local_status_bar = project_status_bar(&StatusBarInput {
+                settings: StatusBarSettings::default(),
+                telemetry: SessionTelemetry::default(),
+                usage: &local_metrics.agent_usage,
+                now_epoch_secs: fixture.epoch_secs,
+                keep_alive_enabled: fixture.keep_alive_enabled,
+                active_host_label: Some(&fixture.local_host_label),
+                system_metrics: Some(local_metrics),
+            })
+            .ok_or_else(|| CoreError::backend("test", "expected showcase status bar view"))?;
+            let local_pill = local_status_bar
+                .system_pill
+                .as_ref()
+                .ok_or_else(|| CoreError::backend("test", "missing showcase system stats"))?;
+            assert_eq!(local_pill.label, "CPU 34% · RAM 44% · Disk 50%");
+            assert_eq!(
+                local_pill.tooltip,
+                "System Monitor (⌘S) · Local · Keep Alive On"
+            );
 
             let size = TerminalSize::new(100, 32, 8, 16)?;
             let mut built = fixture.build_runtime(size)?;
