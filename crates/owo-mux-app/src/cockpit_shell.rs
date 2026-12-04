@@ -140,7 +140,8 @@ use crate::sim_fixture::{BuiltSimRuntime, SimFixture, SimTempArtifactDir};
 use crate::system_metrics::{
     MetricsHostTarget, collect_metrics_for_host_with_override, collect_status_bar_metrics_for_host,
     collect_usage_and_agy_context_for_host_with_override, current_epoch_secs,
-    local_usage_cache_file_present,
+    invalidate_all_agy_usage_caches, local_usage_cache_file_present,
+    read_local_agy_session_context,
 };
 use crate::terminal_bridge::TerminalBridgeController;
 use crate::terminal_canvas::{
@@ -839,6 +840,10 @@ pub struct CockpitShell {
     status_bar_usage_poll_host_id: Option<HostId>,
     /// Monotonic generation counter invalidating stale Bottom Status Bar usage refreshes on Host switch, hide, or blur.
     status_bar_usage_poll_generation: u64,
+    /// Owned one-shot background Utility-QoS task running immediate `⌘R` metrics, plan usage, and `agy` transcript probes.
+    manual_refresh_task: Option<Task<()>>,
+    /// Monotonic generation counter superseding overlapping `⌘R` full-refresh background probes.
+    manual_refresh_generation: u64,
     /// 30-second per-`(HostId, root_dir)` cache and generation tracker for off-thread workspace file indexing.
     file_index_cache: FileIndexCache,
     /// `(HostId, root_dir)` currently being scanned by `file_index_task` to deduplicate overlapping scans.
@@ -1507,6 +1512,8 @@ impl CockpitShell {
             status_bar_usage_poll_task: None,
             status_bar_usage_poll_host_id: None,
             status_bar_usage_poll_generation: 0,
+            manual_refresh_task: None,
+            manual_refresh_generation: 0,
             file_index_cache: FileIndexCache::new(),
             in_flight_file_index_key: None,
             file_index_task: None,
@@ -1868,6 +1875,8 @@ impl CockpitShell {
             status_bar_usage_poll_task: None,
             status_bar_usage_poll_host_id: None,
             status_bar_usage_poll_generation: 0,
+            manual_refresh_task: None,
+            manual_refresh_generation: 0,
             file_index_cache: FileIndexCache::new(),
             in_flight_file_index_key: None,
             file_index_task: None,
@@ -6450,8 +6459,10 @@ impl CockpitShell {
         self.set_terminal_font_size_px(DEFAULT_TERMINAL_FONT_SIZE_PX, window, cx);
     }
 
-    /// Performs a global `Cmd+R` refresh: clears terminal caches/selection, forces a clean active-terminal
-    /// hard redraw (`SIGWINCH` bounce + tmux resync), refreshes tmux/PTY metadata & agent detection, and syncs Tickets.
+    /// Performs a global `Cmd+R` full live refresh: clears terminal caches/selection, immediately reconciles
+    /// all live Sessions' status/subagents/context/cwd/liveness, forces an active-terminal hard redraw
+    /// (`SIGWINCH` bounce + tmux resync with redraw suppression), bypasses `agy` usage cooldown to probe fresh
+    /// plan usage, `agy` `transcript.jsonl` context %, and System Monitor metrics, and syncs Tickets.
     pub(crate) fn refresh_all_and_redraw_terminal(&mut self, cx: &mut Context<Self>) {
         *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
         self.terminal_selection.clear();
@@ -6459,11 +6470,325 @@ impl CockpitShell {
         self.cached_snapshot = None;
         self.snapshot_dirty = true;
         self.runtime.set_timestamp_ms(self.elapsed_ms());
+        let mut tracking_changed = false;
+        match self.runtime.force_refresh_all_session_tracking() {
+            Ok(changed) => tracking_changed = changed,
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
         if let Err(err) = self.runtime.hard_redraw_active_session() {
             self.last_error = Some(err.to_string());
         }
         self.pty_wakeup_signal.signal();
+        if self.sim_mode {
+            #[cfg(any(test, feature = "sim-harness"))]
+            if let Some(monitor) = self.system_monitor.as_mut() {
+                let selected_host_id = monitor.selected_host_id().clone();
+                if let Some(snapshot) = self.sim_system_metrics.get(&selected_host_id).cloned() {
+                    monitor.apply_snapshot(snapshot);
+                }
+            }
+        } else {
+            invalidate_all_agy_usage_caches();
+            self.trigger_full_refresh_background_probes(cx);
+        }
         self.refresh_tickets(cx);
+        if tracking_changed {
+            self.notify_panels(
+                route_panel_dirty_mask(FrameDirtyInputs {
+                    chrome_dirty: true,
+                    status_bar_changed: true,
+                    system_monitor_visible: self.system_monitor.is_some(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+        self.reschedule_deadline_timer_if_sooner(cx);
+        cx.notify();
+    }
+
+    /// Returns `(session_id, cwd)` for `session_id` when it is running `agy` (`GeminiAntigravity`) with a non-empty working directory.
+    fn agy_context_target_for_session(&self, session_id: SessionId) -> Option<(SessionId, String)> {
+        let session = self.runtime.controller().session(session_id)?;
+        if session.detected_agent != DetectedAgentKind::GeminiAntigravity {
+            return None;
+        }
+        let cwd = session
+            .working_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())?;
+        Some((session.id, cwd.to_string()))
+    }
+
+    /// Applies a polled `agy` `transcript.jsonl` context reading to `session_id` if it still matches `(GeminiAntigravity, cwd)`.
+    ///
+    /// Returns `(status_bar_context_changed, sidebar_telemetry_changed)`.
+    fn apply_polled_agy_context(
+        &mut self,
+        session_id: SessionId,
+        polled_cwd: &str,
+        next_agy_context: Option<AgySessionContext>,
+    ) -> (bool, bool) {
+        let still_matching = self
+            .runtime
+            .controller()
+            .session(session_id)
+            .is_some_and(|session| {
+                session.detected_agent == DetectedAgentKind::GeminiAntigravity
+                    && session.working_directory.as_deref().map(str::trim) == Some(polled_cwd)
+            });
+        if !still_matching {
+            return (false, false);
+        }
+        let mut context_changed = false;
+        let prev_ctx = self.status_bar_agy_context_by_session.get(&session_id);
+        if prev_ctx != next_agy_context.as_ref() {
+            context_changed = true;
+            match &next_agy_context {
+                Some(ctx) => {
+                    self.status_bar_agy_context_by_session
+                        .insert(session_id, ctx.clone());
+                }
+                None => {
+                    self.status_bar_agy_context_by_session.remove(&session_id);
+                }
+            }
+        }
+        let fallback_pct = next_agy_context
+            .as_ref()
+            .map(|ctx| ctx.context_used_percent);
+        let now_ms = self.elapsed_ms();
+        let telemetry_changed = match self.runtime.set_session_fallback_context_percent(
+            session_id,
+            fallback_pct,
+            now_ms,
+        ) {
+            Ok(changed) => changed,
+            Err(err) => {
+                eprintln!(
+                    "owo-mux failed to apply agy fallback context for {session_id}: {err}"
+                );
+                false
+            }
+        };
+        (context_changed, telemetry_changed)
+    }
+
+    /// Spawns an immediate one-shot `Utility`-QoS full refresh of active Host system metrics (CPU/RAM/Disk),
+    /// agent plan usage (`5h`/`7d`/`pace`), and `agy` `transcript.jsonl` context % for active and local unfocused `agy` Sessions.
+    fn trigger_full_refresh_background_probes(&mut self, cx: &mut Context<Self>) {
+        self.manual_refresh_generation = self.manual_refresh_generation.wrapping_add(1);
+        let generation = self.manual_refresh_generation;
+
+        let active_host_id = self.active_status_bar_host_id();
+        if self
+            .system_monitor
+            .as_ref()
+            .is_some_and(|monitor| monitor.selected_host_id() != &active_host_id)
+        {
+            self.restart_system_monitor_poll_task(cx);
+        }
+
+        let Some(target) = self.build_metrics_host_target(&active_host_id) else {
+            self.manual_refresh_task = None;
+            return;
+        };
+
+        let prev_cpu_ticks = self
+            .system_monitor
+            .as_ref()
+            .and_then(|monitor| monitor.last_cpu_ticks(&active_host_id))
+            .or_else(|| {
+                self.last_system_metrics_by_host
+                    .get(&active_host_id)
+                    .and_then(|snap| snap.raw_cpu_ticks.clone())
+            });
+
+        let active_session_id = self.runtime.controller().active_session_id();
+        let active_agy_target =
+            active_session_id.and_then(|id| self.agy_context_target_for_session(id));
+        let local_host_id = self.runtime.local_host_id().clone();
+        let extra_local_agy_targets: Vec<(SessionId, String)> = self
+            .runtime
+            .controller()
+            .sessions()
+            .iter()
+            .filter(|session| {
+                Some(session.id) != active_session_id
+                    && session.host_id == local_host_id
+                    && session.detected_agent == DetectedAgentKind::GeminiAntigravity
+            })
+            .filter_map(|session| {
+                let cwd = session
+                    .working_directory
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|dir| !dir.is_empty())?;
+                Some((session.id, cwd.to_string()))
+            })
+            .collect();
+
+        let usage_override = self.bridges_config.usage_tsv_path.clone();
+        let collect_usage = self.bridges_config.usage_pill_enabled;
+
+        self.manual_refresh_task = Some(cx.spawn(async move |this, cx| {
+            let agy_cwd = active_agy_target.as_ref().map(|(_, cwd)| cwd.clone());
+            let result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                let (snapshot, active_agy_context) = collect_status_bar_metrics_for_host(
+                    &target,
+                    prev_cpu_ticks.as_ref(),
+                    collect_usage,
+                    agy_cwd.as_deref(),
+                    usage_override.as_deref(),
+                )?;
+                let extra_contexts: Vec<(SessionId, String, Option<AgySessionContext>)> =
+                    extra_local_agy_targets
+                        .into_iter()
+                        .map(|(session_id, cwd)| {
+                            let ctx = read_local_agy_session_context(Some(cwd.as_str()));
+                            (session_id, cwd, ctx)
+                        })
+                        .collect();
+                Ok::<_, CoreError>((snapshot, active_agy_context, extra_contexts))
+            })
+            .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                if shell.manual_refresh_generation != generation {
+                    return;
+                }
+                shell.manual_refresh_task = None;
+                let host_still_registered = shell
+                    .runtime
+                    .controller()
+                    .hosts()
+                    .iter()
+                    .any(|host| host.id == active_host_id);
+                if !host_still_registered {
+                    return;
+                }
+                let poll_now = Instant::now();
+                shell
+                    .status_bar_agy_context_by_session
+                    .retain(|session_id, _| {
+                        shell.runtime.controller().session(*session_id).is_some()
+                    });
+                match result {
+                    Ok((snapshot, active_agy_context, extra_contexts)) => {
+                        let metrics_changed = Self::status_bar_system_metrics_changed(
+                            shell.last_system_metrics_by_host.get(&active_host_id),
+                            &snapshot,
+                        );
+                        shell
+                            .last_system_metrics_by_host
+                            .insert(active_host_id.clone(), snapshot.clone());
+                        let mut modal_updated = false;
+                        if let Some(monitor) = shell.system_monitor.as_mut()
+                            && monitor.selected_host_id() == &active_host_id
+                        {
+                            monitor.apply_snapshot(snapshot.clone());
+                            modal_updated = true;
+                        }
+                        let usage_changed = if shell.bridges_config.usage_pill_enabled {
+                            CachedHostUsage::record_success(
+                                &mut shell.status_bar_usage_by_host,
+                                active_host_id.clone(),
+                                snapshot.agent_usage,
+                                snapshot.collected_at_epoch_secs,
+                                poll_now,
+                            )
+                        } else {
+                            false
+                        };
+                        let mut context_changed = false;
+                        let mut telemetry_changed = false;
+                        if let Some((session_id, polled_cwd)) = active_agy_target {
+                            let (ctx_changed, tel_changed) = shell.apply_polled_agy_context(
+                                session_id,
+                                &polled_cwd,
+                                active_agy_context,
+                            );
+                            context_changed |= ctx_changed;
+                            telemetry_changed |= tel_changed;
+                        }
+                        for (session_id, polled_cwd, next_ctx) in extra_contexts {
+                            let (ctx_changed, tel_changed) =
+                                shell.apply_polled_agy_context(session_id, &polled_cwd, next_ctx);
+                            context_changed |= ctx_changed;
+                            telemetry_changed |= tel_changed;
+                        }
+                        shell.sync_status_bar_usage_poll_task(cx);
+                        if metrics_changed
+                            || usage_changed
+                            || context_changed
+                            || telemetry_changed
+                            || modal_updated
+                        {
+                            shell.notify_panels(
+                                route_panel_dirty_mask(FrameDirtyInputs {
+                                    chrome_dirty: telemetry_changed,
+                                    status_bar_changed: metrics_changed
+                                        || usage_changed
+                                        || context_changed
+                                        || telemetry_changed,
+                                    system_monitor_visible: modal_updated,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                            if modal_updated {
+                                cx.notify();
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let changed = if shell.bridges_config.usage_pill_enabled {
+                            let (usage_changed, log_error) = CachedHostUsage::record_failure(
+                                &mut shell.status_bar_usage_by_host,
+                                active_host_id.clone(),
+                                err.to_string(),
+                                current_epoch_secs(),
+                                poll_now,
+                            );
+                            if let Some(message) = log_error {
+                                eprintln!(
+                                    "owo-mux full refresh probe failed for `{active_host_id}`: {message}"
+                                );
+                            }
+                            usage_changed
+                        } else {
+                            eprintln!(
+                                "owo-mux full refresh probe failed for `{active_host_id}`: {err}"
+                            );
+                            false
+                        };
+                        let mut modal_updated = false;
+                        if let Some(monitor) = shell.system_monitor.as_mut()
+                            && monitor.selected_host_id() == &active_host_id
+                        {
+                            monitor.apply_error(active_host_id.clone(), err.to_string());
+                            modal_updated = true;
+                        }
+                        if changed || modal_updated {
+                            shell.notify_panels(
+                                route_panel_dirty_mask(FrameDirtyInputs {
+                                    status_bar_changed: changed,
+                                    system_monitor_visible: modal_updated,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                            if modal_updated {
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            });
+        }));
     }
 
     /// Clears every per-Session Buddy sprite override across all live Sessions while preserving custom notes.
@@ -12785,6 +13110,10 @@ impl CockpitShell {
                 cx.stop_propagation();
                 self.close_system_monitor(window, cx);
             }
+            SystemMonitorKeyAction::RefreshAll => {
+                cx.stop_propagation();
+                self.refresh_all_and_redraw_terminal(cx);
+            }
             SystemMonitorKeyAction::NextHost | SystemMonitorKeyAction::PrevHost => {
                 cx.stop_propagation();
                 let forward = matches!(action, SystemMonitorKeyAction::NextHost);
@@ -16417,6 +16746,8 @@ enum SystemMonitorKeyAction {
     PassThroughQuit,
     /// Close the System Monitor modal (`Esc` or `Cmd+S`).
     Close,
+    /// Trigger a full live refresh (`Cmd+R` / `Cmd+Shift+R`) while keeping the modal open.
+    RefreshAll,
     /// Advance to the next Host tab (`Right` or `Tab`).
     NextHost,
     /// Move to the previous Host tab (`Left` or `Shift+Tab`).
@@ -16440,6 +16771,9 @@ fn resolve_system_monitor_key_action(key: &str, modifiers: KeyModifiers) -> Syst
             == Some(PlainCommandShortcut::ToggleSystemMonitor)
     {
         return SystemMonitorKeyAction::Close;
+    }
+    if is_refresh_all_shortcut(key, modifiers) {
+        return SystemMonitorKeyAction::RefreshAll;
     }
     if !modifiers.platform && !modifiers.control && !modifiers.alt {
         match key {
@@ -19276,6 +19610,14 @@ mod tests {
         assert_eq!(
             resolve_system_monitor_key_action("escape", plain),
             SystemMonitorKeyAction::Close
+        );
+        assert_eq!(
+            resolve_system_monitor_key_action("r", cmd_only),
+            SystemMonitorKeyAction::RefreshAll
+        );
+        assert_eq!(
+            resolve_system_monitor_key_action("R", cmd_shift),
+            SystemMonitorKeyAction::RefreshAll
         );
         assert_eq!(
             resolve_system_monitor_key_action("m", cmd_shift),

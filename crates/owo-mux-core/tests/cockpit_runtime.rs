@@ -2486,3 +2486,273 @@ fn runtime_settles_adopted_idle_pane_in_2s_through_redraws_and_flags_visible_err
     );
     Ok(())
 }
+
+#[test]
+fn force_refresh_all_session_tracking_updates_focused_and_unfocused_sessions_immediately()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+
+    let focused_error_then_idle =
+        runtime.spawn_local_session("Agent-A".into(), Some("/repo/a".into()))?;
+    let unfocused_interactive =
+        runtime.spawn_local_session("Agent-B".into(), Some("/repo/b".into()))?;
+    let unfocused_active_subagents =
+        runtime.spawn_local_session("Agent-C".into(), Some("/repo/c".into()))?;
+    let unfocused_liveness_and_cwd =
+        runtime.spawn_local_session("Agent-D".into(), Some("/repo/d-old".into()))?;
+    let unfocused_settling_idle =
+        runtime.spawn_local_session("Agent-E".into(), Some("/repo/e".into()))?;
+
+    runtime.focus_session(focused_error_then_idle)?;
+
+    for session_id in [
+        focused_error_then_idle,
+        unfocused_interactive,
+        unfocused_active_subagents,
+        unfocused_liveness_and_cwd,
+        unfocused_settling_idle,
+    ] {
+        runtime.session_backend_mut().set_liveness(
+            session_id,
+            Some(SessionProcessLiveness {
+                foreground_job_active: true,
+            }),
+        )?;
+    }
+
+    let initial_working = concat!(
+        "\x1b[2J\x1b[H",
+        "⠋ Working… (esc to interrupt · 1s)\r\n",
+        "────────────────────────────────────────\r\n",
+        ">\r\n",
+        "────────────────────────────────────────\r\n",
+        "ctx 12%\r\n",
+    );
+    let calm_idle = concat!(
+        "\x1b[2J\x1b[H",
+        "Finished the requested refactor.\r\n",
+        "────────────────────────────────────────\r\n",
+        ">\r\n",
+        "────────────────────────────────────────\r\n",
+        "agy · ctx 22% · ? for shortcuts\r\n",
+    );
+
+    for session_id in [
+        focused_error_then_idle,
+        unfocused_interactive,
+        unfocused_active_subagents,
+        unfocused_liveness_and_cwd,
+    ] {
+        runtime
+            .session_backend_mut()
+            .push_output(session_id, initial_working.as_bytes().to_vec())?;
+    }
+    runtime
+        .session_backend_mut()
+        .push_output(unfocused_settling_idle, calm_idle.as_bytes().to_vec())?;
+    runtime.pump_events_at(1_000)?;
+
+    assert_eq!(
+        runtime
+            .controller()
+            .session(focused_error_then_idle)
+            .map(|s| s.telemetry.context_used_percent),
+        Some(Some(12))
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(unfocused_settling_idle)
+            .map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    let error_prompt_screen = concat!(
+        "\x1b[2J\x1b[H",
+        "⚠ Statusline Error\r\n",
+        "⎿  ⚠ Statusline error: command failed: exit status 127\r\n",
+        "────────────────────────────────────────\r\n",
+        ">\r\n",
+        "────────────────────────────────────────\r\n",
+        "agy · ctx 63% · ? for shortcuts\r\n",
+    );
+    let interactive_prompt_screen = concat!(
+        "\x1b[2J\x1b[H",
+        "Do you want to run `cargo test`? (y/n)\r\n",
+        "Enter to confirm · Esc to cancel\r\n",
+        "claude · ctx 41%\r\n",
+    );
+    let active_subagents_screen = concat!(
+        "\x1b[2J\x1b[H",
+        "⠋ Thinking… (esc to interrupt · 8s)\r\n",
+        "codex · ctx 78% · 2 subagents\r\n",
+    );
+
+    runtime.session_backend_mut().push_output(
+        focused_error_then_idle,
+        error_prompt_screen.as_bytes().to_vec(),
+    )?;
+    runtime.session_backend_mut().push_output(
+        unfocused_interactive,
+        interactive_prompt_screen.as_bytes().to_vec(),
+    )?;
+    runtime.session_backend_mut().push_output(
+        unfocused_active_subagents,
+        active_subagents_screen.as_bytes().to_vec(),
+    )?;
+    runtime.session_backend_mut().set_liveness(
+        unfocused_liveness_and_cwd,
+        Some(SessionProcessLiveness {
+            foreground_job_active: false,
+        }),
+    )?;
+    runtime.session_backend_mut().set_working_directory(
+        unfocused_liveness_and_cwd,
+        Some("/repo/d-refreshed".into()),
+    )?;
+
+    runtime.pump_events_at(1_100)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(focused_error_then_idle)
+            .map(|s| (s.status, s.telemetry.context_used_percent)),
+        Some((SessionStatus::Running, Some(12)))
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(unfocused_interactive)
+            .map(|s| (s.status, s.telemetry.context_used_percent)),
+        Some((SessionStatus::Running, Some(12)))
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(unfocused_active_subagents)
+            .map(|s| (
+                s.telemetry.context_used_percent,
+                s.telemetry.active_subagents
+            )),
+        Some((Some(12), None))
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(unfocused_liveness_and_cwd)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/repo/d-old")
+    );
+
+    assert!(runtime.force_refresh_all_session_tracking()?);
+
+    assert_eq!(
+        runtime.controller().session(focused_error_then_idle).map(|s| (
+            s.status,
+            s.telemetry.context_used_percent,
+            s.detected_agent
+        )),
+        Some((
+            SessionStatus::Error,
+            Some(63),
+            DetectedAgentKind::GeminiAntigravity
+        ))
+    );
+    assert_eq!(
+        runtime.controller().session(unfocused_interactive).map(|s| (
+            s.status,
+            s.unread_attention,
+            s.telemetry.context_used_percent,
+            s.detected_agent
+        )),
+        Some((
+            SessionStatus::NeedsAttention,
+            true,
+            Some(41),
+            DetectedAgentKind::ClaudeCode
+        ))
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(unfocused_active_subagents)
+            .map(|s| (
+                s.status,
+                s.telemetry.context_used_percent,
+                s.telemetry.active_subagents,
+                s.detected_agent
+            )),
+        Some((
+            SessionStatus::Running,
+            Some(78),
+            Some(2),
+            DetectedAgentKind::Codex
+        ))
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(unfocused_liveness_and_cwd)
+            .map(|s| (
+                s.status,
+                s.working_directory.as_deref(),
+                s.telemetry.context_used_percent,
+                s.detected_agent
+            )),
+        Some((
+            SessionStatus::Stopped,
+            Some("/repo/d-refreshed"),
+            None,
+            DetectedAgentKind::Shell
+        ))
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(focused_error_then_idle, calm_idle.as_bytes().to_vec())?;
+    runtime.pump_events_at(1_150)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(focused_error_then_idle)
+            .map(|s| s.status),
+        Some(SessionStatus::Error)
+    );
+    assert!(runtime.force_refresh_all_session_tracking()?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(focused_error_then_idle)
+            .map(|s| (s.status, s.telemetry.context_used_percent)),
+        Some((SessionStatus::Stopped, Some(22)))
+    );
+
+    assert!(!runtime.force_refresh_all_session_tracking()?);
+
+    let settle_at = 1_000 + owo_mux_core::IDLE_PROMPT_SETTLE_MS;
+    runtime.set_timestamp_ms(settle_at);
+    assert!(runtime.force_refresh_all_session_tracking()?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(unfocused_settling_idle)
+            .map(|s| s.status),
+        Some(SessionStatus::Stopped)
+    );
+
+    assert!(runtime.hard_redraw_active_session()?);
+    runtime.session_backend_mut().push_output(
+        focused_error_then_idle,
+        b"SIGWINCH redraw burst that must stay suppressed on calm idle session".to_vec(),
+    )?;
+    runtime.pump_events_at(settle_at + 50)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(focused_error_then_idle)
+            .map(|s| s.status),
+        Some(SessionStatus::Stopped)
+    );
+
+    Ok(())
+}

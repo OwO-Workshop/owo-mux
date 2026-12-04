@@ -1230,6 +1230,56 @@ fn resolves_agy_conversation_id_and_loads_tail_from_home_with_symlink_matching()
 }
 
 #[test]
+fn agy_usage_throttle_cache_clear_cooldowns_allows_immediate_reprobe_and_preserves_cache() {
+    use owo_mux_core::{AGY_USAGE_POLL_COOLDOWN_SECS, AgyUsageThrottleCache};
+
+    let mut cache = AgyUsageThrottleCache::default();
+    let host_a = HostId::new("local");
+    let host_b = HostId::new("remote-dev");
+    let metrics_a = AgentUsageMetrics {
+        epoch_secs: 1_000,
+        five_hour_percent: 25.0,
+        five_hour_reset: "3h30m".into(),
+        seven_day_percent: 40.0,
+        seven_day_reset: "5d12h".into(),
+        pace_percent: 6,
+    };
+    let metrics_b = AgentUsageMetrics {
+        epoch_secs: 1_000,
+        five_hour_percent: 55.0,
+        five_hour_reset: "1h15m".into(),
+        seven_day_percent: 70.0,
+        seven_day_reset: "3d4h".into(),
+        pace_percent: -10,
+    };
+
+    assert!(cache.try_begin_probe(&host_a, 1_000));
+    cache.finish_probe(&host_a, true, Some(metrics_a.clone()), 1_000);
+    assert!(cache.try_begin_probe(&host_b, 1_000));
+    cache.finish_probe(&host_b, true, Some(metrics_b.clone()), 1_000);
+
+    let inside_cooldown = 1_000 + AGY_USAGE_POLL_COOLDOWN_SECS - 1;
+    assert!(!cache.try_begin_probe(&host_a, inside_cooldown));
+    assert!(!cache.try_begin_probe(&host_b, inside_cooldown));
+
+    cache.clear_host_cooldown(&host_a);
+    assert_eq!(cache.cached_metrics(&host_a), Some(&metrics_a));
+    assert!(cache.try_begin_probe(&host_a, inside_cooldown));
+    assert!(!cache.try_begin_probe(&host_b, inside_cooldown));
+
+    cache.clear_host_cooldown(&host_a);
+    assert!(!cache.try_begin_probe(&host_a, inside_cooldown));
+    cache.finish_probe(&host_a, true, Some(metrics_a.clone()), inside_cooldown);
+    assert!(!cache.try_begin_probe(&host_a, inside_cooldown + 1));
+
+    cache.clear_all_cooldowns();
+    assert_eq!(cache.cached_metrics(&host_a), Some(&metrics_a));
+    assert_eq!(cache.cached_metrics(&host_b), Some(&metrics_b));
+    assert!(cache.try_begin_probe(&host_a, inside_cooldown + 1));
+    assert!(cache.try_begin_probe(&host_b, inside_cooldown + 1));
+}
+
+#[test]
 fn throttles_agy_usage_fallback_per_host_at_60s_boundaries_and_deduplicates_in_flight() -> TestResult
 {
     use owo_mux_core::{AGY_USAGE_POLL_COOLDOWN_SECS, AgyUsageThrottleCache};

@@ -2580,4 +2580,20 @@ impl AgyUsageThrottleCache {
             .get(host_id)
             .and_then(|entry| entry.metrics.as_ref())
     }
+
+    /// Clears the 60 s fallback probe cooldown for `host_id` so the next manual refresh can re-probe `agy usage --json` immediately,
+    /// while preserving any last-known cached `AgentUsageMetrics` and active `in_flight` guard.
+    pub fn clear_host_cooldown(&mut self, host_id: &HostId) {
+        if let Some(entry) = self.by_host.get_mut(host_id) {
+            entry.last_attempt_epoch_secs = None;
+        }
+    }
+
+    /// Clears the 60 s fallback probe cooldown across all Hosts so an explicit refresh can re-probe `agy usage --json` immediately,
+    /// while preserving any last-known cached `AgentUsageMetrics` and active `in_flight` guards.
+    pub fn clear_all_cooldowns(&mut self) {
+        for entry in self.by_host.values_mut() {
+            entry.last_attempt_epoch_secs = None;
+        }
+    }
 }
