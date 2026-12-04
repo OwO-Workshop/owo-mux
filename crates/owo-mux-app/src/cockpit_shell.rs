@@ -32,7 +32,8 @@ use owo_mux_core::{
     DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode, DetectedAgentKind,
     DiscoveredArtifact, DiscoveredArtifactTarget,
     DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, EasterEggClickOutcome,
-    EasterEggClickTracker, FocusTarget, FrameTimingRingBuffer, GhosttyImportReport, Host,
+    EasterEggClickTracker, ExternalAppTarget, FocusTarget, FrameTimingRingBuffer,
+    GhosttyImportReport, Host,
     HostConnectionStatus, HostId,
     HostKind, IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
     LocalBuddyPack, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
@@ -971,6 +972,14 @@ pub struct CockpitShell {
     control_rx: Option<mpsc::Receiver<PendingControlRequest>>,
     /// Owned `0o600` Unix control socket listener; dropped on shutdown to stop accepting and unlink `control.sock`.
     _control_listener: Option<UnixControlListener>,
+    /// Shared zero-polling stage-rect pub/sub hub backing `stage-rect` and `watch-stage`.
+    stage_rect_hub: Arc<macos_window::StageRectHub>,
+    /// Live macOS `NSWorkspace` / `NSWindow` notification observers pushing updates to `stage_rect_hub`.
+    _stage_workspace_observer: Option<macos_window::StageWorkspaceObserver>,
+    /// GPUI window-bounds observer keeping `stage_rect_hub` synced on move/resize/fullscreen transitions.
+    _window_bounds_subscription: Option<Subscription>,
+    /// Saved normal window frame/chrome while non-native borderless full screen is active.
+    borderless_fullscreen: Option<macos_window::BorderlessFullScreenState>,
     /// Monotonic shell launch timestamp used to compute `elapsed_ms()` for timers and Buddy animations.
     started_at: Instant,
     /// GPUI window-activation observer subscription kept alive for the lifetime of the shell.
@@ -1472,9 +1481,14 @@ impl CockpitShell {
             if !was_active && is_active && shell.is_tickets_visible() {
                 shell.maybe_auto_refresh_stale_tickets(cx);
             }
+            shell.sync_stage_rect_from_window(window);
+            shell.stage_rect_hub.update_window_active(is_active);
             shell.sync_status_bar_usage_poll_task(cx);
             shell.reschedule_deadline_timer(cx);
             cx.notify();
+        });
+        let window_bounds_subscription = cx.observe_window_bounds(window, |shell, window, _cx| {
+            shell.sync_stage_rect_from_window(window);
         });
 
         let pty_wakeup_for_task = pty_wakeup_signal.clone();
@@ -1544,10 +1558,28 @@ impl CockpitShell {
             }
         });
 
+        let stage_rect_hub = Arc::new(macos_window::StageRectHub::new(std::process::id()));
+        stage_rect_hub.update_window_active(window_is_active);
+        stage_rect_hub.update_window_and_frontmost(
+            macos_window::query_window_stage_metrics(window),
+            macos_window::query_frontmost_application(),
+        );
+        stage_rect_hub.update_sessions(
+            runtime.controller().active_session_id(),
+            runtime
+                .controller()
+                .sessions()
+                .iter()
+                .map(|session| (session.id, session.external_app.clone())),
+        );
+        let stage_workspace_observer =
+            macos_window::StageWorkspaceObserver::attach(window, Arc::clone(&stage_rect_hub));
+
         let (control_rx, control_listener, control_error) = start_control_socket_listener(
             &options,
             Arc::clone(&ui_heartbeat),
             runtime.session_backend().active_pty_pids_provider(),
+            Some(Arc::clone(&stage_rect_hub)),
             control_wakeup_signal,
         );
         if let Some(err_msg) = control_error {
@@ -1736,6 +1768,10 @@ impl CockpitShell {
             ui_heartbeat,
             control_rx,
             _control_listener: control_listener,
+            stage_rect_hub,
+            _stage_workspace_observer: stage_workspace_observer,
+            _window_bounds_subscription: Some(window_bounds_subscription),
+            borderless_fullscreen: None,
             started_at: Instant::now(),
             _activation_subscription: activation_subscription,
             pty_wakeup_signal,
@@ -2052,6 +2088,16 @@ impl CockpitShell {
             shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
         });
 
+        let sim_stage_rect_hub = Arc::new(macos_window::StageRectHub::new(std::process::id()));
+        sim_stage_rect_hub.update_sessions(
+            runtime.controller().active_session_id(),
+            runtime
+                .controller()
+                .sessions()
+                .iter()
+                .map(|session| (session.id, session.external_app.clone())),
+        );
+
         Self {
             runtime,
             buddies,
@@ -2166,6 +2212,10 @@ impl CockpitShell {
             ui_heartbeat,
             control_rx: None,
             _control_listener: None,
+            stage_rect_hub: sim_stage_rect_hub,
+            _stage_workspace_observer: None,
+            _window_bounds_subscription: None,
+            borderless_fullscreen: None,
             started_at: Instant::now(),
             _activation_subscription: activation_subscription,
             pty_wakeup_signal,
@@ -2651,12 +2701,14 @@ impl CockpitShell {
         self.runtime.controller().active_right_drawer_tab().is_none()
     }
 
-    /// Returns `true` when at least one live Session displays a yellow breathing attention outline.
+    /// Returns `true` when at least one live Session displays a yellow (`NeedsAttention`) or red (`Error`) breathing outline.
     fn any_session_needs_attention(&self) -> bool {
         self.runtime.controller().sessions().iter().any(|session| {
-            !matches!(session.status, SessionStatus::Error)
-                && (session.unread_attention
-                    || matches!(session.status, SessionStatus::NeedsAttention))
+            session.unread_attention
+                || matches!(
+                    session.status,
+                    SessionStatus::NeedsAttention | SessionStatus::Error
+                )
         })
     }
 
@@ -3232,8 +3284,13 @@ impl CockpitShell {
         self.center_webview.shutdown();
     }
 
-    /// Explicitly stops the `0o600` control socket listener and unlinks `control.sock` before app exit.
+    /// Explicitly stops the `0o600` control socket listener, wakes stage watchers, restores presentation options, and unlinks `control.sock` before app exit.
     pub(crate) fn shutdown_control_socket(&mut self) {
+        self.stage_rect_hub.shutdown();
+        self._stage_workspace_observer = None;
+        if self.borderless_fullscreen.take().is_some() {
+            macos_window::restore_default_presentation_options();
+        }
         self.control_rx = None;
         self._control_listener = None;
     }
@@ -3436,6 +3493,46 @@ impl CockpitShell {
                                 "failed to inspect cockpit after settings navigation: {err}"
                             ))
                         });
+                    let _ = reply.send(result);
+                })
+                .detach();
+                false
+            }
+            ControlCommand::NavigateUi {
+                target: UiNavigationTarget::BorderlessFullScreen { enabled },
+            } => {
+                let target_name = UiNavigationTarget::BorderlessFullScreen { enabled }.target_wire_name();
+                let action_name = UiNavigationTarget::BorderlessFullScreen { enabled }.action_wire_name();
+                let window_handle = self.window_handle;
+                cx.spawn(async move |this, cx| {
+                    if timed_out.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let update_res = window_handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |shell, cx| {
+                            match enabled {
+                                Some(next) => shell.set_borderless_full_screen(next, window, cx),
+                                None => shell.toggle_borderless_full_screen(window, cx),
+                            }
+                        });
+                    });
+                    let result = match update_res {
+                        Ok(()) => this
+                            .update(cx, |shell, cx| {
+                                cx.notify();
+                                let ui = shell.ui_state_snapshot(cx);
+                                let windows = shell.windows_state_snapshot(cx);
+                                serialize_navigate_ui_payload(target_name, action_name, &ui, &windows)
+                            })
+                            .map_err(|err| {
+                                ControlError::ExecutionFailed(format!(
+                                    "failed to inspect cockpit after borderless fullscreen toggle: {err}"
+                                ))
+                            }),
+                        Err(err) => Err(ControlError::ExecutionFailed(format!(
+                            "failed to access OwO Mux window for borderless fullscreen: {err}"
+                        ))),
+                    };
                     let _ = reply.send(result);
                 })
                 .detach();
@@ -4445,6 +4542,80 @@ impl CockpitShell {
                 });
                 (result, false)
             }
+            ControlCommand::RegisterExternalAppSession {
+                title,
+                bundle_id,
+                app_name,
+                pid,
+                folder,
+            } => {
+                let target = match ExternalAppTarget::new(bundle_id, app_name, pid, None) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        return (
+                            Err(ControlError::InvalidParams {
+                                tool: "register_external_app_session".into(),
+                                message: err.to_string(),
+                            }),
+                            false,
+                        );
+                    }
+                };
+                match self
+                    .runtime
+                    .register_external_app_session(title, target, folder.as_deref())
+                {
+                    Ok(session_id) => {
+                        self.sync_stage_rect_sessions();
+                        self.reschedule_deadline_timer(cx);
+                        let mut out = BTreeMap::new();
+                        out.insert("session_id".into(), session_id_to_json(session_id));
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Core(err)), false),
+                }
+            }
+            ControlCommand::SetSessionStatus {
+                session_id,
+                status,
+                subtitle,
+            } => {
+                self.runtime.set_timestamp_ms(self.elapsed_ms());
+                if let Err(err) = self.runtime.set_session_status_with_subtitle(
+                    session_id,
+                    status,
+                    subtitle.as_deref(),
+                ) {
+                    return (Err(ControlError::Core(err)), false);
+                }
+                self.sync_stage_rect_sessions();
+                self.reschedule_deadline_timer(cx);
+                let result = execute_get_session_status(
+                    self.runtime.controller(),
+                    &self.buddies.controller,
+                    self.elapsed_ms(),
+                    session_id,
+                );
+                (result, true)
+            }
+            ControlCommand::GetSessionStageRect { session_id } => {
+                if self.runtime.controller().session(session_id).is_none() {
+                    return (
+                        Err(ControlError::Core(CoreError::UnknownSession(session_id))),
+                        false,
+                    );
+                }
+                self.sync_stage_rect_sessions();
+                let frontmost = macos_window::query_frontmost_application();
+                self.stage_rect_hub.update_frontmost(frontmost);
+                let Some(snapshot) = self.stage_rect_hub.snapshot(session_id) else {
+                    return (
+                        Err(ControlError::Core(CoreError::UnknownSession(session_id))),
+                        false,
+                    );
+                };
+                (Ok(snapshot.to_json()), false)
+            }
             ControlCommand::FocusSession { target, activate } => {
                 let resolved_id = match target {
                     FocusTarget::SessionId(session_id) => {
@@ -4473,7 +4644,12 @@ impl CockpitShell {
                         session.id
                     }
                 };
-                if activate && let Err(err) = self.ensure_window_activatable(cx) {
+                let is_external_app = self
+                    .runtime
+                    .controller()
+                    .session(resolved_id)
+                    .is_some_and(|session| session.is_external_app());
+                if activate && !is_external_app && let Err(err) = self.ensure_window_activatable(cx) {
                     return (Err(err), false);
                 }
                 let previous_active = self.runtime.controller().active_session_id();
@@ -4481,19 +4657,23 @@ impl CockpitShell {
                 if let Err(err) = self.runtime.focus_session(resolved_id) {
                     return (Err(ControlError::Core(err)), false);
                 }
-                self.finish_control_focus_transition(
+                let transition = self.finish_control_focus_transition(
                     previous_active != Some(resolved_id),
-                    activate,
+                    activate && !is_external_app,
                     cx,
-                )
-                .map(|()| {
-                    let mut out = BTreeMap::new();
-                    out.insert("focused".into(), JsonValue::Bool(true));
-                    out.insert("active_session_id".into(), session_id_to_json(resolved_id));
-                    out.insert("activated".into(), JsonValue::Bool(activate));
-                    JsonValue::Object(out)
-                })
-                .map_or_else(|err| (Err(err), true), |payload| (Ok(payload), true))
+                );
+                if activate && is_external_app {
+                    self.activate_external_app_for_session(resolved_id);
+                }
+                transition
+                    .map(|()| {
+                        let mut out = BTreeMap::new();
+                        out.insert("focused".into(), JsonValue::Bool(true));
+                        out.insert("active_session_id".into(), session_id_to_json(resolved_id));
+                        out.insert("activated".into(), JsonValue::Bool(activate));
+                        JsonValue::Object(out)
+                    })
+                    .map_or_else(|err| (Err(err), true), |payload| (Ok(payload), true))
             }
             ControlCommand::CycleSession {
                 direction,
@@ -5524,6 +5704,7 @@ impl CockpitShell {
                 self.scroll_pixel_remainder = 0.0;
                 self.user_switched_session = true;
                 self.persist_sessions_now();
+                self.sync_stage_rect_sessions();
                 self.sync_active_session_repo(cx);
                 self.sync_terminal_bridge(self.elapsed_ms());
                 self.focus_handle.focus(window);
@@ -5617,6 +5798,7 @@ impl CockpitShell {
             }
             self.user_switched_session = true;
             self.persist_sessions_now();
+            self.sync_stage_rect_sessions();
             self.sync_active_session_repo(cx);
             self.sync_tickets_to_controller();
             if was_active
@@ -5775,6 +5957,7 @@ impl CockpitShell {
                 self.reconcile_active_session_artifacts(false, cx);
             }
         }
+        self.sync_stage_rect_sessions();
         self.sync_active_session_repo(cx);
         self.sync_terminal_bridge(self.elapsed_ms());
         if self.terminal_bridge.is_some() {
@@ -5785,7 +5968,7 @@ impl CockpitShell {
         }
     }
 
-    /// Focuses `session_id`, marks the terminal snapshot dirty, syncs the active repository, and returns keyboard focus to the terminal.
+    /// Focuses `session_id`, marks the terminal snapshot dirty, syncs the active repository, and returns keyboard focus to the terminal (or activates the external app for External App Sessions).
     pub(crate) fn focus_session_by_id(
         &mut self,
         session_id: SessionId,
@@ -5801,7 +5984,104 @@ impl CockpitShell {
             self.last_error = Some(err.to_string());
         } else {
             self.finish_session_focus_change(previous_active != Some(session_id), Some(window), cx);
+            self.sync_stage_rect_from_window(window);
+            if self
+                .runtime
+                .controller()
+                .session(session_id)
+                .is_some_and(|session| session.is_external_app())
+            {
+                self.activate_external_app_for_session(session_id);
+            }
         }
+        cx.notify();
+    }
+
+    /// Publishes the live Session registry and active selection into `stage_rect_hub` for zero-polling `watch-stage` subscribers.
+    fn sync_stage_rect_sessions(&self) {
+        let controller = self.runtime.controller();
+        self.stage_rect_hub.update_sessions(
+            controller.active_session_id(),
+            controller
+                .sessions()
+                .iter()
+                .map(|session| (session.id, session.external_app.clone())),
+        );
+    }
+
+    /// Queries AppKit window metrics and OS frontmost app and pushes them atomically into `stage_rect_hub`.
+    fn sync_stage_rect_from_window(&self, window: &Window) {
+        let metrics = macos_window::query_window_stage_metrics(window);
+        let frontmost = macos_window::query_frontmost_application();
+        self.stage_rect_hub
+            .update_window_and_frontmost(metrics, frontmost);
+    }
+
+    /// Records the center stage's GPUI window-local bounds into `stage_rect_hub` for `stage-rect` / `watch-stage`.
+    fn record_stage_local_bounds(&self, bounds: Bounds<Pixels>) {
+        self.stage_rect_hub
+            .update_stage_local_bounds(macos_window::StageLocalBounds {
+                x: f32::from(bounds.origin.x),
+                y: f32::from(bounds.origin.y),
+                width: f32::from(bounds.size.width),
+                height: f32::from(bounds.size.height),
+            });
+    }
+
+    /// Safely activates/raises the external macOS application paired with `session_id` (no-op in `sim_mode`).
+    fn activate_external_app_for_session(&mut self, session_id: SessionId) {
+        if self.sim_mode {
+            return;
+        }
+        let Some(target) = self
+            .runtime
+            .controller()
+            .session(session_id)
+            .and_then(|session| session.external_app.clone())
+        else {
+            return;
+        };
+        if let Err(err) = macos_window::activate_external_app(&target) {
+            self.last_error = Some(err);
+        }
+    }
+
+    /// Toggles non-native borderless full-screen mode on the active display's regular Desktop Space (`Cmd+Shift+F`).
+    fn toggle_borderless_full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_enabled = self.borderless_fullscreen.is_none();
+        self.set_borderless_full_screen(next_enabled, window, cx);
+    }
+
+    /// Explicitly enters (`true`) or exits (`false`) non-native borderless full-screen mode.
+    fn set_borderless_full_screen(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sim_mode {
+            return;
+        }
+        if enabled {
+            if self.borderless_fullscreen.is_some() {
+                return;
+            }
+            match macos_window::enter_borderless_full_screen(window) {
+                Ok(Some(saved)) => {
+                    self.borderless_fullscreen = Some(saved);
+                    self.last_error = None;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.last_error = Some(err);
+                }
+            }
+        } else if let Some(saved) = self.borderless_fullscreen.take()
+            && let Err(err) = macos_window::exit_borderless_full_screen(window, saved)
+        {
+            self.last_error = Some(err);
+        }
+        self.sync_stage_rect_from_window(window);
         cx.notify();
     }
 
@@ -7085,6 +7365,12 @@ impl CockpitShell {
                     true,
                 )
             }
+            UiNavigationTarget::BorderlessFullScreen { .. } => (
+                Err(ControlError::ExecutionFailed(
+                    "borderless_fullscreen must run on the async window dispatcher".into(),
+                )),
+                false,
+            ),
         }
     }
 
@@ -12886,6 +13172,7 @@ impl CockpitShell {
         Option<Arc<TerminalSnapshot>>,
         Option<owo_mux_core::TerminalSelection>,
     ) {
+        self.record_stage_local_bounds(bounds);
         let previous_error = self.last_error.clone();
         let line_height_px = self.active_terminal_line_height_px();
         let padding_x_px = f32::from(clamp_terminal_padding_px(
@@ -14452,6 +14739,19 @@ impl CockpitShell {
             return true;
         }
 
+        if is_toggle_borderless_fullscreen_shortcut(
+            key,
+            KeyModifiers {
+                control,
+                alt,
+                shift,
+                platform: true,
+            },
+        ) {
+            self.toggle_borderless_full_screen(window, cx);
+            return true;
+        }
+
         if shift && !alt {
             if key.eq_ignore_ascii_case("t") {
                 self.toggle_tickets_panel(window, cx);
@@ -14649,7 +14949,25 @@ impl CockpitShell {
         let ambient_visible = self.ambient_sliver.is_visible();
         let shell_entity = cx.entity().clone();
         let active_session_id = self.runtime.controller().active_session_id();
+        let active_external_app = active_session_id.and_then(|id| {
+            self.runtime
+                .controller()
+                .session(id)
+                .filter(|session| session.is_external_app())
+                .map(|session| {
+                    (
+                        session.id,
+                        session.title.clone(),
+                        session.status,
+                        session
+                            .external_app
+                            .as_ref()
+                            .and_then(|target| target.subtitle.clone()),
+                    )
+                })
+        });
         let has_active_session = active_session_id.is_some();
+        let has_active_terminal_session = has_active_session && active_external_app.is_none();
         let hovered_link = (!self.has_open_overlay(active_session_id))
             .then(|| self.hovered_terminal_link.clone())
             .flatten();
@@ -14710,7 +15028,7 @@ impl CockpitShell {
             .border_color(rgb(effective_terminal_bg))
             .overflow_hidden()
             .can_drop(move |dragged, _window, _cx| {
-                has_active_session
+                has_active_terminal_session
                     && dragged
                         .downcast_ref::<ExternalPaths>()
                         .is_some_and(|paths| !paths.paths().is_empty())
@@ -14733,7 +15051,95 @@ impl CockpitShell {
             .on_scroll_wheel(cx.listener(|shell, event, _window, cx| {
                 shell.handle_scroll_wheel(event, cx);
             }))
-            .child(if has_active_session {
+            .child(if let Some((ext_session_id, ext_title, ext_status, ext_subtitle)) =
+                active_external_app
+            {
+                let shell_for_bounds = cx.entity().clone();
+                let bounds_tracker = canvas(
+                    move |bounds, window, cx| {
+                        shell_for_bounds.update(cx, |shell, _cx| {
+                            shell.record_stage_local_bounds(bounds);
+                            shell.sync_stage_rect_from_window(window);
+                        });
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0();
+                let status_text = match ext_status {
+                    SessionStatus::Running => "Running",
+                    SessionStatus::NeedsAttention => "Needs Attention",
+                    SessionStatus::Error => "Error",
+                    SessionStatus::Stopped => "Stopped",
+                };
+                let status_color = match ext_status {
+                    SessionStatus::Running => colors.status_running,
+                    SessionStatus::NeedsAttention => colors.status_attention,
+                    SessionStatus::Error => colors.status_error,
+                    SessionStatus::Stopped => colors.text_muted,
+                };
+                div()
+                    .id("external-app-stage-placeholder")
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .when(ambient_visible, |el| {
+                        el.pt(px(AMBIENT_TERMINAL_TOP_INSET_PX))
+                    })
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(bounds_tracker)
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(colors.text_primary))
+                            .child(format!("External App · {ext_title}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(rgb(status_color))
+                            .child(status_text)
+                            .when_some(ext_subtitle, |el, sub| {
+                                el.child(
+                                    div()
+                                        .text_color(rgb(colors.text_secondary))
+                                        .child(format!("· {sub}")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("external-app-focus-button")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(colors.border_accent))
+                            .bg(rgb(colors.bg_surface))
+                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(rgb(colors.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    shell.activate_external_app_for_session(ext_session_id);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Focus App"),
+                    )
+            } else if has_active_session {
                 div()
                     .id("terminal-surface-wrapper")
                     .flex_1()
@@ -16222,6 +16628,14 @@ impl CockpitShell {
                 kind: PaletteActionKind::CyclePanelLayout,
             },
             QuickActionSpec {
+                id: "action:toggle-borderless-fullscreen",
+                title: "Toggle Borderless Full Screen",
+                subtitle: "Fill the active display on the current Desktop Space without Mission Control swipe".into(),
+                keywords: "fullscreen borderless maximize display space window",
+                shortcut: Some("⇧⌘F"),
+                kind: PaletteActionKind::ToggleBorderlessFullScreen,
+            },
+            QuickActionSpec {
                 id: "action:toggle-right-drawer",
                 title: "Toggle Right Drawer",
                 subtitle: "Show or hide the Tickets / Artifacts right drawer".into(),
@@ -16666,6 +17080,9 @@ impl CockpitShell {
                 PaletteActionKind::ToggleDebugMode => self.toggle_debug_mode(cx),
                 PaletteActionKind::ToggleDebugHud => self.toggle_debug_hud(cx),
                 PaletteActionKind::RunDebugBenchmark => self.trigger_debug_benchmark(cx),
+                PaletteActionKind::ToggleBorderlessFullScreen => {
+                    self.toggle_borderless_full_screen(window, cx);
+                }
             },
         }
     }
@@ -19164,6 +19581,15 @@ fn is_toggle_session_tracker_shortcut(key: &str, modifiers: KeyModifiers) -> boo
         && key.eq_ignore_ascii_case("s")
 }
 
+/// Returns `true` when `key` + `modifiers` matches `Cmd+Shift+F` (without Ctrl or Option) to toggle non-native borderless full screen.
+fn is_toggle_borderless_fullscreen_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.platform
+        && modifiers.shift
+        && !modifiers.control
+        && !modifiers.alt
+        && key.eq_ignore_ascii_case("f")
+}
+
 /// Keyboard routing outcome while the multi-Host System Monitor modal is open (`RULE-024`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SystemMonitorKeyAction {
@@ -19708,6 +20134,7 @@ fn start_control_socket_listener(
     options: &LaunchOptions,
     ui_heartbeat: Arc<UiHeartbeat>,
     pty_pids: PtyPidProvider,
+    stage_hub: Option<Arc<macos_window::StageRectHub>>,
     control_wakeup: WakeupSignal,
 ) -> (
     Option<mpsc::Receiver<PendingControlRequest>>,
@@ -19726,11 +20153,12 @@ fn start_control_socket_listener(
     let policy = McpPolicy::with_orchestrate(options.allow_orchestrate || config.allow_orchestrate);
     let (tx, rx) = mpsc::channel::<PendingControlRequest>();
 
-    match UnixControlListener::bind_with_heartbeat_and_pty_pids(
+    match UnixControlListener::bind_with_heartbeat_pty_pids_and_stage_hub(
         socket_path,
         policy,
         ui_heartbeat,
         pty_pids,
+        stage_hub,
         move |command| {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let timed_out = Arc::new(AtomicBool::new(false));
@@ -22232,6 +22660,22 @@ mod tests {
             key_modifiers(false, false, false, true)
         ));
         assert!(!is_toggle_session_tracker_shortcut("m", cmd_shift));
+
+        assert!(is_toggle_borderless_fullscreen_shortcut("f", cmd_shift));
+        assert!(is_toggle_borderless_fullscreen_shortcut("F", cmd_shift));
+        assert!(!is_toggle_borderless_fullscreen_shortcut("f", cmd_only));
+        assert!(!is_toggle_borderless_fullscreen_shortcut(
+            "f",
+            key_modifiers(true, true, false, false)
+        ));
+        assert!(!is_toggle_borderless_fullscreen_shortcut(
+            "f",
+            key_modifiers(true, true, false, true)
+        ));
+        assert!(!is_toggle_borderless_fullscreen_shortcut(
+            "f",
+            key_modifiers(true, false, true, true)
+        ));
 
         let plain = key_modifiers(false, false, false, false);
         let shift_only = key_modifiers(false, false, false, true);

@@ -1140,7 +1140,7 @@ pub(super) fn resolve_cmd_b_breathing_colors(
     }
 }
 
-/// Applies organic staggered-interval breathing outline and subtle warm surface tint to a Session needing attention (`RULE-024`, `RULE-027`).
+/// Applies organic staggered-interval breathing outline and subtle surface tint to a Session needing attention (yellow) or in error (red) (`RULE-024`, `RULE-027`).
 fn apply_attention_breathing_palette(
     palette: SessionItemPalette,
     session_seed: u64,
@@ -1149,26 +1149,23 @@ fn apply_attention_breathing_palette(
     now_ms: u64,
     colors: ThemeColors,
 ) -> SessionItemPalette {
-    let needs_attention_breath = !matches!(status, SessionStatus::Error)
-        && (unread_attention || matches!(status, SessionStatus::NeedsAttention));
-    if !needs_attention_breath {
+    let breathing_accent = if matches!(status, SessionStatus::Error) {
+        Some(colors.status_error)
+    } else if unread_attention || matches!(status, SessionStatus::NeedsAttention) {
+        Some(colors.status_attention)
+    } else {
+        None
+    };
+    let Some(accent_color) = breathing_accent else {
         return palette;
-    }
+    };
     let breath = theme::organic_attention_breath_intensity(now_ms, session_seed);
-    let dim_attention = theme::blend_rgb(
-        colors.border_subtle,
-        colors.status_attention,
-        ATTENTION_BREATH_REST_MIX,
-    );
+    let dim_accent = theme::blend_rgb(colors.border_subtle, accent_color, ATTENTION_BREATH_REST_MIX);
     SessionItemPalette {
-        border_color: Some(theme::blend_rgb(
-            dim_attention,
-            colors.status_attention,
-            breath,
-        )),
+        border_color: Some(theme::blend_rgb(dim_accent, accent_color, breath)),
         bg_color: theme::blend_rgb(
             palette.bg_color,
-            colors.status_attention,
+            accent_color,
             ATTENTION_BREATH_BG_TINT_MAX * breath,
         ),
     }
@@ -2478,11 +2475,15 @@ pub(crate) fn render_sidebar_panel(
             render_status_ring(session_id, session.status, colors)
         };
 
+        let external_subtitle = session
+            .external_app
+            .as_ref()
+            .and_then(|target| target.subtitle.as_deref());
         let buddy_note = matching_buddy.and_then(|buddy| buddy.note.as_deref());
         let subtitle = build_sidebar_row_subtitle(
             session.status,
             session.telemetry.context_used_percent,
-            buddy_note,
+            external_subtitle.or(buddy_note),
             colors,
         );
         let row_rename = active_rename.filter(|state| state.session_id() == Some(session_id));
@@ -4598,19 +4599,6 @@ mod tests {
             "Show Context Drawer · Cycle Panels (⌘B)"
         );
 
-        let error_palette =
-            resolve_session_item_palette(false, true, SessionStatus::Error, false, colors);
-        assert_eq!(
-            super::apply_attention_breathing_palette(
-                error_palette,
-                7,
-                true,
-                SessionStatus::Error,
-                1_200,
-                colors,
-            ),
-            error_palette
-        );
         let running_palette =
             resolve_session_item_palette(true, false, SessionStatus::Running, false, colors);
         assert_eq!(
@@ -4624,6 +4612,19 @@ mod tests {
             ),
             running_palette
         );
+        let stopped_palette =
+            resolve_session_item_palette(false, false, SessionStatus::Stopped, false, colors);
+        assert_eq!(
+            super::apply_attention_breathing_palette(
+                stopped_palette,
+                7,
+                false,
+                SessionStatus::Stopped,
+                1_200,
+                colors,
+            ),
+            stopped_palette
+        );
 
         let attention_base = resolve_session_item_palette(
             false,
@@ -4632,8 +4633,8 @@ mod tests {
             false,
             colors,
         );
-        let mut saw_rest = false;
-        let mut saw_bright = false;
+        let mut saw_attention_rest = false;
+        let mut saw_attention_bright = false;
         let dim_attention = theme::blend_rgb(colors.border_subtle, colors.status_attention, 0.35);
         for t in (0..12_000u64).step_by(50) {
             let modulated = super::apply_attention_breathing_palette(
@@ -4645,20 +4646,67 @@ mod tests {
                 colors,
             );
             if modulated.border_color == Some(dim_attention) {
-                saw_rest = true;
+                saw_attention_rest = true;
                 assert_eq!(modulated.bg_color, attention_base.bg_color);
             }
             if modulated.border_color == Some(colors.status_attention) {
-                saw_bright = true;
+                saw_attention_bright = true;
             }
         }
         assert!(
-            saw_rest,
+            saw_attention_rest,
             "expected resting dim-amber outline during organic pause"
         );
         assert!(
-            saw_bright,
+            saw_attention_bright,
             "expected peak full-attention outline during organic breath"
+        );
+
+        let error_base =
+            resolve_session_item_palette(false, false, SessionStatus::Error, false, colors);
+        let mut saw_error_rest = false;
+        let mut saw_error_bright = false;
+        let mut saw_phase_difference = false;
+        let dim_error = theme::blend_rgb(colors.border_subtle, colors.status_error, 0.35);
+        for t in (0..12_000u64).step_by(50) {
+            let modulated_a = super::apply_attention_breathing_palette(
+                error_base,
+                7,
+                false,
+                SessionStatus::Error,
+                t,
+                colors,
+            );
+            let modulated_b = super::apply_attention_breathing_palette(
+                error_base,
+                19,
+                false,
+                SessionStatus::Error,
+                t,
+                colors,
+            );
+            if modulated_a.border_color == Some(dim_error) {
+                saw_error_rest = true;
+                assert_eq!(modulated_a.bg_color, error_base.bg_color);
+            }
+            if modulated_a.border_color == Some(colors.status_error) {
+                saw_error_bright = true;
+            }
+            if modulated_a.border_color != modulated_b.border_color {
+                saw_phase_difference = true;
+            }
+        }
+        assert!(
+            saw_error_rest,
+            "expected resting dim-red outline during organic error pause"
+        );
+        assert!(
+            saw_error_bright,
+            "expected peak full-error red outline during organic error breath"
+        );
+        assert!(
+            saw_phase_difference,
+            "expected distinct sessions to breathe with independent SplitMix64 phases"
         );
     }
 }

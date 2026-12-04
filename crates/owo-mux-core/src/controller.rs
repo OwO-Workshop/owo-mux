@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use crate::agent_detect::DetectedAgentKind;
 use crate::agents::is_valid_agent_id;
 use crate::domain::{
-    Buddy, BuddyId, BuddySpecies, Host, HostId, KeepAliveState, Panel, PanelId, PanelSlot,
-    RightDrawerTab, Session, SessionFolder, SessionId, SessionStatus, SessionTelemetry, Ticket,
-    TicketId, TicketState, sanitize_folder_name,
+    Buddy, BuddyId, BuddySpecies, ExternalAppTarget, Host, HostId, KeepAliveState, Panel, PanelId,
+    PanelSlot, RightDrawerTab, Session, SessionFolder, SessionId, SessionStatus, SessionTelemetry,
+    Ticket, TicketId, TicketState, sanitize_folder_name, validate_external_app_subtitle,
 };
 use crate::error::CoreError;
 use crate::settings::debug_overlay_next_deadline_ms;
@@ -592,6 +592,7 @@ impl CockpitController {
             detected_agent: DetectedAgentKind::Shell,
             agent_profile: None,
             folder_id: None,
+            external_app: None,
         });
         self.buddies.push(Buddy {
             id: buddy_id,
@@ -602,6 +603,187 @@ impl CockpitController {
         self.active_session_id = Some(session_id);
 
         Ok(session_id)
+    }
+
+    /// Registers or idempotently updates a generic external desktop app Session on `host_id`.
+    ///
+    /// Upsert matching checks `pid` (when `Some`), else `bundle_id` (when `Some`), else `app_name`
+    /// (when `Some`). Optional `folder` matches an existing folder by ID or case-insensitive name,
+    /// creating a new folder if none matches. Preserves existing active focus when another Session
+    /// is already active so background registration never steals keyboard focus.
+    pub fn register_external_app_session(
+        &mut self,
+        host_id: &HostId,
+        title: String,
+        target: ExternalAppTarget,
+        folder: Option<&str>,
+    ) -> Result<SessionId, CoreError> {
+        if !self.hosts.iter().any(|host| &host.id == host_id) {
+            return Err(CoreError::UnknownHost(host_id.clone()));
+        }
+        let trimmed_title = title.trim();
+        if trimmed_title.is_empty() {
+            return Err(CoreError::EmptySessionTitle);
+        }
+        if trimmed_title.chars().any(char::is_control) {
+            return Err(CoreError::InvalidConfig {
+                key: "title".into(),
+                message: "session title cannot contain control characters".into(),
+            });
+        }
+        let validated_target = target.validated()?;
+        let normalized_folder = match folder {
+            Some(raw) => Some(normalize_folder_name(raw)?),
+            None => None,
+        };
+
+        let matched_index = self.find_matching_external_app_session(&validated_target);
+        let resolved_folder_id = match normalized_folder {
+            Some(folder_name_or_id) => Some(self.resolve_or_create_folder_id(&folder_name_or_id)?),
+            None => None,
+        };
+
+        if let Some(index) = matched_index {
+            let session = &mut self.sessions[index];
+            session.title = trimmed_title.to_string();
+            if let Some(ref mut existing) = session.external_app {
+                if validated_target.pid.is_some() {
+                    existing.pid = validated_target.pid;
+                }
+                if validated_target.bundle_id.is_some() {
+                    existing.bundle_id = validated_target.bundle_id;
+                }
+                if validated_target.app_name.is_some() {
+                    existing.app_name = validated_target.app_name;
+                }
+                if validated_target.subtitle.is_some() {
+                    existing.subtitle = validated_target.subtitle;
+                }
+            } else {
+                session.external_app = Some(validated_target);
+            }
+            if let Some(folder_id) = resolved_folder_id {
+                session.folder_id = Some(folder_id);
+            }
+            return Ok(session.id);
+        }
+
+        let current_raw_id = self.next_entity_raw_id;
+        let next_raw_id = current_raw_id
+            .checked_add(1)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        let sequence_index = usize::try_from(current_raw_id - INITIAL_ENTITY_ID)
+            .map_err(|_| CoreError::ArithmeticOverflow)?;
+
+        let session_id = SessionId::new(current_raw_id);
+        let buddy_id = BuddyId::new(current_raw_id);
+        let species = BuddySpecies::from_sequence(sequence_index);
+
+        self.next_entity_raw_id = next_raw_id;
+        self.sessions.push(Session {
+            id: session_id,
+            title: trimmed_title.to_string(),
+            host_id: host_id.clone(),
+            working_directory: None,
+            status: SessionStatus::Running,
+            buddy_id,
+            linked_ticket_id: None,
+            unread_attention: false,
+            telemetry: SessionTelemetry::default(),
+            detected_agent: DetectedAgentKind::Shell,
+            agent_profile: None,
+            folder_id: resolved_folder_id,
+            external_app: Some(validated_target),
+        });
+        self.buddies.push(Buddy {
+            id: buddy_id,
+            session_id,
+            species,
+            note: None,
+        });
+        if self.active_session_id.is_none() {
+            self.active_session_id = Some(session_id);
+        }
+
+        Ok(session_id)
+    }
+
+    /// Updates a Session's optional custom Sidebar subtitle (stored on `external_app.subtitle` for
+    /// external app Sessions, or `buddy.note` for standard Sessions).
+    pub fn set_session_subtitle(
+        &mut self,
+        session_id: SessionId,
+        raw_subtitle: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let normalized = match raw_subtitle {
+            Some(raw) => validate_external_app_subtitle(raw)?,
+            None => None,
+        };
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        if let Some(ref mut external_app) = session.external_app {
+            external_app.subtitle = normalized;
+        } else if let Some(buddy) = self
+            .buddies
+            .iter_mut()
+            .find(|candidate| candidate.session_id == session_id)
+        {
+            buddy.note = normalized;
+        }
+        Ok(())
+    }
+
+    /// Finds an existing external app Session matching `pid` (if `Some`), else `bundle_id` (if `Some`), else `app_name` (if `Some`).
+    fn find_matching_external_app_session(&self, target: &ExternalAppTarget) -> Option<usize> {
+        if let Some(pid) = target.pid
+            && let Some(idx) = self.sessions.iter().position(|session| {
+                session
+                    .external_app
+                    .as_ref()
+                    .is_some_and(|existing| existing.pid == Some(pid))
+            })
+        {
+            return Some(idx);
+        }
+        if let Some(bundle_id) = target.bundle_id.as_deref()
+            && let Some(idx) = self.sessions.iter().position(|session| {
+                session.external_app.as_ref().is_some_and(|existing| {
+                    existing
+                        .bundle_id
+                        .as_deref()
+                        .is_some_and(|existing_id| existing_id.eq_ignore_ascii_case(bundle_id))
+                })
+            })
+        {
+            return Some(idx);
+        }
+        if let Some(app_name) = target.app_name.as_deref()
+            && let Some(idx) = self.sessions.iter().position(|session| {
+                session.external_app.as_ref().is_some_and(|existing| {
+                    existing
+                        .app_name
+                        .as_deref()
+                        .is_some_and(|existing_name| existing_name.eq_ignore_ascii_case(app_name))
+                })
+            })
+        {
+            return Some(idx);
+        }
+        None
+    }
+
+    /// Resolves an existing folder ID by exact ID or case-insensitive name, or creates a new folder.
+    fn resolve_or_create_folder_id(&mut self, name_or_id: &str) -> Result<String, CoreError> {
+        if let Some(existing) = self.folders.iter().find(|folder| {
+            folder.id == name_or_id || folder.name.eq_ignore_ascii_case(name_or_id)
+        }) {
+            return Ok(existing.id.clone());
+        }
+        let created = self.create_folder(name_or_id)?;
+        Ok(created.id)
     }
 
     /// Undoes the most recently created Session if its backend failed to spawn, restoring prior focus and ID counter.

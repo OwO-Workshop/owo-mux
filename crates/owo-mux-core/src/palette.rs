@@ -907,6 +907,8 @@ pub enum PaletteActionKind {
     ToggleDebugHud,
     /// Runs the repeatable in-app performance benchmark suite (requires Debug Mode).
     RunDebugBenchmark,
+    /// Toggles non-native borderless full-screen mode on the current Desktop Space (`Cmd+Shift+F`).
+    ToggleBorderlessFullScreen,
 }
 
 /// Artifact and WASM Panel actions surfaced in the Command Palette.

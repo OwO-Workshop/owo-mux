@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use owo_mux_app::control_socket::{
     CliCommand, cli_usage_text, format_cli_error_json, format_ctl_error_json, parse_cli_args,
-    run_ctl_cli, run_health_cli, run_mcp_stdio,
+    run_ctl_cli, run_health_cli, run_mcp_stdio, run_watch_stage_cli,
 };
 use owo_mux_app::{LaunchOptions, launch_app_with_options};
 
@@ -52,6 +52,16 @@ fn main() -> ExitCode {
                 println!("{}", payload.to_json_string());
                 ExitCode::SUCCESS
             }
+            Err(err) => {
+                println!("{}", format_ctl_error_json(&err).to_json_string());
+                ExitCode::FAILURE
+            }
+        },
+        Ok(CliCommand::WatchStage {
+            session_id,
+            socket_path,
+        }) => match run_watch_stage_cli(session_id, socket_path) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 println!("{}", format_ctl_error_json(&err).to_json_string());
                 ExitCode::FAILURE

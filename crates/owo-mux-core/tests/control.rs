@@ -290,7 +290,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 45);
+    assert_eq!(tool_names.len(), 48);
     for expected in [
         "get_state",
         "get_settings",
@@ -330,6 +330,9 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "set_buddy_note",
         "list_sessions",
         "get_session_status",
+        "register_external_app_session",
+        "set_session_status",
+        "get_session_stage_rect",
         "focus_session",
         "cycle_session",
         "focus_next_attention",
@@ -377,7 +380,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 57);
+    assert_eq!(opt_in_names.len(), 60);
     for orchestrate_tool in [
         "create_session",
         "dispatch_ticket",
@@ -6483,6 +6486,137 @@ fn mcp_debug_hud_and_benchmark_gate_fail_closed_and_track_state() -> TestResult 
             .iter()
             .any(|t| t.get("name").and_then(JsonValue::as_str) == Some("run_debug_benchmark"))
     );
+
+    Ok(())
+}
+
+#[test]
+fn external_app_session_mcp_round_trip_status_transitions_and_stage_rect_contract() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let registered = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Render Monitor","bundle_id":"com.example.render","app_name":"Render Monitor","pid":5150,"folder":"Companions"}}}"#,
+    )?)?;
+    let ext_id = registered
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing session_id in register_external_app_session response")?;
+    assert_eq!(ext_id, 2);
+
+    let upserted = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Render Monitor v2","pid":5150}}}"#,
+    )?)?;
+    assert_eq!(
+        upserted.get("session_id").and_then(JsonValue::as_u64),
+        Some(ext_id)
+    );
+
+    let attention = extract_tool_payload(&call_mcp(
+        &mut server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{"name":"set_session_status","arguments":{{"session_id":{ext_id},"status":"needs_attention","subtitle":"Approval needed"}}}}}}"#
+        ),
+    )?)?;
+    assert_eq!(
+        attention.get("status").and_then(JsonValue::as_str),
+        Some("needs_attention")
+    );
+    assert_eq!(
+        attention.get("unread_attention").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        attention
+            .get("external_app")
+            .and_then(|ext| ext.get("subtitle"))
+            .and_then(JsonValue::as_str),
+        Some("Approval needed")
+    );
+
+    let errored = extract_tool_payload(&call_mcp(
+        &mut server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{{"name":"set_session_status","arguments":{{"session_id":{ext_id},"status":"error","subtitle":"Connection lost"}}}}}}"#
+        ),
+    )?)?;
+    assert_eq!(
+        errored.get("status").and_then(JsonValue::as_str),
+        Some("error")
+    );
+    assert_eq!(
+        errored
+            .get("external_app")
+            .and_then(|ext| ext.get("bundle_id"))
+            .and_then(JsonValue::as_str),
+        Some("com.example.render")
+    );
+
+    let stopped = extract_tool_payload(&call_mcp(
+        &mut server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{{"name":"set_session_status","arguments":{{"session_id":{ext_id},"status":"stopped","subtitle":""}}}}}}"#
+        ),
+    )?)?;
+    assert_eq!(
+        stopped.get("status").and_then(JsonValue::as_str),
+        Some("stopped")
+    );
+    assert_eq!(
+        stopped
+            .get("external_app")
+            .and_then(|ext| ext.get("subtitle")),
+        Some(&JsonValue::Null)
+    );
+
+    let rect = extract_tool_payload(&call_mcp(
+        &mut server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{{"name":"get_session_stage_rect","arguments":{{"session_id":{ext_id}}}}}}}"#
+        ),
+    )?)?;
+    assert_eq!(rect.get("session_id").and_then(JsonValue::as_u64), Some(ext_id));
+    assert_eq!(rect.get("selected").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(rect.get("mux_visible").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(rect.get("mux_frontmost").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(rect.get("native_fullscreen").and_then(JsonValue::as_bool), Some(false));
+    assert!(rect.get("x").and_then(JsonValue::as_i64).is_some());
+    assert!(rect.get("y").and_then(JsonValue::as_i64).is_some());
+    assert!(rect.get("width").and_then(JsonValue::as_u64).is_some());
+    assert!(rect.get("height").and_then(JsonValue::as_u64).is_some());
+
+    let listed = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}"#,
+    )?)?;
+    let sessions = listed
+        .get("sessions")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing sessions array")?;
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].get("external_app"), Some(&JsonValue::Null));
+    assert_eq!(
+        sessions[1]
+            .get("external_app")
+            .and_then(|ext| ext.get("pid"))
+            .and_then(JsonValue::as_u64),
+        Some(5150)
+    );
+
+    let watch_line = owo_mux_core::encode_control_watch_stage_request(1, SessionId::new(ext_id));
+    let parsed_watch = owo_mux_core::parse_control_watch_stage_request(&watch_line)
+        .ok_or("expected watch_stage request to parse")?
+        .map_err(|(_, err)| err)?;
+    assert_eq!(parsed_watch.1, SessionId::new(ext_id));
+
+    let borderless_cmd = ControlCommand::NavigateUi {
+        target: owo_mux_core::UiNavigationTarget::BorderlessFullScreen { enabled: None },
+    };
+    let borderless_rt =
+        ControlCommand::from_tool_call("navigate_ui", &borderless_cmd.to_wire_params())?;
+    assert_eq!(borderless_cmd, borderless_rt);
 
     Ok(())
 }

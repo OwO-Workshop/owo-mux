@@ -23,6 +23,7 @@ fn make_session(id: u64, title: &str, status: SessionStatus, unread_attention: b
         detected_agent: DetectedAgentKind::Shell,
         agent_profile: None,
         folder_id: None,
+        external_app: None,
     }
 }
 

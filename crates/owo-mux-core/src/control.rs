@@ -25,8 +25,8 @@ use crate::debug_perf::{DEBUG_MODE_REQUIRED_ERROR, run_debug_benchmark_suite};
 #[cfg(any(test, feature = "sim"))]
 use crate::domain::{ArtifactTarget, Host};
 use crate::domain::{
-    HostId, HostKind, Panel, PanelSlot, RightDrawerTab, Session, SessionId, SessionStatus, Ticket,
-    TicketId, TicketState,
+    ExternalAppTarget, HostId, HostKind, Panel, PanelSlot, RightDrawerTab, Session, SessionId,
+    SessionStatus, Ticket, TicketId, TicketState, validate_external_app_subtitle,
 };
 use crate::error::CoreError;
 use crate::ghostty_config::{
@@ -345,6 +345,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "get_keep_alive_status"
         | "list_sessions"
         | "get_session_status"
+        | "get_session_stage_rect"
         | "focus_session"
         | "cycle_session"
         | "focus_next_attention"
@@ -372,6 +373,8 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "set_buddy_species"
         | "set_buddy_sprite"
         | "set_buddy_note"
+        | "register_external_app_session"
+        | "set_session_status"
         | "create_palette"
         | "list_palettes"
         | "delete_palette"
@@ -1534,6 +1537,11 @@ pub enum UiNavigationTarget {
     SidebarMode(SidebarMode),
     /// Open the unified right drawer on `Tickets` or `Artifact` (`artifacts`).
     RightTab(RightDrawerTab),
+    /// Enter (`Some(true)`), exit (`Some(false)`), or toggle (`None`) non-native borderless full screen.
+    BorderlessFullScreen {
+        /// `Some(true)` to enter, `Some(false)` to exit, or `None` to toggle.
+        enabled: Option<bool>,
+    },
 }
 
 impl UiNavigationTarget {
@@ -1552,10 +1560,11 @@ impl UiNavigationTarget {
             Self::DebugHud { .. } => "debug_hud",
             Self::SidebarMode(_) => "sidebar_mode",
             Self::RightTab(_) => "right_tab",
+            Self::BorderlessFullScreen { .. } => "borderless_fullscreen",
         }
     }
 
-    /// Returns the canonical action wire identifier (`open`, `close`, `expanded`, `condensed`, `tickets`, `artifacts`).
+    /// Returns the canonical action wire identifier (`open`, `close`, `expanded`, `condensed`, `tickets`, `artifacts`, `on`, `off`, `toggle`).
     pub const fn action_wire_name(&self) -> &'static str {
         match self {
             Self::Settings { open, .. }
@@ -1579,7 +1588,55 @@ impl UiNavigationTarget {
             Self::RightTab(RightDrawerTab::Tickets) => "tickets",
             Self::RightTab(RightDrawerTab::Artifact) => "artifacts",
             Self::RightTab(RightDrawerTab::Transcripts) => "transcripts",
+            Self::BorderlessFullScreen { enabled: Some(true) } => "on",
+            Self::BorderlessFullScreen {
+                enabled: Some(false),
+            } => "off",
+            Self::BorderlessFullScreen { enabled: None } => "toggle",
         }
+    }
+}
+
+/// Global top-left logical macOS screen rectangle and visibility snapshot for a Session's center stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StageRectSnapshot {
+    /// Tracked Session numeric identifier.
+    pub session_id: SessionId,
+    /// `true` when this Session is currently the active selected Session in OwO Mux.
+    pub selected: bool,
+    /// `true` when the main OwO Mux window is visible (not hidden or miniaturized).
+    pub mux_visible: bool,
+    /// `true` when OwO Mux OR the registered external app (`pid` or `bundle_id`) is frontmost; `false` when any other macOS app is frontmost.
+    pub mux_frontmost: bool,
+    /// `true` when OwO Mux is in native macOS Full Screen (`NSWindowStyleMask::FullScreen`); `false` in normal and borderless full screen.
+    pub native_fullscreen: bool,
+    /// Center stage left edge in global top-left logical macOS screen points.
+    pub x: i32,
+    /// Center stage top edge in global top-left logical macOS screen points.
+    pub y: i32,
+    /// Center stage width in logical macOS points.
+    pub width: u32,
+    /// Center stage height in logical macOS points.
+    pub height: u32,
+}
+
+impl StageRectSnapshot {
+    /// Serializes this snapshot to its exact wire JSON object contract.
+    pub fn to_json(&self) -> JsonValue {
+        let mut obj = BTreeMap::new();
+        obj.insert("session_id".into(), session_id_to_json(self.session_id));
+        obj.insert("selected".into(), JsonValue::Bool(self.selected));
+        obj.insert("mux_visible".into(), JsonValue::Bool(self.mux_visible));
+        obj.insert("mux_frontmost".into(), JsonValue::Bool(self.mux_frontmost));
+        obj.insert(
+            "native_fullscreen".into(),
+            JsonValue::Bool(self.native_fullscreen),
+        );
+        obj.insert("x".into(), JsonValue::Integer(i64::from(self.x)));
+        obj.insert("y".into(), JsonValue::Integer(i64::from(self.y)));
+        obj.insert("width".into(), JsonValue::Integer(i64::from(self.width)));
+        obj.insert("height".into(), JsonValue::Integer(i64::from(self.height)));
+        JsonValue::Object(obj)
     }
 }
 
@@ -1865,6 +1922,33 @@ pub enum ControlCommand {
         /// Target Session ID to query.
         session_id: SessionId,
     },
+    /// Registers or idempotently updates a generic external desktop app Session without creating a PTY.
+    RegisterExternalAppSession {
+        /// Display title rendered on the Sidebar Session card.
+        title: String,
+        /// Optional macOS bundle identifier (`com.example.tool`).
+        bundle_id: Option<String>,
+        /// Optional desktop application display name.
+        app_name: Option<String>,
+        /// Optional positive OS process identifier (`> 0`).
+        pid: Option<u32>,
+        /// Optional Sidebar folder ID or display name (created if absent).
+        folder: Option<String>,
+    },
+    /// Updates a Session's live status (`running|needs_attention|error|stopped`) and optional custom Sidebar subtitle.
+    SetSessionStatus {
+        /// Target Session ID to update.
+        session_id: SessionId,
+        /// Next lifecycle status.
+        status: SessionStatus,
+        /// Optional custom subtitle (`None` leaves existing subtitle unchanged; empty string clears it).
+        subtitle: Option<String>,
+    },
+    /// Returns the live center-stage global top-left screen rectangle and visibility snapshot for `session_id`.
+    GetSessionStageRect {
+        /// Target Session ID to query.
+        session_id: SessionId,
+    },
     /// Focuses a Session by stable ID or 1-based Sidebar index, optionally foregrounding the app window.
     FocusSession {
         /// Session selector (`SessionId` or 1-based Sidebar `Index`).
@@ -1986,6 +2070,7 @@ impl ControlCommand {
             | Self::GetKeepAliveStatus
             | Self::ListSessions { .. }
             | Self::GetSessionStatus { .. }
+            | Self::GetSessionStageRect { .. }
             | Self::FocusSession { .. }
             | Self::CycleSession { .. }
             | Self::FocusNextAttention { .. }
@@ -2019,6 +2104,8 @@ impl ControlCommand {
             | Self::SetTicketFilter { .. }
             | Self::SetBuddySprite { .. }
             | Self::SetBuddyNote { .. }
+            | Self::RegisterExternalAppSession { .. }
+            | Self::SetSessionStatus { .. }
             | Self::CreatePalette { .. }
             | Self::ListPalettes
             | Self::DeletePalette { .. }
@@ -2086,6 +2173,9 @@ impl ControlCommand {
             Self::DeleteBuddySprite { .. } => "delete_buddy_sprite",
             Self::ListSessions { .. } => "list_sessions",
             Self::GetSessionStatus { .. } => "get_session_status",
+            Self::RegisterExternalAppSession { .. } => "register_external_app_session",
+            Self::SetSessionStatus { .. } => "set_session_status",
+            Self::GetSessionStageRect { .. } => "get_session_stage_rect",
             Self::FocusSession { .. } => "focus_session",
             Self::CycleSession { .. } => "cycle_session",
             Self::FocusNextAttention { .. } => "focus_next_attention",
@@ -2756,11 +2846,33 @@ impl ControlCommand {
                             &normalized_action,
                         )?)
                     }
+                    "borderless_fullscreen" => {
+                        if has_ticket_id || has_query || has_session_id || has_tab {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`borderless_fullscreen` does not accept `ticket_id`, `query`, `session_id`, or `tab`".into(),
+                            });
+                        }
+                        let enabled = match normalized_action.as_str() {
+                            "on" | "enter" | "open" => Some(true),
+                            "off" | "exit" | "close" => Some(false),
+                            "toggle" => None,
+                            _ => {
+                                return Err(ControlError::InvalidParams {
+                                    tool: name.into(),
+                                    message: format!(
+                                        "unknown borderless_fullscreen action `{raw_action}` (expected on, off, or toggle)"
+                                    ),
+                                });
+                            }
+                        };
+                        UiNavigationTarget::BorderlessFullScreen { enabled }
+                    }
                     _ => {
                         return Err(ControlError::InvalidParams {
                             tool: name.into(),
                             message: format!(
-                                "unknown UI navigation target `{raw_target}` (expected settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, session_tracker, runbook_popover, debug_hud, sidebar_mode, or right_tab)"
+                                "unknown UI navigation target `{raw_target}` (expected settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, session_tracker, runbook_popover, debug_hud, sidebar_mode, right_tab, or borderless_fullscreen)"
                             ),
                         });
                     }
@@ -3167,6 +3279,93 @@ impl ControlCommand {
                 reject_unknown_keys(name, args, &["session_id"])?;
                 let session_id = require_session_id(name, args)?;
                 Ok(Self::GetSessionStatus { session_id })
+            }
+            "register_external_app_session" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &["title", "bundle_id", "app_name", "pid", "folder"],
+                )?;
+                let title = require_non_empty_string(name, args, "title")?;
+                if title.chars().any(char::is_control) {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "field `title` cannot contain control characters".into(),
+                    });
+                }
+                let bundle_id = optional_non_empty_string(name, args, "bundle_id")?;
+                let app_name = optional_non_empty_string(name, args, "app_name")?;
+                let pid = match args.get("pid") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Integer(value)) if *value > 0 => {
+                        let parsed = u32::try_from(*value).map_err(|_| {
+                            ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "field `pid` exceeds u32 range".into(),
+                            }
+                        })?;
+                        Some(parsed)
+                    }
+                    _ => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "field `pid` must be a positive integer".into(),
+                        });
+                    }
+                };
+                let folder = optional_non_empty_string(name, args, "folder")?;
+                let target = ExternalAppTarget::new(bundle_id, app_name, pid, None).map_err(
+                    |err| ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: err.to_string(),
+                    },
+                )?;
+                Ok(Self::RegisterExternalAppSession {
+                    title,
+                    bundle_id: target.bundle_id,
+                    app_name: target.app_name,
+                    pid: target.pid,
+                    folder,
+                })
+            }
+            "set_session_status" => {
+                reject_unknown_keys(name, args, &["session_id", "status", "subtitle"])?;
+                let session_id = require_session_id(name, args)?;
+                let raw_status = require_non_empty_string(name, args, "status")?;
+                let status = parse_session_status(&raw_status).map_err(|err| {
+                    ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: err.to_string(),
+                    }
+                })?;
+                let subtitle = match args.get("subtitle") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(raw)) => {
+                        let validated = validate_external_app_subtitle(raw).map_err(|err| {
+                            ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: err.to_string(),
+                            }
+                        })?;
+                        Some(validated.unwrap_or_default())
+                    }
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "field `subtitle` must be a string".into(),
+                        });
+                    }
+                };
+                Ok(Self::SetSessionStatus {
+                    session_id,
+                    status,
+                    subtitle,
+                })
+            }
+            "get_session_stage_rect" => {
+                reject_unknown_keys(name, args, &["session_id"])?;
+                let session_id = require_session_id(name, args)?;
+                Ok(Self::GetSessionStageRect { session_id })
             }
             "focus_session" => {
                 reject_unknown_keys(name, args, &["session_id", "index", "activate"])?;
@@ -3914,6 +4113,41 @@ impl ControlCommand {
                 }
             }
             Self::GetSessionStatus { session_id } => {
+                map.insert("session_id".into(), session_id_to_json(*session_id));
+            }
+            Self::RegisterExternalAppSession {
+                title,
+                bundle_id,
+                app_name,
+                pid,
+                folder,
+            } => {
+                map.insert("title".into(), JsonValue::String(title.clone()));
+                if let Some(bundle_id) = bundle_id {
+                    map.insert("bundle_id".into(), JsonValue::String(bundle_id.clone()));
+                }
+                if let Some(app_name) = app_name {
+                    map.insert("app_name".into(), JsonValue::String(app_name.clone()));
+                }
+                if let Some(pid) = pid {
+                    map.insert("pid".into(), JsonValue::Integer(i64::from(*pid)));
+                }
+                if let Some(folder) = folder {
+                    map.insert("folder".into(), JsonValue::String(folder.clone()));
+                }
+            }
+            Self::SetSessionStatus {
+                session_id,
+                status,
+                subtitle,
+            } => {
+                map.insert("session_id".into(), session_id_to_json(*session_id));
+                map.insert("status".into(), JsonValue::String(status.as_str().into()));
+                if let Some(subtitle) = subtitle {
+                    map.insert("subtitle".into(), JsonValue::String(subtitle.clone()));
+                }
+            }
+            Self::GetSessionStageRect { session_id } => {
                 map.insert("session_id".into(), session_id_to_json(*session_id));
             }
             Self::FocusSession { target, activate } => {
@@ -6274,6 +6508,35 @@ pub fn serialize_session_payload(
         "detected_agent".into(),
         JsonValue::String(session.detected_agent.slug().into()),
     );
+    obj.insert(
+        "external_app".into(),
+        match &session.external_app {
+            Some(target) => {
+                let mut ext = BTreeMap::new();
+                ext.insert(
+                    "bundle_id".into(),
+                    optional_str_to_json(target.bundle_id.as_deref()),
+                );
+                ext.insert(
+                    "app_name".into(),
+                    optional_str_to_json(target.app_name.as_deref()),
+                );
+                ext.insert(
+                    "pid".into(),
+                    match target.pid {
+                        Some(pid) => JsonValue::Integer(i64::from(pid)),
+                        None => JsonValue::Null,
+                    },
+                );
+                ext.insert(
+                    "subtitle".into(),
+                    optional_str_to_json(target.subtitle.as_deref()),
+                );
+                JsonValue::Object(ext)
+            }
+            None => JsonValue::Null,
+        },
+    );
     if let Some(view) = buddy_view {
         obj.insert(
             "buddy_species".into(),
@@ -6815,6 +7078,10 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
             | "activate"
             | "quit"
             | "list_sessions"
+            | "get_session_status"
+            | "register_external_app_session"
+            | "set_session_status"
+            | "get_session_stage_rect"
             | "focus_session"
             | "cycle_session"
             | "focus_next_attention"
@@ -7647,6 +7914,49 @@ pub fn encode_control_socket_request(id: i64, command: &ControlCommand) -> Strin
 /// Builds a compact JSON-RPC 2.0 `ctl/call` request line for `owo-mux ctl` over `control.sock`.
 pub fn encode_control_ctl_request(id: i64, command: &ControlCommand) -> String {
     encode_control_method_request("ctl/call", id, command)
+}
+
+/// Builds a compact JSON-RPC 2.0 `ctl/watch_stage` streaming subscription request line for `owo-mux ctl session watch-stage`.
+pub fn encode_control_watch_stage_request(id: i64, session_id: SessionId) -> String {
+    let mut params = BTreeMap::new();
+    params.insert("session_id".into(), session_id_to_json(session_id));
+
+    let mut req = BTreeMap::new();
+    req.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+    req.insert("id".into(), JsonValue::Integer(id));
+    req.insert("method".into(), JsonValue::String("ctl/watch_stage".into()));
+    req.insert("params".into(), JsonValue::Object(params));
+    JsonValue::Object(req).to_json_string()
+}
+
+/// Inspects a raw `control.sock` JSON-RPC line and returns `Some(...)` only when `method == "ctl/watch_stage"`.
+pub fn parse_control_watch_stage_request(
+    line: &str,
+) -> Option<Result<(JsonValue, SessionId), (JsonValue, ControlError)>> {
+    let envelope = match parse_jsonrpc_envelope(line.trim()) {
+        Ok(env) => env,
+        Err(_) => return None,
+    };
+    if envelope.method != "ctl/watch_stage" {
+        return None;
+    }
+    let response_id = envelope.id.unwrap_or(JsonValue::Null);
+    let Some(args) = envelope.params.as_object() else {
+        return Some(Err((
+            response_id,
+            ControlError::InvalidParams {
+                tool: "watch_stage".into(),
+                message: "params must be a JSON object with `session_id`".into(),
+            },
+        )));
+    };
+    if let Err(err) = reject_unknown_keys("watch_stage", args, &["session_id"]) {
+        return Some(Err((response_id, err)));
+    }
+    match require_session_id("watch_stage", args) {
+        Ok(session_id) => Some(Ok((response_id, session_id))),
+        Err(err) => Some(Err((response_id, err))),
+    }
 }
 
 /// Encodes a JSON-RPC 2.0 call request line targeting `method` with `command`'s wire parameters (`RULE-027`).
@@ -8550,6 +8860,76 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         tool_descriptor(
             "get_session_status",
             "Inspect live status, working directory, linked Ticket, and Buddy metadata for a single Session.",
+            json_object_schema(
+                &[(
+                    "session_id",
+                    SchemaType::Scalar("integer"),
+                    "Target Session numeric id",
+                )],
+                &["session_id"],
+            ),
+        ),
+        tool_descriptor(
+            "register_external_app_session",
+            "Register or idempotently update a generic external local desktop application Session in the Sidebar without creating a PTY.",
+            json_object_schema(
+                &[
+                    (
+                        "title",
+                        SchemaType::Scalar("string"),
+                        "Display title rendered on the Sidebar Session card",
+                    ),
+                    (
+                        "bundle_id",
+                        SchemaType::Scalar("string"),
+                        "Optional macOS bundle identifier (e.g. com.example.tool)",
+                    ),
+                    (
+                        "app_name",
+                        SchemaType::Scalar("string"),
+                        "Optional desktop application display name",
+                    ),
+                    (
+                        "pid",
+                        SchemaType::Scalar("integer"),
+                        "Optional positive OS process identifier",
+                    ),
+                    (
+                        "folder",
+                        SchemaType::Scalar("string"),
+                        "Optional Sidebar folder name or ID (created if absent)",
+                    ),
+                ],
+                &["title"],
+            ),
+        ),
+        tool_descriptor(
+            "set_session_status",
+            "Update a Session's live status (running, needs_attention, error, stopped) and optional custom Sidebar subtitle.",
+            json_object_schema(
+                &[
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
+                    (
+                        "status",
+                        SchemaType::Scalar("string"),
+                        "Target status: running, needs_attention, error, or stopped",
+                    ),
+                    (
+                        "subtitle",
+                        SchemaType::Scalar("string"),
+                        "Optional custom subtitle shown under the Sidebar card (empty string clears)",
+                    ),
+                ],
+                &["session_id", "status"],
+            ),
+        ),
+        tool_descriptor(
+            "get_session_stage_rect",
+            "Inspect global top-left logical macOS screen bounds and visibility state for a Session's center stage.",
             json_object_schema(
                 &[(
                     "session_id",
@@ -10134,6 +10514,7 @@ impl ControlServer for SimControlServer {
                         self.runtime.select_right_drawer_tab(tab)?;
                         self.sync_sim_drawer_side_effects();
                     }
+                    UiNavigationTarget::BorderlessFullScreen { enabled: _ } => {}
                 }
                 let ui = self.ui_state_snapshot();
                 let windows = self.windows_state_snapshot();
@@ -10634,6 +11015,58 @@ impl ControlServer for SimControlServer {
             )),
             ControlCommand::GetSessionStatus { session_id } => {
                 execute_get_session_status(self.runtime.controller(), &self.buddies, 0, session_id)
+            }
+            ControlCommand::RegisterExternalAppSession {
+                title,
+                bundle_id,
+                app_name,
+                pid,
+                folder,
+            } => {
+                let target = ExternalAppTarget::new(bundle_id, app_name, pid, None).map_err(
+                    |err| ControlError::InvalidParams {
+                        tool: "register_external_app_session".into(),
+                        message: err.to_string(),
+                    },
+                )?;
+                let session_id = self.runtime.register_external_app_session(
+                    title,
+                    target,
+                    folder.as_deref(),
+                )?;
+                let mut out = BTreeMap::new();
+                out.insert("session_id".into(), session_id_to_json(session_id));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::SetSessionStatus {
+                session_id,
+                status,
+                subtitle,
+            } => {
+                self.runtime.set_session_status_with_subtitle(
+                    session_id,
+                    status,
+                    subtitle.as_deref(),
+                )?;
+                execute_get_session_status(self.runtime.controller(), &self.buddies, 0, session_id)
+            }
+            ControlCommand::GetSessionStageRect { session_id } => {
+                if self.runtime.controller().session(session_id).is_none() {
+                    return Err(ControlError::Core(CoreError::UnknownSession(session_id)));
+                }
+                let selected = self.runtime.controller().active_session_id() == Some(session_id);
+                let snapshot = StageRectSnapshot {
+                    session_id,
+                    selected,
+                    mux_visible: true,
+                    mux_frontmost: true,
+                    native_fullscreen: false,
+                    x: 240,
+                    y: 28,
+                    width: 960,
+                    height: 720,
+                };
+                Ok(snapshot.to_json())
             }
             ControlCommand::FocusSession { target, activate } => {
                 let focused_id = match target {

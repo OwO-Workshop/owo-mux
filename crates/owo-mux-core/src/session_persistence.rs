@@ -693,6 +693,9 @@ where
     let valid_folder_ids: HashSet<&str> = folders.iter().map(|folder| folder.id.as_str()).collect();
 
     for (live_index, session) in controller.sessions().iter().enumerate() {
+        if session.is_external_app() {
+            continue;
+        }
         let is_active = active_id == Some(session.id);
         has_live_active |= is_active;
         let tmux_pane_id = tmux_pane_lookup(session.id);
