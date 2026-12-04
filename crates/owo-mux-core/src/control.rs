@@ -878,7 +878,7 @@ impl PopoverAction {
     }
 }
 
-/// Parses a panel slot identifier (`sidebar`, `buddies`/`buddies_sliver`, `terminal`, `tickets`, `artifact`) (`RULE-027`).
+/// Parses a panel slot identifier (`sidebar`, `buddies`/`buddies_sliver`, `terminal`, `tickets`, `artifact`, `transcripts`/`dictation`) (`RULE-027`).
 pub fn parse_panel_slot(tool: &str, raw: &str) -> Result<PanelSlot, ControlError> {
     match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
         "sidebar" => Ok(PanelSlot::Sidebar),
@@ -886,11 +886,11 @@ pub fn parse_panel_slot(tool: &str, raw: &str) -> Result<PanelSlot, ControlError
         "terminal" => Ok(PanelSlot::Terminal),
         "tickets" => Ok(PanelSlot::Tickets),
         "artifact" | "artifacts" => Ok(PanelSlot::Artifact),
-        "transcript" | "transcripts" => Ok(PanelSlot::Transcripts),
+        "transcript" | "transcripts" | "dictation" => Ok(PanelSlot::Transcripts),
         _ => Err(ControlError::InvalidParams {
             tool: tool.into(),
             message: format!(
-                "unknown panel slot `{raw}` (expected sidebar, buddies, terminal, tickets, artifact, or transcripts)"
+                "unknown panel slot `{raw}` (expected sidebar, buddies, terminal, tickets, artifact, transcripts, or dictation)"
             ),
         }),
     }
@@ -1431,16 +1431,16 @@ pub fn parse_sidebar_mode_arg(tool: &str, raw: &str) -> Result<SidebarMode, Cont
     parse_default_sidebar_mode_arg(tool, raw).map(DefaultSidebarMode::to_sidebar_mode)
 }
 
-/// Parses a right-drawer tab argument (`tickets`, `artifacts`/`artifact`, or `transcripts`) (`RULE-027`).
+/// Parses a right-drawer tab argument (`tickets`, `artifacts`/`artifact`, or `transcripts`/`dictation`) (`RULE-027`).
 pub fn parse_right_drawer_tab_arg(tool: &str, raw: &str) -> Result<RightDrawerTab, ControlError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "tickets" => Ok(RightDrawerTab::Tickets),
         "artifact" | "artifacts" => Ok(RightDrawerTab::Artifact),
-        "transcript" | "transcripts" => Ok(RightDrawerTab::Transcripts),
+        "transcript" | "transcripts" | "dictation" => Ok(RightDrawerTab::Transcripts),
         _ => Err(ControlError::InvalidParams {
             tool: tool.into(),
             message: format!(
-                "unknown right drawer tab `{raw}` (expected tickets, artifacts, or transcripts)"
+                "unknown right drawer tab `{raw}` (expected tickets, artifacts, dictation, or transcripts)"
             ),
         }),
     }

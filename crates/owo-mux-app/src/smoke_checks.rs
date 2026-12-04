@@ -1042,6 +1042,8 @@ pub enum ShotDeltaKind {
     ArtifactHoverPreview,
     /// Live `TerminalSettingsUpdate` styling + `Assembly Line` Ambient preset compared against baseline (`13`).
     TerminalStyling,
+    /// Right Drawer switched to the auto-detected `OwO Speak` `Dictation` 3rd tab (`15`).
+    SpeakDictationTab,
 }
 
 /// Evaluates dimension and delta invariants for a non-baseline smoke shot compared to `baseline`.
@@ -1166,6 +1168,21 @@ pub fn evaluate_delta_shot_checks(
                 candidate,
                 regions.ambient_bar,
                 MIN_PANEL_CONTRAST_DIFF_RATIO,
+            )?);
+            return Ok(checks);
+        }
+        ShotDeltaKind::SpeakDictationTab => {
+            checks.push(check_region_delta(
+                "right_drawer_speak_dictation_tab_delta",
+                baseline,
+                candidate,
+                regions.right_drawer,
+                MIN_TAB_SWITCH_DIFF_RATIO,
+            )?);
+            checks.push(check_panel_non_blank(
+                "right_drawer_speak_dictation_not_blank",
+                candidate,
+                regions.right_drawer,
             )?);
             return Ok(checks);
         }
@@ -1592,6 +1609,7 @@ mod tests {
             ShotDeltaKind::AmbientStylePopover,
             ShotDeltaKind::ArtifactHoverPreview,
             ShotDeltaKind::TerminalStyling,
+            ShotDeltaKind::SpeakDictationTab,
         ] {
             let identical_checks = evaluate_delta_shot_checks(
                 &baseline, &baseline, 1440, 900, 1, &regions, kind,

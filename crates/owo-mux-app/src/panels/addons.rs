@@ -1,7 +1,10 @@
 use std::path::Path;
 
 use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
-use owo_mux_core::{OwOAddonId, ThemeColors, is_macos_app_installed, is_owo_control_installed};
+use owo_mux_core::{
+    OwOAddonId, ThemeColors, detect_owo_speak_installed, is_macos_app_installed,
+    is_owo_control_installed,
+};
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
@@ -27,10 +30,16 @@ pub(crate) struct AddonsPanelState {
 
 impl AddonsPanelState {
     /// Refreshes cached passive local install status flags once when opening the `+` Add-ons popover.
-    pub(crate) fn refresh_installed_statuses(&mut self, home_dir: Option<&Path>) {
+    pub(crate) fn refresh_installed_statuses(
+        &mut self,
+        home_dir: Option<&Path>,
+        current_exe: Option<&Path>,
+        explicit_speak_socket: Option<&str>,
+    ) {
         self.owo_control_installed = is_owo_control_installed(home_dir);
         for (idx, addon) in OwOAddonId::ALL.into_iter().enumerate() {
-            self.installed_flags[idx] = is_addon_locally_installed(addon, home_dir);
+            self.installed_flags[idx] =
+                is_addon_locally_installed(addon, home_dir, current_exe, explicit_speak_socket);
         }
     }
 
@@ -49,7 +58,15 @@ impl AddonsPanelState {
 }
 
 /// Passively checks whether an OwO Line sibling add-on is present locally (zero network).
-pub(crate) fn is_addon_locally_installed(addon: OwOAddonId, home_dir: Option<&Path>) -> bool {
+pub(crate) fn is_addon_locally_installed(
+    addon: OwOAddonId,
+    home_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    explicit_speak_socket: Option<&str>,
+) -> bool {
+    if addon == OwOAddonId::Speak {
+        return detect_owo_speak_installed(home_dir, current_exe, explicit_speak_socket);
+    }
     match addon.macos_app_bundle_name() {
         Some(bundle_name) => is_macos_app_installed(bundle_name, home_dir),
         None => home_dir.is_some_and(|home| {
@@ -126,7 +143,7 @@ pub(crate) fn render_addons_popover_overlay(
                             .border_color(rgb(colors.border_accent))
                     })
                     .tooltip(simple_tooltip_builder(
-                        "Toggle opt-in OwO Speak Transcripts tab (0600 AF_UNIX IPC only)",
+                        "Toggle OwO Speak Dictation tab (persists Always or Hidden; Auto available in Settings)",
                         colors,
                     ))
                     .on_mouse_down(

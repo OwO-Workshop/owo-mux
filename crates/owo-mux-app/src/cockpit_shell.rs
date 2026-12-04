@@ -36,12 +36,13 @@ use owo_mux_core::{
     PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
     PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion,
     PumpOutcome, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact, RightDrawerTab,
-    RightDrawerVisibility, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS,
-    ScreenshotWindow, SessionBackend, SessionHistory, SessionHistoryEntry, SessionHistoryError,
-    SessionId, SessionStatus, SessionTerminalTextSnapshot, SessionTrackerAction,
-    SessionTrackerItem, SettingsStateSnapshot, SettingsTab, SidebarMode, SmartCopyTarget,
-    SpeakBridgeError,
-    SpeakBridgePort, StatusBarInput, StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
+    RightDrawerVisibility, SPEAK_BG_PROBE_INTERVAL_MS, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
+    SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow, SessionBackend, SessionHistory,
+    SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
+    SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot,
+    SettingsTab, SidebarMode, SmartCopyTarget, SpeakBridgeError, SpeakBridgePort,
+    SpeakRefreshDecision, SpeakStoreFingerprint, SpeakTabMode, StatusBarInput,
+    StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalCursor,
     TerminalKeyInput, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
     TerminalScroll, TerminalSettings, TerminalSettingsUpdate, TerminalSize, TerminalSnapshot, ThemeColors,
@@ -58,8 +59,8 @@ use owo_mux_core::{
     clamp_terminal_font_size_px, clamp_terminal_padding_px, clear_dismissed_remote_pane,
     current_epoch_ms, decode_working_directory_path, default_ambient_state_path,
     default_assets_dir, default_ghostty_config_paths, default_session_history_path,
-    default_sessions_state_path, default_settings_path, encode_primary_screen_cmd_shortcut,
-    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    default_sessions_state_path, default_settings_path, detect_owo_speak_installed,
+    encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick, execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
     expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
     format_dropped_paths, format_shell_path, group_tickets, handle_removed_keep_alive_popover,
     is_owo_control_installed, is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command,
@@ -67,12 +68,12 @@ use owo_mux_core::{
     load_session_history, load_sessions_state, match_configured_repo_for_dir,
     merge_repo_ticket_records, normalize_html_artifact_path, parse_local_pack_character_id,
     persisted_adoption_target_index, plan_worktree_dispatch_with_registry,
-    project_status_bar_with_context, record_dismissed_remote_pane,
+    probe_speak_store_fingerprint, project_status_bar_with_context, record_dismissed_remote_pane,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
     resolve_active_session_repo, resolve_addon_handoff, resolve_and_parse_ghostty_import,
-    resolve_relative_artifact_path,
-    resolve_restored_working_directory, resolve_session_tracker_action, resolve_smart_copy_target,
-    resolve_target_session_id, serialize_ambient_state, serialize_ambients_list_payload,
+    resolve_relative_artifact_path, resolve_restored_working_directory,
+    resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
+    resolve_target_session_id, sanitize_speak_terminal_insert_text, serialize_ambient_state, serialize_ambients_list_payload,
     serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
     serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
     serialize_dismiss_toasts_payload, serialize_dispatch_launcher_payload,
@@ -82,8 +83,8 @@ use owo_mux_core::{
     serialize_sessions_state, serialize_settings_state_payload, serialize_terminal_themes_payload,
     serialize_tickets_payload, serialize_tickets_state_payload,
     session_id_to_json, should_auto_adopt_discovered_remote_pane,
-    should_auto_refresh_visible_tickets, step_toast_auto_dismiss_secs, tickets_next_deadline_ms,
-    validate_font_family,
+    should_auto_refresh_visible_tickets, speak_next_deadline_ms, step_toast_auto_dismiss_secs,
+    tickets_next_deadline_ms, validate_font_family,
 };
 
 use crate::app_adapters::{
@@ -107,6 +108,8 @@ use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_enviro
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
 #[cfg(any(test, feature = "sim-harness"))]
+use owo_mux_core::{SpeakSnippet, SpeakStatus, SpeakTranscriptSummary};
+#[cfg(any(test, feature = "sim-harness"))]
 use crate::panels::ArtifactPreviewStatus;
 use crate::panels::{
     AddonsPanelState, AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps,
@@ -115,8 +118,9 @@ use crate::panels::{
     PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
     RightDrawerSliverProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
     SessionTrackerState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
-    SidebarItemSpan, SystemMonitorRenderProps, SystemMonitorState, TicketDetailModalState,
-    TicketsPanelState, TranscriptsPanelState, ZoomModalState, ZoomModalViewport,
+    SidebarItemSpan, SpeakFilterTab, SystemMonitorRenderProps, SystemMonitorState,
+    TicketDetailModalState, TicketsPanelState, TranscriptsPanelState, ZoomModalState,
+    ZoomModalViewport,
     active_builtin_icon_for_session, apply_buddy_picker_sprite, compute_artifact_preview_layout,
     detect_completed_tickets, detect_installed_agents, drop_slot_to_target_index,
     error_should_offer_configure_hosts, render_addon_install_sheet_overlay,
@@ -889,12 +893,24 @@ pub struct CockpitShell {
     _sim_artifact_temp_dir: Option<Arc<SimTempArtifactDir>>,
     /// Parsed `[bridges]` and `[ui].hide_uninstalled_addons` configuration from `mux.toml`.
     bridges_config: BridgesConfig,
+    /// Cached passive local detection flag for `OwO Speak` (re-probed on startup, `⌘R`, `+` open, and 5 s background cadence).
+    speak_installed: bool,
     /// Quiet `+` Add-ons popover and zero-network local install sheet UI state.
     addons_panel: AddonsPanelState,
-    /// Opt-in read-only `OwO Speak` `Transcripts` right-drawer tab state.
+    /// Read-only `OwO Speak` `Dictation` right-drawer tab state.
     transcripts_panel: TranscriptsPanelState,
-    /// Active E-core background task querying `OwO Speak` `control.sock` on demand.
+    /// Active E-core background task querying `OwO Speak` `control.sock`.
     speak_fetch_task: Option<Task<()>>,
+    /// True while an E-core `OwO Speak` fetch is currently in flight (guards against overlapping background polls).
+    speak_fetch_in_flight: bool,
+    /// Last metadata-only `SpeakStoreFingerprint` captured via `symlink_metadata` (zero plaintext reads).
+    speak_last_fingerprint: Option<SpeakStoreFingerprint>,
+    /// Monotonic millisecond timestamp of the last `SpeakStoreFingerprint` metadata check.
+    speak_last_fingerprint_check_ms: Option<u64>,
+    /// Monotonic millisecond timestamp of the last full E-core `control.sock` poll.
+    speak_last_full_poll_ms: Option<u64>,
+    /// Monotonic millisecond timestamp of the last passive `detect_owo_speak_installed` probe.
+    speak_last_install_probe_ms: Option<u64>,
 }
 
 /// Pre-validated simulated shell state produced prior to infallible GPUI entity creation (`RULE-025`).
@@ -1579,10 +1595,24 @@ impl CockpitShell {
             sim_epoch_ms: 0,
             #[cfg(any(test, feature = "sim-harness"))]
             _sim_artifact_temp_dir: None,
+            speak_installed: {
+                let home = std::env::var("HOME").ok().map(PathBuf::from);
+                let current_exe = std::env::current_exe().ok();
+                detect_owo_speak_installed(
+                    home.as_deref(),
+                    current_exe.as_deref(),
+                    bridges_config.speak_socket_path.as_deref(),
+                )
+            },
             bridges_config,
             addons_panel: AddonsPanelState::default(),
             transcripts_panel: TranscriptsPanelState::default(),
             speak_fetch_task: None,
+            speak_fetch_in_flight: false,
+            speak_last_fingerprint: None,
+            speak_last_fingerprint_check_ms: None,
+            speak_last_full_poll_ms: None,
+            speak_last_install_probe_ms: Some(0),
         };
         if shell.keep_alive.is_enabled() {
             shell.sync_keep_alive_power_observer();
@@ -1592,6 +1622,9 @@ impl CockpitShell {
         shell.sync_last_error_toast(startup_ms);
         shell.sync_terminal_bridge(startup_ms);
         shell.sync_status_bar_usage_poll_task(cx);
+        if shell.effective_speak_transcripts_enabled() {
+            shell.refresh_speak_transcripts_inner(false, false, cx);
+        }
         shell.reschedule_deadline_timer(cx);
         shell.pty_wakeup_signal.signal();
         shell.refresh_tickets(cx);
@@ -1962,9 +1995,15 @@ impl CockpitShell {
             sim_epoch_ms,
             _sim_artifact_temp_dir: artifact_temp_dir,
             bridges_config: BridgesConfig::default(),
+            speak_installed: false,
             addons_panel: AddonsPanelState::default(),
             transcripts_panel: TranscriptsPanelState::default(),
             speak_fetch_task: None,
+            speak_fetch_in_flight: false,
+            speak_last_fingerprint: None,
+            speak_last_fingerprint_check_ms: None,
+            speak_last_full_poll_ms: None,
+            speak_last_install_probe_ms: None,
         }
     }
 
@@ -2112,6 +2151,28 @@ impl CockpitShell {
     #[cfg(any(test, feature = "sim-harness"))]
     pub fn sim_set_ambient_preset(&mut self, preset: AmbientPreset, cx: &mut Context<Self>) {
         self.set_ambient_preset(preset, cx);
+    }
+
+    /// Populates simulated `OwO Speak` status, dictations/meetings, and Sentinel Snippets with `speak_installed = true` (`#286`).
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_load_speak_fixture(
+        &mut self,
+        status: SpeakStatus,
+        transcripts: Vec<SpeakTranscriptSummary>,
+        snippets: Vec<SpeakSnippet>,
+        cx: &mut Context<Self>,
+    ) {
+        self.speak_installed = true;
+        self.transcripts_panel.loading = false;
+        self.transcripts_panel.status = Some(status);
+        self.transcripts_panel.transcripts = transcripts;
+        self.transcripts_panel.snippets = snippets;
+        self.transcripts_panel.selected_detail = None;
+        self.transcripts_panel.unavailable_message = None;
+        self.transcripts_panel.security_error = None;
+        self.transcripts_panel.filter_tab = SpeakFilterTab::All;
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        cx.notify();
     }
 
     /// Notifies all 5 cached child panel entities without re-notifying `CockpitShell`.
@@ -2353,13 +2414,29 @@ impl CockpitShell {
             Some(bridge_deadline) => base_deadline.min(bridge_deadline),
             None => base_deadline,
         };
+        let with_speak = if self.sim_mode {
+            with_bridge
+        } else {
+            match speak_next_deadline_ms(
+                self.is_speak_tab_active(),
+                self.effective_speak_transcripts_enabled(),
+                self.speak_fetch_in_flight,
+                self.speak_last_fingerprint_check_ms,
+                self.speak_last_full_poll_ms,
+                self.speak_last_install_probe_ms,
+                now_ms,
+            ) {
+                Some(speak_deadline) => with_bridge.min(speak_deadline),
+                None => with_bridge,
+            }
+        };
         if self.should_blink_cursor() {
             let blink_deadline = self
                 .cursor_blink_next_toggle_ms
                 .unwrap_or_else(|| now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
-            with_bridge.min(blink_deadline)
+            with_speak.min(blink_deadline)
         } else {
-            with_bridge
+            with_speak
         }
     }
 
@@ -2470,6 +2547,8 @@ impl CockpitShell {
         if self.toasts.prune_expired(now_ms) {
             tick_inputs.toast_changed = true;
         }
+
+        self.tick_speak_live_refresh(now_ms, cx);
 
         let tickets_visible = self.is_tickets_visible();
         if should_auto_refresh_visible_tickets(
@@ -3340,7 +3419,7 @@ impl CockpitShell {
                 if slot == PanelSlot::Transcripts && !self.effective_speak_transcripts_enabled() {
                     return (
                         Err(ControlError::ExecutionFailed(
-                            "OwO Speak Transcripts tab is disabled (opt-in required)".into(),
+                            "OwO Speak Dictation tab is unavailable (install OwO Speak or set speak_tab_mode = always)".into(),
                         )),
                         false,
                     );
@@ -3349,7 +3428,8 @@ impl CockpitShell {
                     Ok(visible) => {
                         self.sync_right_drawer_side_effects(cx);
                         if slot == PanelSlot::Transcripts && visible {
-                            self.refresh_speak_transcripts(cx);
+                            self.refresh_speak_transcripts_inner(false, false, cx);
+                            self.reschedule_deadline_timer_if_sooner(cx);
                         }
                         self.last_error = None;
                         let mut out = BTreeMap::new();
@@ -6490,7 +6570,7 @@ impl CockpitShell {
                 {
                     return (
                         Err(ControlError::ExecutionFailed(
-                            "OwO Speak Transcripts tab is disabled (opt-in required)".into(),
+                            "OwO Speak Dictation tab is unavailable (install OwO Speak or set speak_tab_mode = always)".into(),
                         )),
                         false,
                     );
@@ -6501,7 +6581,8 @@ impl CockpitShell {
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
                 if tab == RightDrawerTab::Transcripts {
-                    self.refresh_speak_transcripts(cx);
+                    self.refresh_speak_transcripts_inner(false, false, cx);
+                    self.reschedule_deadline_timer_if_sooner(cx);
                 }
                 cx.notify();
                 let ui = self.ui_state_snapshot(cx);
@@ -6626,6 +6707,8 @@ impl CockpitShell {
             notifications: self.app_settings.notifications,
             status_bar: self.app_settings.status_bar,
             hide_uninstalled_addons: self.effective_hide_uninstalled_addons(),
+            speak_tab_mode: self.app_settings.speak_tab_mode,
+            speak_installed: self.speak_installed,
             speak_transcripts_tab: self.effective_speak_transcripts_enabled(),
             session_override_count,
             hosts,
@@ -6866,6 +6949,12 @@ impl CockpitShell {
             invalidate_all_agy_usage_caches();
             self.trigger_full_refresh_background_probes(cx);
             self.reconcile_active_session_artifacts(true, cx);
+            let installed = self.probe_speak_installed_passive();
+            self.speak_last_install_probe_ms = Some(self.elapsed_ms());
+            self.reconcile_speak_installed(installed, cx);
+            if self.effective_speak_transcripts_enabled() {
+                self.refresh_speak_transcripts_inner(true, true, cx);
+            }
         }
         self.refresh_tickets(cx);
         if tracking_changed {
@@ -8633,7 +8722,8 @@ impl CockpitShell {
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
                 if active_tab == Some(RightDrawerTab::Transcripts) {
-                    self.refresh_speak_transcripts(cx);
+                    self.refresh_speak_transcripts_inner(false, false, cx);
+                    self.reschedule_deadline_timer_if_sooner(cx);
                 }
                 if active_tab != Some(RightDrawerTab::Artifact) {
                     self.focus_handle.focus(window);
@@ -8646,9 +8736,116 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Returns `true` when the opt-in `OwO Speak` `Transcripts` right-drawer tab is enabled (`false` by default).
+    /// Returns `true` when the `OwO Speak` `Dictation` right-drawer tab is currently open and active.
+    fn is_speak_tab_active(&self) -> bool {
+        self.runtime.controller().active_right_drawer_tab() == Some(RightDrawerTab::Transcripts)
+    }
+
+    /// Passively checks whether `OwO Speak` is locally installed (zero network, zero socket connects).
+    fn probe_speak_installed_passive(&self) -> bool {
+        let home = std::env::var("HOME").ok().map(PathBuf::from);
+        let current_exe = std::env::current_exe().ok();
+        detect_owo_speak_installed(
+            home.as_deref(),
+            current_exe.as_deref(),
+            self.bridges_config.speak_socket_path.as_deref(),
+        )
+    }
+
+    /// Captures a metadata-only `SpeakStoreFingerprint` via `fs::symlink_metadata` (zero plaintext reads).
+    fn probe_speak_fingerprint_passive(&self) -> SpeakStoreFingerprint {
+        let home = std::env::var("HOME").ok().map(PathBuf::from);
+        probe_speak_store_fingerprint(
+            home.as_deref(),
+            self.bridges_config.speak_socket_path.as_deref(),
+        )
+    }
+
+    /// Applies an updated passive `speak_installed` detection result, hiding or warming the `Dictation` tab cleanly.
+    fn reconcile_speak_installed(&mut self, installed: bool, cx: &mut Context<Self>) {
+        if self.speak_installed == installed {
+            return;
+        }
+        let was_enabled = self.effective_speak_transcripts_enabled();
+        self.speak_installed = installed;
+        let now_enabled = self.effective_speak_transcripts_enabled();
+        if was_enabled && !now_enabled {
+            self.clear_disabled_speak_tab_state(cx);
+        } else if !was_enabled && now_enabled {
+            self.refresh_speak_transcripts_inner(false, false, cx);
+        }
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+    }
+
+    /// Clears cached `OwO Speak` transcript/snippet state and switches off the `Dictation` tab if it was open.
+    fn clear_disabled_speak_tab_state(&mut self, cx: &mut Context<Self>) {
+        self.speak_fetch_task = None;
+        self.speak_fetch_in_flight = false;
+        self.speak_last_fingerprint = None;
+        self.transcripts_panel.clear();
+        self.runtime.reset_last_right_drawer_tab_if_transcripts();
+        if self.runtime.controller().active_right_drawer_tab() == Some(RightDrawerTab::Transcripts)
+        {
+            if let Err(err) = self
+                .runtime
+                .select_right_drawer_tab(RightDrawerTab::Tickets)
+            {
+                self.last_error = Some(err.to_string());
+            } else {
+                self.sync_right_drawer_side_effects(cx);
+            }
+        }
+    }
+
+    /// Runs periodic passive install detection, metadata fingerprint change checks, and silent E-core refreshes.
+    fn tick_speak_live_refresh(&mut self, now_ms: u64, cx: &mut Context<Self>) {
+        if self.sim_mode {
+            return;
+        }
+        let tab_active = self.is_speak_tab_active();
+        if !tab_active
+            && self
+                .speak_last_install_probe_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= SPEAK_BG_PROBE_INTERVAL_MS)
+        {
+            self.speak_last_install_probe_ms = Some(now_ms);
+            let installed = self.probe_speak_installed_passive();
+            self.reconcile_speak_installed(installed, cx);
+        }
+
+        let enabled = self.effective_speak_transcripts_enabled();
+        match evaluate_speak_refresh_tick(
+            tab_active,
+            enabled,
+            self.speak_fetch_in_flight,
+            self.speak_last_fingerprint_check_ms,
+            self.speak_last_full_poll_ms,
+            now_ms,
+        ) {
+            SpeakRefreshDecision::None => {}
+            SpeakRefreshDecision::CheckFingerprint => {
+                self.speak_last_fingerprint_check_ms = Some(now_ms);
+                let next_fp = self.probe_speak_fingerprint_passive();
+                if self.speak_last_fingerprint != Some(next_fp) {
+                    self.speak_last_fingerprint = Some(next_fp);
+                    self.refresh_speak_transcripts_inner(false, false, cx);
+                }
+            }
+            SpeakRefreshDecision::FullRefresh => {
+                self.speak_last_fingerprint_check_ms = Some(now_ms);
+                self.speak_last_fingerprint = Some(self.probe_speak_fingerprint_passive());
+                self.refresh_speak_transcripts_inner(false, false, cx);
+            }
+        }
+    }
+
+    /// Returns `true` when the `OwO Speak` `Dictation` right-drawer tab is enabled (`Auto` follows local installation).
     const fn effective_speak_transcripts_enabled(&self) -> bool {
-        self.app_settings.speak_transcripts_tab || self.bridges_config.speak_transcripts_tab
+        resolve_speak_tab_enabled(
+            self.app_settings.speak_tab_mode,
+            self.bridges_config.speak_tab_mode,
+            self.speak_installed,
+        )
     }
 
     /// Returns `true` when the purist `hide_uninstalled_addons` toggle hides the quiet `+` button.
@@ -8669,9 +8866,18 @@ impl CockpitShell {
         let next_open = !self.addons_panel.popover_open;
         self.dismiss_transient_overlays();
         if next_open {
+            if !self.sim_mode {
+                let installed = self.probe_speak_installed_passive();
+                self.speak_last_install_probe_ms = Some(self.elapsed_ms());
+                self.reconcile_speak_installed(installed, cx);
+            }
             let home = std::env::var("HOME").ok().map(PathBuf::from);
-            self.addons_panel
-                .refresh_installed_statuses(home.as_deref());
+            let current_exe = std::env::current_exe().ok();
+            self.addons_panel.refresh_installed_statuses(
+                home.as_deref(),
+                current_exe.as_deref(),
+                self.bridges_config.speak_socket_path.as_deref(),
+            );
         }
         self.addons_panel.popover_open = next_open;
         self.sync_modal_webview_occlusion();
@@ -8700,32 +8906,23 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Toggles the opt-in `OwO Speak` `Transcripts` tab (fail-closed OFF by default) and clears cached data when disabled.
-    pub(crate) fn set_speak_transcripts_tab(
+    /// Sets the persisted `OwO Speak` `Dictation` tab visibility mode (`Auto`, `Always`, or `Hidden`) and reconciles drawer visibility cleanly.
+    pub(crate) fn set_speak_tab_mode(
         &mut self,
-        enabled: bool,
+        mode: SpeakTabMode,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.app_settings.speak_transcripts_tab = enabled;
-        if !enabled {
-            self.bridges_config.speak_transcripts_tab = false;
-            self.speak_fetch_task = None;
-            self.transcripts_panel.clear();
-            self.runtime.reset_last_right_drawer_tab_if_transcripts();
-            if self.runtime.controller().active_right_drawer_tab()
-                == Some(RightDrawerTab::Transcripts)
-            {
-                if let Err(err) = self
-                    .runtime
-                    .select_right_drawer_tab(RightDrawerTab::Tickets)
-                {
-                    self.last_error = Some(err.to_string());
-                } else {
-                    self.sync_right_drawer_side_effects(cx);
-                }
-            }
-        } else {
+        self.app_settings.speak_tab_mode = mode;
+        self.app_settings.speak_transcripts_tab = matches!(mode, SpeakTabMode::Always);
+        if mode == SpeakTabMode::Auto && !self.sim_mode {
+            self.speak_installed = self.probe_speak_installed_passive();
+            self.speak_last_install_probe_ms = Some(self.elapsed_ms());
+        }
+        let now_enabled = self.effective_speak_transcripts_enabled();
+        if !now_enabled {
+            self.clear_disabled_speak_tab_state(cx);
+        } else if mode == SpeakTabMode::Always {
             self.addons_panel.popover_open = false;
             match self
                 .runtime
@@ -8743,10 +8940,29 @@ impl CockpitShell {
                     self.last_error = Some(err.to_string());
                 }
             }
+        } else {
+            self.refresh_speak_transcripts_inner(false, false, cx);
         }
         self.persist_settings_now();
         self.sync_modal_webview_occlusion();
+        self.reschedule_deadline_timer_if_sooner(cx);
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
         cx.notify();
+    }
+
+    /// Toggles the `OwO Speak` `Dictation` tab explicitly (`true` persists `Always`, `false` persists `Hidden`).
+    pub(crate) fn set_speak_transcripts_tab(
+        &mut self,
+        enabled: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = if enabled {
+            SpeakTabMode::Always
+        } else {
+            SpeakTabMode::Hidden
+        };
+        self.set_speak_tab_mode(mode, window, cx);
     }
 
     /// Handles clicking `"Install…"` on an uninstalled first-party sibling add-on with strict zero-network handoff.
@@ -8855,53 +9071,117 @@ impl CockpitShell {
         ))
     }
 
-    /// Queries `OwO Speak` status and bounded transcript list on Apple Silicon E-cores (`ThreadQosClass::Utility`).
+    /// Queries `OwO Speak` status, bounded transcript list, Sentinel Snippets, and any open detail on Apple Silicon E-cores (`ThreadQosClass::Utility`).
     pub(crate) fn refresh_speak_transcripts(&mut self, cx: &mut Context<Self>) {
+        self.refresh_speak_transcripts_inner(true, true, cx);
+    }
+
+    /// Runs an explicit or silent flicker-free E-core `OwO Speak` refresh over `0600` `control.sock`.
+    fn refresh_speak_transcripts_inner(
+        &mut self,
+        explicit: bool,
+        force_refresh_detail: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sim_mode {
+            return;
+        }
         if !self.effective_speak_transcripts_enabled() {
             self.transcripts_panel.clear();
             self.speak_fetch_task = None;
+            self.speak_fetch_in_flight = false;
             return;
         }
+        if !explicit && self.speak_fetch_in_flight {
+            return;
+        }
+        let now_ms = self.elapsed_ms();
+        self.speak_last_full_poll_ms = Some(now_ms);
+        self.speak_last_fingerprint_check_ms = Some(now_ms);
+        self.speak_last_fingerprint = Some(self.probe_speak_fingerprint_passive());
+
         let Some(client) = self.build_speak_client() else {
             self.transcripts_panel.loading = false;
             self.transcripts_panel.status = None;
             self.transcripts_panel.unavailable_message =
                 Some("HOME directory unavailable for OwO Speak control.sock".to_string());
-            cx.notify();
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
             return;
         };
+        let had_data = self.transcripts_panel.has_loaded_data();
+        let open_detail_key = self
+            .transcripts_panel
+            .selected_detail
+            .as_ref()
+            .map(|detail| (detail.id.clone(), detail.updated_at_unix_ms));
+
         self.transcripts_panel.generation = self.transcripts_panel.generation.wrapping_add(1);
         let generation = self.transcripts_panel.generation;
-        self.transcripts_panel.loading = true;
-        self.transcripts_panel.security_error = None;
-        self.transcripts_panel.unavailable_message = None;
-        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        self.speak_fetch_in_flight = true;
+        if !had_data {
+            self.transcripts_panel.loading = true;
+            self.transcripts_panel.security_error = None;
+            self.transcripts_panel.unavailable_message = None;
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        }
 
         self.speak_fetch_task = Some(cx.spawn(async move |this, cx| {
             let outcome = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
                 let status = client.fetch_status()?;
                 let page = client.list_transcripts(0, DEFAULT_SPEAK_LIST_LIMIT)?;
-                Ok::<_, SpeakBridgeError>((status, page))
+                let snippets = client.list_snippets().unwrap_or_default();
+                let refreshed_detail =
+                    if let Some((open_id, prev_updated_ms)) = open_detail_key {
+                        let summary_changed = page
+                            .transcripts
+                            .iter()
+                            .find(|item| item.id == open_id)
+                            .is_some_and(|item| item.updated_at_unix_ms != prev_updated_ms);
+                        let status_newer = status
+                            .latest_updated_at_unix_ms
+                            .is_some_and(|latest| latest > prev_updated_ms);
+                        if force_refresh_detail || summary_changed || status_newer {
+                            client.get_transcript(&open_id).ok()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                Ok::<_, SpeakBridgeError>((status, page, snippets, refreshed_detail))
             })
             .await;
 
             let _ = this.update(cx, |shell, cx| {
-                if shell.transcripts_panel.generation != generation
-                    || !shell.effective_speak_transcripts_enabled()
-                {
+                if shell.transcripts_panel.generation != generation {
+                    return;
+                }
+                shell.speak_fetch_in_flight = false;
+                if !shell.effective_speak_transcripts_enabled() {
                     return;
                 }
                 shell.transcripts_panel.loading = false;
                 match outcome {
-                    Ok((status, page)) => {
+                    Ok((status, page, snippets, refreshed_detail)) => {
                         shell.transcripts_panel.status = Some(status);
                         shell.transcripts_panel.transcripts = page.transcripts;
+                        shell.transcripts_panel.snippets = snippets;
+                        if let Some(updated_detail) = refreshed_detail
+                            && shell
+                                .transcripts_panel
+                                .selected_detail
+                                .as_ref()
+                                .is_some_and(|cur| cur.id == updated_detail.id)
+                        {
+                            shell.transcripts_panel.selected_detail = Some(updated_detail);
+                        }
                         shell.transcripts_panel.unavailable_message = None;
                         shell.transcripts_panel.security_error = None;
                     }
                     Err(SpeakBridgeError::Unavailable(msg)) => {
                         shell.transcripts_panel.status = None;
                         shell.transcripts_panel.transcripts.clear();
+                        shell.transcripts_panel.snippets.clear();
                         shell.transcripts_panel.selected_detail = None;
                         shell.transcripts_panel.unavailable_message = Some(msg);
                         shell.transcripts_panel.security_error = None;
@@ -8909,6 +9189,7 @@ impl CockpitShell {
                     Err(SpeakBridgeError::SecurityViolation(msg)) => {
                         shell.transcripts_panel.status = None;
                         shell.transcripts_panel.transcripts.clear();
+                        shell.transcripts_panel.snippets.clear();
                         shell.transcripts_panel.selected_detail = None;
                         shell.transcripts_panel.security_error = Some(msg);
                     }
@@ -8919,13 +9200,14 @@ impl CockpitShell {
                     }
                 }
                 shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                shell.reschedule_deadline_timer_if_sooner(cx);
             });
         }));
     }
 
     /// Fetches a single decrypted `OwO Speak` transcript over `control.sock` on Apple Silicon E-cores.
     pub(crate) fn open_speak_transcript(&mut self, id: String, cx: &mut Context<Self>) {
-        if !self.effective_speak_transcripts_enabled() {
+        if self.sim_mode || !self.effective_speak_transcripts_enabled() {
             return;
         }
         let Some(client) = self.build_speak_client() else {
@@ -8933,6 +9215,7 @@ impl CockpitShell {
         };
         self.transcripts_panel.generation = self.transcripts_panel.generation.wrapping_add(1);
         let generation = self.transcripts_panel.generation;
+        self.speak_fetch_in_flight = true;
         self.transcripts_panel.loading = true;
         self.transcripts_panel.unavailable_message = None;
         self.transcripts_panel.security_error = None;
@@ -8944,9 +9227,11 @@ impl CockpitShell {
                     .await;
 
             let _ = this.update(cx, |shell, cx| {
-                if shell.transcripts_panel.generation != generation
-                    || !shell.effective_speak_transcripts_enabled()
-                {
+                if shell.transcripts_panel.generation != generation {
+                    return;
+                }
+                shell.speak_fetch_in_flight = false;
+                if !shell.effective_speak_transcripts_enabled() {
                     return;
                 }
                 shell.transcripts_panel.loading = false;
@@ -8959,6 +9244,7 @@ impl CockpitShell {
                     Err(SpeakBridgeError::Unavailable(msg)) => {
                         shell.transcripts_panel.status = None;
                         shell.transcripts_panel.transcripts.clear();
+                        shell.transcripts_panel.snippets.clear();
                         shell.transcripts_panel.selected_detail = None;
                         shell.transcripts_panel.unavailable_message = Some(msg);
                         shell.transcripts_panel.security_error = None;
@@ -8966,6 +9252,7 @@ impl CockpitShell {
                     Err(SpeakBridgeError::SecurityViolation(msg)) => {
                         shell.transcripts_panel.status = None;
                         shell.transcripts_panel.transcripts.clear();
+                        shell.transcripts_panel.snippets.clear();
                         shell.transcripts_panel.selected_detail = None;
                         shell.transcripts_panel.security_error = Some(msg);
                     }
@@ -8979,30 +9266,69 @@ impl CockpitShell {
         }));
     }
 
+    /// Switches the active filter tab inside the `Dictation` drawer (`All`, `Dictations`, `Meetings`, `Snippets`).
+    pub(crate) fn select_speak_filter_tab(&mut self, tab: SpeakFilterTab, cx: &mut Context<Self>) {
+        self.transcripts_panel.set_filter_tab(tab);
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+    }
+
     /// Closes the open transcript detail viewer, cancels any in-flight detail fetch, and returns to the list.
     pub(crate) fn close_speak_transcript_detail(&mut self, cx: &mut Context<Self>) {
         self.transcripts_panel.generation = self.transcripts_panel.generation.wrapping_add(1);
         self.speak_fetch_task = None;
+        self.speak_fetch_in_flight = false;
         self.transcripts_panel.loading = false;
         self.transcripts_panel.close_detail();
         self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
     }
 
-    /// Copies a read-only `OwO Speak` transcript snippet to the macOS clipboard.
-    pub(crate) fn copy_speak_transcript_snippet(
+    /// Copies read-only `OwO Speak` text (transcript or Sentinel Snippet) to the macOS clipboard with toast feedback.
+    pub(crate) fn copy_speak_text(
         &mut self,
-        snippet: String,
+        text: String,
+        toast_title: &'static str,
         cx: &mut Context<Self>,
     ) {
-        cx.write_to_clipboard(ClipboardItem::new_string(snippet));
-        self.push_toast(
-            ToastRequest::new(ToastKind::Success, "Copied transcript snippet"),
-            cx,
-        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.push_toast(ToastRequest::new(ToastKind::Success, toast_title), cx);
         cx.notify();
     }
 
-    /// Opens the unified right drawer on `tab` (`Tickets`, `Artifacts`, or opt-in `Transcripts`), hiding sibling tabs cleanly.
+    /// Pre-types sanitized `OwO Speak` text into the active terminal via `execute_send_keys` with `enter: false` (never auto-executing).
+    pub(crate) fn insert_speak_text_into_active_terminal(
+        &mut self,
+        text: String,
+        toast_title: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let sanitized = sanitize_speak_terminal_insert_text(&text);
+        if sanitized.is_empty() {
+            self.push_toast(
+                ToastRequest::new(ToastKind::Info, "Nothing to insert into terminal"),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        match execute_send_keys(&mut self.runtime, None, sanitized, &[], false, true) {
+            Ok(_) => {
+                self.snapshot_dirty = true;
+                self.push_toast(ToastRequest::new(ToastKind::Success, toast_title), cx);
+            }
+            Err(err) => {
+                self.push_toast(
+                    ToastRequest::new(
+                        ToastKind::Error,
+                        format!("Could not insert into terminal: {err}"),
+                    ),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens the unified right drawer on `tab` (`Tickets`, `Artifacts`, or `Dictation`), hiding sibling tabs cleanly.
     pub(crate) fn select_right_drawer_tab(
         &mut self,
         tab: RightDrawerTab,
@@ -9020,7 +9346,8 @@ impl CockpitShell {
                 self.last_error = None;
                 self.sync_right_drawer_side_effects(cx);
                 if effective_tab == RightDrawerTab::Transcripts {
-                    self.refresh_speak_transcripts(cx);
+                    self.refresh_speak_transcripts_inner(false, false, cx);
+                    self.reschedule_deadline_timer_if_sooner(cx);
                 }
                 if effective_tab != RightDrawerTab::Artifact {
                     self.focus_handle.focus(window);

@@ -13,7 +13,7 @@ use owo_mux_core::{
     CoreError, CustomAmbientSpec, DEFAULT_TMUX_SESSION_NAME, DEFAULT_TOAST_AUTO_DISMISS_SECS,
     DefaultSidebarMode, HostConfigError, HostConnectionStatus, HostId, IconPackId, KeyModifiers,
     LocalBuddyPack, MAX_TOAST_AUTO_DISMISS_SECS, MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings,
-    PanelSlot, RemoteHostConfig, SessionBackend, SettingsTab, StatusBarSettings,
+    PanelSlot, RemoteHostConfig, SessionBackend, SettingsTab, SpeakTabMode, StatusBarSettings,
     StatusBarSettingsUpdate, TYPING_FRAME_DURATION_MS, TerminalBackend, TerminalSettings,
     ThemeColors, ThemePreset, ToastKind, format_hex_rgb_color, frame_index_for_icon_at,
     parse_hex_rgb_color, resolve_toast_accent_color,
@@ -822,7 +822,11 @@ pub struct SettingsSnapshot {
     pub status_bar: StatusBarSettings,
     /// When `true`, hides the quiet `+` add-ons button in the right drawer.
     pub hide_uninstalled_addons: bool,
-    /// Opt-in toggle enabling the read-only `OwO Speak` `Transcripts` right-drawer tab.
+    /// Persisted `OwO Speak` `Dictation` right-drawer tab visibility mode (`Auto`, `Always`, or `Hidden`).
+    pub speak_tab_mode: SpeakTabMode,
+    /// True when passive local auto-detection found `OwO Speak` on this Mac.
+    pub speak_installed: bool,
+    /// Effective enabled state of the read-only `OwO Speak` `Dictation` right-drawer tab.
     pub speak_transcripts_tab: bool,
     /// Count of live Sessions currently carrying an explicit Buddy sprite override.
     pub session_override_count: usize,
@@ -2559,7 +2563,7 @@ impl SettingsWindow {
             )
     }
 
-    /// Renders the `ADD-ONS & BRIDGES` section exposing purist `+` hiding and opt-in `OwO Speak` Transcripts toggle.
+    /// Renders the `ADD-ONS & BRIDGES` section exposing purist `+` hiding and `OwO Speak` `Dictation` tab mode (`Auto` / `Always` / `Hidden`).
     fn render_addons_and_bridges_section(
         &self,
         snapshot: &SettingsSnapshot,
@@ -2567,7 +2571,73 @@ impl SettingsWindow {
     ) -> impl IntoElement {
         let colors = snapshot.theme_colors;
         let hide_addons = snapshot.hide_uninstalled_addons;
-        let speak_enabled = snapshot.speak_transcripts_tab;
+        let speak_mode = snapshot.speak_tab_mode;
+        let speak_subtitle = if snapshot.speak_installed {
+            "OwO Speak detected locally · Auto shows the Dictation tab (0600 AF_UNIX IPC only)"
+        } else {
+            "OwO Speak not detected locally · Hidden in Auto mode (0600 AF_UNIX IPC only)"
+        };
+
+        let mut mode_buttons = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .p_0p5()
+            .gap_0p5()
+            .rounded_md()
+            .bg(rgb(colors.bg_window))
+            .border_1()
+            .border_color(rgb(colors.border_subtle));
+
+        for mode in SpeakTabMode::ALL {
+            let selected = speak_mode == mode;
+            let button_id = match mode {
+                SpeakTabMode::Auto => "settings-speak-mode-auto",
+                SpeakTabMode::Always => "settings-speak-mode-always",
+                SpeakTabMode::Hidden => "settings-speak-mode-hidden",
+            };
+            mode_buttons = mode_buttons.child(
+                div()
+                    .id(button_id)
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .bg(if selected {
+                        rgb(colors.bg_surface_active)
+                    } else {
+                        rgb(colors.bg_window)
+                    })
+                    .text_color(if selected {
+                        rgb(colors.text_primary)
+                    } else {
+                        rgb(colors.text_secondary)
+                    })
+                    .hover(|style| {
+                        style
+                            .bg(rgb(colors.bg_surface_hover))
+                            .text_color(rgb(colors.text_primary))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.set_speak_tab_mode(mode, None, cx);
+                                });
+                            }
+                        }),
+                    )
+                    .child(mode.label()),
+            );
+        }
 
         div()
             .w_full()
@@ -2600,21 +2670,23 @@ impl SettingsWindow {
                         }),
                     ))
                     .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
-                    .child(render_notification_toggle_row(
-                        "settings-speak-transcripts-tab",
-                        "OwO Speak Transcripts Tab (Opt-In)",
-                        "Fail-closed OFF by default · Read-only 0600 AF_UNIX control.sock IPC only",
-                        speak_enabled,
-                        colors,
-                        cx.listener(move |view, _, _window, cx| {
-                            cx.stop_propagation();
-                            if let Some(cockpit) = view.cockpit.upgrade() {
-                                cockpit.update(cx, |shell, cx| {
-                                    shell.set_speak_transcripts_tab(!speak_enabled, None, cx);
-                                });
-                            }
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .id("settings-speak-transcripts-tab")
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(settings_row_label_column(
+                                "OwO Speak Dictation Tab",
+                                speak_subtitle,
+                                colors.text_primary,
+                                colors,
+                            ))
+                            .child(mode_buttons),
+                    ),
             )
     }
 

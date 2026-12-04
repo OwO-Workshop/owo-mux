@@ -4,6 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use crate::bridges::SpeakTabMode;
 use crate::icon_packs::IconPackId;
 use crate::json::{JsonValue, parse_json};
 use crate::session_persistence::{SidebarMode, write_text_file_atomic};
@@ -269,7 +270,9 @@ pub struct AppSettings {
     pub easter_egg_packs_unlocked: bool,
     /// When `true`, hides the quiet `+` add-ons button in the right drawer for purists (`false` by default).
     pub hide_uninstalled_addons: bool,
-    /// Opt-in flag enabling the read-only `OwO Speak` `Transcripts` right-drawer tab (fail-closed `false` by default).
+    /// Visibility mode for the read-only `OwO Speak` `Dictation` right-drawer tab (`Auto` by default).
+    pub speak_tab_mode: SpeakTabMode,
+    /// Legacy boolean mirror synced with `speak_tab_mode == SpeakTabMode::Always`.
     pub speak_transcripts_tab: bool,
     /// Ghostty-compatible terminal typography, color scheme, cursor, layout, and input preferences.
     pub terminal: TerminalSettings,
@@ -291,6 +294,7 @@ impl Default for AppSettings {
             status_bar: StatusBarSettings::default(),
             easter_egg_packs_unlocked: false,
             hide_uninstalled_addons: false,
+            speak_tab_mode: SpeakTabMode::Auto,
             speak_transcripts_tab: false,
             terminal: TerminalSettings::default(),
         }
@@ -413,9 +417,15 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
         "hide_uninstalled_addons".into(),
         JsonValue::Bool(settings.hide_uninstalled_addons),
     );
+    let synced_speak_mode =
+        resolve_synced_speak_tab_mode(settings.speak_tab_mode, settings.speak_transcripts_tab);
+    root.insert(
+        "speak_tab_mode".into(),
+        JsonValue::String(synced_speak_mode.slug().to_string()),
+    );
     root.insert(
         "speak_transcripts_tab".into(),
-        JsonValue::Bool(settings.speak_transcripts_tab),
+        JsonValue::Bool(matches!(synced_speak_mode, SpeakTabMode::Always)),
     );
     root.insert(
         "terminal".into(),
@@ -424,6 +434,14 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
     serialized
+}
+
+/// Resolves the canonical `SpeakTabMode` mirrored between `speak_tab_mode` and legacy `speak_transcripts_tab` on save (`RULE-027`).
+const fn resolve_synced_speak_tab_mode(mode: SpeakTabMode, legacy_flag: bool) -> SpeakTabMode {
+    match mode {
+        SpeakTabMode::Auto if legacy_flag => SpeakTabMode::Always,
+        other => other,
+    }
 }
 
 /// Resolves the canonical font size mirrored between legacy top-level `terminal_font_size_px`
@@ -836,11 +854,29 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         "hide_uninstalled_addons",
         defaults.hide_uninstalled_addons,
     )?;
-    let speak_transcripts_tab = parse_optional_bool_field(
+    let explicit_speak_tab_mode = match root.get("speak_tab_mode") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(raw)) => Some(
+            SpeakTabMode::parse(raw)
+                .map_err(|err| SettingsPersistenceError::Parse(err.to_string()))?,
+        ),
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`speak_tab_mode` must be a string or null".into(),
+            ));
+        }
+    };
+    let legacy_speak_transcripts_tab = parse_optional_bool_field(
         root,
         "speak_transcripts_tab",
         defaults.speak_transcripts_tab,
     )?;
+    let speak_tab_mode = match explicit_speak_tab_mode {
+        Some(mode) => mode,
+        None if legacy_speak_transcripts_tab => SpeakTabMode::Always,
+        None => SpeakTabMode::Auto,
+    };
+    let speak_transcripts_tab = matches!(speak_tab_mode, SpeakTabMode::Always);
 
     Ok(AppSettings {
         icon_pack,
@@ -856,6 +892,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         status_bar,
         easter_egg_packs_unlocked,
         hide_uninstalled_addons,
+        speak_tab_mode,
         speak_transcripts_tab,
         terminal,
     })
