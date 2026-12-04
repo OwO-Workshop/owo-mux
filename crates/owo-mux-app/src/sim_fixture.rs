@@ -1136,10 +1136,11 @@ mod tests {
                 .system_pill
                 .as_ref()
                 .ok_or_else(|| CoreError::backend("test", "missing showcase system stats"))?;
-            assert_eq!(local_pill.label, "CPU 34% · RAM 44% · Disk 50%");
+            assert_eq!(local_pill.host_label.as_deref(), Some("Local"));
+            assert_eq!(local_pill.label, "Local · CPU 34% · RAM 44% · Disk 50%");
             assert_eq!(
                 local_pill.tooltip,
-                "System Monitor (⌘S) · Local · Keep Alive On"
+                "Local · Click to open System Monitor (⌘S) · Keep Alive On"
             );
 
             let size = TerminalSize::new(100, 32, 8, 16)?;
