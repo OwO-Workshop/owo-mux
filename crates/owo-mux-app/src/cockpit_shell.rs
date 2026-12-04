@@ -19,8 +19,9 @@ use gpui::{
 };
 use owo_mux_core::{
     ActiveAssetSelections, ActiveRepoResolution, AddonHandoffAction, AgentRegistry,
-    AgySessionContext, AmbientPreset, AmbientSliverState, AppSettings, ArtifactResolver,
-    ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate, BridgesConfig,
+    AgySessionContext, AmbientPreset, AmbientSliverState, AppSettings, ArtifactError,
+    ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate,
+    BridgesConfig,
     BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
     CockpitStateSnapshot, ControlCommand, ControlError, CoreError, CustomAmbientSpec,
     CustomBuddyCharacter, CycleDirection, DEFAULT_AGENT_FALLBACK, DEFAULT_MOUSE_SCROLL_MULTIPLIER,
@@ -129,9 +130,10 @@ use crate::panels::{
 };
 use crate::persistence_worker::PersistenceWorker;
 use crate::remote_artifact::{
-    FetchedRemoteArtifact, RemoteArtifactCache, RemoteArtifactError, RemoteArtifactFetchTracker,
-    RemoteArtifactRequest, build_remote_artifact_fetch_command, fetch_remote_artifact,
-    lookup_cached_remote_artifact, resolve_remote_artifact_request,
+    FetchedRemoteArtifact, RemoteArtifactCache, RemoteArtifactError, RemoteArtifactExistence,
+    RemoteArtifactFetchTracker, RemoteArtifactRequest, build_remote_artifact_fetch_command,
+    fetch_remote_artifact, lookup_cached_remote_artifact, probe_remote_artifacts_existence,
+    resolve_remote_artifact_request,
 };
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
@@ -764,6 +766,14 @@ pub struct CockpitShell {
     tickets: TicketsPanelState,
     /// Tracks previous `PanelSlot::Tickets` visibility so hidden-to-visible transitions trigger stale auto-refresh once.
     tickets_was_visible: bool,
+    /// Tracks previous `PanelSlot::Artifact` visibility so hidden-to-visible transitions trigger proactive existence checks once.
+    artifacts_was_visible: bool,
+    /// Owned non-blocking `Utility`-QoS task probing remote SSH artifact existence for the active Session.
+    artifact_probe_task: Option<Task<()>>,
+    /// Monotonic generation counter invalidating stale async remote artifact existence probes on session switch or refresh.
+    artifact_probe_generation: u64,
+    /// Active Session currently undergoing a remote artifact existence probe to avoid duplicate concurrent probes.
+    in_flight_artifact_probe_session: Option<SessionId>,
     /// Parsed `[[hosts]]` SSH configs indexed by `HostId` for remote git probes and worktree dispatch.
     remote_host_configs: HashMap<HostId, RemoteHostConfig>,
     /// Last observed `(active_session_id, host_id, normalized_cwd)` used to short-circuit redundant repo syncs.
@@ -897,6 +907,7 @@ struct PreparedSimulatedShell {
     theme_colors: ThemeColors,
     tickets: TicketsPanelState,
     tickets_was_visible: bool,
+    artifacts_was_visible: bool,
     keep_alive: KeepAliveController<AppPowerAssertion>,
     keep_alive_enabled_since: Option<Instant>,
     status_bar_usage_by_host: BTreeMap<HostId, CachedHostUsage>,
@@ -1365,6 +1376,7 @@ impl CockpitShell {
         let mut artifact_preview_host = ArtifactPanelHost::new();
         artifact_preview_host.set_visible(false);
         let tickets_was_visible = runtime.controller().is_panel_visible(PanelSlot::Tickets);
+        let artifacts_was_visible = runtime.controller().is_panel_visible(PanelSlot::Artifact);
         let mut ambient_sliver = AmbientSliverHost::new(initial_ambient_state, window_is_active);
         if let Some(spec) = startup_custom_ambient {
             ambient_sliver.set_custom_ambient(spec);
@@ -1507,6 +1519,10 @@ impl CockpitShell {
             bell_player: AppBellPlayer::live(),
             tickets,
             tickets_was_visible,
+            artifacts_was_visible,
+            artifact_probe_task: None,
+            artifact_probe_generation: 0,
+            in_flight_artifact_probe_session: None,
             remote_host_configs,
             last_active_session_cwd: None,
             theme_preset,
@@ -1682,6 +1698,7 @@ impl CockpitShell {
         let mut artifact_preview_host = ArtifactPanelHost::new();
         artifact_preview_host.set_visible(false);
         let tickets_was_visible = runtime.controller().is_panel_visible(PanelSlot::Tickets);
+        let artifacts_was_visible = runtime.controller().is_panel_visible(PanelSlot::Artifact);
 
         let mut ambient_sliver = AmbientSliverHost::new(
             AmbientSliverState::new(fixture.ambient_visible, fixture.ambient_preset),
@@ -1702,6 +1719,7 @@ impl CockpitShell {
             theme_colors,
             tickets,
             tickets_was_visible,
+            artifacts_was_visible,
             keep_alive,
             keep_alive_enabled_since,
             status_bar_usage_by_host,
@@ -1735,6 +1753,7 @@ impl CockpitShell {
             theme_colors,
             tickets,
             tickets_was_visible,
+            artifacts_was_visible,
             keep_alive,
             keep_alive_enabled_since,
             status_bar_usage_by_host,
@@ -1885,6 +1904,10 @@ impl CockpitShell {
             bell_player: AppBellPlayer::sim(),
             tickets,
             tickets_was_visible,
+            artifacts_was_visible,
+            artifact_probe_task: None,
+            artifact_probe_generation: 0,
+            in_flight_artifact_probe_session: None,
             remote_host_configs: HashMap::new(),
             last_active_session_cwd: None,
             theme_preset,
@@ -5032,6 +5055,11 @@ impl CockpitShell {
             .controller
             .prune_closed_sessions(self.runtime.controller().sessions());
         if removed_from_controller {
+            if self.in_flight_artifact_probe_session == Some(session_id) {
+                self.artifact_probe_generation = self.artifact_probe_generation.saturating_add(1);
+                self.in_flight_artifact_probe_session = None;
+                self.artifact_probe_task = None;
+            }
             if let Some(entry) = closed_history_entry {
                 self.record_closed_session_history(entry);
             }
@@ -5055,6 +5083,14 @@ impl CockpitShell {
             self.persist_sessions_now();
             self.sync_active_session_repo(cx);
             self.sync_tickets_to_controller();
+            if was_active
+                && self
+                    .runtime
+                    .controller()
+                    .is_panel_visible(PanelSlot::Artifact)
+            {
+                self.reconcile_active_session_artifacts(false, cx);
+            }
             self.sync_terminal_bridge(self.elapsed_ms());
             if self.terminal_bridge.is_some() {
                 self.reschedule_deadline_timer_if_sooner(cx);
@@ -5189,6 +5225,13 @@ impl CockpitShell {
         self.user_switched_session = true;
         if active_changed {
             self.persist_sessions_now();
+            if self
+                .runtime
+                .controller()
+                .is_panel_visible(PanelSlot::Artifact)
+            {
+                self.reconcile_active_session_artifacts(false, cx);
+            }
         }
         self.sync_active_session_repo(cx);
         self.sync_terminal_bridge(self.elapsed_ms());
@@ -6822,6 +6865,7 @@ impl CockpitShell {
         } else {
             invalidate_all_agy_usage_caches();
             self.trigger_full_refresh_background_probes(cx);
+            self.reconcile_active_session_artifacts(true, cx);
         }
         self.refresh_tickets(cx);
         if tracking_changed {
@@ -8444,6 +8488,9 @@ impl CockpitShell {
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
         let was_tickets_visible = self.tickets_was_visible;
         self.tickets_was_visible = tickets_visible;
+        let artifacts_visible = controller.is_panel_visible(PanelSlot::Artifact);
+        let was_artifacts_visible = self.artifacts_was_visible;
+        self.artifacts_was_visible = artifacts_visible;
         self.sync_modal_webview_occlusion();
         if !tickets_visible && !self.kanban_modal.is_visible() {
             self.tickets.cancel_dispatch();
@@ -8451,6 +8498,9 @@ impl CockpitShell {
         }
         if !was_tickets_visible && tickets_visible {
             self.maybe_auto_refresh_stale_tickets(cx);
+        }
+        if !was_artifacts_visible && artifacts_visible {
+            self.reconcile_active_session_artifacts(false, cx);
         }
         if was_tickets_visible != tickets_visible {
             self.reschedule_deadline_timer(cx);
@@ -10367,6 +10417,254 @@ impl CockpitShell {
         }
     }
 
+    /// Evicts any cached hover-preview desktop thumbnail matching a local artifact path (raw, CWD-resolved, and tilde-expanded).
+    fn evict_snapshot_for_local_path(&mut self, session_id: SessionId, raw_path: &str) {
+        self.artifact_snapshot_cache.evict_target(raw_path);
+        let cwd = self
+            .runtime
+            .controller()
+            .session(session_id)
+            .and_then(|session| session.working_directory.as_deref());
+        let resolved_path = resolve_relative_artifact_path(raw_path, cwd);
+        if resolved_path != raw_path {
+            self.artifact_snapshot_cache.evict_target(&resolved_path);
+        }
+        if let Ok(expanded) = expand_tilde_path(&resolved_path) {
+            self.artifact_snapshot_cache
+                .evict_target(&expanded.to_string_lossy());
+        }
+    }
+
+    /// Removes a confirmed-missing artifact from `session_id` (archiving it in the bounded missing set),
+    /// dismisses any matching hover preview, and evicts stale cached remote/snapshot data without setting an error banner (`#284`).
+    ///
+    /// When `expected_last_seen_seq` is `Some(seq)`, skips pruning if `session_id` has since recorded a newer sighting for `dedup_key`.
+    fn prune_missing_discovered_artifact_without_notify(
+        &mut self,
+        session_id: SessionId,
+        dedup_key: &str,
+        expected_last_seen_seq: Option<u64>,
+        remote_request: Option<&RemoteArtifactRequest>,
+    ) -> bool {
+        if let Some(expected_seq) = expected_last_seen_seq
+            && let Some(current) = self
+                .runtime
+                .session_artifacts(session_id)
+                .iter()
+                .find(|entry| entry.dedup_key == dedup_key)
+            && current.last_seen_seq > expected_seq
+        {
+            return false;
+        }
+
+        let removed = self
+            .runtime
+            .prune_missing_session_artifact(session_id, dedup_key);
+        let key = ArtifactPreviewKey {
+            session_id,
+            dedup_key: dedup_key.to_string(),
+        };
+        let mut changed = removed.is_some();
+
+        if self.artifact_hover_preview.matches_key(&key) {
+            changed |= self.dismiss_artifact_hover_preview_internal();
+        }
+
+        let resolved_remote_req = remote_request.cloned().or_else(|| {
+            removed.as_ref().and_then(|item| {
+                let (req, fallback_host) = self.remote_request_for_discovered_artifact(item)?;
+                resolve_remote_artifact_request(
+                    &req,
+                    fallback_host.as_deref(),
+                    &self.remote_host_configs,
+                )
+                .ok()
+                .map(|(_, normalized)| normalized)
+            })
+        });
+        if let Some(req) = resolved_remote_req
+            && let Some(evicted) = self.cached_remote_artifacts.remove(&req)
+        {
+            self.artifact_snapshot_cache
+                .evict_target(&evicted.local_path.to_string_lossy());
+            if let Some(cache) = &self.remote_artifact_cache {
+                cache.remove_fetch_dir(&evicted.fetch_dir);
+            }
+        }
+
+        if let Some(item) = &removed
+            && !item.is_remote_file
+            && let DiscoveredArtifactTarget::FilePath(path) = &item.target
+        {
+            self.evict_snapshot_for_local_path(session_id, path);
+        }
+
+        changed
+    }
+
+    /// Prunes a confirmed-missing artifact and notifies `PanelDirtyMask::RIGHT_DRAWER` when state changed (`RULE-027`, `#284`).
+    fn prune_missing_discovered_artifact(
+        &mut self,
+        session_id: SessionId,
+        dedup_key: &str,
+        expected_last_seen_seq: Option<u64>,
+        remote_request: Option<&RemoteArtifactRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prune_missing_discovered_artifact_without_notify(
+            session_id,
+            dedup_key,
+            expected_last_seen_seq,
+            remote_request,
+        ) {
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        }
+    }
+
+    /// Reconciles active Session local and remote artifacts against disk/SSH existence, pruning confirmed missing files and auto-restoring archived files that reappear (`#284`).
+    fn reconcile_active_session_artifacts(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.sim_mode {
+            return;
+        }
+        let Some(session_id) = self.runtime.controller().active_session_id() else {
+            return;
+        };
+
+        let local_outcome = reconcile_local_session_artifacts(&mut self.runtime, session_id);
+        let mut local_changed = local_outcome.restored_count > 0;
+        for pruned in local_outcome.pruned {
+            local_changed = true;
+            let key = ArtifactPreviewKey::from_artifact(&pruned);
+            if self.artifact_hover_preview.matches_key(&key) {
+                self.dismiss_artifact_hover_preview_internal();
+            }
+            if let DiscoveredArtifactTarget::FilePath(path) = &pruned.target {
+                self.evict_snapshot_for_local_path(session_id, path);
+            }
+        }
+        if local_changed {
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        }
+
+        if !force && self.in_flight_artifact_probe_session == Some(session_id) {
+            return;
+        }
+
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut grouped_batches: BTreeMap<HostId, Vec<RemoteArtifactProbeItem>> = BTreeMap::new();
+        let candidates: Vec<(DiscoveredArtifact, bool)> = self
+            .runtime
+            .session_artifacts(session_id)
+            .iter()
+            .cloned()
+            .map(|item| (item, false))
+            .chain(
+                self.runtime
+                    .missing_session_artifacts(session_id)
+                    .iter()
+                    .cloned()
+                    .map(|item| (item, true)),
+            )
+            .collect();
+
+        for (artifact, is_archived) in candidates {
+            if !seen_keys.insert(artifact.dedup_key.clone()) {
+                continue;
+            }
+            let Some((raw_request, fallback_host)) =
+                self.remote_request_for_discovered_artifact(&artifact)
+            else {
+                continue;
+            };
+            let Ok((host_config, resolved_request)) = resolve_remote_artifact_request(
+                &raw_request,
+                fallback_host.as_deref(),
+                &self.remote_host_configs,
+            ) else {
+                continue;
+            };
+            if build_remote_artifact_fetch_command(&resolved_request).is_err() {
+                continue;
+            }
+            grouped_batches
+                .entry(host_config.id.clone())
+                .or_default()
+                .push(RemoteArtifactProbeItem {
+                    artifact,
+                    is_archived,
+                    resolved_request,
+                });
+        }
+
+        if grouped_batches.is_empty() {
+            return;
+        }
+
+        self.artifact_probe_generation = self.artifact_probe_generation.saturating_add(1);
+        let generation = self.artifact_probe_generation;
+        self.in_flight_artifact_probe_session = Some(session_id);
+        let remote_host_configs = self.remote_host_configs.clone();
+
+        self.artifact_probe_task = Some(cx.spawn(async move |this, cx| {
+            let probe_results = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                let mut resolved_outcomes: Vec<(RemoteArtifactProbeItem, RemoteArtifactExistence)> =
+                    Vec::new();
+                for (host_id, entries) in grouped_batches {
+                    let requests: Vec<RemoteArtifactRequest> = entries
+                        .iter()
+                        .map(|entry| entry.resolved_request.clone())
+                        .collect();
+                    let Ok(statuses) = probe_remote_artifacts_existence(
+                        host_id.as_str(),
+                        &requests,
+                        &remote_host_configs,
+                    ) else {
+                        continue;
+                    };
+                    for (entry, maybe_status) in entries.into_iter().zip(statuses) {
+                        if let Some(status) = maybe_status {
+                            resolved_outcomes.push((entry, status));
+                        }
+                    }
+                }
+                resolved_outcomes
+            })
+            .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                if shell.artifact_probe_generation != generation {
+                    return;
+                }
+                shell.in_flight_artifact_probe_session = None;
+                shell.artifact_probe_task = None;
+                if shell.runtime.controller().session(session_id).is_none() {
+                    return;
+                }
+                let mut changed = false;
+                for (entry, existence) in probe_results {
+                    match (entry.is_archived, existence) {
+                        (false, RemoteArtifactExistence::Missing) => {
+                            changed |= shell.prune_missing_discovered_artifact_without_notify(
+                                session_id,
+                                &entry.artifact.dedup_key,
+                                Some(entry.artifact.last_seen_seq),
+                                Some(&entry.resolved_request),
+                            );
+                        }
+                        (true, RemoteArtifactExistence::Exists) => {
+                            changed |= shell.runtime.restore_session_artifact(entry.artifact);
+                        }
+                        (false, RemoteArtifactExistence::Exists)
+                        | (true, RemoteArtifactExistence::Missing) => {}
+                    }
+                }
+                if changed {
+                    shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                }
+            });
+        }));
+    }
+
     /// Loads a local file, URL, or remote SSH artifact into the isolated bottom hover preview host after debounce fires (`#236`).
     fn activate_debounced_artifact_preview(
         &mut self,
@@ -10379,6 +10677,7 @@ impl CockpitShell {
         if let Some((request, fallback_host)) = self.remote_request_for_discovered_artifact(&item) {
             self.start_remote_artifact_preview_fetch(
                 key,
+                item.last_seen_seq,
                 title,
                 request,
                 fallback_host.as_deref(),
@@ -10387,10 +10686,8 @@ impl CockpitShell {
             return;
         }
 
-        let resolved_result = match &item.target {
-            DiscoveredArtifactTarget::Url(url) => {
-                ArtifactResolver::resolve_user_input(url).map_err(|err| err.to_string())
-            }
+        let resolved_result: Result<ResolvedArtifact, ArtifactError> = match &item.target {
+            DiscoveredArtifactTarget::Url(url) => ArtifactResolver::resolve_user_input(url),
             DiscoveredArtifactTarget::FilePath(path) => {
                 let cwd = self
                     .runtime
@@ -10398,28 +10695,33 @@ impl CockpitShell {
                     .session(item.session_id)
                     .and_then(|session| session.working_directory.as_deref());
                 let resolved_path = resolve_relative_artifact_path(path, cwd);
-                expand_tilde_path(&resolved_path)
-                    .map_err(|err| err.to_string())
-                    .and_then(|expanded| {
-                        ArtifactResolver::resolve_user_input(&expanded.to_string_lossy())
-                            .map_err(|err| err.to_string())
-                    })
+                ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlFile(resolved_path))
             }
-            DiscoveredArtifactTarget::RemotePull { .. } => {
-                Err("remote preview request unavailable".into())
-            }
+            DiscoveredArtifactTarget::RemotePull { .. } => Err(ArtifactError::Io {
+                context: "preview remote artifact".into(),
+                message: "remote preview request unavailable".into(),
+            }),
         };
 
         match resolved_result {
             Ok(resolved) => {
                 self.load_resolved_artifact_preview(key, title, resolved, None, cx);
             }
-            Err(message) => {
+            Err(ArtifactError::PathNotFound { .. }) => {
+                self.prune_missing_discovered_artifact(
+                    item.session_id,
+                    &item.dedup_key,
+                    Some(item.last_seen_seq),
+                    None,
+                    cx,
+                );
+            }
+            Err(err) => {
                 self.artifact_preview_snapshot_task = None;
                 self.artifact_snapshotter.cancel();
                 self.artifact_preview_host.close();
                 self.artifact_hover_preview
-                    .set_preview_error(key, title, message);
+                    .set_preview_error(key, title, err.to_string());
                 self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
             }
         }
@@ -10429,6 +10731,7 @@ impl CockpitShell {
     fn start_remote_artifact_preview_fetch(
         &mut self,
         key: ArtifactPreviewKey,
+        expected_last_seen_seq: u64,
         title: String,
         request: RemoteArtifactRequest,
         fallback_host: Option<&str>,
@@ -10527,6 +10830,16 @@ impl CockpitShell {
                     );
                 }
                 Err(err) => {
+                    if matches!(err, RemoteArtifactError::RemoteNotFound { .. }) {
+                        shell.prune_missing_discovered_artifact(
+                            key.session_id,
+                            &key.dedup_key,
+                            Some(expected_last_seen_seq),
+                            Some(&request_for_cache),
+                            cx,
+                        );
+                        return;
+                    }
                     if shell.can_show_artifact_hover_preview()
                         && shell.artifact_hover_preview.complete_preview_error(
                             fetch_generation,
@@ -10572,7 +10885,14 @@ impl CockpitShell {
         self.buddy_picker = None;
         self.dismiss_artifact_hover_preview_internal();
         if let Some((request, fallback_host)) = self.remote_request_for_discovered_artifact(&item) {
-            self.start_remote_artifact_fetch(request, item.title, fallback_host.as_deref(), cx);
+            let artifact_origin = (ArtifactPreviewKey::from_artifact(&item), item.last_seen_seq);
+            self.start_remote_artifact_fetch(
+                request,
+                item.title,
+                fallback_host.as_deref(),
+                Some(artifact_origin),
+                cx,
+            );
             self.focus_handle.focus(window);
             cx.notify();
             return;
@@ -10585,7 +10905,37 @@ impl CockpitShell {
                     .session(item.session_id)
                     .and_then(|session| session.working_directory.as_deref());
                 let resolved_path = resolve_relative_artifact_path(&path, cwd);
-                self.open_local_artifact_path_in_browser(&resolved_path, cx);
+                self.remote_artifact_fetch.invalidate();
+                match ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlFile(
+                    resolved_path.clone(),
+                )) {
+                    Ok(resolved) => {
+                        let open_path = match (resolved.root_dir(), resolved.entry_relative_path())
+                        {
+                            (Some(root), Some(entry)) => {
+                                root.join(entry).to_string_lossy().into_owned()
+                            }
+                            _ => resolved_path,
+                        };
+                        self.artifact_panel.clear_error();
+                        self.open_local_path_in_system_with_banner(&open_path, true, cx);
+                    }
+                    Err(ArtifactError::PathNotFound { .. }) => {
+                        self.artifact_panel.clear_error();
+                        self.prune_missing_discovered_artifact(
+                            item.session_id,
+                            &item.dedup_key,
+                            Some(item.last_seen_seq),
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        self.artifact_panel.set_error(message.clone());
+                        self.last_error = Some(message);
+                    }
+                }
             }
             DiscoveredArtifactTarget::Url(url) => {
                 if is_safe_openable_url(&url) {
@@ -10625,6 +10975,7 @@ impl CockpitShell {
         request: RemoteArtifactRequest,
         display_title: String,
         fallback_host: Option<&str>,
+        artifact_origin: Option<(ArtifactPreviewKey, u64)>,
         cx: &mut Context<Self>,
     ) {
         let (host_config, resolved_request) = match resolve_remote_artifact_request(
@@ -10678,9 +11029,20 @@ impl CockpitShell {
             .await;
 
             let _ = this.update(cx, |shell, cx| {
-                if !shell.remote_artifact_fetch.finish_if_current(generation) {
+                let is_current = shell.remote_artifact_fetch.finish_if_current(generation);
+                if !is_current {
                     if let Ok(fetched) = &fetch_result {
                         cache.remove_fetch_dir(&fetched.fetch_dir);
+                    } else if matches!(fetch_result, Err(RemoteArtifactError::RemoteNotFound { .. }))
+                        && let Some((key, expected_seq)) = artifact_origin
+                    {
+                        shell.prune_missing_discovered_artifact(
+                            key.session_id,
+                            &key.dedup_key,
+                            Some(expected_seq),
+                            Some(&request_for_cache),
+                            cx,
+                        );
                     }
                     return;
                 }
@@ -10699,7 +11061,20 @@ impl CockpitShell {
                         );
                     }
                     Err(err) => {
-                        shell.artifact_panel.set_remote_error(&err);
+                        if matches!(err, RemoteArtifactError::RemoteNotFound { .. })
+                            && let Some((key, expected_seq)) = artifact_origin
+                        {
+                            shell.artifact_panel.clear_error();
+                            shell.prune_missing_discovered_artifact(
+                                key.session_id,
+                                &key.dedup_key,
+                                Some(expected_seq),
+                                Some(&request_for_cache),
+                                cx,
+                            );
+                        } else {
+                            shell.artifact_panel.set_remote_error(&err);
+                        }
                     }
                 }
                 cx.notify();
@@ -10758,6 +11133,7 @@ impl CockpitShell {
                     remote_path: resolved_path,
                 },
                 display_title,
+                None,
                 None,
                 cx,
             );
@@ -18531,6 +18907,103 @@ fn resolve_right_drawer_layout_widths(
     }
 }
 
+/// One candidate queued in a batched remote SSH artifact existence probe (`#284`).
+struct RemoteArtifactProbeItem {
+    /// Snapshot of the discovered or archived artifact when the probe was dispatched.
+    artifact: DiscoveredArtifact,
+    /// `true` when this entry came from the Session's missing archive rather than the visible list.
+    is_archived: bool,
+    /// Normalized allowlisted remote request used for both probing and cache eviction.
+    resolved_request: RemoteArtifactRequest,
+}
+
+/// Existence check outcome for a single local file artifact on disk (`#284`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalArtifactExistence {
+    /// Local file exists and passes `ArtifactResolver` validation.
+    Exists,
+    /// Local file was explicitly reported as `ArtifactError::PathNotFound`.
+    Missing,
+    /// Existence could not be determined safely (relative path without CWD or non-NotFound error); never prune.
+    Unknown,
+}
+
+/// Summary of local file artifact pruning and restoration performed for one Session (`#284`).
+#[derive(Debug, Default)]
+struct LocalArtifactReconcileOutcome {
+    /// Visible local artifacts pruned and archived because their files no longer existed on disk.
+    pruned: Vec<DiscoveredArtifact>,
+    /// Number of previously archived local artifacts restored because their files exist again.
+    restored_count: usize,
+}
+
+/// Checks whether a local `DiscoveredArtifactTarget::FilePath` exists on disk using `ArtifactResolver` (`RULE-027`, `#284`).
+fn check_local_artifact_existence(raw_path: &str, session_cwd: Option<&str>) -> LocalArtifactExistence {
+    let resolved_path = resolve_relative_artifact_path(raw_path, session_cwd);
+    if !resolved_path.starts_with('/') && !resolved_path.starts_with("~/") {
+        return LocalArtifactExistence::Unknown;
+    }
+    match ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlFile(resolved_path)) {
+        Ok(_) => LocalArtifactExistence::Exists,
+        Err(ArtifactError::PathNotFound { .. }) => LocalArtifactExistence::Missing,
+        Err(_) => LocalArtifactExistence::Unknown,
+    }
+}
+
+/// Reconciles local `FilePath` artifacts for `session_id`: prunes missing visible files into the missing archive and restores archived files that exist again (`#284`).
+fn reconcile_local_session_artifacts<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    session_id: SessionId,
+) -> LocalArtifactReconcileOutcome {
+    let Some(session) = runtime.controller().session(session_id) else {
+        return LocalArtifactReconcileOutcome::default();
+    };
+    let local_host_id = runtime.local_host_id().clone();
+    let session_cwd = session.working_directory.clone();
+
+    let missing_keys: Vec<String> = runtime
+        .session_artifacts(session_id)
+        .iter()
+        .filter(|item| !item.is_remote_file && item.host_id == local_host_id)
+        .filter_map(|item| match &item.target {
+            DiscoveredArtifactTarget::FilePath(path)
+                if check_local_artifact_existence(path, session_cwd.as_deref())
+                    == LocalArtifactExistence::Missing =>
+            {
+                Some(item.dedup_key.clone())
+            }
+            _ => None,
+        })
+        .collect();
+
+    let to_restore: Vec<DiscoveredArtifact> = runtime
+        .missing_session_artifacts(session_id)
+        .iter()
+        .filter(|item| !item.is_remote_file && item.host_id == local_host_id)
+        .filter(|item| match &item.target {
+            DiscoveredArtifactTarget::FilePath(path) => {
+                check_local_artifact_existence(path, session_cwd.as_deref())
+                    == LocalArtifactExistence::Exists
+            }
+            _ => false,
+        })
+        .cloned()
+        .collect();
+
+    let mut outcome = LocalArtifactReconcileOutcome::default();
+    for dedup_key in missing_keys {
+        if let Some(removed) = runtime.prune_missing_session_artifact(session_id, &dedup_key) {
+            outcome.pruned.push(removed);
+        }
+    }
+    for artifact in to_restore {
+        if runtime.restore_session_artifact(artifact) {
+            outcome.restored_count = outcome.restored_count.saturating_add(1);
+        }
+    }
+    outcome
+}
+
 /// Returns `true` only when the main window is active, no modal or Buddy picker is open, and the Artifacts drawer tab is visible (`RULE-024`, `RULE-027`).
 const fn should_allow_artifact_hover_preview(
     window_is_active: bool,
@@ -22322,5 +22795,98 @@ command = "true"
         sync_app_settings_terminal_font_size(&mut legacy);
         assert_eq!(legacy.terminal_font_size_px, 18);
         assert_eq!(legacy.terminal.font_size_px, 18);
+    }
+
+    #[test]
+    fn local_artifact_reconcile_prunes_missing_restores_recreated_and_caps_missing_archive()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let size = TerminalSize::new(120, 24, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(HostId::new("local"), "Local"),
+            SimSessionBackend::new(),
+            size,
+            |sz| Ok(SimTerminalBackend::new(sz)),
+        );
+        let temp_dir = std::env::temp_dir().join(format!(
+            "owo-mux-local-reconcile-test-{}",
+            std::process::id()
+        ));
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir)?;
+        let _cleanup = CleanupDir(temp_dir.clone());
+
+        let file_a = temp_dir.join("alpha.html");
+        let file_b = temp_dir.join("beta.html");
+        std::fs::write(&file_a, b"<html>alpha</html>")?;
+        std::fs::write(&file_b, b"<html>beta</html>")?;
+
+        let s1 = runtime.spawn_local_session(
+            "local-agent".into(),
+            Some(temp_dir.to_string_lossy().into_owned()),
+        )?;
+        runtime.focus_session(s1)?;
+        runtime.session_backend_mut().push_output(
+            s1,
+            format!(
+                "One {}\r\nTwo {}\r\n",
+                file_a.to_string_lossy(),
+                file_b.to_string_lossy()
+            )
+            .into_bytes(),
+        )?;
+        runtime.pump_events_detailed_at(100)?;
+        assert_eq!(runtime.session_artifacts(s1).len(), 2);
+
+        let initial = reconcile_local_session_artifacts(&mut runtime, s1);
+        assert!(initial.pruned.is_empty());
+        assert_eq!(initial.restored_count, 0);
+
+        std::fs::remove_file(&file_a)?;
+        let after_delete = reconcile_local_session_artifacts(&mut runtime, s1);
+        assert_eq!(after_delete.pruned.len(), 1);
+        assert_eq!(after_delete.pruned[0].title, "alpha");
+        assert_eq!(after_delete.restored_count, 0);
+        assert_eq!(runtime.session_artifacts(s1).len(), 1);
+        assert_eq!(runtime.session_artifacts(s1)[0].title, "beta");
+        assert_eq!(runtime.missing_session_artifacts(s1).len(), 1);
+
+        std::fs::write(&file_a, b"<html>alpha restored</html>")?;
+        let after_recreate = reconcile_local_session_artifacts(&mut runtime, s1);
+        assert!(after_recreate.pruned.is_empty());
+        assert_eq!(after_recreate.restored_count, 1);
+        assert_eq!(runtime.session_artifacts(s1).len(), 2);
+        assert!(runtime.missing_session_artifacts(s1).is_empty());
+        assert_eq!(runtime.session_artifacts(s1)[0].title, "beta");
+        assert_eq!(runtime.session_artifacts(s1)[1].title, "alpha");
+
+        assert_eq!(
+            check_local_artifact_existence("./relative-without-cwd.html", None),
+            LocalArtifactExistence::Unknown
+        );
+
+        let s2 = runtime.spawn_local_session("cap-session".into(), None)?;
+        for idx in 0..(owo_mux_core::MAX_ARTIFACTS_PER_SESSION + 5) {
+            let missing_path = temp_dir.join(format!("missing-{idx}.html"));
+            runtime.session_backend_mut().push_output(
+                s2,
+                format!("Missing {}\r\n", missing_path.to_string_lossy()).into_bytes(),
+            )?;
+            runtime.pump_events_detailed_at(200 + (idx as u64) * 10)?;
+            let outcome = reconcile_local_session_artifacts(&mut runtime, s2);
+            assert_eq!(outcome.pruned.len(), 1);
+        }
+        assert_eq!(runtime.session_artifacts(s2), &[]);
+        assert_eq!(
+            runtime.missing_session_artifacts(s2).len(),
+            owo_mux_core::MAX_ARTIFACTS_PER_SESSION
+        );
+
+        Ok(())
     }
 }

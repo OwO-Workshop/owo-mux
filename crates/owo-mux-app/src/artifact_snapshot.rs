@@ -183,6 +183,22 @@ impl ArtifactSnapshotCache {
         self.entries.push_back((key, image));
     }
 
+    /// Evicts all cached thumbnails matching `target`, moving them into `retired` for safe GPU cleanup.
+    pub fn evict_target(&mut self, target: &str) -> bool {
+        let mut evicted_any = false;
+        let mut retained = VecDeque::with_capacity(self.entries.len());
+        for (key, image) in self.entries.drain(..) {
+            if key.target == target {
+                self.retired.push(image);
+                evicted_any = true;
+            } else {
+                retained.push_back((key, image));
+            }
+        }
+        self.entries = retained;
+        evicted_any
+    }
+
     /// Clears all cached thumbnails, moving every `Arc<RenderImage>` into `retired` for safe GPU cleanup.
     pub fn clear(&mut self) {
         for (_, image) in self.entries.drain(..) {

@@ -1240,3 +1240,101 @@ fn degenerate_dot_only_and_blank_artifact_titles_fall_back_to_filename_or_are_re
     }
     Ok(())
 }
+
+#[test]
+fn remove_prune_restore_re_emit_and_missing_archive_bounds_and_cleanup() -> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime(80, 24)?;
+    let s1 = runtime.spawn_local_session("agent-1".into(), Some("/home/user/repo".into()))?;
+    let s2 = runtime.spawn_local_session("agent-2".into(), None)?;
+    runtime.focus_session(s1)?;
+    runtime.set_window_focused(true)?;
+
+    runtime.session_backend_mut().push_output(
+        s1,
+        b"One /home/user/repo/first.html\nTwo /home/user/repo/second.html\nThree /home/user/repo/third.html\n".to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100)?;
+
+    assert_eq!(runtime.session_artifacts(s1).len(), 3);
+    let second_key = runtime.session_artifacts(s1)[1].dedup_key.clone();
+    let removed = runtime
+        .remove_session_artifact(s1, &second_key)
+        .ok_or_else(|| CoreError::backend("test", "expected second artifact to be removed"))?;
+    assert_eq!(removed.dedup_key, second_key);
+    assert_eq!(runtime.session_artifacts(s1).len(), 2);
+    assert!(runtime.remove_session_artifact(s1, &second_key).is_none());
+
+    assert!(runtime.restore_session_artifact(removed.clone()));
+    assert!(!runtime.restore_session_artifact(removed.clone()));
+    let restored_titles: Vec<&str> = runtime
+        .session_artifacts(s1)
+        .iter()
+        .map(|item| item.title.as_str())
+        .collect();
+    assert_eq!(restored_titles, vec!["third", "second", "first"]);
+
+    let pruned = runtime
+        .prune_missing_session_artifact(s1, &second_key)
+        .ok_or_else(|| CoreError::backend("test", "expected second artifact to be pruned"))?;
+    assert_eq!(pruned.dedup_key, second_key);
+    assert_eq!(runtime.session_artifacts(s1).len(), 2);
+    assert_eq!(runtime.missing_session_artifacts(s1).len(), 1);
+    assert_eq!(runtime.missing_session_artifacts(s1)[0].dedup_key, second_key);
+
+    runtime
+        .session_backend_mut()
+        .push_output(s1, b"plain log line while second.html stays on screen\n".to_vec())?;
+    runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
+    assert_eq!(
+        runtime.session_artifacts(s1).len(),
+        2,
+        "Layer 2 viewport scan must not resurrect a pruned missing artifact"
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(s1, b"Re-emitted /home/user/repo/second.html\n".to_vec())?;
+    runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 3)?;
+    assert_eq!(runtime.session_artifacts(s1).len(), 3);
+    assert_eq!(runtime.session_artifacts(s1)[0].title, "second");
+    assert!(
+        runtime.missing_session_artifacts(s1).is_empty(),
+        "re-emitting a missing artifact must clear it from missing_archive"
+    );
+
+    let third_key = runtime.session_artifacts(s1)[1].dedup_key.clone();
+    assert!(runtime.prune_missing_session_artifact(s1, &third_key).is_some());
+    assert_eq!(runtime.missing_session_artifacts(s1).len(), 1);
+    assert!(runtime.clear_session_artifacts(s1));
+    assert!(runtime.session_artifacts(s1).is_empty());
+    assert!(runtime.missing_session_artifacts(s1).is_empty());
+
+    let mut overflow_keys = Vec::new();
+    for idx in 0..(MAX_ARTIFACTS_PER_SESSION + 6) {
+        let line = format!("/home/user/overflow/item-{idx}.html\n");
+        runtime
+            .session_backend_mut()
+            .push_output(s2, line.into_bytes())?;
+        runtime.pump_events_detailed_at(500 + (idx as u64) * 10)?;
+        let key = runtime.session_artifacts(s2)[0].dedup_key.clone();
+        overflow_keys.push(key.clone());
+        assert!(runtime.prune_missing_session_artifact(s2, &key).is_some());
+    }
+    assert_eq!(
+        runtime.missing_session_artifacts(s2).len(),
+        MAX_ARTIFACTS_PER_SESSION
+    );
+    assert_eq!(
+        runtime.missing_session_artifacts(s2)[0].dedup_key,
+        overflow_keys[MAX_ARTIFACTS_PER_SESSION + 5]
+    );
+
+    let archived_before_close = runtime.missing_session_artifacts(s2)[0].clone();
+    runtime.close_session(s2)?;
+    assert!(runtime.missing_session_artifacts(s2).is_empty());
+    assert!(
+        !runtime.restore_session_artifact(archived_before_close),
+        "closed session must not accept restored artifacts"
+    );
+    Ok(())
+}

@@ -200,6 +200,8 @@ pub(crate) struct SessionArtifacts {
     items: Vec<DiscoveredArtifact>,
     /// Original pre-CWD-resolution paths for Layer-1 `Text` `FilePath` entries so Layer 2 can evict broken wrapped tails.
     raw_layer1_paths: HashMap<String, String>,
+    /// Bounded newest-first archive of artifacts removed specifically because they were not found, enabling automatic restore if found again.
+    missing_archive: Vec<DiscoveredArtifact>,
 }
 
 impl SessionArtifacts {
@@ -208,18 +210,79 @@ impl SessionArtifacts {
         &self.items
     }
 
+    /// Returns archived missing artifacts for this Session ordered newest-first.
+    pub(crate) fn missing_items(&self) -> &[DiscoveredArtifact] {
+        &self.missing_archive
+    }
+
     /// Returns the number of discovered artifacts currently stored for this Session.
     pub(crate) fn len(&self) -> usize {
         self.items.len()
     }
 
-    /// Clears all discovered artifacts for this Session, returning `true` when any item was removed.
+    /// Clears all discovered and archived missing artifacts for this Session, returning `true` when any visible item was removed.
     pub(crate) fn clear(&mut self) -> bool {
-        if self.items.is_empty() {
-            return false;
-        }
+        let had_visible = !self.items.is_empty();
         self.items.clear();
         self.raw_layer1_paths.clear();
+        self.missing_archive.clear();
+        had_visible
+    }
+
+    /// Removes the visible artifact matching `dedup_key` along with any Layer-1 raw path entry, returning the removed item if present.
+    pub(crate) fn remove_by_dedup_key(&mut self, dedup_key: &str) -> Option<DiscoveredArtifact> {
+        let index = self
+            .items
+            .iter()
+            .position(|entry| entry.dedup_key == dedup_key)?;
+        let removed = self.items.remove(index);
+        self.raw_layer1_paths.remove(&removed.dedup_key);
+        Some(removed)
+    }
+
+    /// Archives `artifact` in the bounded per-Session missing set ordered newest-first by `last_seen_seq`.
+    pub(crate) fn archive_missing(&mut self, artifact: DiscoveredArtifact) {
+        self.missing_archive
+            .retain(|entry| entry.dedup_key != artifact.dedup_key);
+        let insert_idx = self
+            .missing_archive
+            .iter()
+            .position(|entry| entry.last_seen_seq < artifact.last_seen_seq)
+            .unwrap_or(self.missing_archive.len());
+        if insert_idx >= MAX_ARTIFACTS_PER_SESSION {
+            return;
+        }
+        self.missing_archive.insert(insert_idx, artifact);
+        if self.missing_archive.len() > MAX_ARTIFACTS_PER_SESSION {
+            self.missing_archive.drain(MAX_ARTIFACTS_PER_SESSION..);
+        }
+    }
+
+    /// Restores `artifact` in `last_seen_seq` newest-first order while removing it from `missing_archive`, respecting `MAX_ARTIFACTS_PER_SESSION` and skipping duplicates.
+    pub(crate) fn restore_artifact(&mut self, artifact: DiscoveredArtifact) -> bool {
+        self.missing_archive
+            .retain(|entry| entry.dedup_key != artifact.dedup_key);
+        if self
+            .items
+            .iter()
+            .any(|entry| entry.dedup_key == artifact.dedup_key)
+        {
+            return false;
+        }
+        let insert_idx = self
+            .items
+            .iter()
+            .position(|entry| entry.last_seen_seq < artifact.last_seen_seq)
+            .unwrap_or(self.items.len());
+        if insert_idx >= MAX_ARTIFACTS_PER_SESSION {
+            return false;
+        }
+        self.items.insert(insert_idx, artifact);
+        if self.items.len() > MAX_ARTIFACTS_PER_SESSION {
+            for evicted in self.items.drain(MAX_ARTIFACTS_PER_SESSION..) {
+                self.raw_layer1_paths.remove(&evicted.dedup_key);
+            }
+        }
         true
     }
 
@@ -277,6 +340,19 @@ impl SessionArtifacts {
             .unwrap_or_else(|| derive_default_title(&target));
         if is_degenerate_artifact_title(&derived_title) {
             return false;
+        }
+
+        if !promote_existing
+            && self
+                .missing_archive
+                .iter()
+                .any(|entry| entry.dedup_key == dedup_key)
+        {
+            return false;
+        }
+        if promote_existing {
+            self.missing_archive
+                .retain(|entry| entry.dedup_key != dedup_key);
         }
 
         let mut evicted_tail = false;
