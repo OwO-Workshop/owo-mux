@@ -3604,6 +3604,31 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         Some("space")
     );
 
+    let mut assembly_args = BTreeMap::new();
+    assembly_args.insert("ambient_visible".into(), JsonValue::Bool(true));
+    assembly_args.insert(
+        "ambient_preset".into(),
+        JsonValue::String("Assembly Line".into()),
+    );
+    let assembly_updated = extract_tool_payload(&call_tool(
+        &mut server,
+        1135,
+        "update_settings",
+        JsonValue::Object(assembly_args),
+    )?)?;
+    assert_eq!(
+        assembly_updated
+            .get("ambient_visible")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        assembly_updated
+            .get("ambient_preset")
+            .and_then(JsonValue::as_str),
+        Some("assembly_line")
+    );
+
     let mut bad_ambient_args = BTreeMap::new();
     bad_ambient_args.insert(
         "ambient_preset".into(),
@@ -3629,6 +3654,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         .unwrap_or("");
     assert!(bad_ambient_msg.contains("aquarium"));
     assert!(bad_ambient_msg.contains("space"));
+    assert!(bad_ambient_msg.contains("assembly_line"));
 
     let unchanged_ambient = extract_tool_payload(&call_tool(
         &mut server,
@@ -3646,7 +3672,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         unchanged_ambient
             .get("ambient_preset")
             .and_then(JsonValue::as_str),
-        Some("space")
+        Some("assembly_line")
     );
 
     let mut restore_lava_args = BTreeMap::new();

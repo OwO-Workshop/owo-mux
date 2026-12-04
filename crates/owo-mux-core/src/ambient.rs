@@ -73,20 +73,23 @@ pub enum AmbientPreset {
     Aquarium,
     /// Cosmic nebula drift with multi-layer twinkling stars, drifting ringed planet and moon, and periodic shooting stars.
     Space,
+    /// Miniature industrial factory assembly line with scrolling conveyor, transforming workpieces, hydraulic press, robotic arc welder sparks, and QC laser scanner.
+    AssemblyLine,
 }
 
 impl AmbientPreset {
     /// Canonical ordered list of all built-in ambient presets.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::AuroraDrift,
         Self::LiquidPlasma,
         Self::BreathingMoire,
         Self::LavaFlow,
         Self::Aquarium,
         Self::Space,
+        Self::AssemblyLine,
     ];
 
-    /// Stable numeric preset identifier (`0..=5`, with `0..=3` matching the legacy WASM bundle).
+    /// Stable numeric preset identifier (`0..=6`, with `0..=3` matching the legacy WASM bundle).
     pub const fn id(self) -> u32 {
         match self {
             Self::AuroraDrift => 0,
@@ -95,10 +98,11 @@ impl AmbientPreset {
             Self::LavaFlow => 3,
             Self::Aquarium => 4,
             Self::Space => 5,
+            Self::AssemblyLine => 6,
         }
     }
 
-    /// Resolves a numeric preset identifier (`0..=5`) back to an `AmbientPreset`.
+    /// Resolves a numeric preset identifier (`0..=6`) back to an `AmbientPreset`.
     pub const fn from_id(id: u32) -> Option<Self> {
         match id {
             0 => Some(Self::AuroraDrift),
@@ -107,6 +111,7 @@ impl AmbientPreset {
             3 => Some(Self::LavaFlow),
             4 => Some(Self::Aquarium),
             5 => Some(Self::Space),
+            6 => Some(Self::AssemblyLine),
             _ => None,
         }
     }
@@ -120,6 +125,7 @@ impl AmbientPreset {
             Self::LavaFlow => "lava_flow",
             Self::Aquarium => "aquarium",
             Self::Space => "space",
+            Self::AssemblyLine => "assembly_line",
         }
     }
 
@@ -132,6 +138,7 @@ impl AmbientPreset {
             "lava_flow" => Some(Self::LavaFlow),
             "aquarium" => Some(Self::Aquarium),
             "space" => Some(Self::Space),
+            "assembly_line" => Some(Self::AssemblyLine),
             _ => None,
         }
     }
@@ -145,10 +152,11 @@ impl AmbientPreset {
             Self::LavaFlow => "Lava Flow",
             Self::Aquarium => "Aquarium",
             Self::Space => "Space",
+            Self::AssemblyLine => "Assembly Line",
         }
     }
 
-    /// Returns the next preset in canonical order, wrapping from `Space` to `AuroraDrift`.
+    /// Returns the next preset in canonical order, wrapping from `AssemblyLine` to `AuroraDrift`.
     pub const fn next(self) -> Self {
         match self {
             Self::AuroraDrift => Self::LiquidPlasma,
@@ -156,19 +164,21 @@ impl AmbientPreset {
             Self::BreathingMoire => Self::LavaFlow,
             Self::LavaFlow => Self::Aquarium,
             Self::Aquarium => Self::Space,
-            Self::Space => Self::AuroraDrift,
+            Self::Space => Self::AssemblyLine,
+            Self::AssemblyLine => Self::AuroraDrift,
         }
     }
 
-    /// Returns the previous preset in canonical order, wrapping from `AuroraDrift` to `Space`.
+    /// Returns the previous preset in canonical order, wrapping from `AuroraDrift` to `AssemblyLine`.
     pub const fn prev(self) -> Self {
         match self {
-            Self::AuroraDrift => Self::Space,
+            Self::AuroraDrift => Self::AssemblyLine,
             Self::LiquidPlasma => Self::AuroraDrift,
             Self::BreathingMoire => Self::LiquidPlasma,
             Self::LavaFlow => Self::BreathingMoire,
             Self::Aquarium => Self::LavaFlow,
             Self::Space => Self::Aquarium,
+            Self::AssemblyLine => Self::Space,
         }
     }
 }
@@ -465,6 +475,48 @@ const SPACE_STAR_WRAP_MARGIN: f32 = 0.25;
 const AQUARIUM_BURST_VENT_ANCHORS: [f32; 4] = [0.22, 0.54, 0.79, 0.36];
 /// Normalized horizontal entry anchors cycled by periodic Space comet streaks (4 spread anchors vary trajectories across the bar).
 const SPACE_COMET_START_ANCHORS: [f32; 4] = [0.16, 0.42, 0.08, 0.56];
+/// Number of workpieces riding along the Assembly Line conveyor at once (5 evenly spaced units fill the wide bar rhythmically).
+const ASSEMBLY_WORKPIECE_COUNT: usize = 5;
+/// Number of warm overhead industrial pendant lamps illuminating the Assembly Line backdrop.
+const ASSEMBLY_LAMP_COUNT: usize = 4;
+/// Number of glowing green/amber status indicator beacons mounted along the Assembly Line upper steel beam.
+const ASSEMBLY_BEACON_COUNT: usize = 6;
+/// Number of deterministic welding sparks launched in gravity arcs during Assembly Line robotic arc welding.
+const ASSEMBLY_SPARK_COUNT: usize = 10;
+/// Normalized horizontal anchor of the Assembly Line hydraulic stamper/press station (~24% X).
+const ASSEMBLY_PRESS_U: f32 = 0.24;
+/// Normalized horizontal anchor of the Assembly Line robotic arc welder station (~52% X).
+const ASSEMBLY_WELD_U: f32 = 0.52;
+/// Normalized horizontal anchor of the Assembly Line QC laser scanner gate (~79% X).
+const ASSEMBLY_SCAN_U: f32 = 0.79;
+/// Normalized horizontal wrap span for Assembly Line workpieces (`[-0.10, 1.10]` provides smooth off-screen entry and exit).
+const ASSEMBLY_WORKPIECE_U_SPAN: f32 = 1.20;
+/// Left off-screen entry margin in normalized bar width for Assembly Line workpieces.
+const ASSEMBLY_WORKPIECE_U_MIN: f32 = -0.10;
+/// Conveyor linear travel speed in normalized bar widths per second (`0.06` yields a 4.0 s cadence between adjacent workpieces).
+const ASSEMBLY_BELT_U_SPEED: f32 = 0.06;
+/// Initial normalized workpiece phase offset aligning a peak welding spark burst at the 4,200 ms Settings preview timestamp.
+const ASSEMBLY_WORKPIECE_U_OFFSET: f32 = 0.128;
+/// Top vertical coordinate of the Assembly Line conveyor belt surface (`v = 0.70` dedicates the bottom third to belt, rail, and rollers).
+const ASSEMBLY_BELT_TOP_V: f32 = 0.70;
+/// Bottom vertical coordinate of the Assembly Line vulcanized conveyor belt surface before the steel side rail.
+const ASSEMBLY_BELT_BOTTOM_V: f32 = 0.805;
+/// Bottom vertical coordinate of the Assembly Line metallic side rail above the rotating rollers.
+const ASSEMBLY_RAIL_BOTTOM_V: f32 = 0.868;
+/// Horizontal spacing between Assembly Line conveyor belt tread cleats in aspect-scaled units.
+const ASSEMBLY_TREAD_PITCH: f32 = 0.30;
+/// Horizontal spacing between Assembly Line under-belt rotating rollers in aspect-scaled units.
+const ASSEMBLY_ROLLER_PITCH: f32 = 0.56;
+/// Vertical center coordinate of the Assembly Line rotating under-belt rollers.
+const ASSEMBLY_ROLLER_CENTER_V: f32 = 0.935;
+/// Radius of each Assembly Line rotating under-belt roller in vertical/aspect-scaled units.
+const ASSEMBLY_ROLLER_RADIUS: f32 = 0.064;
+/// Half-width of each Assembly Line workpiece chassis in aspect-scaled units.
+const ASSEMBLY_WORKPIECE_HALF_W: f32 = 0.255;
+/// Normalized horizontal positions of the 4 warm overhead factory light cones in Assembly Line.
+const ASSEMBLY_LAMP_ANCHORS: [f32; ASSEMBLY_LAMP_COUNT] = [0.12, 0.38, 0.65, 0.91];
+/// Normalized horizontal positions of the 6 upper-beam green/amber status beacons clear of the 3 station mounts.
+const ASSEMBLY_BEACON_ANCHORS: [f32; ASSEMBLY_BEACON_COUNT] = [0.06, 0.16, 0.38, 0.66, 0.88, 0.95];
 
 /// Linearly blends `top` over `base` by `alpha` clamped to `[0.0, 1.0]`.
 #[inline]
@@ -523,6 +575,8 @@ enum PreparedPresetFrame {
     Aquarium(AquariumFrame),
     /// Precomputed Space entities and periodic comet streak for this frame.
     Space(SpaceFrame),
+    /// Precomputed Assembly Line factory stations, workpieces, crane, and welding sparks for this frame.
+    AssemblyLine(AssemblyLineFrame),
 }
 
 impl PreparedPresetFrame {
@@ -538,6 +592,9 @@ impl PreparedPresetFrame {
             AmbientPreset::LavaFlow => Self::LavaFlow(t),
             AmbientPreset::Aquarium => Self::Aquarium(AquariumFrame::new(phase_ms, aspect)),
             AmbientPreset::Space => Self::Space(SpaceFrame::new(phase_ms, aspect)),
+            AmbientPreset::AssemblyLine => {
+                Self::AssemblyLine(AssemblyLineFrame::new(phase_ms, aspect))
+            }
         }
     }
 
@@ -553,6 +610,7 @@ impl PreparedPresetFrame {
             Self::LavaFlow(t) => render_lava_flow(u * WIDE_BAR_ASPECT, v, t),
             Self::Aquarium(ref frame) => render_aquarium_pixel(u * frame.aspect, v, frame),
             Self::Space(ref frame) => render_space_pixel(u * frame.aspect, v, frame),
+            Self::AssemblyLine(ref frame) => render_assembly_line_pixel(u * frame.aspect, v, frame),
         };
         [
             channel_to_u8(r),
@@ -566,7 +624,7 @@ impl PreparedPresetFrame {
 /// Renders one RGBA pixel for `preset` at `(x, y)` inside a `width x height` frame at `phase_ms`.
 ///
 /// Mirrors the exact `f32` shader math compiled into `assets/ambient-wasm/module.wasm` for presets `0..=3`,
-/// and shares the exact stack-only frame state used by `render_ambient_frame` for `Aquarium` and `Space`.
+/// and shares the exact stack-only frame state used by `render_ambient_frame` for `Aquarium`, `Space`, and `AssemblyLine`.
 pub fn render_ambient_pixel(
     preset: AmbientPreset,
     x: usize,
@@ -2132,6 +2190,935 @@ fn render_space_pixel(sx: f32, v: f32, frame: &SpaceFrame) -> (f32, f32, f32) {
     rgb
 }
 
+/// Static trajectory specification for one deterministic welding spark particle in Assembly Line.
+#[derive(Clone, Copy)]
+struct AssemblySparkSpec {
+    /// Initial horizontal launch velocity in aspect-scaled units per second.
+    vx: f32,
+    /// Initial vertical launch velocity in normalized vertical units per second (negative rises upward).
+    vy: f32,
+    /// Spark lifecycle repetition rate in cycles per second.
+    rate: f32,
+    /// Initial cycle phase offset in `[0.0, 1.0)`.
+    phase: f32,
+    /// Relative spark core radius multiplier.
+    size: f32,
+}
+
+/// Ten staggered gravity-arc spark trajectories fanning wide outward from the Assembly Line arc welder.
+const ASSEMBLY_SPARK_SPECS: [AssemblySparkSpec; ASSEMBLY_SPARK_COUNT] = [
+    AssemblySparkSpec {
+        vx: -1.12,
+        vy: -0.58,
+        rate: 1.38,
+        phase: 0.06,
+        size: 1.25,
+    },
+    AssemblySparkSpec {
+        vx: -0.82,
+        vy: -0.72,
+        rate: 1.54,
+        phase: 0.20,
+        size: 1.15,
+    },
+    AssemblySparkSpec {
+        vx: -0.46,
+        vy: -0.64,
+        rate: 1.32,
+        phase: 0.34,
+        size: 1.05,
+    },
+    AssemblySparkSpec {
+        vx: 0.42,
+        vy: -0.68,
+        rate: 1.48,
+        phase: 0.14,
+        size: 1.15,
+    },
+    AssemblySparkSpec {
+        vx: 0.78,
+        vy: -0.62,
+        rate: 1.36,
+        phase: 0.28,
+        size: 1.25,
+    },
+    AssemblySparkSpec {
+        vx: 1.14,
+        vy: -0.50,
+        rate: 1.52,
+        phase: 0.44,
+        size: 1.10,
+    },
+    AssemblySparkSpec {
+        vx: -0.96,
+        vy: -0.36,
+        rate: 1.64,
+        phase: 0.58,
+        size: 1.05,
+    },
+    AssemblySparkSpec {
+        vx: -0.28,
+        vy: -0.52,
+        rate: 1.44,
+        phase: 0.71,
+        size: 1.20,
+    },
+    AssemblySparkSpec {
+        vx: 0.58,
+        vy: -0.42,
+        rate: 1.60,
+        phase: 0.80,
+        size: 1.10,
+    },
+    AssemblySparkSpec {
+        vx: 0.98,
+        vy: -0.32,
+        rate: 1.34,
+        phase: 0.90,
+        size: 1.15,
+    },
+];
+
+/// Precomputed per-frame state for one metallic workpiece riding the Assembly Line conveyor belt.
+#[derive(Clone, Copy)]
+struct AssemblyWorkpiece {
+    /// Horizontal center in aspect-scaled bar space.
+    cx: f32,
+    /// Top vertical coordinate on the belt (compresses slightly after passing the hydraulic stamper).
+    top_v: f32,
+    /// Smooth stamping completion factor in `[0.0, 1.0]`.
+    stamp_t: f32,
+    /// Smooth welding completion factor in `[0.0, 1.0]`.
+    weld_t: f32,
+    /// Residual hot-seam incandescent glow right after exiting the arc welder.
+    hot_seam: f32,
+    /// Smooth QC-scanner verification completion factor in `[0.0, 1.0]`.
+    qc_t: f32,
+}
+
+/// Precomputed per-frame state for one flying welding spark streak in Assembly Line.
+#[derive(Clone, Copy)]
+struct AssemblySpark {
+    /// Leading spark head X coordinate in aspect-scaled space.
+    x: f32,
+    /// Leading spark head Y coordinate in `[0.0, 1.0]`.
+    y: f32,
+    /// Short trailing spark tail X coordinate in aspect-scaled space.
+    tail_x: f32,
+    /// Short trailing spark tail Y coordinate in `[0.0, 1.0]`.
+    tail_y: f32,
+    /// Color temperature scalar (`1.0` white-cyan near arc, `0.0` deep orange ember).
+    heat: f32,
+    /// Visibility alpha in `[0.0, 1.0]` combining arc engagement and spark age envelope.
+    alpha: f32,
+    /// Effective spark streak thickness in aspect-scaled units.
+    radius: f32,
+}
+
+/// Precomputed per-frame state for one upper-beam status beacon LED in Assembly Line.
+#[derive(Clone, Copy)]
+struct AssemblyBeacon {
+    /// Horizontal center in aspect-scaled bar space.
+    cx: f32,
+    /// Pulsing luminance scalar in `[0.0, 1.0]`.
+    brightness: f32,
+    /// Emissive RGB color (alternating emerald green and industrial amber).
+    rgb: (f32, f32, f32),
+}
+
+/// Precomputed stack-only scene snapshot for one Assembly Line frame.
+#[derive(Clone, Copy)]
+struct AssemblyLineFrame {
+    /// Frame width-to-height aspect ratio (`width / height`).
+    aspect: f32,
+    /// Cumulative conveyor belt linear travel offset in aspect-scaled units.
+    belt_offset_sx: f32,
+    /// Cosine of the rotating under-belt roller angle for spoke specular shading.
+    roller_cos: f32,
+    /// Sine of the rotating under-belt roller angle for spoke specular shading.
+    roller_sin: f32,
+    /// Horizontal positions of the 4 warm overhead pendant lamps in aspect-scaled space.
+    lamp_x: [f32; ASSEMBLY_LAMP_COUNT],
+    /// Pulsing status indicator beacons along the upper steel gantry beam.
+    beacons: [AssemblyBeacon; ASSEMBLY_BEACON_COUNT],
+    /// Horizontal center of the gliding overhead gantry crane trolley.
+    trolley_x: f32,
+    /// Horizontal center of Station 1 (Hydraulic Stamper / Press).
+    press_x: f32,
+    /// Bottom vertical coordinate of the hydraulic press anvil plate.
+    press_bottom_v: f32,
+    /// Hydraulic press engagement factor in `[0.0, 1.0]` (`1.0` at full stamp contact).
+    press_engage: f32,
+    /// Horizontal center of Station 2 (Robotic Arc Welder).
+    weld_x: f32,
+    /// Robotic welder shoulder pivot `(x, y)`.
+    weld_shoulder: (f32, f32),
+    /// Robotic welder articulated elbow joint `(x, y)`.
+    weld_elbow: (f32, f32),
+    /// Robotic welder torch tip `(x, y)`.
+    weld_tip: (f32, f32),
+    /// Electric welding arc flash intensity in `[0.0, 1.0]`.
+    arc_intensity: f32,
+    /// Subtle high-frequency arc shimmer modulation in `[0.85, 1.15]`.
+    arc_flicker: f32,
+    /// Deterministic welding spark particles active on this frame.
+    sparks: [AssemblySpark; ASSEMBLY_SPARK_COUNT],
+    /// Horizontal center of Station 3 (QC Laser Scanner Gate).
+    scan_x: f32,
+    /// Instantaneous horizontal coordinate of the sweeping emerald laser beam.
+    scan_beam_x: f32,
+    /// Vertical stop coordinate where the QC laser beam terminates (workpiece top or belt top).
+    scan_hit_v: f32,
+    /// QC scanner active detection intensity in `[0.0, 1.0]`.
+    scan_engage: f32,
+    /// Five metallic workpieces riding left-to-right along the conveyor belt.
+    workpieces: [AssemblyWorkpiece; ASSEMBLY_WORKPIECE_COUNT],
+}
+
+impl AssemblyLineFrame {
+    /// Precomputes all Assembly Line stations, workpieces, crane motion, and welding sparks for `phase_ms`.
+    fn new(phase_ms: u64, aspect: f32) -> Self {
+        let secs = ((phase_ms % PHASE_WRAP_MS) as f32) * MS_TO_SECS;
+        let belt_offset_sx = secs * ASSEMBLY_BELT_U_SPEED * aspect;
+        let roller_angle = belt_offset_sx / ASSEMBLY_ROLLER_RADIUS;
+        let roller_cos = fast_cos(roller_angle);
+        let roller_sin = fast_sin(roller_angle);
+
+        let press_x = ASSEMBLY_PRESS_U * aspect;
+        let weld_x = ASSEMBLY_WELD_U * aspect;
+        let scan_x = ASSEMBLY_SCAN_U * aspect;
+
+        let mut lamp_x = [0.0f32; ASSEMBLY_LAMP_COUNT];
+        for (slot, &anchor_u) in lamp_x.iter_mut().zip(ASSEMBLY_LAMP_ANCHORS.iter()) {
+            *slot = anchor_u * aspect;
+        }
+
+        let mut beacons = [AssemblyBeacon {
+            cx: 0.0,
+            brightness: 0.6,
+            rgb: (0.18, 0.96, 0.50),
+        }; ASSEMBLY_BEACON_COUNT];
+        for (idx, (slot, &anchor_u)) in beacons
+            .iter_mut()
+            .zip(ASSEMBLY_BEACON_ANCHORS.iter())
+            .enumerate()
+        {
+            let is_green = idx.is_multiple_of(2);
+            let pulse =
+                0.58 + 0.42 * fast_sin(secs * (1.35 + (idx as f32) * 0.18) + (idx as f32) * 1.4);
+            *slot = AssemblyBeacon {
+                cx: anchor_u * aspect,
+                brightness: pulse,
+                rgb: if is_green {
+                    (0.18, 0.98, 0.52)
+                } else {
+                    (1.00, 0.68, 0.14)
+                },
+            };
+        }
+
+        let trolley_u = 0.50 + 0.36 * fast_sin(secs * 0.24 - 0.55);
+        let trolley_x = trolley_u * aspect;
+
+        let mut workpieces = [AssemblyWorkpiece {
+            cx: 0.0,
+            top_v: 0.52,
+            stamp_t: 0.0,
+            weld_t: 0.0,
+            hot_seam: 0.0,
+            qc_t: 0.0,
+        }; ASSEMBLY_WORKPIECE_COUNT];
+
+        let u_spacing = ASSEMBLY_WORKPIECE_U_SPAN / (ASSEMBLY_WORKPIECE_COUNT as f32);
+        let mut nearest_press_dx = f32::MAX;
+        let mut nearest_weld_dx = f32::MAX;
+        let mut nearest_scan_dx = f32::MAX;
+        let mut scan_hit_v = ASSEMBLY_BELT_TOP_V;
+
+        for (idx, slot) in workpieces.iter_mut().enumerate() {
+            let raw_u = (idx as f32) * u_spacing
+                + secs * ASSEMBLY_BELT_U_SPEED
+                + ASSEMBLY_WORKPIECE_U_OFFSET;
+            let u = wrap_positive(raw_u, ASSEMBLY_WORKPIECE_U_SPAN) + ASSEMBLY_WORKPIECE_U_MIN;
+            let cx = u * aspect;
+
+            let stamp_t = smoothstep(press_x - 0.06, press_x + 0.12, cx);
+            let weld_t = smoothstep(weld_x - 0.06, weld_x + 0.16, cx);
+            let qc_t = smoothstep(scan_x - 0.06, scan_x + 0.12, cx);
+            let after_weld = cx - weld_x;
+            let hot_seam = if after_weld > -0.14 && after_weld < 0.72 {
+                smoothstep(-0.14, 0.02, after_weld) * (1.0 - smoothstep(0.08, 0.72, after_weld))
+            } else {
+                0.0
+            };
+            let height = 0.240 - 0.032 * stamp_t;
+            let top_v = ASSEMBLY_BELT_TOP_V - height;
+
+            nearest_press_dx = nearest_press_dx.min((cx - press_x).abs());
+            nearest_weld_dx = nearest_weld_dx.min((cx - weld_x).abs());
+            let scan_dx = (cx - scan_x).abs();
+            if scan_dx < nearest_scan_dx {
+                nearest_scan_dx = scan_dx;
+            }
+            *slot = AssemblyWorkpiece {
+                cx,
+                top_v,
+                stamp_t,
+                weld_t,
+                hot_seam,
+                qc_t,
+            };
+        }
+
+        let press_raw = 1.0 - smoothstep(0.06, 0.44, nearest_press_dx);
+        let press_engage = press_raw * press_raw;
+        let press_bottom_v = 0.31 + 0.195 * press_engage;
+
+        let weld_engage = 1.0 - smoothstep(0.08, 0.48, nearest_weld_dx);
+        let weld_shoulder = (weld_x - 0.12, 0.18);
+        let weld_elbow = (
+            weld_x - 0.27 + 0.07 * weld_engage,
+            0.30 + 0.06 * weld_engage,
+        );
+        let weld_tip = (
+            weld_x + 0.045 * fast_sin(secs * 5.2) * weld_engage,
+            0.33 + 0.175 * weld_engage,
+        );
+        let arc_intensity = smoothstep(0.28, 0.72, weld_engage);
+        let arc_flicker = 0.92 + 0.14 * fast_sin(secs * 19.0);
+
+        let mut sparks = [AssemblySpark {
+            x: -2.0,
+            y: -2.0,
+            tail_x: -2.0,
+            tail_y: -2.0,
+            heat: 0.0,
+            alpha: 0.0,
+            radius: 0.03,
+        }; ASSEMBLY_SPARK_COUNT];
+
+        if arc_intensity > 0.01 {
+            let gravity = 1.18;
+            let tail_dt = 0.085;
+            for (slot, spec) in sparks.iter_mut().zip(ASSEMBLY_SPARK_SPECS.iter()) {
+                let age = wrap_positive(secs * spec.rate + spec.phase, 1.0);
+                let prev_age = (age - tail_dt).max(0.0);
+                let x = weld_tip.0 + spec.vx * age;
+                let y = weld_tip.1 + spec.vy * age + 0.5 * gravity * age * age;
+                let tail_x = weld_tip.0 + spec.vx * prev_age;
+                let tail_y = weld_tip.1 + spec.vy * prev_age + 0.5 * gravity * prev_age * prev_age;
+                let env = smoothstep(0.0, 0.08, age) * (1.0 - smoothstep(0.62, 1.0, age));
+                let heat = (1.0 - smoothstep(0.06, 0.52, age)).clamp(0.0, 1.0);
+                *slot = AssemblySpark {
+                    x,
+                    y,
+                    tail_x,
+                    tail_y,
+                    heat,
+                    alpha: env * arc_intensity,
+                    radius: 0.038 * spec.size,
+                };
+            }
+        }
+
+        let scan_beam_x = scan_x + 0.14 * fast_sin(secs * 2.8);
+        let scan_engage = 1.0 - smoothstep(0.08, 0.44, nearest_scan_dx);
+        for piece in &workpieces {
+            if (scan_beam_x - piece.cx).abs() <= ASSEMBLY_WORKPIECE_HALF_W {
+                scan_hit_v = piece.top_v;
+            }
+        }
+
+        Self {
+            aspect,
+            belt_offset_sx,
+            roller_cos,
+            roller_sin,
+            lamp_x,
+            beacons,
+            trolley_x,
+            press_x,
+            press_bottom_v,
+            press_engage,
+            weld_x,
+            weld_shoulder,
+            weld_elbow,
+            weld_tip,
+            arc_intensity,
+            arc_flicker,
+            sparks,
+            scan_x,
+            scan_beam_x,
+            scan_hit_v,
+            scan_engage,
+            workpieces,
+        }
+    }
+}
+
+/// Computes Euclidean distance from point `(px, py)` to line segment `(ax, ay)-(bx, by)`.
+#[inline]
+fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let ab_len2 = abx * abx + aby * aby;
+    if ab_len2 <= 1e-6 {
+        let dx = px - ax;
+        let dy = py - ay;
+        return (dx * dx + dy * dy).sqrt();
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / ab_len2).clamp(0.0, 1.0);
+    let dx = px - (ax + abx * t);
+    let dy = py - (ay + aby * t);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Evaluates the Assembly Line factory wall, girders, warm overhead light cones, upper beam, conveyor belt, and rotating rollers at `(sx, v)`.
+#[inline]
+fn render_assembly_line_backdrop(sx: f32, v: f32, frame: &AssemblyLineFrame) -> (f32, f32, f32) {
+    let u = if frame.aspect > f32::EPSILON {
+        sx / frame.aspect
+    } else {
+        0.5
+    };
+
+    if v < 0.115 {
+        let beam_shade = 0.85 + 0.15 * (1.0 - smoothstep(0.0, 0.08, v));
+        let mut rgb = (0.14 * beam_shade, 0.16 * beam_shade, 0.20 * beam_shade);
+        let rivet = wrap_positive(sx, 0.45);
+        if (rivet - 0.225).abs() < 0.045 && (v - 0.055).abs() < 0.024 {
+            rgb = lerp_rgb(rgb, (0.24, 0.27, 0.33), 0.65);
+        }
+        let lower_lip = smoothstep(0.092, 0.112, v);
+        rgb = lerp_rgb(rgb, (0.28, 0.32, 0.39), lower_lip * 0.85);
+        return rgb;
+    }
+
+    if v < ASSEMBLY_BELT_TOP_V {
+        let wall_t = ((v - 0.115) / (ASSEMBLY_BELT_TOP_V - 0.115)).clamp(0.0, 1.0);
+        let mut rgb = lerp_rgb((0.062, 0.072, 0.092), (0.102, 0.110, 0.128), wall_t);
+        if wall_t > 0.65 {
+            rgb = lerp_rgb(rgb, (0.068, 0.074, 0.088), smoothstep(0.65, 1.0, wall_t));
+        }
+
+        let bay_phase = wrap_positive(u * 6.0, 1.0);
+        let pillar_dist = bay_phase.min(1.0 - bay_phase);
+        if pillar_dist < 0.075 {
+            let pillar_mask = 1.0 - smoothstep(0.04, 0.075, pillar_dist);
+            let edge = smoothstep(0.03, 0.058, pillar_dist)
+                * (1.0 - smoothstep(0.058, 0.075, pillar_dist));
+            let pillar_rgb = lerp_rgb((0.055, 0.064, 0.082), (0.16, 0.18, 0.22), edge * 0.9);
+            rgb = lerp_rgb(rgb, pillar_rgb, pillar_mask * 0.88);
+        } else if (0.17..0.46).contains(&v) && pillar_dist > 0.14 {
+            let win_x = smoothstep(0.14, 0.18, pillar_dist);
+            let win_y = smoothstep(0.17, 0.21, v) * (1.0 - smoothstep(0.42, 0.46, v));
+            let mullion = 1.0 - smoothstep(0.015, 0.032, (v - 0.315).abs());
+            let glass = lerp_rgb(
+                (0.11, 0.16, 0.23),
+                (0.15, 0.21, 0.29),
+                1.0 - (v - 0.17) / 0.29,
+            );
+            let pane_rgb = lerp_rgb(glass, (0.06, 0.07, 0.09), mullion * 0.8);
+            rgb = lerp_rgb(rgb, pane_rgb, win_x * win_y * 0.65);
+        }
+
+        for &lx in &frame.lamp_x {
+            let dx = (sx - lx).abs();
+            let depth = v - 0.13;
+            if depth > 0.0 {
+                let cone_w = 0.18 + depth * 1.15;
+                if dx < cone_w {
+                    let radial = 1.0 - smoothstep(0.0, cone_w, dx);
+                    let falloff = (1.0 - smoothstep(0.0, 0.62, depth)) * (0.48 + 0.52 * radial);
+                    rgb = add_rgb(rgb, (0.42, 0.28, 0.12), radial * falloff * 0.68);
+                }
+            }
+            if dx < 0.16 && v < 0.19 {
+                let hood_mask =
+                    (1.0 - smoothstep(0.09, 0.15, dx)) * (1.0 - smoothstep(0.13, 0.165, v));
+                rgb = lerp_rgb(rgb, (0.18, 0.20, 0.24), hood_mask);
+                let bulb_d2 = dx * dx + (v - 0.158) * (v - 0.158);
+                if bulb_d2 < 0.009 {
+                    let bulb = 1.0 / (1.0 + 360.0 * bulb_d2);
+                    rgb = add_rgb(rgb, (1.00, 0.86, 0.54), bulb * 0.95);
+                }
+            }
+        }
+
+        return rgb;
+    }
+
+    if v < ASSEMBLY_BELT_BOTTOM_V {
+        let belt_t = (v - ASSEMBLY_BELT_TOP_V) / (ASSEMBLY_BELT_BOTTOM_V - ASSEMBLY_BELT_TOP_V);
+        let mut rgb = lerp_rgb((0.12, 0.135, 0.16), (0.075, 0.085, 0.105), belt_t);
+        let top_sheen = 1.0 - smoothstep(0.0, 0.22, belt_t);
+        rgb = add_rgb(rgb, (0.10, 0.12, 0.15), top_sheen * 0.7);
+
+        let tread_x = wrap_positive(
+            (sx - frame.belt_offset_sx) + (v - ASSEMBLY_BELT_TOP_V) * 0.45,
+            ASSEMBLY_TREAD_PITCH,
+        );
+        let tread_dist = (tread_x - ASSEMBLY_TREAD_PITCH * 0.5).abs();
+        let tread_mask = 1.0 - smoothstep(0.032, 0.068, tread_dist);
+        rgb = lerp_rgb(rgb, (0.25, 0.29, 0.35), tread_mask * 0.85);
+        return rgb;
+    }
+
+    if v < ASSEMBLY_RAIL_BOTTOM_V {
+        let rail_t =
+            (v - ASSEMBLY_BELT_BOTTOM_V) / (ASSEMBLY_RAIL_BOTTOM_V - ASSEMBLY_BELT_BOTTOM_V);
+        let mut rgb = lerp_rgb(
+            (0.40, 0.45, 0.52),
+            (0.15, 0.18, 0.22),
+            smoothstep(0.0, 0.45, rail_t),
+        );
+        if rail_t > 0.35 {
+            let hazard = wrap_positive(sx * 1.15 + v * 1.8, 0.60);
+            let stripe = smoothstep(0.08, 0.14, hazard) * (1.0 - smoothstep(0.26, 0.32, hazard));
+            rgb = lerp_rgb(rgb, (0.78, 0.56, 0.12), stripe * 0.55);
+        }
+        return rgb;
+    }
+
+    let mut rgb = (0.035, 0.042, 0.055);
+    let cell = (sx / ASSEMBLY_ROLLER_PITCH).floor();
+    let roller_cx = (cell + 0.5) * ASSEMBLY_ROLLER_PITCH;
+    let dx = sx - roller_cx;
+    let dy = v - ASSEMBLY_ROLLER_CENTER_V;
+    let d2 = dx * dx + dy * dy;
+    let outer = ASSEMBLY_ROLLER_RADIUS * 1.18;
+    if d2 < outer * outer {
+        let dist = d2.sqrt();
+        let mask = 1.0 - smoothstep(ASSEMBLY_ROLLER_RADIUS * 0.78, outer, dist);
+        let rim = smoothstep(
+            ASSEMBLY_ROLLER_RADIUS * 0.42,
+            ASSEMBLY_ROLLER_RADIUS * 0.78,
+            dist,
+        );
+        let spoke_dot = (dx * frame.roller_cos + dy * frame.roller_sin) / ASSEMBLY_ROLLER_RADIUS;
+        let spoke_bar = 1.0 - smoothstep(0.18, 0.42, spoke_dot.abs());
+        let brass_rim = (0.64, 0.53, 0.32);
+        let steel_hub = (0.26, 0.30, 0.37);
+        let mut roller_rgb = lerp_rgb(steel_hub, brass_rim, rim * 0.85);
+        roller_rgb = lerp_rgb(
+            roller_rgb,
+            (0.88, 0.78, 0.56),
+            spoke_bar * (1.0 - rim * 0.45) * 0.70,
+        );
+        rgb = lerp_rgb(rgb, roller_rgb, mask);
+    }
+    rgb
+}
+
+/// Blends the gliding overhead gantry crane trolley onto `rgb` at `(sx, v)`.
+#[inline]
+fn blend_assembly_trolley(
+    mut rgb: (f32, f32, f32),
+    sx: f32,
+    v: f32,
+    frame: &AssemblyLineFrame,
+) -> (f32, f32, f32) {
+    let dx = sx - frame.trolley_x;
+    if dx.abs() > 0.28 || v > 0.30 {
+        return rgb;
+    }
+    if (0.065..0.185).contains(&v) && dx.abs() < 0.21 {
+        let bx = 1.0 - smoothstep(0.16, 0.21, dx.abs());
+        let by = smoothstep(0.065, 0.09, v) * (1.0 - smoothstep(0.155, 0.185, v));
+        let top_hi = 1.0 - smoothstep(0.075, 0.12, v);
+        let body_rgb = lerp_rgb((0.86, 0.58, 0.12), (0.98, 0.78, 0.26), top_hi * 0.65);
+        rgb = lerp_rgb(rgb, body_rgb, bx * by * 0.95);
+        if v > 0.135 && dx.abs() < 0.15 {
+            rgb = lerp_rgb(rgb, (0.20, 0.23, 0.28), bx * by * 0.65);
+        }
+    }
+    if (0.175..0.265).contains(&v) && dx.abs() < 0.05 {
+        let cable = 1.0 - smoothstep(0.018, 0.042, dx.abs());
+        rgb = lerp_rgb(rgb, (0.56, 0.62, 0.70), cable * 0.85);
+    }
+    let lamp_d2 = dx * dx + (v - 0.088) * (v - 0.088);
+    if lamp_d2 < 0.005 {
+        let glow = 1.0 / (1.0 + 480.0 * lamp_d2);
+        rgb = add_rgb(rgb, (1.00, 0.76, 0.18), glow * 0.90);
+    }
+    rgb
+}
+
+/// Blends one transforming metallic workpiece riding the conveyor onto `rgb` at `(sx, v)`.
+#[inline]
+fn blend_assembly_workpiece(
+    mut rgb: (f32, f32, f32),
+    sx: f32,
+    v: f32,
+    piece: &AssemblyWorkpiece,
+) -> (f32, f32, f32) {
+    let dx = sx - piece.cx;
+    if dx.abs() > ASSEMBLY_WORKPIECE_HALF_W + 0.05
+        || v < piece.top_v - 0.04
+        || v > ASSEMBLY_BELT_TOP_V + 0.04
+    {
+        return rgb;
+    }
+
+    let mask_x = 1.0
+        - smoothstep(
+            ASSEMBLY_WORKPIECE_HALF_W - 0.03,
+            ASSEMBLY_WORKPIECE_HALF_W + 0.025,
+            dx.abs(),
+        );
+    let mask_y = smoothstep(piece.top_v - 0.02, piece.top_v + 0.025, v)
+        * (1.0 - smoothstep(ASSEMBLY_BELT_TOP_V - 0.01, ASSEMBLY_BELT_TOP_V + 0.025, v));
+    let mask = mask_x * mask_y;
+    if mask <= 0.005 {
+        return rgb;
+    }
+
+    let local_y = ((v - piece.top_v) / (ASSEMBLY_BELT_TOP_V - piece.top_v)).clamp(0.0, 1.0);
+    let raw_rgb = (0.58, 0.64, 0.72);
+    let stamped_rgb = (0.48, 0.55, 0.64);
+    let finished_rgb = (0.14, 0.62, 0.78);
+
+    let mut body = lerp_rgb(raw_rgb, stamped_rgb, piece.stamp_t);
+    body = lerp_rgb(body, finished_rgb, piece.weld_t);
+
+    let shade = 0.76 + 0.34 * (1.0 - local_y);
+    body = (body.0 * shade, body.1 * shade, body.2 * shade);
+
+    if local_y < 0.24 {
+        let bevel = 1.0 - smoothstep(0.0, 0.24, local_y);
+        body = lerp_rgb(body, (0.86, 0.92, 0.98), bevel * 0.50);
+    }
+
+    if piece.stamp_t > 0.05
+        && (0.38..0.72).contains(&local_y)
+        && dx.abs() < ASSEMBLY_WORKPIECE_HALF_W * 0.72
+    {
+        let band_rgb = lerp_rgb((0.86, 0.56, 0.18), (0.28, 0.94, 0.98), piece.weld_t);
+        body = lerp_rgb(body, band_rgb, piece.stamp_t * 0.82);
+    }
+
+    if piece.hot_seam > 0.02 {
+        let seam_d = (local_y - 0.25).abs() + dx.abs() * 0.5;
+        let seam_glow = (1.0 - smoothstep(0.0, 0.38, seam_d)) * piece.hot_seam;
+        body = add_rgb(body, (1.00, 0.62, 0.16), seam_glow * 0.95);
+    }
+
+    if piece.qc_t > 0.10 {
+        let led_dx = dx - ASSEMBLY_WORKPIECE_HALF_W * 0.46;
+        let led_dy = v - (piece.top_v + 0.06);
+        let led_d2 = led_dx * led_dx + led_dy * led_dy;
+        if led_d2 < 0.0045 {
+            let led = (1.0 / (1.0 + 520.0 * led_d2)) * piece.qc_t;
+            body = add_rgb(body, (0.22, 1.00, 0.58), led * 1.15);
+        }
+    }
+
+    rgb = lerp_rgb(rgb, body, mask * 0.96);
+    rgb
+}
+
+/// Blends Station 1 (Hydraulic Stamper / Press) gantry housing, chrome piston rod, and anvil onto `rgb`.
+#[inline]
+fn blend_assembly_press(
+    mut rgb: (f32, f32, f32),
+    sx: f32,
+    v: f32,
+    frame: &AssemblyLineFrame,
+) -> (f32, f32, f32) {
+    let dx = sx - frame.press_x;
+    if dx.abs() > 0.34 || v > 0.62 {
+        return rgb;
+    }
+
+    if (0.04..0.26).contains(&v) && dx.abs() < 0.30 {
+        let hx = 1.0 - smoothstep(0.24, 0.30, dx.abs());
+        let hy = smoothstep(0.04, 0.07, v) * (1.0 - smoothstep(0.22, 0.26, v));
+        let mut housing = (0.19, 0.22, 0.28);
+        if dx.abs() > 0.17 {
+            housing = (0.86, 0.56, 0.12);
+        }
+        let bevel = 1.0 - smoothstep(0.06, 0.14, v);
+        housing = lerp_rgb(housing, (0.36, 0.41, 0.49), bevel * 0.35);
+        rgb = lerp_rgb(rgb, housing, hx * hy * 0.96);
+
+        let led_d2 = dx * dx + (v - 0.15) * (v - 0.15);
+        if led_d2 < 0.0045 {
+            let led_rgb = lerp_rgb((0.96, 0.72, 0.14), (1.00, 0.28, 0.16), frame.press_engage);
+            let glow = 1.0 / (1.0 + 480.0 * led_d2);
+            rgb = add_rgb(rgb, led_rgb, glow * 0.95);
+        }
+    }
+
+    let anvil_top_v = frame.press_bottom_v - 0.085;
+    if v >= 0.23 && v <= anvil_top_v + 0.02 && dx.abs() < 0.09 {
+        let rod_mask = 1.0 - smoothstep(0.052, 0.085, dx.abs());
+        let sheen = 0.68 + 0.32 * (1.0 - smoothstep(0.0, 0.055, (dx + 0.015).abs()));
+        let rod_rgb = (0.76 * sheen, 0.81 * sheen, 0.88 * sheen);
+        rgb = lerp_rgb(rgb, rod_rgb, rod_mask * 0.95);
+    }
+
+    if v >= anvil_top_v - 0.02 && v <= frame.press_bottom_v + 0.025 && dx.abs() < 0.25 {
+        let ax = 1.0 - smoothstep(0.19, 0.245, dx.abs());
+        let ay = smoothstep(anvil_top_v - 0.02, anvil_top_v + 0.015, v)
+            * (1.0 - smoothstep(frame.press_bottom_v - 0.015, frame.press_bottom_v + 0.022, v));
+        let lower_band = smoothstep(frame.press_bottom_v - 0.04, frame.press_bottom_v, v);
+        let anvil_rgb = lerp_rgb((0.28, 0.32, 0.39), (0.94, 0.68, 0.16), lower_band * 0.85);
+        rgb = lerp_rgb(rgb, anvil_rgb, ax * ay * 0.96);
+    }
+
+    if frame.press_engage > 0.68 {
+        let impact_d2 = dx * dx + (v - frame.press_bottom_v) * (v - frame.press_bottom_v);
+        if impact_d2 < 0.045 {
+            let impact_strength = smoothstep(0.68, 1.0, frame.press_engage);
+            let glow = 1.0 / (1.0 + 130.0 * impact_d2);
+            rgb = add_rgb(rgb, (1.00, 0.72, 0.26), glow * impact_strength * 0.75);
+        }
+    }
+
+    rgb
+}
+
+/// Blends Station 2 (Robotic Arc Welder) overhead turret and articulated 2-link industrial arm onto `rgb`.
+#[inline]
+fn blend_assembly_welder_arm(
+    mut rgb: (f32, f32, f32),
+    sx: f32,
+    v: f32,
+    frame: &AssemblyLineFrame,
+) -> (f32, f32, f32) {
+    let dx = sx - frame.weld_x;
+    if dx.abs() > 0.42 || v > 0.68 {
+        return rgb;
+    }
+
+    if (0.04..0.22).contains(&v) && dx.abs() < 0.25 {
+        let tx = 1.0 - smoothstep(0.19, 0.245, dx.abs());
+        let ty = smoothstep(0.04, 0.07, v) * (1.0 - smoothstep(0.185, 0.22, v));
+        let turret = lerp_rgb(
+            (0.20, 0.23, 0.29),
+            (0.92, 0.46, 0.10),
+            smoothstep(0.14, 0.20, v) * 0.65,
+        );
+        rgb = lerp_rgb(rgb, turret, tx * ty * 0.95);
+    }
+
+    let upper_d = dist_to_segment(
+        sx,
+        v,
+        frame.weld_shoulder.0,
+        frame.weld_shoulder.1,
+        frame.weld_elbow.0,
+        frame.weld_elbow.1,
+    );
+    if upper_d < 0.068 {
+        let mask = 1.0 - smoothstep(0.032, 0.066, upper_d);
+        let core = 1.0 - smoothstep(0.0, 0.032, upper_d);
+        let arm_rgb = lerp_rgb((0.86, 0.42, 0.08), (1.00, 0.68, 0.18), core * 0.55);
+        rgb = lerp_rgb(rgb, arm_rgb, mask * 0.96);
+    }
+
+    let fore_d = dist_to_segment(
+        sx,
+        v,
+        frame.weld_elbow.0,
+        frame.weld_elbow.1,
+        frame.weld_tip.0,
+        frame.weld_tip.1,
+    );
+    if fore_d < 0.060 {
+        let mask = 1.0 - smoothstep(0.028, 0.058, fore_d);
+        let core = 1.0 - smoothstep(0.0, 0.028, fore_d);
+        let fore_rgb = lerp_rgb((0.92, 0.50, 0.10), (1.00, 0.78, 0.24), core * 0.60);
+        rgb = lerp_rgb(rgb, fore_rgb, mask * 0.96);
+    }
+
+    for &(jx, jy) in &[frame.weld_shoulder, frame.weld_elbow] {
+        let jdx = sx - jx;
+        let jdy = v - jy;
+        let jd2 = jdx * jdx + jdy * jdy;
+        if jd2 < 0.0042 {
+            let jmask = 1.0 - smoothstep(0.038, 0.062, jd2.sqrt());
+            rgb = lerp_rgb(rgb, (0.22, 0.26, 0.33), jmask * 0.95);
+        }
+    }
+
+    let tip_dx = sx - frame.weld_tip.0;
+    let tip_dy = v - frame.weld_tip.1;
+    let tip_d2 = tip_dx * tip_dx + tip_dy * tip_dy;
+    if tip_d2 < 0.0030 {
+        let tip_mask = 1.0 - smoothstep(0.028, 0.052, tip_d2.sqrt());
+        rgb = lerp_rgb(rgb, (0.34, 0.39, 0.46), tip_mask * 0.95);
+    }
+
+    rgb
+}
+
+/// Blends Station 3 (QC Laser Scanner Gate) arch housing and sweeping emerald/cyan vertical scan beam onto `rgb`.
+#[inline]
+fn blend_assembly_scanner(
+    mut rgb: (f32, f32, f32),
+    sx: f32,
+    v: f32,
+    frame: &AssemblyLineFrame,
+) -> (f32, f32, f32) {
+    let dx = sx - frame.scan_x;
+    if dx.abs() > 0.44 || v > 0.78 {
+        return rgb;
+    }
+
+    if (0.04..0.24).contains(&v) && dx.abs() < 0.28 {
+        let ax = 1.0 - smoothstep(0.22, 0.28, dx.abs());
+        let ay = smoothstep(0.04, 0.07, v) * (1.0 - smoothstep(0.205, 0.24, v));
+        let mut arch_rgb = (0.16, 0.20, 0.26);
+        if v > 0.175 {
+            arch_rgb = (0.10, 0.42, 0.46);
+        }
+        rgb = lerp_rgb(rgb, arch_rgb, ax * ay * 0.96);
+
+        let led_d2 = dx * dx + (v - 0.125) * (v - 0.125);
+        if led_d2 < 0.0055 {
+            let led_rgb = lerp_rgb((0.14, 0.65, 0.74), (0.20, 1.00, 0.56), frame.scan_engage);
+            let glow = 1.0 / (1.0 + 420.0 * led_d2);
+            rgb = add_rgb(rgb, led_rgb, glow * (0.75 + 0.55 * frame.scan_engage));
+        }
+    }
+
+    if v >= 0.22 && v <= frame.scan_hit_v + 0.05 {
+        let beam_dx = (sx - frame.scan_beam_x).abs();
+        let beam_boost = 0.62 + 0.72 * frame.scan_engage;
+        let cone_w = 0.09 + (v - 0.22) * 0.32;
+        if beam_dx < cone_w {
+            let fan = 1.0 - smoothstep(0.0, cone_w, beam_dx);
+            rgb = add_rgb(rgb, (0.06, 0.62, 0.52), fan * fan * 0.44 * beam_boost);
+        }
+        if beam_dx < 0.08 {
+            let core = 1.0 - smoothstep(0.012, 0.072, beam_dx);
+            rgb = add_rgb(rgb, (0.28, 1.00, 0.80), core * 0.88 * beam_boost);
+        }
+        let hit_dy = v - frame.scan_hit_v;
+        let hit_d2 = beam_dx * beam_dx + hit_dy * hit_dy;
+        if hit_d2 < 0.018 {
+            let hit_glow = 1.0 / (1.0 + 220.0 * hit_d2);
+            rgb = add_rgb(rgb, (0.45, 1.00, 0.85), hit_glow * 0.95 * beam_boost);
+        }
+    }
+
+    rgb
+}
+
+/// Blends the robotic welder's blazing cyan-white and amber electric arc flash onto `rgb`.
+#[inline]
+fn blend_assembly_weld_arc(
+    mut rgb: (f32, f32, f32),
+    sx: f32,
+    v: f32,
+    frame: &AssemblyLineFrame,
+) -> (f32, f32, f32) {
+    let adx = sx - frame.weld_tip.0;
+    let ady = v - frame.weld_tip.1;
+    let ad2 = adx * adx + ady * ady;
+    if ad2 < 0.36 {
+        let edge_fade = 1.0 - smoothstep(0.08, 0.36, ad2);
+        let core_glow = (1.0 / (1.0 + 210.0 * ad2)) * edge_fade;
+        let halo_glow = (1.0 / (1.0 + 24.0 * ad2)) * edge_fade;
+        let strength = frame.arc_intensity * frame.arc_flicker;
+        rgb = add_rgb(rgb, (0.34, 0.86, 1.00), halo_glow * 0.48 * strength);
+        rgb = add_rgb(rgb, (0.96, 1.00, 1.00), core_glow * 1.30 * strength);
+        rgb = add_rgb(rgb, (1.00, 0.64, 0.16), halo_glow * 0.38 * strength);
+    }
+    rgb
+}
+
+/// Blends the robotic welder's blazing cyan-white electric arc flash and gravity-arc spark bursts onto `rgb`.
+#[inline]
+fn blend_assembly_weld_arc_and_sparks(
+    mut rgb: (f32, f32, f32),
+    sx: f32,
+    v: f32,
+    frame: &AssemblyLineFrame,
+) -> (f32, f32, f32) {
+    if frame.arc_intensity <= 0.01 {
+        return rgb;
+    }
+
+    rgb = blend_assembly_weld_arc(rgb, sx, v, frame);
+
+    for spark in &frame.sparks {
+        rgb = blend_assembly_spark(rgb, sx, v, spark);
+    }
+
+    rgb
+}
+
+/// Blends one gravity-arc welding spark streak onto `rgb` at `(sx, v)`.
+#[inline]
+fn blend_assembly_spark(
+    rgb: (f32, f32, f32),
+    sx: f32,
+    v: f32,
+    spark: &AssemblySpark,
+) -> (f32, f32, f32) {
+    if spark.alpha <= 0.01 {
+        return rgb;
+    }
+    let min_x = spark.x.min(spark.tail_x) - spark.radius * 2.2;
+    let max_x = spark.x.max(spark.tail_x) + spark.radius * 2.2;
+    let min_y = spark.y.min(spark.tail_y) - spark.radius * 2.2;
+    let max_y = spark.y.max(spark.tail_y) + spark.radius * 2.2;
+    if sx < min_x || sx > max_x || v < min_y || v > max_y {
+        return rgb;
+    }
+    let dist = dist_to_segment(sx, v, spark.tail_x, spark.tail_y, spark.x, spark.y);
+    let cutoff = spark.radius * 2.2;
+    if dist >= cutoff {
+        return rgb;
+    }
+    let norm = dist / spark.radius;
+    let edge_fade = 1.0 - smoothstep(1.2, 2.2, norm);
+    let glow = (1.0 / (1.0 + 2.6 * norm * norm)) * edge_fade;
+    let core = 1.0 - smoothstep(0.0, 1.15, norm);
+    let color = lerp_rgb((1.00, 0.58, 0.08), (0.94, 0.99, 1.00), spark.heat);
+    add_rgb(rgb, color, (0.72 * glow + 1.05 * core) * spark.alpha)
+}
+
+/// Blends one pulsing upper-beam status beacon LED onto `rgb` at `(sx, v)`.
+#[inline]
+fn blend_assembly_beacon(
+    rgb: (f32, f32, f32),
+    sx: f32,
+    v: f32,
+    beacon: &AssemblyBeacon,
+) -> (f32, f32, f32) {
+    let dx = sx - beacon.cx;
+    let dy = v - 0.055;
+    let d2 = dx * dx + dy * dy;
+    if d2 >= 0.012 {
+        return rgb;
+    }
+    let glow = 1.0 / (1.0 + 320.0 * d2);
+    let core = 1.0 - smoothstep(0.0, 0.0022, d2);
+    add_rgb(rgb, beacon.rgb, (0.62 * glow + 0.72 * core) * beacon.brightness)
+}
+
+/// Assembly Line: industrial factory workshop backdrop, scrolling conveyor with rotating rollers, transforming workpieces, hydraulic press, robotic arc welder sparks, and QC laser scanner.
+fn render_assembly_line_pixel(sx: f32, v: f32, frame: &AssemblyLineFrame) -> (f32, f32, f32) {
+    let mut rgb = render_assembly_line_backdrop(sx, v, frame);
+    rgb = blend_assembly_trolley(rgb, sx, v, frame);
+    for piece in &frame.workpieces {
+        rgb = blend_assembly_workpiece(rgb, sx, v, piece);
+    }
+    rgb = blend_assembly_press(rgb, sx, v, frame);
+    rgb = blend_assembly_welder_arm(rgb, sx, v, frame);
+    rgb = blend_assembly_scanner(rgb, sx, v, frame);
+    rgb = blend_assembly_weld_arc_and_sparks(rgb, sx, v, frame);
+    if v < 0.17 {
+        for beacon in &frame.beacons {
+            rgb = blend_assembly_beacon(rgb, sx, v, beacon);
+        }
+    }
+    rgb
+}
+
 /// Stack-allocated column tables for Aurora Drift hoisting all `(u, t)` waves out of the row loop.
 struct AuroraTables {
     /// Primary ribbon centerline per column.
@@ -2236,7 +3223,15 @@ struct SpaceTables {
     neb_b_sin: [f32; MAX_AMBIENT_WIDTH],
 }
 
-/// Stack-only hoisted frame and column tables covering all 6 built-in presets with zero heap allocations.
+/// Stack-allocated frame state and column tables for Assembly Line.
+struct AssemblyLineTables {
+    /// Precomputed Assembly Line stations, workpieces, crane, and sparks for this frame.
+    frame: AssemblyLineFrame,
+    /// Aspect-scaled horizontal pixel centers `u * aspect`.
+    sx: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-only hoisted frame and column tables covering all 7 built-in presets with zero heap allocations.
 ///
 /// Kept unboxed intentionally so every ambient frame executes with strictly zero heap allocations.
 #[allow(clippy::large_enum_variant)]
@@ -2253,6 +3248,8 @@ enum PreparedFrameTables {
     Aquarium(AquariumTables),
     /// Hoisted tables for `AmbientPreset::Space`.
     Space(SpaceTables),
+    /// Hoisted tables for `AmbientPreset::AssemblyLine`.
+    AssemblyLine(AssemblyLineTables),
 }
 
 impl PreparedFrameTables {
@@ -2397,6 +3394,17 @@ impl PreparedFrameTables {
                 }
                 Self::Space(tables)
             }
+            AmbientPreset::AssemblyLine => {
+                let frame = AssemblyLineFrame::new(phase_ms, aspect);
+                let mut tables = AssemblyLineTables {
+                    frame,
+                    sx: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                for x in 0..width {
+                    tables.sx[x] = ((x as f32 + 0.5) / width_f32) * frame.aspect;
+                }
+                Self::AssemblyLine(tables)
+            }
         }
     }
 
@@ -2409,6 +3417,7 @@ impl PreparedFrameTables {
             Self::Lava(tables) => synthesize_lava_row(tables, v, width, row, use_neon),
             Self::Aquarium(tables) => synthesize_aquarium_row(tables, v, width, row, use_neon),
             Self::Space(tables) => synthesize_space_row(tables, v, width, row, use_neon),
+            Self::AssemblyLine(tables) => synthesize_assembly_line_row(tables, v, width, row),
         }
     }
 }
@@ -3159,6 +4168,148 @@ fn synthesize_space_row(
             row.r[x] = rgb.0;
             row.g[x] = rgb.1;
             row.b[x] = rgb.2;
+        }
+    }
+}
+
+/// Synthesizes one row of Assembly Line pixels: backdrop wall/belt/rollers followed by row- and span-culled factory entities.
+fn synthesize_assembly_line_row(
+    tables: &AssemblyLineTables,
+    v: f32,
+    width: usize,
+    row: &mut RgbRow,
+) {
+    let frame = &tables.frame;
+    for x in 0..width {
+        let rgb = render_assembly_line_backdrop(tables.sx[x], v, frame);
+        row.r[x] = rgb.0;
+        row.g[x] = rgb.1;
+        row.b[x] = rgb.2;
+    }
+
+    if v <= 0.30 {
+        let cols = sx_span_to_cols(
+            frame.trolley_x - 0.30,
+            frame.trolley_x + 0.30,
+            width,
+            frame.aspect,
+        );
+        for x in cols {
+            let rgb = blend_assembly_trolley((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, frame);
+            row.r[x] = rgb.0;
+            row.g[x] = rgb.1;
+            row.b[x] = rgb.2;
+        }
+    }
+
+    if (0.44..=ASSEMBLY_BELT_TOP_V + 0.05).contains(&v) {
+        for piece in &frame.workpieces {
+            if v < piece.top_v - 0.04 || v > ASSEMBLY_BELT_TOP_V + 0.04 {
+                continue;
+            }
+            let cols = sx_span_to_cols(
+                piece.cx - ASSEMBLY_WORKPIECE_HALF_W - 0.06,
+                piece.cx + ASSEMBLY_WORKPIECE_HALF_W + 0.06,
+                width,
+                frame.aspect,
+            );
+            for x in cols {
+                let rgb = blend_assembly_workpiece(
+                    (row.r[x], row.g[x], row.b[x]),
+                    tables.sx[x],
+                    v,
+                    piece,
+                );
+                row.r[x] = rgb.0;
+                row.g[x] = rgb.1;
+                row.b[x] = rgb.2;
+            }
+        }
+    }
+
+    if v <= 0.62 {
+        let cols = sx_span_to_cols(frame.press_x - 0.36, frame.press_x + 0.36, width, frame.aspect);
+        for x in cols {
+            let rgb = blend_assembly_press((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, frame);
+            row.r[x] = rgb.0;
+            row.g[x] = rgb.1;
+            row.b[x] = rgb.2;
+        }
+    }
+
+    if v <= 0.68 {
+        let cols = sx_span_to_cols(frame.weld_x - 0.44, frame.weld_x + 0.44, width, frame.aspect);
+        for x in cols {
+            let rgb =
+                blend_assembly_welder_arm((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, frame);
+            row.r[x] = rgb.0;
+            row.g[x] = rgb.1;
+            row.b[x] = rgb.2;
+        }
+    }
+
+    if v <= 0.78 {
+        let cols = sx_span_to_cols(frame.scan_x - 0.46, frame.scan_x + 0.46, width, frame.aspect);
+        for x in cols {
+            let rgb =
+                blend_assembly_scanner((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, frame);
+            row.r[x] = rgb.0;
+            row.g[x] = rgb.1;
+            row.b[x] = rgb.2;
+        }
+    }
+
+    if frame.arc_intensity > 0.01 {
+        let ady = v - frame.weld_tip.1;
+        if ady * ady < 0.36 {
+            let cols = sx_span_to_cols(
+                frame.weld_tip.0 - 0.62,
+                frame.weld_tip.0 + 0.62,
+                width,
+                frame.aspect,
+            );
+            for x in cols {
+                let rgb =
+                    blend_assembly_weld_arc((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, frame);
+                row.r[x] = rgb.0;
+                row.g[x] = rgb.1;
+                row.b[x] = rgb.2;
+            }
+        }
+
+        for spark in &frame.sparks {
+            if spark.alpha <= 0.01 {
+                continue;
+            }
+            let margin = spark.radius * 2.2;
+            let min_y = spark.y.min(spark.tail_y) - margin;
+            let max_y = spark.y.max(spark.tail_y) + margin;
+            if v < min_y || v > max_y {
+                continue;
+            }
+            let min_x = spark.x.min(spark.tail_x) - margin;
+            let max_x = spark.x.max(spark.tail_x) + margin;
+            let cols = sx_span_to_cols(min_x, max_x, width, frame.aspect);
+            for x in cols {
+                let rgb =
+                    blend_assembly_spark((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, spark);
+                row.r[x] = rgb.0;
+                row.g[x] = rgb.1;
+                row.b[x] = rgb.2;
+            }
+        }
+    }
+
+    if v < 0.17 {
+        for beacon in &frame.beacons {
+            let cols = sx_span_to_cols(beacon.cx - 0.12, beacon.cx + 0.12, width, frame.aspect);
+            for x in cols {
+                let rgb =
+                    blend_assembly_beacon((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, beacon);
+                row.r[x] = rgb.0;
+                row.g[x] = rgb.1;
+                row.b[x] = rgb.2;
+            }
         }
     }
 }

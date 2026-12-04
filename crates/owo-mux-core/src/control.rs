@@ -1333,13 +1333,13 @@ pub fn parse_attention_color_spec(
     }
 }
 
-/// Parses an `AmbientPreset` wire name (`aurora_drift`, `liquid_plasma`, `breathing_moire`, `lava_flow`, `aquarium`, `space`), normalizing hyphens and spaces (`RULE-027`).
+/// Parses an `AmbientPreset` wire name (`aurora_drift`, `liquid_plasma`, `breathing_moire`, `lava_flow`, `aquarium`, `space`, `assembly_line`), normalizing hyphens and spaces (`RULE-027`).
 pub fn parse_ambient_preset_arg(tool: &str, raw: &str) -> Result<AmbientPreset, ControlError> {
     let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     AmbientPreset::from_slug(&normalized).ok_or_else(|| ControlError::InvalidParams {
         tool: tool.into(),
         message: format!(
-            "unknown ambient preset `{raw}` (expected aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, or space)"
+            "unknown ambient preset `{raw}` (expected aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, space, or assembly_line)"
         ),
     })
 }
@@ -7057,7 +7057,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "ambient_preset",
                         SchemaType::Scalar("string"),
-                        "Built-in ambient preset (aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, space) or saved custom ambient id",
+                        "Built-in ambient preset (aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, space, assembly_line) or saved custom ambient id",
                     ),
                     (
                         "dangerously_skip_permissions",
@@ -8832,7 +8832,7 @@ impl ControlServer for SimControlServer {
                     return Err(ControlError::InvalidParams {
                         tool: "update_settings".into(),
                         message: format!(
-                            "unknown ambient preset `{custom_id}` (expected aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, space, or a saved custom ambient id)"
+                            "unknown ambient preset `{custom_id}` (expected aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, space, assembly_line, or a saved custom ambient id)"
                         ),
                     });
                 }

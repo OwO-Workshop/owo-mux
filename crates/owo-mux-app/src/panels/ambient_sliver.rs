@@ -1063,6 +1063,7 @@ const fn ambient_preset_row_id(preset: AmbientPreset) -> &'static str {
         AmbientPreset::LavaFlow => "ambient-popover-preset-lava-flow",
         AmbientPreset::Aquarium => "ambient-popover-preset-aquarium",
         AmbientPreset::Space => "ambient-popover-preset-space",
+        AmbientPreset::AssemblyLine => "ambient-popover-preset-assembly-line",
     }
 }
 
@@ -1642,6 +1643,8 @@ mod tests {
         assert_eq!(host.preset(), AmbientPreset::LiquidPlasma);
         host.set_preset(host.preset().prev());
         assert_eq!(host.preset(), AmbientPreset::AuroraDrift);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::AssemblyLine);
         host.set_preset(host.preset().prev());
         assert_eq!(host.preset(), AmbientPreset::Space);
         host.set_preset(host.preset().prev());

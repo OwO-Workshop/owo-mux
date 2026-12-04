@@ -225,6 +225,7 @@ fn slug_validation_accepts_boundaries_and_rejects_traversal_and_reserved_names()
         "lava_flow",
         "aquarium",
         "space",
+        "assembly_line",
     ] {
         assert!(
             matches!(
