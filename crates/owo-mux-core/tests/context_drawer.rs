@@ -77,8 +77,7 @@ fn build_context_plugin_tiles_returns_two_builtins_when_dictation_and_control_hi
     assert_eq!(tiles[0].count, Some(7));
     assert_eq!(tiles[0].status_dot, None);
     assert!(tiles[0].selected);
-    assert!(tiles[0].tooltip.contains("Tickets"));
-    assert!(tiles[0].tooltip.contains("⌘⇧T"));
+    assert_eq!(tiles[0].tooltip, "Tickets · Current repo (7) · ⌘⇧T");
 
     assert_eq!(tiles[1].id, ContextPluginId::Artifacts);
     assert_eq!(tiles[1].title, "Artifacts");
@@ -89,8 +88,7 @@ fn build_context_plugin_tiles_returns_two_builtins_when_dictation_and_control_hi
     assert_eq!(tiles[1].count, Some(2));
     assert_eq!(tiles[1].status_dot, Some(ContextPluginStatusDot::Syncing));
     assert!(!tiles[1].selected);
-    assert!(tiles[1].tooltip.contains("Artifacts"));
-    assert!(tiles[1].tooltip.contains("⌘⇧A"));
+    assert_eq!(tiles[1].tooltip, "Artifacts · This session (2) · ⌘⇧A");
 }
 
 #[test]
@@ -120,7 +118,9 @@ fn build_context_plugin_tiles_shortens_repo_subtitle_and_prioritizes_error_over_
     assert_eq!(tiles[0].subtitle, "owo-mux");
     assert_eq!(tiles[0].status_dot, Some(ContextPluginStatusDot::Error));
     assert!(!tiles[0].selected);
+    assert_eq!(tiles[0].tooltip, "Tickets · owo-mux (0) · ⌘⇧T");
     assert!(tiles[1].selected);
+    assert_eq!(tiles[1].tooltip, "Artifacts · This session (0) · ⌘⇧A");
 
     let blank_subtitle_tiles = build_context_plugin_tiles(&ContextDrawerTileInputs {
         active_plugin: &active,
@@ -193,6 +193,7 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
     assert_eq!(three_uninstalled[2].kind, ContextPluginKind::SiblingApp);
     assert_eq!(three_uninstalled[2].count, None);
     assert_eq!(three_uninstalled[2].status_dot, None);
+    assert_eq!(three_uninstalled[2].tooltip, "Dictation · Install OwO Speak");
 
     let hidden_installed = build_context_plugin_tiles(&ContextDrawerTileInputs {
         control_visible: false,
@@ -216,12 +217,14 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
     assert_eq!(busy_tiles[2].subtitle, "Installing…");
     assert_eq!(busy_tiles[2].status_dot, Some(ContextPluginStatusDot::Syncing));
     assert_eq!(busy_tiles[2].count, None);
+    assert_eq!(busy_tiles[2].tooltip, "Dictation · Installing…");
     assert_eq!(busy_tiles[3].id, ContextPluginId::Control);
     assert_eq!(busy_tiles[3].title, "OwO Control");
     assert_eq!(busy_tiles[3].glyph, "◈");
     assert_eq!(busy_tiles[3].kind, ContextPluginKind::SiblingApp);
     assert_eq!(busy_tiles[3].subtitle, "Uninstalling…");
     assert_eq!(busy_tiles[3].status_dot, Some(ContextPluginStatusDot::Syncing));
+    assert_eq!(busy_tiles[3].tooltip, "OwO Control · Uninstalling…");
 
     let active_dictation = ContextPluginId::Dictation;
     let installed_base = ContextDrawerTileInputs {
@@ -239,11 +242,30 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
     assert_eq!(connected[2].count, Some(4));
     assert_eq!(connected[2].status_dot, Some(ContextPluginStatusDot::Active));
     assert!(connected[2].selected);
+    assert_eq!(connected[2].tooltip, "Dictation · OwO Speak · Live (4)");
     assert_eq!(connected[3].id, ContextPluginId::Control);
     assert_eq!(connected[3].title, "OwO Control");
     assert_eq!(connected[3].subtitle, "Settings Hub");
     assert_eq!(connected[3].status_dot, Some(ContextPluginStatusDot::Active));
     assert!(!connected[3].selected);
+    assert_eq!(connected[3].tooltip, "OwO Control · Settings Hub");
+
+    let connected_empty = build_context_plugin_tiles(&ContextDrawerTileInputs {
+        dictation_count: 0,
+        ..installed_base
+    });
+    assert_eq!(connected_empty[2].count, None);
+    assert_eq!(
+        connected_empty[2].tooltip,
+        "Dictation · OwO Speak · Live"
+    );
+
+    let offline_with_count = build_context_plugin_tiles(&ContextDrawerTileInputs {
+        dictation_connected: false,
+        ..installed_base
+    });
+    assert_eq!(offline_with_count[2].count, Some(4));
+    assert_eq!(offline_with_count[2].tooltip, "Dictation · OwO Speak (4)");
 
     let offline = build_context_plugin_tiles(&ContextDrawerTileInputs {
         dictation_count: 0,
@@ -252,12 +274,14 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
     });
     assert_eq!(offline[2].count, None);
     assert_eq!(offline[2].status_dot, Some(ContextPluginStatusDot::Offline));
+    assert_eq!(offline[2].tooltip, "Dictation · OwO Speak");
 
     let loading = build_context_plugin_tiles(&ContextDrawerTileInputs {
         dictation_loading: true,
         ..installed_base
     });
     assert_eq!(loading[2].status_dot, Some(ContextPluginStatusDot::Syncing));
+    assert_eq!(loading[2].tooltip, "Dictation · OwO Speak · Live (4)");
 
     let errored = build_context_plugin_tiles(&ContextDrawerTileInputs {
         dictation_loading: true,
@@ -265,6 +289,7 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
         ..installed_base
     });
     assert_eq!(errored[2].status_dot, Some(ContextPluginStatusDot::Error));
+    assert_eq!(errored[2].tooltip, "Dictation · OwO Speak (4)");
 }
 
 #[test]
@@ -318,10 +343,12 @@ fn build_context_plugin_tiles_appends_registered_wasm_panels_and_tracks_selectio
     assert_eq!(tiles[3].count, None);
     assert_eq!(tiles[3].status_dot, Some(ContextPluginStatusDot::Active));
     assert!(tiles[3].selected);
+    assert_eq!(tiles[3].tooltip, "Perf HUD · WASM plugin");
 
     assert_eq!(tiles[4].id, ContextPluginId::Wasm("trace-map".into()));
     assert_eq!(tiles[4].title, "trace-map");
     assert!(!tiles[4].selected);
+    assert_eq!(tiles[4].tooltip, "trace-map · WASM plugin");
 
     let perf_override = ContextPluginId::Wasm("perf-hud".into());
     let missing_override = ContextPluginId::Wasm("missing".into());

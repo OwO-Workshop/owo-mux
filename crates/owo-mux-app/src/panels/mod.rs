@@ -76,7 +76,15 @@ pub(crate) use transcripts::{
 
 /// Diameter in logical pixels of the status indicator dot on Context Drawer plugin tiles (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
 const DRAWER_TAB_INDICATOR_DOT_PX: f32 = 6.0;
-/// Font size in logical pixels for the uppercase `"CONTEXT"` micro-label and plugin tile subtitles.
+/// Fixed height in logical pixels of each icon-first Context Drawer plugin tile.
+const CONTEXT_TILE_HEIGHT_PX: f32 = 32.0;
+/// Width and height in logical pixels of the custom GPUI geometric icon box inside each Context Drawer tile.
+const CONTEXT_TILE_ICON_SIZE_PX: f32 = 14.0;
+/// Horizontal bar widths in logical pixels for the 3-row `Tickets` checklist icon inside the 14×14 px icon box.
+const TICKETS_ICON_BAR_WIDTHS_PX: [f32; 3] = [10.0, 8.0, 9.0];
+/// Vertical bar heights in logical pixels for the 4-bar `Dictation` audio waveform icon inside the 14×14 px icon box.
+const DICTATION_WAVEFORM_BAR_HEIGHTS_PX: [f32; 4] = [6.0, 12.0, 9.0, 5.0];
+/// Font size in logical pixels for micro-labels such as the WASM plugin revision badge.
 const CONTEXT_MICRO_LABEL_FONT_PX: f32 = 10.5;
 
 /// Reusable theme-aware GPUI hover tooltip view shared across Sidebar, Buddy picker, and upcoming rail/palette controls (`RULE-027`).
@@ -239,7 +247,6 @@ pub(crate) fn render_right_drawer(
 
     let total_slots = tiles.len();
     let cols = context_tile_grid_columns(total_slots, props.width_px);
-    let compact_tile_padding = cols >= 3;
     let row_ranges = context_tile_row_ranges(total_slots, cols);
 
     let mut tile_grid = div()
@@ -247,8 +254,7 @@ pub(crate) fn render_right_drawer(
         .flex_shrink_0()
         .w_full()
         .min_w_0()
-        .when(compact_tile_padding, |el| el.px_2())
-        .when(!compact_tile_padding, |el| el.px_2p5())
+        .px_2()
         .py_2()
         .border_b_1()
         .border_color(rgb(colors.border_subtle))
@@ -257,22 +263,11 @@ pub(crate) fn render_right_drawer(
         .gap_1p5();
 
     for range in row_ranges {
-        let mut row = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            .when(compact_tile_padding, |el| el.gap_1())
-            .when(!compact_tile_padding, |el| el.gap_1p5());
+        let mut row = div().w_full().min_w_0().flex().flex_row().gap_1p5();
         let slot_count = range.len();
         for slot_index in range {
             if let Some(tile) = tiles.get(slot_index) {
-                row = row.child(render_context_plugin_tile(
-                    tile,
-                    compact_tile_padding,
-                    colors,
-                    cx,
-                ));
+                row = row.child(render_context_plugin_tile(tile, colors, cx));
             }
         }
         for _ in slot_count..cols {
@@ -382,10 +377,171 @@ fn context_plugin_tile_element_id(id: &ContextPluginId) -> SharedString {
     }
 }
 
-/// Renders one uniform rounded-rectangle plugin tile card inside the pinned Context Drawer grid.
+/// Geometric icon variant rendered inside each icon-first Context Drawer plugin tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextTileIconKind {
+    /// 3-row checklist/issue-list icon (`Tickets`).
+    Checklist,
+    /// Mini browser/artifact window frame icon (`Artifacts`).
+    BrowserFrame,
+    /// 4-bar audio waveform icon (`Dictation`).
+    Waveform,
+    /// 2×2 module grid icon (`Control` and custom Rust -> WASM plugins).
+    ModuleGrid,
+}
+
+/// Maps a `ContextPluginId` to its pixel-aligned geometric icon variant.
+const fn context_tile_icon_kind(id: &ContextPluginId) -> ContextTileIconKind {
+    match id {
+        ContextPluginId::Tickets => ContextTileIconKind::Checklist,
+        ContextPluginId::Artifacts => ContextTileIconKind::BrowserFrame,
+        ContextPluginId::Dictation => ContextTileIconKind::Waveform,
+        ContextPluginId::Control | ContextPluginId::Wasm(_) => ContextTileIconKind::ModuleGrid,
+    }
+}
+
+/// Resolves the `(icon_color, count_color)` RGB theme pair for an active or inactive Context Drawer tile.
+const fn context_plugin_tile_colors(selected: bool, colors: ThemeColors) -> (u32, u32) {
+    if selected {
+        (colors.accent_primary, colors.text_primary)
+    } else {
+        (colors.text_secondary, colors.text_muted)
+    }
+}
+
+/// Renders a crisp 14×14 px pixel-aligned pure-GPUI geometric icon for a Context Drawer plugin tile.
+fn render_context_plugin_icon(kind: ContextTileIconKind, color: u32) -> impl IntoElement {
+    match kind {
+        ContextTileIconKind::Checklist => {
+            let mut rows = div()
+                .flex_shrink_0()
+                .size(px(CONTEXT_TILE_ICON_SIZE_PX))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(2.0));
+            for bar_width in TICKETS_ICON_BAR_WIDTHS_PX {
+                rows = rows.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(div().flex_shrink_0().size(px(2.0)).bg(rgb(color)))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(bar_width))
+                                .h(px(2.0))
+                                .rounded(px(1.0))
+                                .bg(rgb(color)),
+                        ),
+                );
+            }
+            rows
+        }
+        ContextTileIconKind::BrowserFrame => div()
+            .flex_shrink_0()
+            .size(px(CONTEXT_TILE_ICON_SIZE_PX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(13.0))
+                    .h(px(11.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(color))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(3.0))
+                            .border_b_1()
+                            .border_color(rgb(color))
+                            .px(px(1.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(1.0))
+                            .child(div().size(px(1.0)).bg(rgb(color)))
+                            .child(div().size(px(1.0)).bg(rgb(color))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .p(px(1.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(1.0))
+                            .child(div().w(px(3.0)).h_full().bg(rgb(color)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap(px(1.0))
+                                    .child(div().w_full().h(px(1.0)).bg(rgb(color)))
+                                    .child(div().w(px(3.0)).h(px(1.0)).bg(rgb(color))),
+                            ),
+                    ),
+            ),
+        ContextTileIconKind::Waveform => {
+            let mut bars = div()
+                .flex_shrink_0()
+                .size(px(CONTEXT_TILE_ICON_SIZE_PX))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(2.0));
+            for bar_height in DICTATION_WAVEFORM_BAR_HEIGHTS_PX {
+                bars = bars.child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(2.0))
+                        .h(px(bar_height))
+                        .rounded_sm()
+                        .bg(rgb(color)),
+                );
+            }
+            bars
+        }
+        ContextTileIconKind::ModuleGrid => {
+            let mut grid = div()
+                .flex_shrink_0()
+                .size(px(CONTEXT_TILE_ICON_SIZE_PX))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(2.0));
+            for _ in 0..2 {
+                grid = grid.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(2.0))
+                        .child(div().size(px(4.0)).rounded(px(1.0)).bg(rgb(color)))
+                        .child(div().size(px(4.0)).rounded(px(1.0)).bg(rgb(color))),
+                );
+            }
+            grid
+        }
+    }
+}
+
+/// Renders one uniform icon-first plugin tile button with hover tooltip inside the pinned Context Drawer grid.
 fn render_context_plugin_tile(
     tile: &ContextPluginTile,
-    compact_padding: bool,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -395,20 +551,22 @@ fn render_context_plugin_tile(
     let dot_color = tile
         .status_dot
         .map(|dot| plugin_status_dot_color(dot, colors));
+    let (icon_color, count_color) = context_plugin_tile_colors(selected, colors);
 
     div()
         .id(element_id)
         .flex_1()
         .min_w_0()
-        .when(compact_padding, |el| el.px_1p5())
-        .when(!compact_padding, |el| el.px_2())
-        .py_1p5()
+        .h(px(CONTEXT_TILE_HEIGHT_PX))
+        .px_2()
         .rounded_md()
         .border_1()
         .cursor_pointer()
         .flex()
-        .flex_col()
-        .gap_0p5()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
         .bg(if selected {
             rgb(colors.bg_surface_active)
         } else {
@@ -432,85 +590,29 @@ fn render_context_plugin_tile(
                 shell.select_context_plugin(plugin_id.clone(), window, cx);
             }),
         )
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .when_some(dot_color, |el, color| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .size(px(DRAWER_TAB_INDICATOR_DOT_PX))
-                                    .rounded_full()
-                                    .bg(rgb(color)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(if selected {
-                                    rgb(colors.accent_primary)
-                                } else {
-                                    rgb(colors.text_muted)
-                                })
-                                .child(tile.glyph),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_xs()
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if selected {
-                                    rgb(colors.text_primary)
-                                } else {
-                                    rgb(colors.text_secondary)
-                                })
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(tile.title.clone()),
-                        ),
-                )
-                .when_some(tile.count, |el, count| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if selected {
-                                rgb(colors.text_primary)
-                            } else {
-                                rgb(colors.text_muted)
-                            })
-                            .child(format!("{count}")),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(px(CONTEXT_MICRO_LABEL_FONT_PX))
-                .text_color(rgb(colors.text_muted))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(tile.subtitle.clone()),
-        )
+        .when_some(dot_color, |el, color| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(DRAWER_TAB_INDICATOR_DOT_PX))
+                    .rounded_full()
+                    .bg(rgb(color)),
+            )
+        })
+        .child(render_context_plugin_icon(
+            context_tile_icon_kind(&tile.id),
+            icon_color,
+        ))
+        .when_some(tile.count, |el, count| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(count_color))
+                    .child(format!("{count}")),
+            )
+        })
 }
 
 /// Renders the read-only host card for an active registered Rust -> WASM plugin inside the Context Drawer body.
@@ -636,7 +738,10 @@ mod tests {
     };
 
     use super::{
-        SimpleTooltip, context_plugin_tile_element_id, filter_valid_artifacts, valid_artifact_count,
+        CONTEXT_TILE_HEIGHT_PX, CONTEXT_TILE_ICON_SIZE_PX, ContextTileIconKind,
+        DICTATION_WAVEFORM_BAR_HEIGHTS_PX, SimpleTooltip, TICKETS_ICON_BAR_WIDTHS_PX,
+        context_plugin_tile_colors, context_plugin_tile_element_id, context_tile_icon_kind,
+        filter_valid_artifacts, valid_artifact_count,
     };
     use crate::theme;
 
@@ -711,6 +816,97 @@ mod tests {
         assert_eq!(
             valid_artifact_count(&mixed),
             filter_valid_artifacts(&mixed).len()
+        );
+    }
+
+    #[test]
+    fn render_context_plugin_tile_is_icon_first_without_text_labels_and_keeps_hover_tooltip() {
+        let source = include_str!("mod.rs");
+        let prod = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        let tile_fn = prod
+            .split("fn render_context_plugin_tile(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n/// Renders the read-only host card").next())
+            .unwrap_or("");
+        assert!(
+            !tile_fn.is_empty(),
+            "render_context_plugin_tile should exist in panels/mod.rs"
+        );
+        assert!(
+            !tile_fn.contains("tile.title"),
+            "icon-first Context Drawer tile must not render tile.title inside the button"
+        );
+        assert!(
+            !tile_fn.contains("tile.subtitle"),
+            "icon-first Context Drawer tile must not render tile.subtitle inside the button"
+        );
+        assert!(
+            !tile_fn.contains("tile.glyph"),
+            "icon-first Context Drawer tile must use custom geometric GPUI icons instead of Unicode tile.glyph"
+        );
+        assert!(
+            tile_fn.contains("render_context_plugin_icon("),
+            "icon-first Context Drawer tile must render a custom geometric GPUI icon"
+        );
+        assert!(
+            tile_fn.contains(".tooltip(simple_tooltip_builder(tile.tooltip.clone(), colors))"),
+            "icon-first Context Drawer tile must attach simple_tooltip_builder hover tooltip"
+        );
+        assert!(
+            tile_fn.contains(".hover("),
+            "icon-first Context Drawer tile must pair .tooltip(...) with .hover(...)"
+        );
+    }
+
+    #[test]
+    fn context_tile_icon_kind_and_colors_cover_all_plugins_and_fit_icon_box() {
+        assert_eq!(
+            context_tile_icon_kind(&ContextPluginId::Tickets),
+            ContextTileIconKind::Checklist
+        );
+        assert_eq!(
+            context_tile_icon_kind(&ContextPluginId::Artifacts),
+            ContextTileIconKind::BrowserFrame
+        );
+        assert_eq!(
+            context_tile_icon_kind(&ContextPluginId::Dictation),
+            ContextTileIconKind::Waveform
+        );
+        assert_eq!(
+            context_tile_icon_kind(&ContextPluginId::Control),
+            ContextTileIconKind::ModuleGrid
+        );
+        assert_eq!(
+            context_tile_icon_kind(&ContextPluginId::Wasm("perf-hud".into())),
+            ContextTileIconKind::ModuleGrid
+        );
+
+        let colors = ThemeColors::from_preset(ThemePreset::Nord);
+        assert_eq!(
+            context_plugin_tile_colors(true, colors),
+            (colors.accent_primary, colors.text_primary)
+        );
+        assert_eq!(
+            context_plugin_tile_colors(false, colors),
+            (colors.text_secondary, colors.text_muted)
+        );
+
+        const {
+            assert!(CONTEXT_TILE_HEIGHT_PX == 32.0);
+            assert!(CONTEXT_TILE_ICON_SIZE_PX == 14.0);
+        }
+        assert!(
+            TICKETS_ICON_BAR_WIDTHS_PX
+                .iter()
+                .all(|&w| 2.0 + 2.0 + w <= CONTEXT_TILE_ICON_SIZE_PX)
+        );
+        assert!(
+            DICTATION_WAVEFORM_BAR_HEIGHTS_PX
+                .iter()
+                .all(|&h| h > 0.0 && h <= CONTEXT_TILE_ICON_SIZE_PX)
         );
     }
 }
