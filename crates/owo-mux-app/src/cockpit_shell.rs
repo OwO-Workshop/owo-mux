@@ -91,17 +91,17 @@ use crate::panels::{
     AmbientSliverHost, ArtifactListProps, ArtifactPanelHost, BuddiesSliverState,
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CommandPaletteState,
     DEFAULT_NEW_FOLDER_NAME, MacOsBellPlayer, MonitorHostPill, RightDrawerProps,
-    RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState, SessionTrackerState,
-    SidebarContextMenuTarget, SidebarDropTarget, SidebarItemSpan, SystemMonitorRenderProps,
-    SystemMonitorState, TicketDetailModalState, TicketsPanelState, ZoomModalState,
-    ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
+    RightDrawerSliverProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
+    SessionTrackerState, SidebarContextMenuTarget, SidebarDropTarget, SidebarItemSpan,
+    SystemMonitorRenderProps, SystemMonitorState, TicketDetailModalState, TicketsPanelState,
+    ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
     detect_completed_tickets, detect_installed_agents, drop_slot_to_target_index,
     error_should_offer_configure_hosts, render_ambient_sliver,
     render_ambient_style_popover_overlay, render_buddy_character_picker, render_command_palette,
-    render_right_drawer, render_runbook_step_popover, render_session_tracker, render_sidebar_panel,
-    render_status_bar, render_system_monitor_modal, render_ticket_detail_modal,
-    render_tickets_kanban_modal, render_toast_overlay, select_buddy_picker_custom_tab,
-    select_buddy_picker_pack, toggle_buddy_character_picker,
+    render_right_drawer, render_right_drawer_sliver, render_runbook_step_popover,
+    render_session_tracker, render_sidebar_panel, render_status_bar, render_system_monitor_modal,
+    render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
+    select_buddy_picker_custom_tab, select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 use crate::persistence_worker::PersistenceWorker;
 use crate::terminal_bridge::TerminalBridgeController;
@@ -6380,7 +6380,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Collapses the unified right drawer or reopens it on its last active tab (`Cmd+B` and Sidebar toggle).
+    /// Collapses the unified right drawer into its 32 px sliver or reopens it on its last active tab.
     pub(crate) fn toggle_right_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.runtime.toggle_right_drawer() {
             Ok(active_tab) => {
@@ -9377,7 +9377,9 @@ impl CockpitShell {
                         self.close_session_by_id(active_id, cx);
                     }
                 }
-                PlainCommandShortcut::ToggleRightDrawer => self.toggle_right_drawer(window, cx),
+                PlainCommandShortcut::ToggleTicketsKanban => {
+                    self.toggle_tickets_kanban(window, cx);
+                }
                 PlainCommandShortcut::SelectAll => self.select_all_terminal_text(cx),
                 PlainCommandShortcut::Copy => {
                     let closed_menu = self.terminal_selection.dismiss_context_menu();
@@ -10134,7 +10136,7 @@ impl CockpitShell {
         }
     }
 
-    /// GPUI action handler toggling the 4-column Tickets Kanban board pop-up modal (`Cmd+Shift+K` / menu).
+    /// GPUI action handler toggling the 4-column Tickets Kanban board pop-up modal (`Cmd+B` / `Cmd+Shift+K` / menu).
     fn handle_toggle_tickets_kanban(
         &mut self,
         _: &ToggleTicketsKanban,
@@ -11115,7 +11117,7 @@ impl CockpitShell {
                 title: "Toggle Right Drawer",
                 subtitle: "Show or hide the Tickets / Artifacts right drawer".into(),
                 keywords: "drawer right panel tickets artifacts",
-                shortcut: Some("⌘B"),
+                shortcut: None,
                 kind: PaletteActionKind::ToggleRightDrawer,
             },
             QuickActionSpec {
@@ -11132,7 +11134,7 @@ impl CockpitShell {
                 subtitle: "Zoom into the 4-column Frontier, Active, Needs Human, and Blocked board"
                     .into(),
                 keywords: "tickets kanban board columns frontier active blocked needs human",
-                shortcut: Some("⌘⇧K"),
+                shortcut: Some("⌘B"),
                 kind: PaletteActionKind::OpenTicketsKanban,
             },
             QuickActionSpec {
@@ -12067,7 +12069,7 @@ impl CockpitShell {
         render_ambient_sliver(&self.ambient_sliver, self.theme_colors, cx).into_any_element()
     }
 
-    /// Renders the collapsible Unified Right Drawer inside `RightDrawerPanelView` for `AnyView::cached` isolation.
+    /// Renders the collapsible Unified Right Drawer (or its 32 px collapsed sliver) inside `RightDrawerPanelView` for `AnyView::cached` isolation.
     fn render_right_drawer_panel_view(
         &mut self,
         window: &mut Window,
@@ -12077,15 +12079,26 @@ impl CockpitShell {
         let viewport_width_px = f32::from(window.viewport_size().width);
         let sidebar_width_px = self.current_sidebar_width_px();
         let active_right_tab = controller.active_right_drawer_tab();
-        let (right_drawer_width_px, _) = resolve_right_drawer_layout_widths(
+        let right_layout = resolve_right_drawer_layout_widths(
             &self.right_drawer_resize,
             active_right_tab,
             viewport_width_px,
             sidebar_width_px,
         );
-        let Some((active_tab, drawer_width_px)) = active_right_tab.zip(right_drawer_width_px)
+        let Some((active_tab, drawer_width_px)) =
+            active_right_tab.zip(right_layout.open_drawer_width_px)
         else {
-            return div().into_any_element();
+            return render_right_drawer_sliver(
+                RightDrawerSliverProps {
+                    tickets_count: self.tickets.cached_grouped.total_count(),
+                    artifacts_count: self.runtime.active_session_artifacts().len(),
+                    tickets_syncing: self.tickets.is_syncing(),
+                    artifacts_loading: self.remote_artifact_fetch.in_flight_label().is_some(),
+                },
+                self.theme_colors,
+                cx,
+            )
+            .into_any_element();
         };
         let now_ms = self.elapsed_ms();
         render_right_drawer(
@@ -12433,22 +12446,20 @@ impl Render for CockpitShell {
                 cx,
             )
         });
-        let (right_drawer_width_px, artifact_right_inset_px) = resolve_right_drawer_layout_widths(
+        let right_layout = resolve_right_drawer_layout_widths(
             &self.right_drawer_resize,
             active_right_tab,
             viewport_width_px,
             sidebar_width_px,
         );
-        let right_drawer_panel = active_right_tab.zip(right_drawer_width_px).map(
-            |(_, drawer_width_px)| {
-                let drawer_cached_style = StyleRefinement::default()
-                    .flex_shrink_0()
-                    .w(px(drawer_width_px))
-                    .h_full()
-                    .min_h_0();
-                AnyView::from(self.right_drawer_view.clone()).cached(drawer_cached_style)
-            },
-        );
+        let right_drawer_open = right_layout.open_drawer_width_px.is_some();
+        let right_drawer_cached_style = StyleRefinement::default()
+            .flex_shrink_0()
+            .w(px(right_layout.rendered_panel_width_px))
+            .h_full()
+            .min_h_0();
+        let right_drawer_panel =
+            AnyView::from(self.right_drawer_view.clone()).cached(right_drawer_cached_style);
         let buddy_picker_overlay = active_buddy_picker.map(|picker| {
             let custom_buddy_list: Vec<Arc<CustomBuddyCharacter>> =
                 self.custom_buddy_characters.values().cloned().collect();
@@ -12463,7 +12474,7 @@ impl Render for CockpitShell {
                     height_px: f32::from(viewport_size.height),
                     sidebar_width_px,
                     ambient_visible,
-                    artifact_right_inset_px,
+                    artifact_right_inset_px: right_layout.artifact_right_inset_px,
                 },
                 colors,
                 cx,
@@ -12473,7 +12484,7 @@ impl Render for CockpitShell {
         let modal_viewport = ZoomModalViewport {
             width_px: viewport_width_px,
             height_px: f32::from(viewport_size.height),
-            right_drawer_width_px,
+            right_drawer_width_px: right_layout.open_drawer_width_px,
         };
         let kanban_visible = self.kanban_modal.is_visible();
         let kanban_modal_overlay = kanban_visible.then(|| {
@@ -12524,7 +12535,8 @@ impl Render for CockpitShell {
         });
 
         let toast_bottom_inset_px =
-            resolve_toast_bottom_inset_px(status_bar_visible, right_drawer_panel.is_some());
+            resolve_toast_bottom_inset_px(status_bar_visible, right_drawer_open);
+        let toast_right_inset_px = resolve_toast_right_inset_px(right_drawer_open);
         let toast_overlay = render_toast_overlay(
             self.toasts.toasts(),
             &self.app_settings.notifications,
@@ -12651,7 +12663,7 @@ impl Render for CockpitShell {
                             .when_some(ambient_panel, |el, sliver| el.child(sliver))
                             .when_some(ambient_popover_overlay, |el, popover| el.child(popover)),
                     )
-                    .when_some(right_drawer_panel, |el, drawer| el.child(drawer)),
+                    .child(right_drawer_panel),
             )
             .when_some(buddy_picker_overlay, |el, picker| el.child(picker))
             .when_some(
@@ -12731,7 +12743,21 @@ impl Render for CockpitShell {
                     cx,
                 ))
             })
-            .when_some(toast_overlay, |el, overlay| el.child(overlay))
+            .when_some(toast_overlay, |el, overlay| {
+                if toast_right_inset_px > 0.0 {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .bottom_0()
+                            .right(px(toast_right_inset_px))
+                            .child(overlay),
+                    )
+                } else {
+                    el.child(overlay)
+                }
+            })
             .when_some(resize_drag_capture, |el, capture| el.child(capture))
             .when_some(sidebar_drag_capture, |el, capture| el.child(capture))
     }
@@ -13546,8 +13572,8 @@ enum PlainCommandShortcut {
     ToggleSystemMonitor,
     /// Closes the currently focused Session (`Cmd+W`).
     CloseSession,
-    /// Toggles the collapsible right drawer (`Cmd+B`).
-    ToggleRightDrawer,
+    /// Toggles the 4-column Tickets Kanban Board modal (`Cmd+B`).
+    ToggleTicketsKanban,
     /// Selects all visible terminal rows (`Cmd+A`).
     SelectAll,
     /// Copies the active terminal selection (`Cmd+C`).
@@ -13570,7 +13596,7 @@ fn resolve_plain_command_shortcut(
         "n" => Some(PlainCommandShortcut::NewSession),
         "s" | "S" => Some(PlainCommandShortcut::ToggleSystemMonitor),
         "w" => Some(PlainCommandShortcut::CloseSession),
-        "b" => Some(PlainCommandShortcut::ToggleRightDrawer),
+        "b" | "B" => Some(PlainCommandShortcut::ToggleTicketsKanban),
         "a" => Some(PlainCommandShortcut::SelectAll),
         "c" => Some(PlainCommandShortcut::Copy),
         "x" => Some(PlainCommandShortcut::Cut),
@@ -13636,12 +13662,21 @@ fn resolve_system_monitor_key_action(key: &str, modifiers: KeyModifiers) -> Syst
     SystemMonitorKeyAction::Consume
 }
 
-/// Computes bottom-right toast clearance above the terminal-scoped status bar when no Right Drawer covers the bottom-right corner.
+/// Computes bottom-right toast clearance above the terminal-scoped status bar when no open Right Drawer covers the bottom-right corner.
 const fn resolve_toast_bottom_inset_px(status_bar_visible: bool, right_drawer_open: bool) -> f32 {
     if status_bar_visible && !right_drawer_open {
         STATUS_BAR_HEIGHT_PX
     } else {
         0.0
+    }
+}
+
+/// Computes right-edge toast clearance so bottom-right toasts never overlap the 32 px collapsed Right Drawer sliver (`RULE-027`).
+const fn resolve_toast_right_inset_px(right_drawer_open: bool) -> f32 {
+    if right_drawer_open {
+        0.0
+    } else {
+        crate::theme::RIGHT_DRAWER_SLIVER_WIDTH_PX
     }
 }
 
@@ -13920,13 +13955,13 @@ fn render_close_session_confirm_modal(
         .child(modal_card)
 }
 
-/// Returns `true` when `key` + `modifiers` matches `Cmd+Shift+K` (without Ctrl or Option) to toggle the Tickets Kanban board.
+/// Returns `true` when `key` + `modifiers` matches `Cmd+B` (primary) or `Cmd+Shift+K` (alias) without Ctrl or Option to toggle the Tickets Kanban board.
 fn is_toggle_tickets_kanban_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
-    modifiers.platform
-        && modifiers.shift
-        && !modifiers.control
-        && !modifiers.alt
-        && key.eq_ignore_ascii_case("k")
+    if !modifiers.platform || modifiers.control || modifiers.alt {
+        return false;
+    }
+    (!modifiers.shift && key.eq_ignore_ascii_case("b"))
+        || (modifiers.shift && key.eq_ignore_ascii_case("k"))
 }
 
 /// Precedence outcome when pressing `Escape` while Tickets modal overlays (Detail and/or Kanban) are open.
@@ -14741,21 +14776,38 @@ fn build_file_palette_items(
         .collect()
 }
 
-/// Resolves the active right-drawer width (`None` when collapsed) and the Artifact WebView right inset
-/// (`0.0` unless the `Artifact` tab is open) from a single shared width calculation (`RULE-027`).
+/// Resolved right-side workspace layout widths across open Right Drawer and collapsed 32 px sliver states (`RULE-027`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RightDrawerLayoutWidths {
+    /// Clamped logical width in pixels of the open Right Drawer, or `None` when collapsed into the sliver.
+    open_drawer_width_px: Option<f32>,
+    /// Rendered right-edge column width in pixels (`open_drawer_width_px` when open, `RIGHT_DRAWER_SLIVER_WIDTH_PX` when collapsed).
+    rendered_panel_width_px: f32,
+    /// Right inset in logical pixels reserved for a mounted Artifact `WKWebView` (`0.0` when collapsed or on the `Tickets` tab).
+    artifact_right_inset_px: f32,
+}
+
+/// Resolves the open Right Drawer width, rendered right-edge panel width (including the 32 px collapsed sliver),
+/// and Artifact `WKWebView` right inset (`0.0` unless the `Artifact` tab is open) from one shared calculation (`RULE-027`).
 fn resolve_right_drawer_layout_widths(
     resize: &RightPanelResizeState,
     active_right_tab: Option<RightDrawerTab>,
     viewport_width_px: f32,
     sidebar_width_px: f32,
-) -> (Option<f32>, f32) {
-    let drawer_width_px = active_right_tab
+) -> RightDrawerLayoutWidths {
+    let open_drawer_width_px = active_right_tab
         .map(|tab| resize.resolved_width_px(tab, viewport_width_px, sidebar_width_px));
-    let artifact_right_inset_px = match (active_right_tab, drawer_width_px) {
+    let rendered_panel_width_px =
+        open_drawer_width_px.unwrap_or(crate::theme::RIGHT_DRAWER_SLIVER_WIDTH_PX);
+    let artifact_right_inset_px = match (active_right_tab, open_drawer_width_px) {
         (Some(RightDrawerTab::Artifact), Some(width_px)) => width_px,
         _ => 0.0,
     };
-    (drawer_width_px, artifact_right_inset_px)
+    RightDrawerLayoutWidths {
+        open_drawer_width_px,
+        rendered_panel_width_px,
+        artifact_right_inset_px,
+    }
 }
 
 #[cfg(test)]
@@ -16253,6 +16305,11 @@ mod tests {
         assert_eq!(resolve_toast_bottom_inset_px(false, false), 0.0);
         assert_eq!(resolve_toast_bottom_inset_px(false, true), 0.0);
         assert_eq!(
+            resolve_toast_right_inset_px(false),
+            crate::theme::RIGHT_DRAWER_SLIVER_WIDTH_PX
+        );
+        assert_eq!(resolve_toast_right_inset_px(true), 0.0);
+        assert_eq!(
             copy_text_for_history_target(Some("  /workspace/Office  "), "Fallback"),
             "/workspace/Office"
         );
@@ -16270,8 +16327,13 @@ mod tests {
         );
         assert_eq!(
             resolve_plain_command_shortcut("b", cmd_only),
-            Some(PlainCommandShortcut::ToggleRightDrawer)
+            Some(PlainCommandShortcut::ToggleTicketsKanban)
         );
+        assert_eq!(
+            resolve_plain_command_shortcut("B", cmd_only),
+            Some(PlainCommandShortcut::ToggleTicketsKanban)
+        );
+        assert_eq!(resolve_plain_command_shortcut("b", cmd_shift), None);
         assert_eq!(
             resolve_plain_command_shortcut("a", cmd_only),
             Some(PlainCommandShortcut::SelectAll)
@@ -16578,12 +16640,27 @@ mod tests {
     }
 
     #[test]
-    fn toggle_tickets_kanban_shortcut_requires_cmd_shift_k_only() {
+    fn toggle_tickets_kanban_shortcut_matches_cmd_b_and_cmd_shift_k_only() {
         let cmd_shift = key_modifiers(true, false, false, true);
         let cmd_only = key_modifiers(true, false, false, false);
+        assert!(is_toggle_tickets_kanban_shortcut("b", cmd_only));
+        assert!(is_toggle_tickets_kanban_shortcut("B", cmd_only));
         assert!(is_toggle_tickets_kanban_shortcut("k", cmd_shift));
         assert!(is_toggle_tickets_kanban_shortcut("K", cmd_shift));
 
+        assert!(!is_toggle_tickets_kanban_shortcut("b", cmd_shift));
+        assert!(!is_toggle_tickets_kanban_shortcut(
+            "b",
+            key_modifiers(true, true, false, false)
+        ));
+        assert!(!is_toggle_tickets_kanban_shortcut(
+            "b",
+            key_modifiers(true, false, true, false)
+        ));
+        assert!(!is_toggle_tickets_kanban_shortcut(
+            "b",
+            key_modifiers(false, false, false, false)
+        ));
         assert!(!is_toggle_tickets_kanban_shortcut("k", cmd_only));
         assert!(!is_toggle_tickets_kanban_shortcut(
             "k",
@@ -17396,7 +17473,11 @@ mod tests {
 
         assert_eq!(
             resolve_right_drawer_layout_widths(&resize, None, viewport_width, sidebar_width),
-            (None, 0.0)
+            RightDrawerLayoutWidths {
+                open_drawer_width_px: None,
+                rendered_panel_width_px: crate::theme::RIGHT_DRAWER_SLIVER_WIDTH_PX,
+                artifact_right_inset_px: 0.0,
+            }
         );
 
         runtime.select_right_drawer_tab(RightDrawerTab::Tickets)?;
@@ -17408,7 +17489,11 @@ mod tests {
         );
         assert_eq!(
             tickets_default,
-            (Some(crate::theme::TICKETS_PANEL_WIDTH_PX), 0.0)
+            RightDrawerLayoutWidths {
+                open_drawer_width_px: Some(crate::theme::TICKETS_PANEL_WIDTH_PX),
+                rendered_panel_width_px: crate::theme::TICKETS_PANEL_WIDTH_PX,
+                artifact_right_inset_px: 0.0,
+            }
         );
 
         runtime.select_right_drawer_tab(RightDrawerTab::Artifact)?;
@@ -17420,10 +17505,11 @@ mod tests {
         );
         assert_eq!(
             artifact_default,
-            (
-                Some(crate::theme::TICKETS_PANEL_WIDTH_PX),
-                crate::theme::TICKETS_PANEL_WIDTH_PX,
-            )
+            RightDrawerLayoutWidths {
+                open_drawer_width_px: Some(crate::theme::TICKETS_PANEL_WIDTH_PX),
+                rendered_panel_width_px: crate::theme::TICKETS_PANEL_WIDTH_PX,
+                artifact_right_inset_px: crate::theme::TICKETS_PANEL_WIDTH_PX,
+            }
         );
 
         assert_eq!(
@@ -17448,7 +17534,11 @@ mod tests {
                 viewport_width,
                 sidebar_width,
             ),
-            (Some(expected_resized), 0.0)
+            RightDrawerLayoutWidths {
+                open_drawer_width_px: Some(expected_resized),
+                rendered_panel_width_px: expected_resized,
+                artifact_right_inset_px: 0.0,
+            }
         );
 
         runtime.select_right_drawer_tab(RightDrawerTab::Artifact)?;
@@ -17459,7 +17549,11 @@ mod tests {
                 viewport_width,
                 sidebar_width,
             ),
-            (Some(expected_resized), expected_resized)
+            RightDrawerLayoutWidths {
+                open_drawer_width_px: Some(expected_resized),
+                rendered_panel_width_px: expected_resized,
+                artifact_right_inset_px: expected_resized,
+            }
         );
 
         assert_eq!(
@@ -17479,10 +17573,11 @@ mod tests {
                 viewport_width,
                 sidebar_width,
             ),
-            (
-                Some(crate::theme::TICKETS_PANEL_WIDTH_PX),
-                crate::theme::TICKETS_PANEL_WIDTH_PX,
-            )
+            RightDrawerLayoutWidths {
+                open_drawer_width_px: Some(crate::theme::TICKETS_PANEL_WIDTH_PX),
+                rendered_panel_width_px: crate::theme::TICKETS_PANEL_WIDTH_PX,
+                artifact_right_inset_px: crate::theme::TICKETS_PANEL_WIDTH_PX,
+            }
         );
         runtime.select_right_drawer_tab(RightDrawerTab::Tickets)?;
         assert_eq!(
@@ -17492,7 +17587,11 @@ mod tests {
                 viewport_width,
                 sidebar_width,
             ),
-            (Some(crate::theme::TICKETS_PANEL_WIDTH_PX), 0.0)
+            RightDrawerLayoutWidths {
+                open_drawer_width_px: Some(crate::theme::TICKETS_PANEL_WIDTH_PX),
+                rendered_panel_width_px: crate::theme::TICKETS_PANEL_WIDTH_PX,
+                artifact_right_inset_px: 0.0,
+            }
         );
         Ok(())
     }

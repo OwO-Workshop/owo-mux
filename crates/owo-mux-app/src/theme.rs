@@ -6,6 +6,10 @@ pub const SIDEBAR_WIDTH_PX: f32 = 264.0;
 pub const SIDEBAR_CONDENSED_WIDTH_PX: f32 = 60.0;
 /// Fixed width/size in logical pixels of centered Session tiles and stacked footer controls inside the 60 px Condensed rail (44 px fits a 32×32 Retina sprite plus 2 px status border with 8 px side gutters).
 pub const SIDEBAR_CONDENSED_TILE_SIZE_PX: f32 = 44.0;
+/// Interactive right-edge rail width in logical pixels along the Left Sessions Sidebar for clicking to toggle `Expanded` ↔ `Condensed` (5 px provides a comfortable hit target without cramping Condensed tiles).
+pub const SIDEBAR_EDGE_RAIL_WIDTH_PX: f32 = 5.0;
+/// Fixed logical width in pixels of the slim right-edge sliver rendered when the Right Drawer is collapsed (32 px fits compact vertical Tickets and Artifacts buttons with counts while maximizing terminal width).
+pub const RIGHT_DRAWER_SLIVER_WIDTH_PX: f32 = 32.0;
 /// Maximum logical width in pixels of floating GPUI hover tooltips (240 px wraps descriptive copy into compact 1–2 line bubbles).
 pub const TOOLTIP_MAX_WIDTH_PX: f32 = 240.0;
 /// Font size in logical pixels for plain unbordered Sidebar Session status and inline telemetry text (10 px stays crisp at 2× Retina beneath 14 px titles).
@@ -452,6 +456,8 @@ mod tests {
         assert_eq!(SIDEBAR_WIDTH_PX, 264.0);
         assert_eq!(SIDEBAR_CONDENSED_WIDTH_PX, 60.0);
         assert_eq!(SIDEBAR_CONDENSED_TILE_SIZE_PX, 44.0);
+        assert_eq!(SIDEBAR_EDGE_RAIL_WIDTH_PX, 5.0);
+        assert_eq!(RIGHT_DRAWER_SLIVER_WIDTH_PX, 32.0);
         assert_eq!(sidebar_width_px(SidebarMode::Expanded), 264.0);
         assert_eq!(sidebar_width_px(SidebarMode::Condensed), 60.0);
         assert_eq!(sanitize_sidebar_width_px(SIDEBAR_WIDTH_PX), 264.0);
