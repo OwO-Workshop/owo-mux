@@ -28,6 +28,10 @@ use crate::domain::{
     TicketId, TicketState,
 };
 use crate::error::CoreError;
+use crate::ghostty_config::{
+    GhosttyImportReport, MAX_GHOSTTY_CONFIG_BYTES, default_ghostty_config_paths,
+    load_ghostty_config_file, parse_ghostty_config,
+};
 use crate::host_config::{
     OwoMuxConfig, parse_toml_string, read_default_config_with_fallback, strip_toml_comment,
     warn_legacy_config_once,
@@ -59,6 +63,14 @@ use crate::settings::{
 use crate::terminal::TerminalBackend;
 #[cfg(any(test, feature = "sim"))]
 use crate::terminal::{SimTerminalBackend, TerminalSize};
+use crate::terminal_settings::{
+    ANSI_PALETTE_LEN, MAX_CURSOR_OPACITY_PERCENT, MAX_MINIMUM_CONTRAST_TENTHS,
+    MAX_MOUSE_SCROLL_MULTIPLIER, MAX_SCROLLBACK_LIMIT_BYTES, MAX_TERMINAL_LINE_HEIGHT_PERCENT,
+    MAX_TERMINAL_PADDING_PX, MIN_CURSOR_OPACITY_PERCENT, MIN_MINIMUM_CONTRAST_TENTHS,
+    MIN_MOUSE_SCROLL_MULTIPLIER, MIN_TERMINAL_LINE_HEIGHT_PERCENT, MIN_TERMINAL_PADDING_PX,
+    SettingsTab, TerminalPalettePreset, TerminalSettings, TerminalSettingsUpdate,
+    parse_terminal_settings_update_json_map, terminal_settings_to_json_map,
+};
 use crate::theme::{
     ThemeColors, ThemeOverrides, ThemePreset, format_hex_rgb_color, parse_hex_rgb_color,
 };
@@ -326,6 +338,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
     match tool_name {
         "get_state"
         | "get_settings"
+        | "list_terminal_themes"
         | "list_panels"
         | "get_keep_alive_status"
         | "list_sessions"
@@ -337,6 +350,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "list_tickets"
         | "focus_ticket" => Some(CapabilityTier::Read),
         "update_settings"
+        | "import_ghostty_config"
         | "send_toast"
         | "dismiss_toasts"
         | "navigate_ui"
@@ -1454,6 +1468,8 @@ pub enum UiNavigationTarget {
     Settings {
         /// `true` to open/focus Settings, `false` to close it.
         open: bool,
+        /// Optional Settings window tab selected when opening (`appearance`, `terminal`, `workspace`, `alerts`, `hosts`).
+        tab: Option<SettingsTab>,
     },
     /// Open or close the 4-column Tickets Kanban board zoom modal.
     Kanban {
@@ -1530,7 +1546,7 @@ impl UiNavigationTarget {
     /// Returns the canonical action wire identifier (`open`, `close`, `expanded`, `condensed`, `tickets`, `artifacts`).
     pub const fn action_wire_name(&self) -> &'static str {
         match self {
-            Self::Settings { open }
+            Self::Settings { open, .. }
             | Self::Kanban { open }
             | Self::TicketDetail { open, .. }
             | Self::CommandPalette { open, .. }
@@ -1629,6 +1645,21 @@ pub enum ControlCommand {
         notifications: NotificationSettingsUpdate,
         /// Optional Bottom Status Bar visibility and per-segment toggle updates.
         status_bar: StatusBarSettingsUpdate,
+        /// Optional nested Ghostty-compatible terminal typography, palette, cursor, layout, and input patch.
+        terminal: Box<TerminalSettingsUpdate>,
+        /// When `true`, resets all terminal settings to defaults before applying any sibling `terminal` or `terminal_font_size_px` fields.
+        reset_terminal_defaults: bool,
+    },
+    /// Lists all 11 built-in 16-color terminal palette presets alongside the active preset slug.
+    ListTerminalThemes,
+    /// Imports a Ghostty configuration from a file path, inline text, or standard macOS discovery paths (optionally dry-run).
+    ImportGhosttyConfig {
+        /// Optional explicit path to a Ghostty config file (mutually exclusive with `content`).
+        path: Option<String>,
+        /// Optional inline Ghostty config text (mutually exclusive with `path`).
+        content: Option<String>,
+        /// When `true`, parses and previews changes without mutating live preferences.
+        dry_run: bool,
     },
     /// Enqueues a bottom-right toast notification and optional Bell alert honoring `NotificationSettings`.
     SendToast {
@@ -1921,6 +1952,7 @@ impl ControlCommand {
         match self {
             Self::GetState
             | Self::GetSettings
+            | Self::ListTerminalThemes
             | Self::ListPanels
             | Self::GetKeepAliveStatus
             | Self::ListSessions { .. }
@@ -1939,6 +1971,7 @@ impl ControlCommand {
                 dangerously_skip_permissions: None,
                 ..
             }
+            | Self::ImportGhosttyConfig { .. }
             | Self::SendToast { .. }
             | Self::DismissToasts { .. }
             | Self::NavigateUi { .. }
@@ -1985,6 +2018,8 @@ impl ControlCommand {
             Self::GetState => "get_state",
             Self::GetSettings => "get_settings",
             Self::UpdateSettings { .. } => "update_settings",
+            Self::ListTerminalThemes => "list_terminal_themes",
+            Self::ImportGhosttyConfig { .. } => "import_ghostty_config",
             Self::SendToast { .. } => "send_toast",
             Self::DismissToasts { .. } => "dismiss_toasts",
             Self::NavigateUi { .. } => "navigate_ui",
@@ -2095,6 +2130,8 @@ impl ControlCommand {
                         "status_bar_show_pace",
                         "status_bar_show_subagents",
                         "status_bar_show_system_summary",
+                        "terminal",
+                        "reset_terminal_defaults",
                     ],
                 )?;
                 let (theme_preset, custom_palette_id) =
@@ -2220,6 +2257,28 @@ impl ControlCommand {
                     toast_success_color,
                 };
                 let status_bar = parse_status_bar_settings_update(name, args)?;
+                let reset_terminal_defaults =
+                    optional_bool(name, args, "reset_terminal_defaults")?.unwrap_or(false);
+                let (terminal, nested_terminal_has_font_size) = match args.get("terminal") {
+                    None | Some(JsonValue::Null) => (TerminalSettingsUpdate::default(), false),
+                    Some(JsonValue::Object(map)) => {
+                        let has_font_size = map.contains_key("font_size_px");
+                        (parse_terminal_settings_update_strict(name, map)?, has_font_size)
+                    }
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`terminal` must be a JSON object or null".into(),
+                        });
+                    }
+                };
+                if terminal_font_size_px.is_some() && nested_terminal_has_font_size {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "cannot specify both `terminal_font_size_px` and `terminal.font_size_px`"
+                            .into(),
+                    });
+                }
 
                 if theme_preset.is_none()
                     && custom_palette_id.is_none()
@@ -2238,6 +2297,8 @@ impl ControlCommand {
                     && keep_alive_enabled.is_none()
                     && notifications.is_empty()
                     && status_bar.is_empty()
+                    && terminal.is_empty()
+                    && !reset_terminal_defaults
                 {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
@@ -2263,6 +2324,56 @@ impl ControlCommand {
                     keep_alive_enabled,
                     notifications,
                     status_bar,
+                    terminal: Box::new(terminal),
+                    reset_terminal_defaults,
+                })
+            }
+            "list_terminal_themes" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ListTerminalThemes)
+            }
+            "import_ghostty_config" => {
+                reject_unknown_keys(name, args, &["path", "content", "dry_run"])?;
+                let path = optional_non_empty_string(name, args, "path")?;
+                if let Some(ref raw_path) = path
+                    && raw_path.contains('\0')
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "`path` cannot contain NUL bytes".into(),
+                    });
+                }
+                let content = match args.get("content") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::String(raw)) => {
+                        if raw.len() > MAX_GHOSTTY_CONFIG_BYTES {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: format!(
+                                    "`content` exceeds maximum size of {MAX_GHOSTTY_CONFIG_BYTES} bytes"
+                                ),
+                            });
+                        }
+                        Some(raw.clone())
+                    }
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`content` must be a string or null".into(),
+                        });
+                    }
+                };
+                if path.is_some() && content.is_some() {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "cannot specify both `path` and `content`".into(),
+                    });
+                }
+                let dry_run = optional_bool(name, args, "dry_run")?.unwrap_or(false);
+                Ok(Self::ImportGhosttyConfig {
+                    path,
+                    content,
+                    dry_run,
                 })
             }
             "send_toast" => {
@@ -2350,7 +2461,7 @@ impl ControlCommand {
                 reject_unknown_keys(
                     name,
                     args,
-                    &["target", "action", "ticket_id", "query", "session_id"],
+                    &["target", "action", "ticket_id", "query", "session_id", "tab"],
                 )?;
                 let raw_target = require_non_empty_string(name, args, "target")?;
                 let raw_action = require_non_empty_string(name, args, "action")?;
@@ -2362,6 +2473,8 @@ impl ControlCommand {
                     matches!(args.get("query"), Some(v) if !matches!(v, JsonValue::Null));
                 let has_session_id =
                     matches!(args.get("session_id"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_tab =
+                    matches!(args.get("tab"), Some(v) if !matches!(v, JsonValue::Null));
 
                 let parse_open_close = |action: &str| -> Result<bool, ControlError> {
                     match action {
@@ -2384,16 +2497,35 @@ impl ControlCommand {
                                 message: "`settings` does not accept `ticket_id`, `query`, or `session_id`".into(),
                             });
                         }
-                        UiNavigationTarget::Settings {
-                            open: parse_open_close(&normalized_action)?,
-                        }
+                        let open = parse_open_close(&normalized_action)?;
+                        let tab = if open {
+                            optional_non_empty_string(name, args, "tab")?
+                                .map(|raw| {
+                                    SettingsTab::parse(&raw).map_err(|err| {
+                                        ControlError::InvalidParams {
+                                            tool: name.into(),
+                                            message: err.to_string(),
+                                        }
+                                    })
+                                })
+                                .transpose()?
+                        } else {
+                            if has_tab {
+                                return Err(ControlError::InvalidParams {
+                                    tool: name.into(),
+                                    message: "`tab` is only valid when opening `settings`".into(),
+                                });
+                            }
+                            None
+                        };
+                        UiNavigationTarget::Settings { open, tab }
                     }
                     "kanban" => {
-                        if has_ticket_id || has_query || has_session_id {
+                        if has_ticket_id || has_query || has_session_id || has_tab {
                             return Err(ControlError::InvalidParams {
                                 tool: name.into(),
                                 message:
-                                    "`kanban` does not accept `ticket_id`, `query`, or `session_id`"
+                                    "`kanban` does not accept `ticket_id`, `query`, `session_id`, or `tab`"
                                         .into(),
                             });
                         }
@@ -2402,11 +2534,12 @@ impl ControlCommand {
                         }
                     }
                     "ticket_detail" => {
-                        if has_query || has_session_id {
+                        if has_query || has_session_id || has_tab {
                             return Err(ControlError::InvalidParams {
                                 tool: name.into(),
-                                message: "`ticket_detail` does not accept `query` or `session_id`"
-                                    .into(),
+                                message:
+                                    "`ticket_detail` does not accept `query`, `session_id`, or `tab`"
+                                        .into(),
                             });
                         }
                         let open = parse_open_close(&normalized_action)?;
@@ -2430,11 +2563,11 @@ impl ControlCommand {
                         UiNavigationTarget::TicketDetail { open, ticket_id }
                     }
                     "command_palette" => {
-                        if has_ticket_id || has_session_id {
+                        if has_ticket_id || has_session_id || has_tab {
                             return Err(ControlError::InvalidParams {
                                 tool: name.into(),
                                 message:
-                                    "`command_palette` does not accept `ticket_id` or `session_id`"
+                                    "`command_palette` does not accept `ticket_id`, `session_id`, or `tab`"
                                         .into(),
                             });
                         }
@@ -2463,11 +2596,12 @@ impl ControlCommand {
                         UiNavigationTarget::CommandPalette { open, query }
                     }
                     "icon_picker" => {
-                        if has_ticket_id || has_query {
+                        if has_ticket_id || has_query || has_tab {
                             return Err(ControlError::InvalidParams {
                                 tool: name.into(),
-                                message: "`icon_picker` does not accept `ticket_id` or `query`"
-                                    .into(),
+                                message:
+                                    "`icon_picker` does not accept `ticket_id`, `query`, or `tab`"
+                                        .into(),
                             });
                         }
                         let open = parse_open_close(&normalized_action)?;
@@ -2487,10 +2621,10 @@ impl ControlCommand {
                         UiNavigationTarget::IconPicker { open, session_id }
                     }
                     "ambient_picker" => {
-                        if has_ticket_id || has_query || has_session_id {
+                        if has_ticket_id || has_query || has_session_id || has_tab {
                             return Err(ControlError::InvalidParams {
                                 tool: name.into(),
-                                message: "`ambient_picker` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                                message: "`ambient_picker` does not accept `ticket_id`, `query`, `session_id`, or `tab`".into(),
                             });
                         }
                         UiNavigationTarget::AmbientPicker {
@@ -2498,10 +2632,10 @@ impl ControlCommand {
                         }
                     }
                     "system_monitor" => {
-                        if has_ticket_id || has_query || has_session_id {
+                        if has_ticket_id || has_query || has_session_id || has_tab {
                             return Err(ControlError::InvalidParams {
                                 tool: name.into(),
-                                message: "`system_monitor` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                                message: "`system_monitor` does not accept `ticket_id`, `query`, `session_id`, or `tab`".into(),
                             });
                         }
                         UiNavigationTarget::SystemMonitor {
@@ -2509,10 +2643,10 @@ impl ControlCommand {
                         }
                     }
                     "session_tracker" => {
-                        if has_ticket_id || has_query || has_session_id {
+                        if has_ticket_id || has_query || has_session_id || has_tab {
                             return Err(ControlError::InvalidParams {
                                 tool: name.into(),
-                                message: "`session_tracker` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                                message: "`session_tracker` does not accept `ticket_id`, `query`, `session_id`, or `tab`".into(),
                             });
                         }
                         UiNavigationTarget::SessionTracker {
@@ -2520,10 +2654,10 @@ impl ControlCommand {
                         }
                     }
                     "runbook_popover" => {
-                        if has_query || has_session_id {
+                        if has_query || has_session_id || has_tab {
                             return Err(ControlError::InvalidParams {
                                 tool: name.into(),
-                                message: "`runbook_popover` does not accept `query` or `session_id`"
+                                message: "`runbook_popover` does not accept `query`, `session_id`, or `tab`"
                                     .into(),
                             });
                         }
@@ -2547,10 +2681,10 @@ impl ControlCommand {
                         UiNavigationTarget::RunbookPopover { open, ticket_id }
                     }
                     "sidebar_mode" => {
-                        if has_ticket_id || has_query || has_session_id {
+                        if has_ticket_id || has_query || has_session_id || has_tab {
                             return Err(ControlError::InvalidParams {
                                 tool: name.into(),
-                                message: "`sidebar_mode` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                                message: "`sidebar_mode` does not accept `ticket_id`, `query`, `session_id`, or `tab`".into(),
                             });
                         }
                         UiNavigationTarget::SidebarMode(parse_sidebar_mode_arg(
@@ -2559,10 +2693,10 @@ impl ControlCommand {
                         )?)
                     }
                     "right_tab" => {
-                        if has_ticket_id || has_query || has_session_id {
+                        if has_ticket_id || has_query || has_session_id || has_tab {
                             return Err(ControlError::InvalidParams {
                                 tool: name.into(),
-                                message: "`right_tab` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                                message: "`right_tab` does not accept `ticket_id`, `query`, `session_id`, or `tab`".into(),
                             });
                         }
                         UiNavigationTarget::RightTab(parse_right_drawer_tab_arg(
@@ -3200,6 +3334,7 @@ impl ControlCommand {
         match self {
             Self::GetState
             | Self::GetSettings
+            | Self::ListTerminalThemes
             | Self::ListPanels
             | Self::ResetLayout
             | Self::CloseArtifact
@@ -3228,6 +3363,8 @@ impl ControlCommand {
                 keep_alive_enabled,
                 notifications,
                 status_bar,
+                terminal,
+                reset_terminal_defaults,
             } => {
                 if let Some(custom_id) = custom_palette_id {
                     map.insert("theme_preset".into(), JsonValue::String(custom_id.clone()));
@@ -3377,6 +3514,30 @@ impl ControlCommand {
                         JsonValue::Bool(enabled),
                     );
                 }
+                if *reset_terminal_defaults {
+                    map.insert("reset_terminal_defaults".into(), JsonValue::Bool(true));
+                }
+                if !terminal.is_empty() {
+                    map.insert(
+                        "terminal".into(),
+                        JsonValue::Object(terminal_settings_update_to_json_map(terminal)),
+                    );
+                }
+            }
+            Self::ImportGhosttyConfig {
+                path,
+                content,
+                dry_run,
+            } => {
+                if let Some(file_path) = path {
+                    map.insert("path".into(), JsonValue::String(file_path.clone()));
+                }
+                if let Some(raw_content) = content {
+                    map.insert("content".into(), JsonValue::String(raw_content.clone()));
+                }
+                if *dry_run {
+                    map.insert("dry_run".into(), JsonValue::Bool(true));
+                }
             }
             Self::SendToast {
                 kind,
@@ -3419,6 +3580,15 @@ impl ControlCommand {
                     JsonValue::String(target.action_wire_name().into()),
                 );
                 match target {
+                    UiNavigationTarget::Settings {
+                        tab: Some(settings_tab),
+                        ..
+                    } => {
+                        map.insert(
+                            "tab".into(),
+                            JsonValue::String(settings_tab.slug().into()),
+                        );
+                    }
                     UiNavigationTarget::TicketDetail {
                         ticket_id: Some(id),
                         ..
@@ -4008,6 +4178,298 @@ fn parse_status_bar_settings_update(
     })
 }
 
+/// Validates that an optional JSON numeric field in `map` is finite and strictly within `[min, max]` without silent clamping (`PROG-064`).
+fn validate_optional_numeric_range(
+    tool: &str,
+    map: &BTreeMap<String, JsonValue>,
+    key: &str,
+    min: f64,
+    max: f64,
+) -> Result<(), ControlError> {
+    let Some(val) = map.get(key) else {
+        return Ok(());
+    };
+    if matches!(val, JsonValue::Null) {
+        return Ok(());
+    }
+    let numeric = match val {
+        JsonValue::Integer(n) => *n as f64,
+        JsonValue::Float(f) if f.is_finite() => *f,
+        _ => {
+            return Err(ControlError::InvalidParams {
+                tool: tool.into(),
+                message: format!("`terminal.{key}` must be a number in {min}..={max} or null"),
+            });
+        }
+    };
+    if !numeric.is_finite() || numeric < min || numeric > max {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("`terminal.{key}` must be within {min}..={max}, got `{numeric}`"),
+        });
+    }
+    Ok(())
+}
+
+/// Strictly parses a nested `terminal` JSON patch for MCP `update_settings` and CLI `--terminal-json` (`PROG-064`, `RULE-027`).
+///
+/// Rejects unknown keys (including inside `font_features` object items), out-of-range numeric values
+/// without silent clamping, and malformed `#RRGGBB` / enum strings before any mutation occurs.
+pub fn parse_terminal_settings_update_strict(
+    tool: &str,
+    map: &BTreeMap<String, JsonValue>,
+) -> Result<TerminalSettingsUpdate, ControlError> {
+    validate_optional_numeric_range(
+        tool,
+        map,
+        "font_size_px",
+        f64::from(MIN_TERMINAL_FONT_SIZE_PX),
+        f64::from(MAX_TERMINAL_FONT_SIZE_PX),
+    )?;
+    validate_optional_numeric_range(
+        tool,
+        map,
+        "line_height_percent",
+        f64::from(MIN_TERMINAL_LINE_HEIGHT_PERCENT),
+        f64::from(MAX_TERMINAL_LINE_HEIGHT_PERCENT),
+    )?;
+    validate_optional_numeric_range(
+        tool,
+        map,
+        "minimum_contrast_tenths",
+        f64::from(MIN_MINIMUM_CONTRAST_TENTHS),
+        f64::from(MAX_MINIMUM_CONTRAST_TENTHS),
+    )?;
+    validate_optional_numeric_range(
+        tool,
+        map,
+        "cursor_opacity_percent",
+        f64::from(MIN_CURSOR_OPACITY_PERCENT),
+        f64::from(MAX_CURSOR_OPACITY_PERCENT),
+    )?;
+    validate_optional_numeric_range(
+        tool,
+        map,
+        "padding_x_px",
+        f64::from(MIN_TERMINAL_PADDING_PX),
+        f64::from(MAX_TERMINAL_PADDING_PX),
+    )?;
+    validate_optional_numeric_range(
+        tool,
+        map,
+        "padding_y_px",
+        f64::from(MIN_TERMINAL_PADDING_PX),
+        f64::from(MAX_TERMINAL_PADDING_PX),
+    )?;
+    validate_optional_numeric_range(
+        tool,
+        map,
+        "scrollback_limit_bytes",
+        0.0,
+        MAX_SCROLLBACK_LIMIT_BYTES as f64,
+    )?;
+    validate_optional_numeric_range(
+        tool,
+        map,
+        "mouse_scroll_multiplier",
+        f64::from(MIN_MOUSE_SCROLL_MULTIPLIER),
+        f64::from(MAX_MOUSE_SCROLL_MULTIPLIER),
+    )?;
+
+    if let Some(JsonValue::Array(items)) = map.get("font_features") {
+        for item in items {
+            if let JsonValue::Object(item_map) = item {
+                reject_unknown_keys(tool, item_map, &["tag", "value"])?;
+            }
+        }
+    }
+
+    parse_terminal_settings_update_json_map(map, true).map_err(|err| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: err.to_string(),
+    })
+}
+
+/// Serializes only present fields of a `TerminalSettingsUpdate` for wire proxying over `control.sock`.
+fn terminal_settings_update_to_json_map(
+    update: &TerminalSettingsUpdate,
+) -> BTreeMap<String, JsonValue> {
+    let mut obj = BTreeMap::new();
+    if let Some(ref family) = update.font_family {
+        obj.insert("font_family".into(), JsonValue::String(family.clone()));
+    }
+    if let Some(size_px) = update.font_size_px {
+        obj.insert("font_size_px".into(), JsonValue::Integer(i64::from(size_px)));
+    }
+    if let Some(line_height) = update.line_height_percent {
+        obj.insert(
+            "line_height_percent".into(),
+            JsonValue::Integer(i64::from(line_height)),
+        );
+    }
+    if let Some(ligatures) = update.font_ligatures {
+        obj.insert("font_ligatures".into(), JsonValue::Bool(ligatures));
+    }
+    if let Some(ref features) = update.font_features {
+        obj.insert(
+            "font_features".into(),
+            JsonValue::Array(
+                features
+                    .iter()
+                    .map(|(tag, value)| JsonValue::String(format!("{tag}={value}")))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(preset) = update.ansi_palette_preset {
+        obj.insert(
+            "ansi_palette_preset".into(),
+            JsonValue::String(preset.slug().into()),
+        );
+    }
+    let has_slot_overrides = update.ansi_palette_overrides.iter().any(Option::is_some);
+    if update.clear_ansi_palette_overrides {
+        if has_slot_overrides {
+            let mut items = Vec::with_capacity(ANSI_PALETTE_LEN);
+            for slot in &update.ansi_palette_overrides {
+                match slot {
+                    Some(Some(rgb)) => items.push(JsonValue::String(format_hex_rgb_color(*rgb))),
+                    _ => items.push(JsonValue::Null),
+                }
+            }
+            obj.insert("ansi_palette_overrides".into(), JsonValue::Array(items));
+        } else {
+            obj.insert("ansi_palette_overrides".into(), JsonValue::Null);
+        }
+    } else if has_slot_overrides {
+        let mut sparse = BTreeMap::new();
+        for (idx, slot) in update.ansi_palette_overrides.iter().enumerate() {
+            if let Some(color_opt) = slot {
+                sparse.insert(
+                    idx.to_string(),
+                    match color_opt {
+                        Some(rgb) => JsonValue::String(format_hex_rgb_color(*rgb)),
+                        None => JsonValue::Null,
+                    },
+                );
+            }
+        }
+        obj.insert("ansi_palette_overrides".into(), JsonValue::Object(sparse));
+    }
+    if let Some(bg) = update.background_color {
+        obj.insert(
+            "background_color".into(),
+            bg.map_or(JsonValue::Null, |rgb| {
+                JsonValue::String(format_hex_rgb_color(rgb))
+            }),
+        );
+    }
+    if let Some(fg) = update.foreground_color {
+        obj.insert(
+            "foreground_color".into(),
+            fg.map_or(JsonValue::Null, |rgb| {
+                JsonValue::String(format_hex_rgb_color(rgb))
+            }),
+        );
+    }
+    if let Some(sel_bg) = update.selection_background {
+        obj.insert(
+            "selection_background".into(),
+            sel_bg.map_or(JsonValue::Null, |rgb| {
+                JsonValue::String(format_hex_rgb_color(rgb))
+            }),
+        );
+    }
+    if let Some(sel_fg) = update.selection_foreground {
+        obj.insert(
+            "selection_foreground".into(),
+            sel_fg.map_or(JsonValue::Null, |rgb| {
+                JsonValue::String(format_hex_rgb_color(rgb))
+            }),
+        );
+    }
+    if let Some(bold_is_bright) = update.bold_is_bright {
+        obj.insert("bold_is_bright".into(), JsonValue::Bool(bold_is_bright));
+    }
+    if let Some(contrast) = update.minimum_contrast_tenths {
+        obj.insert(
+            "minimum_contrast_tenths".into(),
+            JsonValue::Integer(i64::from(contrast)),
+        );
+    }
+    if let Some(style) = update.cursor_style {
+        obj.insert("cursor_style".into(), JsonValue::String(style.slug().into()));
+    }
+    if let Some(blink) = update.cursor_blink {
+        obj.insert(
+            "cursor_blink".into(),
+            blink.map_or(JsonValue::Null, JsonValue::Bool),
+        );
+    }
+    if let Some(opacity) = update.cursor_opacity_percent {
+        obj.insert(
+            "cursor_opacity_percent".into(),
+            JsonValue::Integer(i64::from(opacity)),
+        );
+    }
+    if let Some(color) = update.cursor_color {
+        obj.insert(
+            "cursor_color".into(),
+            color.map_or(JsonValue::Null, |rgb| {
+                JsonValue::String(format_hex_rgb_color(rgb))
+            }),
+        );
+    }
+    if let Some(text_color) = update.cursor_text_color {
+        obj.insert(
+            "cursor_text_color".into(),
+            text_color.map_or(JsonValue::Null, |rgb| {
+                JsonValue::String(format_hex_rgb_color(rgb))
+            }),
+        );
+    }
+    if let Some(px) = update.padding_x_px {
+        obj.insert("padding_x_px".into(), JsonValue::Integer(i64::from(px)));
+    }
+    if let Some(py) = update.padding_y_px {
+        obj.insert("padding_y_px".into(), JsonValue::Integer(i64::from(py)));
+    }
+    if let Some(scrollback) = update.scrollback_limit_bytes {
+        obj.insert(
+            "scrollback_limit_bytes".into(),
+            JsonValue::Integer(i64::try_from(scrollback).unwrap_or(i64::MAX)),
+        );
+    }
+    if let Some(mult) = update.mouse_scroll_multiplier {
+        obj.insert(
+            "mouse_scroll_multiplier".into(),
+            JsonValue::Integer(i64::from(mult)),
+        );
+    }
+    if let Some(copy_on_select) = update.copy_on_select {
+        obj.insert("copy_on_select".into(), JsonValue::Bool(copy_on_select));
+    }
+    if let Some(option_as_alt) = update.macos_option_as_alt {
+        obj.insert(
+            "macos_option_as_alt".into(),
+            JsonValue::Bool(option_as_alt),
+        );
+    }
+    if let Some(hide_mouse) = update.mouse_hide_while_typing {
+        obj.insert(
+            "mouse_hide_while_typing".into(),
+            JsonValue::Bool(hide_mouse),
+        );
+    }
+    if let Some(policy) = update.clipboard_write_policy {
+        obj.insert(
+            "clipboard_write_policy".into(),
+            JsonValue::String(policy.slug().into()),
+        );
+    }
+    obj
+}
+
 /// Extracts an optional array-of-strings field `key` (`None`/`null` -> empty `Vec`), failing if any element is not a string.
 fn optional_string_array(
     tool: &str,
@@ -4464,6 +4926,8 @@ pub struct SettingsStateSnapshot {
     pub default_sidebar_mode: DefaultSidebarMode,
     /// Active terminal monospace font size in logical pixels (`9..=28`).
     pub terminal_font_size_px: u8,
+    /// Full Ghostty-compatible terminal typography, color scheme, cursor, layout, and input settings.
+    pub terminal: TerminalSettings,
     /// Whether the top-middle ambient visualization bar is currently visible.
     pub ambient_visible: bool,
     /// Currently selected built-in slow ambient visualization preset.
@@ -4497,7 +4961,8 @@ impl Default for SettingsStateSnapshot {
             active_custom_buddy_id: None,
             show_inline_buddies: defaults.show_inline_buddies,
             default_sidebar_mode: defaults.default_sidebar_mode,
-            terminal_font_size_px: defaults.terminal_font_size_px,
+            terminal_font_size_px: defaults.terminal.font_size_px,
+            terminal: defaults.terminal,
             ambient_visible: false,
             ambient_preset: AmbientPreset::default(),
             custom_ambient_id: None,
@@ -4516,6 +4981,8 @@ impl Default for SettingsStateSnapshot {
 pub struct UiStateSnapshot {
     /// Whether the native macOS Settings window is currently open.
     pub settings_open: bool,
+    /// Active or requested Settings window tab while Settings is open, or `None` when closed.
+    pub settings_tab: Option<SettingsTab>,
     /// Whether the 4-column Tickets Kanban board zoom modal is open/visible.
     pub kanban_open: bool,
     /// Canonical Ticket ID displayed inside the Ticket Detail zoom modal, if open.
@@ -4601,6 +5068,10 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
         JsonValue::Integer(i64::from(clamp_terminal_font_size_px(
             settings.terminal_font_size_px,
         ))),
+    );
+    out.insert(
+        "terminal".into(),
+        JsonValue::Object(terminal_settings_to_json_map(&settings.terminal)),
     );
     out.insert(
         "ambient_visible".into(),
@@ -4707,6 +5178,13 @@ pub fn serialize_dismiss_toasts_payload(dismissed: usize, remaining: usize) -> J
 pub fn serialize_ui_state_payload(ui: &UiStateSnapshot) -> JsonValue {
     let mut out = BTreeMap::new();
     out.insert("settings_open".into(), JsonValue::Bool(ui.settings_open));
+    out.insert(
+        "settings_tab".into(),
+        match ui.settings_tab {
+            Some(tab) => JsonValue::String(tab.slug().into()),
+            None => JsonValue::Null,
+        },
+    );
     out.insert("kanban_open".into(), JsonValue::Bool(ui.kanban_open));
     out.insert(
         "ticket_detail_id".into(),
@@ -5757,6 +6235,178 @@ pub fn serialize_palettes_list_payload(
     JsonValue::Object(root)
 }
 
+/// Shared serializer for `list_terminal_themes` responses (`RULE-027`).
+pub fn serialize_terminal_themes_payload(active_preset: TerminalPalettePreset) -> JsonValue {
+    let presets: Vec<JsonValue> = TerminalPalettePreset::ALL
+        .iter()
+        .map(|preset| {
+            let spec = preset.spec();
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::String(spec.slug.into()));
+            m.insert("label".into(), JsonValue::String(spec.label.into()));
+            m.insert("is_light".into(), JsonValue::Bool(spec.is_light));
+            m.insert(
+                "background".into(),
+                JsonValue::String(format_hex_rgb_color(spec.background)),
+            );
+            m.insert(
+                "foreground".into(),
+                JsonValue::String(format_hex_rgb_color(spec.foreground)),
+            );
+            m.insert(
+                "cursor".into(),
+                JsonValue::String(format_hex_rgb_color(spec.cursor)),
+            );
+            m.insert(
+                "selection_background".into(),
+                JsonValue::String(format_hex_rgb_color(spec.selection_bg)),
+            );
+            m.insert(
+                "selection_foreground".into(),
+                match spec.selection_fg {
+                    Some(rgb) => JsonValue::String(format_hex_rgb_color(rgb)),
+                    None => JsonValue::Null,
+                },
+            );
+            m.insert(
+                "palette_16".into(),
+                JsonValue::Array(
+                    spec.ansi
+                        .iter()
+                        .map(|&rgb| JsonValue::String(format_hex_rgb_color(rgb)))
+                        .collect(),
+                ),
+            );
+            JsonValue::Object(m)
+        })
+        .collect();
+    let mut root = BTreeMap::new();
+    root.insert(
+        "active_preset".into(),
+        JsonValue::String(active_preset.slug().into()),
+    );
+    root.insert("presets".into(), JsonValue::Array(presets));
+    JsonValue::Object(root)
+}
+
+/// Shared serializer for `import_ghostty_config` responses (`RULE-027`).
+pub fn serialize_ghostty_import_payload(
+    applied: bool,
+    source: &str,
+    report: &GhosttyImportReport,
+    settings: &SettingsStateSnapshot,
+) -> JsonValue {
+    let mut root = BTreeMap::new();
+    root.insert("applied".into(), JsonValue::Bool(applied));
+    root.insert("source".into(), JsonValue::String(source.into()));
+    root.insert(
+        "applied_keys".into(),
+        JsonValue::Array(
+            report
+                .applied_keys
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        ),
+    );
+    root.insert(
+        "ignored_keys".into(),
+        JsonValue::Array(
+            report
+                .ignored_keys
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        ),
+    );
+    root.insert(
+        "warnings".into(),
+        JsonValue::Array(
+            report
+                .warnings
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        ),
+    );
+    root.insert("settings".into(), serialize_settings_state_payload(settings));
+    JsonValue::Object(root)
+}
+
+/// Resolves and safely parses a Ghostty configuration from inline `content`, an explicit `path`,
+/// or the first existing default macOS Ghostty config path (`RULE-027`, `PROG-064`).
+///
+/// Uses `symlink_metadata` when probing default paths so symlinked default configs are surfaced
+/// to `load_ghostty_config_file` and rejected fail-closed rather than silently skipped.
+pub fn resolve_and_parse_ghostty_import(
+    path: Option<&str>,
+    content: Option<&str>,
+) -> Result<(String, TerminalSettingsUpdate, GhosttyImportReport), ControlError> {
+    if path.is_some() && content.is_some() {
+        return Err(ControlError::InvalidParams {
+            tool: "import_ghostty_config".into(),
+            message: "cannot specify both `path` and `content`".into(),
+        });
+    }
+    if let Some(raw_content) = content {
+        if raw_content.len() > MAX_GHOSTTY_CONFIG_BYTES {
+            return Err(ControlError::InvalidParams {
+                tool: "import_ghostty_config".into(),
+                message: format!(
+                    "`content` exceeds maximum size of {MAX_GHOSTTY_CONFIG_BYTES} bytes"
+                ),
+            });
+        }
+        let (update, report) = parse_ghostty_config(raw_content);
+        return Ok(("inline".into(), update, report));
+    }
+
+    let resolved_path = if let Some(raw_path) = path {
+        if raw_path.contains('\0') {
+            return Err(ControlError::InvalidParams {
+                tool: "import_ghostty_config".into(),
+                message: "`path` cannot contain NUL bytes".into(),
+            });
+        }
+        expand_tilde_path(Path::new(raw_path))?
+    } else {
+        let home = read_home_dir().map_err(|_| {
+            ControlError::ExecutionFailed(
+                "HOME environment variable is not set; pass an explicit Ghostty config path or inline content".into(),
+            )
+        })?;
+        let candidates = default_ghostty_config_paths(Path::new(&home));
+        let mut found: Option<PathBuf> = None;
+        for candidate in candidates {
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(_) => {
+                    found = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(ControlError::ExecutionFailed(format!(
+                        "failed to inspect Ghostty config candidate {}: {err}",
+                        candidate.display()
+                    )));
+                }
+            }
+        }
+        found.ok_or_else(|| {
+            ControlError::ExecutionFailed(
+                "no Ghostty config found in ~/.config/ghostty/config or ~/Library/Application Support/com.mitchellh.ghostty/config".into(),
+            )
+        })?
+    };
+
+    let (update, report) = load_ghostty_config_file(&resolved_path)
+        .map_err(|err| ControlError::ExecutionFailed(err.to_string()))?;
+    Ok((resolved_path.display().to_string(), update, report))
+}
+
 /// Shared serializer for `list_ambients` responses (`RULE-027`).
 pub fn serialize_ambients_list_payload(
     registry: &AssetRegistry,
@@ -6034,6 +6684,8 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
         "get_state"
             | "get_settings"
             | "update_settings"
+            | "list_terminal_themes"
+            | "import_ghostty_config"
             | "send_toast"
             | "dismiss_toasts"
             | "navigate_ui"
@@ -7001,7 +7653,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "get_settings",
-            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, keep_alive_enabled, notifications, status_bar, and session_override_count).",
+            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, terminal, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, keep_alive_enabled, notifications, status_bar, and session_override_count).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
@@ -7169,6 +7821,45 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         SchemaType::Scalar("boolean"),
                         "Show or hide the clickable System Monitor / Keep Alive pill in the Bottom Status Bar",
                     ),
+                    (
+                        "terminal",
+                        SchemaType::Scalar("object"),
+                        "Optional nested Ghostty-compatible terminal settings patch (keys: font_family, font_size_px [9..=28], line_height_percent [100..=200], font_ligatures, font_features, ansi_palette_preset, ansi_palette_overrides, background_color, foreground_color, selection_background, selection_foreground, bold_is_bright, minimum_contrast_tenths [10..=210], cursor_style, cursor_blink, cursor_opacity_percent [10..=100], cursor_color, cursor_text_color, padding_x_px [0..=48], padding_y_px [0..=48], scrollback_limit_bytes [0..=104857600], mouse_scroll_multiplier [1..=10], copy_on_select, macos_option_as_alt, mouse_hide_while_typing, clipboard_write_policy)",
+                    ),
+                    (
+                        "reset_terminal_defaults",
+                        SchemaType::Scalar("boolean"),
+                        "When true, resets all terminal settings to defaults before applying any sibling terminal or terminal_font_size_px fields",
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "list_terminal_themes",
+            "List the active terminal palette preset and all 11 built-in Ghostty-compatible 16-color terminal schemes (id, label, is_light, surface/cursor/selection hex colors, and palette_16).",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "import_ghostty_config",
+            "Import or dry-run preview a Ghostty configuration from a local file path, inline config text, or standard macOS Ghostty config paths.",
+            json_object_schema(
+                &[
+                    (
+                        "path",
+                        SchemaType::Scalar("string"),
+                        "Optional path to a regular Ghostty config file (mutually exclusive with content; expands ~/; rejects symlinks; max 256 KiB; omitting both path and content probes standard macOS paths)",
+                    ),
+                    (
+                        "content",
+                        SchemaType::Scalar("string"),
+                        "Optional raw Ghostty config text to parse inline (mutually exclusive with path; max 256 KiB)",
+                    ),
+                    (
+                        "dry_run",
+                        SchemaType::Scalar("boolean"),
+                        "When true, parses and previews applied_keys, ignored_keys, warnings, and resulting settings without mutating live preferences",
+                    ),
                 ],
                 &[],
             ),
@@ -7253,6 +7944,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "session_id",
                         SchemaType::Scalar("integer"),
                         "Optional target Session numeric id when opening icon_picker (defaults to active Session)",
+                    ),
+                    (
+                        "tab",
+                        SchemaType::Scalar("string"),
+                        "Optional Settings window tab when opening settings: appearance, terminal, workspace, alerts, or hosts",
                     ),
                 ],
                 &["target", "action"],
@@ -8231,6 +8927,8 @@ pub struct SimControlServer {
     sidebar_mode: SidebarMode,
     /// Whether the simulated Settings window is currently open.
     settings_open: bool,
+    /// Active simulated Settings window tab while Settings is open, or `None` when closed.
+    settings_tab: Option<SettingsTab>,
     /// Whether the simulated Tickets Kanban modal is currently open.
     kanban_open: bool,
     /// Canonical Ticket ID open inside the simulated Ticket Detail modal, if any.
@@ -8333,6 +9031,7 @@ impl SimControlServer {
             ambient: AmbientSliverState::default(),
             sidebar_mode: SidebarMode::Expanded,
             settings_open: false,
+            settings_tab: None,
             kanban_open: false,
             ticket_detail_id: None,
             command_palette_open: false,
@@ -8450,6 +9149,9 @@ impl SimControlServer {
     pub fn set_settings_window_id(&mut self, window_id: Option<u32>) {
         self.settings_window_id = window_id;
         self.settings_open = window_id.is_some();
+        if window_id.is_none() {
+            self.settings_tab = None;
+        }
     }
 
     /// Builds a `SettingsStateSnapshot` reflecting current simulated preferences and Session override counts.
@@ -8470,8 +9172,9 @@ impl SimControlServer {
             show_inline_buddies: controller.is_panel_visible(PanelSlot::BuddiesSliver),
             default_sidebar_mode: self.app_settings.default_sidebar_mode,
             terminal_font_size_px: clamp_terminal_font_size_px(
-                self.app_settings.terminal_font_size_px,
+                self.app_settings.terminal.font_size_px,
             ),
+            terminal: self.app_settings.terminal.sanitized(),
             ambient_visible: self.ambient.is_visible(),
             ambient_preset: self.ambient.preset(),
             custom_ambient_id: self.ambient.custom_ambient_id().map(str::to_string),
@@ -8488,6 +9191,11 @@ impl SimControlServer {
     fn ui_state_snapshot(&self) -> UiStateSnapshot {
         UiStateSnapshot {
             settings_open: self.settings_open,
+            settings_tab: if self.settings_open {
+                self.settings_tab.or(Some(SettingsTab::Appearance))
+            } else {
+                None
+            },
             kanban_open: self.kanban_open,
             ticket_detail_id: self.ticket_detail_id.clone(),
             command_palette_open: self.command_palette_open,
@@ -8815,6 +9523,8 @@ impl ControlServer for SimControlServer {
                 keep_alive_enabled,
                 notifications,
                 status_bar,
+                terminal,
+                reset_terminal_defaults,
             } => {
                 if let Some(ref custom_id) = custom_palette_id
                     && self.assets.palette(custom_id).is_none()
@@ -8913,9 +9623,26 @@ impl ControlServer for SimControlServer {
                     self.app_settings.default_sidebar_mode = mode;
                     self.sidebar_mode = mode.to_sidebar_mode();
                 }
-                if let Some(font_px) = terminal_font_size_px {
-                    self.app_settings.terminal_font_size_px = clamp_terminal_font_size_px(font_px);
+                if reset_terminal_defaults {
+                    self.app_settings.terminal = TerminalSettings::default();
+                    self.app_settings.terminal_font_size_px =
+                        self.app_settings.terminal.font_size_px;
                 }
+                if !terminal.is_empty() {
+                    self.app_settings.terminal.apply_update(&terminal);
+                    self.app_settings.terminal = self.app_settings.terminal.sanitized();
+                    self.app_settings.terminal_font_size_px =
+                        self.app_settings.terminal.font_size_px;
+                }
+                if let Some(font_px) = terminal_font_size_px {
+                    let clamped = clamp_terminal_font_size_px(font_px);
+                    self.app_settings.terminal_font_size_px = clamped;
+                    self.app_settings.terminal.font_size_px = clamped;
+                }
+                let vt_config = self.app_settings.terminal.to_vt_config(&self.theme_colors);
+                self.runtime.apply_terminal_config(vt_config);
+                self.runtime
+                    .set_option_as_alt(self.app_settings.terminal.macos_option_as_alt);
                 if let Some(visible) = ambient_visible {
                     self.ambient.set_visible(visible);
                     if !visible {
@@ -8944,6 +9671,39 @@ impl ControlServer for SimControlServer {
                     status_bar.apply_to(&mut self.app_settings.status_bar);
                 }
                 Ok(serialize_settings_state_payload(
+                    &self.settings_state_snapshot(),
+                ))
+            }
+            ControlCommand::ListTerminalThemes => Ok(serialize_terminal_themes_payload(
+                self.app_settings.terminal.ansi_palette_preset,
+            )),
+            ControlCommand::ImportGhosttyConfig {
+                path,
+                content,
+                dry_run,
+            } => {
+                let (source, update, report) =
+                    resolve_and_parse_ghostty_import(path.as_deref(), content.as_deref())?;
+                if dry_run {
+                    let mut preview = self.settings_state_snapshot();
+                    preview.terminal.apply_update(&update);
+                    preview.terminal = preview.terminal.sanitized();
+                    preview.terminal_font_size_px = preview.terminal.font_size_px;
+                    return Ok(serialize_ghostty_import_payload(
+                        false, &source, &report, &preview,
+                    ));
+                }
+                self.app_settings.terminal.apply_update(&update);
+                self.app_settings.terminal = self.app_settings.terminal.sanitized();
+                self.app_settings.terminal_font_size_px = self.app_settings.terminal.font_size_px;
+                let vt_config = self.app_settings.terminal.to_vt_config(&self.theme_colors);
+                self.runtime.apply_terminal_config(vt_config);
+                self.runtime
+                    .set_option_as_alt(self.app_settings.terminal.macos_option_as_alt);
+                Ok(serialize_ghostty_import_payload(
+                    true,
+                    &source,
+                    &report,
                     &self.settings_state_snapshot(),
                 ))
             }
@@ -9000,13 +9760,22 @@ impl ControlServer for SimControlServer {
                 let target_name = target.target_wire_name();
                 let action_name = target.action_wire_name();
                 match target {
-                    UiNavigationTarget::Settings { open } => {
+                    UiNavigationTarget::Settings { open, tab } => {
                         self.settings_open = open;
                         self.settings_window_id = if open {
                             Some(self.settings_window_id.unwrap_or(1002))
                         } else {
                             None
                         };
+                        if open {
+                            if let Some(next_tab) = tab {
+                                self.settings_tab = Some(next_tab);
+                            } else if self.settings_tab.is_none() {
+                                self.settings_tab = Some(SettingsTab::Appearance);
+                            }
+                        } else {
+                            self.settings_tab = None;
+                        }
                     }
                     UiNavigationTarget::Kanban { open } => {
                         self.kanban_open = open;

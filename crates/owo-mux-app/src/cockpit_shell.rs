@@ -38,7 +38,8 @@ use owo_mux_core::{
     RightDrawerVisibility, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS,
     ScreenshotWindow, SessionBackend, SessionHistory, SessionHistoryEntry, SessionHistoryError,
     SessionId, SessionStatus, SessionTerminalTextSnapshot, SessionTrackerAction,
-    SessionTrackerItem, SettingsStateSnapshot, SidebarMode, SmartCopyTarget, SpeakBridgeError,
+    SessionTrackerItem, SettingsStateSnapshot, SettingsTab, SidebarMode, SmartCopyTarget,
+    SpeakBridgeError,
     SpeakBridgePort, StatusBarInput, StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalCursor,
     TerminalKeyInput, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
@@ -67,16 +68,18 @@ use owo_mux_core::{
     persisted_adoption_target_index, plan_worktree_dispatch_with_registry,
     project_status_bar_with_context, record_dismissed_remote_pane,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
-    resolve_active_session_repo, resolve_addon_handoff, resolve_relative_artifact_path,
+    resolve_active_session_repo, resolve_addon_handoff, resolve_and_parse_ghostty_import,
+    resolve_relative_artifact_path,
     resolve_restored_working_directory, resolve_session_tracker_action, resolve_smart_copy_target,
     resolve_target_session_id, serialize_ambient_state, serialize_ambients_list_payload,
     serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
     serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
     serialize_dismiss_toasts_payload, serialize_dispatch_launcher_payload,
-    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
-    serialize_navigate_ui_payload, serialize_palettes_list_payload, serialize_panels_payload,
-    serialize_send_toast_payload, serialize_session_history, serialize_sessions_state,
-    serialize_settings_state_payload, serialize_tickets_payload, serialize_tickets_state_payload,
+    serialize_dispatch_result, serialize_ghostty_import_payload, serialize_keep_alive_payload,
+    serialize_layout_payload, serialize_navigate_ui_payload, serialize_palettes_list_payload,
+    serialize_panels_payload, serialize_send_toast_payload, serialize_session_history,
+    serialize_sessions_state, serialize_settings_state_payload, serialize_terminal_themes_payload,
+    serialize_tickets_payload, serialize_tickets_state_payload,
     session_id_to_json, should_auto_adopt_discovered_remote_pane,
     should_auto_refresh_visible_tickets, step_toast_auto_dismiss_secs, tickets_next_deadline_ms,
     validate_font_family,
@@ -795,6 +798,8 @@ pub struct CockpitShell {
     settings_slot: Rc<Cell<Option<WindowHandle<SettingsWindow>>>>,
     /// Shared live CoreGraphics `CGWindowID` published by the open `SettingsWindow`.
     settings_window_id: Rc<Cell<Option<u32>>>,
+    /// Pending Settings window tab requested via `navigate_ui` (`settings open --tab <tab>`) for `SettingsWindow` to apply.
+    requested_settings_tab: Option<SettingsTab>,
     /// Shared lock-free UI loop heartbeat updated on wakeups and deadline ticks so `control.sock` health probes never block on GPUI.
     ui_heartbeat: Arc<UiHeartbeat>,
     /// Receiving end of control commands forwarded from `UnixControlListener`.
@@ -1517,6 +1522,7 @@ impl CockpitShell {
             main_window_id,
             settings_slot,
             settings_window_id,
+            requested_settings_tab: None,
             ui_heartbeat,
             control_rx,
             _control_listener: control_listener,
@@ -1894,6 +1900,7 @@ impl CockpitShell {
             main_window_id,
             settings_slot: Rc::new(Cell::new(None)),
             settings_window_id: Rc::new(Cell::new(None)),
+            requested_settings_tab: None,
             ui_heartbeat,
             control_rx: None,
             _control_listener: None,
@@ -2896,8 +2903,15 @@ impl CockpitShell {
                 false
             }
             ControlCommand::NavigateUi {
-                target: UiNavigationTarget::Settings { open },
+                target: UiNavigationTarget::Settings { open, tab },
             } => {
+                if open {
+                    if let Some(next_tab) = tab {
+                        self.requested_settings_tab = Some(next_tab);
+                    }
+                } else {
+                    self.requested_settings_tab = None;
+                }
                 let slot = Rc::clone(&self.settings_slot);
                 let settings_window_id = Rc::clone(&self.settings_window_id);
                 let action = if open { "open" } else { "close" };
@@ -2908,10 +2922,11 @@ impl CockpitShell {
                     let _ = cx.update(|cx| {
                         if let Some(cockpit) = this.upgrade() {
                             if open {
-                                settings_window::open_or_focus_settings_window(
+                                settings_window::SettingsWindow::open_for_tab(
                                     &cockpit,
                                     &slot,
                                     &settings_window_id,
+                                    tab,
                                     cx,
                                 );
                             } else {
@@ -3041,6 +3056,8 @@ impl CockpitShell {
                 keep_alive_enabled,
                 notifications,
                 status_bar,
+                terminal,
+                reset_terminal_defaults,
             } => {
                 if let Some(ref custom_id) = custom_palette_id
                     && self.assets.palette(custom_id).is_none()
@@ -3132,7 +3149,20 @@ impl CockpitShell {
                 if let Some(mode) = default_sidebar_mode {
                     self.set_default_sidebar_mode(mode, cx);
                 }
-                if let Some(font_px) = terminal_font_size_px {
+                if reset_terminal_defaults {
+                    self.reset_terminal_settings(cx);
+                }
+                if !terminal.is_empty() {
+                    let mut effective_terminal = *terminal;
+                    if effective_terminal.font_size_px.is_none()
+                        && let Some(font_px) = terminal_font_size_px
+                    {
+                        effective_terminal.font_size_px = Some(font_px);
+                    }
+                    if let Err(err) = self.apply_terminal_settings_update(effective_terminal, cx) {
+                        return (Err(ControlError::ExecutionFailed(err)), false);
+                    }
+                } else if let Some(font_px) = terminal_font_size_px {
                     self.set_terminal_font_size_px(font_px, None, cx);
                 }
                 if let Some(custom_id) = custom_ambient_id {
@@ -3155,6 +3185,47 @@ impl CockpitShell {
                 cx.notify();
                 (
                     Ok(serialize_settings_state_payload(
+                        &self.settings_state_snapshot(),
+                    )),
+                    true,
+                )
+            }
+            ControlCommand::ListTerminalThemes => (
+                Ok(serialize_terminal_themes_payload(
+                    self.app_settings.terminal.ansi_palette_preset,
+                )),
+                false,
+            ),
+            ControlCommand::ImportGhosttyConfig {
+                path,
+                content,
+                dry_run,
+            } => {
+                let (source, update, report) =
+                    match resolve_and_parse_ghostty_import(path.as_deref(), content.as_deref()) {
+                        Ok(parsed) => parsed,
+                        Err(err) => return (Err(err), false),
+                    };
+                if dry_run {
+                    let mut preview = self.settings_state_snapshot();
+                    preview.terminal.apply_update(&update);
+                    preview.terminal = preview.terminal.sanitized();
+                    preview.terminal_font_size_px = preview.terminal.font_size_px;
+                    return (
+                        Ok(serialize_ghostty_import_payload(
+                            false, &source, &report, &preview,
+                        )),
+                        false,
+                    );
+                }
+                if let Err(err) = self.apply_terminal_settings_update(update, cx) {
+                    return (Err(ControlError::ExecutionFailed(err)), false);
+                }
+                (
+                    Ok(serialize_ghostty_import_payload(
+                        true,
+                        &source,
+                        &report,
                         &self.settings_state_snapshot(),
                     )),
                     true,
@@ -5819,6 +5890,7 @@ impl CockpitShell {
             show_inline_buddies: snapshot.show_inline_buddies,
             default_sidebar_mode: snapshot.default_sidebar_mode,
             terminal_font_size_px: snapshot.terminal_font_size_px,
+            terminal: snapshot.terminal,
             ambient_visible: snapshot.ambient_visible,
             ambient_preset: snapshot.ambient_preset,
             custom_ambient_id: snapshot.custom_ambient_id,
@@ -5831,10 +5903,33 @@ impl CockpitShell {
         }
     }
 
+    /// Returns the most recently requested Settings window tab, if any.
+    #[allow(dead_code)]
+    pub(crate) fn requested_settings_tab(&self) -> Option<SettingsTab> {
+        self.requested_settings_tab
+    }
+
+    /// Consumes and returns any pending Settings window tab requested via control navigation.
+    #[allow(dead_code)]
+    pub(crate) fn take_requested_settings_tab(&mut self) -> Option<SettingsTab> {
+        self.requested_settings_tab.take()
+    }
+
     /// Projects current open overlays, modals, Sidebar mode, and right-drawer tab into a `UiStateSnapshot` (`RULE-027`).
     fn ui_state_snapshot(&self, cx: &App) -> UiStateSnapshot {
+        let settings_open = self.is_settings_window_open(cx);
+        let settings_tab = if settings_open {
+            self.settings_slot
+                .get()
+                .and_then(|handle| handle.read_with(cx, |view, _| view.active_tab()).ok())
+                .or(self.requested_settings_tab)
+                .or(Some(SettingsTab::Appearance))
+        } else {
+            None
+        };
         UiStateSnapshot {
-            settings_open: self.is_settings_window_open(cx),
+            settings_open,
+            settings_tab,
             kanban_open: self.kanban_modal.is_visible(),
             ticket_detail_id: if self.ticket_detail_modal.is_visible() {
                 self.ticket_detail_modal.ticket_id.clone()

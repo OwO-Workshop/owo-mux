@@ -9,12 +9,13 @@ use owo_mux_core::{
     CoreError, CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
     DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, FocusTarget, HealthReport, HealthStatus, Host,
     HostConnectionStatus, HostId, JSONRPC_CAPABILITY_DENIED, JSONRPC_INVALID_PARAMS,
-    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue, MAX_PROCESS_ANCESTRY_DEPTH,
-    MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
-    McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, PanelSlot, PopoverAction,
-    PowerEnvironment, PowerSource, RepoSlug, SessionId, SessionStatus, SimControlServer,
-    StatusBarSettingsUpdate, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId,
-    TicketRecord, TicketState, TicketSyncPhase, UiHeartbeat, classify_peer_origin,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue, MAX_GHOSTTY_CONFIG_BYTES, MAX_PROCESS_ANCESTRY_DEPTH, MAX_SEND_KEYS_BYTES,
+    MAX_UNIX_SOCKET_PATH_BYTES, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy,
+    McpServer, NotificationSettingsUpdate, PanelSlot, PopoverAction, PowerEnvironment, PowerSource,
+    RepoSlug, SessionId, SessionStatus, SettingsTab, SimControlServer, StatusBarSettingsUpdate,
+    TerminalPalettePreset, ThemeColors, ThemeOverrides, ThemePreset,
+    TicketFilter, TicketId, TicketRecord, TicketState, TicketSyncPhase, UiHeartbeat,
+    UiNavigationTarget, classify_peer_origin,
     classify_peer_origin_with_tty, decode_base64, decode_control_health_response,
     decode_control_socket_response, default_app_control_socket_path, encode_control_ctl_request,
     encode_control_health_request, encode_control_socket_request, encode_key_input,
@@ -289,11 +290,13 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 39);
+    assert_eq!(tool_names.len(), 41);
     for expected in [
         "get_state",
         "get_settings",
         "update_settings",
+        "list_terminal_themes",
+        "import_ghostty_config",
         "send_toast",
         "dismiss_toasts",
         "navigate_ui",
@@ -370,7 +373,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 51);
+    assert_eq!(opt_in_names.len(), 53);
     for orchestrate_tool in [
         "create_session",
         "dispatch_ticket",
@@ -5243,6 +5246,8 @@ fn ctl_call_blocks_orchestrate_mutations_from_inside_pty_and_unverified_peers_fa
             keep_alive_enabled: None,
             notifications: NotificationSettingsUpdate::default(),
             status_bar: StatusBarSettingsUpdate::default(),
+            terminal: Box::default(),
+            reset_terminal_defaults: false,
         },
     ];
 
@@ -5309,6 +5314,8 @@ fn ctl_call_blocks_orchestrate_mutations_from_inside_pty_and_unverified_peers_fa
             keep_alive_enabled: None,
             notifications: NotificationSettingsUpdate::default(),
             status_bar: StatusBarSettingsUpdate::default(),
+            terminal: Box::default(),
+            reset_terminal_defaults: false,
         },
     ];
     for (idx, cmd) in safe_commands.iter().enumerate() {
@@ -5372,6 +5379,643 @@ fn ctl_call_blocks_orchestrate_mutations_from_inside_pty_and_unverified_peers_fa
         )
         .is_ok()
     );
+
+    Ok(())
+}
+
+#[test]
+fn mcp_terminal_settings_get_update_reset_and_mirroring() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let initial_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_settings","arguments":{}}}"#,
+    )?;
+    let initial = extract_tool_payload(&initial_resp)?;
+    assert_eq!(
+        initial.get("terminal_font_size_px").and_then(JsonValue::as_i64),
+        Some(13)
+    );
+    let initial_term = initial
+        .get("terminal")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing terminal object in get_settings")?;
+    assert_eq!(
+        initial_term.get("font_family").and_then(JsonValue::as_str),
+        Some("Menlo")
+    );
+    assert_eq!(
+        initial_term.get("font_size_px").and_then(JsonValue::as_i64),
+        Some(13)
+    );
+    assert_eq!(
+        initial_term
+            .get("ansi_palette_preset")
+            .and_then(JsonValue::as_str),
+        Some("theme_default")
+    );
+
+    let update_resp = call_mcp(
+        &mut server,
+        r##"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"update_settings","arguments":{"terminal":{"font_family":"JetBrains Mono","font_size_px":16,"line_height_percent":160,"font_ligatures":true,"font_features":["+liga","-calt","ss01=2"],"ansi_palette_preset":"catppuccin_mocha","ansi_palette_overrides":{"1":"#FF1122","14":"#33CCFF"},"background_color":"#11121D","foreground_color":"#E6E9FF","selection_background":"#334466","selection_foreground":"#FFFFFF","bold_is_bright":true,"minimum_contrast_tenths":45,"cursor_style":"bar","cursor_blink":true,"cursor_opacity_percent":85,"cursor_color":"#F5E0DC","cursor_text_color":"#11121D","padding_x_px":14,"padding_y_px":12,"scrollback_limit_bytes":20971520,"mouse_scroll_multiplier":5,"copy_on_select":true,"macos_option_as_alt":false,"mouse_hide_while_typing":true,"clipboard_write_policy":"deny"}}}}"##,
+    )?;
+    let updated = extract_tool_payload(&update_resp)?;
+    assert_eq!(
+        updated
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_i64),
+        Some(16)
+    );
+    let term = updated
+        .get("terminal")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing terminal object in update_settings")?;
+    assert_eq!(
+        term.get("font_family").and_then(JsonValue::as_str),
+        Some("JetBrains Mono")
+    );
+    assert_eq!(term.get("font_size_px").and_then(JsonValue::as_i64), Some(16));
+    assert_eq!(
+        term.get("line_height_percent").and_then(JsonValue::as_i64),
+        Some(160)
+    );
+    assert_eq!(
+        term.get("font_ligatures").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        term.get("ansi_palette_preset").and_then(JsonValue::as_str),
+        Some("catppuccin_mocha")
+    );
+    let overrides = term
+        .get("ansi_palette_overrides")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing ansi_palette_overrides")?;
+    assert_eq!(
+        overrides.get("1").and_then(JsonValue::as_str),
+        Some("#FF1122")
+    );
+    assert_eq!(
+        overrides.get("14").and_then(JsonValue::as_str),
+        Some("#33CCFF")
+    );
+    assert_eq!(
+        term.get("background_color").and_then(JsonValue::as_str),
+        Some("#11121D")
+    );
+    assert_eq!(
+        term.get("foreground_color").and_then(JsonValue::as_str),
+        Some("#E6E9FF")
+    );
+    assert_eq!(
+        term.get("selection_background").and_then(JsonValue::as_str),
+        Some("#334466")
+    );
+    assert_eq!(
+        term.get("selection_foreground").and_then(JsonValue::as_str),
+        Some("#FFFFFF")
+    );
+    assert_eq!(
+        term.get("bold_is_bright").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        term.get("minimum_contrast_tenths")
+            .and_then(JsonValue::as_i64),
+        Some(45)
+    );
+    assert_eq!(
+        term.get("cursor_style").and_then(JsonValue::as_str),
+        Some("bar")
+    );
+    assert_eq!(
+        term.get("cursor_blink").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        term.get("cursor_opacity_percent")
+            .and_then(JsonValue::as_i64),
+        Some(85)
+    );
+    assert_eq!(
+        term.get("cursor_color").and_then(JsonValue::as_str),
+        Some("#F5E0DC")
+    );
+    assert_eq!(
+        term.get("cursor_text_color").and_then(JsonValue::as_str),
+        Some("#11121D")
+    );
+    assert_eq!(term.get("padding_x_px").and_then(JsonValue::as_i64), Some(14));
+    assert_eq!(term.get("padding_y_px").and_then(JsonValue::as_i64), Some(12));
+    assert_eq!(
+        term.get("scrollback_limit_bytes")
+            .and_then(JsonValue::as_i64),
+        Some(20_971_520)
+    );
+    assert_eq!(
+        term.get("mouse_scroll_multiplier")
+            .and_then(JsonValue::as_i64),
+        Some(5)
+    );
+    assert_eq!(
+        term.get("copy_on_select").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        term.get("macos_option_as_alt").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        term.get("mouse_hide_while_typing")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        term.get("clipboard_write_policy")
+            .and_then(JsonValue::as_str),
+        Some("deny")
+    );
+
+    let flat_font_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"update_settings","arguments":{"terminal_font_size_px":18}}}"#,
+    )?;
+    let flat_updated = extract_tool_payload(&flat_font_resp)?;
+    assert_eq!(
+        flat_updated
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_i64),
+        Some(18)
+    );
+    assert_eq!(
+        flat_updated
+            .get("terminal")
+            .and_then(|t| t.get("font_size_px"))
+            .and_then(JsonValue::as_i64),
+        Some(18)
+    );
+
+    let reset_with_sibling_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"update_settings","arguments":{"reset_terminal_defaults":true,"terminal":{"font_family":"Fira Code","font_size_px":15}}}}"#,
+    )?;
+    let reset_sibling = extract_tool_payload(&reset_with_sibling_resp)?;
+    assert_eq!(
+        reset_sibling
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_i64),
+        Some(15)
+    );
+    let reset_term = reset_sibling
+        .get("terminal")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing terminal object after reset")?;
+    assert_eq!(
+        reset_term.get("font_family").and_then(JsonValue::as_str),
+        Some("Fira Code")
+    );
+    assert_eq!(
+        reset_term
+            .get("ansi_palette_preset")
+            .and_then(JsonValue::as_str),
+        Some("theme_default")
+    );
+    assert_eq!(
+        reset_term.get("cursor_style").and_then(JsonValue::as_str),
+        Some("block")
+    );
+    assert_eq!(
+        reset_term.get("padding_x_px").and_then(JsonValue::as_i64),
+        Some(10)
+    );
+
+    let reset_only_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"update_settings","arguments":{"reset_terminal_defaults":true}}}"#,
+    )?;
+    let reset_only = extract_tool_payload(&reset_only_resp)?;
+    assert_eq!(
+        reset_only
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_i64),
+        Some(13)
+    );
+    assert_eq!(
+        reset_only
+            .get("terminal")
+            .and_then(|t| t.get("font_family"))
+            .and_then(JsonValue::as_str),
+        Some("Menlo")
+    );
+
+    let wire_args = parse_json(
+        r##"{"reset_terminal_defaults":true,"terminal":{"font_family":"Iosevka","ansi_palette_overrides":{"2":"#00FF00","3":null},"cursor_blink":null}}"##,
+    )?;
+    let parsed_cmd = ControlCommand::from_tool_call("update_settings", &wire_args)?;
+    let round_tripped = ControlCommand::from_tool_call("update_settings", &parsed_cmd.to_wire_params())?;
+    assert_eq!(parsed_cmd, round_tripped);
+
+    Ok(())
+}
+
+#[test]
+fn mcp_terminal_settings_fail_closed_validation_and_conflict_rejection() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let invalid_cases = [
+        r#"{"terminal_font_size_px":16,"terminal":{"font_size_px":14}}"#,
+        r#"{"terminal_font_size_px":16,"terminal":{"font_size_px":16}}"#,
+        r#"{"terminal_font_size_px":16,"terminal":{"font_size_px":null}}"#,
+        r#"{"terminal":{"unknown_key":true}}"#,
+        r#"{"terminal":{"font_features":[{"tag":"liga","value":1,"bogus":true}]}}"#,
+        r#"{"terminal":{"font_size_px":8}}"#,
+        r#"{"terminal":{"font_size_px":29}}"#,
+        r#"{"terminal":{"line_height_percent":99}}"#,
+        r#"{"terminal":{"line_height_percent":201}}"#,
+        r#"{"terminal":{"minimum_contrast_tenths":9}}"#,
+        r#"{"terminal":{"minimum_contrast_tenths":211}}"#,
+        r#"{"terminal":{"cursor_opacity_percent":9}}"#,
+        r#"{"terminal":{"cursor_opacity_percent":101}}"#,
+        r#"{"terminal":{"padding_x_px":-1}}"#,
+        r#"{"terminal":{"padding_x_px":49}}"#,
+        r#"{"terminal":{"padding_y_px":49}}"#,
+        r#"{"terminal":{"scrollback_limit_bytes":-1}}"#,
+        r#"{"terminal":{"scrollback_limit_bytes":104857601}}"#,
+        r#"{"terminal":{"mouse_scroll_multiplier":0}}"#,
+        r#"{"terminal":{"mouse_scroll_multiplier":11}}"#,
+        r#"{"terminal":{"background_color":"not-a-color"}}"#,
+        r#"{"terminal":{"ansi_palette_preset":"nonexistent_palette"}}"#,
+        r#"{"terminal":{"cursor_style":"diamond"}}"#,
+        r#"{"terminal":{"clipboard_write_policy":"prompt"}}"#,
+        r#"{"terminal":{"font_family":""}}"#,
+        r#"{"terminal":{}}"#,
+        r#"{"terminal":"not-an-object"}"#,
+    ];
+
+    for (idx, payload) in invalid_cases.iter().enumerate() {
+        let req_id = idx + 10;
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":{req_id},"method":"tools/call","params":{{"name":"update_settings","arguments":{payload}}}}}"#
+        );
+        let resp = call_mcp(&mut server, &line)?;
+        assert_eq!(
+            resp.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(JSONRPC_INVALID_PARAMS),
+            "expected INVALID_PARAMS for payload: {payload}, got {resp:?}"
+        );
+    }
+
+    let after_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"get_settings","arguments":{}}}"#,
+    )?;
+    let after = extract_tool_payload(&after_resp)?;
+    assert_eq!(
+        after
+            .get("terminal")
+            .and_then(|t| t.get("font_family"))
+            .and_then(JsonValue::as_str),
+        Some("Menlo")
+    );
+    assert_eq!(
+        after.get("terminal_font_size_px").and_then(JsonValue::as_i64),
+        Some(13)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn mcp_list_terminal_themes_returns_all_eleven_schemes_and_active_preset() -> TestResult {
+    assert_eq!(
+        tool_tier_by_name("list_terminal_themes"),
+        Some(CapabilityTier::Read)
+    );
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_terminal_themes","arguments":{}}}"#,
+    )?;
+    let payload = extract_tool_payload(&resp)?;
+    assert_eq!(
+        payload.get("active_preset").and_then(JsonValue::as_str),
+        Some("theme_default")
+    );
+    let presets = payload
+        .get("presets")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing presets array")?;
+    assert_eq!(presets.len(), TerminalPalettePreset::ALL.len());
+    assert_eq!(presets.len(), 11);
+
+    let first = presets
+        .first()
+        .and_then(JsonValue::as_object)
+        .ok_or("missing first preset")?;
+    assert_eq!(
+        first.get("id").and_then(JsonValue::as_str),
+        Some("theme_default")
+    );
+    assert_eq!(
+        first.get("label").and_then(JsonValue::as_str),
+        Some("Theme Default")
+    );
+    assert_eq!(first.get("is_light").and_then(JsonValue::as_bool), Some(false));
+    for color_key in ["background", "foreground", "cursor", "selection_background"] {
+        let hex = first
+            .get(color_key)
+            .and_then(JsonValue::as_str)
+            .ok_or("missing color key")?;
+        assert!(hex.starts_with('#') && hex.len() == 7, "bad hex {hex}");
+    }
+    let palette_16 = first
+        .get("palette_16")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing palette_16")?;
+    assert_eq!(palette_16.len(), 16);
+
+    let _ = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"update_settings","arguments":{"terminal":{"ansi_palette_preset":"tokyo_night"}}}}"#,
+    )?;
+    let resp_after = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_terminal_themes","arguments":{}}}"#,
+    )?;
+    let payload_after = extract_tool_payload(&resp_after)?;
+    assert_eq!(
+        payload_after
+            .get("active_preset")
+            .and_then(JsonValue::as_str),
+        Some("tokyo_night")
+    );
+
+    let bad = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_terminal_themes","arguments":{"extra":1}}}"#,
+    )?;
+    assert_eq!(
+        bad.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn mcp_import_ghostty_config_content_path_dry_run_and_symlink_rejection() -> TestResult {
+    assert_eq!(
+        tool_tier_by_name("import_ghostty_config"),
+        Some(CapabilityTier::Customize)
+    );
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let dry_run_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"import_ghostty_config","arguments":{"content":"font-family = JetBrains Mono\nfont-size = 16\ntheme = Tokyo Night\ncursor-style = bar\nunknown-ghostty-key = 42\n","dry_run":true}}}"#,
+    )?;
+    let dry_run = extract_tool_payload(&dry_run_resp)?;
+    assert_eq!(dry_run.get("applied").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(dry_run.get("source").and_then(JsonValue::as_str), Some("inline"));
+    let applied_keys = dry_run
+        .get("applied_keys")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing applied_keys")?;
+    assert!(applied_keys.iter().any(|v| v.as_str() == Some("font-family")));
+    assert!(applied_keys.iter().any(|v| v.as_str() == Some("theme")));
+    let ignored_keys = dry_run
+        .get("ignored_keys")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing ignored_keys")?;
+    assert!(
+        ignored_keys
+            .iter()
+            .any(|v| v.as_str() == Some("unknown-ghostty-key"))
+    );
+    assert_eq!(
+        dry_run
+            .get("settings")
+            .and_then(|s| s.get("terminal"))
+            .and_then(|t| t.get("font_family"))
+            .and_then(JsonValue::as_str),
+        Some("JetBrains Mono")
+    );
+    assert_eq!(
+        dry_run
+            .get("settings")
+            .and_then(|s| s.get("terminal_font_size_px"))
+            .and_then(JsonValue::as_i64),
+        Some(16)
+    );
+
+    let live_after_dry = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_settings","arguments":{}}}"#,
+    )?)?;
+    assert_eq!(
+        live_after_dry
+            .get("terminal")
+            .and_then(|t| t.get("font_family"))
+            .and_then(JsonValue::as_str),
+        Some("Menlo")
+    );
+
+    let applied_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"import_ghostty_config","arguments":{"content":"font-family = JetBrains Mono\nfont-size = 17\ntheme = Dracula\n"}}}"#,
+    )?;
+    let applied = extract_tool_payload(&applied_resp)?;
+    assert_eq!(applied.get("applied").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        applied
+            .get("settings")
+            .and_then(|s| s.get("terminal_font_size_px"))
+            .and_then(JsonValue::as_i64),
+        Some(17)
+    );
+    assert_eq!(
+        applied
+            .get("settings")
+            .and_then(|s| s.get("terminal"))
+            .and_then(|t| t.get("ansi_palette_preset"))
+            .and_then(JsonValue::as_str),
+        Some("dracula")
+    );
+
+    let fixture = TempFixtureDir::new("ghostty-import")?;
+    let cfg_path = fixture.path().join("config");
+    fs::write(
+        &cfg_path,
+        "font-family = Menlo\nfont-size = 14\ntheme = Nord\ncopy-on-select = true\n",
+    )?;
+    let path_json = JsonValue::String(cfg_path.display().to_string()).to_json_string();
+    let file_resp = call_mcp(
+        &mut server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"import_ghostty_config","arguments":{{"path":{path_json}}}}}}}"#
+        ),
+    )?;
+    let file_imported = extract_tool_payload(&file_resp)?;
+    assert_eq!(
+        file_imported.get("applied").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        file_imported.get("source").and_then(JsonValue::as_str),
+        Some(cfg_path.display().to_string().as_str())
+    );
+    assert_eq!(
+        file_imported
+            .get("settings")
+            .and_then(|s| s.get("terminal"))
+            .and_then(|t| t.get("ansi_palette_preset"))
+            .and_then(JsonValue::as_str),
+        Some("nord")
+    );
+
+    #[cfg(unix)]
+    {
+        let link_path = fixture.path().join("config-link");
+        std::os::unix::fs::symlink(&cfg_path, &link_path)?;
+        let link_json = JsonValue::String(link_path.display().to_string()).to_json_string();
+        let symlink_resp = call_mcp(
+            &mut server,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"import_ghostty_config","arguments":{{"path":{link_json}}}}}}}"#
+            ),
+        )?;
+        assert_eq!(
+            symlink_resp
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        let err_text = symlink_resp
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .and_then(JsonValue::as_str)
+            .ok_or("missing symlink error text")?;
+        assert!(
+            err_text.contains("symlink"),
+            "expected symlink rejection message, got: {err_text}"
+        );
+    }
+
+    let both_err = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"import_ghostty_config","arguments":{"path":"/tmp/x","content":"font-size = 14"}}}"#,
+    )?;
+    assert_eq!(
+        both_err
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let oversized = "a".repeat(MAX_GHOSTTY_CONFIG_BYTES + 1);
+    let mut oversized_args = BTreeMap::new();
+    oversized_args.insert("content".into(), JsonValue::String(oversized));
+    let oversized_res =
+        ControlCommand::from_tool_call("import_ghostty_config", &JsonValue::Object(oversized_args));
+    assert!(matches!(oversized_res, Err(ControlError::InvalidParams { .. })));
+
+    Ok(())
+}
+
+#[test]
+fn mcp_navigate_ui_settings_tab_and_validation() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let opened = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"navigate_ui","arguments":{"target":"settings","action":"open","tab":"terminal"}}}"#,
+    )?)?;
+    assert_eq!(
+        opened
+            .get("ui")
+            .and_then(|u| u.get("settings_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        opened
+            .get("ui")
+            .and_then(|u| u.get("settings_tab"))
+            .and_then(JsonValue::as_str),
+        Some("terminal")
+    );
+
+    let switched = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"navigate_ui","arguments":{"target":"settings","action":"open","tab":"hosts"}}}"#,
+    )?)?;
+    assert_eq!(
+        switched
+            .get("ui")
+            .and_then(|u| u.get("settings_tab"))
+            .and_then(JsonValue::as_str),
+        Some("hosts")
+    );
+
+    let closed = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"navigate_ui","arguments":{"target":"settings","action":"close"}}}"#,
+    )?)?;
+    assert_eq!(
+        closed
+            .get("ui")
+            .and_then(|u| u.get("settings_open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        closed.get("ui").and_then(|u| u.get("settings_tab")),
+        Some(&JsonValue::Null)
+    );
+
+    for bad_args in [
+        r#"{"target":"settings","action":"close","tab":"terminal"}"#,
+        r#"{"target":"settings","action":"open","tab":"invalid_tab"}"#,
+        r#"{"target":"kanban","action":"open","tab":"terminal"}"#,
+    ] {
+        let resp = call_mcp(
+            &mut server,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"navigate_ui","arguments":{bad_args}}}}}"#
+            ),
+        )?;
+        assert_eq!(
+            resp.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(JSONRPC_INVALID_PARAMS),
+            "expected INVALID_PARAMS for {bad_args}"
+        );
+    }
+
+    let cmd = ControlCommand::NavigateUi {
+        target: UiNavigationTarget::Settings {
+            open: true,
+            tab: Some(SettingsTab::Terminal),
+        },
+    };
+    let round_tripped = ControlCommand::from_tool_call("navigate_ui", &cmd.to_wire_params())?;
+    assert_eq!(cmd, round_tripped);
 
     Ok(())
 }
