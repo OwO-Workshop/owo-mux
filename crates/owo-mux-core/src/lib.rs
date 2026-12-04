@@ -191,15 +191,18 @@ pub use host_config::{
     DEFAULT_LOCAL_TMUX_SESSION, DEFAULT_LOCAL_TMUX_SOCKET, DEFAULT_SERVER_ALIVE_COUNT_MAX,
     DEFAULT_SERVER_ALIVE_INTERVAL_SECS, DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
     DEFAULT_TMUX_SESSION_NAME, HostConfigError, LEGACY_CONFIG_DEPRECATION_WARNING,
-    LoadedConfigFile, LocalHostConfig, MAX_CONTROL_PATH_BYTES, OwoMuxConfig,
-    REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, add_remote_host_to_config_path,
+    LoadedConfigFile, LocalHostConfig, MAX_CONTROL_PATH_BYTES, MAX_OWO_SHARED_CONFIG_BYTES,
+    OwoMuxConfig, REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, add_remote_host_to_config_path,
     add_remote_host_to_config_path_with_legacy, add_remote_host_to_toml, build_remote_tmux_command,
     build_ssh_control_args, build_ssh_multiplexed_command_args, default_control_socket_path,
-    default_control_socket_path_checked, default_owo_config_dir, is_valid_absolute_remote_dir,
-    mux_config_path_for_home, prepare_ssh_control_socket_dir, read_default_config_with_fallback,
+    default_control_socket_path_checked, default_owo_config_dir, default_owo_shared_config_path,
+    is_valid_absolute_remote_dir, load_shared_theme_preset_from_path,
+    load_theme_preset_from_config_dir, mux_config_path_for_home, parse_shared_theme_preset_toml,
+    prepare_ssh_control_socket_dir, read_default_config_with_fallback,
     remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
     remove_remote_host_from_toml, resolve_control_socket_path, resolve_legacy_config_path_from_env,
-    resolve_owo_config_dir_from_env, warn_legacy_config_once,
+    resolve_owo_config_dir_from_env, resolve_owo_shared_config_path_from_env,
+    warn_legacy_config_once,
 };
 pub use icon_packs::{
     BuddyIconId, IconPackId, STANDARD_BUDDY_FRAME_COUNT, SessionIconContext, StandardBuddy,
@@ -296,9 +299,9 @@ pub use settings::{
     MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings, SETTINGS_SCHEMA_VERSION,
     SettingsPersistenceError, StatusBarSettings, TERMINAL_FONT_SIZE_STEP_PX,
     clamp_terminal_font_size_px, clamp_toast_auto_dismiss_secs, default_settings_path,
-    load_app_settings, load_app_settings_or_default, parse_app_settings, save_app_settings_atomic,
-    serialize_app_settings, step_terminal_font_size_px, step_toast_auto_dismiss_secs,
-    terminal_line_height_for_font_size,
+    load_app_settings, load_app_settings_or_default, load_app_settings_or_default_with_config_dir,
+    parse_app_settings, save_app_settings_atomic, serialize_app_settings,
+    step_terminal_font_size_px, step_toast_auto_dismiss_secs, terminal_line_height_for_font_size,
 };
 pub use state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, FOCUS_REDRAW_SUPPRESSION_MS, IDLE_PROMPT_ENTER_GRACE_MS,
@@ -390,7 +393,8 @@ pub use terminal_settings::{
     terminal_palette_preset_to_json, terminal_settings_to_json_map, validate_font_family,
 };
 pub use theme::{
-    ThemeColors, ThemeOverrides, ThemePreset, format_hex_rgb_color, parse_hex_rgb_color,
+    ThemeColors, ThemeOverrides, ThemePreset, format_hex_rgb_color, load_embedded_shared_themes,
+    parse_hex_rgb_color, parse_shared_themes_json,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use tickets::SimTicketSource;

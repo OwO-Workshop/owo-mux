@@ -9,15 +9,17 @@ use owo_mux_core::{
     DEFAULT_LOCAL_TMUX_SESSION, DEFAULT_LOCAL_TMUX_SOCKET, DEFAULT_PAUSE_AFTER_SECS,
     DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
     DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_TMUX_SESSION_NAME, HostConfigError, HostId, HostKind,
-    LEGACY_CONFIG_DEPRECATION_WARNING, LocalHostConfig, MAX_CONTROL_PATH_BYTES, McpConfig,
-    OwoMuxConfig, RemoteHostConfig, TicketsConfig, add_remote_host_to_config_path,
-    add_remote_host_to_config_path_with_legacy, add_remote_host_to_toml, build_remote_tmux_command,
-    build_ssh_control_args, default_control_socket_path, default_control_socket_path_checked,
-    parse_mcp_config, parse_tickets_config, prepare_ssh_control_socket_dir,
-    read_default_config_with_fallback, remove_remote_host_from_config_path,
-    remove_remote_host_from_config_path_with_legacy, remove_remote_host_from_toml,
-    resolve_control_socket_path, resolve_legacy_config_path_from_env,
-    resolve_owo_config_dir_from_env,
+    LEGACY_CONFIG_DEPRECATION_WARNING, LocalHostConfig, MAX_CONTROL_PATH_BYTES,
+    MAX_OWO_SHARED_CONFIG_BYTES, McpConfig, OwoMuxConfig, RemoteHostConfig, ThemePreset,
+    TicketsConfig, add_remote_host_to_config_path, add_remote_host_to_config_path_with_legacy,
+    add_remote_host_to_toml, build_remote_tmux_command, build_ssh_control_args,
+    default_control_socket_path, default_control_socket_path_checked,
+    default_owo_shared_config_path, load_shared_theme_preset_from_path,
+    load_theme_preset_from_config_dir, parse_mcp_config, parse_shared_theme_preset_toml,
+    parse_tickets_config, prepare_ssh_control_socket_dir, read_default_config_with_fallback,
+    remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
+    remove_remote_host_from_toml, resolve_control_socket_path, resolve_legacy_config_path_from_env,
+    resolve_owo_config_dir_from_env, resolve_owo_shared_config_path_from_env,
 };
 
 #[test]
@@ -1076,4 +1078,188 @@ fn unified_config_dir_resolution_honors_owo_config_dir_xdg_and_home_with_legacy_
         OwoMuxConfig::legacy_default_path(),
         TicketsConfig::legacy_default_path()
     );
+}
+
+#[test]
+fn resolves_shared_owo_toml_path_honoring_env_precedence_and_rejecting_unsafe_values() {
+    assert_eq!(
+        resolve_owo_shared_config_path_from_env(
+            Some("/custom/owo-dir"),
+            Some("/custom/xdg"),
+            Some("/home/demo"),
+        ),
+        Some(PathBuf::from("/custom/owo-dir/owo.toml"))
+    );
+    assert_eq!(
+        resolve_owo_shared_config_path_from_env(None, Some("/custom/xdg"), Some("/home/demo")),
+        Some(PathBuf::from("/custom/xdg/owo/owo.toml"))
+    );
+    assert_eq!(
+        resolve_owo_shared_config_path_from_env(None, None, Some("/home/demo")),
+        Some(PathBuf::from("/home/demo/.config/owo/owo.toml"))
+    );
+    assert_eq!(
+        resolve_owo_shared_config_path_from_env(
+            Some("/custom/../escape"),
+            Some("relative/xdg"),
+            Some("/home/demo"),
+        ),
+        Some(PathBuf::from("/home/demo/.config/owo/owo.toml"))
+    );
+    assert_eq!(
+        resolve_owo_shared_config_path_from_env(None, None, None),
+        None
+    );
+    if let Some(path) = default_owo_shared_config_path() {
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("owo.toml")
+        );
+    }
+}
+
+#[test]
+fn parses_shared_owo_toml_theme_preset_for_all_presets_and_rejects_invalid()
+-> Result<(), HostConfigError> {
+    assert_eq!(
+        parse_shared_theme_preset_toml(
+            "schema_version = 1\n[hotkeys]\nopen_control = \"Cmd+Comma\"\n"
+        )?,
+        None
+    );
+
+    for preset in ThemePreset::ALL {
+        let doc = format!(
+            "schema_version = 1\nactive_profile = \"default\"\n\n[theme]\npreset = \"{}\" # inline comment\nfollow_system = false\naccent_hex = \"#C8A86B\"\n\n[agents.claude]\nbinary = \"claude\"\n",
+            preset.spec_id()
+        );
+        assert_eq!(parse_shared_theme_preset_toml(&doc)?, Some(preset));
+    }
+
+    assert_eq!(
+        parse_shared_theme_preset_toml("schema_version = 1\ntheme.preset = 'tokyo-night'\n")?,
+        Some(ThemePreset::TokyoNight)
+    );
+
+    let multiline_spoof =
+        "[profiles.focus]\ndescription = \"\"\"\n[theme]\npreset = \"nord\"\n\"\"\"\n";
+    assert_eq!(parse_shared_theme_preset_toml(multiline_spoof)?, None);
+
+    let mux_with_theme =
+        "[theme]\npreset = \"nord\"\n\n[local]\nid = \"local\"\nlabel = \"Local\"\n";
+    let parsed_mux = OwoMuxConfig::parse_toml(mux_with_theme)?;
+    assert_eq!(parsed_mux.resolved_local_host().id, HostId::new("local"));
+    assert_eq!(
+        parse_shared_theme_preset_toml(mux_with_theme)?,
+        Some(ThemePreset::Nord)
+    );
+
+    assert!(matches!(
+        parse_shared_theme_preset_toml("[theme]\npreset = \"not_a_real_preset\"\n"),
+        Err(HostConfigError::InvalidField {
+            field: "preset",
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_shared_theme_preset_toml("[theme]\npreset = \"nord\"\npreset = \"gruvbox\"\n"),
+        Err(HostConfigError::Parse { .. })
+    ));
+    assert!(matches!(
+        parse_shared_theme_preset_toml("[theme]\npreset = 42\n"),
+        Err(HostConfigError::Parse { .. })
+    ));
+    assert!(matches!(
+        parse_shared_theme_preset_toml("[theme] trailing_garbage\npreset = \"nord\"\n"),
+        Err(HostConfigError::Parse { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn loads_shared_owo_toml_with_non_symlink_bounded_reads_and_mux_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let unique = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root_guard = TempDirGuard(std::env::temp_dir().join(format!(
+        "owo-mux-shared-theme-test-{}-{unique}",
+        std::process::id()
+    )));
+    let root = &root_guard.0;
+    fs::create_dir_all(root)?;
+
+    let owo_path = root.join("owo.toml");
+    let mux_path = root.join("mux.toml");
+
+    assert_eq!(load_shared_theme_preset_from_path(&owo_path)?, None);
+    assert_eq!(load_theme_preset_from_config_dir(root), (None, None));
+    assert!(matches!(
+        load_theme_preset_from_config_dir(Path::new("")),
+        (None, Some(HostConfigError::Io { .. }))
+    ));
+
+    fs::write(&mux_path, "[theme]\npreset = \"slate_light\"\n")?;
+    assert_eq!(
+        load_theme_preset_from_config_dir(root),
+        (Some(ThemePreset::SlateLight), None)
+    );
+
+    fs::write(
+        &owo_path,
+        "schema_version = 1\n[theme]\npreset = \"tokyo_night\"\n",
+    )?;
+    assert_eq!(
+        load_shared_theme_preset_from_path(&owo_path)?,
+        Some(ThemePreset::TokyoNight)
+    );
+    assert_eq!(
+        load_theme_preset_from_config_dir(root),
+        (Some(ThemePreset::TokyoNight), None)
+    );
+
+    let oversized = format!(
+        "[theme]\npreset = \"nord\"\n# {}\n",
+        "x".repeat(MAX_OWO_SHARED_CONFIG_BYTES + 64)
+    );
+    fs::write(&owo_path, oversized)?;
+    assert!(matches!(
+        load_shared_theme_preset_from_path(&owo_path),
+        Err(HostConfigError::Io { .. })
+    ));
+    let (fallback_preset, fallback_err) = load_theme_preset_from_config_dir(root);
+    assert_eq!(fallback_preset, Some(ThemePreset::SlateLight));
+    assert!(matches!(fallback_err, Some(HostConfigError::Io { .. })));
+
+    assert!(matches!(
+        load_shared_theme_preset_from_path(root),
+        Err(HostConfigError::Io { .. })
+    ));
+
+    #[cfg(unix)]
+    {
+        let target = root.join("real.toml");
+        fs::write(&target, "[theme]\npreset = \"midnight\"\n")?;
+        let link_path = root.join("link-owo.toml");
+        symlink(&target, &link_path)?;
+        assert!(matches!(
+            load_shared_theme_preset_from_path(&link_path),
+            Err(HostConfigError::Io { .. })
+        ));
+
+        let linked_dir = root.join("linked-config-dir");
+        symlink(root, &linked_dir)?;
+        assert!(matches!(
+            load_theme_preset_from_config_dir(&linked_dir),
+            (None, Some(HostConfigError::Io { .. }))
+        ));
+    }
+
+    Ok(())
 }

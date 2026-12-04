@@ -10,8 +10,10 @@ use owo_mux_core::{
     MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX, SETTINGS_SCHEMA_VERSION,
     SettingsPersistenceError, TERMINAL_FONT_SIZE_STEP_PX, ThemeColors, ThemePreset,
     clamp_terminal_font_size_px, default_config_path, default_settings_path, load_app_settings,
-    load_app_settings_or_default, parse_app_settings, save_app_settings_atomic,
-    serialize_app_settings, step_terminal_font_size_px, terminal_line_height_for_font_size,
+    load_app_settings_or_default, load_app_settings_or_default_with_config_dir,
+    load_embedded_shared_themes, parse_app_settings, parse_shared_themes_json,
+    save_app_settings_atomic, serialize_app_settings, step_terminal_font_size_px,
+    terminal_line_height_for_font_size,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -812,5 +814,247 @@ fn settings_easter_egg_packs_unlocked_defaults_false_and_round_trips() -> TestRe
         parse_app_settings(r#"{"version": 1, "easter_egg_packs_unlocked": "yes"}"#),
         Err(SettingsPersistenceError::Parse(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn embedded_shared_themes_json_parses_all_nine_presets_with_exact_surface_brass_and_state_colors()
+-> TestResult {
+    let palettes = load_embedded_shared_themes()?;
+    assert_eq!(palettes.len(), ThemePreset::ALL.len());
+
+    struct ExpectedPresetSnapshot {
+        preset: ThemePreset,
+        spec_id: &'static str,
+        bg_window: u32,
+        bg_panel: u32,
+        accent_primary: u32,
+        status_running: u32,
+        status_attention: u32,
+        status_error: u32,
+    }
+
+    let expected_snapshots = [
+        ExpectedPresetSnapshot {
+            preset: ThemePreset::OwoBrass,
+            spec_id: "owo_brass",
+            bg_window: 0x101113,
+            bg_panel: 0x17191D,
+            accent_primary: 0xC8A86B,
+            status_running: 0x56D364,
+            status_attention: 0xE3B341,
+            status_error: 0xFF6A5C,
+        },
+        ExpectedPresetSnapshot {
+            preset: ThemePreset::Midnight,
+            spec_id: "midnight",
+            bg_window: 0x0B0E14,
+            bg_panel: 0x11151F,
+            accent_primary: 0x3B82F6,
+            status_running: 0x34D399,
+            status_attention: 0xFBBF24,
+            status_error: 0xF87171,
+        },
+        ExpectedPresetSnapshot {
+            preset: ThemePreset::Nord,
+            spec_id: "nord",
+            bg_window: 0x242933,
+            bg_panel: 0x2E3440,
+            accent_primary: 0x5E81AC,
+            status_running: 0xA3BE8C,
+            status_attention: 0xEBCB8B,
+            status_error: 0xBF616A,
+        },
+        ExpectedPresetSnapshot {
+            preset: ThemePreset::Gruvbox,
+            spec_id: "gruvbox",
+            bg_window: 0x1D2021,
+            bg_panel: 0x282828,
+            accent_primary: 0xAF3A03,
+            status_running: 0xB8BB26,
+            status_attention: 0xFABD2F,
+            status_error: 0xFB4934,
+        },
+        ExpectedPresetSnapshot {
+            preset: ThemePreset::Catppuccin,
+            spec_id: "catppuccin",
+            bg_window: 0x11111B,
+            bg_panel: 0x181825,
+            accent_primary: 0x3B5998,
+            status_running: 0xA6E3A1,
+            status_attention: 0xF9E2AF,
+            status_error: 0xF38BA8,
+        },
+        ExpectedPresetSnapshot {
+            preset: ThemePreset::TokyoNight,
+            spec_id: "tokyo_night",
+            bg_window: 0x16161E,
+            bg_panel: 0x1A1B26,
+            accent_primary: 0x3D59A1,
+            status_running: 0x9ECE6A,
+            status_attention: 0xE0AF68,
+            status_error: 0xF7768E,
+        },
+        ExpectedPresetSnapshot {
+            preset: ThemePreset::MonochromeDark,
+            spec_id: "monochrome_dark",
+            bg_window: 0x0A0A0A,
+            bg_panel: 0x121212,
+            accent_primary: 0x404040,
+            status_running: 0xD4D4D4,
+            status_attention: 0xFBBF24,
+            status_error: 0xEF4444,
+        },
+        ExpectedPresetSnapshot {
+            preset: ThemePreset::SlateLight,
+            spec_id: "slate_light",
+            bg_window: 0xF8FAFC,
+            bg_panel: 0xF1F5F9,
+            accent_primary: 0x93C5FD,
+            status_running: 0x059669,
+            status_attention: 0xD97706,
+            status_error: 0xDC2626,
+        },
+        ExpectedPresetSnapshot {
+            preset: ThemePreset::MonochromeLight,
+            spec_id: "monochrome_light",
+            bg_window: 0xFAFAFA,
+            bg_panel: 0xF2F2F2,
+            accent_primary: 0xD4D4D4,
+            status_running: 0x262626,
+            status_attention: 0xD97706,
+            status_error: 0xDC2626,
+        },
+    ];
+
+    for (idx, expected) in expected_snapshots.into_iter().enumerate() {
+        assert_eq!(ThemePreset::ALL[idx], expected.preset);
+        assert_eq!(expected.preset.spec_id(), expected.spec_id);
+        let from_catalog = palettes[idx];
+        let from_preset = ThemeColors::from_preset(expected.preset);
+        assert_eq!(from_preset, from_catalog);
+        assert_eq!(from_preset.bg_window, expected.bg_window);
+        assert_eq!(from_preset.bg_panel, expected.bg_panel);
+        assert_eq!(from_preset.accent_primary, expected.accent_primary);
+        assert_eq!(from_preset.status_running, expected.status_running);
+        assert_eq!(from_preset.status_attention, expected.status_attention);
+        assert_eq!(from_preset.status_error, expected.status_error);
+    }
+
+    assert_eq!(
+        ThemePreset::parse("gruvbox-dark").ok(),
+        Some(ThemePreset::Gruvbox)
+    );
+    assert_eq!(
+        ThemePreset::parse("gruvbox_dark").ok(),
+        Some(ThemePreset::Gruvbox)
+    );
+
+    assert!(parse_shared_themes_json("{not valid json").is_err());
+    assert!(parse_shared_themes_json(r#"{"presets": []}"#).is_err());
+    let bad_hex_err = parse_shared_themes_json(
+        r#"{"presets": [{"id": "owo_brass", "colors": {"bg_window": "bad"}}]}"#,
+    )
+    .err()
+    .map(|err| err.to_string())
+    .unwrap_or_default();
+    assert!(
+        bad_hex_err.contains("bg_window"),
+        "expected invalid hex error mentioning bg_window, got: {bad_hex_err}"
+    );
+    let missing_hash_err = parse_shared_themes_json(
+        r#"{"presets": [{"id": "owo_brass", "colors": {"bg_window": "101113"}}]}"#,
+    )
+    .err()
+    .map(|err| err.to_string())
+    .unwrap_or_default();
+    assert!(
+        missing_hash_err.contains("bg_window"),
+        "expected missing-# hex error mentioning bg_window, got: {missing_hash_err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_loader_applies_owo_toml_theme_precedence_and_degrades_safely() -> TestResult {
+    let dir = TempDir::new("shared-theme")?;
+    let home = dir.path();
+    let settings_path = default_settings_path(home);
+    let config_dir = home.join(".config").join("owo");
+    fs::create_dir_all(&config_dir)?;
+
+    let owo_toml = config_dir.join("owo.toml");
+    let mux_toml = config_dir.join("mux.toml");
+
+    let (missing_all, err) =
+        load_app_settings_or_default_with_config_dir(&settings_path, Some(&config_dir));
+    assert_eq!(err, None);
+    assert_eq!(missing_all.theme_preset, ThemePreset::OwoBrass);
+
+    let saved_settings = AppSettings {
+        theme_preset: ThemePreset::Catppuccin,
+        ..AppSettings::default()
+    };
+    save_app_settings_atomic(&settings_path, &saved_settings)?;
+    let (from_settings_json, err) =
+        load_app_settings_or_default_with_config_dir(&settings_path, Some(&config_dir));
+    assert_eq!(err, None);
+    assert_eq!(from_settings_json.theme_preset, ThemePreset::Catppuccin);
+
+    fs::write(&mux_toml, "[theme]\npreset = \"gruvbox\"\n")?;
+    let (from_mux_toml, err) =
+        load_app_settings_or_default_with_config_dir(&settings_path, Some(&config_dir));
+    assert_eq!(err, None);
+    assert_eq!(from_mux_toml.theme_preset, ThemePreset::Gruvbox);
+
+    fs::write(
+        &owo_toml,
+        "schema_version = 1\n\n[theme]\npreset = \"nord\"\nfollow_system = false\n",
+    )?;
+    let (from_owo_toml, err) =
+        load_app_settings_or_default_with_config_dir(&settings_path, Some(&config_dir));
+    assert_eq!(err, None);
+    assert_eq!(from_owo_toml.theme_preset, ThemePreset::Nord);
+
+    let (via_home_inference, err) = load_app_settings_or_default(&settings_path);
+    assert_eq!(err, None);
+    assert_eq!(via_home_inference.theme_preset, ThemePreset::Nord);
+
+    fs::write(&owo_toml, "[theme]\npreset = \"unknown_theme\"\n")?;
+    let (invalid_owo_falls_back_to_mux, err) =
+        load_app_settings_or_default_with_config_dir(&settings_path, Some(&config_dir));
+    assert_eq!(err, None);
+    assert_eq!(
+        invalid_owo_falls_back_to_mux.theme_preset,
+        ThemePreset::Gruvbox
+    );
+
+    fs::remove_file(&mux_toml)?;
+    let (invalid_owo_falls_back_to_settings, err) =
+        load_app_settings_or_default_with_config_dir(&settings_path, Some(&config_dir));
+    assert_eq!(err, None);
+    assert_eq!(
+        invalid_owo_falls_back_to_settings.theme_preset,
+        ThemePreset::Catppuccin
+    );
+
+    fs::remove_file(&settings_path)?;
+    let (invalid_preset_fallback, err) =
+        load_app_settings_or_default_with_config_dir(&settings_path, Some(&config_dir));
+    assert_eq!(err, None);
+    assert_eq!(invalid_preset_fallback.theme_preset, ThemePreset::OwoBrass);
+
+    fs::write(&owo_toml, "[theme]\npreset = not_quoted\n")?;
+    let (malformed_fallback, err) =
+        load_app_settings_or_default_with_config_dir(&settings_path, Some(&config_dir));
+    assert_eq!(err, None);
+    assert_eq!(malformed_fallback.theme_preset, ThemePreset::OwoBrass);
+
+    fs::remove_file(&owo_toml)?;
+    let (missing_owo_fallback, err) =
+        load_app_settings_or_default_with_config_dir(&settings_path, Some(&config_dir));
+    assert_eq!(err, None);
+    assert_eq!(missing_owo_fallback.theme_preset, ThemePreset::OwoBrass);
+
     Ok(())
 }

@@ -2,8 +2,8 @@ use std::collections::HashSet;
 #[cfg(target_os = "macos")]
 use std::ffi::{c_char, c_int};
 use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::domain::{Host, HostId};
 use crate::error::CoreError;
 use crate::session_persistence::write_text_file_atomic;
+use crate::theme::ThemePreset;
 use crate::tmux_control::{DEFAULT_PAUSE_AFTER_SECS, quote_tmux_arg};
 
 /// Default local Host identifier when `[local]` is omitted from `mux.toml`.
@@ -37,6 +38,10 @@ pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
 pub const MAX_CONTROL_PATH_BYTES: usize = 86;
 /// Canonical OwO configuration directory name under `$XDG_CONFIG_HOME` or `$HOME/.config`.
 const OWO_CONFIG_DIR_NAME: &str = "owo";
+/// Canonical shared OwO hub configuration filename inside the OwO config directory.
+const OWO_SHARED_CONFIG_FILE_NAME: &str = "owo.toml";
+/// Maximum byte length accepted when reading `~/.config/owo/owo.toml` or `mux.toml` theme settings (`64 KiB`).
+pub const MAX_OWO_SHARED_CONFIG_BYTES: usize = 65_536;
 /// Canonical OwO Mux configuration filename inside the OwO config directory.
 const MUX_CONFIG_FILE_NAME: &str = "mux.toml";
 /// Legacy 1-release fallback config path under `$XDG_CONFIG_HOME` or `$HOME/.config`.
@@ -60,6 +65,9 @@ const MACOS_O_DIRECTORY: i32 = 0x0010_0000;
 /// macOS `<sys/fcntl.h>` `O_NOFOLLOW` flag refusing to follow symlinks atomically on `open(2)`.
 #[cfg(target_os = "macos")]
 const MACOS_O_NOFOLLOW: i32 = 0x0000_0100;
+/// macOS `<sys/fcntl.h>` `O_NONBLOCK` flag preventing FIFOs or device nodes from blocking `open(2)`.
+#[cfg(target_os = "macos")]
+const MACOS_O_NONBLOCK: i32 = 0x0000_0004;
 /// Candidate hex hash widths tried in order so `<dir>/s-<hash>.sock` always fits `MAX_CONTROL_PATH_BYTES`.
 const SSH_CONTROL_HASH_HEX_LENGTHS: [usize; 3] = [16, 12, 8];
 /// macOS `<unistd.h>` `_CS_DARWIN_USER_TEMP_DIR` selector passed to `confstr(3)`.
@@ -409,6 +417,369 @@ pub fn mux_config_path_for_home(home_dir: &Path) -> PathBuf {
         .join(".config")
         .join(OWO_CONFIG_DIR_NAME)
         .join(MUX_CONFIG_FILE_NAME)
+}
+
+/// Resolves the shared `owo.toml` path using `$OWO_CONFIG_DIR` -> `$XDG_CONFIG_HOME/owo` -> `$HOME/.config/owo/owo.toml`.
+pub fn resolve_owo_shared_config_path_from_env(
+    owo_config_dir: Option<&str>,
+    xdg_config_home: Option<&str>,
+    home_dir: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_owo_config_dir_from_env(owo_config_dir, xdg_config_home, home_dir)
+        .map(|dir| dir.join(OWO_SHARED_CONFIG_FILE_NAME))
+}
+
+/// Resolves the shared `owo.toml` path from the current process environment.
+pub fn default_owo_shared_config_path() -> Option<PathBuf> {
+    default_owo_config_dir().map(|dir| dir.join(OWO_SHARED_CONFIG_FILE_NAME))
+}
+
+/// Validates that `path` is non-empty, free of ASCII control bytes (even in non-UTF-8 paths), and free of `..` traversal components.
+fn validate_config_path_safety(path: &Path) -> Result<(), HostConfigError> {
+    if path.as_os_str().is_empty()
+        || path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(u8::is_ascii_control)
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(HostConfigError::Io {
+            path: path.display().to_string(),
+            message: "config path must be non-empty without '..' or control characters".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Opens `path` as a non-symlink regular file (`O_NOFOLLOW | O_NONBLOCK` on macOS, `(dev, ino)`-checked on Unix) and reads at most `max_bytes` UTF-8 bytes.
+fn read_regular_config_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<String>, HostConfigError> {
+    validate_config_path_safety(path)?;
+    let path_display = path.display().to_string();
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(HostConfigError::Io {
+                path: path_display,
+                message: format!("stat failed: {err}"),
+            });
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(HostConfigError::Io {
+            path: path_display,
+            message: "config file must be a regular file, not a symlink or directory".into(),
+        });
+    }
+
+    let mut open_options = OpenOptions::new();
+    open_options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        open_options.custom_flags(MACOS_O_NOFOLLOW | MACOS_O_NONBLOCK);
+    }
+    let file = match open_options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(HostConfigError::Io {
+                path: path_display,
+                message: format!("open failed: {err}"),
+            });
+        }
+    };
+    let opened_meta = file.metadata().map_err(|err| HostConfigError::Io {
+        path: path_display.clone(),
+        message: format!("fstat failed: {err}"),
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(HostConfigError::Io {
+            path: path_display,
+            message: "config file must be a regular file".into(),
+        });
+    }
+    #[cfg(unix)]
+    if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
+        return Err(HostConfigError::Io {
+            path: path_display,
+            message: "config file changed identity during open".into(),
+        });
+    }
+    if opened_meta.len() > max_bytes as u64 {
+        return Err(HostConfigError::Io {
+            path: path_display,
+            message: format!("config file exceeds maximum {max_bytes} bytes"),
+        });
+    }
+
+    let read_limit = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(opened_meta.len())
+            .unwrap_or(max_bytes)
+            .min(max_bytes),
+    );
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| HostConfigError::Io {
+            path: path_display.clone(),
+            message: format!("read failed: {err}"),
+        })?;
+    if bytes.len() > max_bytes {
+        return Err(HostConfigError::Io {
+            path: path_display,
+            message: format!("config file exceeds maximum {max_bytes} bytes"),
+        });
+    }
+    let content = String::from_utf8(bytes).map_err(|err| HostConfigError::Io {
+        path: path_display,
+        message: format!("invalid UTF-8: {err}"),
+    })?;
+    Ok(Some(content))
+}
+
+/// Active multi-line TOML string delimiter state tracked so embedded lines never spoof `[theme]` headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultilineQuote {
+    None,
+    Double,
+    Single,
+}
+
+/// Advances multi-line `"""` / `'''` quote state across `line`, returning whether the line ends inside a multi-line string.
+fn advance_multiline_quote_state(line: &str, mut state: MultilineQuote) -> MultilineQuote {
+    let bytes = line.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        match state {
+            MultilineQuote::None => {
+                if bytes[idx] == b'#' {
+                    break;
+                }
+                if bytes[idx..].starts_with(b"\"\"\"") {
+                    state = MultilineQuote::Double;
+                    idx += 3;
+                    continue;
+                }
+                if bytes[idx..].starts_with(b"'''") {
+                    state = MultilineQuote::Single;
+                    idx += 3;
+                    continue;
+                }
+                if bytes[idx] == b'"' {
+                    idx += 1;
+                    while idx < bytes.len() {
+                        if bytes[idx] == b'\\' {
+                            idx += 2;
+                            continue;
+                        }
+                        if bytes[idx] == b'"' {
+                            idx += 1;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    continue;
+                }
+                if bytes[idx] == b'\'' {
+                    idx += 1;
+                    while idx < bytes.len() {
+                        if bytes[idx] == b'\'' {
+                            idx += 1;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    continue;
+                }
+                idx += 1;
+            }
+            MultilineQuote::Double => {
+                if bytes[idx] == b'\\' {
+                    idx += 2;
+                    continue;
+                }
+                if bytes[idx..].starts_with(b"\"\"\"") {
+                    state = MultilineQuote::None;
+                    idx += 3;
+                    continue;
+                }
+                idx += 1;
+            }
+            MultilineQuote::Single => {
+                if bytes[idx..].starts_with(b"'''") {
+                    state = MultilineQuote::None;
+                    idx += 3;
+                    continue;
+                }
+                idx += 1;
+            }
+        }
+    }
+    state
+}
+
+/// Returns `true` when `header` names the `[theme]` TOML table (unquoted or quoted).
+fn is_theme_table_header(header: &str) -> bool {
+    matches!(header, "theme" | "\"theme\"" | "'theme'")
+}
+
+/// Returns `true` when `key` names the `preset` key inside `[theme]` (unquoted or quoted).
+fn is_theme_preset_key(key: &str) -> bool {
+    matches!(key, "preset" | "\"preset\"" | "'preset'")
+}
+
+/// Returns `true` when `key` names a root-level dotted `theme.preset` key.
+fn is_root_theme_preset_key(key: &str) -> bool {
+    let Some((table, field)) = key.split_once('.') else {
+        return false;
+    };
+    is_theme_table_header(table.trim()) && is_theme_preset_key(field.trim())
+}
+
+/// Extracts and validates `[theme].preset` (or root-level `theme.preset`) from `owo.toml` or `mux.toml`.
+///
+/// Ignores all sibling tables and other `[theme]` keys for forward compatibility.
+pub fn parse_shared_theme_preset_toml(
+    source: &str,
+) -> Result<Option<ThemePreset>, HostConfigError> {
+    let mut in_root = true;
+    let mut in_theme = false;
+    let mut multiline = MultilineQuote::None;
+    let mut resolved: Option<ThemePreset> = None;
+
+    for (index, raw_line) in source.lines().enumerate() {
+        let line_num = index + 1;
+        if multiline != MultilineQuote::None {
+            multiline = advance_multiline_quote_state(raw_line, multiline);
+            continue;
+        }
+        let next_multiline = advance_multiline_quote_state(raw_line, MultilineQuote::None);
+        let stripped = strip_toml_comment(raw_line).trim();
+        if stripped.is_empty() {
+            multiline = next_multiline;
+            continue;
+        }
+        if stripped.starts_with("[[") && stripped.ends_with("]]") {
+            in_root = false;
+            in_theme = false;
+            multiline = next_multiline;
+            continue;
+        }
+        if let Some(inner) = stripped
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+        {
+            in_root = false;
+            in_theme = is_theme_table_header(inner.trim());
+            multiline = next_multiline;
+            continue;
+        }
+
+        let is_target_line = if in_theme {
+            let (key, value) = parse_key_value(stripped, line_num)?;
+            is_theme_preset_key(key).then_some(value)
+        } else if in_root {
+            let (key, value) = parse_key_value(stripped, line_num)?;
+            is_root_theme_preset_key(key).then_some(value)
+        } else {
+            None
+        };
+
+        if let Some(raw_value) = is_target_line {
+            if resolved.is_some() {
+                return Err(HostConfigError::Parse {
+                    line: line_num,
+                    message: "duplicate `[theme].preset` key".into(),
+                });
+            }
+            let raw_preset = parse_toml_string(raw_value, line_num)?;
+            let preset =
+                ThemePreset::parse(&raw_preset).map_err(|err| HostConfigError::InvalidField {
+                    host_id: "theme".into(),
+                    field: "preset",
+                    reason: err.to_string(),
+                })?;
+            resolved = Some(preset);
+        }
+        multiline = next_multiline;
+    }
+
+    Ok(resolved)
+}
+
+/// Reads and parses `[theme].preset` from `path` with non-symlink `O_NOFOLLOW` and `MAX_OWO_SHARED_CONFIG_BYTES` bounds.
+pub fn load_shared_theme_preset_from_path(
+    path: &Path,
+) -> Result<Option<ThemePreset>, HostConfigError> {
+    let Some(content) = read_regular_config_file_bounded(path, MAX_OWO_SHARED_CONFIG_BYTES)? else {
+        return Ok(None);
+    };
+    parse_shared_theme_preset_toml(&content)
+}
+
+/// Resolves `[theme].preset` from `config_dir/owo.toml` with graceful fallback to `config_dir/mux.toml`.
+///
+/// Rejects empty, relative, traversal, or symlinked `config_dir` paths (`security.md` §5), and returns
+/// `(resolved_preset, first_error)` without panicking so callers can log any malformed config while
+/// falling back cleanly to `mux.toml`, `settings.json`, or `ThemePreset::OwoBrass`.
+pub fn load_theme_preset_from_config_dir(
+    config_dir: &Path,
+) -> (Option<ThemePreset>, Option<HostConfigError>) {
+    if !config_dir.is_absolute() {
+        return (
+            None,
+            Some(HostConfigError::Io {
+                path: config_dir.display().to_string(),
+                message: "config directory must be an absolute path".into(),
+            }),
+        );
+    }
+    if let Err(err) = validate_config_path_safety(config_dir) {
+        return (None, Some(err));
+    }
+    match fs::symlink_metadata(config_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return (
+                None,
+                Some(HostConfigError::Io {
+                    path: config_dir.display().to_string(),
+                    message: "config directory must be a real directory, not a symlink".into(),
+                }),
+            );
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return (None, None),
+        Err(err) => {
+            return (
+                None,
+                Some(HostConfigError::Io {
+                    path: config_dir.display().to_string(),
+                    message: format!("stat config directory failed: {err}"),
+                }),
+            );
+        }
+    }
+
+    let owo_path = config_dir.join(OWO_SHARED_CONFIG_FILE_NAME);
+    let owo_err = match load_shared_theme_preset_from_path(&owo_path) {
+        Ok(Some(preset)) => return (Some(preset), None),
+        Ok(None) => None,
+        Err(err) => Some(err),
+    };
+
+    let mux_path = config_dir.join(MUX_CONFIG_FILE_NAME);
+    match load_shared_theme_preset_from_path(&mux_path) {
+        Ok(Some(preset)) => (Some(preset), owo_err),
+        Ok(None) => (None, owo_err),
+        Err(mux_err) => (None, owo_err.or(Some(mux_err))),
+    }
 }
 
 /// Logs `LEGACY_CONFIG_DEPRECATION_WARNING` to stderr at most once per process (`RULE-027`).
