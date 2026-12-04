@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::agent_detect::{DetectedAgentKind, SessionAgentDetector};
 use crate::artifact_discovery::{
@@ -76,6 +77,10 @@ pub struct PumpOutcome {
     pub chrome_dirty: bool,
     /// `true` when any non-active background Session received output bytes during this pump.
     pub background_output: bool,
+    /// Total PTY output bytes processed during this pump (populated strictly when `debug_mode == true`).
+    pub pty_bytes_processed: usize,
+    /// Duration in microseconds of the most recent VT `feed_bytes` call during this pump (populated strictly when `debug_mode == true`).
+    pub last_vt_parse_us: u32,
 }
 
 impl PumpOutcome {
@@ -1333,7 +1338,14 @@ where
                 record_modified_session(modified_sessions, session_id);
             }
             match self.apply_session_output(session_id, &bytes, now_ms) {
-                Ok(chrome_changed) => outcome.chrome_dirty |= chrome_changed,
+                Ok((chrome_changed, vt_parse_us)) => {
+                    outcome.chrome_dirty |= chrome_changed;
+                    if self.controller.debug_mode() && !bytes.is_empty() {
+                        outcome.pty_bytes_processed =
+                            outcome.pty_bytes_processed.saturating_add(bytes.len());
+                        outcome.last_vt_parse_us = vt_parse_us;
+                    }
+                }
                 Err(err) if first_error.is_none() => *first_error = Some(err),
                 Err(_) => {}
             }
@@ -2610,18 +2622,23 @@ where
 
     /// Feeds PTY output bytes into `session_id`'s terminal engine and drains resulting OSC/BEL/reply events into controller and detector state.
     ///
-    /// Returns `Ok(true)` when sidebar/chrome metadata (status, attention, CWD, or telemetry) changed.
+    /// Returns `Ok((chrome_changed, vt_parse_us))`, where `vt_parse_us` is measured strictly when `debug_mode == true` (zero timer overhead when off).
     fn apply_session_output(
         &mut self,
         session_id: SessionId,
         bytes: &[u8],
         now_ms: u64,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<(bool, u32), CoreError> {
+        let debug_mode = self.controller.debug_mode();
         let Some(terminal) = self.terminals.get_mut(&session_id) else {
             // In-flight bytes for a Session that was already closed can safely be dropped.
-            return Ok(false);
+            return Ok((false, 0));
         };
+        let vt_start = debug_mode.then(Instant::now);
         terminal.feed_bytes(bytes)?;
+        let vt_parse_us = vt_start.map_or(0, |start| {
+            u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX)
+        });
         let terminal_events = terminal.drain_events();
         let is_exited = self
             .detectors
@@ -2773,7 +2790,7 @@ where
 
         match first_error {
             Some(err) => Err(err),
-            None => Ok(chrome_changed),
+            None => Ok((chrome_changed, vt_parse_us)),
         }
     }
 }

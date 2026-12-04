@@ -21,6 +21,7 @@ use crate::buddies::{
     parse_species_name,
 };
 use crate::controller::CockpitController;
+use crate::debug_perf::{DEBUG_MODE_REQUIRED_ERROR, run_debug_benchmark_suite};
 #[cfg(any(test, feature = "sim"))]
 use crate::domain::{ArtifactTarget, Host};
 use crate::domain::{
@@ -379,7 +380,9 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "delete_ambient"
         | "create_buddy_sprite"
         | "list_buddy_sprites"
-        | "delete_buddy_sprite" => Some(CapabilityTier::Customize),
+        | "delete_buddy_sprite"
+        | "toggle_debug_hud"
+        | "run_debug_benchmark" => Some(CapabilityTier::Customize),
         "create_session"
         | "close_session"
         | "dispatch_ticket"
@@ -1522,6 +1525,11 @@ pub enum UiNavigationTarget {
         /// Target Ticket ID carrying a `runbook:*` label when `open` is `true`.
         ticket_id: Option<TicketId>,
     },
+    /// Open or close the Minecraft F3-style live performance HUD overlay (requires `debug_mode == true`).
+    DebugHud {
+        /// `true` to open the Debug HUD overlay, `false` to close it.
+        open: bool,
+    },
     /// Switch the Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
     SidebarMode(SidebarMode),
     /// Open the unified right drawer on `Tickets` or `Artifact` (`artifacts`).
@@ -1541,6 +1549,7 @@ impl UiNavigationTarget {
             Self::SystemMonitor { .. } => "system_monitor",
             Self::SessionTracker { .. } => "session_tracker",
             Self::RunbookPopover { .. } => "runbook_popover",
+            Self::DebugHud { .. } => "debug_hud",
             Self::SidebarMode(_) => "sidebar_mode",
             Self::RightTab(_) => "right_tab",
         }
@@ -1557,7 +1566,8 @@ impl UiNavigationTarget {
             | Self::AmbientPicker { open }
             | Self::SystemMonitor { open }
             | Self::SessionTracker { open }
-            | Self::RunbookPopover { open, .. } => {
+            | Self::RunbookPopover { open, .. }
+            | Self::DebugHud { open } => {
                 if *open {
                     "open"
                 } else {
@@ -1691,6 +1701,13 @@ pub enum ControlCommand {
         /// Validated UI navigation target and action.
         target: UiNavigationTarget,
     },
+    /// Toggles or explicitly sets the Minecraft F3-style Debug HUD overlay (requires `debug_mode == true`).
+    ToggleDebugHud {
+        /// Optional explicit visibility (`None` toggles, `Some(true)` opens, `Some(false)` closes).
+        open: Option<bool>,
+    },
+    /// Runs the repeatable 4-workload in-app performance benchmark suite and returns structured JSON metrics (requires `debug_mode == true`).
+    RunDebugBenchmark,
     /// Captures a PNG screenshot of the main cockpit or Settings macOS window client-side via `screencapture -l <window_id>`.
     CaptureScreenshot {
         /// Target macOS window (`Main` or `Settings`).
@@ -2010,7 +2027,9 @@ impl ControlCommand {
             | Self::DeleteAmbient { .. }
             | Self::CreateBuddySprite { .. }
             | Self::ListBuddySprites
-            | Self::DeleteBuddySprite { .. } => CapabilityTier::Customize,
+            | Self::DeleteBuddySprite { .. }
+            | Self::ToggleDebugHud { .. }
+            | Self::RunDebugBenchmark => CapabilityTier::Customize,
             Self::CreateSession { .. }
             | Self::CloseSession { .. }
             | Self::DispatchTicket { .. }
@@ -2037,6 +2056,8 @@ impl ControlCommand {
             Self::SendToast { .. } => "send_toast",
             Self::DismissToasts { .. } => "dismiss_toasts",
             Self::NavigateUi { .. } => "navigate_ui",
+            Self::ToggleDebugHud { .. } => "toggle_debug_hud",
+            Self::RunDebugBenchmark => "run_debug_benchmark",
             Self::CaptureScreenshot { .. } => "capture_screenshot",
             Self::ListPanels => "list_panels",
             Self::TogglePanel { .. } => "toggle_panel",
@@ -2700,6 +2721,17 @@ impl ControlCommand {
                         };
                         UiNavigationTarget::RunbookPopover { open, ticket_id }
                     }
+                    "debug_hud" => {
+                        if has_ticket_id || has_query || has_session_id || has_tab {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`debug_hud` does not accept `ticket_id`, `query`, `session_id`, or `tab`".into(),
+                            });
+                        }
+                        UiNavigationTarget::DebugHud {
+                            open: parse_open_close(&normalized_action)?,
+                        }
+                    }
                     "sidebar_mode" => {
                         if has_ticket_id || has_query || has_session_id || has_tab {
                             return Err(ControlError::InvalidParams {
@@ -2728,12 +2760,21 @@ impl ControlCommand {
                         return Err(ControlError::InvalidParams {
                             tool: name.into(),
                             message: format!(
-                                "unknown UI navigation target `{raw_target}` (expected settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, session_tracker, runbook_popover, sidebar_mode, or right_tab)"
+                                "unknown UI navigation target `{raw_target}` (expected settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, session_tracker, runbook_popover, debug_hud, sidebar_mode, or right_tab)"
                             ),
                         });
                     }
                 };
                 Ok(Self::NavigateUi { target })
+            }
+            "toggle_debug_hud" => {
+                reject_unknown_keys(name, args, &["open"])?;
+                let open = optional_bool(name, args, "open")?;
+                Ok(Self::ToggleDebugHud { open })
+            }
+            "run_debug_benchmark" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::RunDebugBenchmark)
             }
             "capture_screenshot" => {
                 reject_unknown_keys(name, args, &["window", "open", "output"])?;
@@ -3382,7 +3423,13 @@ impl ControlCommand {
             | Self::CancelTicketLauncher
             | Self::ListPalettes
             | Self::ListAmbients
-            | Self::ListBuddySprites => {}
+            | Self::ListBuddySprites
+            | Self::RunDebugBenchmark => {}
+            Self::ToggleDebugHud { open } => {
+                if let Some(flag) = open {
+                    map.insert("open".into(), JsonValue::Bool(*flag));
+                }
+            }
             Self::UpdateSettings {
                 theme_preset,
                 custom_palette_id,
@@ -5047,6 +5094,8 @@ pub struct UiStateSnapshot {
     pub session_tracker_open: bool,
     /// Canonical Ticket ID displayed inside the open runbook step-progress popover, if any.
     pub runbook_popover_ticket_id: Option<TicketId>,
+    /// Whether the Minecraft F3-style live Debug HUD overlay is currently open.
+    pub debug_hud_open: bool,
     /// Current live 2-state Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
     pub sidebar_mode: SidebarMode,
     /// Currently visible right-drawer tab (`Tickets` or `Artifact`), or `None` when collapsed.
@@ -5263,6 +5312,7 @@ pub fn serialize_ui_state_payload(ui: &UiStateSnapshot) -> JsonValue {
         "runbook_popover_ticket_id".into(),
         optional_str_to_json(ui.runbook_popover_ticket_id.as_ref().map(TicketId::as_str)),
     );
+    out.insert("debug_hud_open".into(), JsonValue::Bool(ui.debug_hud_open));
     out.insert(
         "sidebar_mode".into(),
         JsonValue::String(ui.sidebar_mode.as_str().into()),
@@ -5309,6 +5359,21 @@ pub fn serialize_navigate_ui_payload(
     let mut out = BTreeMap::new();
     out.insert("target".into(), JsonValue::String(target.into()));
     out.insert("action".into(), JsonValue::String(action.into()));
+    out.insert("ui".into(), serialize_ui_state_payload(ui));
+    out.insert("windows".into(), serialize_windows_state_payload(windows));
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `toggle_debug_hud` MCP and CLI responses (`RULE-027`).
+pub fn serialize_debug_hud_toggle_payload(
+    debug_mode: bool,
+    debug_hud_open: bool,
+    ui: &UiStateSnapshot,
+    windows: &WindowsStateSnapshot,
+) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("debug_mode".into(), JsonValue::Bool(debug_mode));
+    out.insert("debug_hud_open".into(), JsonValue::Bool(debug_hud_open));
     out.insert("ui".into(), serialize_ui_state_payload(ui));
     out.insert("windows".into(), serialize_windows_state_payload(windows));
     JsonValue::Object(out)
@@ -5798,6 +5863,10 @@ pub fn serialize_cockpit_state(snapshot: &CockpitStateSnapshot<'_>) -> JsonValue
     out.insert(
         "settings".into(),
         serialize_settings_state_payload(snapshot.settings),
+    );
+    out.insert(
+        "debug_hud_open".into(),
+        JsonValue::Bool(snapshot.ui.debug_hud_open),
     );
     out.insert("ui".into(), serialize_ui_state_payload(snapshot.ui));
     out.insert(
@@ -6741,6 +6810,8 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
             | "send_toast"
             | "dismiss_toasts"
             | "navigate_ui"
+            | "toggle_debug_hud"
+            | "run_debug_benchmark"
             | "activate"
             | "quit"
             | "list_sessions"
@@ -7976,13 +8047,13 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "navigate_ui",
-            "Open, close, or switch OwO Mux UI surfaces (settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, session_tracker, runbook_popover, sidebar_mode, right_tab) and return live UI + window_id metadata.",
+            "Open, close, or switch OwO Mux UI surfaces (settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, session_tracker, runbook_popover, debug_hud, sidebar_mode, right_tab) and return live UI + window_id metadata.",
             json_object_schema(
                 &[
                     (
                         "target",
                         SchemaType::Scalar("string"),
-                        "UI target: settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, session_tracker, runbook_popover, sidebar_mode, or right_tab",
+                        "UI target: settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, session_tracker, runbook_popover, debug_hud, sidebar_mode, or right_tab",
                     ),
                     (
                         "action",
@@ -8012,6 +8083,23 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                 ],
                 &["target", "action"],
             ),
+        ),
+        tool_descriptor(
+            "toggle_debug_hud",
+            "Toggle or explicitly open/close the Minecraft F3-style live performance HUD overlay (requires Debug Mode enabled).",
+            json_object_schema(
+                &[(
+                    "open",
+                    SchemaType::Scalar("boolean"),
+                    "Optional explicit visibility (true = open, false = close); omit to toggle",
+                )],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "run_debug_benchmark",
+            "Run the repeatable in-app core performance benchmark suite (VT parse, palette fuzzy rank, ambient render, status bar projection) and return structured JSON timings (requires Debug Mode enabled).",
+            json_object_schema(&[], &[]),
         ),
         tool_descriptor(
             "list_panels",
@@ -9038,6 +9126,8 @@ pub struct SimControlServer {
     session_tracker_open: bool,
     /// Canonical Ticket ID open inside the simulated runbook step-progress popover, if any.
     runbook_popover_ticket_id: Option<TicketId>,
+    /// Whether the simulated Minecraft F3-style Debug HUD overlay is currently open.
+    debug_hud_open: bool,
     /// Simulated macOS `CGWindowID` for the main cockpit window.
     main_window_id: Option<u32>,
     /// Simulated macOS `CGWindowID` for the Settings window while open.
@@ -9134,6 +9224,7 @@ impl SimControlServer {
             system_monitor_open: false,
             session_tracker_open: false,
             runbook_popover_ticket_id: None,
+            debug_hud_open: false,
             main_window_id: Some(1001),
             settings_window_id: None,
             wasm_panels: BTreeMap::new(),
@@ -9299,6 +9390,7 @@ impl SimControlServer {
             system_monitor_open: self.system_monitor_open,
             session_tracker_open: self.session_tracker_open,
             runbook_popover_ticket_id: self.runbook_popover_ticket_id.clone(),
+            debug_hud_open: self.debug_hud_open,
             sidebar_mode: self.sidebar_mode,
             right_tab: self.runtime.controller().active_right_drawer_tab(),
         }
@@ -9760,6 +9852,9 @@ impl ControlServer for SimControlServer {
                 if let Some(enabled) = debug_mode {
                     self.app_settings.debug_mode = enabled;
                     self.runtime.set_debug_mode(enabled);
+                    if !enabled {
+                        self.debug_hud_open = false;
+                    }
                 }
                 if !notifications.is_empty() {
                     notifications.apply_to(&mut self.app_settings.notifications);
@@ -10024,6 +10119,14 @@ impl ControlServer for SimControlServer {
                             self.runbook_popover_ticket_id = None;
                         }
                     }
+                    UiNavigationTarget::DebugHud { open } => {
+                        if !self.app_settings.debug_mode {
+                            return Err(ControlError::ExecutionFailed(
+                                DEBUG_MODE_REQUIRED_ERROR.into(),
+                            ));
+                        }
+                        self.debug_hud_open = open;
+                    }
                     UiNavigationTarget::SidebarMode(mode) => {
                         self.sidebar_mode = mode;
                     }
@@ -10040,6 +10143,30 @@ impl ControlServer for SimControlServer {
                     &ui,
                     &windows,
                 ))
+            }
+            ControlCommand::ToggleDebugHud { open } => {
+                if !self.app_settings.debug_mode {
+                    return Err(ControlError::ExecutionFailed(
+                        DEBUG_MODE_REQUIRED_ERROR.into(),
+                    ));
+                }
+                self.debug_hud_open = open.unwrap_or(!self.debug_hud_open);
+                let ui = self.ui_state_snapshot();
+                let windows = self.windows_state_snapshot();
+                Ok(serialize_debug_hud_toggle_payload(
+                    self.app_settings.debug_mode,
+                    self.debug_hud_open,
+                    &ui,
+                    &windows,
+                ))
+            }
+            ControlCommand::RunDebugBenchmark => {
+                if !self.app_settings.debug_mode {
+                    return Err(ControlError::ExecutionFailed(
+                        DEBUG_MODE_REQUIRED_ERROR.into(),
+                    ));
+                }
+                Ok(run_debug_benchmark_suite().to_json())
             }
             ControlCommand::CaptureScreenshot {
                 window,

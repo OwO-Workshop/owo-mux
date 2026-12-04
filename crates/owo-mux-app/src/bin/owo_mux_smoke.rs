@@ -44,6 +44,7 @@ enum SmokeShotId {
     SettingsTerminalTab,
     SpeakDictationTab,
     CenterStageOwOUi,
+    DebugF3Hud,
 }
 
 /// Verification strategy executed on each captured screenshot.
@@ -168,6 +169,12 @@ const SMOKE_SHOT_PLAN: &[SmokeShotSpec] = &[
         file: "16-center-stage-owo-ui.png",
         verification: SmokeShotVerification::Delta(ShotDeltaKind::CenterStageOwOUi),
     },
+    SmokeShotSpec {
+        id: SmokeShotId::DebugF3Hud,
+        name: "17-debug-f3-hud",
+        file: "17-debug-f3-hud.png",
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::DebugF3Hud),
+    },
 ];
 
 fn main() -> ExitCode {
@@ -220,6 +227,7 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
         AmbientPreset, OwOUiSurface, PanelSlot, RightDrawerTab, SettingsTab, SidebarMode,
         SpeakSnippet, SpeakStatus, SpeakTranscriptMode, SpeakTranscriptSummary,
         TerminalCursorStyle, TerminalPalettePreset, TerminalSettingsUpdate, UiNavigationTarget,
+        run_debug_benchmark_suite,
     };
 
     /// Thin root view wrapping `Result<Entity<CockpitShell>, String>` so startup errors propagate cleanly without panicking (`RULE-025`).
@@ -478,6 +486,28 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                 shell
                     .sim_open_ui_surface(OwOUiSurface::Mux, cx)
                     .map_err(|err| format!("failed to open center-stage owo-ui://mux/: {err}"))?;
+                Ok(())
+            }
+            SmokeShotId::DebugF3Hud => {
+                shell.sim_close_center_view(cx);
+                let sample_frames_us: [u32; 56] = [
+                    4_100, 4_350, 4_800, 5_120, 4_600, 3_950, 4_400, 6_200,
+                    7_400, 8_900, 10_400, 6_800, 5_200, 4_750, 4_300, 4_150,
+                    5_600, 7_100, 9_800, 12_600, 18_400, 11_200, 7_900, 5_400,
+                    4_900, 4_550, 4_200, 4_850, 5_300, 6_100, 8_600, 9_400,
+                    7_200, 5_100, 4_650, 4_300, 4_050, 4_450, 6_900, 13_800,
+                    21_200, 14_500, 9_100, 6_400, 5_000, 4_700, 4_400, 4_250,
+                    4_950, 5_800, 7_600, 8_800, 6_300, 5_150, 4_600, 4_350,
+                ];
+                let bench_report = run_debug_benchmark_suite();
+                shell.sim_seed_debug_hud_fixture(
+                    &sample_frames_us,
+                    49_152,
+                    142,
+                    None,
+                    bench_report,
+                    cx,
+                );
                 Ok(())
             }
         }
@@ -965,8 +995,8 @@ mod tests {
     };
 
     #[test]
-    fn smoke_shot_plan_covers_all_sixteen_unique_ui_states_in_order() {
-        assert_eq!(SMOKE_SHOT_PLAN.len(), 16);
+    fn smoke_shot_plan_covers_all_seventeen_unique_ui_states_in_order() {
+        assert_eq!(SMOKE_SHOT_PLAN.len(), 17);
         assert_eq!(SMOKE_SHOT_PLAN[0].id, SmokeShotId::DefaultExpanded);
         assert_eq!(SMOKE_SHOT_PLAN[0].verification, SmokeShotVerification::Baseline);
         assert_eq!(SMOKE_SHOT_PLAN[0].file, "01-default-expanded.png");
@@ -1050,6 +1080,10 @@ mod tests {
         assert_eq!(
             SMOKE_SHOT_PLAN[15].verification,
             SmokeShotVerification::Delta(ShotDeltaKind::CenterStageOwOUi)
+        );
+        assert_eq!(
+            SMOKE_SHOT_PLAN[16].verification,
+            SmokeShotVerification::Delta(ShotDeltaKind::DebugF3Hud)
         );
         assert!(!COMMAND_PALETTE_LIVE_QUERY.trim().is_empty());
     }

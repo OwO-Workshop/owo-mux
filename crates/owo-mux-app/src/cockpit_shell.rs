@@ -19,17 +19,21 @@ use gpui::{
 };
 use owo_mux_core::{
     ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction, AgentContextSnapshot,
-    AgentRegistry, AgyQuotaSnapshot, AmbientPreset, AmbientSliverState, AppSettings, ArtifactError,
+    AgentRegistry, AgyQuotaSnapshot, AMBIENT_TARGET_FPS, AmbientPreset, AmbientSliverState,
+    AppSettings, ArtifactError,
     ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate,
     BridgesConfig,
     BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
     CockpitStateSnapshot, ContextDrawerWasmPluginSummary, ContextPluginId, ControlCommand,
     ControlError, CoreError, CustomAmbientSpec,
-    CustomBuddyCharacter, CycleDirection, DEFAULT_AGENT_FALLBACK, DEFAULT_MOUSE_SCROLL_MULTIPLIER,
+    CustomBuddyCharacter, CycleDirection, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
+    DEBUG_MODE_REQUIRED_ERROR, DEFAULT_AGENT_FALLBACK, DEFAULT_MOUSE_SCROLL_MULTIPLIER,
     DEFAULT_SPEAK_LIST_LIMIT, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS,
-    DefaultSidebarMode, DetectedAgentKind, DiscoveredArtifact, DiscoveredArtifactTarget,
+    DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode, DetectedAgentKind,
+    DiscoveredArtifact, DiscoveredArtifactTarget,
     DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, EasterEggClickOutcome,
-    EasterEggClickTracker, FocusTarget, GhosttyImportReport, Host, HostConnectionStatus, HostId,
+    EasterEggClickTracker, FocusTarget, FrameTimingRingBuffer, GhosttyImportReport, Host,
+    HostConnectionStatus, HostId,
     HostKind, IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
     LocalBuddyPack, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig,
@@ -37,7 +41,8 @@ use owo_mux_core::{
     PaletteActionKind,
     PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
     PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion,
-    PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact,
+    PtyThroughputTracker, PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig,
+    RepoSlug, ResolvedArtifact,
     RightDrawerTab,
     SPEAK_BG_PROBE_INTERVAL_MS, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
     SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow, SessionBackend, SessionHistory,
@@ -63,7 +68,8 @@ use owo_mux_core::{
     build_ticket_dispatch_prompt, capture_closed_session_history_entry,
     capture_persisted_sessions_preserving_order, clamp_mouse_scroll_multiplier,
     clamp_terminal_font_size_px, clamp_terminal_padding_px, clear_dismissed_remote_pane,
-    current_epoch_ms, decode_working_directory_path, default_ambient_state_path,
+    current_epoch_ms, debug_hud_next_deadline_ms, decode_working_directory_path,
+    default_ambient_state_path,
     default_assets_dir, default_ghostty_config_paths, default_session_history_path,
     default_sessions_state_path, default_settings_path, detect_owo_control_installed,
     detect_owo_speak_installed,
@@ -82,11 +88,12 @@ use owo_mux_core::{
     resolve_and_parse_ghostty_import, resolve_owo_cli_binary,
     resolve_relative_artifact_path, resolve_restored_working_directory, resolve_cmd_hover_link,
     resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
-    resolve_target_session_id, sanitize_speak_terminal_insert_text,
+    resolve_target_session_id, run_debug_benchmark_suite, sanitize_speak_terminal_insert_text,
     select_agy_quota_pool_for_model, serialize_ambient_state, serialize_ambients_list_payload,
     serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
     serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
-    serialize_dismiss_toasts_payload, serialize_dispatch_launcher_payload,
+    serialize_debug_hud_toggle_payload, serialize_dismiss_toasts_payload,
+    serialize_dispatch_launcher_payload,
     serialize_dispatch_result, serialize_ghostty_import_payload, serialize_keep_alive_payload,
     serialize_layout_payload, serialize_navigate_ui_payload, serialize_palettes_list_payload,
     serialize_panels_payload, serialize_send_toast_payload, serialize_session_history,
@@ -132,7 +139,8 @@ use crate::panels::{
     compute_artifact_preview_layout, detect_completed_tickets, detect_installed_agents,
     drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
     render_ambient_sliver, render_ambient_style_popover_overlay, render_buddy_character_picker,
-    render_center_stage_webview_panel, render_command_palette, render_right_drawer,
+    render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
+    render_debug_hud_right_overlay, render_right_drawer,
     render_runbook_step_popover, render_session_tracker,
     render_sidebar_panel, render_status_bar, render_system_monitor_modal,
     render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
@@ -1054,6 +1062,25 @@ pub struct CockpitShell {
     speak_last_full_poll_ms: Option<u64>,
     /// Monotonic millisecond timestamp of the last passive `detect_owo_speak_installed` probe.
     speak_last_install_probe_ms: Option<u64>,
+    /// Whether the Minecraft F3-style live performance HUD overlay is currently visible (strictly gated by `debug_mode`).
+    debug_hud_open: bool,
+    /// Fixed-size rolling `120`-frame timing ring buffer (zero per-frame heap allocation; only sampled while HUD is visible).
+    debug_frame_timings: FrameTimingRingBuffer,
+    /// Rolling 1-second PTY throughput and last VT parse duration tracker (only updated while HUD is visible).
+    debug_pty_tracker: PtyThroughputTracker,
+    /// Next 4 Hz HUD refresh deadline in monotonic milliseconds, or `None` (`0 Hz`) whenever Debug Mode or HUD is inactive.
+    debug_hud_next_refresh_ms: Option<u64>,
+    /// Latest completed 4-workload in-app benchmark suite report rendered inside the F3 HUD.
+    debug_benchmark_report: Option<DebugBenchmarkSuiteReport>,
+    /// `true` while an asynchronous in-app benchmark run is currently executing.
+    debug_benchmark_running: bool,
+    /// Owned background task executing `run_debug_benchmark_suite()` off the GPUI UI thread.
+    debug_benchmark_task: Option<Task<()>>,
+    /// Monotonic generation counter invalidating in-flight benchmark completions if Debug Mode turns off.
+    debug_benchmark_generation: u64,
+    /// Optional simulated remote latency in milliseconds injected by `owo-mux-smoke` (`PROG-045`).
+    #[cfg(any(test, feature = "sim-harness"))]
+    debug_sim_remote_latency_ms: Option<u32>,
 }
 
 /// Pre-validated simulated shell state produced prior to infallible GPUI entity creation (`RULE-025`).
@@ -1774,6 +1801,16 @@ impl CockpitShell {
             speak_last_fingerprint_check_ms: None,
             speak_last_full_poll_ms: None,
             speak_last_install_probe_ms: Some(0),
+            debug_hud_open: false,
+            debug_frame_timings: FrameTimingRingBuffer::new(),
+            debug_pty_tracker: PtyThroughputTracker::new(),
+            debug_hud_next_refresh_ms: None,
+            debug_benchmark_report: None,
+            debug_benchmark_running: false,
+            debug_benchmark_task: None,
+            debug_benchmark_generation: 0,
+            #[cfg(any(test, feature = "sim-harness"))]
+            debug_sim_remote_latency_ms: None,
         };
         if shell.keep_alive.is_enabled() {
             shell.sync_keep_alive_power_observer();
@@ -2173,6 +2210,15 @@ impl CockpitShell {
             speak_last_fingerprint_check_ms: None,
             speak_last_full_poll_ms: None,
             speak_last_install_probe_ms: None,
+            debug_hud_open: false,
+            debug_frame_timings: FrameTimingRingBuffer::new(),
+            debug_pty_tracker: PtyThroughputTracker::new(),
+            debug_hud_next_refresh_ms: None,
+            debug_benchmark_report: None,
+            debug_benchmark_running: false,
+            debug_benchmark_task: None,
+            debug_benchmark_generation: 0,
+            debug_sim_remote_latency_ms: None,
         }
     }
 
@@ -2348,6 +2394,34 @@ impl CockpitShell {
         self.set_ambient_preset(preset, cx);
     }
 
+    /// Enables Debug Mode, opens the Minecraft F3 HUD, and populates deterministic frame timings, PTY metrics, and benchmark results for headless visual smoke verification (`#315`).
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn sim_seed_debug_hud_fixture(
+        &mut self,
+        frame_durations_us: &[u32],
+        pty_bytes: usize,
+        vt_parse_us: u32,
+        remote_latency_ms: Option<u32>,
+        benchmark_report: DebugBenchmarkSuiteReport,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_settings.debug_mode = true;
+        self.runtime.set_debug_mode(true);
+        self.debug_hud_open = true;
+        self.debug_frame_timings.clear();
+        for &us in frame_durations_us {
+            self.debug_frame_timings.record_frame_us(us);
+        }
+        self.debug_pty_tracker.clear();
+        let now_ms = self.elapsed_ms();
+        self.debug_pty_tracker.record_chunk(pty_bytes, vt_parse_us, now_ms);
+        self.debug_sim_remote_latency_ms = remote_latency_ms;
+        self.debug_benchmark_running = false;
+        self.debug_benchmark_report = Some(benchmark_report);
+        self.notify_panels(PanelDirtyMask::STATUS_BAR.union(PanelDirtyMask::SHELL_CHROME), cx);
+        cx.notify();
+    }
+
     /// Populates simulated `OwO Speak` status, dictations/meetings, and Sentinel Snippets with `speak_installed = true` (`#286`).
     #[cfg(any(test, feature = "sim-harness"))]
     pub fn sim_load_speak_fixture(
@@ -2456,6 +2530,16 @@ impl CockpitShell {
         }
         match self.poll_and_adopt_remote_events(now_ms) {
             Ok(outcome) => {
+                if self.app_settings.debug_mode
+                    && self.debug_hud_open
+                    && outcome.pty_bytes_processed > 0
+                {
+                    self.debug_pty_tracker.record_chunk(
+                        outcome.pty_bytes_processed,
+                        outcome.last_vt_parse_us,
+                        now_ms,
+                    );
+                }
                 if outcome.active_terminal_dirty {
                     self.snapshot_dirty = true;
                     inputs.active_terminal_dirty = true;
@@ -2657,13 +2741,26 @@ impl CockpitShell {
         } else {
             with_speak
         };
-        if self.should_blink_cursor() {
+        let with_cursor_blink = if self.should_blink_cursor() {
             let blink_deadline = self
                 .cursor_blink_next_toggle_ms
                 .unwrap_or_else(|| now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
             with_breathing.min(blink_deadline)
         } else {
             with_breathing
+        };
+        match debug_hud_next_deadline_ms(
+            self.app_settings.debug_mode,
+            self.debug_hud_open,
+            self.window_is_active,
+            DEBUG_HUD_REFRESH_INTERVAL_MS,
+            now_ms,
+        ) {
+            Some(fallback_deadline) => {
+                let hud_deadline = self.debug_hud_next_refresh_ms.unwrap_or(fallback_deadline);
+                with_cursor_blink.min(hud_deadline)
+            }
+            None => with_cursor_blink,
         }
     }
 
@@ -2833,6 +2930,23 @@ impl CockpitShell {
             }
         }
 
+        if self.app_settings.debug_mode && self.debug_hud_open && self.window_is_active {
+            match self.debug_hud_next_refresh_ms {
+                Some(deadline) if now_ms >= deadline => {
+                    self.debug_hud_next_refresh_ms =
+                        Some(now_ms.saturating_add(DEBUG_HUD_REFRESH_INTERVAL_MS));
+                    dirty_mask = dirty_mask.union(PanelDirtyMask::SHELL_CHROME);
+                }
+                None => {
+                    self.debug_hud_next_refresh_ms =
+                        Some(now_ms.saturating_add(DEBUG_HUD_REFRESH_INTERVAL_MS));
+                }
+                Some(_) => {}
+            }
+        } else {
+            self.debug_hud_next_refresh_ms = None;
+        }
+
         dirty_mask = dirty_mask.union(route_panel_dirty_mask(tick_inputs));
         if !dirty_mask.is_empty() {
             self.notify_panels(dirty_mask, cx);
@@ -2951,6 +3065,12 @@ impl CockpitShell {
                 outcome.active_terminal_dirty |= pumped.active_terminal_dirty;
                 outcome.chrome_dirty |= pumped.chrome_dirty;
                 outcome.background_output |= pumped.background_output;
+                outcome.pty_bytes_processed = outcome
+                    .pty_bytes_processed
+                    .saturating_add(pumped.pty_bytes_processed);
+                if pumped.pty_bytes_processed > 0 {
+                    outcome.last_vt_parse_us = pumped.last_vt_parse_us;
+                }
             }
             Err(err) => {
                 if first_error.is_none() {
@@ -3654,6 +3774,45 @@ impl CockpitShell {
                 )
             }
             ControlCommand::NavigateUi { target } => self.execute_sync_navigate_ui(target, cx),
+            ControlCommand::ToggleDebugHud { open } => {
+                if !self.app_settings.debug_mode {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            DEBUG_MODE_REQUIRED_ERROR.into(),
+                        )),
+                        false,
+                    );
+                }
+                let next_open = open.unwrap_or(!self.debug_hud_open);
+                self.set_debug_hud_open(next_open, cx);
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
+                (
+                    Ok(serialize_debug_hud_toggle_payload(
+                        self.app_settings.debug_mode,
+                        self.debug_hud_open,
+                        &ui,
+                        &windows,
+                    )),
+                    true,
+                )
+            }
+            ControlCommand::RunDebugBenchmark => {
+                if !self.app_settings.debug_mode {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            DEBUG_MODE_REQUIRED_ERROR.into(),
+                        )),
+                        false,
+                    );
+                }
+                let report = run_debug_benchmark_suite();
+                let payload = report.to_json();
+                self.debug_benchmark_running = false;
+                self.debug_benchmark_report = Some(report);
+                self.notify_panels(PanelDirtyMask::SHELL_CHROME, cx);
+                (Ok(payload), true)
+            }
             ControlCommand::CaptureScreenshot { .. } => (
                 Err(ControlError::ExecutionFailed(
                     "capture_screenshot must run on the async control dispatcher".into(),
@@ -6389,6 +6548,7 @@ impl CockpitShell {
                 .tickets
                 .active_runbook_popover_ticket_id()
                 .cloned(),
+            debug_hud_open: self.debug_hud_open,
             sidebar_mode: self.sidebar_mode,
             right_tab: self.runtime.controller().active_right_drawer_tab(),
         }
@@ -6773,6 +6933,28 @@ impl CockpitShell {
                 }
                 self.pending_terminal_focus = true;
                 cx.notify();
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
+                (
+                    Ok(serialize_navigate_ui_payload(
+                        target_name,
+                        action_name,
+                        &ui,
+                        &windows,
+                    )),
+                    true,
+                )
+            }
+            UiNavigationTarget::DebugHud { open } => {
+                if !self.app_settings.debug_mode {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            DEBUG_MODE_REQUIRED_ERROR.into(),
+                        )),
+                        false,
+                    );
+                }
+                self.set_debug_hud_open(open, cx);
                 let ui = self.ui_state_snapshot(cx);
                 let windows = self.windows_state_snapshot(cx);
                 (
@@ -7902,10 +8084,194 @@ impl CockpitShell {
         }
         self.app_settings.debug_mode = enabled;
         self.runtime.set_debug_mode(enabled);
+        if !enabled {
+            self.debug_hud_open = false;
+            self.debug_hud_next_refresh_ms = None;
+            self.debug_benchmark_running = false;
+            self.debug_benchmark_task = None;
+            self.debug_benchmark_generation = self.debug_benchmark_generation.wrapping_add(1);
+            self.debug_frame_timings.clear();
+            self.debug_pty_tracker.clear();
+        }
         self.persist_settings_now();
         self.reschedule_deadline_timer(cx);
-        self.notify_panels(PanelDirtyMask::STATUS_BAR, cx);
+        self.notify_panels(
+            PanelDirtyMask::STATUS_BAR.union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
         cx.notify();
+    }
+
+    /// Toggles the Minecraft F3-style Debug HUD overlay when `debug_mode == true` (no-op when off).
+    pub(crate) fn toggle_debug_hud(&mut self, cx: &mut Context<Self>) {
+        if !self.app_settings.debug_mode {
+            return;
+        }
+        self.set_debug_hud_open(!self.debug_hud_open, cx);
+    }
+
+    /// Explicitly opens or closes the Minecraft F3-style Debug HUD overlay, arming or disarming the 4 Hz HUD refresh timer (`0 Hz` when hidden).
+    pub(crate) fn set_debug_hud_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        let effective_open = open && self.app_settings.debug_mode;
+        if self.debug_hud_open == effective_open {
+            return;
+        }
+        self.debug_hud_open = effective_open;
+        if !effective_open {
+            self.debug_hud_next_refresh_ms = None;
+        } else if !self.sim_mode {
+            self.debug_hud_next_refresh_ms =
+                Some(self.elapsed_ms().saturating_add(DEBUG_HUD_REFRESH_INTERVAL_MS));
+        }
+        self.reschedule_deadline_timer(cx);
+        self.notify_panels(
+            PanelDirtyMask::STATUS_BAR.union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Runs the 4-workload core benchmark suite off the GPUI UI thread and updates the F3 HUD when complete.
+    pub(crate) fn trigger_debug_benchmark(&mut self, cx: &mut Context<Self>) {
+        if !self.app_settings.debug_mode || self.debug_benchmark_running {
+            return;
+        }
+        if !self.debug_hud_open {
+            self.set_debug_hud_open(true, cx);
+        }
+        if self.sim_mode {
+            let report = run_debug_benchmark_suite();
+            self.debug_benchmark_report = Some(report);
+            self.notify_panels(PanelDirtyMask::SHELL_CHROME, cx);
+            return;
+        }
+        self.debug_benchmark_running = true;
+        self.debug_benchmark_generation = self.debug_benchmark_generation.wrapping_add(1);
+        let generation = self.debug_benchmark_generation;
+        self.notify_panels(PanelDirtyMask::SHELL_CHROME, cx);
+        let task = cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { run_debug_benchmark_suite() })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.debug_benchmark_generation != generation || !shell.app_settings.debug_mode
+                {
+                    return;
+                }
+                shell.debug_benchmark_running = false;
+                shell.debug_benchmark_task = None;
+                shell.debug_benchmark_report = Some(report);
+                shell.notify_panels(PanelDirtyMask::SHELL_CHROME, cx);
+            });
+        });
+        self.debug_benchmark_task = Some(task);
+    }
+
+    /// Projects live frame pacing, VT pipeline metrics, subsystems, and active-host stats into a pure `DebugHudSnapshot`.
+    fn build_debug_hud_snapshot(&self, now_ms: u64) -> DebugHudSnapshot {
+        let controller = self.runtime.controller();
+        let active_session = controller
+            .active_session_id()
+            .and_then(|id| controller.session(id));
+        let active_session_title = active_session
+            .map(|session| session.title.clone())
+            .unwrap_or_else(|| "none".into());
+        let active_host_id = active_session
+            .map(|session| session.host_id.clone())
+            .unwrap_or_else(|| HostId::new("local"));
+        let active_host = controller
+            .hosts()
+            .iter()
+            .find(|host| host.id == active_host_id);
+        let active_host_label = active_host
+            .map(|host| host.label.clone())
+            .unwrap_or_else(|| active_host_id.to_string());
+        let remote_latency_ms = {
+            #[cfg(any(test, feature = "sim-harness"))]
+            {
+                self.debug_sim_remote_latency_ms
+            }
+            #[cfg(not(any(test, feature = "sim-harness")))]
+            {
+                None
+            }
+        };
+        let viewport_size = self.runtime.viewport_size();
+        let ambient_visible = self.ambient_sliver.is_visible();
+        let ambient_preset_label = if ambient_visible {
+            self.ambient_sliver.preset().label().to_string()
+        } else {
+            "Hidden".into()
+        };
+        let ambient_hz = if ambient_visible {
+            AMBIENT_TARGET_FPS
+        } else {
+            0
+        };
+        let center_stage_kind = match self.center_webview.active_view() {
+            owo_mux_core::CenterStageView::Terminal => "Terminal".into(),
+            owo_mux_core::CenterStageView::OwOUi { surface } => {
+                format!("OwO UI ({})", surface.as_str())
+            }
+            owo_mux_core::CenterStageView::Artifact { .. } => "Artifact".into(),
+        };
+        let right_drawer_plugin = match controller.active_right_drawer_tab() {
+            None => "Hidden".into(),
+            Some(tab) => match self.active_context_override.as_ref() {
+                Some(ContextPluginId::Control) => "Control".into(),
+                Some(ContextPluginId::Wasm(id)) => format!("WASM ({id})"),
+                _ => match tab {
+                    RightDrawerTab::Tickets => "Tickets".into(),
+                    RightDrawerTab::Artifact => "Artifacts".into(),
+                    RightDrawerTab::Transcripts => "Dictation".into(),
+                },
+            },
+        };
+        let host_metrics = {
+            #[cfg(any(test, feature = "sim-harness"))]
+            {
+                if self.sim_mode {
+                    self.sim_system_metrics.get(&active_host_id)
+                } else {
+                    self.last_system_metrics_by_host.get(&active_host_id)
+                }
+            }
+            #[cfg(not(any(test, feature = "sim-harness")))]
+            {
+                self.last_system_metrics_by_host.get(&active_host_id)
+            }
+        };
+        let root_disk = host_metrics.and_then(|m| {
+            m.storage
+                .iter()
+                .find(|vol| vol.mount_point == "/")
+                .or_else(|| m.storage.first())
+        });
+
+        DebugHudSnapshot {
+            frame_summary: self.debug_frame_timings.summary(),
+            recent_bars: self.debug_frame_timings.recent_bars(DEBUG_HUD_BAR_COUNT),
+            active_session_title,
+            active_host_label,
+            pty_throughput_kb_s: self.debug_pty_tracker.throughput_kb_per_sec(now_ms),
+            last_vt_parse_us: self.debug_pty_tracker.last_vt_parse_us(),
+            grid_cols: viewport_size.cols(),
+            grid_rows: viewport_size.rows(),
+            active_sessions_count: controller.sessions().len(),
+            remote_latency_ms,
+            ambient_preset_label,
+            ambient_hz,
+            center_stage_kind,
+            right_drawer_plugin,
+            host_cpu_percent: host_metrics.map(|m| m.cpu.global_percent),
+            host_ram_used_bytes: host_metrics.map(|m| m.memory.ram_used_bytes),
+            host_ram_total_bytes: host_metrics.map(|m| m.memory.ram_total_bytes),
+            host_disk_used_bytes: root_disk.map(|d| d.used_bytes),
+            host_disk_total_bytes: root_disk.map(|d| d.total_bytes),
+            benchmark_running: self.debug_benchmark_running,
+            latest_benchmark: self.debug_benchmark_report.clone(),
+        }
     }
 
     /// Toggles the persisted Keep Alive ("caffeine") preference and acquires or releases the macOS assertion cleanly (`RULE-025`).
@@ -13851,6 +14217,18 @@ impl CockpitShell {
             .is_panel_visible(PanelSlot::Tickets)
             && self.tickets.has_open_dispatch_launcher();
 
+        if self.app_settings.debug_mode
+            && !modifiers.platform
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && keystroke.key.eq_ignore_ascii_case("f3")
+        {
+            self.toggle_debug_hud(cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if modifiers.platform {
             if self.handle_command_shortcut(
                 keystroke.key.as_str(),
@@ -14081,6 +14459,10 @@ impl CockpitShell {
             }
             if key.eq_ignore_ascii_case("a") {
                 self.toggle_artifact_panel(window, cx);
+                return true;
+            }
+            if self.app_settings.debug_mode && key.eq_ignore_ascii_case("d") {
+                self.toggle_debug_hud(cx);
                 return true;
             }
         }
@@ -15973,6 +16355,45 @@ impl CockpitShell {
             action_priority = action_priority.saturating_add(1);
         }
 
+        if self.app_settings.debug_mode {
+            let debug_actions = [
+                QuickActionSpec {
+                    id: "action:toggle-debug-hud",
+                    title: "Toggle Performance HUD (F3)",
+                    subtitle: if self.debug_hud_open {
+                        "Currently Open · Hide Minecraft F3-style frame pacing & VT HUD".into()
+                    } else {
+                        "Currently Closed · Show live frame pacing, bar graph & VT telemetry".into()
+                    },
+                    keywords: "debug hud f3 fps performance frame graph telemetry overlay",
+                    shortcut: Some("F3"),
+                    kind: PaletteActionKind::ToggleDebugHud,
+                },
+                QuickActionSpec {
+                    id: "action:run-debug-benchmark",
+                    title: "Run Performance Benchmark",
+                    subtitle: "Run 4-workload core benchmark suite (< 80 ms) inside the F3 HUD"
+                        .into(),
+                    keywords: "debug benchmark perf speed vt palette ambient status bar",
+                    shortcut: None,
+                    kind: PaletteActionKind::RunDebugBenchmark,
+                },
+            ];
+            for spec in debug_actions {
+                items.push(PaletteItem {
+                    id: spec.id.into(),
+                    category: PaletteCategory::Action,
+                    title: spec.title.into(),
+                    subtitle: spec.subtitle,
+                    keywords: spec.keywords.into(),
+                    shortcut: spec.shortcut,
+                    default_priority: action_priority,
+                    kind: PaletteItemKind::Action(spec.kind),
+                });
+                action_priority = action_priority.saturating_add(1);
+            }
+        }
+
         for preset in ThemePreset::ALL {
             let is_current = self.theme_preset == preset;
             items.push(PaletteItem {
@@ -16243,6 +16664,8 @@ impl CockpitShell {
                 }
                 PaletteActionKind::ResetLayout => self.reset_panel_layout(window, cx),
                 PaletteActionKind::ToggleDebugMode => self.toggle_debug_mode(cx),
+                PaletteActionKind::ToggleDebugHud => self.toggle_debug_hud(cx),
+                PaletteActionKind::RunDebugBenchmark => self.trigger_debug_benchmark(cx),
             },
         }
     }
@@ -17089,10 +17512,14 @@ impl CockpitShell {
     /// Renders the Bottom Status Bar inside `StatusBarPanelView` for `AnyView::cached` isolation.
     fn render_status_bar_panel_view(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.build_status_bar_view() {
-            Some(view) => {
-                render_status_bar(&view, self.theme_colors, self.app_settings.debug_mode, cx)
-                    .into_any_element()
-            }
+            Some(view) => render_status_bar(
+                &view,
+                self.theme_colors,
+                self.app_settings.debug_mode,
+                self.debug_hud_open,
+                cx,
+            )
+            .into_any_element(),
             None => div().into_any_element(),
         }
     }
@@ -17182,6 +17609,9 @@ fn format_command_palette_session_meta(
 
 impl Render for CockpitShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let debug_render_start =
+            (self.app_settings.debug_mode && self.debug_hud_open && !self.sim_mode)
+                .then(Instant::now);
         self.pending_scoped_shell_notify = false;
         if self.main_window_id.is_none() {
             self.main_window_id = macos_window::cg_window_id_from_window(window);
@@ -17486,6 +17916,17 @@ impl Render for CockpitShell {
             colors,
             cx,
         );
+        let debug_hud_overlays = (self.app_settings.debug_mode && self.debug_hud_open).then(|| {
+            let hud_snapshot = self.build_debug_hud_snapshot(now_ms);
+            (
+                render_debug_hud_left_overlay(&hud_snapshot, ambient_visible, colors, window, cx),
+                render_debug_hud_right_overlay(&hud_snapshot, ambient_visible, colors, window, cx),
+            )
+        });
+        if let Some(start) = debug_render_start {
+            let elapsed_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
+            self.debug_frame_timings.record_frame_us(elapsed_us.max(1));
+        }
 
         div()
             .id("owo-mux-root")
@@ -17604,7 +18045,10 @@ impl Render for CockpitShell {
                             .child(center_stage_panel)
                             .when_some(status_bar_element, |el, bar| el.child(bar))
                             .when_some(ambient_panel, |el, sliver| el.child(sliver))
-                            .when_some(ambient_popover_overlay, |el, popover| el.child(popover)),
+                            .when_some(ambient_popover_overlay, |el, popover| el.child(popover))
+                            .when_some(debug_hud_overlays, |el, (left_hud, right_hud)| {
+                                el.child(left_hud).child(right_hud)
+                            }),
                     )
                     .when_some(right_drawer_panel, |el, panel| el.child(panel)),
             )

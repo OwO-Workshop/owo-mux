@@ -11,6 +11,7 @@ mod buddies;
 mod context_drawer;
 mod control;
 mod controller;
+mod debug_perf;
 mod domain;
 mod error;
 mod ghostty_config;
@@ -164,7 +165,8 @@ pub use control::{
     parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64, resolve_and_parse_ghostty_import,
     resolve_target_session_id, serialize_ambients_list_payload, serialize_artifact_state_payload,
     serialize_attention_result, serialize_buddy_sprites_list_payload, serialize_close_result,
-    serialize_cockpit_state, serialize_cycle_result, serialize_dismiss_toasts_payload,
+    serialize_cockpit_state, serialize_cycle_result, serialize_debug_hud_toggle_payload,
+    serialize_dismiss_toasts_payload,
     serialize_dispatch_launcher_payload, serialize_dispatch_result,
     serialize_ghostty_import_payload, serialize_keep_alive_payload, serialize_layout_payload,
     serialize_navigate_ui_payload, serialize_palettes_list_payload, serialize_panels_payload,
@@ -174,6 +176,13 @@ pub use control::{
     tool_tier_by_name, validate_unix_socket_path, validate_wasm_panel_id,
 };
 pub use controller::CockpitController;
+pub use debug_perf::{
+    DEBUG_FRAME_RING_CAPACITY, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
+    DEBUG_MODE_REQUIRED_ERROR, DebugBenchmarkMetric, DebugBenchmarkSuiteReport, DebugHudSnapshot,
+    FRAME_TIME_GOOD_MAX_MS, FRAME_TIME_GRAPH_CEILING_MS, FRAME_TIME_WARN_MAX_MS, FrameTimeTier,
+    FrameTimingBar, FrameTimingRingBuffer, FrameTimingSummary, PtyThroughputTracker,
+    debug_hud_next_deadline_ms, frame_time_tier, run_debug_benchmark_suite,
+};
 pub use domain::{
     Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies,
     CONTEXT_USAGE_HIGH_THRESHOLD_PERCENT, CONTEXT_USAGE_MODERATE_THRESHOLD_PERCENT,

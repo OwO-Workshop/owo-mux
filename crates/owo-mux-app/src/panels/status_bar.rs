@@ -68,6 +68,7 @@ pub(crate) fn render_status_bar(
     view: &StatusBarView,
     colors: ThemeColors,
     debug_mode: bool,
+    debug_hud_open: bool,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
     let mut left_strip = div()
@@ -204,6 +205,7 @@ pub(crate) fn render_status_bar(
     });
 
     let debug_badge = status_bar_debug_badge_label(debug_mode).map(|label| {
+        let badge_label = if debug_hud_open { "DEBUG · F3" } else { label };
         div()
             .id("status-bar-debug-badge")
             .flex_shrink_0()
@@ -211,19 +213,40 @@ pub(crate) fn render_status_bar(
             .h(px(STATUS_BAR_PILL_HEIGHT_PX))
             .px_1p5()
             .rounded_sm()
+            .cursor_pointer()
             .flex()
             .flex_row()
             .items_center()
             .border_1()
             .border_color(rgb(colors.context_warn))
-            .bg(rgb(colors.bg_surface))
+            .bg(if debug_hud_open {
+                rgb(colors.bg_surface_active)
+            } else {
+                rgb(colors.bg_surface)
+            })
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(colors.context_warn))
+            .hover(|style| {
+                style
+                    .bg(rgb(colors.bg_surface_hover))
+                    .border_color(rgb(colors.border_accent))
+            })
             .tooltip(simple_tooltip_builder(
-                "Debug Mode active · F3 performance HUD & benchmarks unlocked · Toggle via ⌘K or Settings",
+                if debug_hud_open {
+                    "Debug Mode active · Click or press F3 to hide performance HUD"
+                } else {
+                    "Debug Mode active · Click or press F3 to open performance HUD"
+                },
                 colors,
             ))
-            .child(label)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, _window, cx| {
+                    cx.stop_propagation();
+                    shell.toggle_debug_hud(cx);
+                }),
+            )
+            .child(badge_label)
     });
 
     div()
