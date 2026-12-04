@@ -168,6 +168,28 @@ impl SessionTelemetry {
 /// Maximum Unicode scalar length allowed for a Sidebar Session folder name (matches bounded single-line Sidebar header width).
 pub const MAX_FOLDER_NAME_CHARS: usize = 64;
 
+/// Maps `\r`/`\n`/`\t` to spaces, strips other control characters, skips leading whitespace, caps length at `MAX_FOLDER_NAME_CHARS`, and trims a Sidebar folder name (`RULE-027`).
+pub(crate) fn sanitize_folder_name(raw: &str) -> String {
+    let mut output = String::with_capacity(raw.len().min(MAX_FOLDER_NAME_CHARS));
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= MAX_FOLDER_NAME_CHARS {
+            break;
+        }
+        let mapped = match ch {
+            '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if output.is_empty() && mapped.is_whitespace() {
+            continue;
+        }
+        output.push(mapped);
+        count += 1;
+    }
+    output.trim_end().to_string()
+}
+
 /// A collapsible Sidebar folder grouping related terminal Sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionFolder {
@@ -202,6 +224,8 @@ pub struct Session {
     pub telemetry: SessionTelemetry,
     /// Live coding agent detected for this Session via multi-signal classification.
     pub detected_agent: DetectedAgentKind,
+    /// Configured `[agents.<id>]` profile identifier that launched this Session, if any.
+    pub agent_profile: Option<String>,
     /// Optional Sidebar folder identifier grouping this Session (`None` means root level).
     pub folder_id: Option<String>,
 }

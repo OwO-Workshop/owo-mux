@@ -75,6 +75,7 @@ impl SessionHistoryEntry {
             active: false,
             tmux_pane_id: self.tmux_pane_id.clone(),
             folder_id: None,
+            agent_profile: None,
         }
     }
 }
@@ -460,13 +461,13 @@ pub fn tracker_item_live_session_id(
         SessionTrackerItem::UnattachedPane(pane) => live_sessions_by_pane
             .get(&(pane.host_id.clone(), pane.tmux_pane_id.clone()))
             .copied(),
-        SessionTrackerItem::PreviousSession(entry) => entry.tmux_pane_id.as_ref().and_then(
-            |pane_id| {
+        SessionTrackerItem::PreviousSession(entry) => {
+            entry.tmux_pane_id.as_ref().and_then(|pane_id| {
                 live_sessions_by_pane
                     .get(&(entry.host_id.clone(), pane_id.clone()))
                     .copied()
-            },
-        ),
+            })
+        }
     }
 }
 

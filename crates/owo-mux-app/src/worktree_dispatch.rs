@@ -269,6 +269,77 @@ fn prepare_remote_worktree(
     })
 }
 
+/// Builds the unmodified native CLI spawn specification for launching `agent_command` + `agent_args`
+/// on `host` with login-shell `PATH` bootstrap and interactive login-shell fallback on exit (`RULE-027`).
+pub fn build_agent_spawn_command(
+    agent_command: &str,
+    agent_args: &[String],
+    working_directory: Option<String>,
+    host: &Host,
+    login_shell: &str,
+) -> DispatchSpawnCommand {
+    let agent_cmdline = format_agent_cmdline(agent_command, agent_args);
+    let path_bootstrap = "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"";
+
+    match &host.kind {
+        HostKind::Local => {
+            if agent_args.is_empty() && is_idle_shell_command(agent_command) {
+                let default_shell_name = Path::new(login_shell)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(login_shell);
+                if agent_command == default_shell_name || agent_command == login_shell {
+                    DispatchSpawnCommand {
+                        program: None,
+                        args: Vec::new(),
+                        working_directory,
+                    }
+                } else {
+                    DispatchSpawnCommand {
+                        program: Some(agent_command.to_string()),
+                        args: vec!["-l".to_string()],
+                        working_directory,
+                    }
+                }
+            } else {
+                let quoted_login_shell = shell_single_quote(login_shell);
+                let script =
+                    format!("{path_bootstrap}; {agent_cmdline}; exec {quoted_login_shell} -l");
+                DispatchSpawnCommand {
+                    program: Some(login_shell.to_string()),
+                    args: vec!["-l".to_string(), "-c".to_string(), script],
+                    working_directory,
+                }
+            }
+        }
+        HostKind::RemoteSsh { .. } => {
+            if agent_args.is_empty() && is_idle_shell_command(agent_command) {
+                if agent_command == "zsh" {
+                    DispatchSpawnCommand {
+                        program: None,
+                        args: Vec::new(),
+                        working_directory,
+                    }
+                } else {
+                    DispatchSpawnCommand {
+                        program: Some(agent_command.to_string()),
+                        args: vec!["-l".to_string()],
+                        working_directory,
+                    }
+                }
+            } else {
+                let script =
+                    format!("{path_bootstrap}; {agent_cmdline}; exec ${{SHELL:-/bin/zsh}} -l");
+                DispatchSpawnCommand {
+                    program: Some("/bin/zsh".to_string()),
+                    args: vec!["-l".to_string(), "-c".to_string(), script],
+                    working_directory,
+                }
+            }
+        }
+    }
+}
+
 /// Builds the unmodified native CLI spawn specification for a dispatched worktree Session.
 ///
 /// Both local (`LocalPtySessionBackend`) and remote SSH (`RemoteTmuxSessionBackend` via
@@ -279,66 +350,13 @@ pub fn build_dispatch_spawn_command(
     host: &Host,
     login_shell: &str,
 ) -> DispatchSpawnCommand {
-    let agent_cmdline = format_agent_cmdline(&plan.agent_command, &plan.agent_args);
-    let path_bootstrap = "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:$PATH\"";
-
-    match &host.kind {
-        HostKind::Local => {
-            if plan.agent_args.is_empty() && is_idle_shell_command(&plan.agent_command) {
-                let default_shell_name = Path::new(login_shell)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(login_shell);
-                if plan.agent_command == default_shell_name || plan.agent_command == login_shell {
-                    DispatchSpawnCommand {
-                        program: None,
-                        args: Vec::new(),
-                        working_directory: Some(plan.worktree_path.clone()),
-                    }
-                } else {
-                    DispatchSpawnCommand {
-                        program: Some(plan.agent_command.clone()),
-                        args: vec!["-l".to_string()],
-                        working_directory: Some(plan.worktree_path.clone()),
-                    }
-                }
-            } else {
-                let quoted_login_shell = shell_single_quote(login_shell);
-                let script =
-                    format!("{path_bootstrap}; {agent_cmdline}; exec {quoted_login_shell} -l");
-                DispatchSpawnCommand {
-                    program: Some(login_shell.to_string()),
-                    args: vec!["-l".to_string(), "-c".to_string(), script],
-                    working_directory: Some(plan.worktree_path.clone()),
-                }
-            }
-        }
-        HostKind::RemoteSsh { .. } => {
-            if plan.agent_args.is_empty() && is_idle_shell_command(&plan.agent_command) {
-                if plan.agent_command == "zsh" {
-                    DispatchSpawnCommand {
-                        program: None,
-                        args: Vec::new(),
-                        working_directory: Some(plan.worktree_path.clone()),
-                    }
-                } else {
-                    DispatchSpawnCommand {
-                        program: Some(plan.agent_command.clone()),
-                        args: vec!["-l".to_string()],
-                        working_directory: Some(plan.worktree_path.clone()),
-                    }
-                }
-            } else {
-                let script =
-                    format!("{path_bootstrap}; {agent_cmdline}; exec ${{SHELL:-/bin/zsh}} -l");
-                DispatchSpawnCommand {
-                    program: Some("/bin/zsh".to_string()),
-                    args: vec!["-l".to_string(), "-c".to_string(), script],
-                    working_directory: Some(plan.worktree_path.clone()),
-                }
-            }
-        }
-    }
+    build_agent_spawn_command(
+        &plan.agent_command,
+        &plan.agent_args,
+        Some(plan.worktree_path.clone()),
+        host,
+        login_shell,
+    )
 }
 
 /// POSIX-single-quotes `agent_command` and every argument in `agent_args`, joining them with spaces.
