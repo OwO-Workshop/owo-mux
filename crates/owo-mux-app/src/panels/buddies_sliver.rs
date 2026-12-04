@@ -1390,68 +1390,61 @@ pub(crate) fn render_buddy_character_picker(
         .child(grid)
 }
 
-/// Action triggered by clicking one of the Left Sessions Sidebar footer keybinding buttons (`RULE-027`).
+/// Action triggered by clicking one of the Condensed Left Sessions Sidebar footer icon buttons (`RULE-027`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarFooterAction {
     /// Toggles the multi-Host System Monitor modal (`⌘S`).
     ToggleSystemMonitor,
-    /// Toggles the 4-column Tickets Kanban Board modal (`⌘B`).
+    /// Cycles Left Sidebar and Right Drawer across all 4 panel layout states (`⌘B`).
+    CyclePanelLayout,
+    /// Toggles the 4-column Tickets Kanban Board modal (`⌘M`).
     ToggleTicketsKanban,
     /// Refreshes all Sessions, Tickets, and forces a terminal redraw (`⌘R`).
     ReloadAll,
 }
 
-/// Static UI copy, element identifiers, and click action for one Left Sidebar footer control (`PROG-051`, `RULE-027`).
+/// Static UI copy, element identifier, and click action for one Condensed Left Sidebar footer button (`PROG-051`, `RULE-027`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SidebarFooterControlSpec {
-    /// Stable GPUI element identifier for the Expanded footer button.
-    expanded_id: &'static str,
     /// Stable GPUI element identifier for the Condensed icon footer button.
     condensed_id: &'static str,
-    /// Primary text label displayed in the Expanded footer button.
-    label: &'static str,
-    /// Compact macOS shortcut hint displayed beneath `label` in the Expanded footer button.
-    shortcut_label: &'static str,
     /// Compact glyph displayed inside the Condensed square footer button.
     condensed_glyph: &'static str,
-    /// Hover tooltip copy shown on both Expanded and Condensed buttons.
+    /// Hover tooltip copy shown on the Condensed footer button.
     tooltip: &'static str,
     /// Shell action dispatched on left click.
     action: SidebarFooterAction,
 }
 
-/// Single source of truth for the Expanded and Condensed Left Sidebar bottom keybinding dock (`System`, `Board`, `Reload`).
-const SIDEBAR_FOOTER_CONTROLS: [SidebarFooterControlSpec; 3] = [
+/// Single source of truth for the Condensed Left Sidebar bottom icon dock (`System`, `Cycle Panels`, `Kanban Board`, `Reload`).
+const SIDEBAR_FOOTER_CONTROLS: [SidebarFooterControlSpec; 4] = [
     SidebarFooterControlSpec {
-        expanded_id: "sidebar-system-monitor",
         condensed_id: "condensed-system-monitor",
-        label: "System",
-        shortcut_label: "⌘S",
         condensed_glyph: "◈",
         tooltip: "System Monitor (⌘S)",
         action: SidebarFooterAction::ToggleSystemMonitor,
     },
     SidebarFooterControlSpec {
-        expanded_id: "sidebar-kanban-board",
+        condensed_id: "condensed-cycle-panels",
+        condensed_glyph: "◫",
+        tooltip: "Cycle Panels (⌘B)",
+        action: SidebarFooterAction::CyclePanelLayout,
+    },
+    SidebarFooterControlSpec {
         condensed_id: "condensed-kanban-board",
-        label: "Board",
-        shortcut_label: "⌘B",
         condensed_glyph: "▦",
-        tooltip: "Kanban Board (⌘B)",
+        tooltip: "Kanban Board (⌘M)",
         action: SidebarFooterAction::ToggleTicketsKanban,
     },
     SidebarFooterControlSpec {
-        expanded_id: "sidebar-reload-all",
         condensed_id: "condensed-reload-all",
-        label: "Reload",
-        shortcut_label: "⌘R",
         condensed_glyph: "↻",
-        tooltip: "Reload (⌘R)",
+        tooltip: "Reload All (⌘R)",
         action: SidebarFooterAction::ReloadAll,
     },
 ];
 
-/// Dispatches a clicked Left Sidebar footer control action to `shell` (`RULE-027`).
+/// Dispatches a clicked Condensed Left Sidebar footer control action to `shell` (`RULE-027`).
 fn dispatch_sidebar_footer_action(
     shell: &mut CockpitShell,
     action: SidebarFooterAction,
@@ -1460,77 +1453,10 @@ fn dispatch_sidebar_footer_action(
 ) {
     match action {
         SidebarFooterAction::ToggleSystemMonitor => shell.toggle_system_monitor(window, cx),
+        SidebarFooterAction::CyclePanelLayout => shell.cycle_panel_layout_panels(window, cx),
         SidebarFooterAction::ToggleTicketsKanban => shell.toggle_tickets_kanban(window, cx),
         SidebarFooterAction::ReloadAll => shell.refresh_all_and_redraw_terminal(cx),
     }
-}
-
-/// Renders the Expanded Left Sidebar bottom footer keybinding dock (`System ⌘S`, `Board ⌘B`, `Reload ⌘R`).
-pub(super) fn render_sidebar_footer_controls(
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement + use<> {
-    let mut row = div()
-        .flex_shrink_0()
-        .px_2p5()
-        .py_2()
-        .border_t_1()
-        .border_color(rgb(colors.border_subtle))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1p5();
-
-    for control in SIDEBAR_FOOTER_CONTROLS {
-        let action = control.action;
-        row = row.child(
-            div()
-                .id(control.expanded_id)
-                .flex_1()
-                .min_w_0()
-                .px_1p5()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_0p5()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .hover(|style| {
-                    style
-                        .bg(rgb(colors.bg_surface_hover))
-                        .border_color(rgb(colors.border_accent))
-                })
-                .tooltip(simple_tooltip_builder(control.tooltip, colors))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, _, window, cx| {
-                        cx.stop_propagation();
-                        dispatch_sidebar_footer_action(shell, action, window, cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_primary))
-                        .child(control.label),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::SIDEBAR_META_FONT_PX))
-                        .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX))
-                        .text_color(rgb(colors.text_muted))
-                        .child(control.shortcut_label),
-                ),
-        );
-    }
-
-    row
 }
 
 /// Formats the hover tooltip for the Condensed rail unread attention badge (`"{N} waiting — click to jump"`).
@@ -1544,7 +1470,7 @@ fn condensed_unread_attention_text_color(colors: ThemeColors) -> u32 {
 }
 
 /// Renders compact icon-only footer controls for the 60 px Condensed Sessions rail:
-/// optional unread attention jump badge and stacked `System (⌘S)`, `Board (⌘B)`, and `Reload (⌘R)` icon buttons.
+/// optional unread attention jump badge and stacked `System (⌘S)`, `Cycle Panels (⌘B)`, `Kanban Board (⌘M)`, and `Reload All (⌘R)` icon buttons.
 pub(super) fn render_condensed_sidebar_footer_controls(
     controller: &CockpitController,
     colors: ThemeColors,
@@ -1881,60 +1807,49 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_footer_exposes_system_board_and_reload_controls_without_ambient_or_hide_panel_chrome()
-    {
-        let labels: Vec<&str> = SIDEBAR_FOOTER_CONTROLS.iter().map(|c| c.label).collect();
-        let shortcuts: Vec<&str> = SIDEBAR_FOOTER_CONTROLS
-            .iter()
-            .map(|c| c.shortcut_label)
-            .collect();
+    fn condensed_sidebar_footer_exposes_system_cycle_board_and_reload_controls() {
         let actions: Vec<SidebarFooterAction> =
             SIDEBAR_FOOTER_CONTROLS.iter().map(|c| c.action).collect();
+        let condensed_ids: Vec<&str> = SIDEBAR_FOOTER_CONTROLS
+            .iter()
+            .map(|c| c.condensed_id)
+            .collect();
+        let tooltips: Vec<&str> = SIDEBAR_FOOTER_CONTROLS.iter().map(|c| c.tooltip).collect();
 
-        assert_eq!(labels, vec!["System", "Board", "Reload"]);
-        assert_eq!(shortcuts, vec!["⌘S", "⌘B", "⌘R"]);
         assert_eq!(
             actions,
             vec![
                 SidebarFooterAction::ToggleSystemMonitor,
+                SidebarFooterAction::CyclePanelLayout,
                 SidebarFooterAction::ToggleTicketsKanban,
                 SidebarFooterAction::ReloadAll,
             ]
         );
-
         assert_eq!(
-            SIDEBAR_FOOTER_CONTROLS[0].expanded_id,
-            "sidebar-system-monitor"
+            condensed_ids,
+            vec![
+                "condensed-system-monitor",
+                "condensed-cycle-panels",
+                "condensed-kanban-board",
+                "condensed-reload-all",
+            ]
         );
         assert_eq!(
-            SIDEBAR_FOOTER_CONTROLS[0].condensed_id,
-            "condensed-system-monitor"
+            tooltips,
+            vec![
+                "System Monitor (⌘S)",
+                "Cycle Panels (⌘B)",
+                "Kanban Board (⌘M)",
+                "Reload All (⌘R)",
+            ]
         );
-        assert_eq!(SIDEBAR_FOOTER_CONTROLS[0].tooltip, "System Monitor (⌘S)");
-
-        assert_eq!(
-            SIDEBAR_FOOTER_CONTROLS[1].expanded_id,
-            "sidebar-kanban-board"
-        );
-        assert_eq!(
-            SIDEBAR_FOOTER_CONTROLS[1].condensed_id,
-            "condensed-kanban-board"
-        );
-        assert_eq!(SIDEBAR_FOOTER_CONTROLS[1].tooltip, "Kanban Board (⌘B)");
-
-        assert_eq!(SIDEBAR_FOOTER_CONTROLS[2].expanded_id, "sidebar-reload-all");
-        assert_eq!(
-            SIDEBAR_FOOTER_CONTROLS[2].condensed_id,
-            "condensed-reload-all"
-        );
-        assert_eq!(SIDEBAR_FOOTER_CONTROLS[2].condensed_glyph, "↻");
-        assert_eq!(SIDEBAR_FOOTER_CONTROLS[2].tooltip, "Reload (⌘R)");
+        assert_eq!(SIDEBAR_FOOTER_CONTROLS[3].condensed_glyph, "↻");
 
         for control in SIDEBAR_FOOTER_CONTROLS {
             assert!(!control.condensed_glyph.is_empty());
-            assert!(!control.label.contains("Ambient"));
-            assert!(!control.label.contains("Hide Panel"));
-            assert!(!control.label.contains("Show Panel"));
+            assert!(!control.tooltip.contains("Ambient"));
+            assert!(!control.tooltip.contains("Hide Panel"));
+            assert!(!control.tooltip.contains("Show Panel"));
         }
     }
 
@@ -2187,9 +2102,14 @@ mod tests {
         let tooltips: Vec<&str> = SIDEBAR_FOOTER_CONTROLS.iter().map(|c| c.tooltip).collect();
         assert_eq!(
             tooltips,
-            vec!["System Monitor (⌘S)", "Kanban Board (⌘B)", "Reload (⌘R)"]
+            vec![
+                "System Monitor (⌘S)",
+                "Cycle Panels (⌘B)",
+                "Kanban Board (⌘M)",
+                "Reload All (⌘R)",
+            ]
         );
-        assert_eq!(SIDEBAR_FOOTER_CONTROLS[2].condensed_glyph, "↻");
+        assert_eq!(SIDEBAR_FOOTER_CONTROLS[3].condensed_glyph, "↻");
     }
 
     #[test]

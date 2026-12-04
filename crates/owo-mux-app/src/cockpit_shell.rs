@@ -6591,6 +6591,32 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Cycles the Left Sidebar (`Expanded` / `Condensed`) and Right Drawer (open / collapsed sliver)
+    /// across all 4 panel layout states (`Cmd+B`), persisting `sidebar_mode` and syncing drawer side effects.
+    pub(crate) fn cycle_panel_layout_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirm_modal.is_some() {
+            return;
+        }
+        let currently_open = self.runtime.controller().active_right_drawer_tab().is_some();
+        let (next_sidebar_mode, next_right_open) =
+            cycle_panel_layout(self.sidebar_mode, currently_open);
+        let sidebar_ok = if next_sidebar_mode != self.sidebar_mode {
+            self.set_sidebar_mode(next_sidebar_mode, cx)
+        } else {
+            true
+        };
+        if !sidebar_ok {
+            cx.notify();
+            return;
+        }
+        if currently_open != next_right_open {
+            self.toggle_right_drawer(window, cx);
+        } else {
+            self.focus_handle.focus(window);
+            cx.notify();
+        }
+    }
+
     /// Begins a right-drawer width drag on single-click or resets the unified right-drawer width to default on double-click.
     pub(crate) fn handle_right_drawer_resize_mouse_down(
         &mut self,
@@ -9642,6 +9668,9 @@ impl CockpitShell {
                         self.close_session_by_id(active_id, cx);
                     }
                 }
+                PlainCommandShortcut::CyclePanelLayout => {
+                    self.cycle_panel_layout_panels(window, cx);
+                }
                 PlainCommandShortcut::ToggleTicketsKanban => {
                     self.toggle_tickets_kanban(window, cx);
                 }
@@ -10407,7 +10436,7 @@ impl CockpitShell {
         }
     }
 
-    /// GPUI action handler toggling the 4-column Tickets Kanban board pop-up modal (`Cmd+B` / `Cmd+Shift+K` / menu).
+    /// GPUI action handler toggling the 4-column Tickets Kanban board pop-up modal (`Cmd+M` / `Cmd+Shift+K` / menu).
     fn handle_toggle_tickets_kanban(
         &mut self,
         _: &ToggleTicketsKanban,
@@ -11409,6 +11438,14 @@ impl CockpitShell {
                 kind: PaletteActionKind::ToggleSidebar,
             },
             QuickActionSpec {
+                id: "action:cycle-panel-layout",
+                title: "Cycle Panels",
+                subtitle: "Cycle Left Sidebar and Right Drawer across all 4 layouts".into(),
+                keywords: "cycle panels layout sidebar drawer right left sliver",
+                shortcut: Some("⌘B"),
+                kind: PaletteActionKind::CyclePanelLayout,
+            },
+            QuickActionSpec {
                 id: "action:toggle-right-drawer",
                 title: "Toggle Right Drawer",
                 subtitle: "Show or hide the Tickets / Artifacts right drawer".into(),
@@ -11430,7 +11467,7 @@ impl CockpitShell {
                 subtitle: "Zoom into the 4-column Frontier, Active, Needs Human, and Blocked board"
                     .into(),
                 keywords: "tickets kanban board columns frontier active blocked needs human",
-                shortcut: Some("⌘B"),
+                shortcut: Some("⌘M"),
                 kind: PaletteActionKind::OpenTicketsKanban,
             },
             QuickActionSpec {
@@ -11750,6 +11787,7 @@ impl CockpitShell {
                 PaletteActionKind::NewSession => self.spawn_new_session(window, cx),
                 PaletteActionKind::OpenSessionTracker => self.open_session_tracker(window, cx),
                 PaletteActionKind::ToggleSidebar => self.toggle_sidebar_condensed(window, cx),
+                PaletteActionKind::CyclePanelLayout => self.cycle_panel_layout_panels(window, cx),
                 PaletteActionKind::ToggleRightDrawer => self.toggle_right_drawer(window, cx),
                 PaletteActionKind::ToggleTicketsPanel => self.toggle_tickets_panel(window, cx),
                 PaletteActionKind::OpenTicketsKanban => self.open_tickets_kanban(window, cx),
@@ -13970,6 +14008,20 @@ fn probe_repo_for_target(
     }
 }
 
+/// Cycles the Left Sidebar (`Expanded` / `Condensed`) and Right Drawer (open / collapsed sliver)
+/// through the 4 canonical panel layout states (`Cmd+B`).
+const fn cycle_panel_layout(
+    sidebar_mode: SidebarMode,
+    right_drawer_open: bool,
+) -> (SidebarMode, bool) {
+    match (sidebar_mode, right_drawer_open) {
+        (SidebarMode::Expanded, true) => (SidebarMode::Expanded, false),
+        (SidebarMode::Expanded, false) => (SidebarMode::Condensed, true),
+        (SidebarMode::Condensed, true) => (SidebarMode::Condensed, false),
+        (SidebarMode::Condensed, false) => (SidebarMode::Expanded, true),
+    }
+}
+
 /// Active plain `Cmd+<key>` shortcuts (without Ctrl, Option, or Shift) handled by `CockpitShell`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlainCommandShortcut {
@@ -13979,7 +14031,9 @@ enum PlainCommandShortcut {
     ToggleSystemMonitor,
     /// Closes the currently focused Session (`Cmd+W`).
     CloseSession,
-    /// Toggles the 4-column Tickets Kanban Board modal (`Cmd+B`).
+    /// Cycles Left Sidebar and Right Drawer across all 4 panel layout states (`Cmd+B`).
+    CyclePanelLayout,
+    /// Toggles the 4-column Tickets Kanban Board modal (`Cmd+M`).
     ToggleTicketsKanban,
     /// Selects all visible terminal rows (`Cmd+A`).
     SelectAll,
@@ -14003,7 +14057,8 @@ fn resolve_plain_command_shortcut(
         "n" => Some(PlainCommandShortcut::NewSession),
         "s" | "S" => Some(PlainCommandShortcut::ToggleSystemMonitor),
         "w" => Some(PlainCommandShortcut::CloseSession),
-        "b" | "B" => Some(PlainCommandShortcut::ToggleTicketsKanban),
+        "b" | "B" => Some(PlainCommandShortcut::CyclePanelLayout),
+        "m" | "M" => Some(PlainCommandShortcut::ToggleTicketsKanban),
         "a" => Some(PlainCommandShortcut::SelectAll),
         "c" => Some(PlainCommandShortcut::Copy),
         "x" => Some(PlainCommandShortcut::Cut),
@@ -14362,12 +14417,12 @@ fn render_close_session_confirm_modal(
         .child(modal_card)
 }
 
-/// Returns `true` when `key` + `modifiers` matches `Cmd+B` (primary) or `Cmd+Shift+K` (alias) without Ctrl or Option to toggle the Tickets Kanban board.
+/// Returns `true` when `key` + `modifiers` matches `Cmd+M` (primary) or `Cmd+Shift+K` (alias) without Ctrl or Option to toggle the Tickets Kanban board.
 fn is_toggle_tickets_kanban_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     if !modifiers.platform || modifiers.control || modifiers.alt {
         return false;
     }
-    (!modifiers.shift && key.eq_ignore_ascii_case("b"))
+    (!modifiers.shift && key.eq_ignore_ascii_case("m"))
         || (modifiers.shift && key.eq_ignore_ascii_case("k"))
 }
 
@@ -16808,13 +16863,22 @@ mod tests {
         );
         assert_eq!(
             resolve_plain_command_shortcut("b", cmd_only),
-            Some(PlainCommandShortcut::ToggleTicketsKanban)
+            Some(PlainCommandShortcut::CyclePanelLayout)
         );
         assert_eq!(
             resolve_plain_command_shortcut("B", cmd_only),
-            Some(PlainCommandShortcut::ToggleTicketsKanban)
+            Some(PlainCommandShortcut::CyclePanelLayout)
         );
         assert_eq!(resolve_plain_command_shortcut("b", cmd_shift), None);
+        assert_eq!(
+            resolve_plain_command_shortcut("m", cmd_only),
+            Some(PlainCommandShortcut::ToggleTicketsKanban)
+        );
+        assert_eq!(
+            resolve_plain_command_shortcut("M", cmd_only),
+            Some(PlainCommandShortcut::ToggleTicketsKanban)
+        );
+        assert_eq!(resolve_plain_command_shortcut("m", cmd_shift), None);
         assert_eq!(
             resolve_plain_command_shortcut("a", cmd_only),
             Some(PlainCommandShortcut::SelectAll)
@@ -17121,25 +17185,71 @@ mod tests {
     }
 
     #[test]
-    fn toggle_tickets_kanban_shortcut_matches_cmd_b_and_cmd_shift_k_only() {
+    fn cycle_panel_layout_walks_all_four_states_and_returns_to_both_open() {
+        let state_0 = (SidebarMode::Expanded, true);
+        let state_1 = cycle_panel_layout(state_0.0, state_0.1);
+        assert_eq!(state_1, (SidebarMode::Expanded, false));
+
+        let state_2 = cycle_panel_layout(state_1.0, state_1.1);
+        assert_eq!(state_2, (SidebarMode::Condensed, true));
+
+        let state_3 = cycle_panel_layout(state_2.0, state_2.1);
+        assert_eq!(state_3, (SidebarMode::Condensed, false));
+
+        let state_4 = cycle_panel_layout(state_3.0, state_3.1);
+        assert_eq!(state_4, state_0);
+    }
+
+    #[test]
+    fn cycle_panel_layout_reopens_right_drawer_on_last_active_tab() -> Result<(), CoreError> {
+        let mut runtime = build_sim_runtime()?;
+        runtime.select_right_drawer_tab(RightDrawerTab::Artifact)?;
+        let mut sidebar_mode = SidebarMode::Expanded;
+
+        let expected = [
+            (SidebarMode::Expanded, None),
+            (SidebarMode::Condensed, Some(RightDrawerTab::Artifact)),
+            (SidebarMode::Condensed, None),
+            (SidebarMode::Expanded, Some(RightDrawerTab::Artifact)),
+        ];
+
+        for (expected_mode, expected_tab) in expected {
+            let currently_open = runtime.controller().active_right_drawer_tab().is_some();
+            let (next_mode, next_open) = cycle_panel_layout(sidebar_mode, currently_open);
+            if next_mode != sidebar_mode {
+                apply_sidebar_mode_transition(&mut runtime, &mut sidebar_mode, next_mode)?;
+            }
+            if currently_open != next_open {
+                runtime.toggle_right_drawer()?;
+            }
+            assert_eq!(sidebar_mode, expected_mode);
+            assert_eq!(runtime.controller().active_right_drawer_tab(), expected_tab);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn toggle_tickets_kanban_shortcut_matches_cmd_m_and_cmd_shift_k_only() {
         let cmd_shift = key_modifiers(true, false, false, true);
         let cmd_only = key_modifiers(true, false, false, false);
-        assert!(is_toggle_tickets_kanban_shortcut("b", cmd_only));
-        assert!(is_toggle_tickets_kanban_shortcut("B", cmd_only));
+        assert!(is_toggle_tickets_kanban_shortcut("m", cmd_only));
+        assert!(is_toggle_tickets_kanban_shortcut("M", cmd_only));
         assert!(is_toggle_tickets_kanban_shortcut("k", cmd_shift));
         assert!(is_toggle_tickets_kanban_shortcut("K", cmd_shift));
 
-        assert!(!is_toggle_tickets_kanban_shortcut("b", cmd_shift));
+        assert!(!is_toggle_tickets_kanban_shortcut("b", cmd_only));
+        assert!(!is_toggle_tickets_kanban_shortcut("B", cmd_only));
+        assert!(!is_toggle_tickets_kanban_shortcut("m", cmd_shift));
         assert!(!is_toggle_tickets_kanban_shortcut(
-            "b",
+            "m",
             key_modifiers(true, true, false, false)
         ));
         assert!(!is_toggle_tickets_kanban_shortcut(
-            "b",
+            "m",
             key_modifiers(true, false, true, false)
         ));
         assert!(!is_toggle_tickets_kanban_shortcut(
-            "b",
+            "m",
             key_modifiers(false, false, false, false)
         ));
         assert!(!is_toggle_tickets_kanban_shortcut("k", cmd_only));

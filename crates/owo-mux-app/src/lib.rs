@@ -123,7 +123,7 @@ pub fn launch_app() {
 
 /// Launches the native macOS GPUI OwO Mux desktop window with explicit `LaunchOptions`.
 ///
-/// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+K`, `Cmd+B` / `Cmd+Shift+K`, `Cmd+S`, `Cmd+Shift+0`), opens a centered
+/// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+K`, `Cmd+M` / `Cmd+Shift+K`, `Cmd+S`, `Cmd+Shift+0`), opens a centered
 /// `CockpitShell` window, wires the single-instance native Settings window lifecycle, hooks
 /// `sessions.json` persistence, `tmux -C` client detach, remote artifact cache cleanup, and
 /// `control.sock` cleanup on app quit, and exits if window creation fails.
@@ -133,7 +133,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-k", ToggleCommandPalette, None),
-            KeyBinding::new("cmd-b", ToggleTicketsKanban, None),
+            KeyBinding::new("cmd-m", ToggleTicketsKanban, None),
             KeyBinding::new("cmd-shift-k", ToggleTicketsKanban, None),
             KeyBinding::new("cmd-s", ToggleSystemMonitor, None),
             KeyBinding::new("cmd-shift-0", ResetLayout, None),

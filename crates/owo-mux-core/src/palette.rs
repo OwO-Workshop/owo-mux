@@ -876,11 +876,13 @@ pub enum PaletteActionKind {
     OpenSessionTracker,
     /// Switches the Left Sessions Sidebar between Expanded and Condensed (`Cmd+\`).
     ToggleSidebar,
-    /// Toggles the collapsible right drawer (`Cmd+B`).
+    /// Cycles Left Sidebar (`Expanded` / `Condensed`) and Right Drawer (open / collapsed sliver) across all 4 panel states (`Cmd+B`).
+    CyclePanelLayout,
+    /// Toggles the collapsible right drawer.
     ToggleRightDrawer,
     /// Toggles the Tickets tab inside the right drawer (`Cmd+Shift+T`).
     ToggleTicketsPanel,
-    /// Opens the 4-column Tickets Kanban board pop-up modal (`Cmd+Shift+K`).
+    /// Opens the 4-column Tickets Kanban board pop-up modal (`Cmd+M` / `Cmd+Shift+K`).
     OpenTicketsKanban,
     /// Toggles the Artifacts tab inside the right drawer (`Cmd+Shift+A`).
     ToggleArtifactsPanel,
