@@ -18,8 +18,8 @@ use gpui::{
 use owo_mux_core::{
     CockpitController, ContextDrawerTileInputs, ContextDrawerWasmPluginSummary, ContextPluginId,
     ContextPluginStatusDot, ContextPluginTile, ContextUsageLevel, DiscoveredArtifact, OwOAddonId,
-    RightDrawerTab, SessionStatus, ThemeColors, build_context_plugin_tiles,
-    context_tile_grid_columns, context_tile_row_ranges,
+    SessionStatus, ThemeColors, build_context_plugin_tiles, context_tile_grid_columns,
+    context_tile_row_ranges,
 };
 
 use crate::cockpit_shell::CockpitShell;
@@ -78,14 +78,6 @@ pub(crate) use transcripts::{
 const DRAWER_TAB_INDICATOR_DOT_PX: f32 = 6.0;
 /// Font size in logical pixels for the uppercase `"CONTEXT"` micro-label and plugin tile subtitles.
 const CONTEXT_MICRO_LABEL_FONT_PX: f32 = 10.5;
-/// Maximum exact numeric badge count shown inside the 32 px collapsed Context Drawer sliver before compacting to `"99+"` (`PROG-051`).
-const SLIVER_MAX_EXACT_COUNT: usize = 99;
-/// Logical width in pixels of each vertical button inside the 32 px collapsed Context Drawer sliver (`22 px` leaves balanced gutters beside the `5 px` left expand rail).
-const RIGHT_DRAWER_SLIVER_BUTTON_WIDTH_PX: f32 = 22.0;
-/// Font size in logical pixels for compact count labels inside the 32 px collapsed Context Drawer sliver (`9 px` fits two digits cleanly inside `22 px`).
-const RIGHT_DRAWER_SLIVER_COUNT_FONT_PX: f32 = 9.0;
-/// Line height in logical pixels for compact count labels inside the 32 px collapsed Context Drawer sliver (`11 px` gives 2 px vertical breathing room).
-const RIGHT_DRAWER_SLIVER_COUNT_LINE_HEIGHT_PX: f32 = 11.0;
 
 /// Reusable theme-aware GPUI hover tooltip view shared across Sidebar, Buddy picker, and upcoming rail/palette controls (`RULE-027`).
 ///
@@ -188,67 +180,9 @@ pub(crate) struct RightDrawerProps<'a> {
     pub(crate) wasm_plugins: &'a [ContextDrawerWasmPluginSummary],
 }
 
-/// Bundled counts, loading flags, and WASM plugins rendered inside the slim 32 px collapsed Context Drawer sliver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RightDrawerSliverProps<'a> {
-    /// Total count of currently grouped Tickets for the sliver's Tickets launcher.
-    pub(crate) tickets_count: usize,
-    /// Number of discovered HTML/renderable artifacts for the active Session.
-    pub(crate) artifacts_count: usize,
-    /// Number of loaded `OwO Speak` transcripts when the Dictation plugin is installed and visible.
-    pub(crate) transcripts_count: usize,
-    /// True when the `Dictation` tile is visible in the Context Drawer.
-    pub(crate) speak_transcripts_enabled: bool,
-    /// True when the `OwO Control` tile is visible in the Context Drawer.
-    pub(crate) control_visible: bool,
-    /// `true` while GitHub Tickets sync is currently running.
-    pub(crate) tickets_syncing: bool,
-    /// `true` while a remote artifact preview fetch is in flight.
-    pub(crate) artifacts_loading: bool,
-    /// `true` while an `OwO Speak` `control.sock` query is in flight.
-    pub(crate) transcripts_loading: bool,
-    /// Registered custom Rust -> WASM plugin panels offered as sliver launchers.
-    pub(crate) wasm_plugins: &'a [ContextDrawerWasmPluginSummary],
-}
-
-/// Counts non-degenerate artifacts for the active Session so drawer header badges, sliver counts, and list rendering stay in lockstep (`RULE-027`).
+/// Counts non-degenerate artifacts for the active Session so drawer header badges and list rendering stay in lockstep (`RULE-027`).
 pub(crate) fn valid_artifact_count(items: &[DiscoveredArtifact]) -> usize {
     filter_valid_artifacts(items).len()
-}
-
-/// Formats a compact sliver count badge (`None` for `0`, `"1".."99"`, or `"99+"` above `SLIVER_MAX_EXACT_COUNT`) (`RULE-024`, `RULE-027`).
-pub(crate) fn format_sliver_badge_count(count: usize) -> Option<String> {
-    if count == 0 {
-        None
-    } else if count > SLIVER_MAX_EXACT_COUNT {
-        Some(format!("{SLIVER_MAX_EXACT_COUNT}+"))
-    } else {
-        Some(format!("{count}"))
-    }
-}
-
-/// Formats the hover tooltip for one vertical tab launcher button inside the collapsed Right Drawer sliver (`RULE-027`).
-pub(crate) fn format_sliver_tab_tooltip(tab: RightDrawerTab, count: usize) -> String {
-    let shortcut = match tab {
-        RightDrawerTab::Tickets => Some("⌘⇧T"),
-        RightDrawerTab::Artifact => Some("⌘⇧A"),
-        RightDrawerTab::Transcripts => None,
-    };
-    match (count > 0, shortcut) {
-        (true, Some(keys)) => format!("Open {} · {count} ({keys})", tab.label()),
-        (false, Some(keys)) => format!("Open {} ({keys})", tab.label()),
-        (true, None) => format!("Open {} · {count}", tab.label()),
-        (false, None) => format!("Open {}", tab.label()),
-    }
-}
-
-/// Formats the hover tooltip for one registered WASM plugin launcher inside the collapsed Context Drawer sliver.
-pub(crate) fn format_sliver_wasm_tooltip(title: &str, id: &str) -> String {
-    let label = match title.trim() {
-        "" => id,
-        trimmed => trimmed,
-    };
-    format!("Open {label} · WASM plugin")
 }
 
 /// Maps a `ContextPluginStatusDot` to its corresponding theme RGB color.
@@ -259,294 +193,6 @@ const fn plugin_status_dot_color(dot: ContextPluginStatusDot, colors: ThemeColor
         ContextPluginStatusDot::Offline => colors.status_stopped,
         ContextPluginStatusDot::Error => colors.status_error,
     }
-}
-
-/// Renders the slim 32 px vertical right-edge sliver shown when the Context Drawer is collapsed,
-/// with an interactive left expand edge, aligned `‹` header button, and compact vertical plugin launchers.
-pub(crate) fn render_right_drawer_sliver(
-    props: RightDrawerSliverProps<'_>,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    let expand_edge = div()
-        .id("right-drawer-sliver-expand-edge")
-        .flex_shrink_0()
-        .w(px(theme::SIDEBAR_EDGE_RAIL_WIDTH_PX))
-        .h_full()
-        .cursor_pointer()
-        .bg(rgb(colors.bg_panel))
-        .border_l_1()
-        .border_color(rgb(colors.border_subtle))
-        .hover(|style| {
-            style
-                .border_color(rgb(colors.border_accent))
-                .bg(rgb(colors.bg_surface_hover))
-        })
-        .tooltip(simple_tooltip_builder(
-            "Click to expand Context Drawer",
-            colors,
-        ))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|shell, _, window, cx| {
-                cx.stop_propagation();
-                shell.toggle_right_drawer(window, cx);
-            }),
-        );
-
-    let mut launchers = div()
-        .flex_1()
-        .w_full()
-        .py_2()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap_1p5()
-        .child(render_sliver_tab_button(
-            "right-drawer-sliver-tickets",
-            RightDrawerTab::Tickets,
-            "☰",
-            props.tickets_count,
-            props.tickets_syncing.then_some(colors.border_accent),
-            colors,
-            cx,
-        ))
-        .child(render_sliver_tab_button(
-            "right-drawer-sliver-artifacts",
-            RightDrawerTab::Artifact,
-            "◧",
-            props.artifacts_count,
-            props.artifacts_loading.then_some(colors.border_accent),
-            colors,
-            cx,
-        ))
-        .when(props.speak_transcripts_enabled, |el| {
-            el.child(render_sliver_tab_button(
-                "right-drawer-sliver-transcripts",
-                RightDrawerTab::Transcripts,
-                "◎",
-                props.transcripts_count,
-                props.transcripts_loading.then_some(colors.border_accent),
-                colors,
-                cx,
-            ))
-        })
-        .when(props.control_visible, |el| {
-            el.child(render_sliver_control_button(colors, cx))
-        });
-
-    for wasm_plugin in props.wasm_plugins {
-        launchers = launchers.child(render_sliver_wasm_button(wasm_plugin, colors, cx));
-    }
-
-    let sliver_column = div()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .items_center()
-        .child(
-            div()
-                .flex_shrink_0()
-                .w_full()
-                .h(px(theme::PANEL_HEADER_HEIGHT_PX))
-                .border_b_1()
-                .border_color(rgb(colors.border_subtle))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .id("right-drawer-sliver-expand-button")
-                        .w(px(RIGHT_DRAWER_SLIVER_BUTTON_WIDTH_PX))
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgb(colors.bg_surface))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .hover(|style| {
-                            style
-                                .bg(rgb(colors.bg_surface_hover))
-                                .border_color(rgb(colors.border_accent))
-                                .text_color(rgb(colors.text_primary))
-                        })
-                        .tooltip(simple_tooltip_builder("Expand Context Drawer", colors))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_secondary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
-                                cx.stop_propagation();
-                                shell.toggle_right_drawer(window, cx);
-                            }),
-                        )
-                        .child("‹"),
-                ),
-        )
-        .child(launchers);
-
-    div()
-        .id("right-drawer-collapsed-sliver")
-        .flex_shrink_0()
-        .w(px(theme::RIGHT_DRAWER_SLIVER_WIDTH_PX))
-        .h_full()
-        .min_h_0()
-        .overflow_hidden()
-        .flex()
-        .flex_row()
-        .bg(rgb(colors.bg_panel))
-        .child(expand_edge)
-        .child(sliver_column)
-}
-
-/// Renders one compact vertical rounded-rectangle launcher button for `OwO Control` in the 32 px sliver.
-fn render_sliver_control_button(
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    div()
-        .id("right-drawer-sliver-control")
-        .w(px(RIGHT_DRAWER_SLIVER_BUTTON_WIDTH_PX))
-        .py_1p5()
-        .rounded_sm()
-        .cursor_pointer()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .bg(rgb(colors.bg_surface))
-        .border_1()
-        .border_color(rgb(colors.border_subtle))
-        .hover(|style| {
-            style
-                .bg(rgb(colors.bg_surface_hover))
-                .border_color(rgb(colors.border_accent))
-        })
-        .tooltip(simple_tooltip_builder("Open OwO Control", colors))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|shell, _, window, cx| {
-                cx.stop_propagation();
-                shell.select_context_plugin(ContextPluginId::Control, window, cx);
-            }),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.text_primary))
-                .child("◈"),
-        )
-}
-
-/// Renders one compact vertical rounded-rectangle launcher button for a registered WASM plugin in the 32 px sliver.
-fn render_sliver_wasm_button(
-    plugin: &ContextDrawerWasmPluginSummary,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    let plugin_id = plugin.id.clone();
-    let element_id = SharedString::from(format!("right-drawer-sliver-wasm-{}", plugin.id));
-    let tooltip = format_sliver_wasm_tooltip(&plugin.title, &plugin.id);
-
-    div()
-        .id(element_id)
-        .w(px(RIGHT_DRAWER_SLIVER_BUTTON_WIDTH_PX))
-        .py_1p5()
-        .rounded_sm()
-        .cursor_pointer()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .bg(rgb(colors.bg_surface))
-        .border_1()
-        .border_color(rgb(colors.border_subtle))
-        .hover(|style| {
-            style
-                .bg(rgb(colors.bg_surface_hover))
-                .border_color(rgb(colors.border_accent))
-        })
-        .tooltip(simple_tooltip_builder(tooltip, colors))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |shell, _, window, cx| {
-                cx.stop_propagation();
-                shell.select_context_plugin(ContextPluginId::Wasm(plugin_id.clone()), window, cx);
-            }),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.text_primary))
-                .child("◈"),
-        )
-}
-
-/// Renders one compact vertical rounded-rectangle tab button inside the 32 px collapsed Right Drawer sliver (`RULE-027`).
-fn render_sliver_tab_button(
-    id: &'static str,
-    tab: RightDrawerTab,
-    glyph: &'static str,
-    count: usize,
-    activity_color: Option<u32>,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    let badge_text = format_sliver_badge_count(count);
-    let tooltip = format_sliver_tab_tooltip(tab, count);
-
-    div()
-        .id(id)
-        .w(px(RIGHT_DRAWER_SLIVER_BUTTON_WIDTH_PX))
-        .py_1p5()
-        .rounded_sm()
-        .cursor_pointer()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_0p5()
-        .bg(rgb(colors.bg_surface))
-        .border_1()
-        .border_color(activity_color.map_or_else(|| rgb(colors.border_subtle), rgb))
-        .hover(|style| {
-            style
-                .bg(rgb(colors.bg_surface_hover))
-                .border_color(rgb(colors.border_accent))
-        })
-        .tooltip(simple_tooltip_builder(tooltip, colors))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |shell, _, window, cx| {
-                cx.stop_propagation();
-                shell.select_right_drawer_tab(tab, window, cx);
-            }),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.text_primary))
-                .child(glyph),
-        )
-        .when_some(badge_text, |el, count_label| {
-            el.child(
-                div()
-                    .text_size(px(RIGHT_DRAWER_SLIVER_COUNT_FONT_PX))
-                    .line_height(px(RIGHT_DRAWER_SLIVER_COUNT_LINE_HEIGHT_PX))
-                    .text_color(rgb(colors.text_muted))
-                    .child(count_label),
-            )
-        })
 }
 
 /// Renders the collapsible Context Drawer with a draggable left-edge resize handle,
@@ -986,13 +632,11 @@ fn render_wasm_plugin_context_panel(
 mod tests {
     use owo_mux_core::{
         ContextPluginId, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
-        DiscoveredArtifactTarget, HostId, RightDrawerTab, SessionId, ThemeColors, ThemePreset,
+        DiscoveredArtifactTarget, HostId, SessionId, ThemeColors, ThemePreset,
     };
 
     use super::{
-        SimpleTooltip, context_plugin_tile_element_id, filter_valid_artifacts,
-        format_sliver_badge_count, format_sliver_tab_tooltip, format_sliver_wasm_tooltip,
-        valid_artifact_count,
+        SimpleTooltip, context_plugin_tile_element_id, filter_valid_artifacts, valid_artifact_count,
     };
     use crate::theme;
 
@@ -1008,41 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn right_drawer_sliver_helpers_format_counts_and_tooltips_cleanly() {
-        assert_eq!(format_sliver_badge_count(0), None);
-        assert_eq!(format_sliver_badge_count(1).as_deref(), Some("1"));
-        assert_eq!(format_sliver_badge_count(99).as_deref(), Some("99"));
-        assert_eq!(format_sliver_badge_count(100).as_deref(), Some("99+"));
-
-        assert_eq!(
-            format_sliver_tab_tooltip(RightDrawerTab::Tickets, 0),
-            "Open Tickets (⌘⇧T)"
-        );
-        assert_eq!(
-            format_sliver_tab_tooltip(RightDrawerTab::Tickets, 4),
-            "Open Tickets · 4 (⌘⇧T)"
-        );
-        assert_eq!(
-            format_sliver_tab_tooltip(RightDrawerTab::Artifact, 0),
-            "Open Artifacts (⌘⇧A)"
-        );
-        assert_eq!(
-            format_sliver_tab_tooltip(RightDrawerTab::Artifact, 2),
-            "Open Artifacts · 2 (⌘⇧A)"
-        );
-        assert_eq!(
-            format_sliver_tab_tooltip(RightDrawerTab::Transcripts, 3),
-            "Open Dictation · 3"
-        );
-        assert_eq!(
-            format_sliver_wasm_tooltip("Perf HUD", "perf-hud"),
-            "Open Perf HUD · WASM plugin"
-        );
-        assert_eq!(
-            format_sliver_wasm_tooltip("   ", "trace-map"),
-            "Open trace-map · WASM plugin"
-        );
-
+    fn context_plugin_tile_element_id_maps_all_variants() {
         assert_eq!(
             context_plugin_tile_element_id(&ContextPluginId::Tickets).as_ref(),
             "right-drawer-tab-tickets"
@@ -1090,10 +700,6 @@ mod tests {
         assert_eq!(
             valid_artifact_count(&degenerate_only),
             filter_valid_artifacts(&degenerate_only).len()
-        );
-        assert_eq!(
-            format_sliver_badge_count(valid_artifact_count(&degenerate_only)),
-            None
         );
 
         let mixed = vec![

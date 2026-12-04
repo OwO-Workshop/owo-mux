@@ -120,7 +120,7 @@ use crate::panels::{
     ArtifactPanelHost, ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
     CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome, MonitorHostPill,
     PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
-    RightDrawerSliverProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
+    RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
     SessionTrackerState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
     SidebarItemSpan, SpeakFilterTab, SystemMonitorRenderProps, SystemMonitorState,
     TicketDetailModalState, TicketsPanelState, TranscriptsPanelState, ZoomModalState,
@@ -129,12 +129,12 @@ use crate::panels::{
     detect_completed_tickets, detect_installed_agents, drop_slot_to_target_index,
     error_should_offer_configure_hosts, render_ambient_sliver, render_ambient_style_popover_overlay,
     render_buddy_character_picker, render_command_palette, render_right_drawer,
-    render_right_drawer_sliver, render_runbook_step_popover, render_session_tracker,
+    render_runbook_step_popover, render_session_tracker,
     render_sidebar_panel, render_status_bar, render_system_monitor_modal,
     render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
     sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
     select_buddy_picker_local_pack, select_buddy_picker_pack,
-    toggle_buddy_character_picker_with_local_pack, valid_artifact_count,
+    toggle_buddy_character_picker_with_local_pack,
 };
 use crate::persistence_worker::PersistenceWorker;
 use crate::remote_artifact::{
@@ -433,6 +433,8 @@ struct FrameDirtyInputs {
     error_changed: bool,
     /// 8 Hz Buddy animation frame advanced.
     buddy_tick_changed: bool,
+    /// 20 Hz Sidebar breathing outline frame advanced (hidden Context Drawer `⌘B` or `NeedsAttention` Session card).
+    sidebar_breathing_tick_changed: bool,
     /// Buddy picker popover or Tickets modal displaying animated Buddies is currently visible.
     buddy_overlay_visible: bool,
     /// 24 Hz Ambient visualization sliver frame advanced.
@@ -483,6 +485,9 @@ const fn route_panel_dirty_mask(inputs: FrameDirtyInputs) -> PanelDirtyMask {
         if inputs.buddy_overlay_visible {
             mask = mask.union(PanelDirtyMask::SHELL_CHROME);
         }
+    }
+    if inputs.sidebar_breathing_tick_changed {
+        mask = mask.union(PanelDirtyMask::SIDEBAR);
     }
     if inputs.ambient_tick_changed {
         mask = mask.union(PanelDirtyMask::AMBIENT);
@@ -665,6 +670,8 @@ pub struct CockpitShell {
     cursor_blink_visible: bool,
     /// Monotonic millisecond deadline of the next cursor blink toggle, or `None` when steady/idle.
     cursor_blink_next_toggle_ms: Option<u64>,
+    /// Monotonic millisecond deadline of the next 20 Hz Sidebar breathing tick, or `None` when idle (`0 Hz`).
+    sidebar_breathing_next_ms: Option<u64>,
     /// `true` while `mouse_hide_while_typing` has hidden the pointer over the terminal surface until the next mouse move.
     mouse_hidden_while_typing: bool,
     /// Bounded per-`RowId` GPUI `ShapedLine` cache shared with the terminal canvas paint closure.
@@ -1496,6 +1503,7 @@ impl CockpitShell {
             terminal_is_focused: true,
             cursor_blink_visible: true,
             cursor_blink_next_toggle_ms: None,
+            sidebar_breathing_next_ms: None,
             mouse_hidden_while_typing: false,
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
@@ -1914,6 +1922,7 @@ impl CockpitShell {
             terminal_is_focused: true,
             cursor_blink_visible: true,
             cursor_blink_next_toggle_ms: None,
+            sidebar_breathing_next_ms: None,
             mouse_hidden_while_typing: false,
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
@@ -2404,7 +2413,21 @@ impl CockpitShell {
         became_visible
     }
 
-    /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, ambient bar frames, runtime timers, debounced saves, power probes, Tickets status/auto-refresh, cursor blink, or idle heartbeat.
+    /// Returns `true` when the Right Context Drawer is completely hidden (`0 px`).
+    fn is_right_drawer_hidden(&self) -> bool {
+        self.runtime.controller().active_right_drawer_tab().is_none()
+    }
+
+    /// Returns `true` when at least one live Session displays a yellow breathing attention outline.
+    fn any_session_needs_attention(&self) -> bool {
+        self.runtime.controller().sessions().iter().any(|session| {
+            !matches!(session.status, SessionStatus::Error)
+                && (session.unread_attention
+                    || matches!(session.status, SessionStatus::NeedsAttention))
+        })
+    }
+
+    /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, ambient bar frames, sidebar breathing, runtime timers, debounced saves, power probes, Tickets status/auto-refresh, cursor blink, or idle heartbeat.
     fn compute_next_deadline_ms(&self, now_ms: u64) -> u64 {
         let buddy_deadline = self.buddies.next_frame_deadline_ms_with_kanban(
             self.runtime.controller(),
@@ -2468,13 +2491,30 @@ impl CockpitShell {
                 None => with_bridge,
             }
         };
+        let with_breathing = if self.window_is_active {
+            let right_drawer_hidden = self.is_right_drawer_hidden();
+            let any_attention = self.any_session_needs_attention();
+            let breathing_deadline = if right_drawer_hidden || any_attention {
+                self.sidebar_breathing_next_ms.or_else(|| {
+                    sidebar_breathing_next_deadline_ms(now_ms, right_drawer_hidden, any_attention)
+                })
+            } else {
+                None
+            };
+            match breathing_deadline {
+                Some(deadline) => with_speak.min(deadline),
+                None => with_speak,
+            }
+        } else {
+            with_speak
+        };
         if self.should_blink_cursor() {
             let blink_deadline = self
                 .cursor_blink_next_toggle_ms
                 .unwrap_or_else(|| now_ms.saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
-            with_speak.min(blink_deadline)
+            with_breathing.min(blink_deadline)
         } else {
-            with_speak
+            with_breathing
         }
     }
 
@@ -2580,6 +2620,21 @@ impl CockpitShell {
 
         if self.ambient_sliver.advance_frame_if_due(now_ms) {
             tick_inputs.ambient_tick_changed = true;
+        }
+
+        let breathing_active = self.window_is_active
+            && (self.is_right_drawer_hidden() || self.any_session_needs_attention());
+        if breathing_active {
+            if self
+                .sidebar_breathing_next_ms
+                .is_none_or(|deadline| now_ms >= deadline)
+            {
+                self.sidebar_breathing_next_ms =
+                    Some(now_ms.saturating_add(crate::theme::BREATHING_FRAME_INTERVAL_MS));
+                tick_inputs.sidebar_breathing_tick_changed = true;
+            }
+        } else {
+            self.sidebar_breathing_next_ms = None;
         }
 
         if self.toasts.prune_expired(now_ms) {
@@ -8639,7 +8694,11 @@ impl CockpitShell {
         let artifacts_visible = controller.is_panel_visible(PanelSlot::Artifact);
         let was_artifacts_visible = self.artifacts_was_visible;
         self.artifacts_was_visible = artifacts_visible;
+        let right_drawer_hidden = controller.active_right_drawer_tab().is_none();
         self.sync_modal_webview_occlusion();
+        if right_drawer_hidden {
+            self.dismiss_artifact_hover_preview_internal();
+        }
         if !tickets_visible && !self.kanban_modal.is_visible() {
             self.tickets.cancel_dispatch();
             self.tickets.dismiss_runbook_popover();
@@ -8650,9 +8709,11 @@ impl CockpitShell {
         if !was_artifacts_visible && artifacts_visible {
             self.reconcile_active_session_artifacts(false, cx);
         }
-        if was_tickets_visible != tickets_visible {
-            self.reschedule_deadline_timer(cx);
+        if !right_drawer_hidden && !self.any_session_needs_attention() {
+            self.sidebar_breathing_next_ms = None;
         }
+        self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+        self.reschedule_deadline_timer(cx);
     }
 
     /// Returns the current logical pixel width occupied by the Left Sessions Sidebar (`264.0` or `60.0`).
@@ -8703,7 +8764,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Cycles the Left Sidebar (`Expanded` / `Condensed`) and Right Drawer (open / collapsed sliver)
+    /// Cycles the Left Sidebar (`Expanded` / `Condensed`) and Right Drawer (open / hidden `0 px`)
     /// across all 4 panel layout states (`Cmd+B`), persisting `sidebar_mode` and syncing drawer side effects.
     pub(crate) fn cycle_panel_layout_panels(
         &mut self,
@@ -8737,7 +8798,7 @@ impl CockpitShell {
         }
     }
 
-    /// Begins a right-drawer width drag on single-click or collapses the Context Drawer to its 32 px sliver on double-click.
+    /// Begins a right-drawer width drag on single-click or hides the Context Drawer completely (`0 px`) on double-click.
     pub(crate) fn handle_right_drawer_resize_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -8777,7 +8838,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Collapses the unified right drawer into its 32 px sliver or reopens it on its last active tab.
+    /// Hides the unified right drawer completely (`0 px`) or reopens it on its last active tab.
     pub(crate) fn toggle_right_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.effective_speak_transcripts_enabled() {
             self.runtime.reset_last_right_drawer_tab_if_transcripts();
@@ -16349,9 +16410,14 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let now_ms = self.elapsed_ms();
+        let now_ms = if self.sim_mode {
+            SIM_BREATHING_NOW_MS
+        } else {
+            self.elapsed_ms()
+        };
         let colors = self.theme_colors;
         let controller = self.runtime.controller();
+        let right_drawer_hidden = controller.active_right_drawer_tab().is_none();
         let sidebar_mode = self.sidebar_mode;
         let active_sidebar_rename = if sidebar_mode == SidebarMode::Expanded {
             self.sidebar_rename
@@ -16384,6 +16450,7 @@ impl CockpitShell {
             active_buddy_picker_session_id,
             active_sidebar_drag,
             &self.sidebar_item_spans,
+            right_drawer_hidden,
             now_ms,
             colors,
             window,
@@ -16405,7 +16472,7 @@ impl CockpitShell {
         render_ambient_sliver(&self.ambient_sliver, self.theme_colors, cx).into_any_element()
     }
 
-    /// Builds lightweight deterministic WASM plugin summaries for the Context Drawer tile grid and collapsed sliver.
+    /// Builds lightweight deterministic WASM plugin summaries for the Context Drawer tile grid.
     fn context_drawer_wasm_plugin_summaries(&self) -> Vec<ContextDrawerWasmPluginSummary> {
         self.registered_wasm_panels
             .values()
@@ -16424,7 +16491,7 @@ impl CockpitShell {
             .collect()
     }
 
-    /// Renders the collapsible Context Drawer (or its 32 px collapsed sliver) inside `RightDrawerPanelView` for `AnyView::cached` isolation.
+    /// Renders the collapsible Context Drawer (or a zero-width empty element when hidden) inside `RightDrawerPanelView` for `AnyView::cached` isolation.
     fn render_right_drawer_panel_view(
         &mut self,
         window: &mut Window,
@@ -16442,30 +16509,15 @@ impl CockpitShell {
             viewport_width_px,
             sidebar_width_px,
         );
-        let wasm_plugins = self.context_drawer_wasm_plugin_summaries();
-        let dictation_visible = self.effective_speak_transcripts_enabled();
-        let control_visible = self.effective_control_tile_visible();
         let Some((active_tab, drawer_width_px)) =
             active_right_tab.zip(right_layout.open_drawer_width_px)
         else {
             self.dismiss_artifact_hover_preview_internal();
-            return render_right_drawer_sliver(
-                RightDrawerSliverProps {
-                    tickets_count: self.tickets.cached_grouped.total_count(),
-                    artifacts_count: valid_artifact_count(self.runtime.active_session_artifacts()),
-                    transcripts_count: self.transcripts_panel.transcripts.len(),
-                    speak_transcripts_enabled: dictation_visible,
-                    control_visible,
-                    tickets_syncing: self.tickets.is_syncing(),
-                    artifacts_loading: self.remote_artifact_fetch.in_flight_label().is_some(),
-                    transcripts_loading: self.transcripts_panel.loading,
-                    wasm_plugins: &wasm_plugins,
-                },
-                self.theme_colors,
-                cx,
-            )
-            .into_any_element();
+            return div().w_0().h_0().into_any_element();
         };
+        let wasm_plugins = self.context_drawer_wasm_plugin_summaries();
+        let dictation_visible = self.effective_speak_transcripts_enabled();
+        let control_visible = self.effective_control_tile_visible();
         let active_plugin = resolve_active_context_plugin(
             active_tab,
             self.active_context_override.as_ref(),
@@ -16885,13 +16937,14 @@ impl Render for CockpitShell {
             sidebar_width_px,
         );
         let right_drawer_open = right_layout.open_drawer_width_px.is_some();
-        let right_drawer_cached_style = StyleRefinement::default()
-            .flex_shrink_0()
-            .w(px(right_layout.rendered_panel_width_px))
-            .h_full()
-            .min_h_0();
-        let right_drawer_panel =
-            AnyView::from(self.right_drawer_view.clone()).cached(right_drawer_cached_style);
+        let right_drawer_panel = right_drawer_open.then(|| {
+            let right_drawer_cached_style = StyleRefinement::default()
+                .flex_shrink_0()
+                .w(px(right_layout.rendered_panel_width_px))
+                .h_full()
+                .min_h_0();
+            AnyView::from(self.right_drawer_view.clone()).cached(right_drawer_cached_style)
+        });
         let buddy_picker_overlay = active_buddy_picker.map(|picker| {
             let custom_buddy_list: Vec<Arc<CustomBuddyCharacter>> =
                 self.custom_buddy_characters.values().cloned().collect();
@@ -16969,7 +17022,6 @@ impl Render for CockpitShell {
 
         let toast_bottom_inset_px =
             resolve_toast_bottom_inset_px(status_bar_visible, right_drawer_open);
-        let toast_right_inset_px = resolve_toast_right_inset_px(right_drawer_open);
         let toast_overlay = render_toast_overlay(
             self.toasts.toasts(),
             &self.app_settings.notifications,
@@ -17097,7 +17149,7 @@ impl Render for CockpitShell {
                             .when_some(ambient_panel, |el, sliver| el.child(sliver))
                             .when_some(ambient_popover_overlay, |el, popover| el.child(popover)),
                     )
-                    .child(right_drawer_panel),
+                    .when_some(right_drawer_panel, |el, panel| el.child(panel)),
             )
             .when_some(buddy_picker_overlay, |el, picker| el.child(picker))
             .when_some(
@@ -17177,21 +17229,7 @@ impl Render for CockpitShell {
                     cx,
                 ))
             })
-            .when_some(toast_overlay, |el, overlay| {
-                if toast_right_inset_px > 0.0 {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .bottom_0()
-                            .right(px(toast_right_inset_px))
-                            .child(overlay),
-                    )
-                } else {
-                    el.child(overlay)
-                }
-            })
+            .when_some(toast_overlay, |el, overlay| el.child(overlay))
             .when_some(resize_drag_capture, |el, capture| el.child(capture))
             .when_some(sidebar_drag_capture, |el, capture| el.child(capture))
     }
@@ -18287,12 +18325,19 @@ const fn resolve_toast_bottom_inset_px(status_bar_visible: bool, right_drawer_op
     }
 }
 
-/// Computes right-edge toast clearance so bottom-right toasts never overlap the 32 px collapsed Right Drawer sliver (`RULE-027`).
-const fn resolve_toast_right_inset_px(right_drawer_open: bool) -> f32 {
-    if right_drawer_open {
-        0.0
+/// Monotonic millisecond timestamp pinned in `sim_mode` so `⌘B` breathing outline renders at peak brightness (`1_200 ms`, half of `CMD_B_BREATH_PERIOD_MS`).
+const SIM_BREATHING_NOW_MS: u64 = crate::theme::CMD_B_BREATH_PERIOD_MS / 2;
+
+/// Returns the next 20 Hz sidebar breathing deadline strictly while the Context Drawer is hidden or at least one Session needs attention (`0 Hz` otherwise, `RULE-024`).
+const fn sidebar_breathing_next_deadline_ms(
+    now_ms: u64,
+    right_drawer_hidden: bool,
+    any_session_needs_attention: bool,
+) -> Option<u64> {
+    if right_drawer_hidden || any_session_needs_attention {
+        Some(now_ms.saturating_add(crate::theme::BREATHING_FRAME_INTERVAL_MS))
     } else {
-        crate::theme::RIGHT_DRAWER_SLIVER_WIDTH_PX
+        None
     }
 }
 
@@ -19582,18 +19627,18 @@ fn build_file_palette_items(
         .collect()
 }
 
-/// Resolved right-side workspace layout widths across open Right Drawer and collapsed 32 px sliver states (`RULE-027`).
+/// Resolved right-side workspace layout widths across open Right Drawer and hidden `0 px` states (`RULE-027`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RightDrawerLayoutWidths {
-    /// Clamped logical width in pixels of the open Right Drawer, or `None` when collapsed into the sliver.
+    /// Clamped logical width in pixels of the open Right Drawer, or `None` when completely hidden.
     open_drawer_width_px: Option<f32>,
-    /// Rendered right-edge column width in pixels (`open_drawer_width_px` when open, `RIGHT_DRAWER_SLIVER_WIDTH_PX` when collapsed).
+    /// Rendered right-edge column width in pixels (`open_drawer_width_px` when open, `0.0` when hidden).
     rendered_panel_width_px: f32,
-    /// Right inset in logical pixels reserved for a mounted Artifact `WKWebView` (`0.0` when collapsed or on the `Tickets` tab).
+    /// Right inset in logical pixels reserved for a mounted Artifact `WKWebView` (`0.0` when hidden or on the `Tickets` tab).
     artifact_right_inset_px: f32,
 }
 
-/// Resolves the open Right Drawer width, rendered right-edge panel width (including the 32 px collapsed sliver),
+/// Resolves the open Right Drawer width, rendered right-edge panel width (`0.0` when hidden),
 /// and Artifact `WKWebView` right inset (`0.0` unless the `Artifact` tab is open) from one shared calculation (`RULE-027`).
 fn resolve_right_drawer_layout_widths(
     resize: &RightPanelResizeState,
@@ -19603,8 +19648,7 @@ fn resolve_right_drawer_layout_widths(
 ) -> RightDrawerLayoutWidths {
     let open_drawer_width_px = active_right_tab
         .map(|tab| resize.resolved_width_px(tab, viewport_width_px, sidebar_width_px));
-    let rendered_panel_width_px =
-        open_drawer_width_px.unwrap_or(crate::theme::RIGHT_DRAWER_SLIVER_WIDTH_PX);
+    let rendered_panel_width_px = open_drawer_width_px.unwrap_or(0.0);
     let artifact_right_inset_px = match (active_right_tab, open_drawer_width_px) {
         (Some(RightDrawerTab::Artifact), Some(width_px)) => width_px,
         _ => 0.0,
@@ -21327,11 +21371,19 @@ mod tests {
         assert_eq!(resolve_toast_bottom_inset_px(true, true), 0.0);
         assert_eq!(resolve_toast_bottom_inset_px(false, false), 0.0);
         assert_eq!(resolve_toast_bottom_inset_px(false, true), 0.0);
+        assert_eq!(sidebar_breathing_next_deadline_ms(1_000, false, false), None);
         assert_eq!(
-            resolve_toast_right_inset_px(false),
-            crate::theme::RIGHT_DRAWER_SLIVER_WIDTH_PX
+            sidebar_breathing_next_deadline_ms(1_000, true, false),
+            Some(1_000 + crate::theme::BREATHING_FRAME_INTERVAL_MS)
         );
-        assert_eq!(resolve_toast_right_inset_px(true), 0.0);
+        assert_eq!(
+            sidebar_breathing_next_deadline_ms(1_000, false, true),
+            Some(1_000 + crate::theme::BREATHING_FRAME_INTERVAL_MS)
+        );
+        assert_eq!(
+            sidebar_breathing_next_deadline_ms(u64::MAX, true, true),
+            Some(u64::MAX)
+        );
         assert_eq!(
             copy_text_for_history_target(Some("  /workspace/Office  "), "Fallback"),
             "/workspace/Office"
@@ -23034,7 +23086,7 @@ command = "true"
             resolve_right_drawer_layout_widths(&resize, None, viewport_width, sidebar_width),
             RightDrawerLayoutWidths {
                 open_drawer_width_px: None,
-                rendered_panel_width_px: crate::theme::RIGHT_DRAWER_SLIVER_WIDTH_PX,
+                rendered_panel_width_px: 0.0,
                 artifact_right_inset_px: 0.0,
             }
         );
@@ -23363,6 +23415,15 @@ command = "true"
         assert_eq!(buddy_sidebar_only, PanelDirtyMask::SIDEBAR);
         assert!(!buddy_sidebar_only.contains(PanelDirtyMask::TERMINAL));
         assert!(!buddy_sidebar_only.contains(PanelDirtyMask::SHELL_CHROME));
+
+        let breathing_sidebar_only = route_panel_dirty_mask(FrameDirtyInputs {
+            sidebar_breathing_tick_changed: true,
+            ..Default::default()
+        });
+        assert_eq!(breathing_sidebar_only, PanelDirtyMask::SIDEBAR);
+        assert!(!breathing_sidebar_only.contains(PanelDirtyMask::TERMINAL));
+        assert!(!breathing_sidebar_only.contains(PanelDirtyMask::RIGHT_DRAWER));
+        assert!(!breathing_sidebar_only.contains(PanelDirtyMask::SHELL_CHROME));
 
         let buddy_with_overlay = route_panel_dirty_mask(FrameDirtyInputs {
             buddy_tick_changed: true,

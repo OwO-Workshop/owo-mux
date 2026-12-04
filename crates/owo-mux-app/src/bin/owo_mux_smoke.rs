@@ -249,7 +249,7 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                     .map_err(|err| format!("failed to restore expanded sidebar: {err}"))?;
                 shell
                     .sim_toggle_panel(PanelSlot::Tickets, cx)
-                    .map_err(|err| format!("failed to collapse right drawer to sliver: {err}"))?;
+                    .map_err(|err| format!("failed to hide right drawer: {err}"))?;
                 Ok(())
             }
             SmokeShotId::ArtifactsTab => {
