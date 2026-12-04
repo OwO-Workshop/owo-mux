@@ -1044,6 +1044,8 @@ pub enum ShotDeltaKind {
     TerminalStyling,
     /// Right Drawer switched to the auto-detected `OwO Speak` `Dictation` 3rd tab (`15`).
     SpeakDictationTab,
+    /// Center Stage switched from Terminal to `owo-ui://mux/` (`Settings` active in Left Sidebar `MENUS`) (`16`).
+    CenterStageOwOUi,
 }
 
 /// Evaluates dimension and delta invariants for a non-baseline smoke shot compared to `baseline`.
@@ -1183,6 +1185,21 @@ pub fn evaluate_delta_shot_checks(
                 "right_drawer_speak_dictation_not_blank",
                 candidate,
                 regions.right_drawer,
+            )?);
+            return Ok(checks);
+        }
+        ShotDeltaKind::CenterStageOwOUi => {
+            checks.push(check_region_delta(
+                "center_stage_owo_ui_delta",
+                baseline,
+                candidate,
+                regions.terminal,
+                MIN_TERMINAL_STYLING_DIFF_RATIO,
+            )?);
+            checks.push(check_panel_non_blank(
+                "center_stage_owo_ui_not_blank",
+                candidate,
+                regions.terminal,
             )?);
             return Ok(checks);
         }

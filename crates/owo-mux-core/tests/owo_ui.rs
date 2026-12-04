@@ -1,0 +1,484 @@
+//! Unit and real `AF_UNIX` integration tests for `owo_ui` (`#298`).
+
+use std::fs;
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+
+use owo_mux_core::{
+    CenterStageView, CoreError, OWO_UI_MAX_POST_BODY_BYTES, OWO_UI_STRICT_CSP, OwOUiSurface,
+    SidebarMenuInstalledProducts, SidebarMenuTarget, ThemeColors, ThemePreset,
+    build_owo_artifact_uri, build_sidebar_menu_items, default_owo_ui_socket_path_from,
+    fetch_owo_ui_unix_socket, format_owo_ui_http_request, is_owo_ui_socket_unavailable_error,
+    parse_owo_artifact_request_path, parse_owo_ui_http_response, parse_owo_ui_request_target,
+    render_owo_ui_offline_fallback_html, resolve_owo_cli_binary_in, resolve_scoped_artifact_file,
+};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self, std::io::Error> {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir();
+        let path = base.join(format!("owo-ui-{prefix}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn surface_enum_roundtrips_all_seven_variants_and_rejects_unknowns() {
+    assert_eq!(OwOUiSurface::ALL.len(), 7);
+    for surface in OwOUiSurface::ALL {
+        assert_eq!(OwOUiSurface::parse(surface.as_str()), Some(surface));
+        assert_eq!(
+            OwOUiSurface::parse(&surface.as_str().to_ascii_uppercase()),
+            Some(surface)
+        );
+        assert_eq!(OwOUiSurface::from_json(&surface.to_json()), Some(surface));
+        assert_eq!(surface.uri(), format!("owo-ui://{}/", surface.as_str()));
+        assert!(!surface.label().is_empty());
+        assert!(!surface.glyph().is_empty());
+    }
+    assert_eq!(OwOUiSurface::parse(""), None);
+    assert_eq!(OwOUiSurface::parse("http://example.com"), None);
+    assert_eq!(OwOUiSurface::parse("admin"), None);
+    assert_eq!(OwOUiSurface::parse("mux/extra"), None);
+}
+
+#[test]
+fn center_stage_view_helpers_and_json_serialization() {
+    let terminal = CenterStageView::Terminal;
+    assert!(terminal.is_terminal());
+    assert_eq!(terminal.surface(), None);
+    assert_eq!(terminal.artifact_path(), None);
+    assert_eq!(terminal.kind_str(), "terminal");
+    assert_eq!(terminal.title(), "Terminal");
+    let term_json = terminal.to_json();
+    assert_eq!(
+        term_json.get("kind").and_then(|v| v.as_str()),
+        Some("terminal")
+    );
+
+    let ui = CenterStageView::OwOUi {
+        surface: OwOUiSurface::Mux,
+    };
+    assert!(!ui.is_terminal());
+    assert_eq!(ui.surface(), Some(OwOUiSurface::Mux));
+    assert_eq!(ui.kind_str(), "owo_ui");
+    assert_eq!(ui.title(), "Settings");
+    let ui_json = ui.to_json();
+    assert_eq!(ui_json.get("surface").and_then(|v| v.as_str()), Some("mux"));
+
+    let artifact = CenterStageView::Artifact {
+        path: PathBuf::from("/workspace/report.html"),
+        title: "Audit Report".to_string(),
+    };
+    assert!(!artifact.is_terminal());
+    assert_eq!(artifact.surface(), None);
+    assert_eq!(
+        artifact.artifact_path(),
+        Some(Path::new("/workspace/report.html"))
+    );
+    assert_eq!(artifact.kind_str(), "artifact");
+    assert_eq!(artifact.title(), "Audit Report");
+    let art_json = artifact.to_json();
+    assert_eq!(
+        art_json.get("artifact_path").and_then(|v| v.as_str()),
+        Some("/workspace/report.html")
+    );
+}
+
+#[test]
+fn parse_owo_ui_request_target_maps_valid_uris_and_fails_closed_on_attacks() -> Result<(), CoreError>
+{
+    assert_eq!(
+        parse_owo_ui_request_target("owo-ui://mux")?,
+        (OwOUiSurface::Mux, "/mux".to_string())
+    );
+    assert_eq!(
+        parse_owo_ui_request_target("owo-ui://config/")?,
+        (OwOUiSurface::Config, "/config".to_string())
+    );
+    assert_eq!(
+        parse_owo_ui_request_target("owo-ui://speak/?tab=vault")?,
+        (OwOUiSurface::Speak, "/speak?tab=vault".to_string())
+    );
+    assert_eq!(
+        parse_owo_ui_request_target("owo-ui://mux/tokens/tokens.css")?,
+        (OwOUiSurface::Mux, "/tokens/tokens.css".to_string())
+    );
+    assert_eq!(
+        parse_owo_ui_request_target("owo-ui://approve/api/approve/list?limit=10")?,
+        (
+            OwOUiSurface::Approve,
+            "/api/approve/list?limit=10".to_string()
+        )
+    );
+    assert_eq!(
+        parse_owo_ui_request_target("owo-ui://hardware/#section-1")?,
+        (OwOUiSurface::Hardware, "/hardware".to_string())
+    );
+
+    let rejected = [
+        "",
+        "http://mux/",
+        "https://example.com/",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "owo-ui://",
+        "owo-ui:///mux",
+        "owo-ui://unknown/",
+        "owo-ui://mux:8080/",
+        "owo-ui://user@mux/",
+        "owo-ui://mux/../secret",
+        "owo-ui://mux/tokens/../../etc/passwd",
+        "owo-ui://mux/%2e%2e/secret",
+        "owo-ui://mux/%2E%2E/secret",
+        "owo-ui://mux/%2fetc/passwd",
+        "owo-ui://mux/%5cetc/passwd",
+        "owo-ui://mux/a%00b",
+        "owo-ui://mux\\secret",
+        "owo-ui://mux/\r\nX-Injected: 1",
+        "owo-ui://mux/\0",
+    ];
+    for uri in rejected {
+        assert!(
+            parse_owo_ui_request_target(uri).is_err(),
+            "URI `{uri}` must be rejected fail-closed"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scoped_owo_artifact_uri_and_symlink_escape_checks() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("artifact-scope")?;
+    let outside = TempDir::new("artifact-outside")?;
+    let nested = dir.path().join("assets");
+    fs::create_dir_all(&nested)?;
+    let html_file = dir.path().join("my report.html");
+    fs::write(&html_file, "<h1>Report</h1>")?;
+    let css_file = nested.join("style.css");
+    fs::write(&css_file, "body{}")?;
+    let secret_file = outside.path().join("secret.txt");
+    fs::write(&secret_file, "top-secret")?;
+
+    let uri = build_owo_artifact_uri("my report.html");
+    assert_eq!(uri, "owo-artifact://local/my%20report.html");
+    let rel = parse_owo_artifact_request_path(&uri)?;
+    assert_eq!(rel, "my report.html");
+    let (resolved, mime) = resolve_scoped_artifact_file(dir.path(), &rel)?;
+    assert_eq!(resolved, fs::canonicalize(&html_file)?);
+    assert_eq!(mime, "text/html; charset=utf-8");
+
+    let (resolved_css, css_mime) = resolve_scoped_artifact_file(dir.path(), "assets/style.css")?;
+    assert_eq!(resolved_css, fs::canonicalize(&css_file)?);
+    assert_eq!(css_mime, "text/css; charset=utf-8");
+
+    assert!(parse_owo_artifact_request_path("owo-artifact://evil/index.html").is_err());
+    assert!(parse_owo_artifact_request_path("owo-artifact://local/../secret.txt").is_err());
+    assert!(parse_owo_artifact_request_path("owo-artifact://local/%2e%2e/secret.txt").is_err());
+    assert!(parse_owo_artifact_request_path("http://127.0.0.1/index.html").is_err());
+
+    #[cfg(unix)]
+    {
+        let escaped_link = dir.path().join("escape.html");
+        symlink(&secret_file, &escaped_link)?;
+        assert!(resolve_scoped_artifact_file(dir.path(), "escape.html").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn resolve_owo_cli_binary_checks_only_trusted_locations() -> Result<(), Box<dyn std::error::Error>>
+{
+    let home = TempDir::new("cli-home")?;
+    let brew_dir = TempDir::new("cli-brew")?;
+    let brew_bin = brew_dir.path().join("owo");
+
+    assert_eq!(resolve_owo_cli_binary_in(Some(home.path()), Some(&brew_bin)), None);
+
+    fs::write(&brew_bin, "#!/bin/sh\n")?;
+    #[cfg(unix)]
+    fs::set_permissions(&brew_bin, fs::Permissions::from_mode(0o644))?;
+    #[cfg(unix)]
+    assert_eq!(
+        resolve_owo_cli_binary_in(Some(home.path()), Some(&brew_bin)),
+        None
+    );
+
+    #[cfg(unix)]
+    fs::set_permissions(&brew_bin, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(
+        resolve_owo_cli_binary_in(Some(home.path()), Some(&brew_bin)),
+        Some(brew_bin.clone())
+    );
+
+    let local_bin = home.path().join(".local/bin/owo");
+    if let Some(parent) = local_bin.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&local_bin, "#!/bin/sh\n")?;
+    #[cfg(unix)]
+    fs::set_permissions(&local_bin, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(
+        resolve_owo_cli_binary_in(Some(home.path()), Some(&brew_bin)),
+        Some(local_bin)
+    );
+    Ok(())
+}
+
+#[test]
+fn default_socket_path_uses_canonical_app_support_location() {
+    let home = Path::new("/Users/tester");
+    let sock = default_owo_ui_socket_path_from(Some(home), None);
+    assert_eq!(
+        sock,
+        Some(PathBuf::from(
+            "/Users/tester/Library/Application Support/owo/ui.sock"
+        ))
+    );
+}
+
+#[test]
+fn http_request_and_response_framing_enforces_limits_and_csp() -> Result<(), CoreError> {
+    let get_req = format_owo_ui_http_request(OwOUiSurface::Mux, "GET", "/mux", None, &[])?;
+    let get_str = std::str::from_utf8(&get_req)
+        .map_err(|err| CoreError::backend("utf8", err.to_string()))?;
+    assert!(get_str.starts_with("GET /mux HTTP/1.1\r\n"));
+    assert!(get_str.contains("Host: owo-ui\r\n"));
+    assert!(get_str.contains("Origin: owo-ui://mux\r\n"));
+    assert!(get_str.contains("Connection: close\r\n"));
+
+    let post_req = format_owo_ui_http_request(
+        OwOUiSurface::Config,
+        "POST",
+        "/api/config/set",
+        Some("application/json"),
+        br#"{"key":"theme"}"#,
+    )?;
+    let post_str = std::str::from_utf8(&post_req)
+        .map_err(|err| CoreError::backend("utf8", err.to_string()))?;
+    assert!(post_str.contains("Content-Length: 15\r\n"));
+    assert!(post_str.contains("Content-Type: application/json\r\n"));
+    assert!(post_str.ends_with(r#"{"key":"theme"}"#));
+
+    assert!(format_owo_ui_http_request(OwOUiSurface::Mux, "DELETE", "/mux", None, &[]).is_err());
+    assert!(format_owo_ui_http_request(OwOUiSurface::Mux, "GET", "/mux", None, b"body").is_err());
+    let oversized = vec![b'a'; OWO_UI_MAX_POST_BODY_BYTES + 1];
+    assert!(
+        format_owo_ui_http_request(OwOUiSurface::Mux, "POST", "/api/config/set", None, &oversized)
+            .is_err()
+    );
+
+    let parsed = parse_owo_ui_http_response(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 5\r\n\r\nhello",
+    )?;
+    assert_eq!(parsed.status, 200);
+    assert_eq!(parsed.content_type, "text/html; charset=utf-8");
+    assert_eq!(parsed.csp, OWO_UI_STRICT_CSP);
+    assert_eq!(parsed.body, b"hello");
+
+    assert!(parse_owo_ui_http_response(b"not-http").is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn fetch_owo_ui_unix_socket_roundtrips_get_and_post_and_fails_closed_on_bad_modes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("sock-roundtrip")?;
+    let sock_path = dir.path().join("ui.sock");
+
+    let missing_err = match fetch_owo_ui_unix_socket(
+        &sock_path,
+        OwOUiSurface::Mux,
+        "GET",
+        "/mux",
+        None,
+        &[],
+    ) {
+        Ok(_) => return Err("missing socket must fail".into()),
+        Err(err) => err,
+    };
+    assert!(is_owo_ui_socket_unavailable_error(&missing_err));
+
+    let listener = UnixListener::bind(&sock_path)?;
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o644))?;
+    let bad_mode_err = match fetch_owo_ui_unix_socket(
+        &sock_path,
+        OwOUiSurface::Mux,
+        "GET",
+        "/mux",
+        None,
+        &[],
+    ) {
+        Ok(_) => return Err("0644 socket must fail closed".into()),
+        Err(err) => err,
+    };
+    assert!(!is_owo_ui_socket_unavailable_error(&bad_mode_err));
+
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
+    let bad_dir_err = match fetch_owo_ui_unix_socket(
+        &sock_path,
+        OwOUiSurface::Mux,
+        "GET",
+        "/mux",
+        None,
+        &[],
+    ) {
+        Ok(_) => return Err("0755 parent dir must fail closed".into()),
+        Err(err) => err,
+    };
+    assert!(!is_owo_ui_socket_unavailable_error(&bad_dir_err));
+
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let link_path = dir.path().join("link.sock");
+    symlink(&sock_path, &link_path)?;
+    let link_err = match fetch_owo_ui_unix_socket(
+        &link_path,
+        OwOUiSurface::Mux,
+        "GET",
+        "/mux",
+        None,
+        &[],
+    ) {
+        Ok(_) => return Err("symlink socket must fail closed".into()),
+        Err(err) => err,
+    };
+    assert!(!is_owo_ui_socket_unavailable_error(&link_err));
+
+    let server_handle = thread::spawn(move || -> Result<Vec<String>, std::io::Error> {
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept()?;
+            let mut req_buf = Vec::new();
+            stream.read_to_end(&mut req_buf)?;
+            let req_text = String::from_utf8_lossy(&req_buf).into_owned();
+            let resp = if req_text.starts_with("POST /api/theme ") {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 12\r\n\r\n<h1>Mux</h1>"
+            };
+            received.push(req_text);
+            stream.write_all(resp.as_bytes())?;
+            stream.flush()?;
+        }
+        Ok(received)
+    });
+
+    let get_resp =
+        fetch_owo_ui_unix_socket(&sock_path, OwOUiSurface::Mux, "GET", "/mux", None, &[])?;
+    assert_eq!(get_resp.status, 200);
+    assert_eq!(get_resp.content_type, "text/html; charset=utf-8");
+    assert_eq!(get_resp.csp, OWO_UI_STRICT_CSP);
+    assert_eq!(get_resp.body, b"<h1>Mux</h1>");
+
+    let post_resp = fetch_owo_ui_unix_socket(
+        &sock_path,
+        OwOUiSurface::Mux,
+        "POST",
+        "/api/theme",
+        Some("application/json"),
+        br#"{"preset":"nord"}"#,
+    )?;
+    assert_eq!(post_resp.status, 200);
+    assert_eq!(post_resp.content_type, "application/json");
+    assert_eq!(post_resp.csp, OWO_UI_STRICT_CSP);
+    assert_eq!(post_resp.body, br#"{"ok":true}"#);
+
+    let received = server_handle
+        .join()
+        .map_err(|_| "server thread panicked")??;
+    assert_eq!(received.len(), 2);
+    assert!(received[0].contains("Origin: owo-ui://mux\r\n"));
+    assert!(received[1].contains("Content-Length: 17\r\n"));
+    Ok(())
+}
+
+#[test]
+fn offline_fallback_html_is_self_contained_theme_matched_and_escaped() {
+    let html = render_owo_ui_offline_fallback_html(
+        OwOUiSurface::Mux,
+        ThemeColors::from_preset(ThemePreset::Nord),
+        "socket <missing> & \"offline\"",
+    );
+    assert!(!html.contains("<script"));
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("https://"));
+    assert!(html.contains("socket &lt;missing&gt; &amp; &quot;offline&quot;"));
+    assert!(html.contains("owo-ui://mux/"));
+    assert!(html.contains("Settings is offline"));
+}
+
+#[test]
+fn sidebar_menu_items_include_settings_detected_products_and_active_artifact() {
+    let minimal = build_sidebar_menu_items(
+        SidebarMenuInstalledProducts::default(),
+        &CenterStageView::Terminal,
+    );
+    assert_eq!(minimal.len(), 1);
+    assert_eq!(minimal[0].label, "Settings");
+    assert_eq!(minimal[0].target, SidebarMenuTarget::OwOUi(OwOUiSurface::Mux));
+    assert!(!minimal[0].active);
+
+    let active_mux = build_sidebar_menu_items(
+        SidebarMenuInstalledProducts {
+            owo_cli: true,
+            speak: true,
+            hardware: false,
+            harness: true,
+        },
+        &CenterStageView::OwOUi {
+            surface: OwOUiSurface::Mux,
+        },
+    );
+    let labels: Vec<&str> = active_mux.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec![
+            "Settings",
+            "OwO Control",
+            "OwO Speak",
+            "OwO Harness",
+            "Approvals"
+        ]
+    );
+    assert!(active_mux[0].active);
+    assert!(!active_mux[1].active);
+
+    let with_artifact = build_sidebar_menu_items(
+        SidebarMenuInstalledProducts::default(),
+        &CenterStageView::Artifact {
+            path: PathBuf::from("/workspace/plan.html"),
+            title: "Plan Preview".to_string(),
+        },
+    );
+    assert_eq!(with_artifact.len(), 2);
+    assert_eq!(with_artifact[1].label, "Plan Preview");
+    assert!(with_artifact[1].active);
+}

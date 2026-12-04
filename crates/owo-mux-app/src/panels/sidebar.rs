@@ -8,7 +8,7 @@ use gpui::{
 };
 use owo_mux_core::{
     CockpitController, ContextUsageLevel, Host, HostId, HostKind, PanelSlot, Session, SessionId,
-    SessionStatus, SidebarMode, ThemeColors,
+    SessionStatus, SidebarMenuItem, SidebarMode, ThemeColors,
 };
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
@@ -1613,6 +1613,177 @@ fn render_shortcut_strip(
     strip
 }
 
+/// Renders the Left Sidebar `MENUS` section below `SESSIONS` in Expanded mode (always above the `24 px` shortcut footer).
+fn render_expanded_sidebar_menus(
+    menu_items: &[SidebarMenuItem],
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> AnyElement {
+    let mut section = div()
+        .id("sidebar-menus-section")
+        .flex_shrink_0()
+        .w_full()
+        .border_t_1()
+        .border_color(rgb(colors.border_subtle))
+        .px_2()
+        .pt_1p5()
+        .pb_1p5()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .px_1()
+                .pb_0p5()
+                .text_size(px(theme::SIDEBAR_META_FONT_PX))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.text_muted))
+                .child("MENUS"),
+        );
+
+    for item in menu_items {
+        let target = item.target.clone();
+        let active = item.active;
+        let menu_row = div()
+            .id(SharedString::from(item.id.clone()))
+            .w_full()
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .border_1()
+            .border_color(if active {
+                rgb(colors.border_accent)
+            } else {
+                rgba(TRANSPARENT_RGBA)
+            })
+            .bg(if active {
+                rgb(colors.bg_surface_active)
+            } else {
+                rgb(colors.bg_panel)
+            })
+            .hover(|style| {
+                style
+                    .bg(rgb(colors.bg_surface_hover))
+                    .text_color(rgb(colors.text_primary))
+            })
+            .tooltip(simple_tooltip_builder(item.tooltip.clone(), colors))
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, _, window, cx| {
+                    cx.stop_propagation();
+                    shell.activate_sidebar_menu_target(target.clone(), window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(if active {
+                        rgb(colors.accent_primary)
+                    } else {
+                        rgb(colors.text_muted)
+                    })
+                    .child(item.glyph),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        rgb(colors.text_primary)
+                    } else {
+                        rgb(colors.text_secondary)
+                    })
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(item.label.clone()),
+            );
+        section = section.child(menu_row);
+    }
+
+    section.into_any_element()
+}
+
+/// Renders compact icon-only `MENUS` buttons in Condensed rail mode right above the bottom footer controls.
+fn render_condensed_sidebar_menus(
+    menu_items: &[SidebarMenuItem],
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> AnyElement {
+    let mut stack = div()
+        .id("sidebar-condensed-menus-section")
+        .flex_shrink_0()
+        .w_full()
+        .border_t_1()
+        .border_color(rgb(colors.border_subtle))
+        .py_1()
+        .px_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1();
+
+    for item in menu_items {
+        let target = item.target.clone();
+        let active = item.active;
+        let btn = div()
+            .id(SharedString::from(format!("condensed-{}", item.id)))
+            .flex_shrink_0()
+            .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
+            .h(px(26.0))
+            .rounded_md()
+            .cursor_pointer()
+            .border_1()
+            .border_color(if active {
+                rgb(colors.border_accent)
+            } else {
+                rgb(colors.border_subtle)
+            })
+            .bg(if active {
+                rgb(colors.bg_surface_active)
+            } else {
+                rgb(colors.bg_surface)
+            })
+            .hover(|style| {
+                style
+                    .bg(rgb(colors.bg_surface_hover))
+                    .border_color(rgb(colors.border_accent))
+            })
+            .tooltip(simple_tooltip_builder(item.tooltip.clone(), colors))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .text_color(if active {
+                rgb(colors.accent_primary)
+            } else {
+                rgb(colors.text_secondary)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, _, window, cx| {
+                    cx.stop_propagation();
+                    shell.activate_sidebar_menu_target(target.clone(), window, cx);
+                }),
+            )
+            .child(item.glyph);
+        stack = stack.child(btn);
+    }
+
+    stack.into_any_element()
+}
+
 /// Renders the compact 60 px Condensed icon-only Sessions rail with a clean header expand toggle,
 /// dedicated blue `+` launch strip, collapsible folder tiles, centered 44×44 Buddy tiles with rich hover tooltips, and stacked icon footer.
 #[allow(clippy::too_many_arguments)]
@@ -1620,6 +1791,7 @@ fn render_condensed_sidebar_panel(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
     display_items: &[SidebarDisplayItem],
+    menu_items: &[SidebarMenuItem],
     active_picker_session_id: Option<SessionId>,
     active_drag: Option<&SessionDragReorderState>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
@@ -2109,6 +2281,9 @@ fn render_condensed_sidebar_panel(
                 ),
         )
         .child(session_list)
+        .when(!menu_items.is_empty(), |el| {
+            el.child(render_condensed_sidebar_menus(menu_items, colors, cx))
+        })
         .child(footer_controls);
 
     div()
@@ -2144,6 +2319,7 @@ pub(crate) fn render_sidebar_panel(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
     sidebar_mode: SidebarMode,
+    menu_items: &[SidebarMenuItem],
     active_rename: Option<&InlineSidebarRename>,
     active_picker_session_id: Option<SessionId>,
     active_drag: Option<&SessionDragReorderState>,
@@ -2177,6 +2353,7 @@ pub(crate) fn render_sidebar_panel(
             controller,
             buddies_state,
             &display_items,
+            menu_items,
             active_picker_session_id,
             active_drag,
             item_spans,
@@ -2956,6 +3133,9 @@ pub(crate) fn render_sidebar_panel(
                 ),
         )
         .child(session_list)
+        .when(!menu_items.is_empty(), |el| {
+            el.child(render_expanded_sidebar_menus(menu_items, colors, cx))
+        })
         .child(render_shortcut_strip(
             right_drawer_hidden,
             now_ms,

@@ -130,10 +130,11 @@ fn smoke_binary_renders_all_fourteen_screenshots_and_passes_all_invariants() -> 
         .get("shots")
         .and_then(|v| v.as_array())
         .ok_or_else(|| CoreError::backend("smoke_e2e", "manifest missing shots array"))?;
-    assert_eq!(shots.len(), 14, "expected 14 shots in manifest");
+    assert_eq!(shots.len(), 16, "expected 16 shots in manifest");
 
     let mut saw_terminal_styled = false;
     let mut saw_settings_terminal_tab = false;
+    let mut saw_center_stage_owo_ui = false;
     for shot in shots {
         assert_eq!(
             shot.get("checks_passed").and_then(|v| v.as_bool()),
@@ -178,11 +179,18 @@ fn smoke_binary_renders_all_fourteen_screenshots_and_passes_all_invariants() -> 
                 (SETTINGS_WINDOW_HEIGHT_PX.round() as u32).saturating_mul(backing_scale)
             );
         }
+        if file == "16-center-stage-owo-ui.png" {
+            saw_center_stage_owo_ui = true;
+        }
     }
     assert!(saw_terminal_styled, "missing 13-terminal-styled.png");
     assert!(
         saw_settings_terminal_tab,
         "missing 14-settings-terminal-tab.png"
+    );
+    assert!(
+        saw_center_stage_owo_ui,
+        "missing 16-center-stage-owo-ui.png"
     );
 
     Ok(())

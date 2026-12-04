@@ -43,6 +43,7 @@ enum SmokeShotId {
     TerminalStyled,
     SettingsTerminalTab,
     SpeakDictationTab,
+    CenterStageOwOUi,
 }
 
 /// Verification strategy executed on each captured screenshot.
@@ -161,6 +162,12 @@ const SMOKE_SHOT_PLAN: &[SmokeShotSpec] = &[
         file: "15-speak-dictation-tab.png",
         verification: SmokeShotVerification::Delta(ShotDeltaKind::SpeakDictationTab),
     },
+    SmokeShotSpec {
+        id: SmokeShotId::CenterStageOwOUi,
+        name: "16-center-stage-owo-ui",
+        file: "16-center-stage-owo-ui.png",
+        verification: SmokeShotVerification::Delta(ShotDeltaKind::CenterStageOwOUi),
+    },
 ];
 
 fn main() -> ExitCode {
@@ -210,9 +217,9 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
         SimFixture, ToggleCommandPalette, ToggleSystemMonitor, ToggleTicketsKanban,
     };
     use owo_mux_core::{
-        AmbientPreset, PanelSlot, RightDrawerTab, SettingsTab, SidebarMode, SpeakSnippet,
-        SpeakStatus, SpeakTranscriptMode, SpeakTranscriptSummary, TerminalCursorStyle,
-        TerminalPalettePreset, TerminalSettingsUpdate, UiNavigationTarget,
+        AmbientPreset, OwOUiSurface, PanelSlot, RightDrawerTab, SettingsTab, SidebarMode,
+        SpeakSnippet, SpeakStatus, SpeakTranscriptMode, SpeakTranscriptSummary,
+        TerminalCursorStyle, TerminalPalettePreset, TerminalSettingsUpdate, UiNavigationTarget,
     };
 
     /// Thin root view wrapping `Result<Entity<CockpitShell>, String>` so startup errors propagate cleanly without panicking (`RULE-025`).
@@ -462,6 +469,15 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                 shell
                     .sim_navigate_ui(UiNavigationTarget::RightTab(RightDrawerTab::Transcripts), cx)
                     .map_err(|err| format!("failed to open speak dictation tab: {err}"))?;
+                Ok(())
+            }
+            SmokeShotId::CenterStageOwOUi => {
+                shell
+                    .sim_navigate_ui(UiNavigationTarget::RightTab(RightDrawerTab::Tickets), cx)
+                    .map_err(|err| format!("failed to restore tickets tab: {err}"))?;
+                shell
+                    .sim_open_ui_surface(OwOUiSurface::Mux, cx)
+                    .map_err(|err| format!("failed to open center-stage owo-ui://mux/: {err}"))?;
                 Ok(())
             }
         }
@@ -949,8 +965,8 @@ mod tests {
     };
 
     #[test]
-    fn smoke_shot_plan_covers_all_fifteen_unique_ui_states_in_order() {
-        assert_eq!(SMOKE_SHOT_PLAN.len(), 15);
+    fn smoke_shot_plan_covers_all_sixteen_unique_ui_states_in_order() {
+        assert_eq!(SMOKE_SHOT_PLAN.len(), 16);
         assert_eq!(SMOKE_SHOT_PLAN[0].id, SmokeShotId::DefaultExpanded);
         assert_eq!(SMOKE_SHOT_PLAN[0].verification, SmokeShotVerification::Baseline);
         assert_eq!(SMOKE_SHOT_PLAN[0].file, "01-default-expanded.png");
@@ -1030,6 +1046,10 @@ mod tests {
         assert_eq!(
             SMOKE_SHOT_PLAN[14].verification,
             SmokeShotVerification::Delta(ShotDeltaKind::SpeakDictationTab)
+        );
+        assert_eq!(
+            SMOKE_SHOT_PLAN[15].verification,
+            SmokeShotVerification::Delta(ShotDeltaKind::CenterStageOwOUi)
         );
         assert!(!COMMAND_PALETTE_LIVE_QUERY.trim().is_empty());
     }

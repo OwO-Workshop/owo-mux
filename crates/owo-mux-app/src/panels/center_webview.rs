@@ -1,0 +1,1062 @@
+//! Generic Center Stage native macOS `WKWebView` host (`#298`) rendering allowlisted
+//! `owo-ui://<surface>/` surfaces over `0600` `AF_UNIX` and scoped local HTML artifacts
+//! via `owo-artifact://local/<path>` — zero TCP ports, zero external network requests.
+
+use std::borrow::Cow;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, Context, FontWeight, MouseButton, Window, canvas, div, prelude::*, px, rgb,
+};
+use owo_mux_core::{
+    CenterStageView, CoreError, OWO_ARTIFACT_SCHEME, OWO_UI_SCHEME, OWO_UI_STRICT_CSP,
+    OwOUiSurface, ThemeColors, WebViewBounds, build_owo_artifact_uri, default_owo_ui_socket_path,
+    fetch_owo_ui_unix_socket, is_owo_ui_socket_unavailable_error, parse_owo_artifact_request_path,
+    parse_owo_ui_request_target, render_owo_ui_offline_fallback_html, resolve_owo_cli_binary,
+    resolve_scoped_artifact_file,
+};
+#[cfg(unix)]
+use owo_mux_core::validate_owo_ui_socket_path_before_connect;
+use wry::dpi::{LogicalPosition, LogicalSize};
+use wry::http::{Request, Response, StatusCode, header};
+use wry::{Rect, WebView, WebViewBuilder};
+
+use crate::cockpit_shell::CockpitShell;
+use crate::panels::simple_tooltip_builder;
+
+/// Fixed logical height in pixels of the slim Center Stage header bar (`← Back to Terminal` | title | actions).
+pub(crate) const CENTER_STAGE_HEADER_HEIGHT_PX: f32 = 30.0;
+/// Maximum file size in bytes served by `owo-artifact://` from a validated local artifact directory (`16 MiB`).
+const MAX_LOCAL_ARTIFACT_ASSET_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum milliseconds spent polling for `ui.sock` after lazily spawning `owo ui serve-socket`.
+const SERVE_SOCKET_WAIT_BUDGET_MS: u64 = 800;
+/// Polling interval in milliseconds while waiting for `ui.sock` readiness after lazy spawn.
+const SERVE_SOCKET_POLL_STEP_MS: u64 = 40;
+/// Minimum cooldown in milliseconds between lazy `owo ui serve-socket` spawn attempts.
+const SERVE_SOCKET_SPAWN_COOLDOWN_MS: u64 = 3_000;
+
+/// Shared synchronized state read by custom `WKURLSchemeHandler` callbacks off the GPUI thread.
+#[derive(Debug)]
+struct CenterWebViewProtocolState {
+    /// Latest resolved `ThemeColors` used when rendering the offline fallback HTML document.
+    theme: RwLock<ThemeColors>,
+    /// Authorized canonical root directory for `owo-artifact://local/...`, or `None` when no local artifact is open.
+    artifact_root: RwLock<Option<PathBuf>>,
+    /// Timestamp of the last lazy `owo ui serve-socket` spawn attempt preventing concurrent spawn storms.
+    last_spawn_attempt: Mutex<Option<Instant>>,
+}
+
+impl CenterWebViewProtocolState {
+    fn new(theme: ThemeColors) -> Self {
+        Self {
+            theme: RwLock::new(theme),
+            artifact_root: RwLock::new(None),
+            last_spawn_attempt: Mutex::new(None),
+        }
+    }
+
+    fn current_theme(&self) -> ThemeColors {
+        self.theme
+            .read()
+            .map(|guard| *guard)
+            .unwrap_or_else(|poisoned| *poisoned.into_inner())
+    }
+
+    fn set_theme(&self, theme: ThemeColors) {
+        match self.theme.write() {
+            Ok(mut guard) => *guard = theme,
+            Err(poisoned) => *poisoned.into_inner() = theme,
+        }
+    }
+
+    fn current_artifact_root(&self) -> Option<PathBuf> {
+        self.artifact_root
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    fn set_artifact_root(&self, root: Option<PathBuf>) {
+        match self.artifact_root.write() {
+            Ok(mut guard) => *guard = root,
+            Err(poisoned) => *poisoned.into_inner() = root,
+        }
+    }
+
+    fn claim_spawn_slot(&self) -> bool {
+        let now = Instant::now();
+        let cooldown = Duration::from_millis(SERVE_SOCKET_SPAWN_COOLDOWN_MS);
+        let mut guard = match self.last_spawn_attempt.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(prev) = *guard
+            && now.duration_since(prev) < cooldown
+        {
+            return false;
+        }
+        *guard = Some(now);
+        true
+    }
+}
+
+/// Returns `true` ONLY for allowlisted `owo-ui://` or `owo-artifact://` URIs; rejects all network/file/js navigations.
+pub(crate) fn is_allowed_center_webview_navigation(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let ui_prefix = format!("{OWO_UI_SCHEME}://");
+    if trimmed
+        .get(..ui_prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(&ui_prefix))
+    {
+        return parse_owo_ui_request_target(trimmed).is_ok();
+    }
+    let artifact_prefix = format!("{OWO_ARTIFACT_SCHEME}://");
+    if trimmed
+        .get(..artifact_prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(&artifact_prefix))
+    {
+        return parse_owo_artifact_request_path(trimmed).is_ok();
+    }
+    false
+}
+
+/// Builds a `wry::http::Response` with status, `Content-Type`, strict CSP, and `Cache-Control: no-store`.
+fn build_http_response(
+    status: u16,
+    content_type: &str,
+    csp: Option<&'static str>,
+    body: Vec<u8>,
+) -> Response<Cow<'static, [u8]>> {
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = Response::builder()
+        .status(code)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Content-Type-Options", "nosniff");
+    if let Some(policy) = csp {
+        builder = builder.header("Content-Security-Policy", policy);
+    }
+    builder.body(Cow::Owned(body)).unwrap_or_else(|_| {
+        let mut fallback = Response::new(Cow::Borrowed(b"response build failed".as_slice()));
+        *fallback.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        fallback
+    })
+}
+
+/// Returns `true` when `target` is the primary HTML document route for `surface` (`/<surface>` or `/<surface>?...`).
+fn is_surface_html_entry_target(surface: OwOUiSurface, target: &str) -> bool {
+    let base = format!("/{}", surface.as_str());
+    target == base
+        || target
+            .strip_prefix(&base)
+            .is_some_and(|rest| rest.starts_with('?'))
+}
+
+/// Attempts a single lazy detached spawn of `owo ui serve-socket` from trusted install paths and polls for `ui.sock`.
+fn try_lazy_spawn_serve_socket(
+    socket_path: &Path,
+    state: &CenterWebViewProtocolState,
+) -> bool {
+    let Some(owo_bin) = resolve_owo_cli_binary() else {
+        return false;
+    };
+    if !state.claim_spawn_slot() {
+        return false;
+    }
+    let spawned = Command::new(&owo_bin)
+        .args(["ui", "serve-socket"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if spawned.is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_millis(SERVE_SOCKET_WAIT_BUDGET_MS);
+    while Instant::now() < deadline {
+        #[cfg(unix)]
+        if validate_owo_ui_socket_path_before_connect(socket_path).is_ok() {
+            return true;
+        }
+        #[cfg(not(unix))]
+        let _ = socket_path;
+        thread::sleep(Duration::from_millis(SERVE_SOCKET_POLL_STEP_MS));
+    }
+    false
+}
+
+/// Handles one `owo-ui://` custom protocol request over `0600` `AF_UNIX`, with optional lazy spawn and themed offline HTML fallback.
+fn handle_owo_ui_protocol_request(
+    request: &Request<Vec<u8>>,
+    socket_path_override: Option<&Path>,
+    allow_lazy_spawn: bool,
+    state: &CenterWebViewProtocolState,
+) -> Response<Cow<'static, [u8]>> {
+    let uri = request.uri().to_string();
+    let (surface, target) = match parse_owo_ui_request_target(&uri) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return build_http_response(
+                403,
+                "text/plain; charset=utf-8",
+                Some(OWO_UI_STRICT_CSP),
+                format!("Forbidden: {err}").into_bytes(),
+            );
+        }
+    };
+
+    let method = request.method().as_str();
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|val| val.to_str().ok());
+    let body = request.body().as_slice();
+
+    let resolved_socket = socket_path_override
+        .map(Path::to_path_buf)
+        .or_else(default_owo_ui_socket_path);
+    let Some(socket_path) = resolved_socket else {
+        return render_offline_or_503(
+            surface,
+            &target,
+            state.current_theme(),
+            "HOME is unavailable; cannot locate ~/Library/Application Support/owo/ui.sock",
+        );
+    };
+
+    let mut fetch_result =
+        fetch_owo_ui_unix_socket(&socket_path, surface, method, &target, content_type, body);
+    if let Err(ref err) = fetch_result
+        && allow_lazy_spawn
+        && is_owo_ui_socket_unavailable_error(err)
+        && try_lazy_spawn_serve_socket(&socket_path, state)
+    {
+        fetch_result =
+            fetch_owo_ui_unix_socket(&socket_path, surface, method, &target, content_type, body);
+    }
+
+    match fetch_result {
+        Ok(resp) => build_http_response(resp.status, &resp.content_type, Some(resp.csp), resp.body),
+        Err(err) => render_offline_or_503(surface, &target, state.current_theme(), &err.to_string()),
+    }
+}
+
+/// Serves themed offline HTML on surface entry routes and plain `503` on subresources/API endpoints.
+fn render_offline_or_503(
+    surface: OwOUiSurface,
+    target: &str,
+    theme: ThemeColors,
+    reason: &str,
+) -> Response<Cow<'static, [u8]>> {
+    if is_surface_html_entry_target(surface, target) {
+        let html = render_owo_ui_offline_fallback_html(surface, theme, reason);
+        build_http_response(
+            200,
+            "text/html; charset=utf-8",
+            Some(OWO_UI_STRICT_CSP),
+            html.into_bytes(),
+        )
+    } else {
+        build_http_response(
+            503,
+            "text/plain; charset=utf-8",
+            Some(OWO_UI_STRICT_CSP),
+            format!("OwO UI unavailable: {reason}").into_bytes(),
+        )
+    }
+}
+
+/// Handles one `owo-artifact://local/<path>` custom protocol request strictly inside `authorized_root`.
+fn handle_owo_artifact_protocol_request(
+    request: &Request<Vec<u8>>,
+    authorized_root: Option<&Path>,
+) -> Response<Cow<'static, [u8]>> {
+    let uri = request.uri().to_string();
+    let rel_path = match parse_owo_artifact_request_path(&uri) {
+        Ok(rel) => rel,
+        Err(err) => {
+            return build_http_response(
+                403,
+                "text/plain; charset=utf-8",
+                None,
+                format!("Forbidden: {err}").into_bytes(),
+            );
+        }
+    };
+    let Some(root_dir) = authorized_root else {
+        return build_http_response(
+            403,
+            "text/plain; charset=utf-8",
+            None,
+            b"Forbidden: no active artifact directory".to_vec(),
+        );
+    };
+    let (canonical_file, mime) = match resolve_scoped_artifact_file(root_dir, &rel_path) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            return build_http_response(
+                403,
+                "text/plain; charset=utf-8",
+                None,
+                format!("Forbidden: {err}").into_bytes(),
+            );
+        }
+    };
+    let meta = match fs::metadata(&canonical_file) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return build_http_response(
+                404,
+                "text/plain; charset=utf-8",
+                None,
+                format!("Not found: {err}").into_bytes(),
+            );
+        }
+    };
+    if meta.len() > MAX_LOCAL_ARTIFACT_ASSET_BYTES as u64 {
+        return build_http_response(
+            413,
+            "text/plain; charset=utf-8",
+            None,
+            b"Artifact file exceeds 16 MiB size cap".to_vec(),
+        );
+    }
+    match fs::read(&canonical_file) {
+        Ok(bytes) => build_http_response(200, mime, None, bytes),
+        Err(err) => build_http_response(
+            500,
+            "text/plain; charset=utf-8",
+            None,
+            format!("Failed to read artifact: {err}").into_bytes(),
+        ),
+    }
+}
+
+/// Manages the single pooled native macOS `WKWebView` occupying the Center Stage pane when a non-Terminal view is active.
+pub(crate) struct CenterStageWebViewHost {
+    /// Active Center Stage view (`Terminal`, `OwOUi`, or `Artifact`).
+    active_view: CenterStageView,
+    /// Single pooled `wry::WebView` lazily mounted inside the main GPUI window on first non-Terminal open.
+    webview: Option<WebView>,
+    /// Shared protocol handler state (active theme + authorized local artifact root + spawn cooldown).
+    protocol_state: Arc<CenterWebViewProtocolState>,
+    /// Active URI loaded or queued for loading into `webview`.
+    active_uri: Option<String>,
+    /// Last logical window bounds synced to `webview`.
+    synced_bounds: Option<WebViewBounds>,
+    /// True while any modal or center-overlapping popover occludes the native `WKWebView`.
+    occluded: bool,
+    /// Cached native `NSView` hidden flag mirroring the last successful `webview.set_visible` call.
+    webview_hidden: bool,
+    /// True in headless `sim_mode` where GPUI chrome renders without spawning a real `WKWebView`.
+    sim_mode: bool,
+    /// Latest user-visible host error shown in the Center Stage chrome, if any.
+    last_error: Option<String>,
+}
+
+impl CenterStageWebViewHost {
+    /// Creates an idle Center Stage host defaulted to `CenterStageView::Terminal` with zero WebKit allocation.
+    pub(crate) fn new(theme: ThemeColors, sim_mode: bool) -> Self {
+        Self {
+            active_view: CenterStageView::Terminal,
+            webview: None,
+            protocol_state: Arc::new(CenterWebViewProtocolState::new(theme)),
+            active_uri: None,
+            synced_bounds: None,
+            occluded: false,
+            webview_hidden: true,
+            sim_mode,
+            last_error: None,
+        }
+    }
+
+    /// Returns the currently active `CenterStageView`.
+    pub(crate) fn active_view(&self) -> &CenterStageView {
+        &self.active_view
+    }
+
+    /// Returns `true` when the active terminal canvas owns Center Stage.
+    pub(crate) const fn is_terminal(&self) -> bool {
+        self.active_view.is_terminal()
+    }
+
+    /// Returns the active Center Stage URI (`owo-ui://...` or `owo-artifact://...`), if any.
+    #[cfg(test)]
+    pub(crate) fn active_uri(&self) -> Option<&str> {
+        self.active_uri.as_deref()
+    }
+
+    /// Returns the latest non-fatal Center Stage host error, if any.
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Updates the theme palette used for offline fallback HTML rendering.
+    pub(crate) fn set_theme(&mut self, theme: ThemeColors) {
+        self.protocol_state.set_theme(theme);
+    }
+
+    /// Opens an allowlisted `owo-ui://<surface>/` surface in Center Stage and navigates the pooled `WKWebView` if mounted.
+    pub(crate) fn open_surface(&mut self, surface: OwOUiSurface) -> Result<(), CoreError> {
+        let uri = surface.uri();
+        self.protocol_state.set_artifact_root(None);
+        self.active_view = CenterStageView::OwOUi { surface };
+        self.active_uri = Some(uri.clone());
+        self.synced_bounds = None;
+        self.last_error = None;
+        if let Some(webview) = &self.webview
+            && let Err(err) = webview.load_url(&uri)
+        {
+            let msg = format!("failed to navigate center webview to {uri}: {err}");
+            self.last_error = Some(msg.clone());
+            return Err(CoreError::backend("open owo-ui surface", msg));
+        }
+        self.apply_native_visibility();
+        Ok(())
+    }
+
+    /// Opens a validated local HTML artifact inside Center Stage via scoped `owo-artifact://local/<entry>`.
+    pub(crate) fn open_local_artifact(
+        &mut self,
+        canonical_html_path: PathBuf,
+        title: String,
+    ) -> Result<(), CoreError> {
+        let canonical = fs::canonicalize(&canonical_html_path).map_err(|err| {
+            CoreError::backend(
+                "open center artifact",
+                format!(
+                    "failed to canonicalize {}: {err}",
+                    canonical_html_path.display()
+                ),
+            )
+        })?;
+        let root_dir = canonical.parent().ok_or_else(|| {
+            CoreError::backend(
+                "open center artifact",
+                "artifact file must reside inside a directory",
+            )
+        })?;
+        let file_name = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                CoreError::backend(
+                    "open center artifact",
+                    "artifact filename must be valid UTF-8",
+                )
+            })?;
+        let uri = build_owo_artifact_uri(file_name);
+        self.protocol_state
+            .set_artifact_root(Some(root_dir.to_path_buf()));
+        self.active_view = CenterStageView::Artifact {
+            path: canonical,
+            title,
+        };
+        self.active_uri = Some(uri.clone());
+        self.synced_bounds = None;
+        self.last_error = None;
+        if let Some(webview) = &self.webview
+            && let Err(err) = webview.load_url(&uri)
+        {
+            let msg = format!("failed to load artifact in center webview: {err}");
+            self.last_error = Some(msg.clone());
+            return Err(CoreError::backend("open center artifact", msg));
+        }
+        self.apply_native_visibility();
+        Ok(())
+    }
+
+    /// Returns Center Stage to `CenterStageView::Terminal` and immediately hides the pooled native `WKWebView`.
+    pub(crate) fn close_to_terminal(&mut self) -> bool {
+        let was_active = !self.active_view.is_terminal();
+        self.active_view = CenterStageView::Terminal;
+        self.active_uri = None;
+        self.synced_bounds = None;
+        self.last_error = None;
+        self.protocol_state.set_artifact_root(None);
+        self.apply_native_visibility();
+        was_active
+    }
+
+    /// Reloads the currently active Center Stage `WKWebView` page.
+    pub(crate) fn reload(&mut self) -> Result<(), CoreError> {
+        if self.active_view.is_terminal() {
+            return Ok(());
+        }
+        if let Some(webview) = &self.webview {
+            if let Some(uri) = &self.active_uri {
+                if let Err(err) = webview.load_url(uri) {
+                    let msg = format!("failed to reload center webview: {err}");
+                    self.last_error = Some(msg.clone());
+                    return Err(CoreError::backend("reload center webview", msg));
+                }
+            } else if let Err(err) = webview.reload() {
+                let msg = format!("failed to reload center webview: {err}");
+                self.last_error = Some(msg.clone());
+                return Err(CoreError::backend("reload center webview", msg));
+            }
+        }
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Updates modal/overlay occlusion state, immediately hiding the native `WKWebView` when occluded.
+    pub(crate) fn set_occluded(&mut self, occluded: bool) {
+        if self.occluded == occluded {
+            return;
+        }
+        self.occluded = occluded;
+        if !occluded {
+            self.synced_bounds = None;
+        }
+        self.apply_native_visibility();
+    }
+
+    /// Returns `true` when the native `WKWebView` should currently be visible on screen.
+    pub(crate) fn should_show_native_webview(&self) -> bool {
+        !self.sim_mode && !self.active_view.is_terminal() && !self.occluded
+    }
+
+    /// Lazily mounts the single pooled `wry::WebView` inside `window` and syncs logical viewport bounds.
+    pub(crate) fn sync_bounds(&mut self, bounds: WebViewBounds, window: &Window) {
+        if !self.should_show_native_webview() {
+            self.set_mounted_visible(false);
+            return;
+        }
+        if bounds.width == 0 || bounds.height == 0 {
+            self.set_mounted_visible(false);
+            return;
+        }
+        if self.webview.is_none()
+            && let Err(err) = self.mount_pooled_webview(bounds, window)
+        {
+            self.last_error = Some(err.to_string());
+            return;
+        }
+        if self.synced_bounds != Some(bounds)
+            && let Some(webview) = &self.webview
+        {
+            let rect = Rect {
+                position: LogicalPosition::new(bounds.x, bounds.y).into(),
+                size: LogicalSize::new(bounds.width, bounds.height).into(),
+            };
+            if let Err(err) = webview.set_bounds(rect) {
+                self.last_error = Some(format!("failed to position center webview: {err}"));
+                return;
+            }
+            self.synced_bounds = Some(bounds);
+        }
+        self.set_mounted_visible(true);
+    }
+
+    /// Tears down the native `WKWebView` cleanly on app shutdown.
+    pub(crate) fn shutdown(&mut self) {
+        self.webview = None;
+        self.active_view = CenterStageView::Terminal;
+        self.active_uri = None;
+        self.synced_bounds = None;
+        self.webview_hidden = true;
+        self.protocol_state.set_artifact_root(None);
+    }
+
+    fn apply_native_visibility(&mut self) {
+        let visible = self.should_show_native_webview()
+            && self
+                .synced_bounds
+                .is_some_and(|b| b.width > 0 && b.height > 0);
+        self.set_mounted_visible(visible);
+    }
+
+    fn set_mounted_visible(&mut self, visible: bool) {
+        let should_be_hidden = !visible;
+        if let Some(webview) = &self.webview
+            && self.webview_hidden != should_be_hidden
+        {
+            match webview.set_visible(visible) {
+                Ok(()) => self.webview_hidden = should_be_hidden,
+                Err(err) => {
+                    self.last_error = Some(format!("failed to toggle center webview visibility: {err}"));
+                }
+            }
+        }
+    }
+
+    fn mount_pooled_webview(
+        &mut self,
+        bounds: WebViewBounds,
+        window: &Window,
+    ) -> Result<(), CoreError> {
+        let initial_url = self
+            .active_uri
+            .clone()
+            .unwrap_or_else(|| OwOUiSurface::Mux.uri());
+        let ui_state = Arc::clone(&self.protocol_state);
+        let artifact_state = Arc::clone(&self.protocol_state);
+
+        let rect = Rect {
+            position: LogicalPosition::new(bounds.x, bounds.y).into(),
+            size: LogicalSize::new(bounds.width, bounds.height).into(),
+        };
+
+        let webview = WebViewBuilder::new()
+            .with_bounds(rect)
+            .with_asynchronous_custom_protocol(OWO_UI_SCHEME.to_string(), move |_id, req, responder| {
+                let state = Arc::clone(&ui_state);
+                thread::spawn(move || {
+                    let response = handle_owo_ui_protocol_request(&req, None, true, &state);
+                    responder.respond(response);
+                });
+            })
+            .with_custom_protocol(OWO_ARTIFACT_SCHEME.to_string(), move |_id, req| {
+                let root = artifact_state.current_artifact_root();
+                handle_owo_artifact_protocol_request(&req, root.as_deref())
+            })
+            .with_navigation_handler(|url| is_allowed_center_webview_navigation(&url))
+            .with_new_window_req_handler(|_url, _features| {
+                wry::NewWindowResponse::Deny
+            })
+            .with_url(&initial_url)
+            .build_as_child(window)
+            .map_err(|err| {
+                CoreError::backend(
+                    "mount center webview",
+                    format!("failed to create native WKWebView: {err}"),
+                )
+            })?;
+
+        self.webview = Some(webview);
+        self.synced_bounds = Some(bounds);
+        self.webview_hidden = false;
+        self.last_error = None;
+        Ok(())
+    }
+}
+
+/// Renders the Center Stage `WKWebView` container: slim `30 px` header bar + native WebView viewport slot.
+pub(crate) fn render_center_stage_webview_panel(
+    view: &CenterStageView,
+    error_message: Option<&str>,
+    sim_mode: bool,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> AnyElement {
+    let title = view.title();
+    let subtitle = match view {
+        CenterStageView::Terminal => String::new(),
+        CenterStageView::OwOUi { surface } => surface.uri(),
+        CenterStageView::Artifact { path, .. } => path.display().to_string(),
+    };
+    let artifact_browser_path = view.artifact_path().map(Path::to_path_buf);
+    let error_banner = error_message.map(ToOwned::to_owned);
+    let shell_entity = cx.entity().clone();
+
+    let header = div()
+        .id("center-stage-header")
+        .flex_shrink_0()
+        .w_full()
+        .h(px(CENTER_STAGE_HEADER_HEIGHT_PX))
+        .px_2p5()
+        .bg(rgb(colors.bg_panel))
+        .border_b_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("center-stage-back-to-terminal")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .border_color(rgb(colors.border_accent))
+                        })
+                        .tooltip(simple_tooltip_builder(
+                            "Return to active Terminal session",
+                            colors,
+                        ))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_primary))
+                        .whitespace_nowrap()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.close_center_stage_view(window, cx);
+                            }),
+                        )
+                        .child("← Back to Terminal"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(title.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(subtitle.clone()),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id("center-stage-reload")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .border_color(rgb(colors.border_accent))
+                        })
+                        .tooltip(simple_tooltip_builder("Reload surface", colors))
+                        .text_xs()
+                        .text_color(rgb(colors.text_secondary))
+                        .whitespace_nowrap()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, _window, cx| {
+                                cx.stop_propagation();
+                                shell.reload_center_stage_view(cx);
+                            }),
+                        )
+                        .child("Reload"),
+                )
+                .when_some(artifact_browser_path, |el, path| {
+                    el.child(
+                        div()
+                            .id("center-stage-open-browser")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(colors.bg_surface))
+                            .border_1()
+                            .border_color(rgb(colors.border_subtle))
+                            .hover(|style| {
+                                style
+                                    .bg(rgb(colors.bg_surface_hover))
+                                    .border_color(rgb(colors.border_accent))
+                            })
+                            .tooltip(simple_tooltip_builder(
+                                "Open local artifact in external browser",
+                                colors,
+                            ))
+                            .text_xs()
+                            .text_color(rgb(colors.text_secondary))
+                            .whitespace_nowrap()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    shell.open_center_artifact_in_external_browser(&path, cx);
+                                }),
+                            )
+                            .child("Open in Browser ↗"),
+                    )
+                }),
+        );
+
+    let viewport_placeholder = if sim_mode || error_banner.is_some() {
+        let body_copy = error_banner.unwrap_or_else(|| {
+            format!(
+                "Zero-network local WKWebView surface ({subtitle}) · 0600 AF_UNIX · strict CSP"
+            )
+        });
+        Some(
+            div()
+                .id("center-stage-surface-placeholder")
+                .size_full()
+                .p_6()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .max_w(px(520.0))
+                        .w_full()
+                        .p_5()
+                        .rounded_lg()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_accent))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.accent_primary))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(subtitle),
+                        )
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.text_primary))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(colors.text_secondary))
+                                .child(body_copy),
+                        ),
+                ),
+        )
+    } else {
+        None
+    };
+
+    let bounds_sync_canvas = canvas(
+        move |bounds, window, cx| {
+            let x = f32::from(bounds.origin.x).round().max(0.0) as i32;
+            let y = f32::from(bounds.origin.y).round().max(0.0) as i32;
+            let width = f32::from(bounds.size.width).round().max(0.0) as u32;
+            let height = f32::from(bounds.size.height).round().max(0.0) as u32;
+            let webview_bounds = WebViewBounds {
+                x,
+                y,
+                width,
+                height,
+            };
+            shell_entity.update(cx, |shell, _cx| {
+                shell.sync_center_stage_webview_bounds(webview_bounds, window);
+            });
+        },
+        |_bounds, (), _window, _cx| {},
+    )
+    .absolute()
+    .inset_0();
+
+    div()
+        .id("center-stage-webview-container")
+        .flex_1()
+        .w_full()
+        .min_w_0()
+        .min_h_0()
+        .bg(rgb(colors.bg_window))
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(
+            div()
+                .id("center-stage-webview-slot")
+                .relative()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(rgb(colors.bg_window))
+                .when_some(viewport_placeholder, |el, card| el.child(card))
+                .child(bounds_sync_canvas),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use owo_mux_core::{CenterStageView, OWO_UI_STRICT_CSP, OwOUiSurface, ThemeColors, ThemePreset};
+    use wry::http::Request;
+
+    use super::{
+        CenterStageWebViewHost, CenterWebViewProtocolState, handle_owo_artifact_protocol_request,
+        handle_owo_ui_protocol_request, is_allowed_center_webview_navigation,
+    };
+
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "owo-center-webview-{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn navigation_handler_allows_only_validated_custom_schemes() {
+        assert!(is_allowed_center_webview_navigation("owo-ui://mux/"));
+        assert!(is_allowed_center_webview_navigation(
+            "owo-ui://config/tokens/tokens.css"
+        ));
+        assert!(is_allowed_center_webview_navigation(
+            "owo-artifact://local/report.html"
+        ));
+
+        assert!(!is_allowed_center_webview_navigation("https://example.com/"));
+        assert!(!is_allowed_center_webview_navigation("http://127.0.0.1:8080/"));
+        assert!(!is_allowed_center_webview_navigation("file:///etc/passwd"));
+        assert!(!is_allowed_center_webview_navigation("javascript:alert(1)"));
+        assert!(!is_allowed_center_webview_navigation("owo-ui://unknown/"));
+        assert!(!is_allowed_center_webview_navigation("owo-ui://mux/../secret"));
+        assert!(!is_allowed_center_webview_navigation(
+            "owo-artifact://local/../secret.html"
+        ));
+    }
+
+    #[test]
+    fn host_state_transitions_and_modal_occlusion() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new("host-state")?;
+        let html_file = dir.path.join("summary.html");
+        fs::write(&html_file, "<h1>Summary</h1>")?;
+
+        let mut host =
+            CenterStageWebViewHost::new(ThemeColors::from_preset(ThemePreset::Midnight), false);
+        assert!(host.is_terminal());
+        assert!(!host.should_show_native_webview());
+
+        host.open_surface(OwOUiSurface::Mux)?;
+        assert_eq!(
+            host.active_view(),
+            &CenterStageView::OwOUi {
+                surface: OwOUiSurface::Mux
+            }
+        );
+        assert_eq!(host.active_uri(), Some("owo-ui://mux/"));
+        assert!(host.should_show_native_webview());
+
+        host.set_occluded(true);
+        assert!(!host.should_show_native_webview());
+        host.set_occluded(false);
+        assert!(host.should_show_native_webview());
+
+        host.open_local_artifact(html_file.clone(), "Summary".to_string())?;
+        assert_eq!(host.active_view().kind_str(), "artifact");
+        assert_eq!(host.active_uri(), Some("owo-artifact://local/summary.html"));
+        assert!(host.should_show_native_webview());
+
+        assert!(host.close_to_terminal());
+        assert!(host.is_terminal());
+        assert!(!host.should_show_native_webview());
+        assert!(!host.close_to_terminal());
+        Ok(())
+    }
+
+    #[test]
+    fn owo_ui_protocol_returns_403_on_bad_uri_and_offline_html_when_socket_absent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new("offline-fallback")?;
+        let missing_sock = dir.path.join("missing.sock");
+        let state = CenterWebViewProtocolState::new(ThemeColors::from_preset(ThemePreset::Nord));
+
+        let bad_req = Request::builder()
+            .uri("owo-ui://unknown/")
+            .body(Vec::new())?;
+        let bad_resp =
+            handle_owo_ui_protocol_request(&bad_req, Some(&missing_sock), false, &state);
+        assert_eq!(bad_resp.status().as_u16(), 403);
+        assert_eq!(
+            bad_resp
+                .headers()
+                .get("Content-Security-Policy")
+                .and_then(|v| v.to_str().ok()),
+            Some(OWO_UI_STRICT_CSP)
+        );
+
+        let offline_req = Request::builder().uri("owo-ui://mux/").body(Vec::new())?;
+        let offline_resp =
+            handle_owo_ui_protocol_request(&offline_req, Some(&missing_sock), false, &state);
+        assert_eq!(offline_resp.status().as_u16(), 200);
+        let body = std::str::from_utf8(offline_resp.body())?;
+        assert!(body.contains("Settings is offline"));
+        assert!(!body.contains("<script"));
+        Ok(())
+    }
+
+    #[test]
+    fn owo_artifact_protocol_serves_scoped_file_and_blocks_traversal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new("artifact-proto")?;
+        let html_file = dir.path.join("index.html");
+        fs::write(&html_file, "<h1>Hello Artifact</h1>")?;
+
+        let ok_req = Request::builder()
+            .uri("owo-artifact://local/index.html")
+            .body(Vec::new())?;
+        let ok_resp = handle_owo_artifact_protocol_request(&ok_req, Some(&dir.path));
+        assert_eq!(ok_resp.status().as_u16(), 200);
+        assert_eq!(ok_resp.body().as_ref(), b"<h1>Hello Artifact</h1>");
+
+        let unscoped_resp = handle_owo_artifact_protocol_request(&ok_req, None);
+        assert_eq!(unscoped_resp.status().as_u16(), 403);
+
+        let escape_req = Request::builder()
+            .uri("owo-artifact://local/../secret.html")
+            .body(Vec::new())?;
+        let escape_resp = handle_owo_artifact_protocol_request(&escape_req, Some(&dir.path));
+        assert_eq!(escape_resp.status().as_u16(), 403);
+        Ok(())
+    }
+}

@@ -1,0 +1,1220 @@
+//! Pure `owo-ui://` surface registry, `CenterStageView` state, hardened `0600` `AF_UNIX`
+//! HTTP/1.1 client for `owo ui serve-socket`, scoped `owo-artifact://` path validator,
+//! offline themed HTML fallback renderer, and Left Sidebar `MENUS` projection.
+
+#[cfg(target_os = "macos")]
+use std::ffi::c_int;
+use std::fmt;
+use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::Shutdown;
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+#[cfg(target_os = "macos")]
+use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::artifacts::{encode_url_path_segments, mime_type_for_path};
+use crate::control::MAX_UNIX_SOCKET_PATH_BYTES;
+use crate::error::CoreError;
+#[cfg(unix)]
+use crate::host_config::current_euid;
+use crate::json::JsonValue;
+use crate::theme::{ThemeColors, format_hex_rgb_color};
+
+/// Custom URI scheme handled by OwO Mux's Center Stage `WKURLSchemeHandler` for `owo ui`.
+pub const OWO_UI_SCHEME: &str = "owo-ui";
+/// Custom URI scheme handled by OwO Mux's Center Stage `WKURLSchemeHandler` for scoped local HTML artifacts.
+pub const OWO_ARTIFACT_SCHEME: &str = "owo-artifact";
+/// Canonical macOS relative path under `$HOME` for `owo ui serve-socket`'s `0600` Unix domain socket.
+pub const OWO_UI_SOCKET_RELATIVE_PATH: &str = "Library/Application Support/owo/ui.sock";
+/// Strict Content-Security-Policy header enforced on every `owo-ui://` response (zero remote network loads).
+pub const OWO_UI_STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+/// Maximum request body size accepted for `POST` API calls over `ui.sock` (`64 KiB`, matching `owo-control`'s `ui_guard.rs`).
+pub const OWO_UI_MAX_POST_BODY_BYTES: usize = 64 * 1024;
+/// Maximum HTTP response payload size read from `ui.sock` (`4 MiB` fail-closed bound).
+pub const OWO_UI_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Per-request read/write timeout in milliseconds for `ui.sock` HTTP/1.1 calls (`2 s`).
+pub const OWO_UI_SOCKET_IO_TIMEOUT_MS: u64 = 2_000;
+/// Read buffer chunk size in bytes used while streaming bounded responses from `ui.sock`.
+const OWO_UI_READ_CHUNK_BYTES: usize = 8192;
+/// Context string tagged on `CoreError::BackendFailure` when `ui.sock` is absent or refusing connections (eligible for lazy spawn).
+pub const OWO_UI_SOCKET_UNAVAILABLE_CONTEXT: &str = "owo-ui socket unavailable";
+/// Context string tagged on `CoreError::BackendFailure` when `ui.sock` fails security validation (never triggers auto-spawn).
+pub const OWO_UI_SOCKET_SECURITY_CONTEXT: &str = "owo-ui socket security";
+/// Exact POSIX permission mode required on `ui.sock` (`0600`).
+#[cfg(unix)]
+const REQUIRED_OWO_UI_SOCKET_MODE: u32 = 0o600;
+/// Full 12-bit POSIX permission mask verified on `ui.sock`.
+#[cfg(unix)]
+const POSIX_MODE_MASK: u32 = 0o7777;
+/// Group/other permission bits forbidden on `ui.sock`'s parent directory (`0700` required).
+#[cfg(unix)]
+const GROUP_AND_OTHER_PERMISSION_BITS: u32 = 0o077;
+/// Trusted local `owo` CLI install locations checked strictly without consulting `$PATH`.
+const TRUSTED_HOME_OWO_CLI_PATHS: [&str; 2] = [".local/bin/owo", ".cargo/bin/owo"];
+/// Trusted Homebrew absolute path checked strictly without consulting `$PATH`.
+const TRUSTED_HOMEBREW_OWO_CLI_PATH: &str = "/opt/homebrew/bin/owo";
+
+/// Compile-time allowlist of `owo ui` product surfaces reachable via `owo-ui://<surface>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OwOUiSurface {
+    /// Unified OwO Control configuration and theme surface (`owo-ui://config/`).
+    Config,
+    /// OwO Mux cockpit preferences surface (`owo-ui://mux/`).
+    Mux,
+    /// OwO Speak dictation & vault settings surface (`owo-ui://speak/`).
+    Speak,
+    /// OwO Hardware Studio surface (`owo-ui://hardware/`).
+    Hardware,
+    /// OwO Harness agent orchestration & audit surface (`owo-ui://harness/`).
+    Harness,
+    /// OwO Line installer surface (`owo-ui://install/`).
+    Install,
+    /// OwO pending action approvals surface (`owo-ui://approve/`).
+    Approve,
+}
+
+impl OwOUiSurface {
+    /// Canonical ordered list of every allowed `owo ui` surface.
+    pub const ALL: [Self; 7] = [
+        Self::Config,
+        Self::Mux,
+        Self::Speak,
+        Self::Hardware,
+        Self::Harness,
+        Self::Install,
+        Self::Approve,
+    ];
+
+    /// Parses a canonical surface slug (`config|mux|speak|hardware|harness|install|approve`), rejecting arbitrary values.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "config" => Some(Self::Config),
+            "mux" => Some(Self::Mux),
+            "speak" => Some(Self::Speak),
+            "hardware" => Some(Self::Hardware),
+            "harness" => Some(Self::Harness),
+            "install" => Some(Self::Install),
+            "approve" => Some(Self::Approve),
+            _ => None,
+        }
+    }
+
+    /// Lowercase wire slug shared across CLI, MCP, and `owo-ui://<surface>/` URIs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Mux => "mux",
+            Self::Speak => "speak",
+            Self::Hardware => "hardware",
+            Self::Harness => "harness",
+            Self::Install => "install",
+            Self::Approve => "approve",
+        }
+    }
+
+    /// Concise UI-visible display label rendered in the Left Sidebar `MENUS` section and Center Stage header.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Config => "OwO Control",
+            Self::Mux => "Settings",
+            Self::Speak => "OwO Speak",
+            Self::Hardware => "Hardware Studio",
+            Self::Harness => "OwO Harness",
+            Self::Install => "Install Products",
+            Self::Approve => "Approvals",
+        }
+    }
+
+    /// Compact single-glyph icon rendered beside each `MENUS` entry in Expanded and Condensed sidebar modes.
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::Config => "◈",
+            Self::Mux => "⚙",
+            Self::Speak => "◎",
+            Self::Hardware => "◫",
+            Self::Harness => "⌘",
+            Self::Install => "↓",
+            Self::Approve => "✓",
+        }
+    }
+
+    /// Returns the canonical entry URI (`owo-ui://<surface>/`) loaded into Center Stage `WKWebView`.
+    pub fn uri(self) -> String {
+        format!("{OWO_UI_SCHEME}://{}/", self.as_str())
+    }
+
+    /// Serializes this surface to its canonical JSON string representation.
+    pub fn to_json(self) -> JsonValue {
+        JsonValue::String(self.as_str().to_string())
+    }
+
+    /// Deserializes a surface from a JSON string value.
+    pub fn from_json(value: &JsonValue) -> Option<Self> {
+        value.as_str().and_then(Self::parse)
+    }
+}
+
+impl fmt::Display for OwOUiSurface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Active view occupying the Center Stage main pane (either the live Terminal or a pooled `WKWebView`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CenterStageView {
+    /// Active Session PTY/tmux terminal canvas (default).
+    #[default]
+    Terminal,
+    /// Generic `owo-ui://<surface>/` local WebView served strictly over `0600` `AF_UNIX`.
+    OwOUi {
+        /// Validated OwO product surface currently rendered in Center Stage.
+        surface: OwOUiSurface,
+    },
+    /// Validated local HTML artifact rendered inside Center Stage via scoped `owo-artifact://`.
+    Artifact {
+        /// Canonical local filesystem path to the HTML entry file.
+        path: PathBuf,
+        /// Human-readable title displayed in the Center Stage header and Left Sidebar `MENUS`.
+        title: String,
+    },
+}
+
+impl CenterStageView {
+    /// Returns `true` when the active terminal canvas owns the Center Stage pane.
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal)
+    }
+
+    /// Returns the active `OwOUiSurface`, or `None` when Terminal or Artifact is active.
+    pub const fn surface(&self) -> Option<OwOUiSurface> {
+        match self {
+            Self::OwOUi { surface } => Some(*surface),
+            Self::Terminal | Self::Artifact { .. } => None,
+        }
+    }
+
+    /// Returns the active local Artifact file path, or `None` when Terminal or `owo-ui` is active.
+    pub fn artifact_path(&self) -> Option<&Path> {
+        match self {
+            Self::Artifact { path, .. } => Some(path.as_path()),
+            Self::Terminal | Self::OwOUi { .. } => None,
+        }
+    }
+
+    /// Returns a concise display title for the active Center Stage view.
+    pub fn title(&self) -> String {
+        match self {
+            Self::Terminal => "Terminal".to_string(),
+            Self::OwOUi { surface } => surface.label().to_string(),
+            Self::Artifact { title, path } => {
+                let trimmed = title.trim();
+                if !trimmed.is_empty() {
+                    trimmed.to_string()
+                } else {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("Artifact")
+                        .to_string()
+                }
+            }
+        }
+    }
+
+    /// Stable lowercase wire kind string (`terminal`, `owo_ui`, or `artifact`) for `get_state`.
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Terminal => "terminal",
+            Self::OwOUi { .. } => "owo_ui",
+            Self::Artifact { .. } => "artifact",
+        }
+    }
+
+    /// Serializes this Center Stage state for `get_state`'s `"center_view"` object.
+    pub fn to_json(&self) -> JsonValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("kind".into(), JsonValue::String(self.kind_str().into()));
+        map.insert(
+            "surface".into(),
+            match self.surface() {
+                Some(surface) => surface.to_json(),
+                None => JsonValue::Null,
+            },
+        );
+        map.insert(
+            "artifact_path".into(),
+            match self.artifact_path() {
+                Some(path) => JsonValue::String(path.to_string_lossy().into_owned()),
+                None => JsonValue::Null,
+            },
+        );
+        map.insert("title".into(), JsonValue::String(self.title()));
+        JsonValue::Object(map)
+    }
+}
+
+/// Decoded HTTP/1.1 response received over `ui.sock`, always paired with `OWO_UI_STRICT_CSP`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwOUiHttpResponse {
+    /// HTTP status code (for example `200`, `400`, `403`, `404`).
+    pub status: u16,
+    /// Sanitized `Content-Type` header value defaulting to `application/octet-stream`.
+    pub content_type: String,
+    /// Strict Content-Security-Policy header enforced unconditionally on every response.
+    pub csp: &'static str,
+    /// Raw HTTP response body bytes.
+    pub body: Vec<u8>,
+}
+
+/// Returns `true` when `err` represents an absent or refusing `ui.sock` eligible for lazy `owo ui serve-socket` launch.
+pub fn is_owo_ui_socket_unavailable_error(err: &CoreError) -> bool {
+    matches!(
+        err,
+        CoreError::BackendFailure { context, .. } if context == OWO_UI_SOCKET_UNAVAILABLE_CONTEXT
+    )
+}
+
+/// Returns `true` when `raw` contains any percent-encoded traversal or delimiter byte (`%2e`, `%2f`, `%5c`, `%00`) case-insensitively.
+fn contains_forbidden_percent_encoding(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            let h1 = bytes[i + 1].to_ascii_lowercase();
+            let h2 = bytes[i + 2].to_ascii_lowercase();
+            if matches!(
+                (h1, h2),
+                (b'2', b'e') | (b'2', b'f') | (b'5', b'c') | (b'0', b'0')
+            ) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` when `raw` contains ASCII control bytes (including NUL, CR, LF) or backslashes.
+fn contains_control_or_backslash(raw: &str) -> bool {
+    raw.bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'\\')
+}
+
+/// Rejects any path component containing `.` or `..` traversal segments.
+fn path_has_traversal_segment(path: &str) -> bool {
+    path.split('/')
+        .any(|segment| segment == "." || segment == ".." || segment.contains(".."))
+}
+
+/// Parses and fail-closed validates an `owo-ui://` URI into `(OwOUiSurface, http_request_target)`.
+///
+/// Maps empty path or `/` to `/<surface>` (preserving optional `?query`), and preserves valid
+/// asset/API subpaths such as `/tokens/tokens.css`, `/api/config`, or `/speak` verbatim.
+pub fn parse_owo_ui_request_target(uri: &str) -> Result<(OwOUiSurface, String), CoreError> {
+    if uri.is_empty() || contains_control_or_backslash(uri) {
+        return Err(CoreError::backend(
+            "owo-ui URI",
+            "URI is empty or contains forbidden control/backslash bytes",
+        ));
+    }
+
+    let without_fragment = uri.split('#').next().unwrap_or(uri);
+    let prefix = format!("{OWO_UI_SCHEME}://");
+    let head = without_fragment
+        .get(..prefix.len())
+        .ok_or_else(|| CoreError::backend("owo-ui URI", "URI must use the owo-ui:// scheme"))?;
+    if !head.eq_ignore_ascii_case(&prefix) {
+        return Err(CoreError::backend(
+            "owo-ui URI",
+            "URI must use the owo-ui:// scheme",
+        ));
+    }
+    let after_scheme = &without_fragment[prefix.len()..];
+
+    let authority_end = after_scheme
+        .find(['/', '?'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return Err(CoreError::backend(
+            "owo-ui URI",
+            "URI authority must be a bare allowed owo-ui surface name",
+        ));
+    }
+    let surface = OwOUiSurface::parse(authority).ok_or_else(|| {
+        CoreError::backend(
+            "owo-ui URI",
+            format!("unknown owo-ui surface `{authority}`"),
+        )
+    })?;
+
+    let remainder = &after_scheme[authority_end..];
+    let (raw_path, raw_query) = match remainder.find('?') {
+        Some(idx) => (&remainder[..idx], Some(&remainder[idx + 1..])),
+        None => (remainder, None),
+    };
+
+    if contains_forbidden_percent_encoding(raw_path) || path_has_traversal_segment(raw_path) {
+        return Err(CoreError::backend(
+            "owo-ui URI",
+            "URI path contains forbidden traversal or encoded path separators",
+        ));
+    }
+    if let Some(query) = raw_query
+        && contains_forbidden_percent_encoding(query)
+    {
+        return Err(CoreError::backend(
+            "owo-ui URI",
+            "URI query contains forbidden encoded path traversal bytes",
+        ));
+    }
+
+    let mapped_path = if raw_path.is_empty() || raw_path == "/" {
+        format!("/{}", surface.as_str())
+    } else if raw_path.starts_with('/') {
+        raw_path.to_string()
+    } else {
+        return Err(CoreError::backend(
+            "owo-ui URI",
+            "URI path must begin with `/`",
+        ));
+    };
+
+    let target = match raw_query {
+        Some(query) => format!("{mapped_path}?{query}"),
+        None => mapped_path,
+    };
+    Ok((surface, target))
+}
+
+/// Builds the canonical scoped `owo-artifact://local/<encoded-relative-path>` URI for a local HTML entry file.
+pub fn build_owo_artifact_uri(relative_path: &str) -> String {
+    let trimmed = relative_path.trim_start_matches('/');
+    let encoded = encode_url_path_segments(trimmed);
+    format!("{OWO_ARTIFACT_SCHEME}://local/{encoded}")
+}
+
+/// Decodes a single percent-encoded UTF-8 URI path segment, failing closed on invalid hex or invalid UTF-8.
+fn percent_decode_utf8(input: &str) -> Result<String, CoreError> {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(CoreError::backend(
+                    "owo-artifact URI",
+                    "truncated percent-encoding in artifact URI",
+                ));
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+                return Err(CoreError::backend(
+                    "owo-artifact URI",
+                    "invalid percent-encoding hex in artifact URI",
+                ));
+            };
+            let value = u8::try_from((hi << 4) | lo).map_err(|_| {
+                CoreError::backend("owo-artifact URI", "percent-encoded byte out of range")
+            })?;
+            decoded.push(value);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| {
+        CoreError::backend("owo-artifact URI", "artifact URI path is not valid UTF-8")
+    })
+}
+
+/// Parses and validates an `owo-artifact://local/<relative-path>` URI, rejecting traversal and foreign hosts.
+pub fn parse_owo_artifact_request_path(uri: &str) -> Result<String, CoreError> {
+    if uri.is_empty() || contains_control_or_backslash(uri) {
+        return Err(CoreError::backend(
+            "owo-artifact URI",
+            "URI is empty or contains forbidden control/backslash bytes",
+        ));
+    }
+    let without_fragment = uri.split('#').next().unwrap_or(uri);
+    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let prefix = format!("{OWO_ARTIFACT_SCHEME}://local/");
+    let head = without_query.get(..prefix.len()).ok_or_else(|| {
+        CoreError::backend(
+            "owo-artifact URI",
+            "URI must begin with owo-artifact://local/",
+        )
+    })?;
+    if !head.eq_ignore_ascii_case(&prefix) {
+        return Err(CoreError::backend(
+            "owo-artifact URI",
+            "URI must begin with owo-artifact://local/",
+        ));
+    }
+    let raw_rel = &without_query[prefix.len()..];
+    if raw_rel.is_empty() || contains_forbidden_percent_encoding(raw_rel) {
+        return Err(CoreError::backend(
+            "owo-artifact URI",
+            "artifact path is empty or contains forbidden encoded traversal",
+        ));
+    }
+    let decoded = percent_decode_utf8(raw_rel)?;
+    if decoded.is_empty()
+        || decoded.starts_with('/')
+        || contains_control_or_backslash(&decoded)
+        || path_has_traversal_segment(&decoded)
+    {
+        return Err(CoreError::backend(
+            "owo-artifact URI",
+            "artifact path contains forbidden traversal or control characters",
+        ));
+    }
+    Ok(decoded)
+}
+
+/// Resolves `relative_path` strictly inside canonicalized `root_dir`, rejecting symlinks escaping `root_dir`.
+pub fn resolve_scoped_artifact_file(
+    root_dir: &Path,
+    relative_path: &str,
+) -> Result<(PathBuf, &'static str), CoreError> {
+    if relative_path.is_empty()
+        || relative_path.starts_with('/')
+        || contains_control_or_backslash(relative_path)
+        || path_has_traversal_segment(relative_path)
+    {
+        return Err(CoreError::backend(
+            "owo-artifact path",
+            "invalid relative artifact path",
+        ));
+    }
+    let canonical_root = fs::canonicalize(root_dir).map_err(|err| {
+        CoreError::backend(
+            "owo-artifact root",
+            format!("failed to canonicalize {}: {err}", root_dir.display()),
+        )
+    })?;
+    let candidate = canonical_root.join(relative_path);
+    let canonical_target = fs::canonicalize(&candidate).map_err(|err| {
+        CoreError::backend(
+            "owo-artifact file",
+            format!("failed to resolve {}: {err}", candidate.display()),
+        )
+    })?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(CoreError::backend(
+            "owo-artifact security",
+            "resolved artifact path escapes authorized directory",
+        ));
+    }
+    let meta = fs::metadata(&canonical_target).map_err(|err| {
+        CoreError::backend(
+            "owo-artifact file",
+            format!("failed to inspect {}: {err}", canonical_target.display()),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(CoreError::backend(
+            "owo-artifact file",
+            "requested artifact path is not a regular file",
+        ));
+    }
+    let mime = mime_type_for_path(&canonical_target);
+    Ok((canonical_target, mime))
+}
+
+/// Returns the default `owo ui serve-socket` path (`~/Library/Application Support/owo/ui.sock` on macOS).
+pub fn default_owo_ui_socket_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    default_owo_ui_socket_path_from(home.as_deref(), xdg_runtime.as_deref())
+}
+
+/// Pure helper computing the `ui.sock` path from injectable `$HOME` and `$XDG_RUNTIME_DIR` roots.
+pub fn default_owo_ui_socket_path_from(
+    home_dir: Option<&Path>,
+    xdg_runtime_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = xdg_runtime_dir;
+        home_dir.map(|home| home.join(OWO_UI_SOCKET_RELATIVE_PATH))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(runtime) = xdg_runtime_dir {
+            return Some(runtime.join("owo").join("ui.sock"));
+        }
+        home_dir.map(|home| home.join(OWO_UI_SOCKET_RELATIVE_PATH))
+    }
+}
+
+/// Resolves the `owo` CLI binary strictly from explicit trusted local paths (NEVER `$PATH`).
+pub fn resolve_owo_cli_binary() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_owo_cli_binary_in(home.as_deref(), Some(Path::new(TRUSTED_HOMEBREW_OWO_CLI_PATH)))
+}
+
+/// Pure injectable helper resolving `owo` strictly from trusted home and Homebrew locations (never `$PATH`).
+pub fn resolve_owo_cli_binary_in(
+    home_dir: Option<&Path>,
+    homebrew_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(home) = home_dir {
+        for rel in TRUSTED_HOME_OWO_CLI_PATHS {
+            let candidate = home.join(rel);
+            if is_executable_regular_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(brew_bin) = homebrew_path
+        && is_executable_regular_file(brew_bin)
+    {
+        return Some(brew_bin.to_path_buf());
+    }
+    None
+}
+
+/// Returns `true` when `path` resolves to an existing regular file with an executable bit set on Unix.
+fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Returns `true` when `trimmed` targets shared `/tmp` or `/private/tmp` (`RULE-036`).
+#[cfg(unix)]
+fn is_forbidden_system_tmp_path(trimmed: &str) -> bool {
+    trimmed == "/tmp"
+        || trimmed.starts_with("/tmp/")
+        || trimmed == "/private/tmp"
+        || trimmed.starts_with("/private/tmp/")
+}
+
+/// Verifies `socket_path` (`lstat` non-symlink, Unix socket, owner UID, exact `0600`) and its `0700` non-symlink parent dir.
+#[cfg(unix)]
+pub fn validate_owo_ui_socket_path_before_connect(socket_path: &Path) -> Result<(), CoreError> {
+    let raw = socket_path.to_str().ok_or_else(|| {
+        CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            "socket path is not valid UTF-8",
+        )
+    })?;
+    if raw.is_empty()
+        || raw.len() > MAX_UNIX_SOCKET_PATH_BYTES
+        || !socket_path.is_absolute()
+        || raw.bytes().any(|b| b.is_ascii_control())
+        || socket_path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        || is_forbidden_system_tmp_path(raw.trim_end_matches('/'))
+    {
+        return Err(CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            format!("unsafe socket path `{}`", socket_path.display()),
+        ));
+    }
+
+    let parent = socket_path.parent().ok_or_else(|| {
+        CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            "socket path must have a parent directory",
+        )
+    })?;
+    let expected_uid = current_euid();
+
+    let parent_meta = match fs::symlink_metadata(parent) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(CoreError::backend(
+                OWO_UI_SOCKET_UNAVAILABLE_CONTEXT,
+                format!("socket directory `{}` does not exist", parent.display()),
+            ));
+        }
+        Err(err) => {
+            return Err(CoreError::backend(
+                "owo-ui socket io",
+                format!("inspect socket parent `{}`: {err}", parent.display()),
+            ));
+        }
+    };
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return Err(CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            format!("socket parent `{}` must be a real directory", parent.display()),
+        ));
+    }
+    if parent_meta.uid() != expected_uid {
+        return Err(CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            format!(
+                "socket parent `{}` owned by uid {} (expected {expected_uid})",
+                parent.display(),
+                parent_meta.uid()
+            ),
+        ));
+    }
+    let parent_mode = parent_meta.permissions().mode() & 0o777;
+    if (parent_mode & GROUP_AND_OTHER_PERMISSION_BITS) != 0 {
+        return Err(CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            format!(
+                "socket parent `{}` mode is 0o{parent_mode:03o} (required 0o700)",
+                parent.display()
+            ),
+        ));
+    }
+    if let Ok(canonical_parent) = fs::canonicalize(parent)
+        && canonical_parent
+            .to_str()
+            .is_some_and(is_forbidden_system_tmp_path)
+    {
+        return Err(CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            format!("socket parent `{}` resolves inside /tmp", parent.display()),
+        ));
+    }
+
+    let sock_meta = match fs::symlink_metadata(socket_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(CoreError::backend(
+                OWO_UI_SOCKET_UNAVAILABLE_CONTEXT,
+                format!("socket `{}` does not exist", socket_path.display()),
+            ));
+        }
+        Err(err) => {
+            return Err(CoreError::backend(
+                "owo-ui socket io",
+                format!("inspect socket `{}`: {err}", socket_path.display()),
+            ));
+        }
+    };
+    if sock_meta.file_type().is_symlink() {
+        return Err(CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            format!("refusing symlink at `{}`", socket_path.display()),
+        ));
+    }
+    if !sock_meta.file_type().is_socket() {
+        return Err(CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            format!("path `{}` is not a Unix domain socket", socket_path.display()),
+        ));
+    }
+    if sock_meta.uid() != expected_uid {
+        return Err(CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            format!(
+                "socket `{}` owned by uid {} (expected {expected_uid})",
+                socket_path.display(),
+                sock_meta.uid()
+            ),
+        ));
+    }
+    let sock_mode = sock_meta.permissions().mode() & POSIX_MODE_MASK;
+    if sock_mode != REQUIRED_OWO_UI_SOCKET_MODE {
+        return Err(CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            format!(
+                "socket `{}` mode is 0o{sock_mode:04o} (required 0o0600)",
+                socket_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies the connected Unix socket peer's effective UID matches `geteuid()` via macOS `getpeereid(3)`.
+#[cfg(target_os = "macos")]
+fn verify_owo_ui_peer_euid(stream: &UnixStream) -> Result<(), CoreError> {
+    unsafe extern "C" {
+        fn getpeereid(fildes: c_int, euid: *mut u32, egid: *mut u32) -> c_int;
+    }
+    let mut peer_uid: u32 = 0;
+    let mut peer_gid: u32 = 0;
+    let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
+    if rc != 0 {
+        return Err(CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            format!("getpeereid failed: {}", io::Error::last_os_error()),
+        ));
+    }
+    let expected_uid = current_euid();
+    if peer_uid != expected_uid {
+        return Err(CoreError::backend(
+            OWO_UI_SOCKET_SECURITY_CONTEXT,
+            format!("peer euid {peer_uid} does not match expected euid {expected_uid}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Non-macOS fallback failing closed unless peer UID verification is available.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn verify_owo_ui_peer_euid(_stream: &UnixStream) -> Result<(), CoreError> {
+    Err(CoreError::backend(
+        OWO_UI_SOCKET_SECURITY_CONTEXT,
+        "peer UID verification requires macOS getpeereid",
+    ))
+}
+
+/// Validates and frames a bounded HTTP/1.1 `GET` or `POST` request for `owo ui serve-socket`.
+pub fn format_owo_ui_http_request(
+    surface: OwOUiSurface,
+    method: &str,
+    target: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let normalized_method = method.trim().to_ascii_uppercase();
+    if normalized_method != "GET" && normalized_method != "POST" {
+        return Err(CoreError::backend(
+            "owo-ui request",
+            format!("unsupported HTTP method `{method}` (only GET and POST are allowed)"),
+        ));
+    }
+    if target.is_empty()
+        || !target.starts_with('/')
+        || contains_control_or_backslash(target)
+        || target.contains(' ')
+    {
+        return Err(CoreError::backend(
+            "owo-ui request",
+            "invalid HTTP request target",
+        ));
+    }
+    if normalized_method == "GET" && !body.is_empty() {
+        return Err(CoreError::backend(
+            "owo-ui request",
+            "GET requests must not include a body",
+        ));
+    }
+    if body.len() > OWO_UI_MAX_POST_BODY_BYTES {
+        return Err(CoreError::backend(
+            "owo-ui request",
+            format!(
+                "POST body {} bytes exceeds {OWO_UI_MAX_POST_BODY_BYTES} byte limit",
+                body.len()
+            ),
+        ));
+    }
+
+    let mut header = format!(
+        "{normalized_method} {target} HTTP/1.1\r\nHost: owo-ui\r\nOrigin: {OWO_UI_SCHEME}://{}\r\nConnection: close\r\n",
+        surface.as_str()
+    );
+    if normalized_method == "POST" {
+        let ct = content_type
+            .map(str::trim)
+            .filter(|val| !val.is_empty() && !contains_control_or_backslash(val))
+            .unwrap_or("application/json");
+        header.push_str(&format!("Content-Type: {ct}\r\n"));
+        header.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    header.push_str("\r\n");
+
+    let mut raw = header.into_bytes();
+    raw.extend_from_slice(body);
+    Ok(raw)
+}
+
+/// Parses a bounded raw HTTP/1.1 response into `OwOUiHttpResponse`, always attaching `OWO_UI_STRICT_CSP`.
+pub fn parse_owo_ui_http_response(raw: &[u8]) -> Result<OwOUiHttpResponse, CoreError> {
+    let header_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| {
+            CoreError::backend("owo-ui response", "malformed HTTP response (missing CRLFCRLF)")
+        })?;
+    let header_bytes = &raw[..header_end];
+    let body_bytes = &raw[header_end + 4..];
+
+    let header_str = std::str::from_utf8(header_bytes).map_err(|_| {
+        CoreError::backend("owo-ui response", "HTTP response headers are not valid UTF-8")
+    })?;
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| {
+        CoreError::backend("owo-ui response", "missing HTTP status line")
+    })?;
+    let mut status_parts = status_line.split_whitespace();
+    let version = status_parts.next().unwrap_or_default();
+    if !version.starts_with("HTTP/1.") {
+        return Err(CoreError::backend(
+            "owo-ui response",
+            format!("unsupported HTTP version `{version}`"),
+        ));
+    }
+    let status_token = status_parts.next().ok_or_else(|| {
+        CoreError::backend("owo-ui response", "missing HTTP status code")
+    })?;
+    let status: u16 = status_token.parse().map_err(|_| {
+        CoreError::backend(
+            "owo-ui response",
+            format!("invalid HTTP status code `{status_token}`"),
+        )
+    })?;
+    if !(100..=599).contains(&status) {
+        return Err(CoreError::backend(
+            "owo-ui response",
+            format!("HTTP status code {status} out of range"),
+        ));
+    }
+
+    let mut content_type: Option<String> = None;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let trimmed_name = name.trim();
+        let trimmed_val = value.trim();
+        if trimmed_name.eq_ignore_ascii_case("content-type")
+            && !trimmed_val.is_empty()
+            && !contains_control_or_backslash(trimmed_val)
+        {
+            content_type = Some(trimmed_val.to_string());
+        } else if trimmed_name.eq_ignore_ascii_case("content-length") {
+            let parsed_len = trimmed_val.parse::<usize>().map_err(|_| {
+                CoreError::backend("owo-ui response", "invalid Content-Length header")
+            })?;
+            content_length = Some(parsed_len);
+        }
+    }
+
+    let body = match content_length {
+        Some(expected_len) => {
+            if expected_len > OWO_UI_MAX_RESPONSE_BYTES {
+                return Err(CoreError::backend(
+                    "owo-ui response",
+                    "response Content-Length exceeds safety cap",
+                ));
+            }
+            if body_bytes.len() < expected_len {
+                return Err(CoreError::backend(
+                    "owo-ui response",
+                    "truncated HTTP response body",
+                ));
+            }
+            body_bytes[..expected_len].to_vec()
+        }
+        None => body_bytes.to_vec(),
+    };
+
+    Ok(OwOUiHttpResponse {
+        status,
+        content_type: content_type.unwrap_or_else(|| "application/octet-stream".to_string()),
+        csp: OWO_UI_STRICT_CSP,
+        body,
+    })
+}
+
+/// Fetches a single HTTP/1.1 `GET` or `POST` resource from `owo ui serve-socket` over a verified `0600` `AF_UNIX` socket.
+pub fn fetch_owo_ui_unix_socket(
+    socket_path: &Path,
+    surface: OwOUiSurface,
+    method: &str,
+    target: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<OwOUiHttpResponse, CoreError> {
+    let request_bytes = format_owo_ui_http_request(surface, method, target, content_type, body)?;
+
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, request_bytes);
+        return Err(CoreError::backend(
+            OWO_UI_SOCKET_UNAVAILABLE_CONTEXT,
+            "Unix domain sockets are unsupported on this platform",
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        validate_owo_ui_socket_path_before_connect(socket_path)?;
+
+        let mut stream = match UnixStream::connect(socket_path) {
+            Ok(stream) => stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Err(CoreError::backend(
+                    OWO_UI_SOCKET_UNAVAILABLE_CONTEXT,
+                    format!("owo ui serve-socket not listening at {}", socket_path.display()),
+                ));
+            }
+            Err(err) => {
+                return Err(CoreError::backend(
+                    "owo-ui socket io",
+                    format!("connect {}: {err}", socket_path.display()),
+                ));
+            }
+        };
+
+        let timeout = Duration::from_millis(OWO_UI_SOCKET_IO_TIMEOUT_MS);
+        let deadline = Instant::now() + timeout;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|err| CoreError::backend("owo-ui socket io", format!("set read timeout: {err}")))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|err| CoreError::backend("owo-ui socket io", format!("set write timeout: {err}")))?;
+
+        verify_owo_ui_peer_euid(&stream)?;
+
+        stream
+            .write_all(&request_bytes)
+            .map_err(|err| CoreError::backend("owo-ui socket io", format!("write request: {err}")))?;
+        stream
+            .flush()
+            .map_err(|err| CoreError::backend("owo-ui socket io", format!("flush request: {err}")))?;
+        let _ = stream.shutdown(Shutdown::Write);
+
+        let mut raw_response = Vec::new();
+        let mut chunk = [0u8; OWO_UI_READ_CHUNK_BYTES];
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(CoreError::backend(
+                    "owo-ui socket io",
+                    "owo ui socket request timed out",
+                ));
+            };
+            if remaining.is_zero() {
+                return Err(CoreError::backend(
+                    "owo-ui socket io",
+                    "owo ui socket request timed out",
+                ));
+            }
+            let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let Some(next_len) = raw_response.len().checked_add(n) else {
+                        return Err(CoreError::backend(
+                            "owo-ui response",
+                            "response size overflow",
+                        ));
+                    };
+                    if next_len > OWO_UI_MAX_RESPONSE_BYTES {
+                        return Err(CoreError::backend(
+                            "owo-ui response",
+                            format!("response exceeded {OWO_UI_MAX_RESPONSE_BYTES} byte safety cap"),
+                        ));
+                    }
+                    raw_response.extend_from_slice(&chunk[..n]);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(CoreError::backend(
+                        "owo-ui socket io",
+                        format!("read response: {err}"),
+                    ));
+                }
+            }
+        }
+
+        parse_owo_ui_http_response(&raw_response)
+    }
+}
+
+/// Escapes HTML text characters (`&`, `<`, `>`, `"`, `'`) to keep offline fallback markup strictly safe.
+fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c if c.is_control() && !matches!(c, '\n' | '\t') => continue,
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Renders a theme-matched offline HTML fallback document with zero external URLs and zero inline scripts.
+pub fn render_owo_ui_offline_fallback_html(
+    surface: OwOUiSurface,
+    theme: ThemeColors,
+    reason: &str,
+) -> String {
+    let bg_window = format_hex_rgb_color(theme.bg_window);
+    let bg_surface = format_hex_rgb_color(theme.bg_surface);
+    let border_subtle = format_hex_rgb_color(theme.border_subtle);
+    let accent = format_hex_rgb_color(theme.accent_primary);
+    let text_primary = format_hex_rgb_color(theme.text_primary);
+    let text_secondary = format_hex_rgb_color(theme.text_secondary);
+    let text_muted = format_hex_rgb_color(theme.text_muted);
+
+    let title = escape_html_text(surface.label());
+    let uri = escape_html_text(&surface.uri());
+    let escaped_reason = escape_html_text(reason.trim());
+    let slug = surface.as_str();
+
+    format!(
+        "<!DOCTYPE html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<title>{title} — OwO Mux</title>\n\
+<style>\n\
+:root {{ color-scheme: dark light; }}\n\
+* {{ box-sizing: border-box; }}\n\
+html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: {bg_window}; color: {text_primary}; font-family: -apple-system, BlinkMacSystemFont, \"SF Pro Text\", sans-serif; }}\n\
+main {{ min-height: 100%; display: flex; align-items: center; justify-content: center; padding: 32px; }}\n\
+.card {{ max-width: 520px; width: 100%; background: {bg_surface}; border: 1px solid {border_subtle}; border-radius: 10px; padding: 24px 28px; }}\n\
+.eyebrow {{ font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: {accent}; margin-bottom: 8px; font-weight: 600; }}\n\
+h1 {{ margin: 0 0 8px 0; font-size: 18px; font-weight: 600; color: {text_primary}; }}\n\
+p {{ margin: 0 0 12px 0; font-size: 13px; line-height: 1.5; color: {text_secondary}; }}\n\
+.reason {{ font-size: 12px; color: {text_muted}; padding: 10px 12px; background: {bg_window}; border: 1px solid {border_subtle}; border-radius: 6px; margin-bottom: 14px; word-break: break-word; }}\n\
+code {{ font-family: ui-monospace, \"SF Mono\", Menlo, monospace; font-size: 12px; color: {text_primary}; }}\n\
+.hint {{ font-size: 12px; color: {text_muted}; margin-bottom: 0; }}\n\
+</style>\n\
+</head>\n\
+<body>\n\
+<main>\n\
+<section class=\"card\">\n\
+<div class=\"eyebrow\">OwO Local Surface · {uri}</div>\n\
+<h1>{title} is offline</h1>\n\
+<p>OwO Mux connects to <code>owo ui serve-socket</code> strictly over a local <code>0600</code> Unix socket with zero TCP ports and zero network access.</p>\n\
+<div class=\"reason\">{escaped_reason}</div>\n\
+<p class=\"hint\">Start the local UI server with <code>owo ui serve-socket</code> (or run <code>owo ui {slug}</code>) and click Reload.</p>\n\
+</section>\n\
+</main>\n\
+</body>\n\
+</html>\n"
+    )
+}
+
+/// Target opened when clicking an entry in the Left Sidebar `MENUS` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarMenuTarget {
+    /// Opens an `owo-ui://<surface>/` surface inside Center Stage.
+    OwOUi(OwOUiSurface),
+    /// Focuses the currently active local HTML artifact inside Center Stage.
+    ActiveArtifact {
+        /// Canonical path to the active local HTML artifact.
+        path: PathBuf,
+        /// Display title for the artifact.
+        title: String,
+    },
+}
+
+/// Pure view model for one row in the Left Sidebar `MENUS` section below `SESSIONS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarMenuItem {
+    /// Stable GPUI element identifier for this menu row.
+    pub id: String,
+    /// Concise single-line display label.
+    pub label: String,
+    /// Compact single-glyph leading icon shared across Expanded and Condensed sidebar modes.
+    pub glyph: &'static str,
+    /// Plain-English hover tooltip copy.
+    pub tooltip: String,
+    /// Action target activated on click.
+    pub target: SidebarMenuTarget,
+    /// `true` when this menu entry matches the active `CenterStageView`.
+    pub active: bool,
+}
+
+/// Local product presence flags driving which entries appear under Left Sidebar `MENUS`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SidebarMenuInstalledProducts {
+    /// True when the `owo` CLI binary is installed at a trusted local path.
+    pub owo_cli: bool,
+    /// True when `OwO Speak` is detected locally.
+    pub speak: bool,
+    /// True when `OwO Hardware Studio` is detected locally.
+    pub hardware: bool,
+    /// True when `OwO Harness` is detected locally.
+    pub harness: bool,
+}
+
+/// Builds the ordered Left Sidebar `MENUS` items rendered below `SESSIONS` (`RULE-024`, `RULE-027`).
+///
+/// Always includes `Settings` (`OwOUiSurface::Mux`), adds detected local OwO products (`OwO Control`,
+/// `OwO Speak`, `Hardware Studio`, `OwO Harness`, `Approvals`), includes any currently active
+/// `owo-ui` surface so external `owo ui <surface>` commands stay highlighted, and appends the
+/// active Center Stage `Artifact` when one is open.
+pub fn build_sidebar_menu_items(
+    installed: SidebarMenuInstalledProducts,
+    active_center_view: &CenterStageView,
+) -> Vec<SidebarMenuItem> {
+    let active_surface = active_center_view.surface();
+    let mut items = Vec::with_capacity(6);
+
+    let mut push_surface = |surface: OwOUiSurface| {
+        items.push(SidebarMenuItem {
+            id: format!("sidebar-menu-{}", surface.as_str()),
+            label: surface.label().to_string(),
+            glyph: surface.glyph(),
+            tooltip: format!("{} ({})", surface.label(), surface.uri()),
+            target: SidebarMenuTarget::OwOUi(surface),
+            active: active_surface == Some(surface),
+        });
+    };
+
+    push_surface(OwOUiSurface::Mux);
+    if installed.owo_cli || active_surface == Some(OwOUiSurface::Config) {
+        push_surface(OwOUiSurface::Config);
+    }
+    if installed.speak || active_surface == Some(OwOUiSurface::Speak) {
+        push_surface(OwOUiSurface::Speak);
+    }
+    if installed.hardware || active_surface == Some(OwOUiSurface::Hardware) {
+        push_surface(OwOUiSurface::Hardware);
+    }
+    if installed.harness || active_surface == Some(OwOUiSurface::Harness) {
+        push_surface(OwOUiSurface::Harness);
+    }
+    if installed.owo_cli || active_surface == Some(OwOUiSurface::Approve) {
+        push_surface(OwOUiSurface::Approve);
+    }
+    if active_surface == Some(OwOUiSurface::Install) {
+        push_surface(OwOUiSurface::Install);
+    }
+
+    if let CenterStageView::Artifact { path, title } = active_center_view {
+        let display_title = active_center_view.title();
+        items.push(SidebarMenuItem {
+            id: "sidebar-menu-active-artifact".to_string(),
+            label: display_title.clone(),
+            glyph: "◧",
+            tooltip: format!("Artifact: {display_title} ({})", path.display()),
+            target: SidebarMenuTarget::ActiveArtifact {
+                path: path.clone(),
+                title: title.clone(),
+            },
+            active: true,
+        });
+    }
+
+    items
+}
