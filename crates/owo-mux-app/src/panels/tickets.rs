@@ -1584,7 +1584,7 @@ pub(crate) fn render_tickets_tab_content(
                                         .border_color(rgb(colors.border_accent))
                                 })
                                 .tooltip(simple_tooltip_builder(
-                                    "Open Tickets Kanban Board (⌘⇧K)",
+                                    "Open Tickets Kanban Board (⌘B)",
                                     colors,
                                 ))
                                 .text_xs()
