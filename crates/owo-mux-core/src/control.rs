@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -94,6 +94,8 @@ pub const MAX_WASM_PANEL_ID_LEN: usize = 64;
 ///
 /// Five seconds absorbs transient macOS window occlusion or render spikes while still flagging a wedged UI loop.
 pub const DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS: u64 = 5_000;
+/// Maximum number of parent-PID hops walked when checking whether a Unix socket peer descends from an OwO Mux PTY (`PROG-051`).
+pub const MAX_PROCESS_ANCESTRY_DEPTH: usize = 64;
 /// Standard JSON-RPC 2.0 parse error code.
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
 /// Standard JSON-RPC 2.0 invalid request error code.
@@ -1348,10 +1350,11 @@ pub fn parse_theme_or_custom_palette_arg(
 ) -> Result<(Option<ThemePreset>, Option<String>), ControlError> {
     let trimmed = raw.trim();
     if let Some(custom_raw) = trimmed.strip_prefix("custom:") {
-        let id = validate_custom_palette_id(custom_raw).map_err(|err| ControlError::InvalidParams {
-            tool: tool.into(),
-            message: err.to_string(),
-        })?;
+        let id =
+            validate_custom_palette_id(custom_raw).map_err(|err| ControlError::InvalidParams {
+                tool: tool.into(),
+                message: err.to_string(),
+            })?;
         return Ok((None, Some(id)));
     }
     if let Ok(preset) = ThemePreset::parse(trimmed) {
@@ -1373,10 +1376,11 @@ pub fn parse_ambient_or_custom_arg(
 ) -> Result<(Option<AmbientPreset>, Option<String>), ControlError> {
     let trimmed = raw.trim();
     if let Some(custom_raw) = trimmed.strip_prefix("custom:") {
-        let id = validate_custom_ambient_id(custom_raw).map_err(|err| ControlError::InvalidParams {
-            tool: tool.into(),
-            message: err.to_string(),
-        })?;
+        let id =
+            validate_custom_ambient_id(custom_raw).map_err(|err| ControlError::InvalidParams {
+                tool: tool.into(),
+                message: err.to_string(),
+            })?;
         return Ok((None, Some(id)));
     }
     let normalized = trimmed.to_ascii_lowercase().replace(['-', ' '], "_");
@@ -2702,10 +2706,12 @@ impl ControlCommand {
                 let id = validate_asset_id(&raw_id)?;
                 let label = optional_non_empty_string(name, args, "label")?;
                 let description = optional_non_empty_string(name, args, "description")?;
-                let raw_frames = args.get("frames").ok_or_else(|| ControlError::InvalidParams {
-                    tool: name.into(),
-                    message: "missing required object `frames`".into(),
-                })?;
+                let raw_frames = args
+                    .get("frames")
+                    .ok_or_else(|| ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "missing required object `frames`".into(),
+                    })?;
                 let states = CustomBuddyAsset::parse_frame_inputs_json(raw_frames)?;
                 for inputs in states.values() {
                     for input in inputs {
@@ -3165,10 +3171,7 @@ impl ControlCommand {
                 status_bar,
             } => {
                 if let Some(custom_id) = custom_palette_id {
-                    map.insert(
-                        "theme_preset".into(),
-                        JsonValue::String(custom_id.clone()),
-                    );
+                    map.insert("theme_preset".into(), JsonValue::String(custom_id.clone()));
                 } else if let Some(preset) = theme_preset {
                     map.insert(
                         "theme_preset".into(),
@@ -3528,7 +3531,9 @@ impl ControlCommand {
                 for (state, inputs) in states {
                     frames_obj.insert(
                         state.as_str().into(),
-                        JsonValue::Array(inputs.iter().map(CustomBuddyFrameInput::to_json).collect()),
+                        JsonValue::Array(
+                            inputs.iter().map(CustomBuddyFrameInput::to_json).collect(),
+                        ),
                     );
                 }
                 map.insert("frames".into(), JsonValue::Object(frames_obj));
@@ -5703,12 +5708,18 @@ pub fn serialize_ambients_list_payload(
                 "gradient_stops".into(),
                 JsonValue::Integer(spec.gradient.len() as i64),
             );
-            m.insert("layers".into(), JsonValue::Integer(spec.layers.len() as i64));
+            m.insert(
+                "layers".into(),
+                JsonValue::Integer(spec.layers.len() as i64),
+            );
             m.insert(
                 "particle_groups".into(),
                 JsonValue::Integer(spec.particles.len() as i64),
             );
-            m.insert("events".into(), JsonValue::Integer(spec.events.len() as i64));
+            m.insert(
+                "events".into(),
+                JsonValue::Integer(spec.events.len() as i64),
+            );
             JsonValue::Object(m)
         })
         .collect();
@@ -5985,17 +5996,161 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
     )
 }
 
-/// Validates a native `ctl/call` request arriving over the user-only `0o600` control socket.
+/// Classification of a `control.sock` peer's process ancestry relative to OwO Mux's own PTY sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlPeerOrigin {
+    /// Peer was verified outside all active OwO Mux PTY process trees (e.g., external terminal or `OwO Helper.app`).
+    External,
+    /// Peer is an active OwO Mux PTY child process or descends from one.
+    InsidePty {
+        /// Connecting peer process ID reported by macOS `LOCAL_PEERPID`.
+        peer_pid: u32,
+        /// Matching OwO Mux PTY root process ID found in the peer's ancestry chain.
+        pty_pid: u32,
+    },
+    /// Peer process ID or ancestry chain could not be verified, so `ctl/call` fails closed.
+    Unverified,
+}
+
+impl ControlPeerOrigin {
+    /// Returns `true` when `ctl/call` must enforce `McpPolicy` fail-closed on orchestrate-tier mutations.
+    pub const fn enforces_orchestrate_policy(self) -> bool {
+        !matches!(self, Self::External)
+    }
+}
+
+/// Classifies `peer_pid` against `pty_root_pids` by walking parent PIDs through `parent_pid_lookup` (`PROG-038`).
 ///
-/// Restricts `ctl/call` to the explicit `owo-mux ctl` command allowlist and enforces full
-/// `ControlCommand::from_tool_call` schema validation (`PROG-064`), while keeping MCP `tools/call`
-/// strictly fail-closed under `McpPolicy`.
-fn parse_ctl_call(params: &JsonValue) -> Result<ControlCommand, ControlError> {
+/// Fails closed (`ControlPeerOrigin::Unverified`) if `peer_pid == 0`, if any queried process cannot
+/// be inspected, if a parent-PID cycle is observed, or if ancestry depth exceeds
+/// `MAX_PROCESS_ANCESTRY_DEPTH`. Returns `ControlPeerOrigin::InsidePty` as soon as `peer_pid` or
+/// any ancestor appears in `pty_root_pids`, and `ControlPeerOrigin::External` only once the chain
+/// cleanly reaches PID `0` or `1` without intersecting `pty_root_pids`.
+pub fn classify_peer_origin<F>(
+    peer_pid: u32,
+    pty_root_pids: &HashSet<u32>,
+    mut parent_pid_lookup: F,
+) -> ControlPeerOrigin
+where
+    F: FnMut(u32) -> Option<u32>,
+{
+    if peer_pid == 0 {
+        return ControlPeerOrigin::Unverified;
+    }
+    if pty_root_pids.contains(&peer_pid) {
+        return ControlPeerOrigin::InsidePty {
+            peer_pid,
+            pty_pid: peer_pid,
+        };
+    }
+
+    let mut current = peer_pid;
+    let mut visited = HashSet::new();
+    visited.insert(current);
+
+    for _ in 0..MAX_PROCESS_ANCESTRY_DEPTH {
+        let Some(ppid) = parent_pid_lookup(current) else {
+            return ControlPeerOrigin::Unverified;
+        };
+        if pty_root_pids.contains(&ppid) {
+            return ControlPeerOrigin::InsidePty {
+                peer_pid,
+                pty_pid: ppid,
+            };
+        }
+        if ppid <= 1 {
+            return ControlPeerOrigin::External;
+        }
+        if !visited.insert(ppid) {
+            return ControlPeerOrigin::Unverified;
+        }
+        current = ppid;
+    }
+
+    ControlPeerOrigin::Unverified
+}
+
+/// Classifies `peer_pid` using both parent-PID ancestry and controlling-TTY device matching (`PROG-038`).
+///
+/// If `peer_tdev` matches any active OwO Mux PTY controlling TTY device in `pty_tdevs` (excluding
+/// `0` and `u32::MAX` `NODEV`), returns `ControlPeerOrigin::InsidePty` immediately — closing
+/// non-`setsid` double-fork reparenting to PID `1`. Otherwise delegates to `classify_peer_origin`.
+pub fn classify_peer_origin_with_tty<F>(
+    peer_pid: u32,
+    peer_tdev: Option<u32>,
+    pty_root_pids: &HashSet<u32>,
+    pty_tdevs: &HashSet<u32>,
+    parent_pid_lookup: F,
+) -> ControlPeerOrigin
+where
+    F: FnMut(u32) -> Option<u32>,
+{
+    if peer_pid == 0 {
+        return ControlPeerOrigin::Unverified;
+    }
+    if let Some(tdev) = peer_tdev
+        && tdev != 0
+        && tdev != u32::MAX
+        && pty_tdevs.contains(&tdev)
+    {
+        return ControlPeerOrigin::InsidePty {
+            peer_pid,
+            pty_pid: peer_pid,
+        };
+    }
+    classify_peer_origin(peer_pid, pty_root_pids, parent_pid_lookup)
+}
+
+/// Validates and authorizes a native `ctl/call` request arriving over the user-only `0o600` control socket.
+///
+/// Restricts `ctl/call` to the explicit `owo-mux ctl` command allowlist, enforces `McpPolicy`
+/// fail-closed on orchestrate-tier commands whenever `peer_origin` is inside an active OwO Mux PTY
+/// or could not be verified (`PROG-064`), and validates full `ControlCommand::from_tool_call` schema.
+fn parse_and_authorize_ctl_call(
+    params: &JsonValue,
+    policy: McpPolicy,
+    peer_origin: ControlPeerOrigin,
+) -> Result<ControlCommand, ControlError> {
     let (tool_name, arguments) = extract_call_params("ctl/call", params)?;
     if !is_ctl_tool_name(tool_name) {
         return Err(ControlError::UnknownTool(tool_name.to_string()));
     }
-    ControlCommand::from_tool_call(tool_name, &arguments)
+    if peer_origin.enforces_orchestrate_policy()
+        && let Some(tier) = tool_tier_by_name(tool_name)
+        && !policy.allows(tier)
+    {
+        return Err(ctl_orchestrate_denied_error(tool_name, tier, peer_origin));
+    }
+    let command = ControlCommand::from_tool_call(tool_name, &arguments)?;
+    if peer_origin.enforces_orchestrate_policy() && !policy.allows(command.tier()) {
+        return Err(ctl_orchestrate_denied_error(
+            command.tool_name(),
+            command.tier(),
+            peer_origin,
+        ));
+    }
+    Ok(command)
+}
+
+/// Builds a clear fail-closed `ControlError::CapabilityDenied` explaining why an orchestrate `ctl/call` was blocked.
+fn ctl_orchestrate_denied_error(
+    tool_name: &str,
+    tier: CapabilityTier,
+    peer_origin: ControlPeerOrigin,
+) -> ControlError {
+    let reason = match peer_origin {
+        ControlPeerOrigin::InsidePty { peer_pid, pty_pid } => format!(
+            "ctl/call `{tool_name}` rejected from inside OwO Mux PTY (peer pid {peer_pid}, pty root pid {pty_pid}): orchestrate tier is disabled by default; run from an external terminal or opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/owo/mux.toml`"
+        ),
+        ControlPeerOrigin::Unverified | ControlPeerOrigin::External => format!(
+            "ctl/call `{tool_name}` rejected because peer process ancestry could not be verified (fail-closed): orchestrate tier is disabled by default; opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/owo/mux.toml`"
+        ),
+    };
+    ControlError::CapabilityDenied {
+        tool: tool_name.to_string(),
+        tier,
+        reason,
+    }
 }
 
 /// Extracts `(name, arguments)` from a `tools/call` or `ctl/call` JSON-RPC params object (`RULE-027`).
@@ -6437,11 +6592,29 @@ impl UiHeartbeat {
 }
 
 /// Handles one JSON-RPC 2.0 request arriving directly on the `0o600` Unix control socket,
+/// delegating `"health"` to the non-blocking `health` callback without touching `dispatch`
+/// and enforcing PTY-ancestry `McpPolicy` restrictions on `"ctl/call"` according to `peer_origin`.
+pub fn handle_control_socket_line_with_health_and_origin<F, H>(
+    line: &str,
+    policy: McpPolicy,
+    peer_origin: ControlPeerOrigin,
+    mut health: H,
+    mut dispatch: F,
+) -> String
+where
+    F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
+    H: FnMut() -> JsonValue,
+{
+    handle_control_socket_line_inner(line, policy, peer_origin, Some(&mut health), &mut dispatch)
+}
+
+/// Handles one JSON-RPC 2.0 request arriving directly on the `0o600` Unix control socket,
 /// delegating `"health"` to the non-blocking `health` callback without touching `dispatch`.
 ///
 /// `"tools/call"` shares `parse_and_authorize_tool_call` with `McpServer` (`RULE-027`) so MCP
-/// callers (`owo-mux mcp`) remain strictly fail-closed under `policy`. `"ctl/call"` validates
-/// and dispatches the local `owo-mux ctl` CLI allowlist over the user-only `0o600` socket.
+/// callers (`owo-mux mcp`) remain strictly fail-closed under `policy`. Assumes `ControlPeerOrigin::External`
+/// for callers without socket peer metadata; live Unix socket listeners must use
+/// `handle_control_socket_line_with_health_and_origin`.
 pub fn handle_control_socket_line_with_health<F, H>(
     line: &str,
     policy: McpPolicy,
@@ -6452,7 +6625,13 @@ where
     F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
     H: FnMut() -> JsonValue,
 {
-    handle_control_socket_line_inner(line, policy, Some(&mut health), &mut dispatch)
+    handle_control_socket_line_inner(
+        line,
+        policy,
+        ControlPeerOrigin::External,
+        Some(&mut health),
+        &mut dispatch,
+    )
 }
 
 /// Handles one JSON-RPC 2.0 `tools/call` or `ctl/call` request arriving directly on the `0o600`
@@ -6461,14 +6640,21 @@ pub fn handle_control_socket_line<F>(line: &str, policy: McpPolicy, mut dispatch
 where
     F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
 {
-    handle_control_socket_line_inner(line, policy, None, &mut dispatch)
+    handle_control_socket_line_inner(
+        line,
+        policy,
+        ControlPeerOrigin::External,
+        None,
+        &mut dispatch,
+    )
 }
 
 /// Dispatches one JSON-RPC 2.0 `control.sock` request line (`ping`, `health`, `tools/call`, or `ctl/call`),
-/// enforcing `policy` on `tools/call` and returning a serialized JSON-RPC 2.0 response line.
+/// enforcing `policy` on `tools/call` and PTY-originated/unverified `ctl/call` requests.
 fn handle_control_socket_line_inner(
     line: &str,
     policy: McpPolicy,
+    peer_origin: ControlPeerOrigin,
     health: Option<&mut dyn FnMut() -> JsonValue>,
     dispatch: &mut dyn FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
 ) -> String {
@@ -6494,7 +6680,7 @@ fn handle_control_socket_line_inner(
             let parsed = if envelope.method == "tools/call" {
                 parse_and_authorize_tool_call(&envelope.params, policy)
             } else {
-                parse_ctl_call(&envelope.params)
+                parse_and_authorize_ctl_call(&envelope.params, policy, peer_origin)
             };
             let command = match parsed {
                 Ok(cmd) => cmd,
@@ -8590,8 +8776,9 @@ impl ControlServer for SimControlServer {
                 if let Some(custom_id) = custom_palette_id {
                     if let Some(palette) = self.assets.palette(&custom_id) {
                         self.custom_palette_id = Some(custom_id);
-                        self.theme_colors =
-                            palette.colors.with_attention_color(self.app_settings.attention_color);
+                        self.theme_colors = palette
+                            .colors
+                            .with_attention_color(self.app_settings.attention_color);
                     }
                 } else if let Some(next_preset) = theme_preset {
                     self.theme_preset = next_preset;
@@ -8608,7 +8795,8 @@ impl ControlServer for SimControlServer {
                             || ThemeColors::from_preset(self.theme_preset),
                             |palette| palette.colors,
                         );
-                    self.theme_colors = base.with_attention_color(self.app_settings.attention_color);
+                    self.theme_colors =
+                        base.with_attention_color(self.app_settings.attention_color);
                 }
                 if let Some(pack) = icon_pack {
                     self.buddies.set_active_pack(pack);
@@ -9111,10 +9299,7 @@ impl ControlServer for SimControlServer {
                 }
                 let mut out = BTreeMap::new();
                 out.insert("deleted".into(), JsonValue::String(removed.id));
-                out.insert(
-                    "reset_to_builtin".into(),
-                    JsonValue::Bool(reset_to_builtin),
-                );
+                out.insert("reset_to_builtin".into(), JsonValue::Bool(reset_to_builtin));
                 Ok(JsonValue::Object(out))
             }
             ControlCommand::CreateAmbient { spec, activate } => {
@@ -9142,10 +9327,7 @@ impl ControlServer for SimControlServer {
                 }
                 let mut out = BTreeMap::new();
                 out.insert("deleted".into(), JsonValue::String(removed.id));
-                out.insert(
-                    "reset_to_builtin".into(),
-                    JsonValue::Bool(reset_to_builtin),
-                );
+                out.insert("reset_to_builtin".into(), JsonValue::Bool(reset_to_builtin));
                 Ok(JsonValue::Object(out))
             }
             ControlCommand::CreateBuddySprite {
@@ -9168,7 +9350,8 @@ impl ControlServer for SimControlServer {
                 self.buddies.refresh_custom_buddy(character.clone());
                 if apply_to_all {
                     self.buddies.clear_all_sprite_overrides();
-                    self.buddies.set_active_custom_buddy(Some(character.clone()));
+                    self.buddies
+                        .set_active_custom_buddy(Some(character.clone()));
                 } else if let Some(sid) = session_id {
                     self.buddies.set_custom_character_override(sid, character);
                 }

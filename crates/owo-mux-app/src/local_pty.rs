@@ -13,6 +13,7 @@ use owo_mux_core::{
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use crate::control_socket::PtyPidProvider;
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos, sync_thread_qos_for_active};
 use crate::wakeup::WakeupSignal;
 
@@ -205,6 +206,25 @@ impl LocalPtySessionBackend {
         }
     }
 
+    /// Returns a lock-light snapshot callback yielding all live local PTY child PIDs for `control.sock` ancestry enforcement.
+    ///
+    /// Returns `None` if `probe_state` is poisoned so the control socket fails closed (`ControlPeerOrigin::Unverified`).
+    pub fn active_pty_pids_provider(&self) -> PtyPidProvider {
+        let probe_state = Arc::clone(&self.probe_state);
+        Arc::new(move || {
+            let (lock, _) = &*probe_state;
+            let guard = lock.lock().ok()?;
+            Some(
+                guard
+                    .targets
+                    .iter()
+                    .filter_map(|target| target.shell_pid)
+                    .filter(|&pid| pid > 0)
+                    .collect(),
+            )
+        })
+    }
+
     /// Lazily starts the background `QOS_CLASS_UTILITY` probe thread once at least one Session exists.
     fn ensure_probe_thread_started(&mut self) {
         if self.probe_thread.is_some() {
@@ -364,6 +384,23 @@ impl SessionBackend for LocalPtySessionBackend {
         drop(pty_pair.slave);
 
         let session_id = config.session_id;
+        let shared_master: SharedMasterPty = Arc::new(Mutex::new(pty_pair.master));
+        {
+            let (lock, cvar) = &*self.probe_state;
+            if let Ok(mut guard) = lock.lock() {
+                guard.targets.push(ProbeTarget {
+                    session_id,
+                    master: Arc::clone(&shared_master),
+                    shell_pid,
+                    is_interactive_shell,
+                    osc7_fresh_until: None,
+                    warmup_until: Instant::now().checked_add(PROBE_WARMUP_DURATION),
+                });
+                guard.priority_session = Some(session_id);
+                cvar.notify_one();
+            }
+        }
+
         let (output_tx, output_rx) =
             mpsc::sync_channel::<SessionOutputEvent>(MAX_QUEUED_CHUNKS_PER_SESSION);
         let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(MAX_QUEUED_PTY_WRITES);
@@ -390,6 +427,12 @@ impl SessionBackend for LocalPtySessionBackend {
         if let Err(err) = writer_thread {
             let _ = child.kill();
             let _ = child.wait();
+            let (lock, _) = &*self.probe_state;
+            if let Ok(mut guard) = lock.lock() {
+                guard
+                    .targets
+                    .retain(|target| target.session_id != session_id);
+            }
             return Err(CoreError::backend(
                 "spawn pty writer thread",
                 err.to_string(),
@@ -465,28 +508,18 @@ impl SessionBackend for LocalPtySessionBackend {
         if let Err(err) = reader_thread {
             drop(write_tx);
             let _ = killer.clone_killer().kill();
+            let (lock, _) = &*self.probe_state;
+            if let Ok(mut guard) = lock.lock() {
+                guard
+                    .targets
+                    .retain(|target| target.session_id != session_id);
+            }
             return Err(CoreError::backend(
                 "spawn pty reader thread",
                 err.to_string(),
             ));
         }
 
-        let shared_master: SharedMasterPty = Arc::new(Mutex::new(pty_pair.master));
-        {
-            let (lock, cvar) = &*self.probe_state;
-            if let Ok(mut guard) = lock.lock() {
-                guard.targets.push(ProbeTarget {
-                    session_id,
-                    master: Arc::clone(&shared_master),
-                    shell_pid,
-                    is_interactive_shell,
-                    osc7_fresh_until: None,
-                    warmup_until: Instant::now().checked_add(PROBE_WARMUP_DURATION),
-                });
-                guard.priority_session = Some(session_id);
-                cvar.notify_one();
-            }
-        }
         self.ensure_probe_thread_started();
 
         self.sessions.insert(
@@ -648,6 +681,9 @@ impl SessionBackend for LocalPtySessionBackend {
             .sessions
             .remove(&session_id)
             .ok_or(CoreError::UnknownSession(session_id))?;
+        drop(session.write_tx);
+        drop(session.output_rx);
+        let kill_result = terminate_child(&mut *session.killer);
         {
             let (lock, cvar) = &*self.probe_state;
             if let Ok(mut guard) = lock.lock() {
@@ -661,9 +697,7 @@ impl SessionBackend for LocalPtySessionBackend {
                 cvar.notify_one();
             }
         }
-        drop(session.write_tx);
-        drop(session.output_rx);
-        terminate_child(&mut *session.killer)
+        kill_result
     }
 
     fn poll_events(&mut self) -> Vec<SessionOutputEvent> {

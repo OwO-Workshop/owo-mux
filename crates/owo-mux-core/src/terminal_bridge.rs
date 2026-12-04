@@ -135,7 +135,7 @@ impl Default for TerminalBridgeConfig {
 }
 
 impl TerminalBridgeConfig {
-    /// Loads `[terminal_bridge]` from `~/.config/owo/mux.toml` with 1-release fallback to the legacy path.
+    /// Loads `[terminal_bridge]` from the unified OwO Mux config path with 1-release fallback to the legacy path.
     pub fn load_default() -> Result<Self, CoreError> {
         let Some(primary) = OwoMuxConfig::default_path() else {
             return Ok(Self::default());

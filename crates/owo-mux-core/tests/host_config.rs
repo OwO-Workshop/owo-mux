@@ -1,6 +1,6 @@
 use std::fs;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,12 +10,14 @@ use owo_mux_core::{
     DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
     DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_TMUX_SESSION_NAME, HostConfigError, HostId, HostKind,
     LEGACY_CONFIG_DEPRECATION_WARNING, LocalHostConfig, MAX_CONTROL_PATH_BYTES, McpConfig,
-    OwoMuxConfig, RemoteHostConfig, add_remote_host_to_config_path,
+    OwoMuxConfig, RemoteHostConfig, TicketsConfig, add_remote_host_to_config_path,
     add_remote_host_to_config_path_with_legacy, add_remote_host_to_toml, build_remote_tmux_command,
-    build_ssh_control_args, control_socket_path_for_user, default_control_socket_path,
-    parse_mcp_config, parse_tickets_config, read_default_config_with_fallback,
-    remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
-    remove_remote_host_from_toml,
+    build_ssh_control_args, default_control_socket_path, default_control_socket_path_checked,
+    parse_mcp_config, parse_tickets_config, prepare_ssh_control_socket_dir,
+    read_default_config_with_fallback, remove_remote_host_from_config_path,
+    remove_remote_host_from_config_path_with_legacy, remove_remote_host_from_toml,
+    resolve_control_socket_path, resolve_legacy_config_path_from_env,
+    resolve_owo_config_dir_from_env,
 };
 
 #[test]
@@ -797,7 +799,7 @@ fn config_loader_prefers_owo_mux_toml_and_falls_back_with_warning_to_legacy_conf
     assert_eq!(mcp_primary_warn, None);
 
     if let Some(default_path) = OwoMuxConfig::default_path() {
-        assert!(default_path.ends_with("owo/mux.toml"));
+        assert!(default_path.ends_with("mux.toml"));
     }
     if let Some(legacy_default_path) = OwoMuxConfig::legacy_default_path() {
         assert!(legacy_default_path.ends_with("code-buddy/config.toml"));
@@ -857,25 +859,221 @@ fn host_mutations_seed_from_legacy_config_without_shadowing_existing_sections()
 }
 
 #[test]
-fn default_control_socket_path_stays_within_86_byte_limit_for_32_char_username()
--> Result<(), HostConfigError> {
+fn ssh_control_socket_path_uses_per_user_temp_dir_never_tmp_and_stays_within_86_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
     let host = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox.internal")?;
-    let long_user_32 = "abcdefghijklmnopqrstuvwxyz012345";
-    assert_eq!(long_user_32.len(), 32);
 
-    let sock_path = control_socket_path_for_user(&host, long_user_32);
-    let sock_str = sock_path.to_string_lossy();
-    assert!(sock_str.starts_with("/tmp/owo-mux-ssh-abcdefghijklmnop/s-"));
-    assert!(sock_str.ends_with(".sock"));
+    let default_sock = default_control_socket_path_checked(&host)?;
+    assert_eq!(default_sock, default_control_socket_path(&host));
+    let default_str = default_sock.to_string_lossy();
     assert!(
-        sock_str.len() <= MAX_CONTROL_PATH_BYTES,
-        "control socket path ({} B) exceeded {MAX_CONTROL_PATH_BYTES} B: {sock_str}",
-        sock_str.len()
+        !default_str.starts_with("/tmp/")
+            && !default_str.starts_with("/private/tmp/")
+            && !default_str.starts_with("/var/tmp/")
+            && !default_str.starts_with("/private/var/tmp/"),
+        "SSH ControlPath must never live under shared /tmp or /var/tmp: {default_str}"
+    );
+    assert!(default_sock.is_absolute());
+    assert!(default_str.ends_with(".sock"));
+    assert!(
+        default_str.len() <= MAX_CONTROL_PATH_BYTES,
+        "default control socket path ({} B) exceeded {MAX_CONTROL_PATH_BYTES} B: {default_str}",
+        default_str.len()
     );
 
-    let default_sock = default_control_socket_path(&host);
-    let default_str = default_sock.to_string_lossy();
-    assert!(default_str.starts_with("/tmp/owo-mux-ssh-"));
-    assert!(default_str.len() <= MAX_CONTROL_PATH_BYTES);
+    let darwin_temp = Path::new("/var/folders/ab/0123456789abcdefghij0123456789/T/");
+    let home = Path::new("/home/demo");
+    let from_darwin = resolve_control_socket_path(&host, Some(darwin_temp), Some(home))?;
+    let from_darwin_str = from_darwin.to_string_lossy();
+    assert!(
+        from_darwin_str.starts_with("/var/folders/ab/0123456789abcdefghij0123456789/T/owo-ssh/s-"),
+        "unexpected darwin temp socket path: {from_darwin_str}"
+    );
+    assert!(from_darwin_str.len() <= MAX_CONTROL_PATH_BYTES);
+
+    let from_home_fallback = resolve_control_socket_path(&host, None, Some(home))?;
+    let from_home_str = from_home_fallback.to_string_lossy();
+    assert!(
+        from_home_str.starts_with("/home/demo/Library/Caches/owo-mux/ssh/s-"),
+        "unexpected home fallback socket path: {from_home_str}"
+    );
+    assert!(from_home_str.len() <= MAX_CONTROL_PATH_BYTES);
+
+    let long_user_home = Path::new("/home/abcdefghijklmnopqrstuvwxyz012345");
+    let long_home_sock = resolve_control_socket_path(&host, None, Some(long_user_home))?;
+    let long_home_str = long_home_sock.to_string_lossy();
+    assert!(
+        long_home_str
+            .starts_with("/home/abcdefghijklmnopqrstuvwxyz012345/Library/Caches/owo-mux/ssh/s-"),
+        "unexpected long-username fallback path: {long_home_str}"
+    );
+    assert!(
+        long_home_str.len() <= MAX_CONTROL_PATH_BYTES,
+        "long-user control socket path ({} B) exceeded {MAX_CONTROL_PATH_BYTES} B: {long_home_str}",
+        long_home_str.len()
+    );
+
+    for forbidden in [
+        "/tmp",
+        "/tmp/sub",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/var/../tmp",
+        "relative/dir",
+        "/home/demo/%C",
+    ] {
+        assert!(
+            resolve_control_socket_path(&host, Some(Path::new(forbidden)), None).is_err(),
+            "resolve_control_socket_path must reject {forbidden:?}"
+        );
+    }
+    assert!(resolve_control_socket_path(&host, None, None).is_err());
+
+    let short_root = std::env::temp_dir().join(format!("om222-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&short_root);
+    fs::create_dir_all(&short_root)?;
+    struct DirCleanup(PathBuf);
+    impl Drop for DirCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = DirCleanup(short_root.clone());
+
+    let real_sock = short_root.join("d").join("s-12345678.sock");
+    prepare_ssh_control_socket_dir(&real_sock)?;
+    #[cfg(unix)]
+    {
+        let parent = real_sock
+            .parent()
+            .ok_or("expected parent dir for real_sock")?;
+        let mode = fs::symlink_metadata(parent)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let tightenable_dir = short_root.join("r");
+        fs::create_dir_all(&tightenable_dir)?;
+        fs::set_permissions(&tightenable_dir, fs::Permissions::from_mode(0o750))?;
+        let tightenable_sock = tightenable_dir.join("s-12345678.sock");
+        prepare_ssh_control_socket_dir(&tightenable_sock)?;
+        assert_eq!(
+            fs::symlink_metadata(&tightenable_dir)?.permissions().mode() & 0o777,
+            0o700
+        );
+
+        let writable_dir = short_root.join("w");
+        fs::create_dir_all(&writable_dir)?;
+        fs::set_permissions(&writable_dir, fs::Permissions::from_mode(0o775))?;
+        let writable_sock = writable_dir.join("s-12345678.sock");
+        assert!(
+            prepare_ssh_control_socket_dir(&writable_sock).is_err(),
+            "group/world-writable dir (mode & 0o022 != 0) must be rejected fail-closed"
+        );
+
+        let target_dir = short_root.join("t");
+        fs::create_dir_all(&target_dir)?;
+        let symlink_dir = short_root.join("l");
+        symlink(&target_dir, &symlink_dir)?;
+        let symlinked_sock = symlink_dir.join("s-12345678.sock");
+        assert!(
+            prepare_ssh_control_socket_dir(&symlinked_sock).is_err(),
+            "symlink parent dir must be rejected fail-closed"
+        );
+
+        let regular_file_sock = short_root.join("d").join("regular.sock");
+        fs::write(&regular_file_sock, b"squatter")?;
+        assert!(
+            prepare_ssh_control_socket_dir(&regular_file_sock).is_err(),
+            "pre-existing regular file at socket_path must be rejected fail-closed"
+        );
+
+        let symlink_file_sock = short_root.join("d").join("sym.sock");
+        symlink(&regular_file_sock, &symlink_file_sock)?;
+        assert!(
+            prepare_ssh_control_socket_dir(&symlink_file_sock).is_err(),
+            "pre-existing symlink at socket_path must be rejected fail-closed"
+        );
+    }
+
+    assert!(prepare_ssh_control_socket_dir(Path::new("/tmp/s-1.sock")).is_err());
+    assert!(prepare_ssh_control_socket_dir(Path::new("relative/s-1.sock")).is_err());
+    assert!(prepare_ssh_control_socket_dir(&short_root.join("d/%C.sock")).is_err());
+    let overlong_sock = short_root.join(format!("{}.sock", "x".repeat(MAX_CONTROL_PATH_BYTES)));
+    assert!(
+        prepare_ssh_control_socket_dir(&overlong_sock).is_err(),
+        "overlong socket path must be rejected fail-closed"
+    );
+
     Ok(())
+}
+
+#[test]
+fn unified_config_dir_resolution_honors_owo_config_dir_xdg_and_home_with_legacy_fallback() {
+    assert_eq!(
+        resolve_owo_config_dir_from_env(
+            Some("/custom/owo-dir"),
+            Some("/custom/xdg"),
+            Some("/home/demo"),
+        ),
+        Some(PathBuf::from("/custom/owo-dir"))
+    );
+    assert_eq!(
+        resolve_legacy_config_path_from_env(
+            Some("/custom/owo-dir"),
+            Some("/custom/xdg"),
+            Some("/home/demo"),
+        ),
+        None
+    );
+
+    assert_eq!(
+        resolve_owo_config_dir_from_env(None, Some("/custom/xdg"), Some("/home/demo")),
+        Some(PathBuf::from("/custom/xdg/owo"))
+    );
+    assert_eq!(
+        resolve_owo_config_dir_from_env(Some("   "), Some("/custom/xdg"), Some("/home/demo")),
+        Some(PathBuf::from("/custom/xdg/owo"))
+    );
+    assert_eq!(
+        resolve_owo_config_dir_from_env(
+            Some("relative/owo"),
+            Some("/custom/xdg"),
+            Some("/home/demo"),
+        ),
+        Some(PathBuf::from("/custom/xdg/owo"))
+    );
+    assert_eq!(
+        resolve_owo_config_dir_from_env(
+            Some("/custom/../escape"),
+            Some("relative/xdg"),
+            Some("/home/demo"),
+        ),
+        Some(PathBuf::from("/home/demo/.config/owo"))
+    );
+    assert_eq!(
+        resolve_legacy_config_path_from_env(None, Some("/custom/xdg"), Some("/home/demo")),
+        Some(PathBuf::from("/custom/xdg/code-buddy/config.toml"))
+    );
+
+    assert_eq!(
+        resolve_owo_config_dir_from_env(None, None, Some("/home/demo")),
+        Some(PathBuf::from("/home/demo/.config/owo"))
+    );
+    assert_eq!(
+        resolve_legacy_config_path_from_env(None, None, Some("/home/demo")),
+        Some(PathBuf::from("/home/demo/.config/code-buddy/config.toml"))
+    );
+
+    assert_eq!(resolve_owo_config_dir_from_env(None, None, None), None);
+    assert_eq!(resolve_legacy_config_path_from_env(None, None, None), None);
+
+    assert_eq!(OwoMuxConfig::default_path(), TicketsConfig::default_path());
+    assert_eq!(
+        OwoMuxConfig::default_path(),
+        McpConfig::default_config_path()
+    );
+    assert_eq!(
+        OwoMuxConfig::legacy_default_path(),
+        TicketsConfig::legacy_default_path()
+    );
 }

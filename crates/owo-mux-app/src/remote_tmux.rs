@@ -1,10 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs;
 use std::io::{Read, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{
     self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
 };
@@ -17,13 +14,14 @@ use owo_mux_core::{
     SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
     TerminalSize, TmuxCommandBlock, TmuxControlEvent, TmuxControlParser, TmuxFlowController,
     TmuxPaneInfo, TmuxPassthroughUnwrapper, build_remote_tmux_command, build_ssh_control_args,
-    compute_redraw_bounce_size, default_control_socket_path, encode_capture_pane,
+    compute_redraw_bounce_size, default_control_socket_path_checked, encode_capture_pane,
     encode_detach_client, encode_kill_pane, encode_list_panes, encode_new_window,
     encode_refresh_client_pause_after, encode_refresh_client_size, encode_send_keys_hex,
     encode_set_remain_on_exit, is_idle_shell_command, parse_pane_list, parse_pane_row,
-    validate_pane_id, validate_window_id,
+    prepare_ssh_control_socket_dir, validate_pane_id, validate_window_id,
 };
 
+use crate::control_socket::PtyPidProvider;
 use crate::local_pty::{
     DEFAULT_COLORTERM, DEFAULT_TERM_PROGRAM, DEFAULT_UTF8_LANG, LocalPtySessionBackend,
     default_scrubbed_env_vars,
@@ -75,9 +73,6 @@ const MAX_STDERR_DIAGNOSTIC_BYTES: usize = 1024;
 const STDERR_READ_CHUNK_BYTES: usize = 256;
 /// ANSI sequence resetting SGR, clearing scrollback + visible screen, and homing cursor before full resync.
 const TERMINAL_FULL_RESYNC_PREFIX: &[u8] = b"\x1b[0m\x1b[3J\x1b[2J\x1b[H";
-/// Owner-only directory permissions (`0700`) for per-user OpenSSH `ControlPath` socket folders.
-#[cfg(unix)]
-const CONTROL_SOCKET_DIR_MODE: u32 = 0o700;
 /// Ordered `tmux` binary candidates checked explicitly so macOS `.app` bundles work under minimal `launchd` `PATH`.
 const LOCAL_TMUX_BINARY_CANDIDATES: [&str; 3] =
     ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "tmux"];
@@ -414,6 +409,8 @@ pub struct LocalTmuxTransport {
     initial_connection: Option<TmuxTransportConnection>,
     /// Universal base + configured `[agents.*].scrub_env` parent environment variables removed from local `tmux` commands.
     scrubbed_env_vars: Vec<String>,
+    /// Live PID of the isolated local `tmux -L <socket>` server (`0` when not yet started), used for PTY ancestry enforcement.
+    server_pid: Arc<AtomicU32>,
 }
 
 impl LocalTmuxTransport {
@@ -467,6 +464,7 @@ impl LocalTmuxTransport {
             session_name,
             initial_connection: None,
             scrubbed_env_vars,
+            server_pid: Arc::new(AtomicU32::new(0)),
         };
         if !transport.has_existing_session()? {
             if !bootstrap_if_missing {
@@ -474,9 +472,33 @@ impl LocalTmuxTransport {
             }
             transport.ensure_session_started()?;
         }
+        transport.refresh_server_pid();
         let initial = transport.spawn_connection()?;
         transport.initial_connection = Some(initial);
         Ok((transport, true))
+    }
+
+    /// Returns the shared atomic handle tracking the isolated local `tmux` server PID (`0` when idle).
+    pub(crate) fn server_pid_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.server_pid)
+    }
+
+    /// Queries the isolated local `tmux -L <socket>` server's PID via `display-message -p '#{pid}'` and stores it atomically.
+    fn refresh_server_pid(&self) {
+        let mut pid_cmd = Command::new(&self.tmux_binary);
+        pid_cmd.args(["-L", &self.socket_name, "display-message", "-p", "#{pid}"]);
+        configure_local_tmux_command(&mut pid_cmd, &self.scrubbed_env_vars);
+        if let Ok(output) = run_command_output_with_timeout(
+            &mut pid_cmd,
+            &format!("query local tmux server pid ({})", self.socket_name),
+            LOCAL_TMUX_PROBE_TIMEOUT,
+        ) && output.status.success()
+            && let Ok(raw) = std::str::from_utf8(&output.stdout)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+            && pid > 0
+        {
+            self.server_pid.store(pid, Ordering::Release);
+        }
     }
 
     /// Returns `true` when `self.session_name` already exists on `self.socket_name` using exact `=` matching.
@@ -614,6 +636,7 @@ impl TmuxTransport for LocalTmuxTransport {
             return Ok(conn);
         }
         self.ensure_session_started()?;
+        self.refresh_server_pid();
         self.spawn_connection()
     }
 }
@@ -759,28 +782,17 @@ impl SshTmuxTransport {
 impl TmuxTransport for SshTmuxTransport {
     fn connect(&mut self) -> Result<TmuxTransportConnection, CoreError> {
         let remote_command = build_remote_tmux_command(&self.host).map_err(CoreError::from)?;
-        let socket_path = default_control_socket_path(&self.host);
-        if let Some(parent) = socket_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                CoreError::backend(
-                    format!("create ssh control socket dir {}", parent.display()),
-                    err.to_string(),
-                )
-            })?;
-            #[cfg(unix)]
-            {
-                let permissions = fs::Permissions::from_mode(CONTROL_SOCKET_DIR_MODE);
-                fs::set_permissions(parent, permissions).map_err(|err| {
-                    CoreError::backend(
-                        format!("set permissions on {}", parent.display()),
-                        err.to_string(),
-                    )
-                })?;
-            }
-        }
-        let socket_str = socket_path.to_string_lossy().into_owned();
-        let ssh_args = build_ssh_control_args(&self.host, &socket_str, &remote_command)
+        let socket_path =
+            default_control_socket_path_checked(&self.host).map_err(CoreError::from)?;
+        let socket_str = socket_path.to_str().ok_or_else(|| {
+            CoreError::backend(
+                "resolve ssh control socket path",
+                "SSH control socket path is not valid UTF-8",
+            )
+        })?;
+        let ssh_args = build_ssh_control_args(&self.host, socket_str, &remote_command)
             .map_err(CoreError::from)?;
+        prepare_ssh_control_socket_dir(&socket_path).map_err(CoreError::from)?;
 
         let child = Command::new("ssh")
             .args(&ssh_args)
@@ -1021,6 +1033,8 @@ pub struct RemoteTmuxSessionBackend {
     shutdown_flag: Arc<AtomicBool>,
     worker_exited: Arc<AtomicBool>,
     force_shutdown: SharedShutdownHook,
+    /// Live PID of the isolated local `tmux -L <socket>` server when backed by `LocalTmuxTransport`.
+    local_server_pid: Option<Arc<AtomicU32>>,
     worker_handle: Option<JoinHandle<()>>,
 }
 
@@ -1102,7 +1116,8 @@ impl RemoteTmuxSessionBackend {
                 bootstrap_if_missing,
                 scrubbed_env_vars,
             )?;
-        Self::with_transport_options_wakeup_and_idle(
+        let local_server_pid = transport.server_pid_handle();
+        let mut backend = Self::with_transport_options_wakeup_and_idle(
             carrier,
             transport,
             DEFAULT_RECONNECT_INITIAL_BACKOFF,
@@ -1110,7 +1125,9 @@ impl RemoteTmuxSessionBackend {
             RemoteTmuxOptions::local_persistent(),
             wakeup_signal,
             !connected_to_session,
-        )
+        )?;
+        backend.local_server_pid = Some(local_server_pid);
+        Ok(backend)
     }
 
     /// Creates a dedicated persistent local `tmux` backend with an injected `TmuxTransport` seam (`PROG-039`).
@@ -1296,6 +1313,7 @@ impl RemoteTmuxSessionBackend {
             shutdown_flag,
             worker_exited,
             force_shutdown,
+            local_server_pid: None,
             worker_handle: Some(worker_handle),
         })
     }
@@ -1392,6 +1410,42 @@ impl RemoteTmuxSessionBackend {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns a live snapshot callback yielding the isolated local `tmux` server PID plus every
+    /// known local `tmux` pane PID (attached and unattached).
+    ///
+    /// Returns `None` if either internal lock is poisoned so callers fail closed (`ControlPeerOrigin::Unverified`).
+    pub fn active_pane_pids_provider(&self) -> PtyPidProvider {
+        let session_pane_infos = Arc::clone(&self.session_pane_infos);
+        let unattached_live_panes = Arc::clone(&self.unattached_live_panes);
+        let local_server_pid = self.local_server_pid.clone();
+        Arc::new(move || {
+            let infos = session_pane_infos.lock().ok()?;
+            let unattached = unattached_live_panes.lock().ok()?;
+            let mut pids = HashSet::new();
+            if let Some(server_pid) = &local_server_pid {
+                let raw = server_pid.load(Ordering::Acquire);
+                if raw > 0 {
+                    pids.insert(raw);
+                }
+            }
+            for (discovered, _) in infos.values() {
+                if let Some(pid) = discovered.pane.pane_pid
+                    && pid > 0
+                {
+                    pids.insert(pid);
+                }
+            }
+            for discovered in unattached.iter() {
+                if let Some(pid) = discovered.pane.pane_pid
+                    && pid > 0
+                {
+                    pids.insert(pid);
+                }
+            }
+            Some(pids)
+        })
     }
 
     /// Returns `true` if `unattached_live_panes` changed since the last check and clears the flag.
@@ -3444,6 +3498,14 @@ impl LocalSessionBackend {
         }
     }
 
+    /// Returns a live snapshot callback yielding all active local PTY / `tmux` pane PIDs owned by OwO Mux.
+    pub fn active_pty_pids_provider(&self) -> PtyPidProvider {
+        match self {
+            Self::Tmux(backend) => backend.active_pane_pids_provider(),
+            Self::Pty(backend) => backend.active_pty_pids_provider(),
+        }
+    }
+
     /// Initiates FIFO shutdown on the local `tmux -C` backend when active.
     pub(crate) fn begin_shutdown_tmux(&self) {
         if let Self::Tmux(backend) = self {
@@ -3621,6 +3683,11 @@ impl MultiHostSessionBackend {
     /// Returns `true` when the local Host is backed by a persistent local `tmux -C` server.
     pub fn uses_local_tmux(&self) -> bool {
         self.local.is_tmux()
+    }
+
+    /// Returns a live snapshot callback yielding all active local PTY / `tmux` pane PIDs owned by OwO Mux.
+    pub fn active_pty_pids_provider(&self) -> PtyPidProvider {
+        self.local.active_pty_pids_provider()
     }
 
     /// Registers a remote SSH `tmux` backend for `host_id`.
@@ -3999,20 +4066,20 @@ impl SessionBackend for MultiHostSessionBackend {
 mod tests {
     use std::collections::VecDeque;
     use std::io::{self, Read, Write};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use owo_mux_core::{
-        CoreError, HostId, RemoteHostConfig, SessionBackend, SessionId, TerminalSize,
+        CoreError, HostId, RemoteHostConfig, SessionBackend, SessionId, TerminalSize, TmuxPaneInfo,
     };
 
     use super::{
-        AdaptiveLivenessPollBackoff, MAX_COALESCED_WORKER_OUTPUT_BYTES, MAX_QUEUED_WORKER_COMMANDS,
-        RemoteTmuxSessionBackend, TmuxTransport, TmuxTransportConnection, release_command_slot,
-        try_reserve_command_slot,
+        AdaptiveLivenessPollBackoff, DiscoveredRemotePane, MAX_COALESCED_WORKER_OUTPUT_BYTES,
+        MAX_QUEUED_WORKER_COMMANDS, RemoteTmuxSessionBackend, TmuxTransport,
+        TmuxTransportConnection, release_command_slot, try_reserve_command_slot,
     };
 
     /// Channel pair used to deterministically pause and release `UnitChannelWriter`.
@@ -4589,8 +4656,7 @@ mod tests {
         );
         assert_eq!(initial_snapshot.foreground_command.as_deref(), Some("zsh"));
 
-        let idle_reply =
-            "$0\twork\t@0\tzsh\t%0\t/workspace\t0\t\t\t100\tzsh\tdevbox\n";
+        let idle_reply = "$0\twork\t@0\tzsh\t%0\t/workspace\t0\t\t\t100\tzsh\tdevbox\n";
         let mut seq = 30_u64;
         let mut poll_gaps = Vec::new();
         let mut last_poll_at = Instant::now();
@@ -4680,6 +4746,52 @@ mod tests {
             &server_out_tx,
             format!("%begin 6 {seq} 1\n{idle_reply}%end 6 {seq} 1\n").as_bytes(),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn active_pane_pids_provider_collects_attached_unattached_and_server_pids_ignoring_zero()
+    -> Result<(), CoreError> {
+        let UnitBackendHarness { mut backend, .. } =
+            setup_unit_backend_with_panes_and_poll(0, Duration::from_secs(60))?;
+        let server_pid = Arc::new(AtomicU32::new(7777));
+        backend.local_server_pid = Some(Arc::clone(&server_pid));
+
+        let make_pane = |pane_id: &str, pane_pid: Option<u32>| DiscoveredRemotePane {
+            host_id: HostId::new("local"),
+            pane: TmuxPaneInfo {
+                session_id: "$1".into(),
+                session_name: "owo-mux-local".into(),
+                window_id: "@1".into(),
+                window_name: "zsh".into(),
+                pane_id: pane_id.into(),
+                working_directory: None,
+                is_dead: false,
+                dead_status: None,
+                dead_signal: None,
+                pane_pid,
+                current_command: Some("zsh".into()),
+                pane_title: None,
+            },
+        };
+
+        if let Ok(mut infos) = backend.session_pane_infos.lock() {
+            infos.insert(SessionId::new(1), (make_pane("%1", Some(1001)), false));
+            infos.insert(SessionId::new(2), (make_pane("%2", Some(0)), false));
+            infos.insert(SessionId::new(3), (make_pane("%3", None), false));
+        }
+        if let Ok(mut unattached) = backend.unattached_live_panes.lock() {
+            unattached.push(make_pane("%4", Some(2002)));
+            unattached.push(make_pane("%5", Some(0)));
+        }
+
+        let provider = backend.active_pane_pids_provider();
+        let pids = provider().ok_or_else(|| CoreError::backend("test", "expected Some pids"))?;
+        assert!(pids.contains(&7777));
+        assert!(pids.contains(&1001));
+        assert!(pids.contains(&2002));
+        assert!(!pids.contains(&0));
+        assert_eq!(pids.len(), 3);
         Ok(())
     }
 }

@@ -10,6 +10,7 @@ use crate::agents::{AgentRegistry, DEFAULT_AGENT_FALLBACK};
 use crate::controller::CockpitController;
 use crate::domain::{HostId, Session, SessionId, SessionStatus, Ticket, TicketId, TicketState};
 use crate::error::CoreError;
+use crate::host_config::{OwoMuxConfig, mux_config_path_for_home};
 use crate::selection::is_safe_openable_url;
 
 pub use crate::agents::is_valid_agent_command;
@@ -1142,6 +1143,16 @@ pub struct TicketsConfig {
 }
 
 impl TicketsConfig {
+    /// Resolves the canonical config path via `OwoMuxConfig::default_path()` (`RULE-027`).
+    pub fn default_path() -> Option<PathBuf> {
+        OwoMuxConfig::default_path()
+    }
+
+    /// Resolves the 1-release legacy fallback config path via `OwoMuxConfig::legacy_default_path()` (`RULE-027`).
+    pub fn legacy_default_path() -> Option<PathBuf> {
+        OwoMuxConfig::legacy_default_path()
+    }
+
     /// Returns the explicitly configured `[dispatch].default_agent` from `mux.toml`, or `None` when omitted.
     pub fn configured_default_agent(&self) -> Option<&str> {
         self.default_agent_configured
@@ -1162,9 +1173,9 @@ impl Default for TicketsConfig {
     }
 }
 
-/// Resolves the canonical `~/.config/owo/mux.toml` path from `home_dir`.
+/// Resolves the canonical `~/.config/owo/mux.toml` path from an explicit `home_dir` via the shared `host_config` helper (`RULE-027`).
 pub fn default_config_path(home_dir: &Path) -> PathBuf {
-    home_dir.join(CONFIG_RELATIVE_PATH)
+    mux_config_path_for_home(home_dir)
 }
 
 /// Parses `~/.config/owo/mux.toml` into a validated `TicketsConfig` (PROG-075).

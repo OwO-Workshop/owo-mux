@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 #[cfg(target_os = "macos")]
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 use std::fmt;
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
@@ -17,16 +17,17 @@ use std::time::Duration;
 
 use owo_mux_core::{
     AmbientPreset, AttentionColorUpdate, BuddySpriteCommand, ControlCommand, ControlError,
-    ControlServer, CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DefaultSidebarMode,
-    FocusTarget, HealthReport, HealthStatus, HostId, IconPackId, JSONRPC_INTERNAL_ERROR,
-    JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS,
-    MAX_SEND_KEYS_BYTES, McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate,
-    PopoverAction, RepoSlug, RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus,
-    SidebarMode, StatusBarSettingsUpdate, ThemeOverrides, ThemePreset, TicketId, TicketState,
-    ToastActionRequest, ToastId, ToastKind, UiHeartbeat, UiNavigationTarget, current_epoch_ms,
+    ControlPeerOrigin, ControlServer, CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
+    DefaultSidebarMode, FocusTarget, HealthReport, HealthStatus, HostId, IconPackId,
+    JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset,
+    MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, McpConfig, McpPolicy,
+    McpServer, NotificationSettingsUpdate, PopoverAction, RepoSlug, RightDrawerTab,
+    ScreenshotWindow, SessionId, SessionStatus, SidebarMode, StatusBarSettingsUpdate,
+    ThemeOverrides, ThemePreset, TicketId, TicketState, ToastActionRequest, ToastId, ToastKind,
+    UiHeartbeat, UiNavigationTarget, classify_peer_origin_with_tty, current_epoch_ms,
     decode_control_health_response, decode_control_socket_response, encode_control_ctl_request,
     encode_control_health_request, encode_control_socket_request, expand_tilde_path,
-    handle_control_socket_line_with_health, is_valid_agent_command, jsonrpc_error_line,
+    handle_control_socket_line_with_health_and_origin, is_valid_agent_command, jsonrpc_error_line,
     parse_ambient_or_custom_arg, parse_attention_color_spec, parse_default_sidebar_mode_arg,
     parse_json, parse_one_based_index_str, parse_panel_slot, parse_right_drawer_tab_arg,
     parse_session_id_str, parse_session_status, parse_sidebar_mode_arg,
@@ -1092,12 +1093,10 @@ fn parse_ctl_theme_args(
         SinglePositionalScan::Help => return Ok(CliCommand::Help),
         SinglePositionalScan::Value(val) => val,
     };
-    let (preset, custom_palette_id) =
-        parse_theme_or_custom_palette_arg("set_theme", &raw_name).map_err(|err| {
-            CliError::InvalidValue {
-                flag: "<name>",
-                message: err.to_string(),
-            }
+    let (preset, custom_palette_id) = parse_theme_or_custom_palette_arg("set_theme", &raw_name)
+        .map_err(|err| CliError::InvalidValue {
+            flag: "<name>",
+            message: err.to_string(),
         })?;
     Ok(CliCommand::Ctl {
         command: ControlCommand::SetTheme {
@@ -1137,7 +1136,10 @@ fn read_bounded_json_file(raw_path: &str, max_bytes: usize) -> Result<JsonValue,
     }
     let text = String::from_utf8(bytes).map_err(|err| CliError::InvalidValue {
         flag: "--file",
-        message: format!("JSON file `{}` is not valid UTF-8: {err}", expanded.display()),
+        message: format!(
+            "JSON file `{}` is not valid UTF-8: {err}",
+            expanded.display()
+        ),
     })?;
     parse_json(&text).map_err(|err| CliError::InvalidValue {
         flag: "--file",
@@ -1329,13 +1331,12 @@ fn parse_ctl_palettes_create(
         obj.insert("activate".into(), JsonValue::Bool(true));
     }
 
-    let command =
-        ControlCommand::from_tool_call("create_palette", &json_value).map_err(|err| {
-            CliError::InvalidValue {
-                flag: "palettes create",
-                message: err.to_string(),
-            }
-        })?;
+    let command = ControlCommand::from_tool_call("create_palette", &json_value).map_err(|err| {
+        CliError::InvalidValue {
+            flag: "palettes create",
+            message: err.to_string(),
+        }
+    })?;
     Ok(CliCommand::Ctl {
         command,
         socket_path,
@@ -1449,13 +1450,12 @@ fn parse_ctl_ambients_create(
         obj.insert("activate".into(), JsonValue::Bool(true));
     }
 
-    let command =
-        ControlCommand::from_tool_call("create_ambient", &json_value).map_err(|err| {
-            CliError::InvalidValue {
-                flag: "ambients create",
-                message: err.to_string(),
-            }
-        })?;
+    let command = ControlCommand::from_tool_call("create_ambient", &json_value).map_err(|err| {
+        CliError::InvalidValue {
+            flag: "ambients create",
+            message: err.to_string(),
+        }
+    })?;
     Ok(CliCommand::Ctl {
         command,
         socket_path,
@@ -1579,12 +1579,13 @@ fn parse_ctl_buddies_create(
         obj.insert("apply_to_all".into(), JsonValue::Bool(true));
     }
 
-    let command = ControlCommand::from_tool_call("create_buddy_sprite", &json_value).map_err(
-        |err| CliError::InvalidValue {
-            flag: "buddies create",
-            message: err.to_string(),
-        },
-    )?;
+    let command =
+        ControlCommand::from_tool_call("create_buddy_sprite", &json_value).map_err(|err| {
+            CliError::InvalidValue {
+                flag: "buddies create",
+                message: err.to_string(),
+            }
+        })?;
     Ok(CliCommand::Ctl {
         command,
         socket_path,
@@ -3277,6 +3278,25 @@ fn validate_flag_value(flag: &'static str, raw: &str) -> Result<PathBuf, CliErro
 
 /// Callback type executing validated `ControlCommand`s on behalf of `UnixControlListener`.
 type DispatchFn = Arc<dyn Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync>;
+/// Callback returning the snapshot of active OwO Mux PTY root process IDs for peer ancestry enforcement.
+///
+/// Returns `None` if an internal lock is poisoned so callers fail closed (`ControlPeerOrigin::Unverified`).
+pub type PtyPidProvider = Arc<dyn Fn() -> Option<HashSet<u32>> + Send + Sync>;
+/// macOS `<sys/un.h>` `SOL_LOCAL` socket option level for Unix domain peer credentials.
+#[cfg(target_os = "macos")]
+const SOL_LOCAL: c_int = 0;
+/// macOS `<sys/un.h>` `LOCAL_PEERPID` option retrieving the connecting peer's PID via `getsockopt(2)`.
+#[cfg(target_os = "macos")]
+const LOCAL_PEERPID: c_int = 2;
+/// macOS `<sys/proc_info.h>` `PROC_PIDTBSDINFO` flavor returning `struct proc_bsdinfo` (`pbi_ppid` + `e_tdev`).
+#[cfg(target_os = "macos")]
+const PROC_PIDTBSDINFO: c_int = 3;
+/// Exact macOS ABI size of `struct proc_bsdinfo` (`<sys/proc_info.h>`).
+#[cfg(target_os = "macos")]
+const EXPECTED_PROC_BSDINFO_BYTES: usize = 136;
+/// macOS `<sys/param.h>` `MAXCOMLEN` (16 bytes) inside `struct proc_bsdinfo`.
+#[cfg(target_os = "macos")]
+const MACOS_MAXCOMLEN: usize = 16;
 
 /// Running `0o600` Unix domain socket server hosted by the GPUI desktop app (and integration tests).
 ///
@@ -3322,6 +3342,27 @@ impl UnixControlListener {
         socket_path: PathBuf,
         policy: McpPolicy,
         heartbeat: Arc<UiHeartbeat>,
+        dispatcher: F,
+    ) -> Result<Self, ControlError>
+    where
+        F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
+    {
+        Self::bind_with_heartbeat_and_pty_pids(
+            socket_path,
+            policy,
+            heartbeat,
+            Arc::new(|| Some(HashSet::new())),
+            dispatcher,
+        )
+    }
+
+    /// Binds a user-only `0o600` Unix domain socket at `socket_path` with a shared `UiHeartbeat`
+    /// and a live `pty_pids` provider enforcing macOS `LOCAL_PEERPID` PTY-ancestry isolation on `"ctl/call"`.
+    pub fn bind_with_heartbeat_and_pty_pids<F>(
+        socket_path: PathBuf,
+        policy: McpPolicy,
+        heartbeat: Arc<UiHeartbeat>,
+        pty_pids: PtyPidProvider,
         dispatcher: F,
     ) -> Result<Self, ControlError>
     where
@@ -3380,6 +3421,7 @@ impl UnixControlListener {
                     policy,
                     thread_socket_path,
                     heartbeat,
+                    pty_pids,
                     dispatch_arc,
                     thread_shutdown,
                     active_clients,
@@ -3583,13 +3625,15 @@ fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<ActiveCl
     None
 }
 
-/// Accepts incoming Unix socket clients until `shutdown` is signaled, routing requests across general and health-overflow pools.
+/// Accepts incoming Unix socket clients until `shutdown` is signaled, verifying peer UID and
+/// process ancestry before routing requests across general and health-overflow pools.
 #[allow(clippy::too_many_arguments)]
 fn accept_loop(
     listener: UnixListener,
     policy: McpPolicy,
     socket_path: Arc<PathBuf>,
     heartbeat: Arc<UiHeartbeat>,
+    pty_pids: PtyPidProvider,
     dispatcher: DispatchFn,
     shutdown: Arc<AtomicBool>,
     active_clients: Arc<AtomicUsize>,
@@ -3606,6 +3650,7 @@ fn accept_loop(
                     eprintln!("owo-mux control socket rejected peer: {err}");
                     continue;
                 }
+                let peer_origin = classify_stream_peer_origin(&stream, &pty_pids);
                 if let Some(slot_guard) =
                     try_acquire_slot(&active_clients, MAX_CONCURRENT_CONTROL_CLIENTS)
                 {
@@ -3620,6 +3665,7 @@ fn accept_loop(
                             handle_client_stream(
                                 stream,
                                 policy,
+                                peer_origin,
                                 client_socket_path,
                                 client_heartbeat,
                                 client_dispatch,
@@ -3647,6 +3693,7 @@ fn accept_loop(
                             handle_health_overflow_stream(
                                 stream,
                                 policy,
+                                peer_origin,
                                 client_socket_path,
                                 client_heartbeat,
                             );
@@ -3685,19 +3732,19 @@ pub fn check_peer_euid_match(peer_uid: u32, self_uid: u32) -> Result<(), String>
     Ok(())
 }
 
-/// Verifies that the Unix domain socket peer's effective UID matches this process's effective UID (`CHARTER.md` Pillar 2).
+/// Verifies that the raw Unix domain socket descriptor's peer effective UID matches `geteuid()` via `getpeereid(3)`.
 ///
-/// Safety invariants: `stream.as_raw_fd()` is an open Unix domain socket descriptor owned by `stream`,
-/// and `peer_uid`/`peer_gid` are valid, aligned stack pointers written only by macOS `getpeereid(3)`.
+/// Safety invariants: `fd` is passed only to macOS `getpeereid(3)` which validates invalid descriptors
+/// and returns `-1` (`EBADF`/`ENOTSOCK`) fail-closed; `peer_uid` and `peer_gid` are aligned stack outputs.
 #[cfg(target_os = "macos")]
-fn verify_peer_euid(stream: &UnixStream) -> Result<(), String> {
+fn verify_peer_euid_raw_fd(fd: c_int) -> Result<(), String> {
     unsafe extern "C" {
         fn getpeereid(fildes: c_int, euid: *mut u32, egid: *mut u32) -> c_int;
         fn geteuid() -> u32;
     }
     let mut peer_uid: u32 = 0;
     let mut peer_gid: u32 = 0;
-    let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
+    let rc = unsafe { getpeereid(fd, &mut peer_uid, &mut peer_gid) };
     if rc != 0 {
         return Err(format!("getpeereid failed: {}", io::Error::last_os_error()));
     }
@@ -3705,16 +3752,158 @@ fn verify_peer_euid(stream: &UnixStream) -> Result<(), String> {
     check_peer_euid_match(peer_uid, self_uid)
 }
 
-/// Non-macOS stub preserving compilation on auxiliary platforms while Apple Silicon macOS enforces `getpeereid`.
+/// Verifies that the Unix domain socket peer's effective UID matches this process's effective UID (`CHARTER.md` Pillar 2).
+#[cfg(target_os = "macos")]
+pub fn verify_peer_euid(stream: &UnixStream) -> Result<(), String> {
+    verify_peer_euid_raw_fd(stream.as_raw_fd())
+}
+
+/// Non-macOS stub failing closed on auxiliary platforms while Apple Silicon macOS enforces `getpeereid`.
 #[cfg(not(target_os = "macos"))]
-fn verify_peer_euid(_stream: &UnixStream) -> Result<(), String> {
-    Ok(())
+pub fn verify_peer_euid(_stream: &UnixStream) -> Result<(), String> {
+    Err("peer UID verification requires macOS getpeereid".into())
+}
+
+/// macOS `<sys/proc_info.h>` `struct proc_bsdinfo` returned by `proc_pidinfo(PROC_PIDTBSDINFO)`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcBsdInfo {
+    pbi_flags: u32,
+    pbi_status: u32,
+    pbi_xstatus: u32,
+    pbi_pid: u32,
+    pbi_ppid: u32,
+    pbi_uid: u32,
+    pbi_gid: u32,
+    pbi_ruid: u32,
+    pbi_rgid: u32,
+    pbi_svuid: u32,
+    pbi_svgid: u32,
+    rfu_1: u32,
+    pbi_comm: [u8; MACOS_MAXCOMLEN],
+    pbi_name: [u8; 2 * MACOS_MAXCOMLEN],
+    pbi_nfiles: u32,
+    pbi_pgid: u32,
+    pbi_pjobc: u32,
+    e_tdev: u32,
+    e_tpgid: u32,
+    pbi_nice: i32,
+    pbi_start_tvsec: u64,
+    pbi_start_tvusec: u64,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<ProcBsdInfo>() == EXPECTED_PROC_BSDINFO_BYTES);
+
+/// Queries the connecting Unix domain socket peer's PID via macOS `getsockopt(SOL_LOCAL, LOCAL_PEERPID)`.
+///
+/// Safety invariants: `stream.as_raw_fd()` is a live Unix socket descriptor owned by `stream`,
+/// `peer_pid` is a valid writable `c_int`, and `len` is initialized to `size_of::<c_int>()`.
+#[cfg(target_os = "macos")]
+fn query_peer_pid(stream: &UnixStream) -> Option<u32> {
+    unsafe extern "C" {
+        fn getsockopt(
+            socket: c_int,
+            level: c_int,
+            option_name: c_int,
+            option_value: *mut c_void,
+            option_len: *mut u32,
+        ) -> c_int;
+    }
+    let mut peer_pid: c_int = 0;
+    let mut len = u32::try_from(std::mem::size_of::<c_int>()).ok()?;
+    let rc = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            SOL_LOCAL,
+            LOCAL_PEERPID,
+            (&mut peer_pid as *mut c_int).cast::<c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 || usize::try_from(len).ok() != Some(std::mem::size_of::<c_int>()) || peer_pid <= 0 {
+        return None;
+    }
+    u32::try_from(peer_pid).ok()
+}
+
+/// Queries `(ppid, Option<controlling_tty_dev>)` for `pid` via macOS `proc_pidinfo(PROC_PIDTBSDINFO)`.
+///
+/// Safety invariants: `ProcBsdInfo` is a `#[repr(C)]` POD struct matching `<sys/proc_info.h>`
+/// whose compile-time size equals `EXPECTED_PROC_BSDINFO_BYTES` (136 bytes).
+#[cfg(target_os = "macos")]
+fn query_process_bsd_info(pid: u32) -> Option<(u32, Option<u32>)> {
+    unsafe extern "C" {
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+    }
+    let pid_i32 = c_int::try_from(pid).ok()?;
+    if pid_i32 <= 0 {
+        return None;
+    }
+    let mut info: ProcBsdInfo = unsafe { std::mem::zeroed() };
+    let buf_size = c_int::try_from(std::mem::size_of::<ProcBsdInfo>()).ok()?;
+    let written = unsafe {
+        proc_pidinfo(
+            pid_i32,
+            PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut ProcBsdInfo).cast::<c_void>(),
+            buf_size,
+        )
+    };
+    if written != buf_size {
+        return None;
+    }
+    let tdev = (info.e_tdev != 0 && info.e_tdev != u32::MAX).then_some(info.e_tdev);
+    Some((info.pbi_ppid, tdev))
+}
+
+/// Classifies whether an accepted `UnixStream` originates from inside an active OwO Mux PTY,
+/// failing closed (`ControlPeerOrigin::Unverified`) on peer lookup or poisoned-lock errors.
+#[cfg(target_os = "macos")]
+fn classify_stream_peer_origin(
+    stream: &UnixStream,
+    pty_pids: &PtyPidProvider,
+) -> ControlPeerOrigin {
+    let Some(peer_pid) = query_peer_pid(stream) else {
+        return ControlPeerOrigin::Unverified;
+    };
+    let Some(pty_roots) = pty_pids() else {
+        return ControlPeerOrigin::Unverified;
+    };
+    let Some((_, peer_tdev)) = query_process_bsd_info(peer_pid) else {
+        return ControlPeerOrigin::Unverified;
+    };
+    let pty_tdevs: HashSet<u32> = pty_roots
+        .iter()
+        .filter_map(|&root_pid| query_process_bsd_info(root_pid).and_then(|(_, tdev)| tdev))
+        .collect();
+    classify_peer_origin_with_tty(peer_pid, peer_tdev, &pty_roots, &pty_tdevs, |pid| {
+        query_process_bsd_info(pid).map(|(ppid, _)| ppid)
+    })
+}
+
+/// Non-macOS stub failing closed (`ControlPeerOrigin::Unverified`) on auxiliary platforms while macOS enforces `LOCAL_PEERPID`.
+#[cfg(not(target_os = "macos"))]
+fn classify_stream_peer_origin(
+    _stream: &UnixStream,
+    _pty_pids: &PtyPidProvider,
+) -> ControlPeerOrigin {
+    ControlPeerOrigin::Unverified
 }
 
 /// Serves a single bounded `"health"` or `"ping"` request on the overflow pool while rejecting tool dispatches as busy.
 fn handle_health_overflow_stream(
     stream: UnixStream,
     policy: McpPolicy,
+    peer_origin: ControlPeerOrigin,
     socket_path: Arc<PathBuf>,
     heartbeat: Arc<UiHeartbeat>,
 ) {
@@ -3731,9 +3920,10 @@ fn handle_health_overflow_stream(
     let mut reader = BufReader::new(stream);
     match read_bounded_line_raw(&mut reader, MAX_CONTROL_MESSAGE_BYTES, false) {
         Ok(Some(line)) if !line.trim().is_empty() => {
-            let response = handle_control_socket_line_with_health(
+            let response = handle_control_socket_line_with_health_and_origin(
                 &line,
                 policy,
+                peer_origin,
                 || {
                     heartbeat
                         .snapshot_now(std::process::id(), &socket_path, policy.allow_orchestrate)
@@ -3762,6 +3952,7 @@ fn handle_health_overflow_stream(
 fn handle_client_stream(
     stream: UnixStream,
     policy: McpPolicy,
+    peer_origin: ControlPeerOrigin,
     socket_path: Arc<PathBuf>,
     heartbeat: Arc<UiHeartbeat>,
     dispatcher: DispatchFn,
@@ -3789,9 +3980,10 @@ fn handle_client_stream(
                 if line.trim().is_empty() {
                     continue;
                 }
-                let response = handle_control_socket_line_with_health(
+                let response = handle_control_socket_line_with_health_and_origin(
                     &line,
                     policy,
+                    peer_origin,
                     || {
                         heartbeat
                             .snapshot_now(
@@ -3975,6 +4167,10 @@ impl UnixControlClient {
                 message: err.to_string(),
             }
         })?;
+        verify_peer_euid(&stream).map_err(|reason| ControlError::UnsafeSocketPath {
+            path: self.socket_path.clone(),
+            reason,
+        })?;
         stream
             .set_read_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))
             .map_err(|err| ControlError::Io {
@@ -4108,6 +4304,9 @@ pub fn probe_control_socket_health_with_timeout(
             );
         }
     };
+    if let Err(err) = verify_peer_euid(&stream) {
+        return HealthReport::with_detail(HealthStatus::Error, path_display, err);
+    }
 
     if let Err(err) = stream.set_read_timeout(Some(timeout)) {
         return HealthReport::with_detail(
@@ -4579,5 +4778,15 @@ fn drain_until_newline<R: BufRead>(reader: &mut R) -> Result<(), io::Error> {
         }
         let len = available.len();
         reader.consume(len);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::verify_peer_euid_raw_fd;
+
+    #[test]
+    fn verify_peer_euid_raw_fd_fails_closed_on_invalid_fd() {
+        assert!(verify_peer_euid_raw_fd(-1).is_err());
     }
 }

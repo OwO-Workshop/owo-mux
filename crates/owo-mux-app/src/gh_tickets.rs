@@ -6,11 +6,11 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use owo_mux_core::{
-    CoreError, HostId, LEGACY_CONFIG_DEPRECATION_WARNING, OwoMuxConfig,
-    REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, RepoSlug, TicketFuture, TicketRecord,
-    TicketSource, TicketsConfig, build_ssh_multiplexed_command_args, extract_fallback_blockers,
-    extract_fallback_parent, parse_tickets_config, read_default_config_with_fallback,
-    shell_single_quote, warn_legacy_config_once,
+    CoreError, HostId, LEGACY_CONFIG_DEPRECATION_WARNING, REMOTE_HOMEBREW_PATH_PREFIX,
+    RemoteHostConfig, RepoSlug, TicketFuture, TicketRecord, TicketSource, TicketsConfig,
+    build_ssh_multiplexed_command_args, extract_fallback_blockers, extract_fallback_parent,
+    parse_tickets_config, read_default_config_with_fallback, shell_single_quote,
+    warn_legacy_config_once,
 };
 
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
@@ -760,13 +760,13 @@ fn is_not_found_output(output: &CommandOutput) -> bool {
     is_not_found_stderr(error_diagnostic_text(output))
 }
 
-/// Loads `~/.config/owo/mux.toml` (falling back for 1 release to `~/.config/code-buddy/config.toml`),
+/// Loads the unified OwO Mux config (falling back for 1 release to legacy `code-buddy/config.toml`),
 /// returning default settings if neither file exists (PROG-074).
 pub fn load_tickets_config() -> Result<TicketsConfig, CoreError> {
-    let Some(primary) = OwoMuxConfig::default_path() else {
+    let Some(primary) = TicketsConfig::default_path() else {
         return Ok(TicketsConfig::default());
     };
-    let legacy = OwoMuxConfig::legacy_default_path();
+    let legacy = TicketsConfig::legacy_default_path();
     let (config, warning) = load_tickets_config_from_paths(&primary, legacy.as_deref())?;
     if warning.is_some() {
         warn_legacy_config_once();
