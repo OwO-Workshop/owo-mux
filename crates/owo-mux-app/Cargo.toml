@@ -9,9 +9,18 @@ publish.workspace = true
 name = "owo-mux"
 path = "src/main.rs"
 
+[[bin]]
+name = "owo-mux-smoke"
+path = "src/bin/owo_mux_smoke.rs"
+required-features = ["sim-harness"]
+
 [[test]]
 name = "macos_capture_headless"
 harness = false
+
+[[test]]
+name = "owo_mux_smoke_e2e"
+required-features = ["sim-harness"]
 
 [[bench]]
 name = "vt_pipeline"
