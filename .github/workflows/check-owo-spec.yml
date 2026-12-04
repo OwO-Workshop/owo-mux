@@ -1,0 +1,14 @@
+name: Check OwO Spec
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  spec-drift:
+    uses: OwO-Workshop/.github/.github/workflows/check-owo-spec.yml@main

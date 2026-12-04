@@ -1,15 +1,52 @@
-<p align="center"><img src="docs/logo.png" width="160" alt="OwO Mux logo: a black Big Sur squircle with a dark-gray terminal monitor, neutral-gray UwU screen face, and a prompt chevron on the chin"></p>
+<p align="center"><img src="docs/logo.png" width="160" alt="OwO Mux logo: a matte-black Apple squircle with an OwO terminal face and satin-brass accent"></p>
 
 # OwO Mux
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Apple Silicon M-Series](https://img.shields.io/badge/Apple_Silicon-M--Series_(arm64)-C8A86B?style=flat-square&labelColor=17191D)](.owo-spec/policies/apple-silicon-performance.md)
+[![100% FOSS — Apache-2.0](https://img.shields.io/badge/100%25_FOSS-Apache--2.0-56D364?style=flat-square&labelColor=17191D)](LICENSE)
+[![Zero-Network Core](https://img.shields.io/badge/Zero--Network-Core-39C5CF?style=flat-square&labelColor=17191D)](.owo-spec/CHARTER.md)
+[![Security-to-a-Fault](https://img.shields.io/badge/Security-Fail_Closed-7C5CFF?style=flat-square&labelColor=17191D)](.owo-spec/policies/security.md)
 
-Native macOS Rust desktop cockpit for organizing parallel AI coding agents (`agy`, `claude`, `codex`, etc.) across local and remote SSH Hosts — built as a zero-bloat, zero-prompt-injection, zero-telemetry alternative to Herdr.
+Native Apple Silicon (`aarch64-apple-darwin`) Rust/GPUI Metal Agent Cockpit for running parallel coding agents across local PTYs and remote SSH (`tmux -CC`) hosts with clean-room 2-color **OwO Buddy** pixel companions - Layer 1 of **[The OwO Line](https://constdecimalserrno.dev/owo/)**.
+
+> Works with any CLI or MCP coding agent - Claude Code, Codex, Antigravity, OpenCode, Goose, Cursor, Aider, or your own shell scripts. Free and open source forever, zero telemetry, zero prompt injection, zero vendor lock-in.
+
+**Built exclusively for Apple Silicon M-series Macs (`M1`-`M4+`, macOS 13+):** `OwO Mux` renders natively on Metal via GPUI and `libghostty-vt 1.0`, keeps a **Zero-Network Core** (only user-launched agents, shells, `gh`, or SSH sessions running inside a PTY touch the network), and enforces an **Anti-Everything-App** boundary — it stays strictly the Agent Cockpit and leaves modular installers, local voice/ASR (`OwO Speak`), hardware firmware flashing, and standalone global MCP routing (`OwO Control` / `owo mcp`) outside `OwO Mux.app`.
+
+## The OwO Line
+
+Every tool in **[The OwO Line](https://constdecimalserrno.dev/owo/)** works standalone with zero lock-in and shares one visual language, charter, and security contract.
+
+| Layer | Product(s) | Repository | What it does |
+|---|---|---|---|
+| **Common Hub** | **OwO Spec** | [`OwO-Workshop/owo-spec`](https://github.com/OwO-Workshop/owo-spec) | Master charter, security & Apple Silicon policies, product design docs, JSON Schemas (`schemas/v1/`), Brand Kit, tokens |
+| **Layer 0** | **OwO Harness & OwO Monitor** | [`OwO-Workshop/owo-harness`](https://github.com/OwO-Workshop/owo-harness) | Agent-agnostic native plugin rules, skills, guides, status line, browser control panel, and native Apple Silicon Rust TUI keep-awake dashboard |
+| **Layer 1 (Control)** | **OwO Control**, `owo` CLI/TUI & `owo mcp` | [`OwO-Workshop/owo-control`](https://github.com/OwO-Workshop/owo-control) | Optional native SwiftUI/AppKit/Metal configuration hub & Hardware Studio, `owo-config-core`, standalone zero-network `owo mcp` router, `owo-hw-broker`, 3-zone verified installer |
+| **Layer 1 (Cockpit)** | **OwO Mux & OwO Buddy** *(this repo)* | **[`OwO-Workshop/owo-mux`](https://github.com/OwO-Workshop/owo-mux)** | **Native Apple Silicon Rust/GPUI Metal Agent Cockpit for parallel local & remote SSH agent sessions with clean-room 2-color pixel companions** |
+| **Layer 1 (Voice)** | **OwO Speak** | [`OwO-Workshop/owo-speak`](https://github.com/OwO-Workshop/owo-speak) | Native Apple Silicon zero-network local dictation and encrypted `.owoe` raw meeting transcription |
+| **Layer 2 (Hardware)** | **OwO Terminal, OwO Pad, OwO Studio & OwO Helper** | [`OwO-Workshop/owo-hardware`](https://github.com/OwO-Workshop/owo-hardware) | 100% FOSS (`build123d` + `KiCad 10` + `Blender 5.2.1 LTS`) CNC aluminum/brass AMOLED/audio companion (`ESP32-S3`), snap-on 3-key hot-swap keypad (`RP2040`/QMK), static web configurator, and macOS menu-bar hotkey helper |
+| **Distribution** | **Homebrew Tap** | [`OwO-Workshop/homebrew-tap`](https://github.com/OwO-Workshop/homebrew-tap) | À-la-carte Apple Silicon (`aarch64-apple-darwin`) Homebrew casks & formulae (`brew tap OwO-Workshop/tap`) with zero forced transitive installs |
+
+## Works with Any Agent
+
+Agents run unmodified inside real native PTYs or remote SSH `tmux -CC` panes — zero wrapper shims, zero silent edits to `~/.claude`, `~/.codex`, or `~/.gemini`, and zero prompt injection. Live status (`Running`, `NeedsAttention`, `Stopped`, `Error`) is detected passively via OSC 7501/133/9, focus reporting, and process liveness; MCP configs below are strictly optional adapters.
+
+| Agent | Native PTY / SSH Execution | Optional Adapter Integration |
+|---|---|---|
+| **Claude Code** (`claude`) | Built-in `[agents.claude]` profile, `CLAUDECODE` env scrub, auto-detected icon | Optional `owo-mux mcp` adapter (`claude mcp add`) + `owo-mux ctl` |
+| **Codex** (`codex`) | Built-in `[agents.codex]` profile, native PTY & remote `tmux -CC` | Optional `owo-mux mcp` adapter (`~/.codex/config.toml` example) + `owo-mux ctl` |
+| **Antigravity** (`agy`) | Built-in `[agents.agy]` profile, direct usage/transcript telemetry | Optional `owo-mux mcp` adapter (`~/.gemini/antigravity/mcp_config.json` example) + `owo-mux ctl` |
+| **OpenCode** (`opencode`) | Built-in `[agents.opencode]` profile, native PTY & remote `tmux -CC` | Optional stdio MCP adapter + `owo-mux ctl` |
+| **Goose** (`goose`) | Built-in `[agents.goose]` profile, native PTY & remote `tmux -CC` | Optional stdio MCP adapter + `owo-mux ctl` |
+| **Cursor** (`cursor` CLI) | Runs directly in local/remote PTY via custom `[agents.*]` profile | Optional stdio MCP adapter + `owo-mux ctl` |
+| **Aider** (`aider`) | Built-in `[agents.aider]` profile, native PTY & remote `tmux -CC` | Native `owo-mux ctl` CLI & passive artifact stream discovery |
+| **Any CLI / MCP / Shell** | Declarative `[agents.<id>]` profile in `~/.config/owo/mux.toml` or plain `zsh` | Dedicated `0o600` `AF_UNIX` JSON-RPC 2.0 socket (`owo-mux ctl` / `owo-mux mcp`) |
 
 ## Workspace Layout
 
-- `crates/owo-mux-core` — pure-Rust domain model (`GLOSSARY.md` types), `CockpitController`, `CockpitRuntime`, MCP JSON-RPC 2.0 protocol handler (`ControlServer`), VT key/paste encoders, and port traits (`TerminalBackend`, `SessionBackend`, `TicketSource`, `ControlServer`, `PowerAssertion`) with compile-time gated sim adapters.
-- `crates/owo-mux-app` — native macOS GPUI desktop shell (`owo-mux`) with full-height Terminal Canvas backed by `libghostty-vt 1.0` (`ghostty-vt`), native local PTYs (`portable-pty`), remote `tmux -C` over SSH, docked `wry` Artifact & WASM Panels, inline GPUI Metal OwO Buddies on Left Sidebar Session rows, and the opt-in `owo-mux mcp` stdio server over a user-only `0o600` Unix socket.
+- `crates/owo-mux-core` — pure-Rust domain model (`GLOSSARY.md` types), `CockpitController`, `CockpitRuntime`, MCP JSON-RPC 2.0 protocol handler (`ControlServer`), VT key/paste encoders, benchmark-gated `aarch64` NEON scanners, and port traits (`TerminalBackend`, `SessionBackend`, `TicketSource`, `ControlServer`, `PowerAssertion`) with compile-time gated sim adapters.
+- `crates/owo-mux-app` — native Apple Silicon macOS GPUI Metal desktop shell (`owo-mux`) with full-height Terminal Canvas backed by `libghostty-vt 1.0` (`ghostty-vt`), native local PTYs (`portable-pty`), remote `tmux -CC` over SSH, Sticky Sessions & Collapsible Folders, Tickets + 1-click worktree dispatch, passive Artifact discovery, quiet `+` opt-in sibling add-ons (`OwO Speak` Transcripts, `OwO Harness` usage), inline GPUI Metal **OwO Buddies** on Left Sidebar Session rows, and the opt-in `owo-mux mcp` stdio server over a user-only `0o600` Unix socket.
+- `.owo-spec/` — read-only synced mirror of [`OwO-Workshop/owo-spec`](https://github.com/OwO-Workshop/owo-spec) verified in CI (`check-owo-spec.yml`). See [`.owo-spec/products/owo-mux.md`](.owo-spec/products/owo-mux.md) for the full product design doc.
 
 ## Development
 
@@ -87,7 +124,7 @@ For local ad-hoc development `.app` / `.dmg` packaging without Apple credentials
 
 ## macOS App Bundle & `.dmg` Packaging
 
-Package an Apple Silicon `OwO Mux.app` (`dev.constdecimalserrno.owo-mux`), compressed `OwOMux-<version>-arm64.dmg` (with Terminal Buddy vector `AppIcon.icns`, Retina `.background/background.tiff`, `/Applications` symlink, and volume icon), and `SHA256SUMS.txt` into gitignored `dist/`:
+Package an Apple Silicon `OwO Mux.app` (`dev.constdecimalserrno.owo-mux`), compressed `OwOMux-<version>-arm64.dmg` (with vector `AppIcon.icns`, Retina `.background/background.tiff`, `/Applications` symlink, and volume icon), and `SHA256SUMS.txt` into gitignored `dist/`:
 
 ```bash
 # Local ad-hoc signed .app + .dmg
@@ -123,7 +160,7 @@ cargo bench
 
 OwO Mux never edits your agent configs or injects system prompts automatically. While running, the desktop app listens on a user-only `0o600` Unix domain socket (`~/Library/Application Support/owo-mux/control.sock`).
 
-To let an agent customize Panels, open URL or local HTML/WASM Artifacts, tweak themes, update Buddies, or inspect/focus Sessions and Tickets, add `owo-mux mcp` to that agent's MCP config:
+To let an agent customize Panels, open URL or local HTML/WASM Artifacts, tweak themes, update Buddies, or inspect/focus Sessions and Tickets, add `owo-mux mcp` as an optional adapter in that agent's MCP config:
 
 **Antigravity (`agy`)** — `~/.gemini/antigravity/mcp_config.json`:
 ```json
@@ -167,7 +204,7 @@ owo-mux ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]
 owo-mux ctl tickets list | filter (all|current-repo|frontier|active|blocked) | refresh | focus <ticket_id> | dispatch <ticket_id> [--host <id>] [--agent <agent>] | launcher (open|select-host|select-agent|confirm|cancel)
 ```
 
-Outputs a single JSON object on stdout and returns nonzero exit + typed error JSON (`{"error":{"code":"...","message":"..."}}`) on failure. Uses the dedicated `ctl/call` channel over the user-only `0o600` socket (restricted to the 32-command CLI allowlist) so `3-key Claude`, local shell automation, and Tier 4 `/agent-fuzzing` work without weakening `owo-mux mcp`'s fail-closed `McpPolicy`. See [`docs/cli-control.md`](docs/cli-control.md) for the complete JSON schemas, exit codes, and `3-key Claude` Wooting UwU snippets for local and remote Hosts.
+Outputs a single JSON object on stdout and returns nonzero exit + typed error JSON (`{"error":{"code":"...","message":"..."}}`) on failure. Uses the dedicated `ctl/call` channel over the user-only `0o600` socket (restricted to the 32-command CLI allowlist) so **OwO Helper** / **OwO Pad** (and compatible Wooting UwU keypads), local shell automation, and Tier 4 `/agent-fuzzing` work without weakening `owo-mux mcp`'s fail-closed `McpPolicy`. See [`docs/cli-control.md`](docs/cli-control.md) for the complete JSON schemas, exit codes, and hotkey integration snippets for local and remote Hosts.
 
 ### Health Probe CLI
 
@@ -188,12 +225,10 @@ or pass `--allow-orchestrate` to both the desktop app (`owo-mux --allow-orchestr
 
 ## Planning & Architecture
 
-Architecture and product decisions are tracked as a **Wayfinder** map in [GitHub Issues](https://github.com/OwO-Workshop/owo-mux/issues) and documented in `GLOSSARY.md` and `docs/adr/`.
+Architecture and product decisions are tracked as a **Wayfinder** map in [GitHub Issues](https://github.com/OwO-Workshop/owo-mux/issues) and documented in `GLOSSARY.md`, `docs/adr/`, and [`.owo-spec/products/owo-mux.md`](.owo-spec/products/owo-mux.md).
 
 ## License & Governance
 
-Licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
-
-- **Contributing (No CLA):** See [CONTRIBUTING.md](CONTRIBUTING.md) - contributions follow **Inbound = Outbound** under `Apache-2.0` (no CLA required; optional DCO `Signed-off-by`).
-- **Security:** Report vulnerabilities privately via GitHub Security Advisories as described in [SECURITY.md](SECURITY.md).
-- **Trademarks & Non-Affiliation:** See [TRADEMARK.md](TRADEMARK.md). This project (part of **The OwO Line** by `constdecimalserrno`) is **not affiliated with, endorsed by, or sponsored by OWO / OWO Haptics (Boreal Technology S.L.)**.
+- **License:** [Apache License, Version 2.0](LICENSE) (`Apache-2.0`) — No CLA (**Inbound = Outbound**; optional DCO `Signed-off-by`).
+- **Governance:** [Master Charter](.owo-spec/CHARTER.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Trademark Policy](TRADEMARK.md)
+- **Trademarks & Non-Affiliation:** **The OwO Line** (`OwO Mux`, `OwO Buddy`, `OwO Control`, `OwO Speak`, `OwO Terminal`, `OwO Pad`, `OwO Studio`, `OwO Helper`, `OwO Harness`, `OwO Monitor`) is an independent open-source project by [`constdecimalserrno`](https://constdecimalserrno.dev/owo/) (`@const_errno`). It is **not affiliated with, endorsed by, or sponsored by OWO / OWO Haptics / OWO Game (Boreal Technology S.L.)**, maker of wearable haptic gaming vests. `Claude` (Anthropic), `Codex` (OpenAI), `Antigravity` (Google), `Cursor`, `Wooting` / `UwU`, and other third-party names are trademarks of their respective owners and are used strictly for nominative compatibility.
