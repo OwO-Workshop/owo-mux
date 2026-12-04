@@ -829,6 +829,31 @@ pub struct CockpitShell {
     _sim_artifact_temp_dir: Option<Arc<SimTempArtifactDir>>,
 }
 
+/// Pre-validated simulated shell state produced prior to infallible GPUI entity creation (`RULE-025`).
+#[cfg(any(test, feature = "sim-harness"))]
+struct PreparedSimulatedShell {
+    runtime: CockpitRuntime<AppSessionBackend, AppTerminalBackend>,
+    buddies: BuddiesSliverState,
+    app_settings: AppSettings,
+    theme_preset: ThemePreset,
+    theme_colors: ThemeColors,
+    tickets: TicketsPanelState,
+    tickets_was_visible: bool,
+    keep_alive: KeepAliveController<AppPowerAssertion>,
+    keep_alive_enabled_since: Option<Instant>,
+    status_bar_usage_by_host: BTreeMap<HostId, CachedHostUsage>,
+    artifact_panel: ArtifactPanelHost,
+    artifact_preview_host: ArtifactPanelHost,
+    ambient_sliver: AmbientSliverHost,
+    sidebar_mode: SidebarMode,
+    last_sessions_cwd_hash: u64,
+    next_session_label_number: u64,
+    session_history: SessionHistory,
+    sim_system_metrics: BTreeMap<HostId, owo_mux_core::SystemMetricsSnapshot>,
+    sim_epoch_ms: u64,
+    artifact_temp_dir: Option<Arc<SimTempArtifactDir>>,
+}
+
 /// Raw recent lines sampled per Session before blank/chrome filtering and deduplication (2x the per-Session cap ensures dense output still fills the cap) (`PROG-051`).
 const RAW_TERMINAL_SNAPSHOT_LINES_PER_SESSION: usize = MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION * 2;
 
@@ -1468,7 +1493,24 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self, CoreError> {
-        let main_window_id = macos_window::cg_window_id_from_window(window);
+        let prepared = Self::prepare_simulated_parts(fixture)?;
+        Ok(Self::from_prepared_simulated_parts(prepared, window, cx))
+    }
+
+    /// Fallibly prepares all simulated runtime/settings state and mounts `Entity<CockpitShell>` infallibly inside `cx.new` (`RULE-025`).
+    #[cfg(any(test, feature = "sim-harness"))]
+    pub fn new_simulated_entity(
+        fixture: SimFixture,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Entity<Self>, CoreError> {
+        let prepared = Self::prepare_simulated_parts(fixture)?;
+        Ok(cx.new(|cx| Self::from_prepared_simulated_parts(prepared, window, cx)))
+    }
+
+    /// Executes every fallible simulated setup step prior to GPUI entity construction (`RULE-025`, `RULE-027`).
+    #[cfg(any(test, feature = "sim-harness"))]
+    fn prepare_simulated_parts(fixture: SimFixture) -> Result<PreparedSimulatedShell, CoreError> {
         let initial_size = TerminalSize::new_clamped(
             INITIAL_TERMINAL_COLS,
             INITIAL_TERMINAL_ROWS,
@@ -1546,6 +1588,68 @@ impl CockpitShell {
         );
         ambient_sliver.set_fixed_phase_ms(fixture.ambient_phase_ms);
 
+        let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller());
+        let next_session_label_number = (session_ids.len() as u64).saturating_add(1);
+        let session_history = SessionHistory::from_entries(fixture.session_history.clone());
+        let artifact_temp_dir = fixture.artifact_temp_dir();
+
+        Ok(PreparedSimulatedShell {
+            runtime,
+            buddies,
+            app_settings,
+            theme_preset,
+            theme_colors,
+            tickets,
+            tickets_was_visible,
+            keep_alive,
+            keep_alive_enabled_since,
+            status_bar_usage_by_host,
+            artifact_panel,
+            artifact_preview_host,
+            ambient_sliver,
+            sidebar_mode: fixture.sidebar_mode,
+            last_sessions_cwd_hash,
+            next_session_label_number,
+            session_history,
+            sim_system_metrics: fixture.system_metrics,
+            sim_epoch_ms: u64::try_from(fixture.epoch_secs)
+                .unwrap_or(0)
+                .saturating_mul(1_000),
+            artifact_temp_dir,
+        })
+    }
+
+    /// Infallibly attaches GPUI focus handles, child panel entities, and subscriptions to `PreparedSimulatedShell`.
+    #[cfg(any(test, feature = "sim-harness"))]
+    fn from_prepared_simulated_parts(
+        prepared: PreparedSimulatedShell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let PreparedSimulatedShell {
+            runtime,
+            buddies,
+            app_settings,
+            theme_preset,
+            theme_colors,
+            tickets,
+            tickets_was_visible,
+            keep_alive,
+            keep_alive_enabled_since,
+            status_bar_usage_by_host,
+            artifact_panel,
+            artifact_preview_host,
+            ambient_sliver,
+            sidebar_mode,
+            last_sessions_cwd_hash,
+            next_session_label_number,
+            session_history,
+            sim_system_metrics,
+            sim_epoch_ms,
+            artifact_temp_dir,
+        } = prepared;
+        let main_window_id = macos_window::cg_window_id_from_window(window);
+
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
         let window_handle = window.window_handle();
@@ -1586,12 +1690,7 @@ impl CockpitShell {
             shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
         });
 
-        let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller());
-        let next_session_label_number = (session_ids.len() as u64).saturating_add(1);
-        let session_history = SessionHistory::from_entries(fixture.session_history.clone());
-        let artifact_temp_dir = fixture.artifact_temp_dir();
-
-        Ok(Self {
+        Self {
             runtime,
             buddies,
             window_is_active: true,
@@ -1620,7 +1719,7 @@ impl CockpitShell {
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             sidebar_rename: None,
-            sidebar_mode: fixture.sidebar_mode,
+            sidebar_mode,
             sidebar_context_menu: None,
             buddy_picker: None,
             easter_egg_clicks: EasterEggClickTracker::new(),
@@ -1715,12 +1814,10 @@ impl CockpitShell {
             in_flight_file_index_key: None,
             file_index_task: None,
             sim_mode: true,
-            sim_system_metrics: fixture.system_metrics,
-            sim_epoch_ms: u64::try_from(fixture.epoch_secs)
-                .unwrap_or(0)
-                .saturating_mul(1_000),
+            sim_system_metrics,
+            sim_epoch_ms,
             _sim_artifact_temp_dir: artifact_temp_dir,
-        })
+        }
     }
 
     /// Returns `true` when this shell was booted in build-time `sim-harness` simulation mode.

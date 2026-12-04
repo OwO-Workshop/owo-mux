@@ -23,6 +23,8 @@ pub mod settings_window;
 mod sidebar_rename;
 #[cfg(any(test, feature = "sim-harness"))]
 pub mod sim_fixture;
+#[cfg(any(test, feature = "sim-harness"))]
+pub mod smoke_checks;
 pub mod standard_pack;
 pub mod system_metrics;
 mod terminal_bridge;
