@@ -210,7 +210,7 @@ const RUNBOOK_POPOVER_MAX_HEIGHT_PX: f32 = 360.0;
 /// Minimum logical pixel margin keeping the runbook step-progress popover inside the viewport edges (`PROG-051`).
 const RUNBOOK_POPOVER_EDGE_MARGIN_PX: f32 = 12.0;
 
-/// Vertical offset in logical pixels placing the runbook step-progress popover cleanly beneath the clicked pill (`PROG-051`).
+/// Vertical offset in logical pixels placing the runbook step-progress popover cleanly beneath the clicked subtext (`PROG-051`).
 const RUNBOOK_POPOVER_VERTICAL_OFFSET_PX: f32 = 14.0;
 
 /// Maximum viewport-height ratio used to cap the zoom anchor top inset on very short windows (`PROG-051`).
@@ -814,7 +814,7 @@ fn compute_runbook_popover_anchor(
     }
 }
 
-/// Transient UI state for the clickable runbook step-progress popover anchored near the clicked pill.
+/// Transient UI state for the clickable runbook step-progress popover anchored near the clicked subtext.
 ///
 /// Stores the pre-projected `RunbookProgressPopoverView` so 120 Hz renders never re-parse Ticket markdown
 /// bodies and background syncs that remove `runbook:*` labels prune the popover immediately.
@@ -996,7 +996,7 @@ pub(crate) struct TicketsPanelState {
     pub dispatch_notice: Option<String>,
     /// Open Enter-to-go Dispatch confirmation launcher, opened via Command Palette or MCP/CLI.
     pub dispatch_launcher: Option<DispatchLauncherState>,
-    /// Open clickable runbook step-progress popover, present only while a `runbook:*` pill is toggled open.
+    /// Open clickable runbook step-progress popover, present only while a `runbook:*` subtext entry is toggled open.
     pub runbook_popover: Option<RunbookPopoverState>,
     /// Wrapping generation counter incremented on launch/cancel so cancelled worktree tasks are ignored on completion.
     pub dispatch_generation: u64,
@@ -1269,7 +1269,7 @@ impl TicketsPanelState {
         }
     }
 
-    /// Rebuilds the cached Frontier / Active / Blocked sections, per-Ticket runbook pill cache,
+    /// Rebuilds the cached Frontier / Active / Blocked sections, per-Ticket runbook step cache,
     /// and live runbook popover state so 120 Hz renders stay allocation-free.
     pub(crate) fn rebuild_grouped(&mut self, controller: &CockpitController) {
         let linked = controller.linked_sessions_by_ticket();
@@ -3164,7 +3164,7 @@ pub(crate) fn render_tickets_kanban_modal(
         .child(sheet)
 }
 
-/// Renders one scrollable Kanban column container with header dot, title, count pill, and stacked Tickets.
+/// Renders one scrollable Kanban column container with header dot, title, count badge, and stacked Tickets.
 fn render_kanban_column(
     display: KanbanColumnDisplay<'_>,
     tickets: &[KanbanTicket],
