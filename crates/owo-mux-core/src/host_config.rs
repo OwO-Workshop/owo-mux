@@ -1,6 +1,11 @@
 use std::collections::HashSet;
+#[cfg(target_os = "macos")]
+use std::ffi::{c_char, c_int};
 use std::fmt;
+use std::fs;
 use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,10 +35,27 @@ pub const DEFAULT_SERVER_ALIVE_COUNT_MAX: u32 = 3;
 pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
 /// Maximum byte length of an OpenSSH `ControlPath` so `<path>.<16-char-random>\0` fits macOS's 104-byte `sun_path`.
 pub const MAX_CONTROL_PATH_BYTES: usize = 86;
-/// Relative config path under `$XDG_CONFIG_HOME` or `$HOME/.config`.
-const CONFIG_RELATIVE_PATH: &str = "owo/mux.toml";
+/// Canonical OwO configuration directory name under `$XDG_CONFIG_HOME` or `$HOME/.config`.
+const OWO_CONFIG_DIR_NAME: &str = "owo";
+/// Canonical OwO Mux configuration filename inside the OwO config directory.
+const MUX_CONFIG_FILE_NAME: &str = "mux.toml";
 /// Legacy 1-release fallback config path under `$XDG_CONFIG_HOME` or `$HOME/.config`.
 const LEGACY_CONFIG_RELATIVE_PATH: &str = "code-buddy/config.toml";
+/// Subdirectory under macOS `DARWIN_USER_TEMP_DIR` holding per-user `0o700` OpenSSH control sockets.
+const SSH_CONTROL_TEMP_SUBDIR: &str = "owo-ssh";
+/// Fallback relative directory under `$HOME` for `0o700` OpenSSH control sockets when `DARWIN_USER_TEMP_DIR` is unavailable.
+const SSH_CONTROL_CACHE_RELATIVE_DIR: &str = "Library/Caches/owo-mux/ssh";
+/// Owner-only POSIX permissions (`rwx------`) enforced on the SSH `ControlPath` directory.
+#[cfg(unix)]
+const SSH_CONTROL_DIR_MODE: u32 = 0o700;
+/// Candidate hex hash widths tried in order so `<dir>/s-<hash>.sock` always fits `MAX_CONTROL_PATH_BYTES`.
+const SSH_CONTROL_HASH_HEX_LENGTHS: [usize; 3] = [16, 12, 8];
+/// macOS `<unistd.h>` `_CS_DARWIN_USER_TEMP_DIR` selector passed to `confstr(3)`.
+#[cfg(target_os = "macos")]
+const CS_DARWIN_USER_TEMP_DIR: c_int = 65537;
+/// Maximum buffer length allocated for `confstr(_CS_DARWIN_USER_TEMP_DIR)` on macOS (`PATH_MAX`).
+#[cfg(target_os = "macos")]
+const DARWIN_CONFSTR_BUF_BYTES: usize = 1024;
 /// Single deprecation warning emitted to stderr when falling back to legacy `~/.config/code-buddy/config.toml`.
 pub const LEGACY_CONFIG_DEPRECATION_WARNING: &str = "owo-mux: reading legacy ~/.config/code-buddy/config.toml; migrate to ~/.config/owo/mux.toml (removed next release)";
 /// Process-wide guard ensuring the legacy config deprecation warning is logged at most once per run.
@@ -307,18 +329,81 @@ pub struct OwoMuxConfig {
     pub hosts: Vec<RemoteHostConfig>,
 }
 
-/// Resolves a relative config file under `$XDG_CONFIG_HOME` or `$HOME/.config` (`RULE-027`).
-fn resolve_config_dir_file(relative_path: &str) -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Some(PathBuf::from(xdg).join(relative_path));
+/// Resolves the canonical OwO config directory using `$OWO_CONFIG_DIR` -> `$XDG_CONFIG_HOME/owo` -> `$HOME/.config/owo` (`RULE-027`).
+pub fn resolve_owo_config_dir_from_env(
+    owo_config_dir: Option<&str>,
+    xdg_config_home: Option<&str>,
+    home_dir: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = owo_config_dir {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\0') {
+            return Some(PathBuf::from(trimmed));
+        }
     }
-    let home = std::env::var("HOME").ok()?;
-    if home.trim().is_empty() {
+    if let Some(raw) = xdg_config_home {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\0') {
+            return Some(PathBuf::from(trimmed).join(OWO_CONFIG_DIR_NAME));
+        }
+    }
+    let trimmed_home = home_dir?.trim();
+    if trimmed_home.is_empty() || trimmed_home.contains('\0') {
         return None;
     }
-    Some(PathBuf::from(home).join(".config").join(relative_path))
+    Some(
+        PathBuf::from(trimmed_home)
+            .join(".config")
+            .join(OWO_CONFIG_DIR_NAME),
+    )
+}
+
+/// Resolves the canonical OwO config directory from the current process environment (`RULE-027`).
+pub fn default_owo_config_dir() -> Option<PathBuf> {
+    let owo_dir = std::env::var("OWO_CONFIG_DIR").ok();
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_owo_config_dir_from_env(owo_dir.as_deref(), xdg.as_deref(), home.as_deref())
+}
+
+/// Resolves the canonical `mux.toml` path from explicit environment values (`RULE-027`).
+pub fn resolve_mux_config_path_from_env(
+    owo_config_dir: Option<&str>,
+    xdg_config_home: Option<&str>,
+    home_dir: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_owo_config_dir_from_env(owo_config_dir, xdg_config_home, home_dir)
+        .map(|dir| dir.join(MUX_CONFIG_FILE_NAME))
+}
+
+/// Resolves the legacy 1-release fallback config path (`$XDG_CONFIG_HOME/code-buddy/config.toml` or `~/.config/code-buddy/config.toml`) (`RULE-027`).
+pub fn resolve_legacy_config_path_from_env(
+    xdg_config_home: Option<&str>,
+    home_dir: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = xdg_config_home {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\0') {
+            return Some(PathBuf::from(trimmed).join(LEGACY_CONFIG_RELATIVE_PATH));
+        }
+    }
+    let trimmed_home = home_dir?.trim();
+    if trimmed_home.is_empty() || trimmed_home.contains('\0') {
+        return None;
+    }
+    Some(
+        PathBuf::from(trimmed_home)
+            .join(".config")
+            .join(LEGACY_CONFIG_RELATIVE_PATH),
+    )
+}
+
+/// Resolves the canonical `mux.toml` path under an explicit `home_dir` (`<home>/.config/owo/mux.toml`) (`RULE-027`).
+pub fn mux_config_path_for_home(home_dir: &Path) -> PathBuf {
+    home_dir
+        .join(".config")
+        .join(OWO_CONFIG_DIR_NAME)
+        .join(MUX_CONFIG_FILE_NAME)
 }
 
 /// Logs `LEGACY_CONFIG_DEPRECATION_WARNING` to stderr at most once per process (`RULE-027`).
@@ -383,14 +468,16 @@ impl OwoMuxConfig {
             .collect()
     }
 
-    /// Resolves the canonical config file path (`$XDG_CONFIG_HOME/owo/mux.toml` or `~/.config/owo/mux.toml`).
+    /// Resolves the canonical config file path (`$OWO_CONFIG_DIR/mux.toml`, `$XDG_CONFIG_HOME/owo/mux.toml`, or `~/.config/owo/mux.toml`).
     pub fn default_path() -> Option<PathBuf> {
-        resolve_config_dir_file(CONFIG_RELATIVE_PATH)
+        default_owo_config_dir().map(|dir| dir.join(MUX_CONFIG_FILE_NAME))
     }
 
     /// Resolves the legacy 1-release fallback config path (`$XDG_CONFIG_HOME/code-buddy/config.toml` or `~/.config/code-buddy/config.toml`).
     pub fn legacy_default_path() -> Option<PathBuf> {
-        resolve_config_dir_file(LEGACY_CONFIG_RELATIVE_PATH)
+        let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        let home = std::env::var("HOME").ok();
+        resolve_legacy_config_path_from_env(xdg.as_deref(), home.as_deref())
     }
 
     /// Loads configuration from `default_path()`, falling back with a single stderr deprecation warning
@@ -535,21 +622,251 @@ impl OwoMuxConfig {
     }
 }
 
-/// Computes a short, collision-resistant per-user OpenSSH `ControlPath` under `/tmp/owo-mux-ssh-<user>/`.
+/// Queries macOS's per-user `0o700` temp directory via `confstr(_CS_DARWIN_USER_TEMP_DIR)`.
 ///
-/// Hashes both `host.id` and `host.ssh_alias` so distinct hosts (`dev.1` vs `dev1`) or edited
-/// aliases never multiplex onto the wrong `ControlPersist` socket, while staying well under macOS's
-/// 104-byte `sun_path` ceiling (`<= 57 <= MAX_CONTROL_PATH_BYTES` even for long usernames).
-pub fn default_control_socket_path(host: &RemoteHostConfig) -> PathBuf {
-    let raw_user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-    control_socket_path_for_user(host, &raw_user)
+/// Safety invariants: `buf` is a valid stack buffer of `DARWIN_CONFSTR_BUF_BYTES` bytes passed to
+/// macOS `confstr(3)`, which writes at most `buf.len()` bytes including the terminating NUL when
+/// its return value is in `1..=buf.len()`.
+#[cfg(target_os = "macos")]
+fn macos_darwin_user_temp_dir() -> Option<PathBuf> {
+    unsafe extern "C" {
+        fn confstr(name: c_int, buf: *mut c_char, len: usize) -> usize;
+    }
+    let mut buf = [0u8; DARWIN_CONFSTR_BUF_BYTES];
+    let required = unsafe {
+        confstr(
+            CS_DARWIN_USER_TEMP_DIR,
+            buf.as_mut_ptr().cast::<c_char>(),
+            buf.len(),
+        )
+    };
+    if required <= 1 || required > buf.len() {
+        return None;
+    }
+    let raw = std::str::from_utf8(&buf[..required - 1]).ok()?;
+    sanitize_ssh_base_dir(Path::new(raw))
 }
 
-/// Computes the deterministic OpenSSH `ControlPath` for `host` and `raw_user` under `/tmp/owo-mux-ssh-<tag>/` (`RULE-027`).
-pub fn control_socket_path_for_user(host: &RemoteHostConfig, raw_user: &str) -> PathBuf {
-    let user_tag = sanitize_user_socket_tag(raw_user);
+/// Non-macOS stub returning `None` so callers fall back to `$HOME/Library/Caches/owo-mux/ssh/`.
+#[cfg(not(target_os = "macos"))]
+fn macos_darwin_user_temp_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Rejects empty, relative, control-character, or shared `/tmp` roots before forming SSH `ControlPath`s.
+fn sanitize_ssh_base_dir(candidate: &Path) -> Option<PathBuf> {
+    let raw = candidate.to_str()?.trim();
+    if raw.is_empty() || !raw.starts_with('/') || raw.bytes().any(|byte| byte.is_ascii_control()) {
+        return None;
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed == "/tmp"
+        || trimmed.starts_with("/tmp/")
+        || trimmed == "/private/tmp"
+        || trimmed.starts_with("/private/tmp/")
+    {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+/// Formats `<ssh_dir>/s-<hash>.sock`, choosing the longest hex width (`16`, `12`, or `8`) that fits `MAX_CONTROL_PATH_BYTES`.
+fn format_bounded_control_socket_path(ssh_dir: &Path, hash: u64) -> Option<PathBuf> {
+    let full_hex = format!("{hash:016x}");
+    for hex_len in SSH_CONTROL_HASH_HEX_LENGTHS {
+        let candidate = ssh_dir.join(format!("s-{}.sock", &full_hex[..hex_len]));
+        if candidate.as_os_str().as_encoded_bytes().len() <= MAX_CONTROL_PATH_BYTES {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolves a collision-resistant per-user OpenSSH `ControlPath` outside `/tmp`, preferring
+/// `<darwin_temp_dir>/owo-ssh/s-<hash>.sock` and falling back to `<home_dir>/Library/Caches/owo-mux/ssh/s-<hash>.sock` (`RULE-027`).
+///
+/// Guarantees the returned path stays within `MAX_CONTROL_PATH_BYTES` (86 bytes, safely under
+/// macOS's 104-byte `sun_path` after OpenSSH's 17-byte `.XXXXXXXXXXXXXXXX` suffix).
+pub fn resolve_control_socket_path(
+    host: &RemoteHostConfig,
+    darwin_temp_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Result<PathBuf, HostConfigError> {
     let hash = fnv1a_64_pair(host.id.as_str(), &host.ssh_alias);
-    PathBuf::from(format!("/tmp/owo-mux-ssh-{user_tag}/s-{hash:016x}.sock"))
+    if let Some(temp_dir) = darwin_temp_dir.and_then(sanitize_ssh_base_dir)
+        && let Some(path) =
+            format_bounded_control_socket_path(&temp_dir.join(SSH_CONTROL_TEMP_SUBDIR), hash)
+    {
+        return Ok(path);
+    }
+    if let Some(home) = home_dir.and_then(sanitize_ssh_base_dir)
+        && let Some(path) =
+            format_bounded_control_socket_path(&home.join(SSH_CONTROL_CACHE_RELATIVE_DIR), hash)
+    {
+        return Ok(path);
+    }
+    Err(HostConfigError::InvalidField {
+        host_id: host.id.to_string(),
+        field: "control_path",
+        reason: format!(
+            "unable to resolve a non-/tmp SSH control socket path within {MAX_CONTROL_PATH_BYTES} bytes"
+        ),
+    })
+}
+
+/// Computes a short, collision-resistant per-user OpenSSH `ControlPath` under macOS's per-user
+/// `0o700` temp directory (`$DARWIN_USER_TEMP_DIR/owo-ssh/` / `confstr(_CS_DARWIN_USER_TEMP_DIR)`),
+/// falling back to `~/Library/Caches/owo-mux/ssh/` and never using `/tmp`.
+///
+/// Hashes both `host.id` and `host.ssh_alias` so distinct hosts (`dev.1` vs `dev1`) or edited
+/// aliases never multiplex onto the wrong `ControlPersist` socket while staying `<= MAX_CONTROL_PATH_BYTES`.
+pub fn default_control_socket_path(host: &RemoteHostConfig) -> PathBuf {
+    let env_darwin_temp = std::env::var("DARWIN_USER_TEMP_DIR")
+        .ok()
+        .and_then(|raw| sanitize_ssh_base_dir(Path::new(&raw)));
+    let darwin_temp = env_darwin_temp.or_else(macos_darwin_user_temp_dir);
+    let home = std::env::var("HOME")
+        .ok()
+        .and_then(|raw| sanitize_ssh_base_dir(Path::new(&raw)));
+
+    if let Ok(path) = resolve_control_socket_path(host, darwin_temp.as_deref(), home.as_deref()) {
+        return path;
+    }
+
+    let fallback_temp = std::env::temp_dir();
+    let hash = fnv1a_64_pair(host.id.as_str(), &host.ssh_alias);
+    if let Some(sanitized) = sanitize_ssh_base_dir(&fallback_temp)
+        && let Some(path) =
+            format_bounded_control_socket_path(&sanitized.join(SSH_CONTROL_TEMP_SUBDIR), hash)
+    {
+        return path;
+    }
+    PathBuf::from(SSH_CONTROL_CACHE_RELATIVE_DIR).join(format!("s-{:08x}.sock", hash as u32))
+}
+
+/// Prepares and validates the parent directory for an OpenSSH `ControlPath` socket fail-closed:
+/// rejects symlinks, enforces mode `0o700`, and refuses pre-existing non-socket/symlink targets (`CHARTER.md` Pillar 2).
+pub fn prepare_ssh_control_socket_dir(socket_path: &Path) -> Result<(), HostConfigError> {
+    let path_display = socket_path.display().to_string();
+    let raw_bytes = socket_path.as_os_str().as_encoded_bytes();
+    if raw_bytes.is_empty()
+        || raw_bytes.len() > MAX_CONTROL_PATH_BYTES
+        || raw_bytes
+            .iter()
+            .any(|&byte| byte == 0 || byte == b'\n' || byte == b'\r')
+    {
+        return Err(HostConfigError::Io {
+            path: path_display,
+            message: format!(
+                "SSH control socket path must be non-empty, <= {MAX_CONTROL_PATH_BYTES} bytes, and free of control characters"
+            ),
+        });
+    }
+
+    let Some(parent) = socket_path.parent() else {
+        return Err(HostConfigError::Io {
+            path: path_display,
+            message: "SSH control socket path has no parent directory".into(),
+        });
+    };
+    if parent.as_os_str().is_empty() {
+        return Err(HostConfigError::Io {
+            path: path_display,
+            message: "SSH control socket parent directory cannot be empty".into(),
+        });
+    }
+
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(HostConfigError::Io {
+                    path: parent.display().to_string(),
+                    message: "SSH control socket parent must be a real directory, not a symlink"
+                        .into(),
+                });
+            }
+            #[cfg(unix)]
+            fs::set_permissions(parent, fs::Permissions::from_mode(SSH_CONTROL_DIR_MODE)).map_err(
+                |err| HostConfigError::Io {
+                    path: parent.display().to_string(),
+                    message: format!("chmod 0700 failed: {err}"),
+                },
+            )?;
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(SSH_CONTROL_DIR_MODE);
+            builder
+                .create(parent)
+                .map_err(|create_err| HostConfigError::Io {
+                    path: parent.display().to_string(),
+                    message: format!("create SSH control socket dir failed: {create_err}"),
+                })?;
+            #[cfg(unix)]
+            fs::set_permissions(parent, fs::Permissions::from_mode(SSH_CONTROL_DIR_MODE)).map_err(
+                |perm_err| HostConfigError::Io {
+                    path: parent.display().to_string(),
+                    message: format!("chmod 0700 failed: {perm_err}"),
+                },
+            )?;
+        }
+        Err(err) => {
+            return Err(HostConfigError::Io {
+                path: parent.display().to_string(),
+                message: format!("inspect SSH control socket dir failed: {err}"),
+            });
+        }
+    }
+
+    let verified_parent = fs::symlink_metadata(parent).map_err(|err| HostConfigError::Io {
+        path: parent.display().to_string(),
+        message: format!("verify SSH control socket dir failed: {err}"),
+    })?;
+    if verified_parent.file_type().is_symlink() || !verified_parent.file_type().is_dir() {
+        return Err(HostConfigError::Io {
+            path: parent.display().to_string(),
+            message: "SSH control socket parent must be a real directory, not a symlink".into(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        let mode = verified_parent.permissions().mode() & 0o777;
+        if mode != SSH_CONTROL_DIR_MODE {
+            return Err(HostConfigError::Io {
+                path: parent.display().to_string(),
+                message: format!(
+                    "SSH control socket dir has unsafe permissions 0o{mode:03o} (expected 0o{SSH_CONTROL_DIR_MODE:03o})"
+                ),
+            });
+        }
+    }
+
+    match fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            let is_valid_socket = !meta.file_type().is_symlink() && meta.file_type().is_socket();
+            #[cfg(not(unix))]
+            let is_valid_socket = !meta.file_type().is_symlink();
+            if !is_valid_socket {
+                return Err(HostConfigError::Io {
+                    path: path_display,
+                    message: "existing SSH control socket path is a symlink or non-socket".into(),
+                });
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(HostConfigError::Io {
+                path: path_display,
+                message: format!("inspect SSH control socket path failed: {err}"),
+            });
+        }
+    }
+
+    Ok(())
 }
 
 /// Builds the remote shell command launching `tmux -C` over non-PTY `ssh -T` with Homebrew on `PATH`.
@@ -980,20 +1297,6 @@ impl HostDraft {
         };
         config.validate()?;
         Ok(config)
-    }
-}
-
-/// Returns a sanitized <=16-char ASCII tag from `raw` (defaulting to `"user"`) to namespace OpenSSH control sockets.
-fn sanitize_user_socket_tag(raw: &str) -> String {
-    let sanitized: String = raw
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
-        .take(16)
-        .collect();
-    if sanitized.is_empty() {
-        "user".to_string()
-    } else {
-        sanitized
     }
 }
 

@@ -79,7 +79,7 @@ use owo_mux_core::{
 };
 
 use crate::buddy_sprites::{decode_pack_strip_png, decode_rgba_png};
-use crate::control_socket::UnixControlListener;
+use crate::control_socket::{PtyPidProvider, UnixControlListener};
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::file_index::{
     FileCacheStatus, FileIndexCache, FileIndexTarget, RemoteFileIndexTarget, WorkspaceFileIndex,
@@ -1209,6 +1209,7 @@ impl CockpitShell {
         let (control_rx, control_listener, control_error) = start_control_socket_listener(
             &options,
             Arc::clone(&ui_heartbeat),
+            runtime.session_backend().active_pty_pids_provider(),
             control_wakeup_signal,
         );
         if let Some(err_msg) = control_error {
@@ -14516,6 +14517,7 @@ fn arm_next_frame_drain(
 fn start_control_socket_listener(
     options: &LaunchOptions,
     ui_heartbeat: Arc<UiHeartbeat>,
+    pty_pids: PtyPidProvider,
     control_wakeup: WakeupSignal,
 ) -> (
     Option<mpsc::Receiver<PendingControlRequest>>,
@@ -14534,10 +14536,11 @@ fn start_control_socket_listener(
     let policy = McpPolicy::with_orchestrate(options.allow_orchestrate || config.allow_orchestrate);
     let (tx, rx) = mpsc::channel::<PendingControlRequest>();
 
-    match UnixControlListener::bind_with_heartbeat(
+    match UnixControlListener::bind_with_heartbeat_and_pty_pids(
         socket_path,
         policy,
         ui_heartbeat,
+        pty_pids,
         move |command| {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let timed_out = Arc::new(AtomicBool::new(false));

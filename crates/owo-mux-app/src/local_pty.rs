@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
@@ -13,6 +13,7 @@ use owo_mux_core::{
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use crate::control_socket::PtyPidProvider;
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos, sync_thread_qos_for_active};
 use crate::wakeup::WakeupSignal;
 
@@ -203,6 +204,23 @@ impl LocalPtySessionBackend {
         if let Some(signal) = &self.wakeup_signal {
             signal.signal();
         }
+    }
+
+    /// Returns a lock-light snapshot callback yielding all live local PTY child PIDs for `control.sock` ancestry enforcement.
+    pub fn active_pty_pids_provider(&self) -> PtyPidProvider {
+        let probe_state = Arc::clone(&self.probe_state);
+        Arc::new(move || {
+            let (lock, _) = &*probe_state;
+            let Ok(guard) = lock.lock() else {
+                return HashSet::new();
+            };
+            guard
+                .targets
+                .iter()
+                .filter_map(|target| target.shell_pid)
+                .filter(|&pid| pid > 0)
+                .collect()
+        })
     }
 
     /// Lazily starts the background `QOS_CLASS_UTILITY` probe thread once at least one Session exists.

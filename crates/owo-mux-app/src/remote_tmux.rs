@@ -1,8 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs;
 use std::io::{Read, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{
@@ -21,9 +18,10 @@ use owo_mux_core::{
     encode_detach_client, encode_kill_pane, encode_list_panes, encode_new_window,
     encode_refresh_client_pause_after, encode_refresh_client_size, encode_send_keys_hex,
     encode_set_remain_on_exit, is_idle_shell_command, parse_pane_list, parse_pane_row,
-    validate_pane_id, validate_window_id,
+    prepare_ssh_control_socket_dir, validate_pane_id, validate_window_id,
 };
 
+use crate::control_socket::PtyPidProvider;
 use crate::local_pty::{
     DEFAULT_COLORTERM, DEFAULT_TERM_PROGRAM, DEFAULT_UTF8_LANG, LocalPtySessionBackend,
     default_scrubbed_env_vars,
@@ -75,9 +73,6 @@ const MAX_STDERR_DIAGNOSTIC_BYTES: usize = 1024;
 const STDERR_READ_CHUNK_BYTES: usize = 256;
 /// ANSI sequence resetting SGR, clearing scrollback + visible screen, and homing cursor before full resync.
 const TERMINAL_FULL_RESYNC_PREFIX: &[u8] = b"\x1b[0m\x1b[3J\x1b[2J\x1b[H";
-/// Owner-only directory permissions (`0700`) for per-user OpenSSH `ControlPath` socket folders.
-#[cfg(unix)]
-const CONTROL_SOCKET_DIR_MODE: u32 = 0o700;
 /// Ordered `tmux` binary candidates checked explicitly so macOS `.app` bundles work under minimal `launchd` `PATH`.
 const LOCAL_TMUX_BINARY_CANDIDATES: [&str; 3] =
     ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "tmux"];
@@ -760,24 +755,7 @@ impl TmuxTransport for SshTmuxTransport {
     fn connect(&mut self) -> Result<TmuxTransportConnection, CoreError> {
         let remote_command = build_remote_tmux_command(&self.host).map_err(CoreError::from)?;
         let socket_path = default_control_socket_path(&self.host);
-        if let Some(parent) = socket_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                CoreError::backend(
-                    format!("create ssh control socket dir {}", parent.display()),
-                    err.to_string(),
-                )
-            })?;
-            #[cfg(unix)]
-            {
-                let permissions = fs::Permissions::from_mode(CONTROL_SOCKET_DIR_MODE);
-                fs::set_permissions(parent, permissions).map_err(|err| {
-                    CoreError::backend(
-                        format!("set permissions on {}", parent.display()),
-                        err.to_string(),
-                    )
-                })?;
-            }
-        }
+        prepare_ssh_control_socket_dir(&socket_path).map_err(CoreError::from)?;
         let socket_str = socket_path.to_string_lossy().into_owned();
         let ssh_args = build_ssh_control_args(&self.host, &socket_str, &remote_command)
             .map_err(CoreError::from)?;
@@ -1392,6 +1370,34 @@ impl RemoteTmuxSessionBackend {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns a live snapshot callback yielding every known local `tmux` pane PID (attached and unattached).
+    pub fn active_pane_pids_provider(&self) -> PtyPidProvider {
+        let session_pane_infos = Arc::clone(&self.session_pane_infos);
+        let unattached_live_panes = Arc::clone(&self.unattached_live_panes);
+        Arc::new(move || {
+            let mut pids = HashSet::new();
+            if let Ok(guard) = session_pane_infos.lock() {
+                for (discovered, _) in guard.values() {
+                    if let Some(pid) = discovered.pane.pane_pid
+                        && pid > 0
+                    {
+                        pids.insert(pid);
+                    }
+                }
+            }
+            if let Ok(guard) = unattached_live_panes.lock() {
+                for discovered in guard.iter() {
+                    if let Some(pid) = discovered.pane.pane_pid
+                        && pid > 0
+                    {
+                        pids.insert(pid);
+                    }
+                }
+            }
+            pids
+        })
     }
 
     /// Returns `true` if `unattached_live_panes` changed since the last check and clears the flag.
@@ -3444,6 +3450,14 @@ impl LocalSessionBackend {
         }
     }
 
+    /// Returns a live snapshot callback yielding all active local PTY / `tmux` pane PIDs owned by OwO Mux.
+    pub fn active_pty_pids_provider(&self) -> PtyPidProvider {
+        match self {
+            Self::Tmux(backend) => backend.active_pane_pids_provider(),
+            Self::Pty(backend) => backend.active_pty_pids_provider(),
+        }
+    }
+
     /// Initiates FIFO shutdown on the local `tmux -C` backend when active.
     pub(crate) fn begin_shutdown_tmux(&self) {
         if let Self::Tmux(backend) = self {
@@ -3621,6 +3635,11 @@ impl MultiHostSessionBackend {
     /// Returns `true` when the local Host is backed by a persistent local `tmux -C` server.
     pub fn uses_local_tmux(&self) -> bool {
         self.local.is_tmux()
+    }
+
+    /// Returns a live snapshot callback yielding all active local PTY / `tmux` pane PIDs owned by OwO Mux.
+    pub fn active_pty_pids_provider(&self) -> PtyPidProvider {
+        self.local.active_pty_pids_provider()
     }
 
     /// Registers a remote SSH `tmux` backend for `host_id`.
@@ -4589,8 +4608,7 @@ mod tests {
         );
         assert_eq!(initial_snapshot.foreground_command.as_deref(), Some("zsh"));
 
-        let idle_reply =
-            "$0\twork\t@0\tzsh\t%0\t/workspace\t0\t\t\t100\tzsh\tdevbox\n";
+        let idle_reply = "$0\twork\t@0\tzsh\t%0\t/workspace\t0\t\t\t100\tzsh\tdevbox\n";
         let mut seq = 30_u64;
         let mut poll_gaps = Vec::new();
         let mut last_poll_at = Instant::now();

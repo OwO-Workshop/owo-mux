@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -33,19 +33,21 @@ fn spawn_command_guarded(
     Ok(cmd.spawn()?)
 }
 
+use owo_mux_app::LocalPtySessionBackend;
 use owo_mux_app::control_socket::{
     CliCommand, CliError, UnixControlClient, UnixControlListener, cli_usage_text, parse_cli_args,
-    probe_control_socket_health, probe_control_socket_health_with_timeout,
+    probe_control_socket_health, probe_control_socket_health_with_timeout, verify_peer_euid,
 };
 use owo_mux_core::{
     AmbientPreset, AttentionColorUpdate, ControlCommand, ControlError, ControlServer,
     CycleDirection, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, DefaultSidebarMode, FocusTarget,
     HealthStatus, Host, HostConnectionStatus, HostId, IconPackId, JSONRPC_CAPABILITY_DENIED,
-    JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset, McpPolicy, PanelSlot, PopoverAction,
-    PowerEnvironment, PowerSource, RepoSlug, RightDrawerTab, ScreenshotWindow, SessionId,
-    SessionStatus, SidebarMode, SimControlServer, ThemeOverrides, ThemePreset, TicketFilter,
-    TicketId, TicketRecord, TicketState, UiHeartbeat, UiNavigationTarget, current_epoch_ms,
-    handle_control_socket_line, parse_json,
+    JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset, McpPolicy, NotificationSettingsUpdate, PanelSlot,
+    PopoverAction, PowerEnvironment, PowerSource, RepoSlug, RightDrawerTab, ScreenshotWindow,
+    SessionBackend, SessionId, SessionOutputEvent, SessionSpawnConfig, SessionStatus, SidebarMode,
+    SimControlServer, StatusBarSettingsUpdate, TerminalSize, ThemeOverrides, ThemePreset,
+    TicketFilter, TicketId, TicketRecord, TicketState, UiHeartbeat, UiNavigationTarget,
+    current_epoch_ms, handle_control_socket_line, parse_json,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -4233,7 +4235,9 @@ fn ctl_custom_asset_commands_round_trip_over_unix_control_socket()
         Some("copper_dusk")
     );
     assert_eq!(
-        create_pal_json.get("activated").and_then(JsonValue::as_bool),
+        create_pal_json
+            .get("activated")
+            .and_then(JsonValue::as_bool),
         Some(true)
     );
 
@@ -4326,12 +4330,7 @@ fn ctl_custom_asset_commands_round_trip_over_unix_control_socket()
     ])?;
     assert_eq!(del_amb_code, Some(0));
     let (del_buddy_code, _) = run_ctl_cli_command(&[
-        "ctl",
-        "buddies",
-        "delete",
-        "tiny_bot",
-        "--socket",
-        &sock_str,
+        "ctl", "buddies", "delete", "tiny_bot", "--socket", &sock_str,
     ])?;
     assert_eq!(del_buddy_code, Some(0));
 
@@ -4469,6 +4468,372 @@ telemetry_keywords = ["mybot"]
         assert_eq!(cfg.args[0], "--task");
         assert!(cfg.args[1].contains("Launcher custom profile"));
     }
+
+    Ok(())
+}
+
+#[test]
+fn peer_euid_verification_accepts_same_uid_unix_stream_and_fails_closed_on_invalid_fd() -> TestResult
+{
+    let (stream_a, _stream_b) = UnixStream::pair()?;
+    verify_peer_euid(&stream_a).map_err(|err| format!("expected same-UID pair to pass: {err}"))?;
+    #[cfg(target_os = "macos")]
+    assert!(
+        owo_mux_app::control_socket::verify_peer_euid_raw_fd(-1).is_err(),
+        "invalid socket fd must fail closed"
+    );
+    Ok(())
+}
+
+#[test]
+fn ctl_call_pty_ancestry_guard_blocks_orchestrate_from_pty_and_allows_external_and_opt_in()
+-> TestResult {
+    let tmp = ShortTempDir::new("pty-guard")?;
+    let pty_sock = tmp.path().join("pty.sock");
+    let optin_sock = tmp.path().join("optin.sock");
+    let ext_sock = tmp.path().join("ext.sock");
+
+    let sim = Arc::new(Mutex::new(SimControlServer::new_with_local_session()?));
+    let self_pid = std::process::id();
+    let pty_pids: Arc<dyn Fn() -> HashSet<u32> + Send + Sync> =
+        Arc::new(move || [self_pid].into_iter().collect());
+
+    let sim_for_pty = Arc::clone(&sim);
+    let _pty_listener = UnixControlListener::bind_with_heartbeat_and_pty_pids(
+        pty_sock.clone(),
+        McpPolicy::default(),
+        Arc::new(UiHeartbeat::new_now()),
+        Arc::clone(&pty_pids),
+        move |cmd| {
+            let mut guard = sim_for_pty
+                .lock()
+                .map_err(|_| ControlError::ExecutionFailed("sim lock poisoned".into()))?;
+            guard.execute(cmd)
+        },
+    )?;
+
+    let mut pty_client = UnixControlClient::new(pty_sock.clone());
+    assert!(matches!(
+        pty_client.execute_ctl(ControlCommand::SendKeys {
+            session_id: None,
+            text: "hi".into(),
+            keys: Vec::new(),
+            enter: true,
+            bracketed_paste: false,
+        }),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        pty_client.execute_ctl(ControlCommand::ReadTerminal { session_id: None }),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        pty_client.execute_ctl(ControlCommand::CreateSession {
+            host_id: None,
+            title: Some("blocked".into()),
+            working_directory: None,
+            program: None,
+            args: Vec::new(),
+            activate: false,
+        }),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        pty_client.execute_ctl(ControlCommand::CloseSession { session_id: None }),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        pty_client.execute_ctl(ControlCommand::DispatchTicket {
+            ticket_id: TicketId::new("owo-workshop/owo-mux#222"),
+            host_id: None,
+            agent: None,
+        }),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        pty_client.execute_ctl(ControlCommand::Quit),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        pty_client.execute_ctl(ControlCommand::UpdateSettings {
+            theme_preset: None,
+            custom_palette_id: None,
+            attention_color: None,
+            icon_pack: None,
+            custom_buddy_id: None,
+            apply_to_all: false,
+            show_inline_buddies: None,
+            default_sidebar_mode: None,
+            terminal_font_size_px: None,
+            ambient_visible: None,
+            ambient_preset: None,
+            custom_ambient_id: None,
+            dangerously_skip_permissions: Some(true),
+            confirm_close_session: None,
+            keep_alive_enabled: None,
+            notifications: NotificationSettingsUpdate::default(),
+            status_bar: StatusBarSettingsUpdate::default(),
+        }),
+        Err(ControlError::CapabilityDenied { .. })
+    ));
+
+    let pty_sock_str = pty_sock.to_string_lossy().into_owned();
+    let (denied_code, denied_json) = run_ctl_cli_command(&[
+        "ctl",
+        "sessions",
+        "create",
+        "--title",
+        "child-blocked",
+        "--no-activate",
+        "--socket",
+        &pty_sock_str,
+    ])?;
+    assert_ne!(denied_code, Some(0));
+    assert_eq!(
+        denied_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("capability_denied")
+    );
+
+    let (ok_code, _ok_json) = run_ctl_cli_command(&[
+        "ctl",
+        "sessions",
+        "next-attention",
+        "--no-activate",
+        "--socket",
+        &pty_sock_str,
+    ])?;
+    assert_eq!(ok_code, Some(0));
+    assert!(
+        pty_client
+            .execute_ctl(ControlCommand::CycleSession {
+                direction: CycleDirection::Next,
+                activate: false,
+            })
+            .is_ok()
+    );
+
+    let sim_for_optin = Arc::clone(&sim);
+    let _optin_listener = UnixControlListener::bind_with_heartbeat_and_pty_pids(
+        optin_sock.clone(),
+        McpPolicy::with_orchestrate(true),
+        Arc::new(UiHeartbeat::new_now()),
+        pty_pids,
+        move |cmd| {
+            let mut guard = sim_for_optin
+                .lock()
+                .map_err(|_| ControlError::ExecutionFailed("sim lock poisoned".into()))?;
+            guard.execute(cmd)
+        },
+    )?;
+    let mut optin_client = UnixControlClient::new(optin_sock);
+    assert!(
+        optin_client
+            .execute_ctl(ControlCommand::CreateSession {
+                host_id: None,
+                title: Some("optin-ok".into()),
+                working_directory: None,
+                program: None,
+                args: Vec::new(),
+                activate: false,
+            })
+            .is_ok()
+    );
+
+    let sim_for_ext = Arc::clone(&sim);
+    let empty_pids: Arc<dyn Fn() -> HashSet<u32> + Send + Sync> = Arc::new(HashSet::new);
+    let _ext_listener = UnixControlListener::bind_with_heartbeat_and_pty_pids(
+        ext_sock.clone(),
+        McpPolicy::default(),
+        Arc::new(UiHeartbeat::new_now()),
+        empty_pids,
+        move |cmd| {
+            let mut guard = sim_for_ext
+                .lock()
+                .map_err(|_| ControlError::ExecutionFailed("sim lock poisoned".into()))?;
+            guard.execute(cmd)
+        },
+    )?;
+    let ext_sock_str = ext_sock.to_string_lossy().into_owned();
+    let (ext_code, _ext_json) = run_ctl_cli_command(&[
+        "ctl",
+        "sessions",
+        "create",
+        "--title",
+        "helper-ok",
+        "--no-activate",
+        "--socket",
+        &ext_sock_str,
+    ])?;
+    assert_eq!(ext_code, Some(0));
+
+    Ok(())
+}
+
+#[test]
+fn real_local_pty_child_cannot_invoke_orchestrate_ctl_call_when_allow_orchestrate_false()
+-> TestResult {
+    let tmp = ShortTempDir::new("real-pty-guard")?;
+    let sock_path = tmp.path().join("control.sock");
+    let sock_str = sock_path.to_string_lossy().into_owned();
+
+    let mut pty_backend = LocalPtySessionBackend::new();
+    let sim = Arc::new(Mutex::new(SimControlServer::new_with_local_session()?));
+    let sim_for_listener = Arc::clone(&sim);
+    let _listener = UnixControlListener::bind_with_heartbeat_and_pty_pids(
+        sock_path.clone(),
+        McpPolicy::default(),
+        Arc::new(UiHeartbeat::new_now()),
+        pty_backend.active_pty_pids_provider(),
+        move |cmd| {
+            let mut guard = sim_for_listener
+                .lock()
+                .map_err(|_| ControlError::ExecutionFailed("sim lock poisoned".into()))?;
+            guard.execute(cmd)
+        },
+    )?;
+
+    let run_in_pty = |backend: &mut LocalPtySessionBackend,
+                      session_id: SessionId,
+                      args: &[&str]|
+     -> Result<(Option<i32>, String), Box<dyn std::error::Error>> {
+        backend.spawn_session(SessionSpawnConfig {
+            session_id,
+            host_id: HostId::new("local"),
+            title: Some("pty-guard-test".to_string()),
+            working_directory: None,
+            program: Some(env!("CARGO_BIN_EXE_owo-mux").to_string()),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            initial_size: TerminalSize::new(120, 24, 8, 16)?,
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut output = Vec::new();
+        let mut exit_code = None;
+        while Instant::now() < deadline {
+            for event in backend.poll_events() {
+                match event {
+                    SessionOutputEvent::Output { bytes, .. } => output.extend_from_slice(&bytes),
+                    SessionOutputEvent::Exited {
+                        exit_code: code, ..
+                    } => {
+                        exit_code = code;
+                    }
+                    SessionOutputEvent::Error { message, .. } => {
+                        return Err(format!("PTY child error: {message}").into());
+                    }
+                }
+            }
+            if exit_code.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = backend.close_session(session_id);
+        Ok((exit_code, String::from_utf8_lossy(&output).into_owned()))
+    };
+
+    let (denied_exit, denied_out) = run_in_pty(
+        &mut pty_backend,
+        SessionId::new(101),
+        &[
+            "ctl",
+            "sessions",
+            "create",
+            "--title",
+            "from-pty",
+            "--no-activate",
+            "--socket",
+            &sock_str,
+        ],
+    )?;
+    assert_ne!(
+        denied_exit,
+        Some(0),
+        "expected PTY child ctl sessions create to fail, output: {denied_out}"
+    );
+    assert!(
+        denied_out.contains("capability_denied"),
+        "expected capability_denied in PTY output, got: {denied_out}"
+    );
+
+    let (allowed_exit, allowed_out) = run_in_pty(
+        &mut pty_backend,
+        SessionId::new(102),
+        &[
+            "ctl",
+            "sessions",
+            "next-attention",
+            "--no-activate",
+            "--socket",
+            &sock_str,
+        ],
+    )?;
+    assert_eq!(
+        allowed_exit,
+        Some(0),
+        "expected PTY child ctl sessions next-attention to succeed, output: {allowed_out}"
+    );
+
+    pty_backend.spawn_session(SessionSpawnConfig {
+        session_id: SessionId::new(103),
+        host_id: HostId::new("local"),
+        title: Some("pty-grandchild-test".to_string()),
+        working_directory: None,
+        program: Some("/bin/sh".to_string()),
+        args: vec![
+            "-c".to_string(),
+            "\"$1\" ctl send --text pwn --enter --socket \"$2\"".to_string(),
+            "sh".to_string(),
+            env!("CARGO_BIN_EXE_owo-mux").to_string(),
+            sock_str.clone(),
+        ],
+        initial_size: TerminalSize::new(120, 24, 8, 16)?,
+    })?;
+    let grandchild_deadline = Instant::now() + Duration::from_secs(10);
+    let mut grandchild_out = Vec::new();
+    let mut grandchild_exit = None;
+    while Instant::now() < grandchild_deadline {
+        for event in pty_backend.poll_events() {
+            match event {
+                SessionOutputEvent::Output { bytes, .. } => {
+                    grandchild_out.extend_from_slice(&bytes)
+                }
+                SessionOutputEvent::Exited { exit_code, .. } => grandchild_exit = exit_code,
+                SessionOutputEvent::Error { message, .. } => {
+                    return Err(format!("PTY grandchild error: {message}").into());
+                }
+            }
+        }
+        if grandchild_exit.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = pty_backend.close_session(SessionId::new(103));
+    let grandchild_text = String::from_utf8_lossy(&grandchild_out);
+    assert_ne!(
+        grandchild_exit,
+        Some(0),
+        "expected PTY grandchild ctl send to fail, output: {grandchild_text}"
+    );
+    assert!(
+        grandchild_text.contains("capability_denied"),
+        "expected capability_denied in PTY grandchild output, got: {grandchild_text}"
+    );
+
+    let (ext_code, _ext_json) = run_ctl_cli_command(&[
+        "ctl",
+        "sessions",
+        "create",
+        "--title",
+        "from-external",
+        "--no-activate",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(ext_code, Some(0));
 
     Ok(())
 }

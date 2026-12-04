@@ -1,23 +1,26 @@
 #![cfg(feature = "sim")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use owo_mux_core::{
-    BuddySpecies, CapabilityTier, ControlCommand, ControlError, ControlServer, CoreError,
-    CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
-    FocusTarget, HealthReport, HealthStatus, Host, HostConnectionStatus, HostId,
-    JSONRPC_CAPABILITY_DENIED, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
-    JSONRPC_PARSE_ERROR, JsonValue, MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES,
-    MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer, PanelSlot,
-    PopoverAction, PowerEnvironment, PowerSource, RepoSlug, SessionId, SessionStatus,
-    SimControlServer, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketState,
-    TicketSyncPhase, UiHeartbeat, decode_base64, decode_control_health_response,
-    decode_control_socket_response, default_app_control_socket_path, encode_control_ctl_request,
-    encode_control_health_request, encode_control_socket_request, encode_key_input,
-    evaluate_ui_heartbeat, handle_control_socket_line_with_health, parse_json, parse_mcp_config,
-    parse_terminal_key_name, tool_tier_by_name, validate_unix_socket_path,
+    BuddySpecies, CapabilityTier, ControlCommand, ControlError, ControlPeerOrigin, ControlServer,
+    CoreError, CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
+    DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, FocusTarget, HealthReport, HealthStatus, Host,
+    HostConnectionStatus, HostId, JSONRPC_CAPABILITY_DENIED, JSONRPC_INVALID_PARAMS,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue, MAX_PROCESS_ANCESTRY_DEPTH,
+    MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
+    McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, PanelSlot, PopoverAction,
+    PowerEnvironment, PowerSource, RepoSlug, SessionId, SessionStatus, SimControlServer,
+    StatusBarSettingsUpdate, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId,
+    TicketRecord, TicketState, TicketSyncPhase, UiHeartbeat, classify_peer_origin, decode_base64,
+    decode_control_health_response, decode_control_socket_response,
+    default_app_control_socket_path, encode_control_ctl_request, encode_control_health_request,
+    encode_control_socket_request, encode_key_input, evaluate_ui_heartbeat,
+    handle_control_socket_line_with_health, handle_control_socket_line_with_health_and_origin,
+    parse_json, parse_mcp_config, parse_terminal_key_name, tool_tier_by_name,
+    validate_unix_socket_path,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -4922,6 +4925,251 @@ fn custom_asset_mcp_tools_are_customize_tier_and_support_full_crud_and_activatio
             .and_then(|e| e.get("code"))
             .and_then(JsonValue::as_i64),
         Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn classify_peer_origin_detects_pty_descendants_external_callers_and_fails_closed() {
+    let pty_roots: HashSet<u32> = [200, 300].into_iter().collect();
+    let parents: HashMap<u32, u32> = [
+        (500, 400),
+        (400, 200),
+        (200, 100),
+        (100, 1),
+        (700, 600),
+        (600, 1),
+        (801, 802),
+        (802, 801),
+    ]
+    .into_iter()
+    .collect();
+    let lookup = |pid: u32| parents.get(&pid).copied();
+
+    assert_eq!(
+        classify_peer_origin(200, &pty_roots, lookup),
+        ControlPeerOrigin::InsidePty {
+            peer_pid: 200,
+            pty_pid: 200,
+        }
+    );
+    assert_eq!(
+        classify_peer_origin(500, &pty_roots, lookup),
+        ControlPeerOrigin::InsidePty {
+            peer_pid: 500,
+            pty_pid: 200,
+        }
+    );
+    assert!(classify_peer_origin(500, &pty_roots, lookup).enforces_orchestrate_policy());
+
+    assert_eq!(
+        classify_peer_origin(700, &pty_roots, lookup),
+        ControlPeerOrigin::External
+    );
+    assert!(!classify_peer_origin(700, &pty_roots, lookup).enforces_orchestrate_policy());
+
+    assert_eq!(
+        classify_peer_origin(0, &pty_roots, lookup),
+        ControlPeerOrigin::Unverified
+    );
+    assert_eq!(
+        classify_peer_origin(999, &pty_roots, lookup),
+        ControlPeerOrigin::Unverified
+    );
+    assert_eq!(
+        classify_peer_origin(801, &pty_roots, lookup),
+        ControlPeerOrigin::Unverified
+    );
+    assert!(ControlPeerOrigin::Unverified.enforces_orchestrate_policy());
+
+    let deep_start = 10_000_u32;
+    let deep_depth = u32::try_from(MAX_PROCESS_ANCESTRY_DEPTH + 4).unwrap_or(100);
+    let deep_origin = classify_peer_origin(deep_start, &pty_roots, |pid| {
+        if pid >= deep_start && pid < deep_start + deep_depth {
+            Some(pid + 1)
+        } else {
+            Some(1)
+        }
+    });
+    assert_eq!(deep_origin, ControlPeerOrigin::Unverified);
+}
+
+#[test]
+fn ctl_call_blocks_orchestrate_mutations_from_inside_pty_and_unverified_peers_fail_closed()
+-> TestResult {
+    let mut sim = SimControlServer::new_with_local_session()?;
+
+    let orchestrate_commands = [
+        ControlCommand::SendKeys {
+            session_id: None,
+            text: "echo hi".into(),
+            keys: Vec::new(),
+            enter: true,
+            bracketed_paste: false,
+        },
+        ControlCommand::ReadTerminal { session_id: None },
+        ControlCommand::CreateSession {
+            host_id: None,
+            title: Some("sneaky".into()),
+            working_directory: None,
+            program: None,
+            args: Vec::new(),
+            activate: false,
+        },
+        ControlCommand::CloseSession { session_id: None },
+        ControlCommand::DispatchTicket {
+            ticket_id: TicketId::new("owo-workshop/owo-mux#1"),
+            host_id: None,
+            agent: None,
+        },
+        ControlCommand::Quit,
+        ControlCommand::UpdateSettings {
+            theme_preset: None,
+            custom_palette_id: None,
+            attention_color: None,
+            icon_pack: None,
+            custom_buddy_id: None,
+            apply_to_all: false,
+            show_inline_buddies: None,
+            default_sidebar_mode: None,
+            terminal_font_size_px: None,
+            ambient_visible: None,
+            ambient_preset: None,
+            custom_ambient_id: None,
+            dangerously_skip_permissions: Some(true),
+            confirm_close_session: None,
+            keep_alive_enabled: None,
+            notifications: NotificationSettingsUpdate::default(),
+            status_bar: StatusBarSettingsUpdate::default(),
+        },
+    ];
+
+    let inside_pty = ControlPeerOrigin::InsidePty {
+        peer_pid: 4242,
+        pty_pid: 2000,
+    };
+    for origin in [inside_pty, ControlPeerOrigin::Unverified] {
+        for (idx, cmd) in orchestrate_commands.iter().enumerate() {
+            let req_id = i64::try_from(idx + 1).unwrap_or(1);
+            let line = encode_control_ctl_request(req_id, cmd);
+            let mut dispatched = false;
+            let resp = handle_control_socket_line_with_health_and_origin(
+                &line,
+                McpPolicy::default(),
+                origin,
+                || JsonValue::Object(BTreeMap::new()),
+                |command| {
+                    dispatched = true;
+                    sim.execute(command)
+                },
+            );
+            assert!(
+                !dispatched,
+                "orchestrate ctl/call `{}` must be blocked before dispatch for {origin:?}",
+                cmd.tool_name()
+            );
+            let err = decode_control_socket_response(req_id, cmd.tool_name(), cmd.tier(), &resp);
+            assert!(
+                matches!(err, Err(ControlError::CapabilityDenied { .. })),
+                "expected CapabilityDenied for `{}` under {origin:?}, got {err:?}",
+                cmd.tool_name()
+            );
+        }
+    }
+
+    let safe_commands = [
+        ControlCommand::GetState,
+        ControlCommand::FocusNextAttention { activate: false },
+        ControlCommand::CycleSession {
+            direction: CycleDirection::Next,
+            activate: false,
+        },
+        ControlCommand::SetTheme {
+            preset: Some(ThemePreset::Nord),
+            custom_palette_id: None,
+            overrides: ThemeOverrides::default(),
+        },
+        ControlCommand::UpdateSettings {
+            theme_preset: Some(ThemePreset::OwoBrass),
+            custom_palette_id: None,
+            attention_color: None,
+            icon_pack: None,
+            custom_buddy_id: None,
+            apply_to_all: false,
+            show_inline_buddies: None,
+            default_sidebar_mode: None,
+            terminal_font_size_px: None,
+            ambient_visible: None,
+            ambient_preset: None,
+            custom_ambient_id: None,
+            dangerously_skip_permissions: None,
+            confirm_close_session: None,
+            keep_alive_enabled: None,
+            notifications: NotificationSettingsUpdate::default(),
+            status_bar: StatusBarSettingsUpdate::default(),
+        },
+    ];
+    for (idx, cmd) in safe_commands.iter().enumerate() {
+        let req_id = i64::try_from(idx + 100).unwrap_or(100);
+        let line = encode_control_ctl_request(req_id, cmd);
+        let resp = handle_control_socket_line_with_health_and_origin(
+            &line,
+            McpPolicy::default(),
+            inside_pty,
+            || JsonValue::Object(BTreeMap::new()),
+            |command| sim.execute(command),
+        );
+        let decoded = decode_control_socket_response(req_id, cmd.tool_name(), cmd.tier(), &resp);
+        assert!(
+            decoded.is_ok(),
+            "expected safe ctl/call `{}` to succeed from InsidePty, got {decoded:?}",
+            cmd.tool_name()
+        );
+    }
+
+    let create_cmd = ControlCommand::CreateSession {
+        host_id: None,
+        title: Some("opted-in".into()),
+        working_directory: None,
+        program: None,
+        args: Vec::new(),
+        activate: false,
+    };
+    let allow_line = encode_control_ctl_request(200, &create_cmd);
+    let allow_resp = handle_control_socket_line_with_health_and_origin(
+        &allow_line,
+        McpPolicy::with_orchestrate(true),
+        inside_pty,
+        || JsonValue::Object(BTreeMap::new()),
+        |command| sim.execute(command),
+    );
+    assert!(
+        decode_control_socket_response(
+            200,
+            "create_session",
+            CapabilityTier::Orchestrate,
+            &allow_resp
+        )
+        .is_ok()
+    );
+
+    let ext_line = encode_control_ctl_request(201, &create_cmd);
+    let ext_resp = handle_control_socket_line_with_health_and_origin(
+        &ext_line,
+        McpPolicy::default(),
+        ControlPeerOrigin::External,
+        || JsonValue::Object(BTreeMap::new()),
+        |command| sim.execute(command),
+    );
+    assert!(
+        decode_control_socket_response(
+            201,
+            "create_session",
+            CapabilityTier::Orchestrate,
+            &ext_resp
+        )
+        .is_ok()
     );
 
     Ok(())
