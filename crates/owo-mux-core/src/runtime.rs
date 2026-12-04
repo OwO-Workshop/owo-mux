@@ -1521,6 +1521,39 @@ where
         }
     }
 
+    /// Captures bounded recent plain-text lines (scrollback + viewport) for every open Session in Sidebar order.
+    ///
+    /// Isolates per-Session terminal backend failures into `deferred_errors` so one degraded Session never
+    /// prevents the Command Palette from indexing all other open Sessions (`RULE-025`).
+    pub fn snapshot_all_session_recent_lines(
+        &mut self,
+        max_raw_lines_per_session: usize,
+    ) -> Vec<(SessionId, Vec<String>)> {
+        if max_raw_lines_per_session == 0 {
+            return Vec::new();
+        }
+        let session_ids: Vec<SessionId> = self
+            .controller
+            .sessions()
+            .iter()
+            .map(|session| session.id)
+            .collect();
+        let mut results = Vec::with_capacity(session_ids.len());
+        for session_id in session_ids {
+            let Some(terminal) = self.terminals.get_mut(&session_id) else {
+                continue;
+            };
+            match terminal.recent_text_lines(max_raw_lines_per_session) {
+                Ok(lines) => results.push((session_id, lines)),
+                Err(err) => {
+                    self.deferred_errors.push(err);
+                    results.push((session_id, Vec::new()));
+                }
+            }
+        }
+        results
+    }
+
     /// Returns the terminal grid dimensions of `session_id`, or `CoreError::UnknownSession` when absent.
     pub fn session_terminal_size(&self, session_id: SessionId) -> Result<TerminalSize, CoreError> {
         if self.controller.session(session_id).is_none() {

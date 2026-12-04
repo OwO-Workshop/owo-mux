@@ -26,14 +26,16 @@ use owo_mux_core::{
     DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode, DiscoveredArtifact,
     DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget,
     Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
-    KeyModifiers, LayoutPreset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy,
-    NotificationSettingsUpdate, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction,
+    KeyModifiers, LayoutPreset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
+    MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig,
+    McpPolicy, NotificationSettingsUpdate, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction,
     PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter,
     PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion, PumpOutcome,
     RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab,
     STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS, SessionBackend,
     SessionHistory, SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
-    SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot, SidebarMode, SmartCopyTarget,
+    SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot,
+    SidebarMode, SmartCopyTarget,
     StatusBarInput,
     StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX, TICKET_SYNC_STALE_THRESHOLD_MS,
     TerminalBackend, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
@@ -44,7 +46,8 @@ use owo_mux_core::{
     UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UsageCacheState, WindowsStateSnapshot,
     add_remote_host_to_config_path_with_legacy, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
-    artifact_kind_wire_name, build_attach_pane_palette_item, build_reopen_session_palette_item, build_ticket_dispatch_prompt,
+    artifact_kind_wire_name, build_attach_pane_palette_item, build_reopen_session_palette_item,
+    build_terminal_text_palette_items, build_ticket_dispatch_prompt,
     capture_closed_session_history_entry, capture_persisted_sessions_preserving_order,
     clamp_terminal_font_size_px, clear_dismissed_remote_pane, current_epoch_ms,
     decode_working_directory_path, default_ambient_state_path, default_assets_dir,
@@ -782,6 +785,10 @@ pub struct CockpitShell {
     /// Owned background workspace file indexing task replaced when switching workspace targets.
     file_index_task: Option<Task<()>>,
 }
+
+/// Raw recent lines sampled per Session before blank/chrome filtering and deduplication (2x the per-Session cap ensures dense output still fills the cap) (`PROG-051`).
+const RAW_TERMINAL_SNAPSHOT_LINES_PER_SESSION: usize =
+    MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION * 2;
 
 impl CockpitShell {
     /// Initializes the desktop shell with default launch options.
@@ -10781,7 +10788,7 @@ impl CockpitShell {
         let _ = self.close_command_palette_state();
     }
 
-    /// Toggles one of the clickable prefix filter chips (`@`, `/`, `#`, `>`) inside the open Command Palette.
+    /// Toggles one of the clickable prefix filter chips (`@`, `$`, `/`, `#`, `>`) inside the open Command Palette.
     pub(crate) fn toggle_command_palette_prefix(
         &mut self,
         prefix: &str,
@@ -10905,9 +10912,30 @@ impl CockpitShell {
         self.file_index_task = Some(task);
     }
 
-    /// Builds static Command Palette candidates across Sessions, synced Tickets, Artifacts/WASM panels, and Quick Actions.
-    fn build_command_palette_static_items(&self) -> Vec<PaletteItem> {
+    /// Builds static Command Palette candidates across Sessions, live terminal text snapshots, synced Tickets, Artifacts/WASM panels, and Quick Actions.
+    fn build_command_palette_static_items(&mut self) -> Vec<PaletteItem> {
+        let raw_session_lines = self
+            .runtime
+            .snapshot_all_session_recent_lines(RAW_TERMINAL_SNAPSHOT_LINES_PER_SESSION);
         let controller = self.runtime.controller();
+        let terminal_snapshots: Vec<SessionTerminalTextSnapshot> = raw_session_lines
+            .into_iter()
+            .filter_map(|(session_id, raw_lines)| {
+                let session = controller.session(session_id)?;
+                Some(SessionTerminalTextSnapshot {
+                    session_id,
+                    session_title: session.title.clone(),
+                    host_label: session.host_id.as_str().to_string(),
+                    raw_lines,
+                })
+            })
+            .collect();
+        let terminal_text_items = build_terminal_text_palette_items(
+            &terminal_snapshots,
+            MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION,
+            MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS,
+        );
+
         let active_session_id = controller.active_session_id();
         let linked_by_ticket = controller.linked_sessions_by_ticket();
         let mut items = Vec::new();
@@ -10938,6 +10966,8 @@ impl CockpitShell {
                 },
             });
         }
+
+        items.extend(terminal_text_items);
 
         let live_sessions_by_pane = self.live_sessions_by_tmux_pane();
         let unattached_panes = self.unattached_live_panes_excluding(&live_sessions_by_pane);
@@ -11388,7 +11418,8 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         match item.kind {
-            PaletteItemKind::Session { session_id, .. } => {
+            PaletteItemKind::Session { session_id, .. }
+            | PaletteItemKind::TerminalText { session_id } => {
                 self.focus_session_by_id(session_id, window, cx);
             }
             PaletteItemKind::AttachUnattachedPane(pane) => {

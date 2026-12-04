@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "sim"))]
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::domain::SessionTelemetry;
@@ -52,6 +54,9 @@ const ASCII_ESC: u8 = 0x1B;
 /// ASCII Bell byte (`BEL`), which terminates OSC sequences.
 #[cfg(any(test, feature = "sim"))]
 const ASCII_BEL: u8 = 0x07;
+/// Maximum scrollback rows retained by `SimTerminalBackend` for `recent_text_lines` parity tests (`PROG-051`).
+#[cfg(any(test, feature = "sim"))]
+const SIM_MAX_SCROLLBACK_LINES: usize = 256;
 
 /// 24-bit sRGB color for terminal cell foregrounds, backgrounds, and cursors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -500,6 +505,24 @@ impl TerminalSnapshot {
         }
         line.trim_end_matches(' ').to_string()
     }
+
+    /// Renders all rows in this snapshot into logical lines by joining contiguous soft-wrapped rows (`RULE-027`).
+    pub fn logical_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(self.row_count());
+        let mut row_idx = 0usize;
+        while row_idx < self.row_count() {
+            let mut line = self.row_text_trimmed(row_idx);
+            while self.row_meta(row_idx).is_some_and(|meta| meta.wrapped)
+                && row_idx + 1 < self.row_count()
+            {
+                row_idx += 1;
+                line.push_str(&self.row_text_trimmed(row_idx));
+            }
+            lines.push(line);
+            row_idx += 1;
+        }
+        lines
+    }
 }
 
 /// Viewport scroll command applied to a terminal engine.
@@ -688,6 +711,13 @@ pub trait TerminalBackend {
         Ok(lines[start..end].to_vec())
     }
 
+    /// Extracts up to `max_lines` recent plain-text lines spanning scrollback and viewport, ordered oldest-to-newest.
+    ///
+    /// Backends without scrollback history fall back to `tail_visible_lines`.
+    fn recent_text_lines(&mut self, max_lines: usize) -> Result<Vec<String>, CoreError> {
+        self.tail_visible_lines(max_lines)
+    }
+
     /// Returns the native OSC 8 hyperlink URI attached to viewport cell `(col, row)`, or `Ok(None)` when absent.
     fn hyperlink_at(&self, col: u16, row: u16) -> Result<Option<String>, CoreError> {
         let _ = (col, row);
@@ -708,6 +738,7 @@ pub struct SimTerminalBackend {
     size: TerminalSize,
     cells: Vec<TerminalCell>,
     row_meta: Vec<TerminalRowMeta>,
+    scrollback_lines: VecDeque<String>,
     next_row_id: u64,
     next_row_generation: u64,
     cursor_col: u16,
@@ -745,6 +776,7 @@ impl SimTerminalBackend {
             size,
             cells,
             row_meta,
+            scrollback_lines: VecDeque::new(),
             next_row_id,
             next_row_generation: 2,
             cursor_col: 0,
@@ -821,6 +853,28 @@ impl SimTerminalBackend {
             self.cursor_row += 1;
         } else if !self.row_meta.is_empty() {
             let cols = usize::from(self.size.cols());
+            if !self.alternate_screen
+                && let Some(top_row) = self.cells.get(..cols)
+            {
+                let mut scrolled_line = String::with_capacity(cols);
+                for cell in top_row {
+                    if cell.display_width == 0 {
+                        continue;
+                    }
+                    if cell.style.invisible || cell.glyph.is_empty() {
+                        scrolled_line.push(' ');
+                    } else if let Some(ch) = cell.glyph.inline_char() {
+                        scrolled_line.push(ch);
+                    } else {
+                        scrolled_line.push(' ');
+                    }
+                }
+                let trimmed = scrolled_line.trim_end_matches(' ').to_string();
+                if self.scrollback_lines.len() >= SIM_MAX_SCROLLBACK_LINES {
+                    let _ = self.scrollback_lines.pop_front();
+                }
+                self.scrollback_lines.push_back(trimmed);
+            }
             let total = self.cells.len();
             if cols < total {
                 self.cells.copy_within(cols..total, 0);
@@ -1362,6 +1416,29 @@ impl TerminalBackend for SimTerminalBackend {
             self.last_mouse_motion_report = Some(motion_key);
         }
         Ok(encoded)
+    }
+
+    fn recent_text_lines(&mut self, max_lines: usize) -> Result<Vec<String>, CoreError> {
+        if max_lines == 0 {
+            return Ok(Vec::new());
+        }
+        if self.alternate_screen {
+            return self.tail_visible_lines(max_lines);
+        }
+        let snapshot = self.snapshot_shared()?;
+        let mut combined: Vec<String> = Vec::with_capacity(
+            self.scrollback_lines
+                .len()
+                .saturating_add(snapshot.row_count()),
+        );
+        combined.extend(self.scrollback_lines.iter().cloned());
+        combined.extend(snapshot.logical_lines());
+        let Some(last_non_empty) = combined.iter().rposition(|line| !line.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let end = last_non_empty + 1;
+        let start = end.saturating_sub(max_lines);
+        Ok(combined[start..end].to_vec())
     }
 }
 

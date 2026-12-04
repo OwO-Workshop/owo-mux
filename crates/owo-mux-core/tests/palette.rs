@@ -1,9 +1,13 @@
 use owo_mux_core::{
     BuddySpecies, DEFAULT_MAX_PALETTE_RESULTS, HostId, KeyModifiers, MAX_PALETTE_QUERY_CHARS,
-    PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteInputState, PaletteItem,
-    PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, SessionHistoryEntry, SessionId,
-    SessionStatus, ThemePreset, TicketId, UnattachedPaneItem, build_attach_pane_palette_item,
-    build_reopen_session_palette_item, char_indices_to_byte_ranges, fuzzy_match,
+    MAX_TERMINAL_SNAPSHOT_LINE_CHARS, MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION,
+    MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, PaletteActionKind, PaletteArtifactAction, PaletteCategory,
+    PaletteInputState, PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter,
+    SessionHistoryEntry, SessionId, SessionStatus, SessionTerminalTextSnapshot, TerminalCell,
+    TerminalCellStyle, TerminalSnapshot, ThemePreset, TicketId, UnattachedPaneItem,
+    build_attach_pane_palette_item, build_reopen_session_palette_item,
+    build_terminal_text_palette_items, char_indices_to_byte_ranges,
+    extract_terminal_snapshot_lines_from_raw, extract_terminal_snapshot_palette_lines, fuzzy_match,
     parse_palette_query, rank_palette_items,
 };
 
@@ -325,6 +329,11 @@ fn parse_palette_query_recognizes_all_prefix_filters() {
     let files = parse_palette_query("/ palette.rs");
     assert_eq!(files.filter, PalettePrefixFilter::Files);
     assert_eq!(files.terms, "palette.rs");
+
+    let text = parse_palette_query("$ connection refused");
+    assert_eq!(text.filter, PalettePrefixFilter::TerminalText);
+    assert_eq!(text.terms, "connection refused");
+    assert_eq!(text.filter.badge_label(), Some("$ Text"));
 
     let empty = parse_palette_query("   ");
     assert_eq!(empty.filter, PalettePrefixFilter::All);
@@ -1153,4 +1162,208 @@ fn ref_rank_palette_items(
     });
     scored.truncate(max_results);
     scored
+}
+
+#[test]
+fn terminal_snapshot_extraction_normalizes_skips_noise_dedups_most_recent_and_caps() {
+    let raw = vec![
+        "   ".to_string(),
+        "a".to_string(),
+        "a b".to_string(),
+        "──────────────────────────".to_string(),
+        "==========================".to_string(),
+        "+-----+-----+-----+".to_string(),
+        "⠋⠙⠹⠸⠼".to_string(),
+        "$ > %".to_string(),
+        format!("{}abc", "─".repeat(MAX_TERMINAL_SNAPSHOT_LINE_CHARS + 5)),
+        "\x1b[31merror[E0308]:\x1b[0m   mismatched   types".to_string(),
+        "older unique line".to_string(),
+        "error[E0308]: mismatched types".to_string(),
+        format!("{}tail-beyond-cap", "x".repeat(MAX_TERMINAL_SNAPSHOT_LINE_CHARS + 20)),
+        "é".repeat(MAX_TERMINAL_SNAPSHOT_LINE_CHARS + 10),
+    ];
+
+    let extracted = extract_terminal_snapshot_lines_from_raw(&raw, 10);
+    assert_eq!(extracted.len(), 4);
+    assert_eq!(
+        extracted[0].chars().count(),
+        MAX_TERMINAL_SNAPSHOT_LINE_CHARS,
+        "UTF-8 long line must cap cleanly at MAX_TERMINAL_SNAPSHOT_LINE_CHARS without panic"
+    );
+    assert_eq!(
+        extracted[1].chars().count(),
+        MAX_TERMINAL_SNAPSHOT_LINE_CHARS,
+        "ASCII long line must cap cleanly at MAX_TERMINAL_SNAPSHOT_LINE_CHARS"
+    );
+    assert_eq!(
+        extracted[2], "error[E0308]: mismatched types",
+        "dedup must keep the most recent occurrence ahead of older unique lines"
+    );
+    assert_eq!(extracted[3], "older unique line");
+
+    let capped_exact = extract_terminal_snapshot_lines_from_raw(&raw, 2);
+    assert_eq!(capped_exact.len(), 2);
+    assert_eq!(capped_exact[0], extracted[0]);
+    assert_eq!(capped_exact[1], extracted[1]);
+
+    assert!(extract_terminal_snapshot_lines_from_raw(&raw, 0).is_empty());
+
+    let mut snapshot = TerminalSnapshot::blank(12, 4);
+    let write_row = |snap: &mut TerminalSnapshot, row: usize, text: &str, wrapped: bool| {
+        if let Some(cells) = snap.row_cells_mut(row) {
+            for (col, ch) in text.chars().enumerate() {
+                if let Some(cell) = cells.get_mut(col) {
+                    *cell = TerminalCell::from_char(ch, TerminalCellStyle::default(), 1);
+                }
+            }
+        }
+        if let Some(meta) = snap.row_meta.get_mut(row) {
+            meta.wrapped = wrapped;
+        }
+    };
+    write_row(&mut snapshot, 0, "hello-world-", true);
+    write_row(&mut snapshot, 1, "branch-220", false);
+    write_row(&mut snapshot, 2, "────────────", false);
+    write_row(&mut snapshot, 3, "cargo test", false);
+
+    let from_snapshot =
+        extract_terminal_snapshot_palette_lines(&snapshot, MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION);
+    assert_eq!(
+        from_snapshot,
+        vec!["cargo test".to_string(), "hello-world-branch-220".to_string()],
+        "soft-wrapped rows must join into one searchable line and skip border chrome"
+    );
+}
+
+#[test]
+fn build_terminal_text_palette_items_caps_fairly_and_ranks_with_empty_query_gating() {
+    let mut items = sample_palette_items();
+    let sessions = vec![
+        SessionTerminalTextSnapshot {
+            session_id: SessionId::new(1),
+            session_title: "owo-mux main".into(),
+            host_label: "local".into(),
+            raw_lines: vec![
+                "running 42 tests".into(),
+                "error[E0308]: mismatched types in palette.rs".into(),
+                "git checkout cde/220-cmd-k-terminal-text-snapshots".into(),
+            ],
+        },
+        SessionTerminalTextSnapshot {
+            session_id: SessionId::new(2),
+            session_title: "devbox worker".into(),
+            host_label: "devbox".into(),
+            raw_lines: vec![
+                "New Session".into(),
+                "dial tcp 10.0.0.5:5432: connection refused".into(),
+                "PR #220 ready for review".into(),
+            ],
+        },
+    ];
+
+    let text_items = build_terminal_text_palette_items(
+        &sessions,
+        MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION,
+        MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS,
+    );
+    assert_eq!(text_items.len(), 6);
+    assert!(
+        text_items
+            .iter()
+            .all(|item| item.category == PaletteCategory::TerminalText)
+    );
+    assert_eq!(text_items[0].category.label(), "Text");
+    assert_eq!(text_items[0].subtitle, "owo-mux main · local");
+    assert_eq!(
+        text_items[0].kind,
+        PaletteItemKind::TerminalText {
+            session_id: SessionId::new(1)
+        }
+    );
+
+    items.extend(text_items);
+
+    let empty_all = rank_palette_items("", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(
+        !empty_all
+            .iter()
+            .any(|entry| entry.item.category == PaletteCategory::TerminalText),
+        "empty query in All mode must hide TerminalText so Sessions and Quick Actions stay clean"
+    );
+
+    let empty_text_filter = rank_palette_items("$", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert_eq!(empty_text_filter.len(), 6);
+    assert!(
+        empty_text_filter
+            .iter()
+            .all(|entry| entry.item.category == PaletteCategory::TerminalText),
+        "$ filter with empty terms must list only TerminalText snapshots"
+    );
+
+    let exact_action_beats_text =
+        rank_palette_items("New Session", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(!exact_action_beats_text.is_empty());
+    assert_eq!(
+        exact_action_beats_text[0].item.category,
+        PaletteCategory::Action,
+        "exact Action title must outrank an identical TerminalText line"
+    );
+
+    let error_hits = rank_palette_items("connection refused", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(!error_hits.is_empty());
+    assert_eq!(error_hits[0].item.category, PaletteCategory::TerminalText);
+    assert_eq!(
+        error_hits[0].item.kind,
+        PaletteItemKind::TerminalText {
+            session_id: SessionId::new(2)
+        }
+    );
+    assert_eq!(error_hits[0].item.subtitle, "devbox worker · devbox");
+    assert!(!error_hits[0].title_matched_indices.is_empty());
+
+    let cross_field = rank_palette_items("devbox #220", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(!cross_field.is_empty());
+    assert_eq!(
+        cross_field[0].item.kind,
+        PaletteItemKind::TerminalText {
+            session_id: SessionId::new(2)
+        }
+    );
+    assert!(!cross_field[0].title_matched_indices.is_empty());
+    assert!(!cross_field[0].subtitle_matched_indices.is_empty());
+
+    let filtered_text = rank_palette_items("$ E0308", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert_eq!(filtered_text.len(), 1);
+    assert_eq!(
+        filtered_text[0].item.kind,
+        PaletteItemKind::TerminalText {
+            session_id: SessionId::new(1)
+        }
+    );
+
+    let many_sessions: Vec<SessionTerminalTextSnapshot> = (1..=4)
+        .map(|idx| SessionTerminalTextSnapshot {
+            session_id: SessionId::new(idx),
+            session_title: format!("Session {idx}"),
+            host_label: "local".into(),
+            raw_lines: (0..10).map(|line| format!("s{idx}-output-line-{line}")).collect(),
+        })
+        .collect();
+    let capped = build_terminal_text_palette_items(&many_sessions, 10, 8);
+    assert_eq!(capped.len(), 8);
+    for idx in 1..=4 {
+        let count = capped
+            .iter()
+            .filter(|item| {
+                item.kind
+                    == PaletteItemKind::TerminalText {
+                        session_id: SessionId::new(idx),
+                    }
+            })
+            .count();
+        assert_eq!(
+            count, 2,
+            "fair total cap must allocate evenly so every open Session keeps its most recent lines"
+        );
+    }
 }

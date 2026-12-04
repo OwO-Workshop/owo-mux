@@ -18,7 +18,7 @@ use ghostty_vt::screen::{
     CellContentTag, CellSemanticContent as GhosttyCellSemanticContent, CellWide, GridRef,
     Screen as GhosttyScreen,
 };
-use ghostty_vt::selection::FormatOptions;
+use ghostty_vt::selection::{FormatOptions, Selection};
 use ghostty_vt::style::{
     Id as GhosttyStyleId, RgbColor, Style as GhosttyStyle, StyleColor, Underline,
 };
@@ -1181,6 +1181,43 @@ impl TerminalBackend for GhosttyTerminalBackend {
         )
     }
 
+    /// Extracts up to `max_lines` recent unwrapped plain-text lines across scrollback and active screen.
+    ///
+    /// Falls back cleanly to `tail_visible_lines` on alternate screens, empty scrollback, or oversized output.
+    fn recent_text_lines(&mut self, max_lines: usize) -> Result<Vec<String>, CoreError> {
+        if max_lines == 0 {
+            return Ok(Vec::new());
+        }
+        let rows_usize = usize::from(self.size.rows());
+        let cols = self.size.cols();
+        if rows_usize == 0 || cols == 0 {
+            return Ok(Vec::new());
+        }
+        let total_rows = self
+            .terminal
+            .total_rows()
+            .map_err(|err| CoreError::backend("ghostty total rows", err.to_string()))?;
+        if total_rows == 0 || self.active_screen_is_alternate()? {
+            return self.tail_visible_lines(max_lines);
+        }
+
+        let Some(mut lines) =
+            extract_recent_screen_lines(&self.terminal, total_rows, cols, max_lines)?
+        else {
+            return self.tail_visible_lines(max_lines);
+        };
+
+        if !self.viewport_is_active()? {
+            let visible = self.tail_visible_lines(rows_usize)?;
+            if !visible.is_empty() {
+                let mut combined = visible;
+                combined.append(&mut lines);
+                return Ok(combined);
+            }
+        }
+        Ok(lines)
+    }
+
     fn scroll_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError> {
         let viewport_scroll = match scroll {
             TerminalScroll::Delta(delta) => ScrollViewport::Delta(delta),
@@ -1482,6 +1519,10 @@ fn to_ghostty_mods(modifiers: KeyModifiers) -> GhosttyMods {
 const MAX_OUTPUT_BLOCK_BYTES: usize = 1024 * 1024;
 /// Initial buffer size in bytes for `Terminal::format_selection_buf` before retrying up to `MAX_OUTPUT_BLOCK_BYTES` (4 KiB covers typical command output in one pass).
 const OUTPUT_BLOCK_INITIAL_BUF_BYTES: usize = 4 * 1024;
+/// Initial buffer size in bytes for formatting recent scrollback + viewport text for `Cmd+K` search (16 KiB covers ~200 typical terminal lines in one pass) (`PROG-051`).
+const RECENT_TEXT_INITIAL_BUF_BYTES: usize = 16 * 1024;
+/// Maximum UTF-8 byte length formatted for one Session's recent terminal text snapshot (256 KiB prevents huge wrapped lines from stalling `Cmd+K` open) (`PROG-051`).
+const MAX_RECENT_TEXT_BYTES: usize = 256 * 1024;
 
 /// Clamps non-finite or negative pixel coordinates to `0.0` before passing them to `libghostty-vt`.
 fn sanitize_pixel_coordinate(coord: f32) -> f32 {
@@ -2088,6 +2129,101 @@ fn extract_output_at_viewport_row(
     }
 }
 
+/// Formats up to the last `max_lines` screen rows (scrollback + active area) as plain unwrapped lines.
+///
+/// Returns `Ok(None)` when coordinates overflow `u32`, grid refs are unavailable, or formatted output exceeds `MAX_RECENT_TEXT_BYTES`.
+fn extract_recent_screen_lines(
+    terminal: &Terminal,
+    total_rows: usize,
+    cols: u16,
+    max_lines: usize,
+) -> Result<Option<Vec<String>>, CoreError> {
+    if total_rows == 0 || cols == 0 || max_lines == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let start_y = total_rows.saturating_sub(max_lines);
+    let end_y = total_rows.saturating_sub(1);
+    let (Ok(start_y_u32), Ok(end_y_u32)) = (u32::try_from(start_y), u32::try_from(end_y)) else {
+        return Ok(None);
+    };
+    let end_x = cols.saturating_sub(1);
+    let start_ref = match terminal.grid_ref(Point::Screen(PointCoordinate { x: 0, y: start_y_u32 }))
+    {
+        Ok(grid_ref) => grid_ref,
+        Err(GhosttyError::InvalidValue) => return Ok(None),
+        Err(err) => {
+            return Err(CoreError::backend(
+                "ghostty recent text start ref",
+                err.to_string(),
+            ));
+        }
+    };
+    let end_ref = match terminal.grid_ref(Point::Screen(PointCoordinate {
+        x: end_x,
+        y: end_y_u32,
+    })) {
+        Ok(grid_ref) => grid_ref,
+        Err(GhosttyError::InvalidValue) => return Ok(None),
+        Err(err) => {
+            return Err(CoreError::backend(
+                "ghostty recent text end ref",
+                err.to_string(),
+            ));
+        }
+    };
+    let selection = Selection::new(start_ref, end_ref, false);
+    let mut buf = vec![0u8; RECENT_TEXT_INITIAL_BUF_BYTES];
+    let make_options = || {
+        FormatOptions::new()
+            .with_emit_format(Format::Plain)
+            .with_unwrap(true)
+            .with_trim(true)
+            .with_selection(&selection)
+    };
+    let len = match terminal.format_selection_buf(make_options(), &mut buf) {
+        Ok(Some(len)) => len,
+        Ok(None) => return Ok(Some(Vec::new())),
+        Err(GhosttyError::OutOfSpace { required }) => {
+            if required == 0 || required > MAX_RECENT_TEXT_BYTES {
+                return Ok(None);
+            }
+            buf.resize(required, 0);
+            match terminal.format_selection_buf(make_options(), &mut buf) {
+                Ok(Some(len)) => len,
+                Ok(None) => return Ok(Some(Vec::new())),
+                Err(err) => {
+                    return Err(CoreError::backend(
+                        "ghostty recent text format retry",
+                        err.to_string(),
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            return Err(CoreError::backend(
+                "ghostty recent text format",
+                err.to_string(),
+            ));
+        }
+    };
+    let Some(slice) = buf.get(..len) else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(slice);
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r').to_string())
+        .collect();
+    while lines.last().is_some_and(String::is_empty) {
+        let _ = lines.pop();
+    }
+    if lines.len() > max_lines {
+        let start = lines.len().saturating_sub(max_lines);
+        lines.drain(..start);
+    }
+    Ok(Some(lines))
+}
+
 /// Converts a core `TerminalRgb` color into `ghostty_vt::RgbColor`.
 const fn to_ghostty_rgb(color: TerminalRgb) -> RgbColor {
     RgbColor {
@@ -2689,6 +2825,79 @@ mod tests {
         let _snap_top = snapshot_and_assert_parity(&mut backend, "tail-scroll-top")?;
         assert_eq!(backend.tail_visible_lines(2)?, scrolled_top_tail);
 
+        Ok(())
+    }
+
+    #[test]
+    fn ghostty_recent_text_lines_captures_scrollback_viewport_unwrapped_and_alt_screen()
+    -> Result<(), CoreError> {
+        let size = TerminalSize::new(20, 6, 8, 16)?;
+        let mut backend = GhosttyTerminalBackend::new(size)?;
+        assert!(backend.recent_text_lines(0)?.is_empty());
+
+        backend.feed_bytes(b"zero-scroll-wrapped-0123456789")?;
+        let zero_scroll_lines = backend.recent_text_lines(10)?;
+        assert!(
+            zero_scroll_lines
+                .iter()
+                .any(|line| line.contains("zero-scroll-wrapped-0123456789")),
+            "primary screen with zero scrollback must still unwrap soft-wrapped lines: {zero_scroll_lines:?}"
+        );
+        backend.feed_bytes(b"\r\n")?;
+
+        let mut payload = String::new();
+        for idx in 0..40 {
+            payload.push_str(&format!("history-line-{idx:02}\r\n"));
+        }
+        payload.push_str("wrapped-prefix-12345wrapped-suffix-67890\r\n");
+        payload.push_str("live-viewport-tail");
+        backend.feed_bytes(payload.as_bytes())?;
+
+        let recent = backend.recent_text_lines(30)?;
+        assert!(
+            recent.iter().any(|line| line.contains("history-line-20")),
+            "recent_text_lines must include scrollback rows above the 6-row viewport: {recent:?}"
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|line| line.contains("wrapped-prefix-12345wrapped-suffix-67890")),
+            "recent_text_lines must unwrap soft-wrapped lines cleanly: {recent:?}"
+        );
+        assert!(
+            recent.iter().any(|line| line.contains("live-viewport-tail")),
+            "recent_text_lines must include live viewport text: {recent:?}"
+        );
+
+        backend.scroll_viewport(TerminalScroll::Top)?;
+        let while_scrolled = backend.recent_text_lines(20)?;
+        assert!(
+            while_scrolled
+                .iter()
+                .any(|line| line.contains("history-line-00")),
+            "when scrolled up, visible scrolled viewport lines must also be included: {while_scrolled:?}"
+        );
+        assert!(
+            while_scrolled
+                .iter()
+                .any(|line| line.contains("live-viewport-tail")),
+            "when scrolled up, recent active tail must remain searchable: {while_scrolled:?}"
+        );
+
+        backend.feed_bytes(b"\x1b[?1049h\x1b[1;1Halt-screen-unique")?;
+        let alt_lines = backend.recent_text_lines(20)?;
+        assert!(
+            alt_lines
+                .iter()
+                .any(|line| line.contains("alt-screen-unique")),
+            "alternate screen text must be captured: {alt_lines:?}"
+        );
+        assert!(
+            !alt_lines
+                .iter()
+                .any(|line| line.contains("history-line-00")),
+            "alternate screen must not leak primary scrollback: {alt_lines:?}"
+        );
         Ok(())
     }
 }
