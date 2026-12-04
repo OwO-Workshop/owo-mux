@@ -7,6 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::assets::validate_buddy_selection_id;
 use crate::buddies::{BuddyStateController, parse_species_name};
 use crate::controller::CockpitController;
 use crate::domain::{
@@ -50,6 +51,8 @@ pub struct PersistedSession {
     pub buddy_species: Option<BuddySpecies>,
     /// Optional cross-pack Buddy icon override (`"<pack>:<slug>"`) saved for this Session.
     pub buddy_icon: Option<BuddyIconId>,
+    /// Optional custom or local-pack Buddy character override (`"<slug>"` or `"pack:<pack-id>:<char-id>"`) saved for this Session.
+    pub custom_buddy_id: Option<String>,
     /// Optional Buddy status note saved for this Session.
     pub buddy_note: Option<String>,
     /// Whether this Session was the active focused Session when `sessions.json` was written.
@@ -600,6 +603,9 @@ where
         let buddy = controller.buddy_for_session(session.id);
         let buddy_icon = buddies.icon_override(session.id);
         let buddy_species = buddies.species_override(session.id);
+        let custom_buddy_id = buddies
+            .custom_character_override_id(session.id)
+            .map(ToString::to_string);
         let buddy_note = buddies
             .note_override(session.id)
             .map(ToString::to_string)
@@ -629,6 +635,7 @@ where
                 linked_ticket_id: session.linked_ticket_id.clone(),
                 buddy_species,
                 buddy_icon,
+                custom_buddy_id,
                 buddy_note,
                 active: is_active,
                 tmux_pane_id,
@@ -791,6 +798,12 @@ fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
         "buddy_icon".into(),
         optional_string_to_json(buddy_icon_wire.as_deref()),
     );
+    if let Some(custom_id) = session.custom_buddy_id.as_deref() {
+        map.insert(
+            "custom_buddy_id".into(),
+            JsonValue::String(custom_id.to_string()),
+        );
+    }
     map.insert(
         "buddy_note".into(),
         optional_string_to_json(session.buddy_note.as_deref()),
@@ -969,6 +982,8 @@ fn parse_persisted_session(
         parse_optional_string(map, "buddy_species", index)?
             .and_then(|raw| parse_species_name(&raw).ok())
     };
+    let custom_buddy_id = parse_optional_string(map, "custom_buddy_id", index)?
+        .and_then(|raw| validate_buddy_selection_id(&raw).ok());
     let buddy_note = parse_optional_string(map, "buddy_note", index)?;
     let tmux_pane_id = parse_optional_string(map, "tmux_pane_id", index)?;
     let folder_id = parse_optional_string(map, "folder_id", index)?;
@@ -989,6 +1004,7 @@ fn parse_persisted_session(
         linked_ticket_id,
         buddy_species,
         buddy_icon,
+        custom_buddy_id,
         buddy_note,
         active,
         tmux_pane_id,

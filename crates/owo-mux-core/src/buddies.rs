@@ -34,6 +34,10 @@ pub const MAX_PILL_LABEL_CHARS: usize = 16;
 pub const MAX_CUSTOM_NOTE_CHARS: usize = 32;
 /// Maximum character count rendered inline beside a Buddy sprite so cards stay compact inside the 56 px sliver.
 pub const MAX_BUDDY_NOTE_DISPLAY_CHARS: usize = 18;
+/// Consecutive rapid clicks on the `"Choose Character"` header required to unlock hidden local Buddy packs.
+pub const EASTER_EGG_REQUIRED_CLICKS: u8 = 8;
+/// Maximum allowed inter-click gap in milliseconds before the Easter egg click streak resets.
+pub const EASTER_EGG_MAX_CLICK_GAP_MS: u64 = 700;
 /// Number of RGBA channels per pixel in custom sprite buffers.
 const RGBA_BYTES_PER_PIXEL: usize = 4;
 /// FNV-1a 64-bit offset basis for deterministic frame signature hashing.
@@ -288,6 +292,144 @@ impl CustomBuddyCharacter {
     }
 }
 
+/// Outcome returned by `EasterEggClickTracker::register_click` on each rapid click event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EasterEggClickOutcome {
+    /// Click streak advanced without reaching `EASTER_EGG_REQUIRED_CLICKS` yet.
+    Progress {
+        /// Current consecutive rapid click count (`1..EASTER_EGG_REQUIRED_CLICKS`).
+        clicks: u8,
+        /// Target click count needed to unlock (`EASTER_EGG_REQUIRED_CLICKS`).
+        required: u8,
+    },
+    /// Streak reached `EASTER_EGG_REQUIRED_CLICKS` within the rapid-click window and reset.
+    Unlocked,
+}
+
+/// Pure monotonic-clock state machine tracking 8 consecutive rapid clicks to unlock hidden local Buddy packs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EasterEggClickTracker {
+    /// Current count of consecutive clicks within `EASTER_EGG_MAX_CLICK_GAP_MS`.
+    clicks: u8,
+    /// Monotonic millisecond timestamp of the previous click, if any.
+    last_click_ms: Option<u64>,
+}
+
+impl EasterEggClickTracker {
+    /// Creates a fresh tracker with zero recorded clicks.
+    pub const fn new() -> Self {
+        Self {
+            clicks: 0,
+            last_click_ms: None,
+        }
+    }
+
+    /// Returns the current consecutive rapid-click count.
+    pub const fn clicks(&self) -> u8 {
+        self.clicks
+    }
+
+    /// Resets the click counter and timestamp back to zero.
+    pub fn reset(&mut self) {
+        self.clicks = 0;
+        self.last_click_ms = None;
+    }
+
+    /// Records a click at monotonic `now_ms`, advancing the streak when within `EASTER_EGG_MAX_CLICK_GAP_MS` or resetting to `1`.
+    pub fn register_click(&mut self, now_ms: u64) -> EasterEggClickOutcome {
+        let within_window = self.last_click_ms.is_some_and(|prev| {
+            now_ms >= prev && now_ms.saturating_sub(prev) <= EASTER_EGG_MAX_CLICK_GAP_MS
+        });
+        self.clicks = if within_window {
+            self.clicks.saturating_add(1)
+        } else {
+            1
+        };
+        self.last_click_ms = Some(now_ms);
+        if self.clicks >= EASTER_EGG_REQUIRED_CLICKS {
+            self.reset();
+            EasterEggClickOutcome::Unlocked
+        } else {
+            EasterEggClickOutcome::Progress {
+                clicks: self.clicks,
+                required: EASTER_EGG_REQUIRED_CLICKS,
+            }
+        }
+    }
+}
+
+/// Decoded local Buddy sprite pack loaded from `assets/packs/<id>/pack.json` ready for picker tabs, Settings cards, and workspace cycling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBuddyPack {
+    /// Validated lowercase pack slug matching `assets/packs/<id>/`.
+    id: String,
+    /// Human-readable pack tab and Settings heading label.
+    label: String,
+    /// Optional short subtitle shown in Settings or pack tooltips.
+    description: Option<String>,
+    /// Whether this pack remains invisible until unlocked via the 8-fast-click Easter egg.
+    hidden: bool,
+    /// Ordered animated characters belonging to this local pack (always non-empty for loaded packs).
+    characters: Vec<Arc<CustomBuddyCharacter>>,
+}
+
+impl LocalBuddyPack {
+    /// Constructs a decoded local Buddy pack from validated metadata and animated characters.
+    pub fn new(
+        id: String,
+        label: String,
+        description: Option<String>,
+        hidden: bool,
+        characters: Vec<Arc<CustomBuddyCharacter>>,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            description,
+            hidden,
+            characters,
+        }
+    }
+
+    /// Returns the validated lowercase pack slug.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the human-readable display label for this pack.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Returns the optional pack subtitle description.
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    /// Returns `true` when this pack requires the Easter egg unlock before appearing in the UI.
+    pub const fn hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// Returns the ordered animated characters belonging to this pack.
+    pub fn characters(&self) -> &[Arc<CustomBuddyCharacter>] {
+        &self.characters
+    }
+
+    /// Returns the deterministic character assigned to a non-overridden Session at `slot_index`.
+    pub fn character_for_slot(&self, slot_index: usize) -> Option<&Arc<CustomBuddyCharacter>> {
+        if self.characters.is_empty() {
+            return None;
+        }
+        self.characters.get(slot_index % self.characters.len())
+    }
+
+    /// Looks up a character in this pack by its composite `id` (`"pack:<pack-id>:<char-id>"`).
+    pub fn character_by_id(&self, id: &str) -> Option<&Arc<CustomBuddyCharacter>> {
+        self.characters.iter().find(|ch| ch.id() == id)
+    }
+}
+
 /// Optional sprite override stored per Session for MCP or Character Picker customization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddySpriteOverride {
@@ -349,6 +491,8 @@ pub struct BuddyStateController {
     active_pack: IconPackId,
     /// Optional workspace-wide saved custom Buddy character applied to all non-overridden Sessions.
     active_custom_buddy: Option<Arc<CustomBuddyCharacter>>,
+    /// Optional workspace-wide unlocked local Buddy pack cycling across non-overridden Sessions by slot.
+    active_local_pack: Option<Arc<LocalBuddyPack>>,
     /// Active sprite and note overrides keyed by `SessionId` and pruned when Sessions close.
     customizations: BTreeMap<SessionId, BuddyCustomization>,
 }
@@ -364,10 +508,11 @@ impl BuddyStateController {
         self.active_pack
     }
 
-    /// Switches the workspace Icon Pack live, immediately re-skinning all non-overridden Sessions and clearing any workspace custom Buddy.
+    /// Switches the workspace Icon Pack live, immediately re-skinning all non-overridden Sessions and clearing any workspace custom Buddy or local pack.
     pub fn set_active_pack(&mut self, pack: IconPackId) {
         self.active_pack = pack;
         self.active_custom_buddy = None;
+        self.active_local_pack = None;
     }
 
     /// Returns the currently active workspace-wide custom Buddy character, if any.
@@ -384,7 +529,28 @@ impl BuddyStateController {
 
     /// Sets or clears a workspace-wide saved custom Buddy character applied to all non-overridden Sessions.
     pub fn set_active_custom_buddy(&mut self, character: Option<Arc<CustomBuddyCharacter>>) {
+        if character.is_some() {
+            self.active_local_pack = None;
+        }
         self.active_custom_buddy = character;
+    }
+
+    /// Returns the currently active workspace-wide local Buddy sprite pack, if any.
+    pub fn active_local_pack(&self) -> Option<&Arc<LocalBuddyPack>> {
+        self.active_local_pack.as_ref()
+    }
+
+    /// Returns the slug ID of the active workspace-wide local Buddy sprite pack, if any.
+    pub fn active_local_pack_id(&self) -> Option<&str> {
+        self.active_local_pack.as_deref().map(LocalBuddyPack::id)
+    }
+
+    /// Sets or clears a workspace-wide local Buddy sprite pack cycling across all non-overridden Sessions.
+    pub fn set_active_local_pack(&mut self, pack: Option<Arc<LocalBuddyPack>>) {
+        if pack.is_some() {
+            self.active_custom_buddy = None;
+        }
+        self.active_local_pack = pack;
     }
 
     /// Overrides a single Session's Buddy with a multi-state saved custom Buddy character.
@@ -696,6 +862,17 @@ impl BuddyStateController {
                         character.frame_for_session(session.id, pose, now_ms),
                         Some(character.id()),
                     )
+                } else if let Some(character) = self
+                    .active_local_pack
+                    .as_deref()
+                    .and_then(|pack| pack.character_for_slot(slot_index))
+                {
+                    (
+                        default_icon,
+                        default_species,
+                        character.frame_for_session(session.id, pose, now_ms),
+                        Some(character.id()),
+                    )
                 } else {
                     (default_icon, default_species, None, None)
                 }
@@ -743,10 +920,18 @@ impl BuddyStateController {
                     ch.frames_for_pose(pose).len() <= 1
                 }
                 Some(BuddySpriteOverride::Icon(_)) => false,
-                None => self
-                    .active_custom_buddy
-                    .as_deref()
-                    .is_some_and(|ch| ch.frames_for_pose(pose).len() <= 1),
+                None => {
+                    if let Some(ch) = self.active_custom_buddy.as_deref() {
+                        ch.frames_for_pose(pose).len() <= 1
+                    } else if let Some(pack) = self.active_local_pack.as_deref() {
+                        let slot_index =
+                            usize::try_from(session.id.raw().saturating_sub(1)).unwrap_or(0);
+                        pack.character_for_slot(slot_index)
+                            .is_some_and(|ch| ch.frames_for_pose(pose).len() <= 1)
+                    } else {
+                        false
+                    }
+                }
             };
             if is_static_custom {
                 continue;

@@ -253,6 +253,7 @@ fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissio
                             keep_alive_enabled: true,
                             notifications: owo_mux_core::NotificationSettings::default(),
                             status_bar: owo_mux_core::StatusBarSettings::default(),
+                            easter_egg_packs_unlocked: false,
                         };
                         let serialized = serialize_app_settings(&expected);
                         assert!(serialized.ends_with('\n'));
@@ -302,6 +303,7 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
             keep_alive_enabled: true,
             notifications: owo_mux_core::NotificationSettings::default(),
             status_bar: owo_mux_core::StatusBarSettings::default(),
+            easter_egg_packs_unlocked: false,
         }
     );
 
@@ -771,5 +773,30 @@ fn settings_migrates_legacy_icon_pack_slugs_gracefully_to_owo_standard() -> Test
         parse_app_settings(canonical_json)?.icon_pack,
         IconPackId::OwOStandard
     );
+    Ok(())
+}
+
+#[test]
+fn settings_easter_egg_packs_unlocked_defaults_false_and_round_trips() -> TestResult {
+    assert!(!AppSettings::default().easter_egg_packs_unlocked);
+
+    let legacy_without_flag = r#"{"version": 1, "theme_preset": "midnight"}"#;
+    assert!(!parse_app_settings(legacy_without_flag)?.easter_egg_packs_unlocked);
+
+    let null_flag = r#"{"version": 1, "easter_egg_packs_unlocked": null}"#;
+    assert!(!parse_app_settings(null_flag)?.easter_egg_packs_unlocked);
+
+    let unlocked = AppSettings {
+        easter_egg_packs_unlocked: true,
+        ..AppSettings::default()
+    };
+    let serialized = serialize_app_settings(&unlocked);
+    assert!(serialized.contains("\"easter_egg_packs_unlocked\":true"));
+    assert_eq!(parse_app_settings(&serialized)?, unlocked);
+
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "easter_egg_packs_unlocked": "yes"}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
     Ok(())
 }

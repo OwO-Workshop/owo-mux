@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::ambient::AmbientPreset;
-use crate::buddies::{CustomBuddyCharacter, CustomSpriteGrid, MAX_CUSTOM_SPRITE_DIM};
+use crate::buddies::{
+    CustomBuddyCharacter, CustomSpriteGrid, LocalBuddyPack, MAX_CUSTOM_SPRITE_DIM,
+};
 use crate::json::{JsonValue, decode_base64_bounded, encode_base64, parse_json};
 use crate::session_persistence::{write_bytes_file_atomic, write_text_file_atomic};
 use crate::theme::{ThemeColors, ThemePreset, format_hex_rgb_color, parse_hex_rgb_color};
@@ -35,6 +37,24 @@ pub const MAX_SELECTIONS_JSON_BYTES: usize = 8_192;
 pub const MAX_BUDDY_FRAMES_PER_STATE: usize = 8;
 /// Maximum encoded byte size per stored custom Buddy frame file (`128 KiB` covers 128x128 RGBA and compact PNG frames).
 pub const MAX_BUDDY_FRAME_FILE_BYTES: usize = 131_072;
+/// Maximum number of local Buddy sprite packs loaded from `assets/packs/`.
+pub const MAX_LOCAL_BUDDY_PACKS: usize = 16;
+/// Maximum number of characters allowed inside a single local Buddy sprite pack manifest.
+pub const MAX_CHARACTERS_PER_PACK: usize = 32;
+/// Maximum number of animation frames per pose in a local Buddy sprite pack strip.
+pub const MAX_PACK_FRAMES_PER_POSE: usize = 16;
+/// Maximum serialized byte size of a local Buddy pack `pack.json` manifest (`64 KiB`).
+pub const MAX_PACK_MANIFEST_JSON_BYTES: usize = 65_536;
+/// Maximum encoded byte size of a local Buddy pack sprite strip PNG (`2 MiB`).
+pub const MAX_PACK_STRIP_PNG_BYTES: usize = 2_097_152;
+/// Maximum width or height in pixels allowed for a local Buddy pack sprite strip PNG (`128 * 16 = 2048`).
+pub const MAX_PACK_STRIP_DIM: u32 = 2_048;
+/// Stable wire prefix identifying a character belonging to a local Buddy sprite pack (`"pack:<pack-id>:<char-id>"`).
+pub const LOCAL_PACK_BUDDY_PREFIX: &str = "pack:";
+/// Maximum byte length of a validated relative PNG path inside a local Buddy pack manifest.
+const MAX_PACK_RELATIVE_PATH_BYTES: usize = 128;
+/// Maximum nested path segments permitted for a relative PNG path inside a local Buddy pack.
+const MAX_PACK_RELATIVE_PATH_SEGMENTS: usize = 4;
 /// Maximum row or column dimension accepted for compact text `pixel_grid` Buddy frames (`64x64` keeps inline JSON small).
 pub const MAX_PIXEL_GRID_DIM: u32 = 64;
 /// Maximum number of background gradient stops in a declarative custom ambient spec.
@@ -65,10 +85,14 @@ const PALETTES_SUBDIR: &str = "palettes";
 const AMBIENTS_SUBDIR: &str = "ambients";
 /// Subdirectory name storing custom Buddy sprite directories under `assets/`.
 const BUDDIES_SUBDIR: &str = "buddies";
+/// Subdirectory name storing modular local Buddy sprite packs under `assets/`.
+const PACKS_SUBDIR: &str = "packs";
 /// Filename storing persisted active custom palette and workspace Buddy selections under `assets/`.
 const SELECTIONS_FILENAME: &str = "selections.json";
 /// Filename storing custom Buddy metadata and frame descriptors inside `assets/buddies/<id>/`.
 const BUDDY_MANIFEST_FILENAME: &str = "manifest.json";
+/// Filename storing local Buddy sprite pack metadata and character strip descriptors inside `assets/packs/<id>/`.
+const PACK_MANIFEST_FILENAME: &str = "pack.json";
 
 /// Logical category of a modular custom asset stored under `assets/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,6 +103,8 @@ pub enum AssetCategory {
     Ambient,
     /// Multi-state custom Buddy character (`assets/buddies/<id>/manifest.json` + frames).
     Buddy,
+    /// Modular local Buddy sprite pack (`assets/packs/<id>/pack.json` + strip PNGs).
+    BuddyPack,
 }
 
 impl AssetCategory {
@@ -88,6 +114,7 @@ impl AssetCategory {
             Self::Palette => "palette",
             Self::Ambient => "ambient",
             Self::Buddy => "buddy",
+            Self::BuddyPack => "buddy_pack",
         }
     }
 }
@@ -2255,13 +2282,638 @@ fn validate_png_header(bytes: &[u8]) -> Result<(u32, u32), AssetError> {
     Ok((width, height))
 }
 
-/// Persisted active custom palette and workspace-wide custom Buddy selections stored at `assets/selections.json`.
+/// Builds the canonical composite character ID `"pack:<pack-id>:<char-id>"` for a local Buddy pack character (`RULE-027`).
+pub fn local_pack_character_id(pack_id: &str, char_id: &str) -> String {
+    format!("{LOCAL_PACK_BUDDY_PREFIX}{pack_id}:{char_id}")
+}
+
+/// Parses and validates a composite `"pack:<pack-id>:<char-id>"` identifier into `Some((pack_id, char_id))`.
+pub fn parse_local_pack_character_id(raw: &str) -> Option<(&str, &str)> {
+    let rest = raw.strip_prefix(LOCAL_PACK_BUDDY_PREFIX)?;
+    let (pack_id, char_id) = rest.split_once(':')?;
+    if char_id.contains(':') {
+        return None;
+    }
+    validate_asset_id(pack_id).ok()?;
+    validate_asset_id(char_id).ok()?;
+    Some((pack_id, char_id))
+}
+
+/// Validates either a standalone custom Buddy slug or a composite `"pack:<pack-id>:<char-id>"` selection ID (`RULE-027`).
+pub fn validate_buddy_selection_id(raw: &str) -> Result<String, AssetError> {
+    if raw.starts_with(LOCAL_PACK_BUDDY_PREFIX) {
+        if parse_local_pack_character_id(raw).is_some() {
+            Ok(raw.to_string())
+        } else {
+            Err(AssetError::InvalidId {
+                id: raw.to_string(),
+                reason: "pack character id must match `pack:<pack-id>:<char-id>` with valid slugs"
+                    .into(),
+            })
+        }
+    } else {
+        validate_asset_id(raw)
+    }
+}
+
+/// Clears pixels matching `key_rgb` within per-channel `tolerance` to transparent `[0, 0, 0, 0]`.
+pub fn apply_chroma_key_rgba(rgba: &mut [u8], key_rgb: [u8; 3], tolerance: u8) {
+    for pixel in rgba.as_chunks_mut::<RGBA_BYTES_PER_PIXEL>().0 {
+        let dr = pixel[0].abs_diff(key_rgb[0]);
+        let dg = pixel[1].abs_diff(key_rgb[1]);
+        let db = pixel[2].abs_diff(key_rgb[2]);
+        if dr <= tolerance && dg <= tolerance && db <= tolerance {
+            *pixel = [0, 0, 0, 0];
+        }
+    }
+}
+
+/// Slices a decoded 1-to-4-row RGBA sprite strip into `(idle, working, attention, error)` pose frame sequences (`PROG-064`).
+///
+/// Row mapping matches `BuddyPose::index()` and built-in strips:
+/// row 0 = `working` (`Typing`), row 1 = `attention` (`Waving`), row 2 = `idle` (`Snoozing`), row 3 = `error` (`Alarmed`).
+/// Strips with fewer than 4 rows inherit missing poses cleanly from earlier rows.
+#[allow(clippy::type_complexity)]
+pub fn slice_strip_pose_frames(
+    rgba: &[u8],
+    sheet_width: u32,
+    sheet_height: u32,
+    frame_width: u32,
+    frame_height: u32,
+    frames_per_pose: usize,
+) -> Result<
+    (
+        Vec<CustomSpriteGrid>,
+        Vec<CustomSpriteGrid>,
+        Vec<CustomSpriteGrid>,
+        Vec<CustomSpriteGrid>,
+    ),
+    AssetError,
+> {
+    if frame_width == 0
+        || frame_height == 0
+        || frame_width > MAX_CUSTOM_SPRITE_DIM
+        || frame_height > MAX_CUSTOM_SPRITE_DIM
+    {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!(
+                "invalid pack frame dimensions {frame_width}x{frame_height} (must be 1..={MAX_CUSTOM_SPRITE_DIM})"
+            ),
+        });
+    }
+    if frames_per_pose == 0 || frames_per_pose > MAX_PACK_FRAMES_PER_POSE {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!(
+                "frames_per_pose {frames_per_pose} out of bounds (must be 1..={MAX_PACK_FRAMES_PER_POSE})"
+            ),
+        });
+    }
+    if sheet_width == 0
+        || sheet_height == 0
+        || sheet_width > MAX_PACK_STRIP_DIM
+        || sheet_height > MAX_PACK_STRIP_DIM
+    {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!(
+                "pack strip dimensions {sheet_width}x{sheet_height} out of bounds (must be 1..={MAX_PACK_STRIP_DIM})"
+            ),
+        });
+    }
+    let expected_sheet_bytes = usize::try_from(sheet_width)
+        .ok()
+        .and_then(|w| usize::try_from(sheet_height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|pixels| pixels.checked_mul(RGBA_BYTES_PER_PIXEL))
+        .ok_or_else(|| AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: "pack strip byte size overflow".into(),
+        })?;
+    if rgba.len() != expected_sheet_bytes {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!(
+                "pack strip RGBA buffer length {} does not match expected {expected_sheet_bytes}",
+                rgba.len()
+            ),
+        });
+    }
+    let required_width = u32::try_from(frames_per_pose)
+        .ok()
+        .and_then(|count| frame_width.checked_mul(count))
+        .ok_or_else(|| AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: "pack strip width arithmetic overflow".into(),
+        })?;
+    if sheet_width < required_width || sheet_height < frame_height {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!(
+                "pack strip {sheet_width}x{sheet_height} is smaller than required {required_width}x{frame_height}"
+            ),
+        });
+    }
+
+    let slice_row = |row_index: u32| -> Result<Vec<CustomSpriteGrid>, AssetError> {
+        let src_y_base = row_index
+            .checked_mul(frame_height)
+            .ok_or_else(|| AssetError::Validation {
+                category: AssetCategory::BuddyPack,
+                message: "pack strip row offset overflow".into(),
+            })? as usize;
+        let fw = frame_width as usize;
+        let fh = frame_height as usize;
+        let sw = sheet_width as usize;
+        let row_bytes = fw * RGBA_BYTES_PER_PIXEL;
+        let mut frames = Vec::with_capacity(frames_per_pose);
+        for frame_idx in 0..frames_per_pose {
+            let src_x = frame_idx * fw;
+            let mut frame_rgba = Vec::with_capacity(row_bytes * fh);
+            for py in 0..fh {
+                let start = ((src_y_base + py) * sw + src_x) * RGBA_BYTES_PER_PIXEL;
+                let end = start + row_bytes;
+                let slice = rgba.get(start..end).ok_or_else(|| AssetError::Validation {
+                    category: AssetCategory::BuddyPack,
+                    message: "pack strip slice out of bounds".into(),
+                })?;
+                frame_rgba.extend_from_slice(slice);
+            }
+            let grid = CustomSpriteGrid::new(frame_width, frame_height, frame_rgba).map_err(
+                |err| AssetError::Validation {
+                    category: AssetCategory::BuddyPack,
+                    message: err.to_string(),
+                },
+            )?;
+            frames.push(grid);
+        }
+        Ok(frames)
+    };
+
+    let available_rows = sheet_height / frame_height;
+    let working = slice_row(0)?;
+    let attention = if available_rows >= 2 {
+        slice_row(1)?
+    } else {
+        working.clone()
+    };
+    let idle = if available_rows >= 3 {
+        slice_row(2)?
+    } else {
+        working.clone()
+    };
+    let error = if available_rows >= 4 {
+        slice_row(3)?
+    } else {
+        attention.clone()
+    };
+    Ok((idle, working, attention, error))
+}
+
+/// Persisted character entry inside a local Buddy sprite pack (`assets/packs/<pack-id>/pack.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBuddyPackCharacterAsset {
+    /// Validated lowercase character slug unique within its owning pack.
+    pub id: String,
+    /// Human-readable character display label shown in picker grids.
+    pub label: String,
+    /// Validated relative path inside the pack directory referencing the strip PNG.
+    pub strip_png_rel_path: String,
+    /// Frame cell width in pixels (`1..=MAX_CUSTOM_SPRITE_DIM`).
+    pub frame_width: u32,
+    /// Frame cell height in pixels (`1..=MAX_CUSTOM_SPRITE_DIM`).
+    pub frame_height: u32,
+    /// Number of horizontal animation frames per pose row (`1..=MAX_PACK_FRAMES_PER_POSE`).
+    pub frames_per_pose: usize,
+    /// Optional RGB chroma-key transparency color (`[r, g, b]`).
+    pub chroma_key_rgb: Option<[u8; 3]>,
+    /// Per-channel chroma-key match tolerance (`0` = exact match).
+    pub chroma_key_tolerance: u8,
+    /// Validated raw PNG bytes loaded from `strip_png_rel_path`.
+    pub strip_png_bytes: Vec<u8>,
+}
+
+/// Persisted local Buddy sprite pack loaded from `assets/packs/<id>/pack.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBuddyPackAsset {
+    /// Validated lowercase pack slug matching the containing directory name.
+    pub id: String,
+    /// Human-readable pack tab and Settings card heading label.
+    pub label: String,
+    /// Optional short description shown in Settings.
+    pub description: Option<String>,
+    /// When `true`, stays hidden from UI pickers and Settings until unlocked via the 8-fast-click Easter egg.
+    pub hidden: bool,
+    /// Ordered validated character strip assets in this pack (`1..=MAX_CHARACTERS_PER_PACK`).
+    pub characters: Vec<LocalBuddyPackCharacterAsset>,
+}
+
+impl LocalBuddyPackAsset {
+    /// Loads and strictly validates `assets/packs/<expected_id>/pack.json` and all referenced strip PNGs (`RULE-025`).
+    pub fn load_from_dir(pack_dir: &Path, expected_id: &str) -> Result<Self, AssetError> {
+        reject_if_symlink(pack_dir)?;
+        let id = validate_asset_id(expected_id)?;
+        let manifest_path = pack_dir.join(PACK_MANIFEST_FILENAME);
+        let raw_manifest = read_bounded_utf8_file(
+            &manifest_path,
+            AssetCategory::BuddyPack,
+            MAX_PACK_MANIFEST_JSON_BYTES,
+        )?;
+        let parsed = parse_json(&raw_manifest).map_err(|err| AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: err.to_string(),
+        })?;
+        let Some(root) = parsed.as_object() else {
+            return Err(AssetError::Validation {
+                category: AssetCategory::BuddyPack,
+                message: "pack.json root must be a JSON object".into(),
+            });
+        };
+        let version = root
+            .get("version")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| AssetError::Validation {
+                category: AssetCategory::BuddyPack,
+                message: "pack.json missing integer `version`".into(),
+            })?;
+        if version != u64::from(ASSET_SCHEMA_VERSION) {
+            return Err(AssetError::UnsupportedVersion {
+                category: AssetCategory::BuddyPack,
+                version,
+            });
+        }
+        let manifest_id = root
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| AssetError::Validation {
+                category: AssetCategory::BuddyPack,
+                message: "pack.json missing required string `id`".into(),
+            })?;
+        if manifest_id != id {
+            return Err(AssetError::Validation {
+                category: AssetCategory::BuddyPack,
+                message: format!("pack.json id `{manifest_id}` does not match directory `{id}`"),
+            });
+        }
+        let label = resolve_asset_label(
+            AssetCategory::BuddyPack,
+            &id,
+            root.get("label").and_then(JsonValue::as_str),
+        )?;
+        let description = parse_optional_description(root.get("description"))?;
+        let hidden = match root.get("hidden") {
+            None | Some(JsonValue::Null) => false,
+            Some(JsonValue::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(AssetError::Validation {
+                    category: AssetCategory::BuddyPack,
+                    message: "pack.json `hidden` must be a boolean or null".into(),
+                });
+            }
+        };
+        let default_chroma_key_rgb = parse_optional_rgb_array(root.get("chroma_key_rgb"))?;
+        let default_chroma_key_tolerance =
+            parse_optional_u8(root.get("chroma_key_tolerance"), "chroma_key_tolerance")?
+                .unwrap_or(0);
+
+        let raw_characters = root
+            .get("characters")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| AssetError::Validation {
+                category: AssetCategory::BuddyPack,
+                message: "pack.json missing required array `characters`".into(),
+            })?;
+        if raw_characters.is_empty() || raw_characters.len() > MAX_CHARACTERS_PER_PACK {
+            return Err(AssetError::Validation {
+                category: AssetCategory::BuddyPack,
+                message: format!(
+                    "pack.json `characters` must contain 1..={MAX_CHARACTERS_PER_PACK} entries"
+                ),
+            });
+        }
+
+        let mut characters = Vec::with_capacity(raw_characters.len());
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for entry in raw_characters {
+            let Some(obj) = entry.as_object() else {
+                return Err(AssetError::Validation {
+                    category: AssetCategory::BuddyPack,
+                    message: "each pack character entry must be a JSON object".into(),
+                });
+            };
+            let raw_char_id =
+                obj.get("id")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| AssetError::Validation {
+                        category: AssetCategory::BuddyPack,
+                        message: "pack character missing required string `id`".into(),
+                    })?;
+            let char_id = validate_asset_id(raw_char_id)?;
+            if !seen_ids.insert(char_id.clone()) {
+                return Err(AssetError::Validation {
+                    category: AssetCategory::BuddyPack,
+                    message: format!("duplicate character id `{char_id}` in pack `{id}`"),
+                });
+            }
+            let char_label = resolve_asset_label(
+                AssetCategory::BuddyPack,
+                &char_id,
+                obj.get("label").and_then(JsonValue::as_str),
+            )?;
+            let strip_png_rel_path = obj
+                .get("strip_png")
+                .or_else(|| obj.get("sheet"))
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| AssetError::Validation {
+                    category: AssetCategory::BuddyPack,
+                    message: format!("pack character `{char_id}` missing required `strip_png`"),
+                })?;
+            let rel_segments = validate_safe_pack_relative_png_path(strip_png_rel_path)?;
+            let frame_width = parse_pack_frame_dim(obj.get("frame_width"), "frame_width")?;
+            let frame_height = parse_pack_frame_dim(obj.get("frame_height"), "frame_height")?;
+            let frames_per_pose = match obj.get("frames_per_pose") {
+                None | Some(JsonValue::Null) => 1usize,
+                Some(JsonValue::Integer(n))
+                    if *n >= 1 && *n <= MAX_PACK_FRAMES_PER_POSE as i64 =>
+                {
+                    *n as usize
+                }
+                Some(_) => {
+                    return Err(AssetError::Validation {
+                        category: AssetCategory::BuddyPack,
+                        message: format!(
+                            "pack character `{char_id}` `frames_per_pose` must be 1..={MAX_PACK_FRAMES_PER_POSE}"
+                        ),
+                    });
+                }
+            };
+            let chroma_key_rgb = match obj.get("chroma_key_rgb") {
+                None | Some(JsonValue::Null) => default_chroma_key_rgb,
+                Some(val) => parse_optional_rgb_array(Some(val))?,
+            };
+            let chroma_key_tolerance =
+                parse_optional_u8(obj.get("chroma_key_tolerance"), "chroma_key_tolerance")?
+                    .unwrap_or(default_chroma_key_tolerance);
+
+            let mut resolved_path = pack_dir.to_path_buf();
+            for segment in &rel_segments {
+                resolved_path.push(segment);
+                reject_if_symlink(&resolved_path)?;
+            }
+            let strip_png_bytes = read_bounded_bytes_file(
+                &resolved_path,
+                AssetCategory::BuddyPack,
+                MAX_PACK_STRIP_PNG_BYTES,
+            )?;
+            validate_pack_strip_png_header(
+                &strip_png_bytes,
+                frame_width,
+                frame_height,
+                frames_per_pose,
+            )?;
+
+            characters.push(LocalBuddyPackCharacterAsset {
+                id: char_id,
+                label: char_label,
+                strip_png_rel_path: strip_png_rel_path.to_string(),
+                frame_width,
+                frame_height,
+                frames_per_pose,
+                chroma_key_rgb,
+                chroma_key_tolerance,
+                strip_png_bytes,
+            });
+        }
+
+        Ok(Self {
+            id,
+            label,
+            description,
+            hidden,
+            characters,
+        })
+    }
+
+    /// Decodes all character strip PNGs, applies optional chroma-keying, and slices pose frames into a render-ready `LocalBuddyPack`.
+    pub fn to_pack<F>(&self, decode_png: F) -> Result<Arc<LocalBuddyPack>, AssetError>
+    where
+        F: Fn(&[u8]) -> Result<(u32, u32, Vec<u8>), String>,
+    {
+        let mut decoded_chars = Vec::with_capacity(self.characters.len());
+        for ch in &self.characters {
+            let (sheet_w, sheet_h, mut rgba) =
+                decode_png(&ch.strip_png_bytes).map_err(|message| AssetError::Validation {
+                    category: AssetCategory::BuddyPack,
+                    message: format!(
+                        "failed to decode pack `{}` character `{}` PNG: {message}",
+                        self.id, ch.id
+                    ),
+                })?;
+            if let Some(key_rgb) = ch.chroma_key_rgb {
+                apply_chroma_key_rgba(&mut rgba, key_rgb, ch.chroma_key_tolerance);
+            }
+            let (idle, working, attention, error) = slice_strip_pose_frames(
+                &rgba,
+                sheet_w,
+                sheet_h,
+                ch.frame_width,
+                ch.frame_height,
+                ch.frames_per_pose,
+            )?;
+            decoded_chars.push(Arc::new(CustomBuddyCharacter::new(
+                local_pack_character_id(&self.id, &ch.id),
+                ch.label.clone(),
+                idle,
+                working,
+                attention,
+                error,
+            )));
+        }
+        Ok(Arc::new(LocalBuddyPack::new(
+            self.id.clone(),
+            self.label.clone(),
+            self.description.clone(),
+            self.hidden,
+            decoded_chars,
+        )))
+    }
+}
+
+/// Validates a safe relative PNG path inside a local Buddy pack directory, rejecting absolute paths, backslashes, `..`, and hidden segments.
+fn validate_safe_pack_relative_png_path(raw: &str) -> Result<Vec<String>, AssetError> {
+    if raw.is_empty()
+        || raw.len() > MAX_PACK_RELATIVE_PATH_BYTES
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains('\\')
+    {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!("unsafe pack strip_png path `{raw}`"),
+        });
+    }
+    let segments: Vec<&str> = raw.split('/').collect();
+    if segments.is_empty() || segments.len() > MAX_PACK_RELATIVE_PATH_SEGMENTS {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!("unsafe pack strip_png path `{raw}`"),
+        });
+    }
+    let mut validated = Vec::with_capacity(segments.len());
+    for seg in &segments {
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || seg.starts_with('.')
+            || !seg.bytes().all(|b| {
+                matches!(
+                    b,
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.'
+                )
+            })
+        {
+            return Err(AssetError::Validation {
+                category: AssetCategory::BuddyPack,
+                message: format!("unsafe pack strip_png path `{raw}`"),
+            });
+        }
+        validated.push((*seg).to_string());
+    }
+    let last = validated.last().map(String::as_str).unwrap_or("");
+    if !last.to_ascii_lowercase().ends_with(".png") {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!("pack strip_png `{raw}` must have a .png extension"),
+        });
+    }
+    Ok(validated)
+}
+
+/// Parses a required pack frame dimension integer in `1..=MAX_CUSTOM_SPRITE_DIM`.
+fn parse_pack_frame_dim(value: Option<&JsonValue>, field: &str) -> Result<u32, AssetError> {
+    let raw = value
+        .and_then(JsonValue::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!("pack character missing positive integer `{field}`"),
+        })?;
+    if raw == 0 || raw > MAX_CUSTOM_SPRITE_DIM {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!(
+                "pack character `{field}` {raw} out of bounds (must be 1..={MAX_CUSTOM_SPRITE_DIM})"
+            ),
+        });
+    }
+    Ok(raw)
+}
+
+/// Parses an optional `[r, g, b]` JSON integer array (`0..=255`) for pack chroma-key transparency.
+fn parse_optional_rgb_array(value: Option<&JsonValue>) -> Result<Option<[u8; 3]>, AssetError> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Array(items)) if items.len() == 3 => {
+            let mut rgb = [0u8; 3];
+            for (idx, item) in items.iter().enumerate() {
+                let channel = item
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .ok_or_else(|| AssetError::Validation {
+                        category: AssetCategory::BuddyPack,
+                        message: "`chroma_key_rgb` entries must be integers in 0..=255".into(),
+                    })?;
+                rgb[idx] = channel;
+            }
+            Ok(Some(rgb))
+        }
+        Some(_) => Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: "`chroma_key_rgb` must be a 3-element [r, g, b] array or null".into(),
+        }),
+    }
+}
+
+/// Parses an optional `u8` integer field (`0..=255`) inside a local Buddy pack manifest.
+fn parse_optional_u8(value: Option<&JsonValue>, field: &str) -> Result<Option<u8>, AssetError> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Integer(v)) if (0..=255).contains(v) => Ok(Some(*v as u8)),
+        Some(_) => Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!("`{field}` must be an integer in 0..=255 or null"),
+        }),
+    }
+}
+
+/// Validates PNG magic bytes, size ceiling, and `IHDR` dimensions for a local Buddy pack strip PNG (`PROG-064`).
+fn validate_pack_strip_png_header(
+    bytes: &[u8],
+    frame_width: u32,
+    frame_height: u32,
+    frames_per_pose: usize,
+) -> Result<(u32, u32), AssetError> {
+    if bytes.len() > MAX_PACK_STRIP_PNG_BYTES {
+        return Err(AssetError::PayloadTooLarge {
+            category: AssetCategory::BuddyPack,
+            max_bytes: MAX_PACK_STRIP_PNG_BYTES,
+            actual_bytes: bytes.len(),
+        });
+    }
+    if bytes.len() < MIN_PNG_IHDR_BYTES || bytes[..8] != PNG_MAGIC_HEADER {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: "invalid pack strip PNG header".into(),
+        });
+    }
+    let chunk_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if chunk_len != 13 || &bytes[12..16] != b"IHDR" {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: "pack strip PNG missing valid IHDR chunk".into(),
+        });
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0
+        || height == 0
+        || width > MAX_PACK_STRIP_DIM
+        || height > MAX_PACK_STRIP_DIM
+    {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!(
+                "pack strip PNG dimensions {width}x{height} out of bounds (must be 1..={MAX_PACK_STRIP_DIM})"
+            ),
+        });
+    }
+    let min_width = u32::try_from(frames_per_pose)
+        .ok()
+        .and_then(|count| frame_width.checked_mul(count))
+        .ok_or_else(|| AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: "pack strip width arithmetic overflow".into(),
+        })?;
+    if width < min_width || height < frame_height {
+        return Err(AssetError::Validation {
+            category: AssetCategory::BuddyPack,
+            message: format!(
+                "pack strip PNG {width}x{height} smaller than required {min_width}x{frame_height}"
+            ),
+        });
+    }
+    Ok((width, height))
+}
+
+/// Persisted active custom palette, workspace Buddy, and local pack selections stored at `assets/selections.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActiveAssetSelections {
     /// Active saved custom palette ID overriding `AppSettings::theme_preset`, or `None` when a built-in preset is active.
     pub palette_id: Option<String>,
     /// Active saved custom Buddy character ID applied workspace-wide to non-overridden Sessions, or `None`.
     pub workspace_buddy_id: Option<String>,
+    /// Active local Buddy sprite pack ID applied workspace-wide to non-overridden Sessions, or `None`.
+    pub workspace_pack_id: Option<String>,
 }
 
 impl ActiveAssetSelections {
@@ -2282,6 +2934,13 @@ impl ActiveAssetSelections {
         root.insert(
             "workspace_buddy_id".into(),
             match &self.workspace_buddy_id {
+                Some(id) => JsonValue::String(id.clone()),
+                None => JsonValue::Null,
+            },
+        );
+        root.insert(
+            "workspace_pack_id".into(),
+            match &self.workspace_pack_id {
                 Some(id) => JsonValue::String(id.clone()),
                 None => JsonValue::Null,
             },
@@ -2335,7 +2994,7 @@ impl ActiveAssetSelections {
         };
         let workspace_buddy_id = match root.get("workspace_buddy_id") {
             None | Some(JsonValue::Null) => None,
-            Some(JsonValue::String(raw)) => Some(validate_asset_id(raw)?),
+            Some(JsonValue::String(raw)) => Some(validate_buddy_selection_id(raw)?),
             Some(_) => {
                 return Err(AssetError::Validation {
                     category: AssetCategory::Buddy,
@@ -2343,17 +3002,28 @@ impl ActiveAssetSelections {
                 });
             }
         };
+        let workspace_pack_id = match root.get("workspace_pack_id") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(raw)) => Some(validate_asset_id(raw)?),
+            Some(_) => {
+                return Err(AssetError::Validation {
+                    category: AssetCategory::BuddyPack,
+                    message: "selections.json `workspace_pack_id` must be a string or null".into(),
+                });
+            }
+        };
         Ok(Self {
             palette_id,
             workspace_buddy_id,
+            workspace_pack_id,
         })
     }
 }
 
-/// In-memory and atomic on-disk registry for modular local custom palettes, ambients, and Buddy sprites.
+/// In-memory and atomic on-disk registry for modular local custom palettes, ambients, Buddy sprites, and local sprite packs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetRegistry {
-    /// Root directory containing `palettes/`, `ambients/`, `buddies/`, and `selections.json` (None for pure in-memory sim).
+    /// Root directory containing `palettes/`, `ambients/`, `buddies/`, `packs/`, and `selections.json` (None for pure in-memory sim).
     root_dir: Option<PathBuf>,
     /// Deterministic sorted map of custom palettes keyed by validated slug ID.
     palettes: BTreeMap<String, CustomPaletteAsset>,
@@ -2361,6 +3031,8 @@ pub struct AssetRegistry {
     ambients: BTreeMap<String, CustomAmbientSpec>,
     /// Deterministic sorted map of custom multi-state Buddy assets keyed by validated slug ID.
     buddies: BTreeMap<String, CustomBuddyAsset>,
+    /// Deterministic sorted map of local Buddy sprite packs keyed by validated slug ID.
+    packs: BTreeMap<String, LocalBuddyPackAsset>,
 }
 
 impl Default for AssetRegistry {
@@ -2377,21 +3049,33 @@ impl AssetRegistry {
             palettes: BTreeMap::new(),
             ambients: BTreeMap::new(),
             buddies: BTreeMap::new(),
+            packs: BTreeMap::new(),
         }
     }
 
-    /// Loads all valid custom palettes, ambients, and Buddy sprites from `root_dir`, treating missing subdirectories as empty (`PROG-074`).
+    /// Loads all valid custom palettes, ambients, Buddy sprites, and local Buddy packs from `root_dir`, treating missing subdirectories as empty (`PROG-074`).
     pub fn load_from_dir(root_dir: &Path) -> Result<Self, AssetError> {
         let mut registry = Self {
             root_dir: Some(root_dir.to_path_buf()),
             palettes: BTreeMap::new(),
             ambients: BTreeMap::new(),
             buddies: BTreeMap::new(),
+            packs: BTreeMap::new(),
         };
         registry.load_palettes_dir(&root_dir.join(PALETTES_SUBDIR))?;
         registry.load_ambients_dir(&root_dir.join(AMBIENTS_SUBDIR))?;
         registry.load_buddies_dir(&root_dir.join(BUDDIES_SUBDIR))?;
+        registry.load_packs_dir(&root_dir.join(PACKS_SUBDIR))?;
         Ok(registry)
+    }
+
+    /// Reloads local Buddy sprite packs from `<root_dir>/packs/` in place without disturbing palettes, ambients, or standalone buddies.
+    pub fn reload_packs(&mut self) -> Result<(), AssetError> {
+        let Some(root_dir) = self.root_dir.clone() else {
+            return Ok(());
+        };
+        self.packs.clear();
+        self.load_packs_dir(&root_dir.join(PACKS_SUBDIR))
     }
 
     /// Loads `assets/selections.json` from `root_dir`, returning defaults if missing (`PROG-074`).
@@ -2449,6 +3133,29 @@ impl AssetRegistry {
     /// Looks up a custom Buddy character by slug ID.
     pub fn buddy(&self, id: &str) -> Option<&CustomBuddyAsset> {
         self.buddies.get(id)
+    }
+
+    /// Returns all discovered local Buddy sprite packs sorted by slug ID (including hidden packs).
+    pub fn packs(&self) -> &BTreeMap<String, LocalBuddyPackAsset> {
+        &self.packs
+    }
+
+    /// Looks up a local Buddy sprite pack by slug ID.
+    pub fn pack(&self, id: &str) -> Option<&LocalBuddyPackAsset> {
+        self.packs.get(id)
+    }
+
+    /// Returns all local Buddy sprite packs currently visible under `easter_egg_unlocked` sorted by slug ID.
+    pub fn visible_packs(&self, easter_egg_unlocked: bool) -> Vec<&LocalBuddyPackAsset> {
+        self.packs
+            .values()
+            .filter(|pack| !pack.hidden || easter_egg_unlocked)
+            .collect()
+    }
+
+    /// Returns all discovered hidden local Buddy sprite packs (`hidden == true`) sorted by slug ID.
+    pub fn hidden_packs(&self) -> Vec<&LocalBuddyPackAsset> {
+        self.packs.values().filter(|pack| pack.hidden).collect()
     }
 
     /// Validates and atomically persists a custom palette into `assets/palettes/<id>.json`.
@@ -2778,6 +3485,47 @@ impl AssetRegistry {
             }
             if let Ok(buddy) = CustomBuddyAsset::load_from_dir(&path, name) {
                 self.buddies.insert(buddy.id.clone(), buddy);
+            }
+        }
+        Ok(())
+    }
+
+    /// Scans `assets/packs/` and loads valid `<id>/pack.json` directories while skipping corrupt or unsafe entries gracefully.
+    fn load_packs_dir(&mut self, dir: &Path) -> Result<(), AssetError> {
+        if reject_if_symlink(dir).is_err() {
+            return Ok(());
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(iter) => iter,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(AssetError::io(format!("read {}", dir.display()), &err)),
+        };
+        let mut candidate_dirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries {
+            let entry =
+                entry.map_err(|err| AssetError::io(format!("read {}", dir.display()), &err))?;
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if validate_asset_id(name).is_err() {
+                continue;
+            }
+            candidate_dirs.push((name.to_string(), path));
+        }
+        candidate_dirs.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (name, path) in candidate_dirs {
+            if self.packs.len() >= MAX_LOCAL_BUDDY_PACKS {
+                break;
+            }
+            if let Ok(pack) = LocalBuddyPackAsset::load_from_dir(&path, &name) {
+                self.packs.insert(pack.id.clone(), pack);
             }
         }
         Ok(())

@@ -12,11 +12,11 @@ use owo_mux_core::{
     AmbientPreset, AppSettings, BuddyIconId, BuddyPose, BuddyStateController, CockpitRuntime,
     CoreError, CustomAmbientSpec, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TMUX_SESSION_NAME,
     DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode, HostConfigError, HostConnectionStatus,
-    HostId, IconPackId, KeyModifiers, MAX_TERMINAL_FONT_SIZE_PX, MAX_TOAST_AUTO_DISMISS_SECS,
-    MIN_TERMINAL_FONT_SIZE_PX, MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings, PanelSlot,
-    RemoteHostConfig, SessionBackend, StatusBarSettings, StatusBarSettingsUpdate,
-    TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors, ThemePreset, ToastKind,
-    format_hex_rgb_color, frame_index_for_icon_at, parse_hex_rgb_color,
+    HostId, IconPackId, KeyModifiers, LocalBuddyPack, MAX_TERMINAL_FONT_SIZE_PX,
+    MAX_TOAST_AUTO_DISMISS_SECS, MIN_TERMINAL_FONT_SIZE_PX, MIN_TOAST_AUTO_DISMISS_SECS,
+    NotificationSettings, PanelSlot, RemoteHostConfig, SessionBackend, StatusBarSettings,
+    StatusBarSettingsUpdate, TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors, ThemePreset,
+    ToastKind, format_hex_rgb_color, frame_index_for_icon_at, parse_hex_rgb_color,
     resolve_toast_accent_color,
 };
 
@@ -749,6 +749,10 @@ impl SettingsAmbientPreviewCache {
 pub struct SettingsSnapshot {
     /// Active workspace-wide Buddy Icon Pack.
     pub icon_pack: IconPackId,
+    /// Active workspace-wide local Buddy sprite pack slug overriding `icon_pack`, or `None`.
+    pub active_local_pack_id: Option<String>,
+    /// Unlocked/visible local Buddy sprite packs rendered alongside built-in Icon Packs in Settings.
+    pub visible_local_packs: Vec<Arc<LocalBuddyPack>>,
     /// Active cockpit Theme Preset (fallback when `custom_palette_id` is `None`).
     pub theme_preset: ThemePreset,
     /// Active saved custom palette slug overriding `theme_preset`, or `None`.
@@ -1313,7 +1317,8 @@ impl SettingsWindow {
 
         let mut cards = div().flex().flex_col().gap_2();
         for pack in IconPackId::ALL {
-            let is_active = pack == snapshot.icon_pack;
+            let is_active =
+                pack == snapshot.icon_pack && snapshot.active_local_pack_id.is_none();
             let strip = pack_preview_strip(pack);
             let total_icons = pack.icons().len();
 
@@ -1435,6 +1440,143 @@ impl SettingsWindow {
             );
         }
 
+        for local_pack in &snapshot.visible_local_packs {
+            let pack_id = local_pack.id().to_string();
+            let pack_id_for_click = pack_id.clone();
+            let is_active = snapshot.active_local_pack_id.as_deref() == Some(local_pack.id());
+            let characters = local_pack.characters();
+            let total_icons = characters.len();
+            let visible_count = total_icons.min(SETTINGS_PREVIEW_MAX_ICONS);
+            let overflow_count = total_icons.saturating_sub(visible_count);
+
+            let mut sprite_row = div().flex().items_center().gap_1p5();
+            for character in &characters[..visible_count] {
+                let sprite_element = match character
+                    .preview_frame_at(BuddyPose::Typing, now_ms)
+                    .and_then(|grid| self.sprites.custom_image(grid).ok())
+                    .map(ImageSource::Render)
+                {
+                    Some(source) => img(source)
+                        .size(px(SETTINGS_PREVIEW_SPRITE_PX))
+                        .into_any_element(),
+                    None => div()
+                        .size(px(SETTINGS_PREVIEW_SPRITE_PX))
+                        .into_any_element(),
+                };
+                sprite_row = sprite_row.child(sprite_element);
+            }
+            if overflow_count > 0 {
+                sprite_row = sprite_row.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(colors.bg_panel))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .child(format!("+{overflow_count}")),
+                );
+            }
+
+            cards = cards.child(
+                div()
+                    .id(SharedString::from(format!("settings-local-pack-{pack_id}")))
+                    .px_3()
+                    .py_2p5()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if is_active {
+                        rgb(colors.border_accent)
+                    } else {
+                        rgb(colors.border_subtle)
+                    })
+                    .bg(if is_active {
+                        rgb(colors.bg_surface_active)
+                    } else {
+                        rgb(colors.bg_surface)
+                    })
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.set_active_local_pack(&pack_id_for_click, cx);
+                                });
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(colors.text_primary))
+                                            .child(local_pack.label().to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(if is_active {
+                                                rgb(colors.text_secondary)
+                                            } else {
+                                                rgb(colors.text_muted)
+                                            })
+                                            .child(format!("{total_icons} icons")),
+                                    ),
+                            )
+                            .when(is_active, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(colors.bg_window))
+                                        .border_1()
+                                        .border_color(rgb(colors.border_accent))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(colors.text_primary))
+                                        .child("Active"),
+                                )
+                            }),
+                    )
+                    .when_some(local_pack.description(), |el, desc| {
+                        el.child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .text_color(rgb(colors.text_muted))
+                                .child(desc.to_string()),
+                        )
+                    })
+                    .child(sprite_row),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
@@ -1445,7 +1587,22 @@ impl SettingsWindow {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(section_heading("BUDDY ICON PACK", colors))
+                    .child(
+                        div()
+                            .id("settings-icon-pack-heading")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cockpit) = view.cockpit.upgrade() {
+                                        cockpit.update(cx, |shell, cx| {
+                                            shell.handle_easter_egg_header_click(cx);
+                                        });
+                                    }
+                                }),
+                            )
+                            .child(section_heading("BUDDY ICON PACK", colors)),
+                    )
                     .child(
                         div()
                             .id("settings-reset-all-overrides")
@@ -3893,6 +4050,9 @@ impl Render for SettingsWindow {
         }
         for retired in self.ambient_preview_cache.drain_droppable() {
             cx.drop_image(retired, Some(window));
+        }
+        for evicted in self.sprites.drain_droppable_custom_images() {
+            cx.drop_image(evicted, Some(window));
         }
 
         div()

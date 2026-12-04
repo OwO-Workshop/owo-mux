@@ -7,7 +7,7 @@ use gpui::{DevicePixels, size};
 use owo_mux_app::buddy_sprites::{
     BUDDY_SPRITE_LOGICAL_PX, BUDDY_SPRITE_UPSCALE_FACTOR, BuddySpriteAtlas,
     MAX_CACHED_CUSTOM_SPRITES, MAX_UPSCALED_SPRITE_DIM, SpriteError, build_render_image_from_rgba,
-    decode_rgba_png, render_buddy_base_sprite, upscale_nearest_rgba,
+    decode_pack_strip_png, decode_rgba_png, render_buddy_base_sprite, upscale_nearest_rgba,
 };
 use owo_mux_app::standard_pack::{
     OWO_MARKER_CELL_DIM, OWO_MARKER_COUNT, OWO_SNOOZING_LUMA_SCALE, STANDARD_SPRITE_PIXEL_DIM,
@@ -500,6 +500,97 @@ fn sprite_atlas_caches_lazily_warms_once_and_evicts_custom_sprites_lru() -> Test
 
     let first_still_cached = atlas.custom_image(&first_grid)?;
     assert!(Arc::ptr_eq(&first_still_cached, &first_img));
+    Ok(())
+}
+
+#[test]
+fn local_pack_synthetic_png_strip_decodes_chroma_keys_slices_and_renders_in_atlas() -> TestResult {
+    let dir = std::env::temp_dir().join(format!(
+        "owo-mux-local-pack-png-test-{}",
+        std::process::id()
+    ));
+    let pack_dir = dir.join("packs/retro-pack");
+    fs::create_dir_all(pack_dir.join("strips"))?;
+
+    let frame_w: u32 = 8;
+    let frame_h: u32 = 8;
+    let frames_per_pose: u32 = 4;
+    let sheet_w = frame_w * frames_per_pose;
+    let sheet_h = frame_h * 4;
+    let mut rgba = vec![0u8; (sheet_w * sheet_h * 4) as usize];
+    for row in 0..4u32 {
+        for frame in 0..frames_per_pose {
+            let accent = [((row + 1) * 50) as u8, ((frame + 1) * 55) as u8, 200u8, 255u8];
+            for py in 0..frame_h {
+                for px in 0..frame_w {
+                    let x = frame * frame_w + px;
+                    let y = row * frame_h + py;
+                    let idx = ((y * sheet_w + x) * 4) as usize;
+                    if px == 0 || py == 0 {
+                        rgba[idx..idx + 4].copy_from_slice(&[255, 0, 255, 255]);
+                    } else {
+                        rgba[idx..idx + 4].copy_from_slice(&accent);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, sheet_w, sheet_h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&rgba)?;
+    }
+    fs::write(pack_dir.join("strips/demo-pal.png"), &png_bytes)?;
+    fs::write(
+        pack_dir.join("pack.json"),
+        r#"{
+  "version": 1,
+  "id": "retro-pack",
+  "label": "Retro Pack",
+  "hidden": true,
+  "chroma_key_rgb": [255, 0, 255],
+  "characters": [
+    {
+      "id": "demo-pal",
+      "label": "Demo Pal",
+      "strip_png": "strips/demo-pal.png",
+      "frame_width": 8,
+      "frame_height": 8,
+      "frames_per_pose": 4
+    }
+  ]
+}"#,
+    )?;
+
+    let registry = owo_mux_core::AssetRegistry::load_from_dir(&dir)?;
+    assert!(registry.visible_packs(false).is_empty());
+    let unlocked = registry.visible_packs(true);
+    assert_eq!(unlocked.len(), 1);
+
+    let pack = unlocked[0].to_pack(decode_pack_strip_png)?;
+    assert_eq!(pack.characters().len(), 1);
+    let character = &pack.characters()[0];
+    assert_eq!(character.frames_for_pose(BuddyPose::Typing).len(), 4);
+    assert_eq!(character.frames_for_pose(BuddyPose::Waving).len(), 4);
+    assert_eq!(character.frames_for_pose(BuddyPose::Snoozing).len(), 4);
+    assert_eq!(character.frames_for_pose(BuddyPose::Alarmed).len(), 4);
+
+    let frame0 = character
+        .preview_frame_at(BuddyPose::Typing, 0)
+        .ok_or("missing frame 0")?;
+    assert_eq!(&frame0.rgba()[0..4], &[0, 0, 0, 0]);
+    let inner_idx = ((frame_w + 1) * 4) as usize;
+    assert_eq!(&frame0.rgba()[inner_idx..inner_idx + 4], &[50, 55, 200, 255]);
+
+    let mut atlas = BuddySpriteAtlas::new();
+    let render_img = atlas.custom_image(frame0)?;
+    assert_eq!(render_img.size(0), size(DevicePixels(64), DevicePixels(64)));
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 

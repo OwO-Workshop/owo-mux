@@ -1,6 +1,10 @@
+use std::sync::Arc;
+
 use owo_mux_core::{
     ALARMED_FRAME_DURATION_MS, BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyError,
-    BuddyPose, BuddySpecies, BuddyStateController, CockpitController, Host, HostId,
+    BuddyPose, BuddySpecies, BuddyStateController, CockpitController, CustomBuddyCharacter,
+    CustomSpriteGrid, EASTER_EGG_MAX_CLICK_GAP_MS, EASTER_EGG_REQUIRED_CLICKS,
+    EasterEggClickOutcome, EasterEggClickTracker, Host, HostId, IconPackId, LocalBuddyPack,
     MAX_BUDDY_NOTE_DISPLAY_CHARS, MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM,
     MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS, SessionId, SessionStatus,
     TYPING_FRAME_DURATION_MS, Ticket, TicketId, TicketState, WAVING_FRAME_DURATION_MS,
@@ -597,5 +601,119 @@ fn has_any_sprite_overrides_tracks_icon_and_custom_overrides_only() -> TestResul
     buddy_controller.clear_all_sprite_overrides();
     assert!(!buddy_controller.has_any_sprite_overrides());
     assert_eq!(buddy_controller.note_override(s1), Some("just a note"));
+    Ok(())
+}
+
+#[test]
+fn easter_egg_click_tracker_unlocks_on_eight_fast_clicks_and_resets_after_slow_gap() {
+    assert_eq!(EASTER_EGG_REQUIRED_CLICKS, 8);
+    assert_eq!(EASTER_EGG_MAX_CLICK_GAP_MS, 700);
+
+    let mut tracker = EasterEggClickTracker::new();
+    assert_eq!(tracker.clicks(), 0);
+
+    for step in 1..EASTER_EGG_REQUIRED_CLICKS {
+        let now_ms = u64::from(step) * 200;
+        assert_eq!(
+            tracker.register_click(now_ms),
+            EasterEggClickOutcome::Progress {
+                clicks: step,
+                required: EASTER_EGG_REQUIRED_CLICKS,
+            }
+        );
+    }
+    assert_eq!(
+        tracker.register_click(u64::from(EASTER_EGG_REQUIRED_CLICKS) * 200),
+        EasterEggClickOutcome::Unlocked
+    );
+    assert_eq!(tracker.clicks(), 0);
+
+    assert_eq!(
+        tracker.register_click(5_000),
+        EasterEggClickOutcome::Progress {
+            clicks: 1,
+            required: EASTER_EGG_REQUIRED_CLICKS,
+        }
+    );
+    assert_eq!(
+        tracker.register_click(5_000 + EASTER_EGG_MAX_CLICK_GAP_MS),
+        EasterEggClickOutcome::Progress {
+            clicks: 2,
+            required: EASTER_EGG_REQUIRED_CLICKS,
+        }
+    );
+    assert_eq!(
+        tracker.register_click(5_000 + EASTER_EGG_MAX_CLICK_GAP_MS * 2 + 1),
+        EasterEggClickOutcome::Progress {
+            clicks: 1,
+            required: EASTER_EGG_REQUIRED_CLICKS,
+        }
+    );
+}
+
+#[test]
+fn workspace_local_pack_cycles_characters_across_sessions_and_respects_overrides() -> TestResult {
+    let mut controller = build_controller_with_local_and_remote_hosts()?;
+    let local_id = HostId::new("local");
+    let s1 = controller.create_session(&local_id, "one".into(), None)?;
+    let s2 = controller.create_session(&local_id, "two".into(), None)?;
+    controller.set_session_status(s1, SessionStatus::Running)?;
+    controller.set_session_status(s2, SessionStatus::Running)?;
+
+    let frame_a0 = CustomSpriteGrid::new(2, 2, vec![10u8; 16])?;
+    let frame_a1 = CustomSpriteGrid::new(2, 2, vec![20u8; 16])?;
+    let frame_b0 = CustomSpriteGrid::new(2, 2, vec![30u8; 16])?;
+    let frame_b1 = CustomSpriteGrid::new(2, 2, vec![40u8; 16])?;
+
+    let char_a = Arc::new(CustomBuddyCharacter::new(
+        "pack:retro-pack:hero".into(),
+        "Hero".into(),
+        vec![frame_a0.clone()],
+        vec![frame_a0.clone(), frame_a1.clone()],
+        vec![frame_a0.clone()],
+        vec![frame_a0],
+    ));
+    let char_b = Arc::new(CustomBuddyCharacter::new(
+        "pack:retro-pack:mage".into(),
+        "Mage".into(),
+        vec![frame_b0.clone()],
+        vec![frame_b0.clone(), frame_b1.clone()],
+        vec![frame_b0.clone()],
+        vec![frame_b0],
+    ));
+    let pack = Arc::new(LocalBuddyPack::new(
+        "retro-pack".into(),
+        "Retro Pack".into(),
+        Some("Hidden pixel roster".into()),
+        true,
+        vec![char_a.clone(), char_b.clone()],
+    ));
+
+    let mut buddies = BuddyStateController::new();
+    buddies.set_active_local_pack(Some(pack));
+    assert_eq!(buddies.active_local_pack_id(), Some("retro-pack"));
+
+    let views = buddies.project_buddies(&controller, 0);
+    assert_eq!(
+        views[0].custom_buddy_id.as_deref(),
+        Some("pack:retro-pack:hero")
+    );
+    assert_eq!(
+        views[1].custom_buddy_id.as_deref(),
+        Some("pack:retro-pack:mage")
+    );
+    assert!(buddies.next_frame_deadline_ms(&controller, 0).is_some());
+
+    buddies.set_species_override(s2, BuddySpecies::Neko);
+    let views_overridden = buddies.project_buddies(&controller, 0);
+    assert_eq!(
+        views_overridden[0].custom_buddy_id.as_deref(),
+        Some("pack:retro-pack:hero")
+    );
+    assert_eq!(views_overridden[1].custom_buddy_id, None);
+    assert_eq!(views_overridden[1].species, BuddySpecies::Neko);
+
+    buddies.set_active_pack(IconPackId::OwOStandard);
+    assert_eq!(buddies.active_local_pack_id(), None);
     Ok(())
 }

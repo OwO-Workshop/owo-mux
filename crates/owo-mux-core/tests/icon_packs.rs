@@ -428,6 +428,7 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_degrades_legacy_entries_c
             linked_ticket_id: None,
             buddy_species: Some(BuddySpecies::Clack),
             buddy_icon: Some(BuddyIconId::Agent(DetectedAgentKind::OpenCli)),
+            custom_buddy_id: None,
             buddy_note: None,
             active: true,
             tmux_pane_id: None,
