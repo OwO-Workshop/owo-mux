@@ -17,7 +17,8 @@ use crate::panels::buddies_sliver::{
     render_condensed_sidebar_footer_controls, resolve_buddy_sprite_source,
 };
 use crate::panels::{
-    BuddiesSliverState, context_usage_color, simple_tooltip_builder, status_color,
+    BuddiesSliverState, STATUS_BAR_HEIGHT_PX, context_usage_color, simple_tooltip_builder,
+    status_color,
 };
 use crate::sidebar_rename::{InlineSidebarRename, SidebarRenameTarget};
 use crate::theme::{self, session_status_label};
@@ -866,6 +867,8 @@ fn format_condensed_folder_tooltip(name: &str, child_count: usize, collapsed: bo
 const SHORTCUT_STRIP_FONT_PX: f32 = 10.5;
 /// Line height in logical pixels for the single-line Expanded Sidebar shortcut chips (14 px gives crisp vertical centering).
 const SHORTCUT_STRIP_LINE_HEIGHT_PX: f32 = 14.0;
+/// Fixed logical height in pixels of each keycap chip centered inside the `24 px` Left Sidebar shortcut footer.
+const SHORTCUT_STRIP_CHIP_HEIGHT_PX: f32 = 18.0;
 
 /// Action triggered when clicking a single-action button in the bottom-left Sidebar shortcut strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1096,6 +1099,79 @@ fn build_sidebar_row_subtitle(
 /// Formats the clickable Sidebar unread attention badge copy (`"{N} waiting"`).
 fn format_unread_attention_label(unread_count: usize) -> String {
     format!("{unread_count} waiting")
+}
+
+/// Hover tooltip copy shown on the `⌘B` panel-cycle control while the Context Drawer is hidden (`0 px`).
+pub(super) const CMD_B_HIDDEN_DRAWER_TOOLTIP: &str = "Show Context Drawer · Cycle Panels (⌘B)";
+/// Resting fraction of `status_attention` mixed with `border_subtle` at the trough of an organic attention breath (`PROG-051`).
+const ATTENTION_BREATH_REST_MIX: f32 = 0.35;
+/// Subtle warm surface tint fraction blended into a `NeedsAttention` Session card at peak breath (`PROG-051`).
+const ATTENTION_BREATH_BG_TINT_MAX: f32 = 0.06;
+
+/// Resolved border, background, and foreground RGB colors for the breathing `⌘B` control while the Context Drawer is hidden (`RULE-024`, `RULE-027`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CmdBBreathingColors {
+    /// Smoothly breathing outline color between `border_subtle` and `border_accent`.
+    pub(super) border: u32,
+    /// Subtle surface fill breathing between `bg_surface` and `bg_surface_active`.
+    pub(super) bg: u32,
+    /// Label foreground breathing between `text_secondary` and `text_primary`.
+    pub(super) text: u32,
+}
+
+/// Computes smoothly breathing border, surface, and label RGB colors for the `⌘B` button while the Context Drawer is hidden (`RULE-024`).
+pub(super) fn resolve_cmd_b_breathing_colors(
+    now_ms: u64,
+    colors: ThemeColors,
+) -> CmdBBreathingColors {
+    let breath = theme::smooth_breathing_intensity(now_ms, theme::CMD_B_BREATH_PERIOD_MS);
+    CmdBBreathingColors {
+        border: theme::blend_rgb(
+            colors.border_subtle,
+            colors.border_accent,
+            0.25 + 0.75 * breath,
+        ),
+        bg: theme::blend_rgb(colors.bg_surface, colors.bg_surface_active, 0.45 * breath),
+        text: theme::blend_rgb(
+            colors.text_secondary,
+            colors.text_primary,
+            0.35 + 0.65 * breath,
+        ),
+    }
+}
+
+/// Applies organic staggered-interval breathing outline and subtle warm surface tint to a Session needing attention (`RULE-024`, `RULE-027`).
+fn apply_attention_breathing_palette(
+    palette: SessionItemPalette,
+    session_seed: u64,
+    unread_attention: bool,
+    status: SessionStatus,
+    now_ms: u64,
+    colors: ThemeColors,
+) -> SessionItemPalette {
+    let needs_attention_breath = !matches!(status, SessionStatus::Error)
+        && (unread_attention || matches!(status, SessionStatus::NeedsAttention));
+    if !needs_attention_breath {
+        return palette;
+    }
+    let breath = theme::organic_attention_breath_intensity(now_ms, session_seed);
+    let dim_attention = theme::blend_rgb(
+        colors.border_subtle,
+        colors.status_attention,
+        ATTENTION_BREATH_REST_MIX,
+    );
+    SessionItemPalette {
+        border_color: Some(theme::blend_rgb(
+            dim_attention,
+            colors.status_attention,
+            breath,
+        )),
+        bg_color: theme::blend_rgb(
+            palette.bg_color,
+            colors.status_attention,
+            ATTENTION_BREATH_BG_TINT_MAX * breath,
+        ),
+    }
 }
 
 /// Shared border highlight and background RGB colors for Expanded Sidebar rows and Condensed rail tiles (`RULE-027`).
@@ -1432,14 +1508,16 @@ fn render_sidebar_row_subtitle(subtitle: SidebarRowSubtitle, colors: ThemeColors
 
 /// Renders the single-line Expanded Sidebar shortcut footer from `SHORTCUT_STRIP_ITEMS` with compact rounded-rectangle chips and themed hover tooltips (`RULE-027`).
 fn render_shortcut_strip(
+    right_drawer_hidden: bool,
+    now_ms: u64,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
     let mut strip = div()
         .flex_shrink_0()
         .w_full()
+        .h(px(STATUS_BAR_HEIGHT_PX))
         .px_2()
-        .py_1p5()
         .border_t_1()
         .border_color(rgb(colors.border_subtle))
         .flex()
@@ -1450,19 +1528,41 @@ fn render_shortcut_strip(
         .gap_0p5();
 
     for item in SHORTCUT_STRIP_ITEMS {
+        let is_breathing_cmd_b =
+            right_drawer_hidden && item.action == Some(ShortcutStripAction::CyclePanelLayout);
+        let tooltip = if is_breathing_cmd_b {
+            CMD_B_HIDDEN_DRAWER_TOOLTIP
+        } else {
+            item.tooltip
+        };
         let mut chip = div()
             .id(item.id)
             .flex_shrink_0()
             .whitespace_nowrap()
+            .h(px(SHORTCUT_STRIP_CHIP_HEIGHT_PX))
             .px_1()
-            .py_0p5()
             .rounded_sm()
             .border_1()
+            .flex()
+            .items_center()
+            .justify_center()
             .text_size(px(SHORTCUT_STRIP_FONT_PX))
             .line_height(px(SHORTCUT_STRIP_LINE_HEIGHT_PX))
-            .tooltip(simple_tooltip_builder(item.tooltip, colors));
+            .tooltip(simple_tooltip_builder(tooltip, colors));
 
-        chip = if item.highlighted {
+        chip = if is_breathing_cmd_b {
+            let breathing = resolve_cmd_b_breathing_colors(now_ms, colors);
+            chip.bg(rgb(breathing.bg))
+                .border_color(rgb(breathing.border))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(breathing.text))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(colors.border_accent))
+                        .text_color(rgb(colors.text_primary))
+                })
+        } else if item.highlighted {
             chip.bg(rgb(colors.bg_surface_active))
                 .border_color(rgb(colors.border_accent))
                 .font_weight(FontWeight::MEDIUM)
@@ -1523,6 +1623,7 @@ fn render_condensed_sidebar_panel(
     active_picker_session_id: Option<SessionId>,
     active_drag: Option<&SessionDragReorderState>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
+    right_drawer_hidden: bool,
     now_ms: u64,
     colors: ThemeColors,
     window: &mut Window,
@@ -1591,11 +1692,18 @@ fn render_condensed_sidebar_panel(
             active_drop_target,
             Some(SidebarDropTarget::GroupWithSession(target_id)) if *target_id == session_id
         );
-        let palette = resolve_session_item_palette(
-            is_active,
+        let palette = apply_attention_breathing_palette(
+            resolve_session_item_palette(
+                is_active,
+                session.unread_attention,
+                session.status,
+                is_picker_target,
+                colors,
+            ),
+            session_id.raw(),
             session.unread_attention,
             session.status,
-            is_picker_target,
+            now_ms,
             colors,
         );
         let effective_border = if is_group_target {
@@ -1922,7 +2030,13 @@ fn render_condensed_sidebar_panel(
         );
     }
 
-    let footer_controls = render_condensed_sidebar_footer_controls(controller, colors, cx);
+    let footer_controls = render_condensed_sidebar_footer_controls(
+        controller,
+        right_drawer_hidden,
+        now_ms,
+        colors,
+        cx,
+    );
     let accent_foreground = theme::contrasting_foreground_for_bg(colors.accent_primary);
 
     let condensed_body = div()
@@ -2034,6 +2148,7 @@ pub(crate) fn render_sidebar_panel(
     active_picker_session_id: Option<SessionId>,
     active_drag: Option<&SessionDragReorderState>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
+    right_drawer_hidden: bool,
     now_ms: u64,
     colors: ThemeColors,
     window: &mut Window,
@@ -2065,6 +2180,7 @@ pub(crate) fn render_sidebar_panel(
             active_picker_session_id,
             active_drag,
             item_spans,
+            right_drawer_hidden,
             now_ms,
             colors,
             window,
@@ -2135,11 +2251,18 @@ pub(crate) fn render_sidebar_panel(
             Some(SidebarDropTarget::GroupWithSession(target_id)) if *target_id == session_id
         );
 
-        let palette = resolve_session_item_palette(
-            is_active,
+        let palette = apply_attention_breathing_palette(
+            resolve_session_item_palette(
+                is_active,
+                session.unread_attention,
+                session.status,
+                false,
+                colors,
+            ),
+            session_id.raw(),
             session.unread_attention,
             session.status,
-            false,
+            now_ms,
             colors,
         );
         let row_border_color = if is_group_target {
@@ -2833,7 +2956,12 @@ pub(crate) fn render_sidebar_panel(
                 ),
         )
         .child(session_list)
-        .child(render_shortcut_strip(colors, cx));
+        .child(render_shortcut_strip(
+            right_drawer_hidden,
+            now_ms,
+            colors,
+            cx,
+        ));
 
     div()
         .flex_shrink_0()
@@ -4273,5 +4401,84 @@ mod tests {
         assert!(delete_window.contains("shell.ungroup_folder"));
         assert!(delete_window.contains(".child(\"×\")"));
         Ok(())
+    }
+
+    #[test]
+    fn cmd_b_and_attention_breathing_helpers_modulate_outlines_and_preserve_non_attention_states() {
+        let colors = ThemeColors::from_preset(ThemePreset::Midnight);
+        let trough = super::resolve_cmd_b_breathing_colors(0, colors);
+        let peak =
+            super::resolve_cmd_b_breathing_colors(theme::CMD_B_BREATH_PERIOD_MS / 2, colors);
+        assert_eq!(peak.border, colors.border_accent);
+        assert_eq!(peak.text, colors.text_primary);
+        assert_ne!(trough.border, peak.border);
+        assert_ne!(trough.bg, peak.bg);
+        assert_eq!(
+            super::CMD_B_HIDDEN_DRAWER_TOOLTIP,
+            "Show Context Drawer · Cycle Panels (⌘B)"
+        );
+
+        let error_palette =
+            resolve_session_item_palette(false, true, SessionStatus::Error, false, colors);
+        assert_eq!(
+            super::apply_attention_breathing_palette(
+                error_palette,
+                7,
+                true,
+                SessionStatus::Error,
+                1_200,
+                colors,
+            ),
+            error_palette
+        );
+        let running_palette =
+            resolve_session_item_palette(true, false, SessionStatus::Running, false, colors);
+        assert_eq!(
+            super::apply_attention_breathing_palette(
+                running_palette,
+                7,
+                false,
+                SessionStatus::Running,
+                1_200,
+                colors,
+            ),
+            running_palette
+        );
+
+        let attention_base = resolve_session_item_palette(
+            false,
+            false,
+            SessionStatus::NeedsAttention,
+            false,
+            colors,
+        );
+        let mut saw_rest = false;
+        let mut saw_bright = false;
+        let dim_attention = theme::blend_rgb(colors.border_subtle, colors.status_attention, 0.35);
+        for t in (0..12_000u64).step_by(50) {
+            let modulated = super::apply_attention_breathing_palette(
+                attention_base,
+                2,
+                false,
+                SessionStatus::NeedsAttention,
+                t,
+                colors,
+            );
+            if modulated.border_color == Some(dim_attention) {
+                saw_rest = true;
+                assert_eq!(modulated.bg_color, attention_base.bg_color);
+            }
+            if modulated.border_color == Some(colors.status_attention) {
+                saw_bright = true;
+            }
+        }
+        assert!(
+            saw_rest,
+            "expected resting dim-amber outline during organic pause"
+        );
+        assert!(
+            saw_bright,
+            "expected peak full-attention outline during organic breath"
+        );
     }
 }

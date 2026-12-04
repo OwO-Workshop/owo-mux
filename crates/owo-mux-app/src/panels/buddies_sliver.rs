@@ -12,6 +12,7 @@ use owo_mux_core::{
 
 use crate::buddy_sprites::{BUDDY_SPRITE_LOGICAL_PX, BuddySpriteAtlas};
 use crate::cockpit_shell::CockpitShell;
+use crate::panels::sidebar::{CMD_B_HIDDEN_DRAWER_TOOLTIP, resolve_cmd_b_breathing_colors};
 use crate::panels::simple_tooltip_builder;
 use crate::theme;
 
@@ -1473,6 +1474,8 @@ fn condensed_unread_attention_text_color(colors: ThemeColors) -> u32 {
 /// optional unread attention jump badge and stacked `System (⌘S)`, `Cycle Panels (⌘B)`, `Kanban Board (⌘M)`, and `Reload All (⌘R)` icon buttons.
 pub(super) fn render_condensed_sidebar_footer_controls(
     controller: &CockpitController,
+    right_drawer_hidden: bool,
+    now_ms: u64,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
@@ -1521,6 +1524,24 @@ pub(super) fn render_condensed_sidebar_footer_controls(
 
     for control in SIDEBAR_FOOTER_CONTROLS {
         let action = control.action;
+        let is_breathing_cmd_b =
+            right_drawer_hidden && action == SidebarFooterAction::CyclePanelLayout;
+        let (bg_color, border_color, text_color, tooltip) = if is_breathing_cmd_b {
+            let breathing = resolve_cmd_b_breathing_colors(now_ms, colors);
+            (
+                breathing.bg,
+                breathing.border,
+                breathing.text,
+                CMD_B_HIDDEN_DRAWER_TOOLTIP,
+            )
+        } else {
+            (
+                colors.bg_surface,
+                colors.border_subtle,
+                colors.text_primary,
+                control.tooltip,
+            )
+        };
         stack = stack.child(
             div()
                 .id(control.condensed_id)
@@ -1531,15 +1552,15 @@ pub(super) fn render_condensed_sidebar_footer_controls(
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(colors.bg_surface))
+                .bg(rgb(bg_color))
                 .border_1()
-                .border_color(rgb(colors.border_subtle))
+                .border_color(rgb(border_color))
                 .hover(|style| {
                     style
                         .bg(rgb(colors.bg_surface_hover))
                         .border_color(rgb(colors.border_accent))
                 })
-                .tooltip(simple_tooltip_builder(control.tooltip, colors))
+                .tooltip(simple_tooltip_builder(tooltip, colors))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |shell, _, window, cx| {
@@ -1551,7 +1572,7 @@ pub(super) fn render_condensed_sidebar_footer_controls(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_primary))
+                        .text_color(rgb(text_color))
                         .child(control.condensed_glyph),
                 ),
         );

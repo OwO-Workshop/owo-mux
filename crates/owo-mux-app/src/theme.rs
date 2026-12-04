@@ -8,8 +8,10 @@ pub const SIDEBAR_CONDENSED_WIDTH_PX: f32 = 60.0;
 pub const SIDEBAR_CONDENSED_TILE_SIZE_PX: f32 = 44.0;
 /// Interactive right-edge rail width in logical pixels along the Left Sessions Sidebar for clicking to toggle `Expanded` ↔ `Condensed` (5 px provides a comfortable hit target without cramping Condensed tiles).
 pub const SIDEBAR_EDGE_RAIL_WIDTH_PX: f32 = 5.0;
-/// Fixed logical width in pixels of the slim right-edge sliver rendered when the Right Drawer is collapsed (32 px fits compact vertical Tickets and Artifacts buttons with counts while maximizing terminal width).
-pub const RIGHT_DRAWER_SLIVER_WIDTH_PX: f32 = 32.0;
+/// Frame interval in milliseconds for sidebar breathing animations (`20 fps` — smooth 2 s cycles with low CPU cost).
+pub(crate) const BREATHING_FRAME_INTERVAL_MS: u64 = 50;
+/// Full cosine inhale/exhale period in milliseconds for the bottom-left `⌘B` breathing outline when the Context Drawer is hidden.
+pub(crate) const CMD_B_BREATH_PERIOD_MS: u64 = 2_400;
 /// Maximum logical width in pixels of floating GPUI hover tooltips (240 px wraps descriptive copy into compact 1–2 line bubbles).
 pub const TOOLTIP_MAX_WIDTH_PX: f32 = 240.0;
 /// Font size in logical pixels for plain unbordered Sidebar Session status and inline telemetry text (10 px stays crisp at 2× Retina beneath 14 px titles).
@@ -452,6 +454,78 @@ pub const fn rgb_from_u32(packed: u32) -> TerminalRgb {
     }
 }
 
+/// Fixed slot window in milliseconds for O(1) staggered organic `NeedsAttention` breath scheduling (`5.4 s`).
+const ATTENTION_BREATH_SLOT_MS: u64 = 5_400;
+/// Minimum active inhale/exhale breath duration in milliseconds (`1.6 s`).
+const ATTENTION_BREATH_MIN_DURATION_MS: u64 = 1_600;
+/// Inclusive duration spread above `ATTENTION_BREATH_MIN_DURATION_MS` (`1_600..=2_600 ms`).
+const ATTENTION_BREATH_DURATION_SPAN_MS: u64 = 1_001;
+/// Initial per-session phase offset spread in milliseconds (`0..3_000 ms`) preventing multi-agent lockstep.
+const ATTENTION_BREATH_INITIAL_OFFSET_SPAN_MS: u64 = 3_000;
+/// SplitMix64 golden-ratio Weyl increment constant.
+const SPLITMIX64_GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+/// SplitMix64 first avalanche mixing multiplier.
+const SPLITMIX64_MIX_A: u64 = 0xBF58_476D_1CE4_E5B9;
+/// SplitMix64 second avalanche mixing multiplier.
+const SPLITMIX64_MIX_B: u64 = 0x94D0_49BB_1331_11EB;
+
+/// Pure SplitMix64 avalanche hash for deterministic per-session organic breath timing (`RULE-024`).
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(SPLITMIX64_GOLDEN_GAMMA);
+    x = (x ^ (x >> 30)).wrapping_mul(SPLITMIX64_MIX_A);
+    x = (x ^ (x >> 27)).wrapping_mul(SPLITMIX64_MIX_B);
+    x ^ (x >> 31)
+}
+
+/// Linearly interpolates two 24-bit `0xRRGGBB` colors with `t` clamped to `0.0..=1.0` (non-finite `t` yields `from`) (`RULE-024`, `RULE-027`).
+pub(crate) fn blend_rgb(from: u32, to: u32, t: f32) -> u32 {
+    let clamped = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let a = rgb_from_u32(from);
+    let b = rgb_from_u32(to);
+    let lerp = |start: u8, end: u8| -> u32 {
+        let s = f32::from(start);
+        let e = f32::from(end);
+        (s + (e - s) * clamped).round().clamp(0.0, 255.0) as u32
+    };
+    (lerp(a.r, b.r) << 16) | (lerp(a.g, b.g) << 8) | lerp(a.b, b.b)
+}
+
+/// Computes a smooth cosine breathing intensity (`0.0 -> 1.0 -> 0.0`) over `period_ms`, returning `0.0` when `period_ms == 0` (`RULE-024`).
+pub(crate) fn smooth_breathing_intensity(now_ms: u64, period_ms: u64) -> f32 {
+    if period_ms == 0 {
+        return 0.0;
+    }
+    let phase = ((now_ms % period_ms) as f64) / (period_ms as f64);
+    let intensity = 0.5 * (1.0 - (std::f64::consts::TAU * phase).cos());
+    (intensity as f32).clamp(0.0, 1.0)
+}
+
+/// Computes an O(1) deterministic organic breathing intensity (`0.0..=1.0`) for a `NeedsAttention` Session.
+///
+/// Each `session_seed` receives a distinct initial phase offset plus per-slot varied breath duration (`1.6–2.6 s`)
+/// and placement inside a `5.4 s` window, producing natural rest pauses between smooth inhale/exhale pulses without lockstep (`RULE-024`).
+pub(crate) fn organic_attention_breath_intensity(now_ms: u64, session_seed: u64) -> f32 {
+    let initial_offset_ms =
+        splitmix64(session_seed ^ SPLITMIX64_GOLDEN_GAMMA) % ATTENTION_BREATH_INITIAL_OFFSET_SPAN_MS;
+    let shifted = now_ms.wrapping_add(initial_offset_ms);
+    let slot_idx = shifted / ATTENTION_BREATH_SLOT_MS;
+    let slot_pos = shifted % ATTENTION_BREATH_SLOT_MS;
+    let hash = splitmix64(session_seed ^ slot_idx.wrapping_mul(SPLITMIX64_GOLDEN_GAMMA));
+    let breath_duration_ms =
+        ATTENTION_BREATH_MIN_DURATION_MS + (hash % ATTENTION_BREATH_DURATION_SPAN_MS);
+    let max_start_ms = ATTENTION_BREATH_SLOT_MS - breath_duration_ms;
+    let breath_start_ms = (hash >> 16) % (max_start_ms + 1);
+    if slot_pos >= breath_start_ms && slot_pos < breath_start_ms + breath_duration_ms {
+        smooth_breathing_intensity(slot_pos - breath_start_ms, breath_duration_ms)
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,7 +590,6 @@ mod tests {
         assert_eq!(SIDEBAR_CONDENSED_WIDTH_PX, 60.0);
         assert_eq!(SIDEBAR_CONDENSED_TILE_SIZE_PX, 44.0);
         assert_eq!(SIDEBAR_EDGE_RAIL_WIDTH_PX, 5.0);
-        assert_eq!(RIGHT_DRAWER_SLIVER_WIDTH_PX, 32.0);
         assert_eq!(sidebar_width_px(SidebarMode::Expanded), 264.0);
         assert_eq!(sidebar_width_px(SidebarMode::Condensed), 60.0);
         assert_eq!(sanitize_sidebar_width_px(SIDEBAR_WIDTH_PX), 264.0);
@@ -1055,5 +1128,89 @@ mod tests {
     fn ambient_sliver_height_matches_standardized_panel_header_height() {
         assert_eq!(AMBIENT_SLIVER_HEIGHT_PX, PANEL_HEADER_HEIGHT_PX);
         assert_eq!(AMBIENT_SLIVER_HEIGHT_PX, 56.0);
+    }
+
+    #[test]
+    fn blend_rgb_clamps_bounds_handles_non_finite_and_interpolates_channels() {
+        assert_eq!(blend_rgb(0x000000, 0xFFFFFF, 0.0), 0x000000);
+        assert_eq!(blend_rgb(0x000000, 0xFFFFFF, 1.0), 0xFFFFFF);
+        assert_eq!(blend_rgb(0x102030, 0x506070, 0.5), 0x304050);
+        assert_eq!(blend_rgb(0xFF00AA, 0x00FF55, -2.5), 0xFF00AA);
+        assert_eq!(blend_rgb(0xFF00AA, 0x00FF55, 4.2), 0x00FF55);
+        assert_eq!(blend_rgb(0x123456, 0xABCDEF, f32::NAN), 0x123456);
+        assert_eq!(blend_rgb(0x123456, 0xABCDEF, f32::INFINITY), 0x123456);
+        assert_eq!(blend_rgb(0x123456, 0xABCDEF, f32::NEG_INFINITY), 0x123456);
+    }
+
+    #[test]
+    fn smooth_breathing_intensity_follows_cosine_envelope_and_handles_zero_period() {
+        assert_eq!(BREATHING_FRAME_INTERVAL_MS, 50);
+        assert_eq!(CMD_B_BREATH_PERIOD_MS, 2_400);
+        assert_eq!(smooth_breathing_intensity(1_200, 0), 0.0);
+        assert!(smooth_breathing_intensity(0, CMD_B_BREATH_PERIOD_MS).abs() < 1e-6);
+        assert!((smooth_breathing_intensity(1_200, CMD_B_BREATH_PERIOD_MS) - 1.0).abs() < 1e-6);
+        assert!((smooth_breathing_intensity(600, CMD_B_BREATH_PERIOD_MS) - 0.5).abs() < 1e-5);
+        assert!((smooth_breathing_intensity(1_800, CMD_B_BREATH_PERIOD_MS) - 0.5).abs() < 1e-5);
+        assert!(smooth_breathing_intensity(2_400, CMD_B_BREATH_PERIOD_MS).abs() < 1e-6);
+        for sample in (0..=4_800).step_by(50) {
+            let value = smooth_breathing_intensity(sample, CMD_B_BREATH_PERIOD_MS);
+            assert!(
+                (0.0..=1.0).contains(&value) && value.is_finite(),
+                "intensity out of bounds at {sample}ms: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn organic_attention_breath_intensity_varies_per_session_has_rest_gaps_and_handles_huge_uptime() {
+        let samples_ms: Vec<u64> = (0..20_000).step_by(50).collect();
+        let mut traces = Vec::new();
+        for seed in [1u64, 2, 3, 42] {
+            let trace: Vec<f32> = samples_ms
+                .iter()
+                .map(|&t| organic_attention_breath_intensity(t, seed))
+                .collect();
+            assert!(
+                trace.iter().all(|v| (0.0..=1.0).contains(v) && v.is_finite()),
+                "all intensities must stay in 0.0..=1.0 for seed {seed}"
+            );
+            let peak = trace.iter().copied().fold(0.0f32, f32::max);
+            let rest_count = trace.iter().filter(|&&v| v == 0.0).count();
+            let active_count = trace.iter().filter(|&&v| v > 0.5).count();
+            assert!(
+                peak > 0.9,
+                "expected smooth bright breath peak (>0.9) for seed {seed}, got {peak}"
+            );
+            assert!(
+                rest_count > 50,
+                "expected organic rest pauses between breaths for seed {seed}, got {rest_count}"
+            );
+            assert!(
+                active_count > 10,
+                "expected multiple active breath frames for seed {seed}, got {active_count}"
+            );
+            traces.push(trace);
+        }
+
+        for i in 0..traces.len() {
+            for j in (i + 1)..traces.len() {
+                let differs = traces[i]
+                    .iter()
+                    .zip(&traces[j])
+                    .any(|(a, b)| (a - b).abs() > 0.25);
+                assert!(
+                    differs,
+                    "distinct sessions ({i}, {j}) must not breathe in lockstep"
+                );
+            }
+        }
+
+        for huge_ms in [360_000_000u64, u64::MAX - 5_000, u64::MAX] {
+            let value = organic_attention_breath_intensity(huge_ms, 7);
+            assert!(
+                (0.0..=1.0).contains(&value) && value.is_finite(),
+                "huge uptime {huge_ms} must stay bounded and finite, got {value}"
+            );
+        }
     }
 }

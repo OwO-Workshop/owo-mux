@@ -27,7 +27,8 @@ use crate::cockpit_shell::CockpitShell;
 use crate::gh_tickets::GhTicketSource;
 use crate::panels::buddies_sliver::resolve_buddy_sprite_source;
 use crate::panels::{
-    BuddiesSliverState, context_usage_color, simple_tooltip_builder, status_color,
+    BuddiesSliverState, STATUS_BAR_HEIGHT_PX, context_usage_color, simple_tooltip_builder,
+    status_color,
 };
 use crate::theme;
 
@@ -1833,8 +1834,8 @@ fn render_tickets_status_bar(
         .w_full()
         .min_w_0()
         .flex_shrink_0()
+        .h(px(STATUS_BAR_HEIGHT_PX))
         .px_2p5()
-        .py_1p5()
         .border_t_1()
         .border_color(rgb(colors.border_subtle))
         .bg(rgb(colors.bg_panel))

@@ -1026,7 +1026,7 @@ pub fn evaluate_baseline_shot_checks(
 pub enum ShotDeltaKind {
     /// Condensed 60 px Sidebar rail (`02`).
     CondensedSidebar,
-    /// Collapsed 32 px Right Drawer sliver (`03`).
+    /// Completely hidden `0 px` Right Context Drawer + breathing `⌘B` outline (`03`).
     RightDrawerSliver,
     /// Right Drawer switched from Tickets to Artifacts (`04`).
     ArtifactsTab,

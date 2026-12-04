@@ -1,18 +1,16 @@
 use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
-use owo_mux_core::{
-    StatusBarSegment, StatusBarSegmentKind, StatusBarTone, StatusBarView, ThemeColors,
-};
+use owo_mux_core::{StatusBarSegment, StatusBarTone, StatusBarView, ThemeColors};
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
 
-/// Fixed height in logical pixels of the condensed Bottom Status Bar (22 px fits single-line telemetry cleanly beneath the terminal column).
-pub const STATUS_BAR_HEIGHT_PX: f32 = 22.0;
+/// Fixed height in logical pixels of the condensed Bottom Status Bar (24 px aligns flush with the Left Sidebar shortcut strip and Right Tickets footer).
+pub const STATUS_BAR_HEIGHT_PX: f32 = 24.0;
 /// Font size in logical pixels for condensed Bottom Status Bar segment labels and values.
 const STATUS_BAR_FONT_SIZE_PX: f32 = 10.5;
-/// Line height in logical pixels paired with `STATUS_BAR_FONT_SIZE_PX` inside the 22 px bar.
+/// Line height in logical pixels paired with `STATUS_BAR_FONT_SIZE_PX` inside the 24 px bar.
 const STATUS_BAR_LINE_HEIGHT_PX: f32 = 13.0;
-/// Compact height in logical pixels of the right-hand clickable System Monitor stats control inside the 22 px bar.
+/// Compact height in logical pixels of the right-hand clickable System Monitor stats control inside the 24 px bar.
 const STATUS_BAR_PILL_HEIGHT_PX: f32 = 16.0;
 
 /// Maps a semantic `StatusBarTone` to its active `ThemeColors` 24-bit RGB hex value.
@@ -26,25 +24,14 @@ pub(crate) const fn status_bar_tone_color(tone: StatusBarTone, colors: ThemeColo
     }
 }
 
-/// Renders one telemetry or plan-quota segment (`prefix`, tone-colored `value`, and optional dim `suffix`).
-///
-/// Renders `StatusBarSegmentKind::Pace` as a crisp rounded badge using `tokens.json` state colors.
+/// Renders one telemetry or plan-quota segment inline (`prefix`, tone-colored `value`, and optional dim `suffix`).
 fn render_status_bar_segment(segment: &StatusBarSegment, colors: ThemeColors) -> impl IntoElement {
     let value_color = status_bar_tone_color(segment.tone, colors);
-    let is_pace_badge = segment.kind == StatusBarSegmentKind::Pace;
     div()
         .flex_shrink_0()
         .flex()
         .items_center()
         .gap_0p5()
-        .when(is_pace_badge, |el| {
-            el.h(px(STATUS_BAR_PILL_HEIGHT_PX))
-                .px_1p5()
-                .rounded_sm()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-        })
         .when(!segment.prefix.is_empty(), |el| {
             el.child(
                 div()
@@ -67,7 +54,7 @@ fn render_status_bar_segment(segment: &StatusBarSegment, colors: ThemeColors) ->
         })
 }
 
-/// Renders the condensed 22 px Bottom Status Bar strictly beneath the center Terminal column.
+/// Renders the condensed 24 px Bottom Status Bar strictly beneath the center Terminal column.
 ///
 /// Clicking any of the right-hand CPU / RAM / Disk stats toggles the `⌘S` System Monitor overlay.
 pub(crate) fn render_status_bar(
@@ -214,6 +201,7 @@ mod tests {
 
     #[test]
     fn status_bar_height_and_tone_colors_match_contract() {
+        assert_eq!(STATUS_BAR_HEIGHT_PX, 24.0);
         assert!((22.0..=24.0).contains(&STATUS_BAR_HEIGHT_PX));
         let colors = ThemeColors::from_preset(ThemePreset::Midnight);
         assert_eq!(
