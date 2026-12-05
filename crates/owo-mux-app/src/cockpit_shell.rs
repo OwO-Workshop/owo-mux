@@ -19574,6 +19574,7 @@ impl Render for CockpitShell {
             self.close_confirm_modal = None;
             modal_finished_closing = true;
         }
+        self.sync_center_stage_to_active_session();
         self.sync_modal_webview_occlusion();
         if modal_finished_closing {
             self.reschedule_deadline_timer(cx);
@@ -19701,7 +19702,6 @@ impl Render for CockpitShell {
             .min_h_0();
         let terminal_panel =
             AnyView::from(self.terminal_view.clone()).cached(terminal_cached_style);
-        self.sync_center_stage_to_active_session();
         let center_stage_panel: AnyElement = if self.center_webview.is_terminal() {
             terminal_panel.into_any_element()
         } else {
