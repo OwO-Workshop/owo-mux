@@ -134,7 +134,8 @@ pub struct KeepAliveSummary {
 
 /// Port seam wrapping OS idle-sleep assertions and local power/display probes.
 pub trait PowerAssertion {
-    /// Acquires an unprivileged idle-sleep assertion (`kIOPMAssertPreventUserIdleSystemSleep` on macOS).
+    /// Acquires an unprivileged idle-sleep assertion (`kIOPMAssertPreventUserIdleSystemSleep` on macOS,
+    /// paired with `PreventSystemSleep` so a closed lid on AC stays awake).
     fn acquire_idle_sleep_assertion(
         &mut self,
         reason: &str,

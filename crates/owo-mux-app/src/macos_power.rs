@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use owo_mux_core::{CoreError, PowerAssertion, PowerAssertionHandle, PowerEnvironment};
 
@@ -36,6 +36,11 @@ const MAX_IOPM_ASSERTION_NAME_BYTES: usize = 127;
 /// `kIOPMAssertPreventUserIdleSystemSleep` constant value from `IOKit/pwr_mgt/IOPMLib.h`.
 #[cfg(target_os = "macos")]
 const IOPM_ASSERT_PREVENT_USER_IDLE_SYSTEM_SLEEP: &str = "PreventUserIdleSystemSleep";
+
+/// `kIOPMAssertionTypePreventSystemSleep` (what `caffeinate -s` takes): macOS honors it on AC only,
+/// where it also holds a closed lid; battery lid-close is handled by `lid_sleep` (`#351`).
+#[cfg(target_os = "macos")]
+const IOPM_ASSERT_PREVENT_SYSTEM_SLEEP: &str = "PreventSystemSleep";
 
 /// `kIOPMACPowerKey` constant value from `IOKit/ps/IOPowerSources.h`.
 #[cfg(target_os = "macos")]
@@ -87,19 +92,21 @@ const POWER_SOURCE_CSTRING_BUF_LEN: usize = 64;
 
 /// Unprivileged macOS `PowerAssertion` adapter backed by IOKit and CoreGraphics frameworks.
 ///
-/// Acquires `kIOPMAssertPreventUserIdleSystemSleep` via `IOPMAssertionCreateWithDescription`,
-/// releases handles cleanly via `IOPMAssertionRelease` (including on `Drop`), and probes live
+/// Acquires `kIOPMAssertPreventUserIdleSystemSleep` plus a paired `PreventSystemSleep` (AC lid-close)
+/// via `IOPMAssertionCreateWithDescription`, releases both cleanly via `IOPMAssertionRelease`
+/// (including on `Drop`), and probes live
 /// AC/battery power and external display status without spawning subprocesses or requesting root.
 #[derive(Debug, Default)]
 pub struct MacOsPowerAssertion {
-    active_handles: HashSet<PowerAssertionHandle>,
+    /// Idle-sleep handle → paired `PreventSystemSleep` id (`None` if that one failed to create).
+    active_handles: HashMap<PowerAssertionHandle, Option<u32>>,
 }
 
 impl MacOsPowerAssertion {
     /// Creates a new macOS IOKit power assertion adapter with no active assertions.
     pub fn new() -> Self {
         Self {
-            active_handles: HashSet::new(),
+            active_handles: HashMap::new(),
         }
     }
 
@@ -124,9 +131,19 @@ impl PowerAssertion for MacOsPowerAssertion {
 
         #[cfg(target_os = "macos")]
         {
-            let raw_id = macos_ffi::create_idle_sleep_assertion(trimmed)?;
+            let raw_id =
+                macos_ffi::create_assertion(IOPM_ASSERT_PREVENT_USER_IDLE_SYSTEM_SLEEP, trimmed)?;
+            // Idle-sleep prevention still works without the AC lid-close pair, so degrade instead of failing.
+            let system_sleep_id =
+                match macos_ffi::create_assertion(IOPM_ASSERT_PREVENT_SYSTEM_SLEEP, trimmed) {
+                    Ok(id) => Some(id),
+                    Err(err) => {
+                        eprintln!("owo-mux failed to take PreventSystemSleep assertion: {err}");
+                        None
+                    }
+                };
             let handle = PowerAssertionHandle::new(raw_id);
-            self.active_handles.insert(handle);
+            self.active_handles.insert(handle, system_sleep_id);
             Ok(handle)
         }
 
@@ -140,15 +157,20 @@ impl PowerAssertion for MacOsPowerAssertion {
     }
 
     fn release_assertion(&mut self, handle: PowerAssertionHandle) -> Result<(), CoreError> {
-        if !self.active_handles.contains(&handle) {
+        let Some(&system_sleep_id) = self.active_handles.get(&handle) else {
             return Err(CoreError::backend(
                 "release_assertion",
                 format!("unknown power assertion handle {}", handle.raw()),
             ));
-        }
+        };
 
         #[cfg(target_os = "macos")]
         {
+            if let Some(id) = system_sleep_id {
+                macos_ffi::release_assertion(id)?;
+                // Keep the idle handle tracked (pair cleared) so a failed idle release can be retried.
+                self.active_handles.insert(handle, None);
+            }
             macos_ffi::release_assertion(handle.raw())?;
             self.active_handles.remove(&handle);
             Ok(())
@@ -156,6 +178,7 @@ impl PowerAssertion for MacOsPowerAssertion {
 
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = system_sleep_id;
             Err(CoreError::backend(
                 "release_assertion",
                 "MacOsPowerAssertion is only supported on macOS",
@@ -248,12 +271,14 @@ impl Drop for MacOsPowerAssertion {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         {
-            for handle in self.active_handles.drain() {
-                if let Err(err) = macos_ffi::release_assertion(handle.raw()) {
-                    eprintln!(
-                        "owo-mux failed to release macOS IOPMAssertion {} on drop: {err}",
-                        handle.raw()
-                    );
+            let ids = self
+                .active_handles
+                .drain()
+                .flat_map(|(handle, system_sleep_id)| [Some(handle.raw()), system_sleep_id])
+                .flatten();
+            for id in ids {
+                if let Err(err) = macos_ffi::release_assertion(id) {
+                    eprintln!("owo-mux failed to release macOS IOPMAssertion {id} on drop: {err}");
                 }
             }
         }
@@ -277,10 +302,9 @@ mod macos_ffi {
         BLOCK_IS_GLOBAL, CF_BOOLEAN_FALSE, CF_STRING_ENCODING_UTF8,
         CG_DISPLAY_BEGIN_CONFIGURATION_FLAG, CG_DISPLAY_IS_EXTERNAL, CG_QUERY_DISPLAY_COUNT_MAX,
         DISPATCH_GLOBAL_QUEUE_FLAGS_ZERO, DISPATCH_QOS_CLASS_UTILITY, DISPLAY_HOTPLUG_HEADROOM,
-        IO_RETURN_NOT_FOUND, IOPM_ASSERT_PREVENT_USER_IDLE_SYSTEM_SLEEP, IOPM_NO_TIMEOUT_SECONDS,
-        IOPS_AC_POWER_KEY, IOPS_BATTERY_POWER_KEY, IOPS_UPS_POWER_KEY, MACOS_SUCCESS,
-        MAX_IOPM_ASSERTION_NAME_BYTES, MacOsPowerEnvironmentObserver, NOTIFY_STATUS_OK,
-        POWER_SOURCE_CSTRING_BUF_LEN,
+        IO_RETURN_NOT_FOUND, IOPM_NO_TIMEOUT_SECONDS, IOPS_AC_POWER_KEY, IOPS_BATTERY_POWER_KEY,
+        IOPS_UPS_POWER_KEY, MACOS_SUCCESS, MAX_IOPM_ASSERTION_NAME_BYTES,
+        MacOsPowerEnvironmentObserver, NOTIFY_STATUS_OK, POWER_SOURCE_CSTRING_BUF_LEN,
     };
 
     type CFTypeRef = *const c_void;
@@ -708,12 +732,10 @@ mod macos_ffi {
         &input[..cutoff]
     }
 
-    /// Acquires an unprivileged IOKit `PreventUserIdleSystemSleep` assertion and returns its numeric handle.
-    pub(super) fn create_idle_sleep_assertion(reason: &str) -> Result<u32, CoreError> {
-        let assertion_type = create_cf_string(
-            IOPM_ASSERT_PREVENT_USER_IDLE_SYSTEM_SLEEP,
-            "IOPMAssertionCreateWithDescription",
-        )?;
+    /// Acquires an unprivileged IOKit assertion of `assertion_type` and returns its numeric handle.
+    pub(super) fn create_assertion(assertion_type: &str, reason: &str) -> Result<u32, CoreError> {
+        let assertion_type =
+            create_cf_string(assertion_type, "IOPMAssertionCreateWithDescription")?;
         let short_name = truncate_utf8_bytes(reason, MAX_IOPM_ASSERTION_NAME_BYTES);
         let cf_name = create_cf_string(short_name, "IOPMAssertionCreateWithDescription")?;
         let cf_details = create_cf_string(reason, "IOPMAssertionCreateWithDescription")?;
