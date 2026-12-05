@@ -1,0 +1,19 @@
+⏺ Steps
+
+  1. Open a terminal and create a new file named hello.py.
+  2. Add the two lines of code shown below to the file.
+  3. Run the file with python hello.py to see the output.
+
+  ┌────────────────────────────┬────────────────────────────┐
+  │            Key             │          Meaning           │
+  ├────────────────────────────┼────────────────────────────┤
+  │ Assignment statement: name │ Assigns a value to a named │
+  │  = value here              │  variable here             │
+  ├────────────────────────────┼────────────────────────────┤
+  │ print()                    │ Prints text to the         │
+  │                            │ standard output stream     │
+  └────────────────────────────┴────────────────────────────┘
+
+  name = "world"
+  print(f"Hello, {name}")
+

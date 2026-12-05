@@ -19,7 +19,8 @@ use owo_mux_core::{
     extract_agy_conversation_id_from_ps_tree, extract_claude_session_id_from_ps_tree,
     is_valid_civil_date,
     load_agy_session_context_from_home, load_agy_session_context_from_home_with_conversation,
-    load_claude_session_context_from_home, load_codex_session_telemetry_from_home,
+    load_claude_session_context_from_home, load_claude_transcript_tail_from_home,
+    load_codex_session_telemetry_from_home,
     load_gemini_cli_session_context_from_home, load_usage_cache_from_env,
     parse_agy_usage_pools_json, parse_collected_metrics_output_with_agy,
     parse_collected_usage_and_context_output, parse_daily_audit_log, parse_df_storage,
@@ -706,6 +707,28 @@ pub(crate) fn read_local_agy_session_context(active_cwd: Option<&str>) -> Option
         .ok()
         .filter(|home| !home.trim().is_empty())?;
     load_agy_session_context_from_home(Path::new(&home), cwd)
+}
+
+/// Bytes of a bound Claude transcript's tail that Copy as Markdown searches for a selection's source (#375).
+const CLAUDE_COPY_TRANSCRIPT_TAIL_BYTES: usize = 4 << 20;
+
+/// Reads the tail of the transcript a local Claude Code pane is bound to by `--session-id` (#341), for Copy as
+/// Markdown; `None` for other agents or an unbound pane. Runs `ps`, so call it off the main thread (`RULE-027`).
+pub(crate) fn read_local_claude_transcript_tail(target: &AgentProbeTarget) -> Option<String> {
+    if target.agent != DetectedAgentKind::ClaudeCode {
+        return None;
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.trim().is_empty())?;
+    let session_id =
+        resolve_local_pane_session_id(target.pane_pid, extract_claude_session_id_from_ps_tree)?;
+    load_claude_transcript_tail_from_home(
+        Path::new(&home),
+        target.cwd.trim(),
+        &session_id,
+        CLAUDE_COPY_TRANSCRIPT_TAIL_BYTES,
+    )
 }
 
 /// Resolves a local pane's session id (agy `--conversation=<UUID>`, Claude `--session-id <UUID>`) from its

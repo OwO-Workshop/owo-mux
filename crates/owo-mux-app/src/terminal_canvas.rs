@@ -1485,6 +1485,9 @@ pub struct TerminalContextMenuState {
     pub line: Option<String>,
     /// OSC 133 semantic command output block resolved for the right-click (or latest viewport output), or `None` when OSC 133 marks are absent.
     pub output_block: Option<String>,
+    /// Whether to offer Copy as Markdown: a selection with markdown structure, or one in a local Claude Code pane
+    /// (bound or not: checking the `--session-id` binding needs `ps`, which stays off the main thread).
+    pub markdown_copy: bool,
 }
 
 /// Session-scoped terminal selection, pointer gesture, cached canvas geometry, and context-menu state.
@@ -3734,6 +3737,7 @@ mod tests {
                 word: Some("hello".to_string()),
                 line: Some("hello world".to_string()),
                 output_block: None,
+                markdown_copy: false,
             },
         );
         assert!(state.selection_for(Some(session_a), &snapshot).is_some());

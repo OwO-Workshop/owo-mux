@@ -21,6 +21,7 @@ mod host_config;
 mod icon_packs;
 mod input;
 mod json;
+mod markdown_copy;
 mod mux_apps;
 mod notifications;
 mod owo_ui;
@@ -255,6 +256,10 @@ pub use json::{
     JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, encode_base64,
     parse_json,
 };
+pub use markdown_copy::{
+    claude_transcript_markdown_for_selection, has_markdown_structure, render_to_markdown,
+    selection_to_markdown,
+};
 pub use mux_apps::{
     ConfiguredMuxApp, MAX_MUX_APP_ARG_BYTES, MAX_MUX_APP_ARGS, MAX_MUX_APP_COMMAND_BYTES,
     MAX_MUX_APP_ID_LEN, MAX_MUX_APP_TITLE_CHARS, MAX_MUX_APPS_CONFIG_BYTES,
@@ -390,6 +395,7 @@ pub use system_metrics::{
     format_compact_tokens, format_duration_compact, format_reset_countdown, format_status_bar_pace,
     load_agy_session_context_for_conversation_from_home, load_agy_session_context_from_home,
     load_agy_session_context_from_home_with_conversation, load_claude_session_context_from_home,
+    load_claude_transcript_tail_from_home,
     load_codex_session_telemetry_from_home, load_gemini_cli_session_context_from_home,
     load_usage_cache_from_env, load_usage_cache_from_home, merge_session_telemetry_with_structured,
     normalize_plan_percent, pace_state_token_hex, parse_agy_transcript_context,

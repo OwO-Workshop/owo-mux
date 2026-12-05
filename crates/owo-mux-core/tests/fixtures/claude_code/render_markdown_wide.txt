@@ -1,0 +1,25 @@
+⏺ Fruit
+
+  ┌───────────┬────────┬─────────────────────────────────────────────────────────────────────────┐
+  │   Name    │ Color  │                                  Notes                                  │
+  ├───────────┼────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ Apple     │ Red    │ Crisp and sweet, widely available year round, good for lunch boxes.     │
+  ├───────────┼────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ Banana    │ Yellow │ Soft and sweet, rich in potassium, easy to eat on the go.               │
+  ├───────────┼────────┼─────────────────────────────────────────────────────────────────────────┤
+  │ Blueberry │ Blue   │ Small and tart-sweet, packed with antioxidants, great in breakfast      │
+  │           │        │ bowls.                                                                  │
+  └───────────┴────────┴─────────────────────────────────────────────────────────────────────────┘
+
+  - Eating fruit
+    - Fresh
+    - Dried
+  - Cooking with fruit
+
+  fn main() {
+      let fruits = vec!["apple", "banana"];
+      for f in &fruits {
+          println!("{}", f);
+      }
+  }
+
