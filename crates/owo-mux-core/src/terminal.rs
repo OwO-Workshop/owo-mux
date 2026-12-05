@@ -159,6 +159,8 @@ pub struct TerminalCellStyle {
     pub fg: Option<TerminalRgb>,
     pub bg: Option<TerminalRgb>,
     pub bold: bool,
+    /// SGR 2 faint/dim: the renderer draws the foreground at reduced opacity.
+    pub faint: bool,
     pub italic: bool,
     pub underline: bool,
     pub inverse: bool,
@@ -264,6 +266,7 @@ impl TerminalCell {
                 fg: None,
                 bg: None,
                 bold: false,
+                faint: false,
                 italic: false,
                 underline: false,
                 inverse: false,
@@ -1049,6 +1052,8 @@ impl SimTerminalBackend {
         while let Some(&code) = codes.get(idx) {
             match code {
                 Some(0) => self.current_style = TerminalCellStyle::default(),
+                Some(2) => self.current_style.faint = true,
+                Some(22) => self.current_style.faint = false,
                 Some(7) => self.current_style.inverse = true,
                 Some(27) => self.current_style.inverse = false,
                 Some(color @ 40..=47) => {
