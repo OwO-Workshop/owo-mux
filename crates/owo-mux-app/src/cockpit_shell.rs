@@ -13935,7 +13935,7 @@ impl CockpitShell {
     }
 
     /// Dismisses any terminal context menu and pastes clipboard text into the active Session PTY, asking first when
-    /// multi-line text would run line by line without bracketed paste (Ghostty `clipboard-paste-protection`).
+    /// multi-line text would run line by line without bracketed paste and `clipboard_paste_protection` is on.
     fn paste_clipboard_to_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let closed_menu = self.terminal_selection.dismiss_context_menu();
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
@@ -13958,7 +13958,9 @@ impl CockpitShell {
                 return;
             }
         };
-        if !is_unsafe_paste(&text, bracketed) {
+        if !self.app_settings.terminal.clipboard_paste_protection
+            || !is_unsafe_paste(&text, bracketed)
+        {
             self.paste_text_to_active(&text, cx);
             return;
         }

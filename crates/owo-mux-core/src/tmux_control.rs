@@ -703,6 +703,14 @@ pub fn encode_capture_pane(pane_id: &str) -> Result<String, TmuxProtocolError> {
     Ok(format!("capture-pane -t {pane_id} -p -e -J -S -\n"))
 }
 
+/// Encodes `display-message` reading the pane's DECSET 2004 state, which `capture-pane` replay does not carry.
+pub fn encode_bracket_paste_query(pane_id: &str) -> Result<String, TmuxProtocolError> {
+    validate_pane_id(pane_id)?;
+    Ok(format!(
+        "display-message -p -t {pane_id} '#{{bracket_paste_flag}}'\n"
+    ))
+}
+
 /// Encodes `list-panes -s -F ...` covering every pane in the attached remote `tmux` session.
 ///
 /// Scoped to the attached session (`-s`) because `tmux` Control Mode only streams `%output`

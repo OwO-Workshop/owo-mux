@@ -258,3 +258,61 @@ fn ghostty_config_loader_discovers_paths_and_enforces_safety_limits() -> TestRes
 
     Ok(())
 }
+
+#[test]
+fn ghostty_config_maps_every_copy_on_select_value() {
+    // Ghostty `true` copies to its private selection pasteboard only; OwO's setting writes the system clipboard.
+    let cases = [
+        ("copy-on-select = clipboard\n", true, false),
+        ("copy-on-select = true\n", false, true),
+        ("copy-on-select = false\n", false, false),
+        ("copy-on-select =\n", false, false),
+    ];
+    for (raw, expected, warns) in cases {
+        let (update, report) = parse_ghostty_config(raw);
+        assert_eq!(update.copy_on_select, Some(expected), "{raw:?}");
+        assert_eq!(
+            report.applied_keys,
+            vec!["copy-on-select".to_string()],
+            "{raw:?}"
+        );
+        assert_eq!(
+            !report.warnings.is_empty(),
+            warns,
+            "{raw:?}: {:?}",
+            report.warnings
+        );
+    }
+    let (update, report) = parse_ghostty_config("copy-on-select = maybe\n");
+    assert_eq!(update.copy_on_select, None);
+    assert_eq!(report.warnings.len(), 1);
+}
+
+#[test]
+fn ghostty_config_maps_every_clipboard_paste_protection_value() {
+    let cases = [
+        ("clipboard-paste-protection = true\n", true),
+        ("clipboard-paste-protection = false\n", false),
+        ("clipboard-paste-protection =\n", true),
+    ];
+    for (raw, expected) in cases {
+        let (update, report) = parse_ghostty_config(raw);
+        assert_eq!(update.clipboard_paste_protection, Some(expected), "{raw:?}");
+        assert_eq!(
+            report.applied_keys,
+            vec!["clipboard-paste-protection".to_string()],
+            "{raw:?}"
+        );
+        assert!(report.warnings.is_empty(), "{raw:?}: {:?}", report.warnings);
+        assert!(report.ignored_keys.is_empty(), "{raw:?}");
+    }
+    let (update, report) = parse_ghostty_config("clipboard-paste-protection = sometimes\n");
+    assert_eq!(update.clipboard_paste_protection, None);
+    assert_eq!(report.warnings.len(), 1);
+
+    let mut settings = TerminalSettings::default();
+    assert!(settings.clipboard_paste_protection);
+    let (update, _) = parse_ghostty_config("clipboard-paste-protection = false\n");
+    settings.apply_update(&update);
+    assert!(!settings.clipboard_paste_protection);
+}
