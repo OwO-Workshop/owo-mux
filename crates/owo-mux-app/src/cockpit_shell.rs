@@ -20799,7 +20799,7 @@ fn restore_startup_sessions(
                             &entry,
                         ) {
                             eprintln!(
-                                "owo-mux failed to restore metadata for webview session {session_id}: {err}"
+                                "owo-mux failed to restore webview session metadata: {err}"
                             );
                         }
                         if let Some(custom_id) = entry.custom_buddy_id.clone() {
