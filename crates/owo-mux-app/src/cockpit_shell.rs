@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AnyView, AnyWindowHandle, App, Bounds, Context, CursorStyle,
-    DispatchPhase, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, PromptLevel, ScrollDelta, ScrollWheelEvent, Size, StyleRefinement, Subscription, Task,
-    WeakEntity, Window, canvas, div, prelude::*, px, rgb, rgba,
+    AnyElement, AnyView, AnyWindowHandle, App, Bounds, Context, CursorStyle, DispatchPhase, Entity,
+    ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptLevel, ScrollDelta,
+    ScrollWheelEvent, Size, StyleRefinement, Subscription, Task, WeakEntity, Window, canvas, div,
+    prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
     AMBIENT_TARGET_FPS, ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction,
