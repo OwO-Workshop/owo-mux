@@ -924,3 +924,15 @@ fn agy_and_gemini_cli_resolve_to_distinct_detected_agent_kinds() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn footer_detects_claude_code_from_real_harness_statusline_row() {
+    let lines: Vec<String> = include_str!("fixtures/claude_code/idle_done_statusline.txt")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let scan = parse_footer_telemetry_and_agent(&lines);
+    assert_eq!(scan.detected_agent, Some(DetectedAgentKind::ClaudeCode));
+    assert_eq!(scan.telemetry.context_used_percent, Some(13));
+    assert_eq!(scan.telemetry.active_subagents, None);
+}

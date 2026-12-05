@@ -1625,3 +1625,71 @@ fn detector_error_prompt_transitions_survive_redraws_and_clear_on_retry_or_work(
         SessionStatus::Error
     );
 }
+
+/// Bottom 14 rows of a real Claude Code 2.1.337 screen (`tmux capture-pane -p`, ANSI stripped, path scrubbed).
+fn claude_code_fixture(name: &str) -> Vec<String> {
+    let text = match name {
+        "idle_placeholder_statusline" => {
+            include_str!("fixtures/claude_code/idle_placeholder_statusline.txt")
+        }
+        "idle_draft_statusline" => include_str!("fixtures/claude_code/idle_draft_statusline.txt"),
+        "idle_done_statusline" => include_str!("fixtures/claude_code/idle_done_statusline.txt"),
+        "idle_done_plain" => include_str!("fixtures/claude_code/idle_done_plain.txt"),
+        "working_thinking_statusline" => {
+            include_str!("fixtures/claude_code/working_thinking_statusline.txt")
+        }
+        "working_thinking_plain" => include_str!("fixtures/claude_code/working_thinking_plain.txt"),
+        "working_wide_statusline" => {
+            include_str!("fixtures/claude_code/working_wide_statusline.txt")
+        }
+        _ => "",
+    };
+    text.lines().map(str::to_string).collect()
+}
+
+#[test]
+fn detector_classifies_real_claude_code_screens_with_and_without_harness_statusline() {
+    let cases = [
+        ("idle_placeholder_statusline", ViewportActivity::IdlePrompt),
+        ("idle_draft_statusline", ViewportActivity::IdlePrompt),
+        ("idle_done_statusline", ViewportActivity::IdlePrompt),
+        ("idle_done_plain", ViewportActivity::IdlePrompt),
+        ("working_thinking_statusline", ViewportActivity::ActiveWork),
+        ("working_thinking_plain", ViewportActivity::ActiveWork),
+        ("working_wide_statusline", ViewportActivity::ActiveWork),
+    ];
+    for (name, expected) in cases {
+        let lines = claude_code_fixture(name);
+        assert!(!lines.is_empty(), "missing fixture {name}");
+        assert_eq!(
+            SessionStateDetector::classify_viewport_activity(&lines),
+            expected,
+            "fixture {name}"
+        );
+    }
+}
+
+#[test]
+fn runtime_settles_fresh_claude_code_session_at_placeholder_prompt_to_stopped()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("claude".into(), None)?;
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    let screen = claude_code_fixture("idle_placeholder_statusline").join("\r\n");
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, format!("\x1b[2J\x1b[H{screen}").into_bytes())?;
+    let _ = runtime.pump_events_at(1_000)?;
+    let _ = runtime.pump_events_at(1_000 + IDLE_PROMPT_SETTLE_MS + 500)?;
+    assert_eq!(
+        runtime.controller().session(session_id).map(|s| s.status),
+        Some(SessionStatus::Stopped),
+        "a fresh Claude Code prompt must settle idle well before the {SILENCE_DEBOUNCE_MS} ms silence debounce"
+    );
+    Ok(())
+}

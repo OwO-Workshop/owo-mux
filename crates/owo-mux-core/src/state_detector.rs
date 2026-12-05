@@ -880,7 +880,7 @@ impl SessionStateDetector {
                 saw_esc_to_cancel = true;
             }
             if bare_prompt_index.is_none()
-                && (is_bare_tui_prompt_line(trimmed) || is_bare_shell_prompt_line(trimmed))
+                && (is_tui_input_prompt_line(lines, index) || is_bare_shell_prompt_line(trimmed))
             {
                 bare_prompt_index = Some(index);
             }
@@ -891,7 +891,7 @@ impl SessionStateDetector {
         }
 
         if let Some(prompt_index) = bare_prompt_index {
-            if is_bare_tui_prompt_line(lines[prompt_index].trim()) {
+            if is_tui_input_prompt_line(lines, prompt_index) {
                 let above_lines = &lines[..prompt_index];
                 if let Some(above_line) = above_lines
                     .iter()
@@ -1745,6 +1745,29 @@ fn line_has_interactive_prompt_cue(lower: &str) -> bool {
 fn is_bare_tui_prompt_line(trimmed: &str) -> bool {
     let inner = trimmed.trim_matches(['│', '┃']).trim();
     BARE_TUI_PROMPT_GLYPHS.contains(&inner)
+}
+
+/// Returns `true` when `lines[index]` is a coding-agent input box: a bare prompt glyph, or one holding a
+/// placeholder or unsent draft (`❯ Try "…"`) between horizontal rules, as Claude Code draws it.
+/// shortcut: a multi-line draft has no rule directly below its first row and stays unrecognized; scan past continuation rows if that matters.
+fn is_tui_input_prompt_line(lines: &[String], index: usize) -> bool {
+    let Some(trimmed) = lines.get(index).map(|line| line.trim()) else {
+        return false;
+    };
+    if is_bare_tui_prompt_line(trimmed) {
+        return true;
+    }
+    let holds_text = BARE_TUI_PROMPT_GLYPHS.iter().any(|glyph| {
+        trimmed
+            .strip_prefix(glyph)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    });
+    let is_rule =
+        |line: Option<&String>| line.is_some_and(|line| is_divider_or_border_line(line.trim()));
+    let has_content = |line: &&String| !line.trim().is_empty();
+    holds_text
+        && is_rule(lines[..index].iter().rev().find(has_content))
+        && is_rule(lines[index + 1..].iter().find(has_content))
 }
 
 /// Returns `true` when `trimmed` is an idle POSIX shell prompt ending with `%` or `$`.
