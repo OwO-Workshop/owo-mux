@@ -4451,7 +4451,8 @@ mod tests {
 
     /// Builds a connected `RemoteTmuxSessionBackend` with `pane_count` adopted panes and explicit base `liveness_poll_interval`.
     /// Waits for the initial reconcile pass, or it can overwrite state a test seeds right after setup, then drains the
-    /// three commands each adopt sends (resize, `capture-pane`, `bracket_paste_flag`).
+    /// three commands each adopt sends (resize, `capture-pane`, `bracket_paste_flag`), answering any `list-panes` poll
+    /// that lands in between with the pane listing, since a short poll interval can fire mid-adopt.
     fn setup_unit_backend_with_panes_and_poll(
         pane_count: usize,
         liveness_poll_interval: Duration,
@@ -4497,15 +4498,18 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
 
-        let mut list_reply = String::from("%begin 1 3 1\n");
-        for idx in 0..pane_count {
-            list_reply.push_str(&format!(
-                "$0\twork\t@{idx}\tzsh\t%{idx}\t/workspace\t0\t\t\t{}\tzsh\n",
-                100 + idx
-            ));
-        }
-        list_reply.push_str("%end 1 3 1\n");
-        send_unit_wire(&server_out_tx, list_reply.as_bytes())?;
+        let pane_rows: String = (0..pane_count)
+            .map(|idx| {
+                format!(
+                    "$0\twork\t@{idx}\tzsh\t%{idx}\t/workspace\t0\t\t\t{}\tzsh\n",
+                    100 + idx
+                )
+            })
+            .collect();
+        send_unit_wire(
+            &server_out_tx,
+            format!("%begin 1 3 1\n{pane_rows}%end 1 3 1\n").as_bytes(),
+        )?;
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut discovered = Vec::new();
@@ -4526,13 +4530,20 @@ mod tests {
         for (idx, pane) in discovered.iter().enumerate() {
             let sid = SessionId::new((idx + 1) as u64);
             backend.adopt_pane(sid, pane, size)?;
-            for _ in 0..3 {
-                let _ = client_in_rx
+            let mut adopt_commands = 0;
+            while adopt_commands < 3 {
+                let cmd = client_in_rx
                     .recv_timeout(Duration::from_secs(2))
                     .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+                let body = if cmd.starts_with("list-panes ") {
+                    pane_rows.as_str()
+                } else {
+                    adopt_commands += 1;
+                    ""
+                };
                 send_unit_wire(
                     &server_out_tx,
-                    format!("%begin 1 {seq} 1\n%end 1 {seq} 1\n").as_bytes(),
+                    format!("%begin 1 {seq} 1\n{body}%end 1 {seq} 1\n").as_bytes(),
                 )?;
                 seq += 1;
             }
@@ -5024,7 +5035,7 @@ mod tests {
     #[test]
     fn remote_tmux_worker_backs_off_idle_list_panes_and_resets_on_output_input_and_topology()
     -> Result<(), CoreError> {
-        let base = Duration::from_millis(40);
+        let base = Duration::from_millis(100);
         let UnitBackendHarness {
             mut backend,
             server_out_tx,
@@ -5060,23 +5071,19 @@ mod tests {
             seq += 1;
         }
         assert!(
-            poll_gaps[3] > Duration::from_millis(120),
-            "expected 4th idle list-panes interval to back off well above 40ms base, got {:?}",
+            poll_gaps[3] > Duration::from_millis(300),
+            "expected 4th idle list-panes interval to back off well above 100ms base, got {:?}",
             poll_gaps
         );
 
         let _ = backend.take_metadata_dirty();
-        let before_output_reset = Instant::now();
-        thread::sleep(Duration::from_millis(45));
+        thread::sleep(Duration::from_millis(110));
         send_unit_wire(&server_out_tx, b"%output %0 hi\\012\n")?;
+        // Without the reset the next poll lands 800 ms after the last one, so 500 ms proves it while leaving room for load.
         let reset_cmd = client_in_rx
-            .recv_timeout(Duration::from_millis(180))
+            .recv_timeout(Duration::from_millis(500))
             .map_err(|err| CoreError::backend("wait post-output list-panes", err.to_string()))?;
         assert!(reset_cmd.starts_with("list-panes "));
-        assert!(
-            before_output_reset.elapsed() < Duration::from_millis(220),
-            "expected %output to immediately reset backoff to base interval"
-        );
         send_unit_wire(
             &server_out_tx,
             format!(
