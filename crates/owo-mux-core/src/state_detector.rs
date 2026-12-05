@@ -1756,6 +1756,7 @@ fn is_bare_tui_prompt_line(trimmed: &str) -> bool {
 /// placeholder or unsent draft (`❯ Try "…"`) between horizontal rules, as Claude Code draws it. A multi-line or
 /// wrapped draft's indented continuation rows sit between the prompt row and the closing rule.
 /// shortcut: a draft taller than the 14-row footer tail pushes its `❯` row out of view and reads Unknown; key on the closing rule and footer if that matters.
+/// Rules are only the heavy box glyphs Claude draws, so ASCII `---` around a `> quote` never reads as an input box.
 fn is_tui_input_prompt_line(lines: &[String], index: usize) -> bool {
     let Some(trimmed) = lines.get(index).map(|line| line.trim()) else {
         return false;
@@ -1768,7 +1769,6 @@ fn is_tui_input_prompt_line(lines: &[String], index: usize) -> bool {
             .strip_prefix(glyph)
             .is_some_and(|rest| rest.starts_with(char::is_whitespace))
     });
-    // Only the heavy box rules Claude draws, so ASCII `---` around a `> quote` never reads as an input box.
     let is_rule = |line: Option<&String>| {
         line.is_some_and(|line| line.trim().chars().all(|ch| matches!(ch, '─' | '━' | '═')))
     };

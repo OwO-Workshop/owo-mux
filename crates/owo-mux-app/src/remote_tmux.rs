@@ -896,11 +896,14 @@ enum PendingCommand {
     /// `list-panes -s` poll whose output reconciles liveness, working directories, and pane discovery.
     ListPanes,
     /// `capture-pane` replay targeting `session_id` (optionally prefixed with screen clear).
+    /// A clearing replay drops parked output unparsed, since it carries the full history; the reply then queues a
+    /// `BracketPasteMode` read, as `capture-pane` carries no DECSET 2004 and output is dropped while it is pending.
     CapturePane {
         session_id: SessionId,
         clear_first: bool,
     },
     /// `display-message` reply (`1`/`0`) restoring `session_id`'s bracketed paste mode after a `capture-pane` replay.
+    /// An empty or error reply (tmux without `bracket_paste_flag`) leaves the replayed state alone.
     BracketPasteMode { session_id: SessionId },
     /// `new-window` response binding the returned pane id to `session_id` and notifying `reply_tx`.
     SpawnWindow {
@@ -1807,6 +1810,7 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         self.poll_events_prioritized(None)
     }
 
+    /// Drains the active pane first, then background panes round-robin; a one-chunk byte floor keeps them draining while the active one floods.
     fn poll_events_prioritized(
         &mut self,
         active_session: Option<SessionId>,
@@ -1841,7 +1845,6 @@ impl SessionBackend for RemoteTmuxSessionBackend {
             self.bg_poll_cursor = self.bg_poll_cursor.wrapping_add(1);
             let mut remaining = MAX_BACKGROUND_REMOTE_CHUNKS_PER_POLL;
             let per_session_budget = per_session_raw.max(1);
-            // One-chunk floor keeps background panes draining while the active pane floods.
             let mut remaining_bytes = MAX_REMOTE_OUTPUT_BYTES_PER_POLL
                 .saturating_sub(active_bytes)
                 .max(MAX_COALESCED_WORKER_OUTPUT_BYTES);
@@ -2390,6 +2393,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         self.pending_reconnect_reason = Some(reason);
     }
 
+    /// Sleeps out a reconnect backoff while still serving commands and flushing output parked before the drop; returns `true` once the command channel closes.
     fn sleep_backoff_or_drain_commands(&mut self, duration: Duration) -> bool {
         let Some(deadline) = Instant::now().checked_add(duration) else {
             return true;
@@ -2407,7 +2411,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return true,
             }
-            // Output parked before the drop keeps draining while the reconnect backs off.
             if self.flush_output_backlogs() {
                 self.signal_wakeup();
             }
@@ -2512,7 +2515,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     .or(self.host_config.default_working_directory.as_deref());
                 let session_id_env = config.session_id.raw().to_string();
                 let cmd_result = if self.options.configure_isolated_server {
-                    // Local default shells get the typed-agent statusline shim (`#371`), like the PTY fallback.
                     let shim_env = match (&config.program, std::env::var_os("HOME")) {
                         (None, Some(home)) if !home.is_empty() => zsh_shim_env(
                             &LocalPtySessionBackend::default_login_shell(),
@@ -3031,7 +3033,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             }) => {
                 if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
                     bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_sub(1);
-                    // A clearing replay carries the full history, so parked output it supersedes is dropped unparsed.
                     if clear_first && !block.is_error {
                         bound.backlog.clear();
                         bound.backlog_bytes = 0;
@@ -3048,7 +3049,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 if !replay.is_empty() {
                     self.emit_output(session_id, replay);
                 }
-                // `capture-pane` carries no DECSET 2004 and output is dropped while it is pending, so re-read the mode.
                 let Some(pane_id) = self
                     .sessions_by_id
                     .get(&session_id)
@@ -3121,7 +3121,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 }
             }
             Some(PendingCommand::BracketPasteMode { session_id }) => {
-                // An empty or error reply (tmux without `bracket_paste_flag`) leaves the replayed state alone.
                 let mode: &[u8] = match block.lines.first().map(String::as_str) {
                     Some("1") if !block.is_error => b"\x1b[?2004h",
                     Some("0") if !block.is_error => b"\x1b[?2004l",
@@ -3498,11 +3497,11 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     }
 
     /// Sends one output chunk to `session_id` behind any backlog, parking it while the channel is full.
+    /// Drops output while a resync is pending: after a drop it would land on top of the gap, and the resync replays it.
     fn try_send_output_chunk(&mut self, session_id: SessionId, bytes: Vec<u8>) -> bool {
         let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
             return false;
         };
-        // Output after a drop would land on top of the gap; the pending resync replays it instead.
         if bound.needs_resync {
             return false;
         }
@@ -4451,6 +4450,8 @@ mod tests {
     }
 
     /// Builds a connected `RemoteTmuxSessionBackend` with `pane_count` adopted panes and explicit base `liveness_poll_interval`.
+    /// Waits for the initial reconcile pass, or it can overwrite state a test seeds right after setup, then drains the
+    /// three commands each adopt sends (resize, `capture-pane`, `bracket_paste_flag`).
     fn setup_unit_backend_with_panes_and_poll(
         pane_count: usize,
         liveness_poll_interval: Duration,
@@ -4508,7 +4509,6 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut discovered = Vec::new();
-        // Waits for the reconcile pass too, or it can overwrite state a test seeds right after setup.
         while Instant::now() < deadline
             && (discovered.len() < pane_count || !backend.has_completed_initial_sync())
         {
@@ -4526,7 +4526,6 @@ mod tests {
         for (idx, pane) in discovered.iter().enumerate() {
             let sid = SessionId::new((idx + 1) as u64);
             backend.adopt_pane(sid, pane, size)?;
-            // Resize, `capture-pane`, then the `bracket_paste_flag` query.
             for _ in 0..3 {
                 let _ = client_in_rx
                     .recv_timeout(Duration::from_secs(2))
@@ -4748,6 +4747,7 @@ mod tests {
         Ok(())
     }
 
+    /// 10 MiB is more than the 128-chunk channel holds, so the worker must queue instead of dropping.
     #[test]
     fn ten_mib_active_flood_and_background_trickle_both_arrive_complete_without_resync()
     -> Result<(), CoreError> {
@@ -4760,7 +4760,6 @@ mod tests {
         } = setup_unit_backend_with_panes(2)?;
         let (active, background) = (session_ids[0], session_ids[1]);
 
-        // 10 MiB is more than the 128-chunk channel holds, so the worker must queue instead of dropping.
         let line_len = 4096usize;
         let mut expected_active = Vec::with_capacity(10 * 1024 * 1024);
         let mut expected_background = Vec::new();

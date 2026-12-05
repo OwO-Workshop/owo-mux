@@ -3564,6 +3564,7 @@ impl CockpitShell {
     }
 
     /// Explicitly releases the macOS Keep Alive IOKit assertion and unregisters power/display notifications before app exit (`RULE-025`).
+    /// A failed lid-sleep marker release only logs: the watchdog still restores sleep once this pid exits.
     pub(crate) fn shutdown_keep_alive(&mut self) {
         self.power_env_observer = None;
         self.power_probe_fallback_next_ms = None;
@@ -3571,7 +3572,6 @@ impl CockpitShell {
         if self.lid_sleep.state == LidSleepState::Engaged
             && let Err(err) = self.release_lid_sleep_marker()
         {
-            // The watchdog still restores sleep once this pid exits.
             eprintln!("owo-mux failed to release lid sleep override on quit: {err}");
         }
         if let Err(err) = self.keep_alive.disable() {
@@ -3580,6 +3580,7 @@ impl CockpitShell {
     }
 
     /// Restores a `disablesleep` marker that a crash or reboot left behind, off the UI thread (`#351`).
+    /// Parks the state at `Engaging` during the removal, so a fresh engage can't race it.
     fn recover_stale_lid_sleep_marker(&mut self, cx: &mut Context<Self>) {
         let Some(marker) = self.lid_sleep.marker.clone() else {
             return;
@@ -3587,7 +3588,6 @@ impl CockpitShell {
         if !marker.exists() {
             return;
         }
-        // Engaging parks reconcile so a fresh engage can't race this marker removal.
         self.lid_sleep.state = LidSleepState::Engaging;
         cx.spawn(async move |this, cx| {
             let outcome = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
@@ -3663,8 +3663,8 @@ impl CockpitShell {
     }
 
     /// Reads `SleepDisabled` and the battery level off-thread, then shows the Micro-Approval toast unless it isn't needed.
+    /// Waits out our old watchdog's grace first: `SleepDisabled` read before it restores sleep would look like a pre-existing setting.
     fn request_lid_sleep_approval(&mut self, cx: &mut Context<Self>) {
-        // Reading `SleepDisabled` before our old watchdog restores it would look like a pre-existing setting.
         let settle = self
             .lid_sleep
             .released_at
@@ -3682,6 +3682,7 @@ impl CockpitShell {
         .detach();
     }
 
+    /// Applies the off-thread `SleepDisabled` and battery reads while approval is pending: an already-disabled sleep skips the toast, and a failed read still asks, since the engage step re-reads it.
     fn apply_lid_sleep_precheck(
         &mut self,
         (sleep_disabled, battery_percent): (Result<bool, CoreError>, Result<Option<u8>, CoreError>),
@@ -3701,7 +3702,6 @@ impl CockpitShell {
                 return;
             }
             Ok(false) => {}
-            // The engage step re-reads it, so a failed precheck still asks.
             Err(err) => eprintln!("owo-mux failed to read pmset SleepDisabled: {err}"),
         }
         if self
@@ -4445,7 +4445,6 @@ impl CockpitShell {
                 } else {
                     self.run_addon_lifecycle_action(addon, action, cx);
                 }
-                // The lifecycle runs in the background; callers poll `installed_addons` in `get_settings`.
                 (Ok(control_ok_payload("started", action.slug())), true)
             }
             ControlCommand::ListTerminalThemes => (
@@ -13354,6 +13353,7 @@ impl CockpitShell {
     }
 
     /// Opens OwO Mux Settings for every settings entry point (menu, Cmd+,, toasts, palette), routed by `ui_surface_route`.
+    /// The GPUI settings window opens from a spawned task, so it never opens while this shell is mutably borrowed.
     pub(crate) fn open_mux_settings(
         &mut self,
         mut window: Option<&mut Window>,
@@ -13364,7 +13364,6 @@ impl CockpitShell {
             UiSurfaceRoute::GpuiSettingsWindow => {
                 let slot = Rc::clone(&self.settings_slot);
                 let settings_window_id = Rc::clone(&self.settings_window_id);
-                // Spawned so the window never opens while this shell is mutably borrowed.
                 cx.spawn(async move |this, cx| {
                     if let Err(err) = cx.update(|cx| {
                         if let Some(cockpit) = this.upgrade() {
@@ -14478,6 +14477,7 @@ impl CockpitShell {
 
     /// Copies the active selection as markdown (#375): its source blocks from a bound local Claude pane's
     /// transcript, else the converted render. The transcript read runs `ps` and file I/O on a Utility queue.
+    /// Copies nothing when the window closed mid-copy.
     fn copy_selected_terminal_text_as_markdown(&mut self, cx: &mut Context<Self>) {
         let selected = match self.selected_terminal_text() {
             Ok(Some(text)) => text,
@@ -14495,7 +14495,6 @@ impl CockpitShell {
                 selection_to_markdown(&selected, transcript.as_deref())
             })
             .await;
-            // The shell is gone when the window closed mid-copy; there is nothing left to copy into.
             let _ = this.update(cx, |shell, cx| shell.copy_text_to_clipboard(markdown, cx));
         })
         .detach();
@@ -14519,6 +14518,7 @@ impl CockpitShell {
     ///
     /// Returns `true` when the keystroke was handled (either deleted/cut or surfaced an error) and `false` when
     /// deletion was refused so `Backspace`/`Delete` can fall through to normal single-key PTY input.
+    /// Only a selection wholly on screen is cut; a clamped projection would cut part of it.
     fn execute_selected_terminal_delete(
         &mut self,
         copy_to_clipboard: bool,
@@ -14548,7 +14548,6 @@ impl CockpitShell {
             cx.notify();
             return true;
         }
-        // Only cut what is wholly on screen; a clamped projection would cut part of the selection.
         let Some((snapshot, selection)) = self.cached_snapshot.clone().and_then(|snapshot| {
             let anchored = self.terminal_selection.anchored_selection_for(active_id)?;
             let selection = anchored
@@ -14638,6 +14637,7 @@ impl CockpitShell {
 
     /// Dismisses any terminal context menu and pastes clipboard text into the active Session PTY, asking first when
     /// multi-line text would run line by line without bracketed paste and `clipboard_paste_protection` is on.
+    /// Pastes nothing when the window closes while the confirm is open.
     fn paste_clipboard_to_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let closed_menu = self.terminal_selection.dismiss_context_menu();
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
@@ -14679,7 +14679,6 @@ impl CockpitShell {
         );
         cx.spawn(async move |this, cx| {
             let confirmed = matches!(answer.await, Ok(0));
-            // The shell entity is gone only when its window closed, so there is nothing left to paste into.
             let _ = this.update(cx, |shell, cx| {
                 shell.paste_confirm_pending = false;
                 if !confirmed {
@@ -16149,6 +16148,7 @@ impl CockpitShell {
 
     /// Routes discrete line or smooth pixel scroll-wheel events to TUI wheel reporting (`64`/`65`),
     /// `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen, or local viewport scrollback.
+    /// Wheel reports from the pane's border or banner clamp to the nearest cell instead of dropping the tick.
     fn handle_scroll_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
         let scroll_multiplier = f32::from(clamp_mouse_scroll_multiplier(
@@ -16178,7 +16178,6 @@ impl CockpitShell {
 
         let mouse_tracking = self.query_active_mouse_tracking(cx);
         if mouse_tracking && !event.modifiers.shift {
-            // Points in the pane's border or banner clamp to the nearest cell instead of dropping the tick.
             if let Some((surface, surface_x_px, surface_y_px, cell)) =
                 self.cached_snapshot.as_deref().and_then(|snapshot| {
                     self.terminal_selection
@@ -20889,6 +20888,7 @@ struct StartupRestoreOptions<'a> {
 
 /// Prepends the shared harness statusline `--settings` for a local launch of a hooked agent (`claude`, `agy`)
 /// unless its user or project settings already declare a `statusLine` (`AgentRegistry::apply_status_line_settings`).
+/// Resolves the working directory like the PTY: `~` or none means HOME.
 fn apply_local_harness_status_line(
     agents: &AgentRegistry,
     agent_id_or_cmd: &str,
@@ -20901,7 +20901,6 @@ fn apply_local_harness_status_line(
     else {
         return args;
     };
-    // Mirror the PTY: `~` expands to HOME, and no working directory starts the session in HOME.
     let cwd = match working_directory {
         Some("~") | None => home.clone(),
         Some(dir) => dir
@@ -20968,6 +20967,7 @@ fn resolve_agent_profile_spawn_command(
 
 /// Restores persisted local Sessions and queues remote/local-tmux metadata for adoption, deferring fallback
 /// shell spawning whenever saved remote Sessions or adopting remote Hosts are pending.
+/// A restored active webview Session gets focus back after the fallback shell, which steals it on spawn.
 fn restore_startup_sessions(
     runtime: &mut AppRuntime,
     buddies: &mut BuddiesSliverState,
@@ -21180,7 +21180,6 @@ fn restore_startup_sessions(
         {
             *last_error = Some(err.to_string());
         }
-        // The fallback shell steals focus on spawn; give it back to a restored active webview Session.
         if let Some(active_webview) = restored_active_webview
             && let Err(err) = runtime.focus_session(active_webview)
             && last_error.is_none()

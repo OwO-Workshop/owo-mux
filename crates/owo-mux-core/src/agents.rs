@@ -859,10 +859,10 @@ impl AgentProfileDraft {
     }
 
     /// Merges explicitly provided fields onto an existing built-in `AgentProfile`, preserving omitted defaults.
+    /// A replaced `command` also clears the built-in `--settings` status line and session-id flag, which a wrapper script may not accept.
     fn apply_override_to(self, target: &mut AgentProfile) {
         if let Some(command) = self.command {
             target.command = command;
-            // A replaced executable (e.g. a wrapper script) may not accept the built-in `--settings` flag.
             target.status_line = None;
             target.session_id_flag = None;
         }

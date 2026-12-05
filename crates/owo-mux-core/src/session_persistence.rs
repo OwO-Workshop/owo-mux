@@ -324,6 +324,7 @@ pub fn serialize_sessions_state(state: &PersistedSessionsState) -> String {
 }
 
 /// Parses and validates a `sessions.json` document into a `PersistedSessionsState`.
+/// A webview entry with an unknown target (a downgrade, stricter path rules) is dropped alone, so it never costs every saved Session.
 pub fn parse_sessions_state(
     input: &str,
 ) -> Result<PersistedSessionsState, SessionPersistenceError> {
@@ -380,8 +381,6 @@ pub fn parse_sessions_state(
     let mut sessions = Vec::with_capacity(raw_sessions.len());
     let mut seen_active = false;
     for (index, item) in raw_sessions.iter().enumerate() {
-        // Drop just this entry (unknown surface after a downgrade, stricter path rules) so one bad
-        // webview Session never costs every saved Session.
         if let Some(raw) = item.get("webview")
             && !matches!(raw, JsonValue::Null)
             && OwOUiWebViewTarget::from_json(raw).is_none()

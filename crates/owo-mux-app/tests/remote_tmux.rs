@@ -2636,10 +2636,10 @@ fn collect_output_until(
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// `capture-pane` carries no DECSET 2004 state, so reattach must re-read it or the paste prompt fires wrongly (#354).
 #[test]
 fn sim_transport_restores_bracketed_paste_mode_after_adopt_and_reconnect() -> Result<(), CoreError>
 {
-    // `capture-pane` carries no DECSET 2004 state, so reattach must re-read it or the paste prompt fires wrongly (#354).
     let (transport, _) = ScriptedTransport::new();
     let conn1 = transport.push_connection()?;
     let conn2 = transport.push_connection()?;

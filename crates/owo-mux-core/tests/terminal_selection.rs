@@ -1300,7 +1300,6 @@ fn anchored_selection_round_trips_viewport_and_scrollback_coordinates() {
     assert!(anchored.is_fully_visible(&snapshot));
     assert_eq!(anchored.to_viewport(&snapshot), Some(viewport));
 
-    // New output scrolls the same text up two rows: the selection follows it.
     let scrolled = scrolled_snapshot(10, 21);
     assert_eq!(
         anchored.to_viewport(&scrolled),
@@ -1370,7 +1369,6 @@ fn anchored_selection_scrollback_bounds_expand_visible_ends_and_keep_offscreen_p
         focus: abs(21, 8),
         mode: TerminalSelectionMode::Word,
     };
-    // Off-screen start keeps its pin; visible end expands to the end of "delta".
     assert_eq!(
         word.scrollback_bounds(&snapshot),
         Some((abs(5, 4), abs(21, 10)))
@@ -1396,7 +1394,6 @@ fn anchored_selection_scrollback_bounds_expand_visible_ends_and_keep_offscreen_p
         Some((abs(20, 6), abs(20, 9)))
     );
 
-    // Scrolled wholly out of view: copy still resolves the pinned range.
     let offscreen = AnchoredSelection {
         anchor: abs(3, 2),
         focus: abs(4, 30),

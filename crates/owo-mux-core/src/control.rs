@@ -1754,6 +1754,7 @@ pub enum ControlCommand {
         host_id: HostId,
     },
     /// Installs or uninstalls a first-party sibling add-on in the background (uninstall requires `confirm: true`).
+    /// On success replies `started` at once; callers poll `installed_addons` in `get_settings` for the outcome.
     ManageAddon {
         /// Allowlisted add-on ID.
         addon: OwOAddonId,

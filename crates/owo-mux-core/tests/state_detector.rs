@@ -1630,9 +1630,9 @@ fn detector_error_prompt_transitions_survive_redraws_and_clear_on_retry_or_work(
     );
 }
 
+/// Fixtures are the bottom 14 rows of real Claude Code 2.1.337 screens (`tmux capture-pane -p`, ANSI stripped, path scrubbed).
 #[test]
 fn detector_classifies_real_claude_code_screens_with_and_without_harness_statusline() {
-    // Bottom 14 rows of real Claude Code 2.1.337 screens (`tmux capture-pane -p`, ANSI stripped, path scrubbed).
     let cases = [
         (
             "idle_placeholder_statusline",

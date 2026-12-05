@@ -1075,6 +1075,8 @@ fn spawn_winsize_probe(
     Ok(())
 }
 
+/// The kernel only raises `SIGWINCH` when the winsize changes, so any trap proves the bounce reached the PTY;
+/// whether the 28x91 bounce is seen on its own depends on scheduling.
 #[test]
 fn local_pty_force_redraw_triggers_sigwinch_and_restores_exact_winsize() -> Result<(), CoreError> {
     let mut backend = LocalPtySessionBackend::new();
@@ -1084,8 +1086,6 @@ fn local_pty_force_redraw_triggers_sigwinch_and_restores_exact_winsize() -> Resu
 
     backend.force_redraw_session(session_id, initial_size)?;
 
-    // The kernel only raises `SIGWINCH` when the winsize changes, so any trap at all proves the
-    // bounce reached the PTY. Whether the 28x91 bounce is seen on its own depends on scheduling.
     let mut output = String::new();
     pump_pty_until(&mut backend, session_id, &mut output, |out| {
         out.contains("WINCH:28 92")
@@ -1113,6 +1113,7 @@ fn local_pty_force_redraw_triggers_sigwinch_and_restores_exact_winsize() -> Resu
     Ok(())
 }
 
+/// Waits at least 250 ms so a restore that wasn't cancelled lands before the probe; a slow run only waits longer.
 #[test]
 fn local_pty_resize_cancels_pending_redraw_restore() -> Result<(), CoreError> {
     let mut backend = LocalPtySessionBackend::new();
@@ -1134,8 +1135,6 @@ fn local_pty_resize_cancels_pending_redraw_restore() -> Result<(), CoreError> {
         "expected explicit resize to reach child, got {output:?}"
     );
 
-    // Lower bound only: lets a restore that wasn't cancelled land before the probe. A slow run can
-    // only make this wait longer, never fail it.
     pump_pty_until(&mut backend, session_id, &mut output, |_| {
         redraw_at.elapsed() >= Duration::from_millis(250)
     });
@@ -1217,10 +1216,11 @@ fn local_pty_injects_owo_mux_session_id_and_tracks_session_pid_ownership() -> Re
     Ok(())
 }
 
+/// ≈600 KiB of `seq` output; the 10 MiB byte-budget burst lives in the drain unit tests because macOS PTY reads are ~1 KiB.
+/// Each poll scans only the new tail, so the loop stays cheap and does not starve sibling PTY tests.
 #[test]
 fn local_pty_output_burst_drains_in_budgeted_ordered_polls_with_input_between()
 -> Result<(), CoreError> {
-    // ≈600 KiB of `seq` output; the 10 MiB byte-budget burst lives in the drain unit tests because macOS PTY reads are ~1 KiB.
     const LAST_LINE: u32 = 100_000;
     const MAX_BYTES_PER_POLL: usize = 512 * 1024 + 64 * 1024;
     let mut backend = LocalPtySessionBackend::new();
@@ -1264,7 +1264,6 @@ fn local_pty_output_burst_drains_in_budgeted_ordered_polls_with_input_between()
             backend.write_input(session_id, b"ping\r")?;
             input_written_at = Some(output.len());
         }
-        // Scan only the new tail so the poll loop stays cheap and does not starve sibling PTY tests.
         let tail_start = output
             .len()
             .saturating_sub(polled.len() + b"REPLY:ping".len());
