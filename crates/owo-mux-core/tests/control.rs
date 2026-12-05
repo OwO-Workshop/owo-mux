@@ -1537,6 +1537,23 @@ fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
     let decoded: HealthReport = decode_control_health_response(7, &resp_line)?;
     assert_eq!(decoded, ok_report);
 
+    assert_eq!(ok_report.ui_hang_count, Some(0));
+    heartbeat.record_ui_hang();
+    heartbeat.record_ui_hang();
+    let hung_report = heartbeat.snapshot_at(100_000 + 250, 4242, Path::new("/tmp/cb.sock"), true);
+    assert_eq!(hung_report.ui_hang_count, Some(2));
+    assert_eq!(
+        HealthReport::from_json(&hung_report.to_json())?,
+        hung_report
+    );
+    let legacy_json = HealthReport::with_detail(
+        HealthStatus::Error,
+        "/tmp/cb.sock".into(),
+        "older listener".into(),
+    )
+    .to_json();
+    assert_eq!(HealthReport::from_json(&legacy_json)?.ui_hang_count, None);
+
     let empty_hb = UiHeartbeat::new(None, threshold);
     assert_eq!(empty_hb.last_beat_epoch_ms(), None);
     let zero_hb = UiHeartbeat::new(Some(0), threshold);
