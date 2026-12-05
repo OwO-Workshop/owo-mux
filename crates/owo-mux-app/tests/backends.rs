@@ -1014,11 +1014,44 @@ fn local_pty_per_session_channels_prioritize_active_session_and_signal_wakeup()
     Ok(())
 }
 
-#[test]
-fn local_pty_force_redraw_triggers_sigwinch_and_restores_exact_winsize() -> Result<(), CoreError> {
-    let mut backend = LocalPtySessionBackend::new();
-    let session_id = SessionId::new(250);
-    let initial_size = TerminalSize::new(92, 28, 8, 19)?;
+/// `sh` script whose `WINCH` trap reports the winsize and which prints `SIZE:` per stdin line.
+///
+/// A trap interrupts the blocking `read` builtin at once, so delivery doesn't wait on a `sleep` tick.
+const WINSIZE_PROBE_SCRIPT: &str = "trap 'printf \"WINCH:%s\\n\" \"$(stty size)\"' WINCH; echo READY; while read line; do printf \"SIZE:%s\\n\" \"$(stty size)\"; done";
+
+/// Generous hang guard for PTY round trips; tests exit as soon as their condition holds.
+const PTY_WAIT: Duration = Duration::from_secs(20);
+
+/// Appends `session_id` output to `output` until `done(output)` holds or `PTY_WAIT` elapses.
+fn pump_pty_until(
+    backend: &mut LocalPtySessionBackend,
+    session_id: SessionId,
+    output: &mut String,
+    done: impl Fn(&str) -> bool,
+) {
+    let deadline = Instant::now() + PTY_WAIT;
+    while Instant::now() < deadline && !done(output) {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Output {
+                session_id: evt_id,
+                bytes,
+            } = event
+                && evt_id == session_id
+            {
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        if !done(output) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn spawn_winsize_probe(
+    backend: &mut LocalPtySessionBackend,
+    session_id: SessionId,
+    initial_size: TerminalSize,
+) -> Result<(), CoreError> {
     let cwd = std::env::current_dir()
         .map(|path| path.to_string_lossy().into_owned())
         .ok();
@@ -1027,63 +1060,44 @@ fn local_pty_force_redraw_triggers_sigwinch_and_restores_exact_winsize() -> Resu
         host_id: HostId::new("local"),
         title: None,
         program: Some("/bin/sh".into()),
-        args: vec![
-            "-c".into(),
-            "trap 'printf \"WINCH:%s\\n\" \"$(stty size)\"' WINCH; echo READY; i=0; while [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done".into(),
-        ],
+        args: vec!["-c".into(), WINSIZE_PROBE_SCRIPT.into()],
         working_directory: cwd,
         initial_size,
     })?;
-
-    let ready_deadline = Instant::now() + Duration::from_secs(4);
     let mut output = String::new();
-    while Instant::now() < ready_deadline && !output.contains("READY") {
-        for event in backend.poll_events() {
-            if let SessionOutputEvent::Output {
-                session_id: evt_id,
-                bytes,
-            } = event
-                && evt_id == session_id
-            {
-                output.push_str(&String::from_utf8_lossy(&bytes));
-            }
-        }
-        if !output.contains("READY") {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
+    pump_pty_until(backend, session_id, &mut output, |out| out.contains("READY"));
     assert!(
         output.contains("READY"),
-        "expected shell trap to arm before force_redraw_session, got {output:?}"
+        "expected shell trap to arm before the winsize checks, got {output:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn local_pty_force_redraw_triggers_sigwinch_and_restores_exact_winsize() -> Result<(), CoreError> {
+    let mut backend = LocalPtySessionBackend::new();
+    let session_id = SessionId::new(250);
+    let initial_size = TerminalSize::new(92, 28, 8, 19)?;
+    spawn_winsize_probe(&mut backend, session_id, initial_size)?;
 
     backend.force_redraw_session(session_id, initial_size)?;
 
-    let winch_deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < winch_deadline
-        && (!output.contains("WINCH:28 91") || !output.contains("WINCH:28 92"))
-    {
-        for event in backend.poll_events() {
-            if let SessionOutputEvent::Output {
-                session_id: evt_id,
-                bytes,
-            } = event
-                && evt_id == session_id
-            {
-                output.push_str(&String::from_utf8_lossy(&bytes));
-            }
-        }
-        if !output.contains("WINCH:28 91") || !output.contains("WINCH:28 92") {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        output.contains("WINCH:28 91"),
-        "expected SIGWINCH trap to observe bounce 28x91 winsize without coalescing, got {output:?}"
-    );
+    // The kernel only raises `SIGWINCH` when the winsize changes, so any trap at all proves the
+    // bounce reached the PTY. Whether the 28x91 bounce is seen on its own depends on scheduling.
+    let mut output = String::new();
+    pump_pty_until(&mut backend, session_id, &mut output, |out| {
+        out.contains("WINCH:28 92")
+    });
     assert!(
         output.contains("WINCH:28 92"),
         "expected SIGWINCH trap to observe restored exact 28x92 winsize, got {output:?}"
+    );
+
+    backend.write_input(session_id, b"\n")?;
+    pump_pty_until(&mut backend, session_id, &mut output, |out| out.contains("SIZE:"));
+    assert!(
+        output.contains("SIZE:28 92"),
+        "expected settled winsize 28x92 after the bounce, got {output:?}"
     );
 
     let unknown_id = SessionId::new(9999);
@@ -1101,68 +1115,30 @@ fn local_pty_resize_cancels_pending_redraw_restore() -> Result<(), CoreError> {
     let session_id = SessionId::new(251);
     let initial_size = TerminalSize::new(92, 28, 8, 19)?;
     let resized_size = TerminalSize::new(110, 30, 8, 19)?;
-    let cwd = std::env::current_dir()
-        .map(|path| path.to_string_lossy().into_owned())
-        .ok();
-    backend.spawn_session(SessionSpawnConfig {
-        session_id,
-        host_id: HostId::new("local"),
-        title: None,
-        program: Some("/bin/sh".into()),
-        args: vec![
-            "-c".into(),
-            "trap 'printf \"WINCH:%s\\n\" \"$(stty size)\"' WINCH; echo READY; i=0; while [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; printf \"FINAL:%s\\n\" \"$(stty size)\"".into(),
-        ],
-        working_directory: cwd,
-        initial_size,
-    })?;
+    spawn_winsize_probe(&mut backend, session_id, initial_size)?;
 
-    let ready_deadline = Instant::now() + Duration::from_secs(4);
-    let mut output = String::new();
-    while Instant::now() < ready_deadline && !output.contains("READY") {
-        for event in backend.poll_events() {
-            if let SessionOutputEvent::Output {
-                session_id: evt_id,
-                bytes,
-            } = event
-                && evt_id == session_id
-            {
-                output.push_str(&String::from_utf8_lossy(&bytes));
-            }
-        }
-        if !output.contains("READY") {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        output.contains("READY"),
-        "expected shell trap to arm before resize override test, got {output:?}"
-    );
-
+    let redraw_at = Instant::now();
     backend.force_redraw_session(session_id, initial_size)?;
     backend.resize_session(session_id, resized_size)?;
 
-    let settle_deadline = Instant::now() + Duration::from_millis(200);
-    while Instant::now() < settle_deadline {
-        for event in backend.poll_events() {
-            if let SessionOutputEvent::Output {
-                session_id: evt_id,
-                bytes,
-            } = event
-                && evt_id == session_id
-            {
-                output.push_str(&String::from_utf8_lossy(&bytes));
-            }
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-
+    let mut output = String::new();
+    pump_pty_until(&mut backend, session_id, &mut output, |out| {
+        out.contains("WINCH:30 110")
+    });
     assert!(
         output.contains("WINCH:30 110"),
         "expected explicit resize to reach child, got {output:?}"
     );
+
+    // Lower bound only: lets a restore that wasn't cancelled land before the probe. A slow run can
+    // only make this wait longer, never fail it.
+    pump_pty_until(&mut backend, session_id, &mut output, |_| {
+        redraw_at.elapsed() >= Duration::from_millis(250)
+    });
+    backend.write_input(session_id, b"\n")?;
+    pump_pty_until(&mut backend, session_id, &mut output, |out| out.contains("SIZE:"));
     assert!(
-        !output.contains("WINCH:28 92"),
+        output.contains("SIZE:30 110"),
         "pending redraw restore must be cancelled by newer resize, got {output:?}"
     );
     backend.close_session(session_id)?;

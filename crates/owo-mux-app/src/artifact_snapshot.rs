@@ -417,14 +417,22 @@ pub struct OffscreenArtifactSnapshotter {
 impl OffscreenArtifactSnapshotter {
     /// Creates an idle snapshotter that allocates zero `WKWebView` instances until `capture_url` is called.
     pub fn new() -> Self {
+        Self::with_timeout_ms(SNAPSHOT_TIMEOUT_MS)
+    }
+
+    /// Like `new`, but a capture fails with a timeout error after `timeout_ms` instead of `SNAPSHOT_TIMEOUT_MS`.
+    ///
+    /// Tests on a loaded machine use a long timeout so it only guards against a hang.
+    pub fn with_timeout_ms(timeout_ms: u64) -> Self {
         #[cfg(target_os = "macos")]
         {
             Self {
-                inner: macos_impl::MacOsOffscreenSnapshotter::new(),
+                inner: macos_impl::MacOsOffscreenSnapshotter::new(timeout_ms),
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = timeout_ms;
             Self {
                 tracker: SnapshotGenerationTracker::new(),
             }
@@ -513,7 +521,7 @@ mod macos_impl {
 
     use super::{
         BYTES_PER_PIXEL, CapturedArtifactSnapshot, SNAPSHOT_PAINT_SETTLE_MS,
-        SNAPSHOT_TARGET_WIDTH_PX, SNAPSHOT_TIMEOUT_MS, SNAPSHOT_VIEWPORT_HEIGHT_PX,
+        SNAPSHOT_TARGET_WIDTH_PX, SNAPSHOT_VIEWPORT_HEIGHT_PX,
         SNAPSHOT_VIEWPORT_WIDTH_PX, SnapshotGenerationTracker, bgra_rows_to_render_image,
     };
 
@@ -1032,14 +1040,16 @@ mod macos_impl {
         state: Rc<RefCell<SnapshotRuntimeState>>,
         web_view: Option<Retained<WKWebView>>,
         delegate: Option<Retained<SnapshotWebViewDelegate>>,
+        timeout_ms: u64,
     }
 
     impl MacOsOffscreenSnapshotter {
-        pub(super) fn new() -> Self {
+        pub(super) fn new(timeout_ms: u64) -> Self {
             Self {
                 state: Rc::new(RefCell::new(SnapshotRuntimeState::new())),
                 web_view: None,
                 delegate: None,
+                timeout_ms,
             }
         }
 
@@ -1137,7 +1147,8 @@ mod macos_impl {
             let navigation = unsafe { web_view.loadRequest(&request) };
 
             let state_for_timeout = Rc::clone(&self.state);
-            let timeout_timer = schedule_main_timer(SNAPSHOT_TIMEOUT_MS, move || {
+            let timeout_ms = self.timeout_ms;
+            let timeout_timer = schedule_main_timer(timeout_ms, move || {
                 let web_view_to_stop = {
                     let st = state_for_timeout.borrow();
                     if st.tracker.is_current(generation) {
@@ -1155,7 +1166,7 @@ mod macos_impl {
                     generation,
                     Err(CoreError::backend(
                         "artifact_snapshot",
-                        format!("artifact preview snapshot timed out after {SNAPSHOT_TIMEOUT_MS} ms"),
+                        format!("artifact preview snapshot timed out after {timeout_ms} ms"),
                     )),
                 );
             });

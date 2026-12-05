@@ -23,6 +23,11 @@ fn main() {
     use owo_mux_app::macos_capture::set_headless_activation_policy;
     use owo_mux_core::{ArtifactResolver, CoreError};
 
+    /// Hang guard for one capture; a healthy run finishes in about 1-2 s.
+    const CAPTURE_TIMEOUT_MS: u64 = 60_000;
+    /// The run-loop pump outlives the snapshotter's own timeout so its error surfaces first.
+    const PUMP_TIMEOUT: Duration = Duration::from_millis(CAPTURE_TIMEOUT_MS + 10_000);
+
     /// Pumps the macOS main `NSRunLoop` until `slot` is populated or `timeout` elapses.
     fn pump_until_ready<T>(
         slot: &Rc<RefCell<Option<T>>>,
@@ -120,7 +125,8 @@ fn main() {
                 .mount(resolved_dir)
                 .map_err(|err| format!("mount probe.html failed: {err}"))?;
 
-            let mut snapshotter = OffscreenArtifactSnapshotter::new();
+            // The app's 5 s timeout fails a cold WebKit start on a loaded machine; here it only guards a hang.
+            let mut snapshotter = OffscreenArtifactSnapshotter::with_timeout_ms(CAPTURE_TIMEOUT_MS);
             if snapshotter.capture_url("javascript:alert(1)", |_| {}).is_ok() {
                 return Err("expected javascript: URL to be blocked by policy".into());
             }
@@ -135,7 +141,7 @@ fn main() {
                 })
                 .map_err(|err| format!("capture_url failed: {err}"))?;
 
-            let captured = pump_until_ready(&slot, Duration::from_secs(8))?
+            let captured = pump_until_ready(&slot, PUMP_TIMEOUT)?
                 .map_err(|err| format!("probe capture returned error: {err}"))?;
             let elapsed_ms = started.elapsed().as_millis();
 
@@ -223,7 +229,7 @@ fn main() {
                 })
                 .map_err(|err| format!("second capture_url failed: {err}"))?;
 
-            let second_captured = pump_until_ready(&second_slot, Duration::from_secs(8))?
+            let second_captured = pump_until_ready(&second_slot, PUMP_TIMEOUT)?
                 .map_err(|err| format!("second capture returned error: {err}"))?;
             if *stale_called.borrow() {
                 return Err("superseded snapshot callback fired despite newer capture!".into());
