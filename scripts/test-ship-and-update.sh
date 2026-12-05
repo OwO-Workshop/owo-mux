@@ -136,7 +136,7 @@ test_ship_resolves_target_directory_symlink_and_tmpdir() {
     cat > "${fake_bin_dir}/cargo" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-printf '%s|TMPDIR=%s|RUSTFLAGS=%s\n' "\$*" "\${TMPDIR:-}" "\${RUSTFLAGS:-}" >> "${cargo_log}"
+printf '%s|TMPDIR=%s|RUSTFLAGS=%s|JOBS=%s|PRI=%s\n' "\$*" "\${TMPDIR:-}" "\${RUSTFLAGS:-}" "\${CARGO_BUILD_JOBS:-}" "\$(ps -o pri= -p \$\$ | tr -d ' ')" >> "${cargo_log}"
 if [[ "\${1:-}" == "build" ]]; then
     cat > "${fake_target}/release/owo-mux" <<'BIN'
 #!/usr/bin/env bash
@@ -162,7 +162,7 @@ EOF
     chmod +x "${fake_bin_dir}/xcrun-missing"
 
     # Simulate macOS launchd internal TMPDIR while invoking through documented symlink.
-    env -u RUSTFLAGS \
+    env -u RUSTFLAGS -u CARGO_BUILD_JOBS \
     TMPDIR="/var/folders/fake/internal" \
     OWO_MUX_TMPDIR="${dir}/custom-tmp" \
     OWO_MUX_CARGO_BIN="${fake_bin_dir}/cargo" \
@@ -179,6 +179,12 @@ EOF
     assert_eq "$("${fake_install}")" "owo-mux-v1" "installed binary output"
     grep -Fq "build --release --bin owo-mux|TMPDIR=${dir}/custom-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
     grep -Fq "metadata --no-deps --format-version 1|TMPDIR=${dir}/custom-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
+    # The release build runs under the utility QoS clamp with a job cap; the bench gate keeps this shell's priority.
+    local utility_pri shell_pri
+    utility_pri="$(taskpolicy -c utility sh -c 'ps -o pri= -p $$' | tr -d ' ')"
+    shell_pri="$(sh -c 'ps -o pri= -p $$' | tr -d ' ')"
+    grep -Fq "build --release --bin owo-mux|TMPDIR=${dir}/custom-tmp|RUSTFLAGS=-C target-cpu=apple-m1|JOBS=4|PRI=${utility_pri}" "${cargo_log}"
+    grep -Eq "^bench -p owo-mux-app .*\|JOBS=\|PRI=${shell_pri}$" "${cargo_log}"
     grep -Eq '^sha=[0-9a-f]{40}$' "${fake_play_kit}/VERSION"
     grep -Eq '^short_sha=[0-9a-f]{7,}$' "${fake_play_kit}/VERSION"
     grep -Eq '^built_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "${fake_play_kit}/VERSION"
