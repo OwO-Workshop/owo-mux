@@ -3567,6 +3567,13 @@ fn parse_ctl_settings_set(
         });
     }
 
+    if local_buddy_pack.is_some() && matches!(custom_buddy_id, Some(Some(_))) {
+        return Err(CliError::InvalidValue {
+            flag: "--local-buddy-pack",
+            message: "cannot combine `--custom-buddy` and `--local-buddy-pack`".into(),
+        });
+    }
+
     Ok(CliCommand::Ctl {
         command: ControlCommand::UpdateSettings {
             theme_preset,

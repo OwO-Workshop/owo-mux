@@ -4344,7 +4344,7 @@ impl CockpitShell {
                     self.persist_asset_selections_now();
                     self.persist_sessions_now();
                     self.reschedule_deadline_timer_if_sooner(cx);
-                } else if apply_to_all {
+                } else if apply_to_all && local_buddy_pack.is_none() {
                     let target_pack =
                         icon_pack.unwrap_or_else(|| self.buddies.controller.active_pack());
                     self.apply_icon_pack_to_all(target_pack, cx);
@@ -4403,8 +4403,10 @@ impl CockpitShell {
                     Some(false) => self.enable_context_tile(OwOAddonId::Control, cx),
                     None => {}
                 }
-                if let Some(pack_id) = local_buddy_pack {
-                    self.set_active_local_pack(&pack_id, cx);
+                match local_buddy_pack {
+                    Some(pack_id) if apply_to_all => self.apply_local_pack_to_all(&pack_id, cx),
+                    Some(pack_id) => self.set_active_local_pack(&pack_id, cx),
+                    None => {}
                 }
                 cx.notify();
                 (
@@ -4438,8 +4440,14 @@ impl CockpitShell {
                         false,
                     );
                 }
-                self.run_addon_lifecycle_action(addon, action, cx);
-                (Ok(control_ok_payload("addon", addon.slug())), true)
+                if self.sim_mode {
+                    self.addons_state
+                        .set_installed(addon, action == AddonLifecycleAction::Install);
+                } else {
+                    self.run_addon_lifecycle_action(addon, action, cx);
+                }
+                // The lifecycle runs in the background; callers poll `installed_addons` in `get_settings`.
+                (Ok(control_ok_payload("started", action.slug())), true)
             }
             ControlCommand::ListTerminalThemes => (
                 Ok(serialize_terminal_themes_payload(

@@ -11005,7 +11005,7 @@ impl ControlServer for SimControlServer {
                 if action == AddonLifecycleAction::Install {
                     self.installed_addons.push(addon);
                 }
-                Ok(sim_ok_payload("addon", addon.slug()))
+                Ok(sim_ok_payload("started", action.slug()))
             }
             ControlCommand::ListTerminalThemes => Ok(serialize_terminal_themes_payload(
                 self.app_settings.terminal.ansi_palette_preset,
