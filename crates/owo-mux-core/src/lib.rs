@@ -310,11 +310,11 @@ pub use runtime::{
     WORKING_DIRECTORY_POLL_INTERVAL_MS, normalize_terminal_session_title,
 };
 pub use selection::{
-    SmartCopyTarget, TerminalCellPoint, TerminalGridGeometry, TerminalLinkRowSpan,
-    TerminalLinkSpan, TerminalSelection, TerminalSelectionMode, extract_logical_line_at,
-    extract_openable_url_span_at, extract_selected_text, extract_smart_target_at, extract_word_at,
-    hit_test_terminal_cell, is_safe_openable_url, logical_line_row_bounds, resolve_cmd_hover_link,
-    resolve_smart_copy_target,
+    AnchoredSelection, SmartCopyTarget, TerminalCellPoint, TerminalGridGeometry,
+    TerminalLinkRowSpan, TerminalLinkSpan, TerminalSelection, TerminalSelectionMode,
+    extract_logical_line_at, extract_openable_url_span_at, extract_selected_text,
+    extract_smart_target_at, extract_word_at, hit_test_terminal_cell, is_safe_openable_url,
+    logical_line_row_bounds, resolve_cmd_hover_link, resolve_smart_copy_target,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use session_backend::SimSessionBackend;
@@ -410,7 +410,7 @@ pub use terminal::{
     DEFAULT_TERMINAL_FG, MAX_OSC52_CLIPBOARD_BYTES, ProgramStatusEvent, ProgramStatusState,
     ShellIntegrationEvent, TerminalBackend, TerminalCell, TerminalCellStyle, TerminalCursor,
     TerminalEvent, TerminalPalette, TerminalProgressState, TerminalRgb, TerminalRowMeta,
-    TerminalScroll, TerminalSize, TerminalSnapshot,
+    TerminalScroll, TerminalScrollback, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use terminal_bridge::SimTerminalBridge;

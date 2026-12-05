@@ -16,8 +16,8 @@ use owo_mux_core::{
     BellPlayer, CoreError, HostId, PowerAssertion, PowerAssertionHandle, PowerEnvironment,
     SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent,
     SessionProcessLiveness, SessionSpawnConfig, TerminalBackend, TerminalEvent, TerminalMouseEvent,
-    TerminalMouseSurface, TerminalScroll, TerminalSize, TerminalSnapshot, TerminalVtConfig,
-    ToastKind,
+    TerminalMouseSurface, TerminalScroll, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot,
+    TerminalVtConfig, ToastKind,
 };
 
 use crate::control_socket::PtySessionPidProvider;
@@ -597,6 +597,18 @@ impl TerminalBackend for AppTerminalBackend {
             Self::Live(backend) => backend.output_block_at(row),
             #[cfg(any(test, feature = "sim-harness"))]
             Self::Sim(backend) => backend.output_block_at(row),
+        }
+    }
+
+    fn scrollback_text(
+        &mut self,
+        start: TerminalScrollbackPoint,
+        end: TerminalScrollbackPoint,
+    ) -> Result<Option<String>, CoreError> {
+        match self {
+            Self::Live(backend) => backend.scrollback_text(start, end),
+            #[cfg(any(test, feature = "sim-harness"))]
+            Self::Sim(backend) => backend.scrollback_text(start, end),
         }
     }
 

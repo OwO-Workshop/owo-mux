@@ -17,7 +17,7 @@ use ghostty_vt::render::{
 };
 use ghostty_vt::screen::{
     CellContentTag, CellSemanticContent as GhosttyCellSemanticContent, CellWide, GridRef,
-    Screen as GhosttyScreen,
+    Screen as GhosttyScreen, TrackedGridRef,
 };
 use ghostty_vt::selection::{FormatOptions, Selection};
 use ghostty_vt::style::{
@@ -27,7 +27,7 @@ use ghostty_vt::style::{
 use ghostty_vt::terminal::{
     ClipboardLocation, ClipboardWrite, ClipboardWritePolicy as GhosttyClipboardWritePolicy,
     ColorScheme as GhosttyColorScheme, CursorStyle as GhosttyCursorStyle, Event as GhosttyEvent,
-    Mode, Options, Point, PointCoordinate, ScrollViewport, Terminal,
+    Mode, Options, Point, PointCoordinate, PointSpace, ScrollViewport, Terminal,
 };
 use owo_mux_core::{
     ABSENT_ROW_ID, CellGlyph, CellSemanticContent, CoreError, DEFAULT_TERMINAL_BG,
@@ -36,7 +36,8 @@ use owo_mux_core::{
     TerminalCellStyle, TerminalClipboardWritePolicy, TerminalCursor, TerminalCursorStyle,
     TerminalEvent, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
     TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRowMeta, TerminalScroll,
-    TerminalSize, TerminalSnapshot, TerminalVtConfig, parse_json,
+    TerminalScrollback, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot, TerminalVtConfig,
+    parse_json,
 };
 
 /// Default scrollback memory cap per Session terminal (~10 MB, matching Ghostty defaults).
@@ -505,6 +506,13 @@ struct RowFingerprint {
     generation: u64,
 }
 
+/// Ghostty pin on the bottom active row; how far it moves up in screen rows between updates is how many rows were pruned.
+struct RowSentinel {
+    pin: TrackedGridRef,
+    screen_y: u32,
+    alternate: bool,
+}
+
 /// `TerminalBackend` adapter backed by `libghostty-vt 1.0` (`ghostty-vt`).
 pub struct GhosttyTerminalBackend {
     terminal: Terminal,
@@ -532,6 +540,11 @@ pub struct GhosttyTerminalBackend {
     graphemes_need_compaction: bool,
     has_semantic_prompts: bool,
     bold_is_bright: bool,
+    /// Absolute scrollback row of screen row 0: every row pruned (or invalidated) so far.
+    scrollback_origin: u64,
+    row_sentinel: Option<RowSentinel>,
+    /// Screen rows numbered at the last pin; skipping this many invalidates every older row number.
+    numbered_rows: u64,
 }
 
 impl GhosttyTerminalBackend {
@@ -594,6 +607,89 @@ impl GhosttyTerminalBackend {
             graphemes_need_compaction: false,
             has_semantic_prompts: false,
             bold_is_bright: false,
+            scrollback_origin: 0,
+            row_sentinel: None,
+            numbered_rows: 0,
+        })
+        .map(|mut backend| {
+            backend.refresh_scrollback_origin(false);
+            backend
+        })
+    }
+
+    /// Advances `scrollback_origin` by the rows Ghostty pruned since the last call, then re-pins the bottom active row.
+    ///
+    /// A lost pin, a screen switch, or `invalidate` (resize reflow) moves the origin past every row numbered so far,
+    /// so selections taken before read as evicted instead of pointing at other text.
+    fn track_scrollback_origin(&mut self, invalidate: bool) -> Result<(), CoreError> {
+        let alternate = self.active_screen_is_alternate()?;
+        let previous = self.row_sentinel.take();
+        let pruned = match previous.as_ref() {
+            Some(sentinel) if !invalidate && sentinel.alternate == alternate => sentinel
+                .pin
+                .point(PointSpace::Screen)
+                .map_err(|err| CoreError::backend("ghostty sentinel point", err.to_string()))?
+                .and_then(|point| sentinel.screen_y.checked_sub(point.y))
+                .map(u64::from),
+            _ => None,
+        };
+        let advance = pruned.unwrap_or(self.numbered_rows);
+        self.scrollback_origin = self.scrollback_origin.saturating_add(advance);
+
+        let bottom = Point::Active(PointCoordinate {
+            x: 0,
+            y: u32::from(self.size.rows().saturating_sub(1)),
+        });
+        let pin = match previous {
+            Some(mut sentinel) => {
+                sentinel
+                    .pin
+                    .set(&mut self.terminal, bottom)
+                    .map_err(|err| CoreError::backend("ghostty sentinel set", err.to_string()))?;
+                sentinel.pin
+            }
+            None => self
+                .terminal
+                .track_grid_ref(bottom)
+                .map_err(|err| CoreError::backend("ghostty sentinel track", err.to_string()))?,
+        };
+        let total_rows = self
+            .terminal
+            .total_rows()
+            .map_err(|err| CoreError::backend("ghostty total rows", err.to_string()))?;
+        self.numbered_rows = u64::try_from(total_rows).unwrap_or(u64::MAX);
+        let Some(screen_y) = pin
+            .point(PointSpace::Screen)
+            .map_err(|err| CoreError::backend("ghostty sentinel point", err.to_string()))?
+            .map(|point| point.y)
+        else {
+            return Ok(());
+        };
+        self.row_sentinel = Some(RowSentinel {
+            pin,
+            screen_y,
+            alternate,
+        });
+        Ok(())
+    }
+
+    /// Runs `track_scrollback_origin`, logging a failure and dropping the pin so the next update invalidates old selections.
+    fn refresh_scrollback_origin(&mut self, invalidate: bool) {
+        if let Err(err) = self.track_scrollback_origin(invalidate) {
+            eprintln!("owo-mux failed to track ghostty scrollback origin: {err}");
+            self.row_sentinel = None;
+        }
+    }
+
+    /// Returns the absolute scrollback position of the live viewport.
+    fn current_scrollback(&self) -> Result<TerminalScrollback, CoreError> {
+        let scrollbar = self
+            .terminal
+            .scrollbar()
+            .map_err(|err| CoreError::backend("ghostty scrollbar", err.to_string()))?;
+        Ok(TerminalScrollback {
+            first_row: self.scrollback_origin,
+            viewport_top: self.scrollback_origin.saturating_add(scrollbar.offset),
         })
     }
 
@@ -927,6 +1023,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
         {
             self.has_semantic_prompts = true;
         }
+        self.refresh_scrollback_origin(false);
         Ok(())
     }
 
@@ -942,6 +1039,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
         self.size = size;
         self.last_motion_report = None;
         self.mouse_encoder.reset();
+        self.refresh_scrollback_origin(true);
         Ok(())
     }
 
@@ -954,6 +1052,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
     }
 
     fn snapshot_shared(&mut self) -> Result<Arc<TerminalSnapshot>, CoreError> {
+        let scrollback = self.current_scrollback()?;
         let snapshot = self
             .render_state
             .update(&self.terminal)
@@ -991,10 +1090,14 @@ impl TerminalBackend for GhosttyTerminalBackend {
             && !self.graphemes_need_compaction
             && let Some(backing) = self.backing_snapshot.as_mut()
         {
-            if backing.cursor != cursor || backing.palette != palette {
+            if backing.cursor != cursor
+                || backing.palette != palette
+                || backing.scrollback != scrollback
+            {
                 let mutable = Arc::make_mut(backing);
                 mutable.cursor = cursor;
                 mutable.palette = palette;
+                mutable.scrollback = scrollback;
             }
             return Ok(Arc::clone(backing));
         }
@@ -1020,6 +1123,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
         let target = Arc::make_mut(backing);
         target.cursor = cursor;
         target.palette = palette;
+        target.scrollback = scrollback;
 
         let bit_layout = cell_bit_layout();
         let extraction_result: Result<(), CoreError> = (|| {
@@ -1224,6 +1328,27 @@ impl TerminalBackend for GhosttyTerminalBackend {
             }
         }
         Ok(lines)
+    }
+
+    fn scrollback_text(
+        &mut self,
+        start: TerminalScrollbackPoint,
+        end: TerminalScrollbackPoint,
+    ) -> Result<Option<String>, CoreError> {
+        let screen_point = |point: TerminalScrollbackPoint| {
+            point
+                .row
+                .checked_sub(self.scrollback_origin)
+                .and_then(|y| u32::try_from(y).ok())
+                .map(|y| PointCoordinate { x: point.col, y })
+        };
+        let (Some(start), Some(end)) = (screen_point(start), screen_point(end)) else {
+            return Ok(None);
+        };
+        Ok(
+            format_screen_text(&self.terminal, start, end, MAX_SCROLLBACK_COPY_BYTES)?
+                .map(|text| text.trim_end_matches(['\n', '\r']).to_string()),
+        )
     }
 
     fn scroll_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError> {
@@ -1548,6 +1673,8 @@ impl TerminalBackend for GhosttyTerminalBackend {
         self.backing_snapshot = None;
         self.row_fingerprints.clear();
         self.graphemes_need_compaction = false;
+        // A lower scrollback limit can prune rows right now; count them before the next snapshot.
+        self.refresh_scrollback_origin(false);
     }
 }
 
@@ -1617,6 +1744,8 @@ const OUTPUT_BLOCK_INITIAL_BUF_BYTES: usize = 4 * 1024;
 const RECENT_TEXT_INITIAL_BUF_BYTES: usize = 16 * 1024;
 /// Maximum UTF-8 byte length formatted for one Session's recent terminal text snapshot (256 KiB prevents huge wrapped lines from stalling `Cmd+K` open) (`PROG-051`).
 const MAX_RECENT_TEXT_BYTES: usize = 256 * 1024;
+/// Maximum UTF-8 bytes copied from one scrollback selection (above the ~10 MB default scrollback, so real selections never hit it).
+const MAX_SCROLLBACK_COPY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Clamps non-finite or negative pixel coordinates to `0.0` before passing them to `libghostty-vt`.
 fn sanitize_pixel_coordinate(coord: f32) -> f32 {
@@ -2273,29 +2402,60 @@ fn extract_recent_screen_lines(
     let (Ok(start_y_u32), Ok(end_y_u32)) = (u32::try_from(start_y), u32::try_from(end_y)) else {
         return Ok(None);
     };
-    let end_x = cols.saturating_sub(1);
-    let start_ref = match terminal.grid_ref(Point::Screen(PointCoordinate {
-        x: 0,
-        y: start_y_u32,
-    })) {
+    let Some(text) = format_screen_text(
+        terminal,
+        PointCoordinate {
+            x: 0,
+            y: start_y_u32,
+        },
+        PointCoordinate {
+            x: cols.saturating_sub(1),
+            y: end_y_u32,
+        },
+        MAX_RECENT_TEXT_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r').to_string())
+        .collect();
+    while lines.last().is_some_and(String::is_empty) {
+        let _ = lines.pop();
+    }
+    if lines.len() > max_lines {
+        let start = lines.len().saturating_sub(max_lines);
+        lines.drain(..start);
+    }
+    Ok(Some(lines))
+}
+
+/// Formats screen cells `start..=end` (scrollback + active area) as plain text with soft wraps joined and line ends trimmed.
+///
+/// Returns `Ok(None)` when either point is outside the screen or the text exceeds `max_bytes`.
+fn format_screen_text(
+    terminal: &Terminal,
+    start: PointCoordinate,
+    end: PointCoordinate,
+    max_bytes: usize,
+) -> Result<Option<String>, CoreError> {
+    let start_ref = match terminal.grid_ref(Point::Screen(start)) {
         Ok(grid_ref) => grid_ref,
         Err(GhosttyError::InvalidValue) => return Ok(None),
         Err(err) => {
             return Err(CoreError::backend(
-                "ghostty recent text start ref",
+                "ghostty screen text start ref",
                 err.to_string(),
             ));
         }
     };
-    let end_ref = match terminal.grid_ref(Point::Screen(PointCoordinate {
-        x: end_x,
-        y: end_y_u32,
-    })) {
+    let end_ref = match terminal.grid_ref(Point::Screen(end)) {
         Ok(grid_ref) => grid_ref,
         Err(GhosttyError::InvalidValue) => return Ok(None),
         Err(err) => {
             return Err(CoreError::backend(
-                "ghostty recent text end ref",
+                "ghostty screen text end ref",
                 err.to_string(),
             ));
         }
@@ -2311,18 +2471,18 @@ fn extract_recent_screen_lines(
     };
     let len = match terminal.format_selection_buf(make_options(), &mut buf) {
         Ok(Some(len)) => len,
-        Ok(None) => return Ok(Some(Vec::new())),
+        Ok(None) => return Ok(Some(String::new())),
         Err(GhosttyError::OutOfSpace { required }) => {
-            if required == 0 || required > MAX_RECENT_TEXT_BYTES {
+            if required == 0 || required > max_bytes {
                 return Ok(None);
             }
             buf.resize(required, 0);
             match terminal.format_selection_buf(make_options(), &mut buf) {
                 Ok(Some(len)) => len,
-                Ok(None) => return Ok(Some(Vec::new())),
+                Ok(None) => return Ok(Some(String::new())),
                 Err(err) => {
                     return Err(CoreError::backend(
-                        "ghostty recent text format retry",
+                        "ghostty screen text format retry",
                         err.to_string(),
                     ));
                 }
@@ -2330,27 +2490,14 @@ fn extract_recent_screen_lines(
         }
         Err(err) => {
             return Err(CoreError::backend(
-                "ghostty recent text format",
+                "ghostty screen text format",
                 err.to_string(),
             ));
         }
     };
-    let Some(slice) = buf.get(..len) else {
-        return Ok(None);
-    };
-    let text = String::from_utf8_lossy(slice);
-    let mut lines: Vec<String> = text
-        .split('\n')
-        .map(|line| line.trim_end_matches('\r').to_string())
-        .collect();
-    while lines.last().is_some_and(String::is_empty) {
-        let _ = lines.pop();
-    }
-    if lines.len() > max_lines {
-        let start = lines.len().saturating_sub(max_lines);
-        lines.drain(..start);
-    }
-    Ok(Some(lines))
+    Ok(buf
+        .get(..len)
+        .map(|slice| String::from_utf8_lossy(slice).into_owned()))
 }
 
 /// Converts a core `TerminalRgb` color into `ghostty_vt::RgbColor`.
@@ -2979,6 +3126,155 @@ mod tests {
         let _snap_top = snapshot_and_assert_parity(&mut backend, "tail-scroll-top")?;
         assert_eq!(backend.tail_visible_lines(2)?, scrolled_top_tail);
 
+        Ok(())
+    }
+
+    /// Copies `selection` the way `Cmd+C` does: from `snapshot` when visible, else from Ghostty scrollback.
+    fn copy_anchored(
+        backend: &mut impl TerminalBackend,
+        snapshot: &TerminalSnapshot,
+        selection: owo_mux_core::AnchoredSelection,
+    ) -> Result<Option<String>, CoreError> {
+        crate::terminal_canvas::resolve_anchored_copy_text(
+            Some(snapshot),
+            Some(selection),
+            |start, end| backend.scrollback_text(start, end),
+        )
+    }
+
+    #[test]
+    fn anchored_selection_copies_original_text_after_new_output_and_scrolling()
+    -> Result<(), CoreError> {
+        use owo_mux_core::{AnchoredSelection, TerminalSelection, TerminalSelectionMode};
+
+        // Through the app's wrapper, so a missing forward of `scrollback_text` fails here.
+        let mut backend =
+            crate::app_adapters::AppTerminalBackend::new_live(TerminalSize::new(20, 6, 8, 16)?)?;
+        for idx in 0..4 {
+            backend.feed_bytes(format!("pinned-{idx}\r\n").as_bytes())?;
+        }
+        let before = backend.snapshot_shared()?;
+        let selection = AnchoredSelection::from_viewport(
+            TerminalSelection::new(
+                TerminalCellPoint { col: 0, row: 1 },
+                TerminalCellPoint { col: 7, row: 1 },
+                TerminalSelectionMode::Character,
+            ),
+            before.scrollback,
+        );
+        assert_eq!(
+            copy_anchored(&mut backend, &before, selection)?.as_deref(),
+            Some("pinned-1")
+        );
+
+        for idx in 0..40 {
+            backend.feed_bytes(format!("noise-{idx}\r\n").as_bytes())?;
+        }
+        let after = backend.snapshot_shared()?;
+        assert_ne!(after.row_text_trimmed(1), "pinned-1");
+        assert_eq!(selection.to_viewport(&after), None);
+        assert_eq!(
+            copy_anchored(&mut backend, &after, selection)?.as_deref(),
+            Some("pinned-1"),
+            "copy must return the highlighted text even after output scrolled it away"
+        );
+
+        backend.scroll_viewport(TerminalScroll::Top)?;
+        let top = backend.snapshot_shared()?;
+        let projected = selection.to_viewport(&top).ok_or_else(|| {
+            CoreError::backend("test", "selection must project at scrollback top")
+        })?;
+        assert_eq!(
+            owo_mux_core::extract_selected_text(&top, &projected),
+            "pinned-1"
+        );
+
+        // A drag spanning more than one screen copies every row in between.
+        let multi_screen = AnchoredSelection {
+            anchor: selection.anchor,
+            focus: owo_mux_core::TerminalScrollbackPoint {
+                row: top.scrollback.viewport_top + 12,
+                col: 19,
+            },
+            mode: TerminalSelectionMode::Character,
+        };
+        let copied = copy_anchored(&mut backend, &after, multi_screen)?.unwrap_or_default();
+        assert!(
+            copied.starts_with("pinned-1\npinned-2\npinned-3\nnoise-0\n"),
+            "multi-screen copy: {copied:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_selection_reads_as_evicted_once_scrollback_drops_its_rows() -> Result<(), CoreError>
+    {
+        use owo_mux_core::{
+            AnchoredSelection, TerminalSelection, TerminalSelectionMode, TerminalSettings,
+            ThemeColors,
+        };
+
+        let mut backend = GhosttyTerminalBackend::new(TerminalSize::new(20, 6, 8, 16)?)?;
+        backend.apply_terminal_config(
+            &TerminalSettings {
+                scrollback_limit_bytes: 0,
+                ..TerminalSettings::default()
+            }
+            .to_vt_config(&ThemeColors::default()),
+        );
+        backend.feed_bytes(b"doomed-row\r\n")?;
+        let before = backend.snapshot_shared()?;
+        let selection = AnchoredSelection::from_viewport(
+            TerminalSelection::new(
+                TerminalCellPoint { col: 0, row: 0 },
+                TerminalCellPoint { col: 9, row: 0 },
+                TerminalSelectionMode::Character,
+            ),
+            before.scrollback,
+        );
+        assert!(!selection.is_evicted(before.scrollback));
+
+        for idx in 0..30 {
+            backend.feed_bytes(format!("flood-{idx}\r\n").as_bytes())?;
+        }
+        let after = backend.snapshot_shared()?;
+        assert!(selection.is_evicted(after.scrollback));
+        assert_eq!(selection.to_viewport(&after), None);
+        assert_eq!(copy_anchored(&mut backend, &after, selection)?, None);
+        assert_eq!(
+            backend.scrollback_text(selection.anchor, selection.focus)?,
+            None
+        );
+
+        // One feed larger than the whole scrollback prunes the sentinel pin itself; that must evict, not misplace.
+        let single_feed = AnchoredSelection::from_viewport(
+            TerminalSelection::new(
+                TerminalCellPoint { col: 0, row: 2 },
+                TerminalCellPoint { col: 5, row: 2 },
+                TerminalSelectionMode::Character,
+            ),
+            after.scrollback,
+        );
+        let burst: String = (0..200).map(|idx| format!("burst-{idx}\r\n")).collect();
+        backend.feed_bytes(burst.as_bytes())?;
+        let after_burst = backend.snapshot_shared()?;
+        assert!(single_feed.is_evicted(after_burst.scrollback));
+        assert_eq!(
+            copy_anchored(&mut backend, &after_burst, single_feed)?,
+            None
+        );
+
+        // Resize reflows rows, so selections taken before it read as evicted too.
+        let live = AnchoredSelection::from_viewport(
+            TerminalSelection::new(
+                TerminalCellPoint { col: 0, row: 0 },
+                TerminalCellPoint { col: 3, row: 0 },
+                TerminalSelectionMode::Character,
+            ),
+            after.scrollback,
+        );
+        backend.resize(TerminalSize::new(16, 6, 8, 16)?)?;
+        assert!(live.is_evicted(backend.snapshot_shared()?.scrollback));
         Ok(())
     }
 

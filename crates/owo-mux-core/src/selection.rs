@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 
-use crate::terminal::{TerminalCell, TerminalSnapshot};
+use crate::terminal::{
+    TerminalCell, TerminalScrollback, TerminalScrollbackPoint, TerminalSnapshot,
+};
 
 /// 0-based cell coordinate inside the active terminal viewport.
 ///
@@ -75,6 +77,140 @@ pub struct TerminalSelection {
     pub anchor: TerminalCellPoint,
     pub focus: TerminalCellPoint,
     pub mode: TerminalSelectionMode,
+}
+
+/// Text selection pinned to absolute scrollback rows, so it survives scrolling and new output (Ghostty selection-pin model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnchoredSelection {
+    pub anchor: TerminalScrollbackPoint,
+    pub focus: TerminalScrollbackPoint,
+    pub mode: TerminalSelectionMode,
+}
+
+impl AnchoredSelection {
+    /// Pins a viewport `selection` to the absolute rows `scrollback` maps it onto.
+    pub fn from_viewport(selection: TerminalSelection, scrollback: TerminalScrollback) -> Self {
+        Self {
+            anchor: scrollback.point_at(selection.anchor),
+            focus: scrollback.point_at(selection.focus),
+            mode: selection.mode,
+        }
+    }
+
+    /// Returns a copy with its moving `focus` extended to `point` (Shift+click or drag).
+    pub const fn extend_to(self, point: TerminalScrollbackPoint) -> Self {
+        Self {
+            anchor: self.anchor,
+            focus: point,
+            mode: self.mode,
+        }
+    }
+
+    /// Returns `true` once any selected row has been evicted from scrollback.
+    pub fn is_evicted(&self, scrollback: TerminalScrollback) -> bool {
+        self.anchor.min(self.focus).row < scrollback.first_row
+    }
+
+    /// Returns `true` when both endpoints sit inside `snapshot`'s viewport.
+    pub fn is_fully_visible(&self, snapshot: &TerminalSnapshot) -> bool {
+        viewport_row(snapshot, self.anchor.row).is_some()
+            && viewport_row(snapshot, self.focus.row).is_some()
+    }
+
+    /// Projects this selection onto `snapshot`'s viewport, clamping endpoints scrolled off either edge.
+    ///
+    /// Returns `None` when the selection was evicted or lies wholly above or below the viewport.
+    pub fn to_viewport(&self, snapshot: &TerminalSnapshot) -> Option<TerminalSelection> {
+        if self.is_evicted(snapshot.scrollback) {
+            return None;
+        }
+        let top = snapshot.scrollback.viewport_top;
+        let bottom = top.checked_add(u64::try_from(snapshot.row_count()).ok()?)?;
+        let (start, end) = (self.anchor.min(self.focus), self.anchor.max(self.focus));
+        if end.row < top || start.row >= bottom {
+            return None;
+        }
+        Some(TerminalSelection::new(
+            project_point(snapshot, self.anchor)?,
+            project_point(snapshot, self.focus)?,
+            self.mode,
+        ))
+    }
+
+    /// Resolves inclusive absolute `(start, end)` copy bounds, expanding word/line mode on visible endpoints.
+    ///
+    /// Endpoints off-screen keep their pinned cell (line mode widens it to the full row); `None` once evicted.
+    /// shortcut: off-screen endpoints skip word expansion, upgrade if word-drag copies across screens look clipped.
+    pub fn scrollback_bounds(
+        &self,
+        snapshot: &TerminalSnapshot,
+    ) -> Option<(TerminalScrollbackPoint, TerminalScrollbackPoint)> {
+        if self.is_evicted(snapshot.scrollback) {
+            return None;
+        }
+        let last_col = snapshot.cols.checked_sub(1)?;
+        let visible = self
+            .to_viewport(snapshot)
+            .and_then(|viewport| viewport.normalized_bounds(snapshot));
+        let pinned = |point: TerminalScrollbackPoint, line_col: u16| TerminalScrollbackPoint {
+            row: point.row,
+            col: if self.mode == TerminalSelectionMode::Line {
+                line_col
+            } else {
+                point.col.min(last_col)
+            },
+        };
+        let (start, end) = (self.anchor.min(self.focus), self.anchor.max(self.focus));
+        let start = match (viewport_row(snapshot, start.row), visible) {
+            (Some(_), Some((view_start, _))) => snapshot.scrollback.point_at(view_start),
+            _ => pinned(start, 0),
+        };
+        let end = match (viewport_row(snapshot, end.row), visible) {
+            (Some(_), Some((_, view_end))) => snapshot.scrollback.point_at(view_end),
+            _ => pinned(end, last_col),
+        };
+        Some((start, end))
+    }
+}
+
+impl TerminalScrollback {
+    /// Maps viewport `point` to the absolute scrollback cell it shows.
+    pub fn point_at(self, point: TerminalCellPoint) -> TerminalScrollbackPoint {
+        TerminalScrollbackPoint {
+            row: self.viewport_top.saturating_add(u64::from(point.row)),
+            col: point.col,
+        }
+    }
+}
+
+/// Returns the viewport row showing absolute `row` in `snapshot`, or `None` when it is off-screen.
+fn viewport_row(snapshot: &TerminalSnapshot, row: u64) -> Option<u16> {
+    let offset = row.checked_sub(snapshot.scrollback.viewport_top)?;
+    let offset = usize::try_from(offset).ok()?;
+    if offset >= snapshot.row_count() {
+        return None;
+    }
+    u16::try_from(offset).ok()
+}
+
+/// Projects absolute `point` onto `snapshot`'s viewport, clamping rows above to the first cell and rows below to the last.
+fn project_point(
+    snapshot: &TerminalSnapshot,
+    point: TerminalScrollbackPoint,
+) -> Option<TerminalCellPoint> {
+    if let Some(row) = viewport_row(snapshot, point.row) {
+        return Some(TerminalCellPoint {
+            col: point.col,
+            row,
+        });
+    }
+    if point.row < snapshot.scrollback.viewport_top {
+        return Some(TerminalCellPoint { col: 0, row: 0 });
+    }
+    Some(TerminalCellPoint {
+        col: snapshot.cols.checked_sub(1)?,
+        row: u16::try_from(snapshot.row_count().checked_sub(1)?).ok()?,
+    })
 }
 
 /// Character class used by double-click word selection to group contiguous word, whitespace, or delimiter runs.

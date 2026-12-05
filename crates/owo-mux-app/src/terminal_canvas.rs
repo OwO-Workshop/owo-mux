@@ -8,13 +8,14 @@ use gpui::{
     fill, outline, px, rgb,
 };
 use owo_mux_core::{
-    ABSENT_ROW_ID, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG,
-    DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TERMINAL_LINE_HEIGHT_PX, MAX_TERMINAL_PADDING_PX,
-    SessionId, SmartCopyTarget, TerminalCell, TerminalCellPoint, TerminalCellStyle,
-    TerminalCursorStyle, TerminalGridGeometry, TerminalLinkSpan, TerminalMouseButton,
-    TerminalMouseSurface, TerminalPalette, TerminalPalettePreset, TerminalRgb, TerminalRowMeta,
-    TerminalSelection, TerminalSelectionMode, TerminalSettings, TerminalSize, TerminalSnapshot,
-    ThemeColors, extract_selected_text, hit_test_terminal_cell,
+    ABSENT_ROW_ID, AnchoredSelection, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR,
+    DEFAULT_TERMINAL_FG, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TERMINAL_LINE_HEIGHT_PX,
+    MAX_TERMINAL_PADDING_PX, SessionId, SmartCopyTarget, TerminalCell, TerminalCellPoint,
+    TerminalCellStyle, TerminalCursorStyle, TerminalGridGeometry, TerminalLinkSpan,
+    TerminalMouseButton, TerminalMouseSurface, TerminalPalette, TerminalPalettePreset, TerminalRgb,
+    TerminalRowMeta, TerminalScrollback, TerminalScrollbackPoint, TerminalSelection,
+    TerminalSelectionMode, TerminalSettings, TerminalSize, TerminalSnapshot, ThemeColors,
+    extract_selected_text, hit_test_terminal_cell,
 };
 #[cfg(test)]
 use owo_mux_core::{is_safe_openable_url, resolve_smart_copy_target};
@@ -38,6 +39,8 @@ pub const TERMINAL_LINE_HEIGHT_PX: f32 = DEFAULT_TERMINAL_LINE_HEIGHT_PX;
 pub const TERMINAL_PADDING_PX: f32 = 10.0;
 /// Fallback monospace advance width when CoreText reports zero width.
 const FALLBACK_CELL_WIDTH_PX: f32 = 7.8;
+/// Most lines one pointer move past the canvas edge auto-scrolls a selection drag.
+const MAX_DRAG_AUTOSCROLL_LINES: usize = 5;
 /// Minimum terminal grid width in columns.
 const MIN_TERMINAL_COLS: u16 = 1;
 /// Minimum terminal grid height in rows.
@@ -1494,8 +1497,8 @@ pub struct TerminalSelectionState {
     line_height_px: f32,
     padding_x_px: f32,
     padding_y_px: f32,
-    selection: Option<(SessionId, TerminalSelection)>,
-    drag_anchor: Option<(SessionId, TerminalCellPoint)>,
+    selection: Option<(SessionId, AnchoredSelection)>,
+    drag_anchor: Option<(SessionId, TerminalScrollbackPoint)>,
     drag_mode: TerminalSelectionMode,
     context_menu: Option<(SessionId, TerminalContextMenuState)>,
     reported_button: Option<(SessionId, TerminalMouseButton)>,
@@ -1562,12 +1565,71 @@ impl TerminalSelectionState {
         self.padding_y_px = sanitize_padding_px(padding_y_px);
     }
 
-    /// Returns the active selection when it belongs to `active_session_id`.
-    pub fn selection_for(&self, active_session_id: Option<SessionId>) -> Option<TerminalSelection> {
+    /// Returns the scrollback-anchored selection when it belongs to `active_session_id`.
+    pub fn anchored_selection_for(
+        &self,
+        active_session_id: Option<SessionId>,
+    ) -> Option<AnchoredSelection> {
         let active_id = active_session_id?;
         self.selection
             .filter(|(session_id, _)| *session_id == active_id)
             .map(|(_, selection)| selection)
+    }
+
+    /// Returns `true` when `active_session_id` owns a selection, visible or scrolled away.
+    pub fn has_selection_for(&self, active_session_id: Option<SessionId>) -> bool {
+        self.anchored_selection_for(active_session_id).is_some()
+    }
+
+    /// Projects the active selection onto `snapshot`'s viewport, or `None` when evicted or scrolled fully out of view.
+    pub fn selection_for(
+        &self,
+        active_session_id: Option<SessionId>,
+        snapshot: &TerminalSnapshot,
+    ) -> Option<TerminalSelection> {
+        self.anchored_selection_for(active_session_id)?
+            .to_viewport(snapshot)
+    }
+
+    /// Drops `session_id`'s selection once its rows were evicted from that Session's `scrollback`, returning `true` if dropped.
+    pub fn clear_if_evicted(
+        &mut self,
+        session_id: Option<SessionId>,
+        scrollback: TerminalScrollback,
+    ) -> bool {
+        if self
+            .anchored_selection_for(session_id)
+            .is_some_and(|selection| selection.is_evicted(scrollback))
+        {
+            self.selection = None;
+            self.drag_anchor = None;
+            return true;
+        }
+        false
+    }
+
+    /// Lines to auto-scroll while a selection drag sits `position` past the canvas top (negative) or bottom (positive) edge.
+    pub fn drag_autoscroll_lines(&self, position: Point<Pixels>) -> isize {
+        let Some(bounds) = self.canvas_bounds else {
+            return 0;
+        };
+        let y = f32::from(position.y);
+        let top = f32::from(bounds.origin.y);
+        let bottom = top + f32::from(bounds.size.height);
+        let overshoot = if y < top {
+            y - top
+        } else if y > bottom {
+            y - bottom
+        } else {
+            return 0;
+        };
+        if !overshoot.is_finite() {
+            return 0;
+        }
+        let lines = (overshoot.abs() / self.line_height_px)
+            .ceil()
+            .min(MAX_DRAG_AUTOSCROLL_LINES as f32) as isize;
+        if overshoot < 0.0 { -lines } else { lines }
     }
 
     /// Returns the open right-click context menu state when it belongs to `active_session_id`.
@@ -1718,7 +1780,7 @@ impl TerminalSelectionState {
         let (pending_session, down_cell) = self.pending_click_cursor.take()?;
         let active_id = active_session_id?;
         if active_id != pending_session
-            || self.selection_for(Some(active_id)).is_some()
+            || self.has_selection_for(Some(active_id))
             || !self.contains_point(position)
         {
             return None;
@@ -1744,8 +1806,12 @@ impl TerminalSelectionState {
         self.drag_anchor = None;
         self.context_menu = None;
         self.pending_click_cursor = None;
-        self.selection =
-            TerminalSelection::select_all(snapshot).map(|selection| (session_id, selection));
+        self.selection = TerminalSelection::select_all(snapshot).map(|selection| {
+            (
+                session_id,
+                AnchoredSelection::from_viewport(selection, snapshot.scrollback),
+            )
+        });
     }
 
     /// Hit-tests window `position` against cached terminal canvas bounds and `snapshot` dimensions.
@@ -1772,17 +1838,21 @@ impl TerminalSelectionState {
     }
 
     /// Handles left `mouse_down` on the terminal canvas (single click, double-click word, triple-click line, Shift+click).
+    ///
+    /// `scrollback` is the position of the viewport `cell` was hit-tested against, pinning the selection to that text.
     pub fn handle_left_mouse_down(
         &mut self,
         session_id: SessionId,
         cell: TerminalCellPoint,
         click_count: usize,
         shift: bool,
+        scrollback: TerminalScrollback,
     ) {
+        let cell = scrollback.point_at(cell);
         self.context_menu = None;
         self.pending_click_cursor = None;
         self.reported_button = None;
-        if shift && let Some(existing) = self.selection_for(Some(session_id)) {
+        if shift && let Some(existing) = self.anchored_selection_for(Some(session_id)) {
             self.selection = Some((session_id, existing.extend_to(cell)));
             self.drag_anchor = Some((session_id, existing.anchor));
             self.drag_mode = existing.mode;
@@ -1800,7 +1870,11 @@ impl TerminalSelectionState {
                 self.drag_mode = TerminalSelectionMode::Word;
                 self.selection = Some((
                     session_id,
-                    TerminalSelection::new(cell, cell, TerminalSelectionMode::Word),
+                    AnchoredSelection {
+                        anchor: cell,
+                        focus: cell,
+                        mode: TerminalSelectionMode::Word,
+                    },
                 ));
             }
             _ => {
@@ -1808,7 +1882,11 @@ impl TerminalSelectionState {
                 self.drag_mode = TerminalSelectionMode::Line;
                 self.selection = Some((
                     session_id,
-                    TerminalSelection::new(cell, cell, TerminalSelectionMode::Line),
+                    AnchoredSelection {
+                        anchor: cell,
+                        focus: cell,
+                        mode: TerminalSelectionMode::Line,
+                    },
                 ));
             }
         }
@@ -1836,15 +1914,20 @@ impl TerminalSelectionState {
         let Some(cell) = self.hit_test(position, snapshot) else {
             return false;
         };
+        let cell = snapshot.scrollback.point_at(cell);
 
-        let existing = self.selection_for(Some(drag_session_id));
+        let existing = self.anchored_selection_for(Some(drag_session_id));
         let next_selection = match self.drag_mode {
             TerminalSelectionMode::Character => {
                 if cell != anchor || existing.is_some() {
                     self.pending_click_cursor = None;
                     Some((
                         drag_session_id,
-                        TerminalSelection::new(anchor, cell, TerminalSelectionMode::Character),
+                        AnchoredSelection {
+                            anchor,
+                            focus: cell,
+                            mode: TerminalSelectionMode::Character,
+                        },
                     ))
                 } else {
                     None
@@ -1852,7 +1935,14 @@ impl TerminalSelectionState {
             }
             mode => {
                 self.pending_click_cursor = None;
-                Some((drag_session_id, TerminalSelection::new(anchor, cell, mode)))
+                Some((
+                    drag_session_id,
+                    AnchoredSelection {
+                        anchor,
+                        focus: cell,
+                        mode,
+                    },
+                ))
             }
         };
 
@@ -1879,14 +1969,38 @@ pub fn resolve_selected_copy_text(
     if text.is_empty() { None } else { Some(text) }
 }
 
-/// Resolves copyable text for `Cmd+Shift+C`: prefers an active non-empty selection without querying
-/// the terminal engine, falling back to `load_visible_text` when nothing is selected.
-pub fn resolve_cmd_shift_c_copy_text<E>(
+/// Extracts copy text for an anchored `selection`: from `snapshot` when fully visible, else through
+/// `load_scrollback_text` so rows scrolled away or overwritten on screen still copy exactly what was selected.
+pub fn resolve_anchored_copy_text<E>(
     snapshot: Option<&TerminalSnapshot>,
-    selection: Option<TerminalSelection>,
+    selection: Option<AnchoredSelection>,
+    load_scrollback_text: impl FnOnce(
+        TerminalScrollbackPoint,
+        TerminalScrollbackPoint,
+    ) -> Result<Option<String>, E>,
+) -> Result<Option<String>, E> {
+    let (Some(snapshot), Some(selection)) = (snapshot, selection) else {
+        return Ok(None);
+    };
+    if selection.is_fully_visible(snapshot) {
+        return Ok(resolve_selected_copy_text(
+            Some(snapshot),
+            selection.to_viewport(snapshot),
+        ));
+    }
+    let Some((start, end)) = selection.scrollback_bounds(snapshot) else {
+        return Ok(None);
+    };
+    Ok(load_scrollback_text(start, end)?.filter(|text| !text.trim().is_empty()))
+}
+
+/// Resolves copyable text for `Cmd+Shift+C`: prefers already-resolved non-empty `selected` text,
+/// falling back to `load_visible_text` when nothing is selected.
+pub fn resolve_cmd_shift_c_copy_text<E>(
+    selected: Option<String>,
     load_visible_text: impl FnOnce() -> Result<Option<String>, E>,
 ) -> Result<Option<String>, E> {
-    if let Some(selected) = resolve_selected_copy_text(snapshot, selection) {
+    if let Some(selected) = selected.filter(|text| !text.is_empty()) {
         return Ok(Some(selected));
     }
     Ok(load_visible_text()?.filter(|text| !text.is_empty()))
@@ -3447,6 +3561,7 @@ mod tests {
             graphemes: Vec::new(),
             cursor: TerminalCursor::new(0, 0, true),
             palette: TerminalPalette::default(),
+            scrollback: Default::default(),
         }
     }
 
@@ -3621,12 +3736,197 @@ mod tests {
                 output_block: None,
             },
         );
-        assert!(state.selection_for(Some(session_a)).is_some());
+        assert!(state.selection_for(Some(session_a), &snapshot).is_some());
         assert!(state.context_menu_for(Some(session_a)).is_some());
 
-        assert_eq!(state.selection_for(Some(session_b)), None);
+        assert_eq!(state.selection_for(Some(session_b), &snapshot), None);
         assert_eq!(state.context_menu_for(Some(session_b)), None);
-        assert_eq!(state.selection_for(None), None);
+        assert_eq!(state.selection_for(None, &snapshot), None);
+    }
+
+    #[test]
+    fn selection_state_keeps_selection_pinned_to_text_across_scrolling_and_eviction() {
+        let snapshot = sample_snapshot();
+        let session_a = SessionId::new(1);
+        let mut state = TerminalSelectionState::new(8.0);
+        let mut scrolled = sample_snapshot();
+        scrolled.scrollback = TerminalScrollback {
+            first_row: 0,
+            viewport_top: 4,
+        };
+
+        // Selected while the viewport showed absolute rows 4..7.
+        state.handle_left_mouse_down(
+            session_a,
+            TerminalCellPoint { col: 0, row: 1 },
+            3,
+            false,
+            scrolled.scrollback,
+        );
+        assert_eq!(
+            state.selection_for(Some(session_a), &scrolled),
+            Some(TerminalSelection::new(
+                TerminalCellPoint { col: 0, row: 1 },
+                TerminalCellPoint { col: 0, row: 1 },
+                TerminalSelectionMode::Line,
+            ))
+        );
+
+        // Scrolled up two rows: absolute row 5 drops below the 3-row viewport, yet the selection stays.
+        let mut up = sample_snapshot();
+        up.scrollback = TerminalScrollback {
+            first_row: 0,
+            viewport_top: 2,
+        };
+        assert_eq!(state.selection_for(Some(session_a), &up), None);
+        assert!(state.has_selection_for(Some(session_a)));
+        let mut one_up = sample_snapshot();
+        one_up.scrollback = TerminalScrollback {
+            first_row: 0,
+            viewport_top: 3,
+        };
+        assert_eq!(
+            state
+                .selection_for(Some(session_a), &one_up)
+                .map(|selection| selection.anchor.row),
+            Some(2)
+        );
+
+        let evicting = TerminalScrollback {
+            first_row: 6,
+            viewport_top: 6,
+        };
+        assert!(!state.clear_if_evicted(Some(session_a), snapshot.scrollback));
+        // Another Session's row numbers never evict this Session's selection.
+        assert!(!state.clear_if_evicted(Some(SessionId::new(2)), evicting));
+        assert!(state.clear_if_evicted(Some(session_a), evicting));
+        assert!(!state.has_selection_for(Some(session_a)));
+    }
+
+    #[test]
+    fn selection_drag_keeps_extending_after_the_viewport_scrolls() {
+        let session_a = SessionId::new(1);
+        let mut state = TerminalSelectionState::new(8.0);
+        let bounds = Bounds::new(
+            Point::new(px(100.0), px(50.0)),
+            Size::new(px(120.0), px(80.0)),
+        );
+        state.update_geometry(bounds, 8.0, TERMINAL_LINE_HEIGHT_PX);
+        let mut top = sample_snapshot();
+        top.scrollback = TerminalScrollback {
+            first_row: 0,
+            viewport_top: 10,
+        };
+        state.handle_left_mouse_down(
+            session_a,
+            TerminalCellPoint { col: 2, row: 0 },
+            1,
+            false,
+            top.scrollback,
+        );
+
+        // Auto-scroll moved the viewport down 5 rows; dragging past the bottom lands on the new last row.
+        let mut scrolled = sample_snapshot();
+        scrolled.scrollback = TerminalScrollback {
+            first_row: 0,
+            viewport_top: 15,
+        };
+        let below_canvas = Point::new(px(140.0), px(500.0));
+        assert!(state.handle_mouse_drag(Some(session_a), below_canvas, true, Some(&scrolled)));
+        let anchored = state.anchored_selection_for(Some(session_a));
+        assert_eq!(
+            anchored.map(|selection| (selection.anchor, selection.focus.row)),
+            Some((TerminalScrollbackPoint { row: 10, col: 2 }, 17))
+        );
+        // The anchor scrolled off the top, so the highlight clamps to the first visible cell.
+        assert_eq!(
+            state
+                .selection_for(Some(session_a), &scrolled)
+                .map(|selection| selection.anchor),
+            Some(TerminalCellPoint { col: 0, row: 0 })
+        );
+    }
+
+    #[test]
+    fn drag_autoscroll_lines_scrolls_only_past_the_canvas_edges() {
+        let mut state = TerminalSelectionState::new(8.0);
+        let bounds = Bounds::new(
+            Point::new(px(100.0), px(50.0)),
+            Size::new(px(120.0), px(80.0)),
+        );
+        assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(10.0))),
+            0
+        );
+        state.update_geometry(bounds, 8.0, 20.0);
+        assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(90.0))),
+            0
+        );
+        assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(45.0))),
+            -1
+        );
+        assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(171.0))),
+            3
+        );
+        assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(-5_000.0))),
+            -(MAX_DRAG_AUTOSCROLL_LINES as isize)
+        );
+        assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(f32::NAN))),
+            0
+        );
+    }
+
+    #[test]
+    fn resolve_anchored_copy_text_reads_snapshot_when_visible_and_scrollback_otherwise() {
+        let snapshot = sample_snapshot();
+        let visible = AnchoredSelection::from_viewport(
+            TerminalSelection::new(
+                TerminalCellPoint { col: 0, row: 1 },
+                TerminalCellPoint { col: 5, row: 1 },
+                TerminalSelectionMode::Character,
+            ),
+            snapshot.scrollback,
+        );
+        let from_snapshot =
+            resolve_anchored_copy_text::<&str>(Some(&snapshot), Some(visible), |_, _| {
+                Err("visible selections must not query scrollback")
+            });
+        assert_eq!(from_snapshot, Ok(Some("second".to_string())));
+
+        let mut scrolled = sample_snapshot();
+        scrolled.scrollback = TerminalScrollback {
+            first_row: 0,
+            viewport_top: 10,
+        };
+        let from_scrollback =
+            resolve_anchored_copy_text::<&str>(Some(&scrolled), Some(visible), |start, end| {
+                assert_eq!(
+                    (start, end),
+                    (
+                        TerminalScrollbackPoint { row: 1, col: 0 },
+                        TerminalScrollbackPoint { row: 1, col: 5 }
+                    )
+                );
+                Ok(Some("second".to_string()))
+            });
+        assert_eq!(from_scrollback, Ok(Some("second".to_string())));
+
+        scrolled.scrollback.first_row = 2;
+        assert_eq!(
+            resolve_anchored_copy_text::<&str>(Some(&scrolled), Some(visible), |_, _| {
+                Err("evicted selections must not query scrollback")
+            }),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_anchored_copy_text::<&str>(Some(&snapshot), None, |_, _| Ok(None)),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -3722,14 +4022,26 @@ mod tests {
             assert!((sy - 14.0).abs() < 0.01);
         }
 
-        state.handle_left_mouse_down(session_a, TerminalCellPoint { col: 2, row: 0 }, 1, false);
+        state.handle_left_mouse_down(
+            session_a,
+            TerminalCellPoint { col: 2, row: 0 },
+            1,
+            false,
+            snapshot.scrollback,
+        );
         state.arm_click_to_cursor(session_a, TerminalCellPoint { col: 2, row: 0 });
         assert_eq!(
             state.take_click_to_cursor_target(Some(session_a), cell_2_0_pos, Some(&snapshot)),
             Some(TerminalCellPoint { col: 2, row: 0 })
         );
 
-        state.handle_left_mouse_down(session_a, TerminalCellPoint { col: 2, row: 0 }, 1, false);
+        state.handle_left_mouse_down(
+            session_a,
+            TerminalCellPoint { col: 2, row: 0 },
+            1,
+            false,
+            snapshot.scrollback,
+        );
         state.arm_click_to_cursor(session_a, TerminalCellPoint { col: 2, row: 0 });
         assert!(state.handle_mouse_drag(Some(session_a), cell_4_0_pos, true, Some(&snapshot)));
         assert!(state.handle_mouse_drag(Some(session_a), cell_2_0_pos, true, Some(&snapshot)));
@@ -3749,7 +4061,7 @@ mod tests {
         assert_eq!(state.reported_button_for(Some(session_a)), None);
 
         let origin_cell = TerminalCellPoint { col: 0, row: 0 };
-        state.handle_left_mouse_down(session_a, origin_cell, 1, false);
+        state.handle_left_mouse_down(session_a, origin_cell, 1, false, snapshot.scrollback);
         state.arm_click_to_cursor(session_a, origin_cell);
         assert_eq!(
             state.take_click_to_cursor_target(
@@ -3760,11 +4072,23 @@ mod tests {
             None
         );
 
-        state.handle_left_mouse_down(session_a, TerminalCellPoint { col: 0, row: 0 }, 2, false);
-        assert!(state.selection_for(Some(session_a)).is_some());
-        state.handle_left_mouse_down(session_a, TerminalCellPoint { col: 6, row: 0 }, 2, false);
+        state.handle_left_mouse_down(
+            session_a,
+            TerminalCellPoint { col: 0, row: 0 },
+            2,
+            false,
+            snapshot.scrollback,
+        );
+        assert!(state.selection_for(Some(session_a), &snapshot).is_some());
+        state.handle_left_mouse_down(
+            session_a,
+            TerminalCellPoint { col: 6, row: 0 },
+            2,
+            false,
+            snapshot.scrollback,
+        );
         assert_eq!(
-            state.selection_for(Some(session_a)),
+            state.selection_for(Some(session_a), &snapshot),
             Some(TerminalSelection::new(
                 TerminalCellPoint { col: 6, row: 0 },
                 TerminalCellPoint { col: 6, row: 0 },
@@ -3860,34 +4184,36 @@ mod tests {
 
         let mut loaded_when_selected = false;
         assert_eq!(
-            resolve_cmd_shift_c_copy_text::<&str>(Some(&snapshot), Some(word_sel), || {
-                loaded_when_selected = true;
-                Ok(Some("full visible".to_string()))
-            }),
+            resolve_cmd_shift_c_copy_text::<&str>(
+                resolve_selected_copy_text(Some(&snapshot), Some(word_sel)),
+                || {
+                    loaded_when_selected = true;
+                    Ok(Some("full visible".to_string()))
+                }
+            ),
             Ok(Some("hello".to_string()))
         );
         assert!(!loaded_when_selected);
 
         assert_eq!(
-            resolve_cmd_shift_c_copy_text::<&str>(Some(&snapshot), Some(blank_sel), || {
+            resolve_cmd_shift_c_copy_text::<&str>(
+                resolve_selected_copy_text(Some(&snapshot), Some(blank_sel)),
+                || { Ok(Some("full visible".to_string())) }
+            ),
+            Ok(Some("full visible".to_string()))
+        );
+        assert_eq!(
+            resolve_cmd_shift_c_copy_text::<&str>(None, || {
                 Ok(Some("full visible".to_string()))
             }),
             Ok(Some("full visible".to_string()))
         );
         assert_eq!(
-            resolve_cmd_shift_c_copy_text::<&str>(Some(&snapshot), None, || {
-                Ok(Some("full visible".to_string()))
-            }),
-            Ok(Some("full visible".to_string()))
-        );
-        assert_eq!(
-            resolve_cmd_shift_c_copy_text::<&str>(Some(&snapshot), None, || Ok(
-                Some(String::new())
-            )),
+            resolve_cmd_shift_c_copy_text::<&str>(None, || Ok(Some(String::new()))),
             Ok(None)
         );
         assert_eq!(
-            resolve_cmd_shift_c_copy_text::<&str>(Some(&snapshot), None, || Err("vt error")),
+            resolve_cmd_shift_c_copy_text::<&str>(None, || Err("vt error")),
             Err("vt error")
         );
 
@@ -3934,6 +4260,7 @@ mod tests {
             graphemes: Vec::new(),
             cursor: owo_mux_core::TerminalCursor::hidden(),
             palette: TerminalPalette::default(),
+            scrollback: Default::default(),
         };
         assert_eq!(
             resolve_cmd_click_open_url(&www_snapshot, TerminalCellPoint { col: 8, row: 0 }, None)
@@ -4355,6 +4682,7 @@ mod tests {
             graphemes: Vec::new(),
             cursor: TerminalCursor::hidden(),
             palette: TerminalPalette::default(),
+            scrollback: Default::default(),
         };
 
         let mut scratch = ShapingScratch::default();
@@ -4719,6 +5047,7 @@ mod tests {
             graphemes: Vec::new(),
             cursor: TerminalCursor::new(2, 0, true),
             palette: TerminalPalette::default(),
+            scrollback: Default::default(),
         };
 
         let bounds = Bounds::new(
@@ -5037,6 +5366,7 @@ mod tests {
             graphemes: Vec::new(),
             cursor: TerminalCursor::hidden(),
             palette: TerminalPalette::default(),
+            scrollback: Default::default(),
         };
         let mut scratch = ShapingScratch::default();
         plan_row_shaping_segments(
@@ -5087,6 +5417,7 @@ mod tests {
             graphemes: Vec::new(),
             cursor: TerminalCursor::hidden(),
             palette: TerminalPalette::default(),
+            scrollback: Default::default(),
         };
         let bounds = Bounds::new(
             Point::new(px(0.0), px(0.0)),
@@ -5171,6 +5502,7 @@ mod tests {
             graphemes: vec![" \u{0301}".to_string()],
             cursor: TerminalCursor::hidden(),
             palette: TerminalPalette::default(),
+            scrollback: Default::default(),
         };
         let mut grapheme_cache = ShapedRowCache::<MockShapedLine>::default();
         let mut grapheme_surface = ParitySurface::new(None);
@@ -5348,6 +5680,7 @@ mod tests {
             graphemes: Vec::new(),
             cursor: TerminalCursor::new(1, 0, true),
             palette: TerminalPalette::default(),
+            scrollback: Default::default(),
         };
         let mut cache = ShapedRowCache::<MockShapedLine>::default();
         let mut surface = CursorSpySurface::new();
@@ -5741,6 +6074,7 @@ mod tests {
             graphemes: Vec::new(),
             cursor: TerminalCursor::hidden(),
             palette: TerminalPalette::default(),
+            scrollback: Default::default(),
         };
         let bounds = Bounds::new(
             Point::new(px(0.0), px(0.0)),

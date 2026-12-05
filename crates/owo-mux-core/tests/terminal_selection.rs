@@ -1,10 +1,11 @@
 #![cfg(feature = "sim")]
 
 use owo_mux_core::{
-    CellGlyph, CockpitRuntime, CoreError, Host, HostId, MAX_OSC52_CLIPBOARD_BYTES,
-    SimSessionBackend, SimTerminalBackend, SmartCopyTarget, TerminalBackend, TerminalCell,
-    TerminalCellPoint, TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalGridGeometry,
-    TerminalLinkRowSpan, TerminalLinkSpan, TerminalPalette, TerminalRowMeta, TerminalScroll,
+    AnchoredSelection, CellGlyph, CockpitRuntime, CoreError, Host, HostId,
+    MAX_OSC52_CLIPBOARD_BYTES, SimSessionBackend, SimTerminalBackend, SmartCopyTarget,
+    TerminalBackend, TerminalCell, TerminalCellPoint, TerminalCellStyle, TerminalCursor,
+    TerminalEvent, TerminalGridGeometry, TerminalLinkRowSpan, TerminalLinkSpan, TerminalPalette,
+    TerminalRowMeta, TerminalScroll, TerminalScrollback, TerminalScrollbackPoint,
     TerminalSelection, TerminalSelectionMode, TerminalSize, TerminalSnapshot,
     extract_logical_line_at, extract_openable_url_span_at, extract_selected_text,
     extract_smart_target_at, extract_word_at, hit_test_terminal_cell, is_safe_openable_url,
@@ -42,6 +43,7 @@ fn make_snapshot_from_rows(rows: Vec<(&str, bool)>, cols: usize) -> TerminalSnap
         graphemes: Vec::new(),
         cursor: TerminalCursor::new(0, 0, true),
         palette: TerminalPalette::default(),
+        scrollback: TerminalScrollback::default(),
     }
 }
 
@@ -309,6 +311,7 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
         graphemes: Vec::new(),
         cursor: TerminalCursor::new(0, 0, true),
         palette: TerminalPalette::default(),
+        scrollback: Default::default(),
     };
 
     let from_spacer = TerminalSelection::new(
@@ -368,6 +371,7 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
         graphemes: Vec::new(),
         cursor: TerminalCursor::new(0, 0, true),
         palette: TerminalPalette::default(),
+        scrollback: Default::default(),
     };
     let word_on_spacer_head = TerminalSelection::new(
         TerminalCellPoint { col: 3, row: 0 },
@@ -642,6 +646,7 @@ fn smart_copy_extractors_extract_word_and_logical_line_across_soft_wraps_and_bou
         graphemes: Vec::new(),
         cursor: TerminalCursor::new(0, 0, true),
         palette: TerminalPalette::default(),
+        scrollback: Default::default(),
     };
     assert_eq!(
         extract_word_at(&cjk_snapshot, TerminalCellPoint { col: 2, row: 0 }).as_deref(),
@@ -1079,6 +1084,7 @@ fn extract_openable_url_span_handles_http_https_www_wrapping_punctuation_wide_gl
         graphemes: Vec::new(),
         cursor: TerminalCursor::new(0, 0, true),
         palette: TerminalPalette::default(),
+        scrollback: Default::default(),
     };
     let expected_wide = TerminalLinkSpan {
         url: "https://example.com/漢a".to_string(),
@@ -1221,6 +1227,7 @@ fn resolve_cmd_hover_link_prefers_safe_osc8_spans_across_wraps_and_blocks_unsafe
         graphemes: Vec::new(),
         cursor: TerminalCursor::new(0, 0, true),
         palette: TerminalPalette::default(),
+        scrollback: Default::default(),
     };
     assert_eq!(
         resolve_cmd_hover_link(&wide_osc8, TerminalCellPoint { col: 2, row: 0 }, |col, row| {
@@ -1235,5 +1242,150 @@ fn resolve_cmd_hover_link_prefers_safe_osc8_spans_across_wraps_and_blocks_unsafe
                 end_col: 4,
             }],
         })
+    );
+}
+
+/// Four-row, 12-column snapshot whose viewport sits at `viewport_top` with rows below `first_row` evicted.
+fn scrolled_snapshot(first_row: u64, viewport_top: u64) -> TerminalSnapshot {
+    let mut snapshot = make_snapshot_from_rows(
+        vec![
+            ("alpha beta", false),
+            ("gamma delta", false),
+            ("epsilon", false),
+            ("zeta eta", false),
+        ],
+        12,
+    );
+    snapshot.scrollback = TerminalScrollback {
+        first_row,
+        viewport_top,
+    };
+    snapshot
+}
+
+/// Shorthand for an absolute scrollback cell.
+fn abs(row: u64, col: u16) -> TerminalScrollbackPoint {
+    TerminalScrollbackPoint { row, col }
+}
+
+#[test]
+fn anchored_selection_round_trips_viewport_and_scrollback_coordinates() {
+    let snapshot = scrolled_snapshot(10, 20);
+    let viewport = TerminalSelection::new(
+        TerminalCellPoint { col: 2, row: 1 },
+        TerminalCellPoint { col: 4, row: 2 },
+        TerminalSelectionMode::Character,
+    );
+    let anchored = AnchoredSelection::from_viewport(viewport, snapshot.scrollback);
+    assert_eq!(anchored.anchor, abs(21, 2));
+    assert_eq!(anchored.focus, abs(22, 4));
+    assert!(anchored.is_fully_visible(&snapshot));
+    assert_eq!(anchored.to_viewport(&snapshot), Some(viewport));
+
+    // New output scrolls the same text up two rows: the selection follows it.
+    let scrolled = scrolled_snapshot(10, 21);
+    assert_eq!(
+        anchored.to_viewport(&scrolled),
+        Some(TerminalSelection::new(
+            TerminalCellPoint { col: 2, row: 0 },
+            TerminalCellPoint { col: 4, row: 1 },
+            TerminalSelectionMode::Character,
+        ))
+    );
+}
+
+#[test]
+fn anchored_selection_clamps_partly_visible_and_hides_fully_offscreen_ranges() {
+    let anchored = AnchoredSelection {
+        anchor: abs(18, 3),
+        focus: abs(30, 1),
+        mode: TerminalSelectionMode::Character,
+    };
+    let snapshot = scrolled_snapshot(0, 20);
+    assert!(!anchored.is_fully_visible(&snapshot));
+    assert_eq!(
+        anchored.to_viewport(&snapshot),
+        Some(TerminalSelection::new(
+            TerminalCellPoint { col: 0, row: 0 },
+            TerminalCellPoint { col: 11, row: 3 },
+            TerminalSelectionMode::Character,
+        ))
+    );
+
+    let above = AnchoredSelection {
+        anchor: abs(5, 0),
+        focus: abs(19, 9),
+        mode: TerminalSelectionMode::Character,
+    };
+    assert_eq!(above.to_viewport(&snapshot), None);
+    let below = AnchoredSelection {
+        anchor: abs(24, 0),
+        focus: abs(40, 9),
+        mode: TerminalSelectionMode::Character,
+    };
+    assert_eq!(below.to_viewport(&snapshot), None);
+}
+
+#[test]
+fn anchored_selection_clears_once_scrollback_evicts_its_rows() {
+    let anchored = AnchoredSelection {
+        anchor: abs(21, 0),
+        focus: abs(22, 3),
+        mode: TerminalSelectionMode::Character,
+    };
+    assert!(!anchored.is_evicted(TerminalScrollback {
+        first_row: 21,
+        viewport_top: 20
+    }));
+    let evicted = scrolled_snapshot(22, 22);
+    assert!(anchored.is_evicted(evicted.scrollback));
+    assert_eq!(anchored.to_viewport(&evicted), None);
+    assert_eq!(anchored.scrollback_bounds(&evicted), None);
+    assert!(!anchored.is_fully_visible(&evicted));
+}
+
+#[test]
+fn anchored_selection_scrollback_bounds_expand_visible_ends_and_keep_offscreen_pins() {
+    let snapshot = scrolled_snapshot(0, 20);
+    let word = AnchoredSelection {
+        anchor: abs(5, 4),
+        focus: abs(21, 8),
+        mode: TerminalSelectionMode::Word,
+    };
+    // Off-screen start keeps its pin; visible end expands to the end of "delta".
+    assert_eq!(
+        word.scrollback_bounds(&snapshot),
+        Some((abs(5, 4), abs(21, 10)))
+    );
+
+    let line = AnchoredSelection {
+        anchor: abs(21, 4),
+        focus: abs(40, 2),
+        mode: TerminalSelectionMode::Line,
+    };
+    assert_eq!(
+        line.scrollback_bounds(&snapshot),
+        Some((abs(21, 0), abs(40, 11)))
+    );
+
+    let visible = AnchoredSelection {
+        anchor: abs(20, 6),
+        focus: abs(20, 9),
+        mode: TerminalSelectionMode::Character,
+    };
+    assert_eq!(
+        visible.scrollback_bounds(&snapshot),
+        Some((abs(20, 6), abs(20, 9)))
+    );
+
+    // Scrolled wholly out of view: copy still resolves the pinned range.
+    let offscreen = AnchoredSelection {
+        anchor: abs(3, 2),
+        focus: abs(4, 30),
+        mode: TerminalSelectionMode::Character,
+    };
+    assert_eq!(
+        offscreen.scrollback_bounds(&snapshot),
+        Some((abs(3, 2), abs(4, 11)))
     );
 }

@@ -62,6 +62,7 @@ fn make_snapshot_from_rows(
         graphemes: Vec::new(),
         cursor,
         palette: TerminalPalette::default(),
+        scrollback: Default::default(),
     }
 }
 
@@ -578,6 +579,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
         graphemes: Vec::new(),
         cursor: TerminalCursor::new(7, 0, true),
         palette: TerminalPalette::default(),
+        scrollback: Default::default(),
     };
     assert_eq!(
         plan_click_to_cursor_bytes(
@@ -627,6 +629,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
         graphemes: Vec::new(),
         cursor: TerminalCursor::new(3, 1, true),
         palette: TerminalPalette::default(),
+        scrollback: Default::default(),
     };
     assert_eq!(
         plan_click_to_cursor_bytes(
@@ -666,6 +669,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
         graphemes: Vec::new(),
         cursor: TerminalCursor::new(4, 0, true),
         palette: TerminalPalette::default(),
+        scrollback: Default::default(),
     };
     assert_eq!(
         plan_click_to_cursor_bytes(
@@ -705,6 +709,7 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
         graphemes: Vec::new(),
         cursor: TerminalCursor::new(2, 0, true),
         palette: TerminalPalette::default(),
+        scrollback: Default::default(),
     };
     assert_eq!(
         plan_click_to_cursor_bytes(
