@@ -569,7 +569,7 @@ pub fn resolve_cell_colors_with_min_contrast(
         } else {
             base_fg
         };
-        return (Some(bg), fg);
+        return (Some(bg), faint_fg(style, fg, bg));
     }
 
     let bg = style.bg;
@@ -601,7 +601,21 @@ pub fn resolve_cell_colors_with_min_contrast(
     } else {
         base_fg
     };
-    (bg, fg)
+    (bg, faint_fg(style, fg, effective_bg))
+}
+
+/// Blends a faint (SGR 2) cell's foreground 50% toward its own opaque cell background, matching Ghostty's default `faint-opacity = 0.5`.
+///
+/// Runs after `minimum_contrast` on purpose, as Ghostty does, so faint text may sit below the configured ratio.
+fn faint_fg(style: TerminalCellStyle, fg: TerminalRgb, bg: TerminalRgb) -> TerminalRgb {
+    if !style.faint {
+        return fg;
+    }
+    TerminalRgb {
+        r: fg.r.midpoint(bg.r),
+        g: fg.g.midpoint(bg.g),
+        b: fg.b.midpoint(bg.b),
+    }
 }
 
 /// Read-only view over a shaped GPUI line so production `ShapedLine` paints zero-copy and tests/benches supply safe fakes (`PROG-038`).
@@ -3335,6 +3349,57 @@ fn to_hsla(color: TerminalRgb) -> Hsla {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faint_cells_dim_fg_toward_cell_bg_but_keep_selection_fg() {
+        let rgb_of = TerminalRgb::from_u32;
+        let palette = TerminalPalette {
+            default_fg: rgb_of(0xF0F0F0),
+            default_bg: rgb_of(0x101010),
+            cursor: None,
+        };
+        let faint = TerminalCellStyle {
+            faint: true,
+            ..TerminalCellStyle::default()
+        };
+        assert_eq!(
+            resolve_cell_colors(faint, palette),
+            (None, rgb_of(0x808080))
+        );
+        assert_eq!(
+            resolve_cell_colors(TerminalCellStyle::default(), palette).1,
+            palette.default_fg
+        );
+
+        let faint_bold_on_bg = TerminalCellStyle {
+            fg: Some(rgb_of(0xFF0000)),
+            bg: Some(rgb_of(0x0000FF)),
+            bold: true,
+            ..faint
+        };
+        assert_eq!(
+            resolve_cell_colors(faint_bold_on_bg, palette),
+            (Some(rgb_of(0x0000FF)), rgb_of(0x7F007F))
+        );
+
+        let faint_inverse = TerminalCellStyle {
+            inverse: true,
+            ..faint
+        };
+        assert_eq!(
+            resolve_cell_colors(faint_inverse, palette),
+            (Some(rgb_of(0xF0F0F0)), rgb_of(0x808080))
+        );
+
+        let selection = TerminalSelectionColors {
+            background: rgb_of(0x334466),
+            foreground: rgb_of(0xFFFFFF),
+        };
+        assert_eq!(
+            resolve_row_cell_fg(0, faint, palette, 1.0, Some(((0, 4), selection))),
+            rgb_of(0xFFFFFF)
+        );
+    }
 
     #[test]
     fn compute_terminal_size_clamps_both_lower_and_upper_bounds() {

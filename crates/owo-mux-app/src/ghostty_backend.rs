@@ -2087,6 +2087,7 @@ fn resolve_ghostty_style(
         fg: resolve_style_color(fg_color, palette),
         bg: resolve_style_color(style.bg_color, palette),
         bold: style.bold,
+        faint: style.faint,
         italic: style.italic,
         underline: style.underline != Underline::None,
         inverse: style.inverse,
@@ -2106,7 +2107,9 @@ const fn resolve_style_color(color: StyleColor, palette: &[RgbColor; 256]) -> Op
 /// Folds one cell's visible glyph, style, and width into a fast 64-bit word-level row fingerprint.
 #[inline]
 fn fold_cell_hash(mut hash: u64, cell: &TerminalCell, snapshot: &TerminalSnapshot) -> u64 {
+    // `display_width` is 0..=2, so bit 7 of its byte is free for faint.
     let flags = u64::from(cell.display_width)
+        | (u64::from(cell.style.faint) << 7)
         | (u64::from(cell.style.bold) << 8)
         | (u64::from(cell.style.italic) << 9)
         | (u64::from(cell.style.underline) << 10)
@@ -2583,6 +2586,7 @@ mod tests {
                         fg,
                         bg,
                         bold: raw_style.bold,
+                        faint: raw_style.faint,
                         italic: raw_style.italic,
                         underline: raw_style.underline != Underline::None,
                         inverse: raw_style.inverse,
@@ -2766,6 +2770,29 @@ mod tests {
             Some(CellSemanticContent::Input)
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn ghostty_faint_sgr_reaches_snapshot_and_clears_after_reset() -> Result<(), CoreError> {
+        let size = TerminalSize::new(16, 2, 8, 16)?;
+        let mut backend = GhosttyTerminalBackend::new(size)?;
+        backend.feed_bytes(b"ghost ok")?;
+        let plain = snapshot_and_assert_parity(&mut backend, "plain")?;
+        assert!(!plain.cell(0, 0).is_some_and(|cell| cell.style.faint));
+        let plain_generation = plain.row_meta[0].row_generation;
+        drop(plain);
+
+        backend.feed_bytes(b"\r\x1b[2mghost\x1b[0m ok")?;
+        let snap = snapshot_and_assert_parity(&mut backend, "faint-repaint")?;
+        let faint_at = |col| snap.cell(0, col).map(|cell| cell.style.faint);
+        assert_eq!(
+            (0..5).map(faint_at).collect::<Vec<_>>(),
+            vec![Some(true); 5]
+        );
+        assert_eq!(faint_at(6), Some(false));
+        // Same glyphs, only faint differs: the row fingerprint must still bump so cached rows repaint dimmed.
+        assert_ne!(snap.row_meta[0].row_generation, plain_generation);
         Ok(())
     }
 

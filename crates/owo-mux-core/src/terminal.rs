@@ -159,6 +159,8 @@ pub struct TerminalCellStyle {
     pub fg: Option<TerminalRgb>,
     pub bg: Option<TerminalRgb>,
     pub bold: bool,
+    /// SGR 2 faint/dim: the renderer draws the foreground at reduced opacity.
+    pub faint: bool,
     pub italic: bool,
     pub underline: bool,
     pub inverse: bool,
@@ -264,6 +266,7 @@ impl TerminalCell {
                 fg: None,
                 bg: None,
                 bold: false,
+                faint: false,
                 italic: false,
                 underline: false,
                 inverse: false,
