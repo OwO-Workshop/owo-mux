@@ -130,6 +130,7 @@ use crate::macos_capture;
 use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_environment};
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
+use owo_mux_core::resolve_harness_statusline_script;
 #[cfg(any(test, feature = "sim-harness"))]
 use owo_mux_core::{SpeakSnippet, SpeakStatus, SpeakTranscriptSummary};
 #[cfg(any(test, feature = "sim-harness"))]
@@ -5282,11 +5283,24 @@ impl CockpitShell {
                 let session_title =
                     title.unwrap_or_else(|| format!("{target_host} #{label_number}"));
                 let effective_args = match program.as_deref() {
-                    Some(cmd) => self.tickets.config.agents.apply_skip_permissions_flag(
-                        cmd,
-                        args,
-                        self.app_settings.dangerously_skip_permissions,
-                    ),
+                    Some(cmd) => {
+                        let agents = &self.tickets.config.agents;
+                        let args = agents.apply_skip_permissions_flag(
+                            cmd,
+                            args,
+                            self.app_settings.dangerously_skip_permissions,
+                        );
+                        if &target_host == self.runtime.local_host_id() {
+                            apply_local_harness_status_line(
+                                agents,
+                                cmd,
+                                args,
+                                working_directory.as_deref(),
+                            )
+                        } else {
+                            args
+                        }
+                    }
                     None => args,
                 };
                 match self.runtime.spawn_session(
@@ -5678,6 +5692,14 @@ impl CockpitShell {
             effective_plan.agent_args,
             self.app_settings.dangerously_skip_permissions,
         );
+        if matches!(host.kind, HostKind::Local) {
+            effective_plan.agent_args = apply_local_harness_status_line(
+                &self.tickets.config.agents,
+                &effective_plan.agent_profile,
+                effective_plan.agent_args,
+                Some(&effective_plan.worktree_path),
+            );
+        }
         let spawn_command = build_dispatch_spawn_command(&effective_plan, host, &login_shell);
         let session_id = self.runtime.spawn_session(
             &plan.host_id,
@@ -20036,6 +20058,29 @@ struct StartupRestoreOptions<'a> {
     dangerously_skip_permissions: bool,
 }
 
+/// Prepends the shared harness statusline `--settings` for a local launch of a hooked agent (`claude`, `agy`)
+/// unless its user or project settings already declare a `statusLine` (`AgentRegistry::apply_status_line_settings`).
+fn apply_local_harness_status_line(
+    agents: &AgentRegistry,
+    agent_id_or_cmd: &str,
+    args: Vec<String>,
+    working_directory: Option<&str>,
+) -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return args;
+    };
+    let owo_home = std::env::var("OWO_HOME").ok();
+    let script = resolve_harness_statusline_script(owo_home.as_deref(), &home, Path::is_file);
+    agents.apply_status_line_settings(
+        agent_id_or_cmd,
+        args,
+        script.as_deref(),
+        &home,
+        working_directory.map(Path::new),
+        |path: &Path| std::fs::read_to_string(path),
+    )
+}
+
 /// Resolves `(canonical_profile_id, DispatchSpawnCommand)` for spawning or restoring a configured `[agents.<id>]`
 /// profile through the shared login-shell `PATH`-bootstrapped wrapper (`RULE-024`, `RULE-027`).
 fn resolve_agent_profile_spawn_command(
@@ -20049,6 +20094,11 @@ fn resolve_agent_profile_spawn_command(
     let profile = agents.resolve_profile(profile_id)?;
     let args =
         agents.apply_skip_permissions_flag(&profile.id, Vec::new(), dangerously_skip_permissions);
+    let args = if matches!(host.kind, HostKind::Local) {
+        apply_local_harness_status_line(agents, &profile.id, args, working_directory.as_deref())
+    } else {
+        args
+    };
     let spawn = build_agent_spawn_command(
         &profile.command,
         &args,

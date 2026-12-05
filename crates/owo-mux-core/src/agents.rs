@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Component, Path};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use crate::agent_detect::INTERACTIVE_SHELL_COMMANDS;
 use crate::error::CoreError;
+use crate::input::shell_single_quote;
+use crate::json::{JsonValue, parse_json};
 use crate::tickets::{
     array_brackets_balanced, parse_toml_key, parse_toml_string, parse_toml_string_array,
     split_toml_key_value, strip_toml_comment,
@@ -56,6 +59,51 @@ pub struct AgentProfile {
     pub scrub_env: Vec<String>,
     /// Extra lowercased footer statusline keywords recognized by `telemetry.rs`.
     pub telemetry_keywords: Vec<String>,
+    /// Built-in hook injecting the shared harness statusline at launch (`None` for custom profiles).
+    pub status_line: Option<StatusLineHook>,
+}
+
+/// How a harness takes an injected `statusLine.command` and where its own settings may already declare one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusLineHook {
+    /// CLI flag taking an inline JSON settings object merged over the user's settings (e.g. `--settings`).
+    pub settings_flag: String,
+    /// Settings files relative to `$HOME` that may declare a `statusLine`.
+    pub user_settings_files: Vec<String>,
+    /// Settings files relative to the session working directory that may declare a `statusLine`.
+    pub project_settings_files: Vec<String>,
+}
+
+/// Path of the shared harness statusline script under `$OWO_HOME`.
+const HARNESS_STATUSLINE_RELATIVE_PATH: &str = "harness/tools/statusline/statusline.py";
+
+/// Resolves the shared harness `statusline.py`: an explicit `$OWO_HOME` only, else `~/.owo` then `~/context`.
+pub fn resolve_harness_statusline_script(
+    owo_home_env: Option<&str>,
+    home: &Path,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let roots: Vec<PathBuf> = match owo_home_env.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(explicit) => vec![PathBuf::from(explicit)],
+        None => vec![home.join(".owo"), home.join("context")],
+    };
+    roots
+        .into_iter()
+        .map(|root| root.join(HARNESS_STATUSLINE_RELATIVE_PATH))
+        .find(|candidate| is_file(candidate))
+}
+
+/// Returns whether a settings JSON document declares a non-empty `statusLine.command`; `None` when it is not a JSON object.
+pub fn settings_json_declares_status_line(raw: &str) -> Option<bool> {
+    let parsed = parse_json(raw).ok()?;
+    parsed.as_object()?;
+    Some(
+        parsed
+            .get("statusLine")
+            .and_then(|line| line.get("command"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|command| !command.trim().is_empty()),
+    )
 }
 
 impl AgentProfile {
@@ -301,6 +349,60 @@ impl AgentRegistry {
         if !args.iter().any(|existing| existing == flag) {
             args.insert(0, flag.to_string());
         }
+        args
+    }
+
+    /// Prepends `<settings_flag> {"statusLine":…}` pointing at `script` when `agent_id_or_cmd` resolves to a
+    /// built-in profile with a `StatusLineHook`, `args` lack that flag, and no user or project settings file
+    /// declares a `statusLine`. `NotFound` files count as empty; any other read or parse failure skips the
+    /// injection so a user's own statusline is never overridden (the flag's settings win over theirs).
+    pub fn apply_status_line_settings(
+        &self,
+        agent_id_or_cmd: &str,
+        mut args: Vec<String>,
+        script: Option<&Path>,
+        home: &Path,
+        cwd: Option<&Path>,
+        read_settings: impl Fn(&Path) -> io::Result<String>,
+    ) -> Vec<String> {
+        let Some(script) = script.and_then(Path::to_str) else {
+            return args;
+        };
+        let Some(hook) = self
+            .resolve_profile(agent_id_or_cmd)
+            .and_then(|profile| profile.status_line.as_ref())
+        else {
+            return args;
+        };
+        if args.iter().any(|arg| arg == &hook.settings_flag) {
+            return args;
+        }
+        let user_files = hook.user_settings_files.iter().map(|rel| home.join(rel));
+        let project_files = cwd.into_iter().flat_map(|dir| {
+            hook.project_settings_files
+                .iter()
+                .map(move |rel| dir.join(rel))
+        });
+        let declared_or_unknown = user_files.chain(project_files).any(|path| {
+            match read_settings(&path) {
+                Ok(raw) => settings_json_declares_status_line(&raw) != Some(false),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            }
+        });
+        if declared_or_unknown {
+            return args;
+        }
+        let status_line = JsonValue::Object(BTreeMap::from([
+            ("type".to_string(), JsonValue::String("command".to_string())),
+            (
+                "command".to_string(),
+                JsonValue::String(shell_single_quote(script)),
+            ),
+        ]));
+        let settings =
+            JsonValue::Object(BTreeMap::from([("statusLine".to_string(), status_line)]));
+        args.splice(0..0, [hook.settings_flag.clone(), settings.to_json_string()]);
         args
     }
 
@@ -729,6 +831,7 @@ impl AgentProfileDraft {
             skip_permissions_flag: self.skip_permissions_flag.flatten(),
             scrub_env: self.scrub_env.unwrap_or_default(),
             telemetry_keywords: self.telemetry_keywords.unwrap_or_default(),
+            status_line: None,
         })
     }
 }
@@ -747,6 +850,11 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
                 "antigravity".to_string(),
                 "gemini".to_string(),
             ],
+            status_line: Some(StatusLineHook {
+                settings_flag: "--settings".to_string(),
+                user_settings_files: vec![".gemini/antigravity-cli/settings.json".to_string()],
+                project_settings_files: Vec::new(),
+            }),
         },
         AgentProfile {
             id: "claude".to_string(),
@@ -760,6 +868,14 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
                 "sonnet".to_string(),
                 "haiku".to_string(),
             ],
+            status_line: Some(StatusLineHook {
+                settings_flag: "--settings".to_string(),
+                user_settings_files: vec![".claude/settings.json".to_string()],
+                project_settings_files: vec![
+                    ".claude/settings.json".to_string(),
+                    ".claude/settings.local.json".to_string(),
+                ],
+            }),
         },
         AgentProfile {
             id: "codex".to_string(),
@@ -774,6 +890,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
                 "o4-mini".to_string(),
                 "o3-mini".to_string(),
             ],
+            status_line: None,
         },
         AgentProfile {
             id: "opencode".to_string(),
@@ -782,6 +899,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             skip_permissions_flag: None,
             scrub_env: Vec::new(),
             telemetry_keywords: vec!["opencode".to_string()],
+            status_line: None,
         },
         AgentProfile {
             id: "goose".to_string(),
@@ -795,6 +913,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             skip_permissions_flag: None,
             scrub_env: Vec::new(),
             telemetry_keywords: vec!["goose".to_string()],
+            status_line: None,
         },
         AgentProfile {
             id: "crush".to_string(),
@@ -803,6 +922,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             skip_permissions_flag: None,
             scrub_env: Vec::new(),
             telemetry_keywords: vec!["crush".to_string()],
+            status_line: None,
         },
         AgentProfile {
             id: "aider".to_string(),
@@ -811,6 +931,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             skip_permissions_flag: None,
             scrub_env: Vec::new(),
             telemetry_keywords: vec!["aider".to_string()],
+            status_line: None,
         },
         AgentProfile {
             id: "zsh".to_string(),
@@ -819,6 +940,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             skip_permissions_flag: None,
             scrub_env: Vec::new(),
             telemetry_keywords: Vec::new(),
+            status_line: None,
         },
     ]
 }
