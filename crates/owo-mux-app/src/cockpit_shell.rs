@@ -933,8 +933,7 @@ pub struct CockpitShell {
     sessions_cwd_dirty_since_ms: Option<u64>,
     /// Sub-line vertical scroll remainder carried across high-resolution macOS trackpad wheel events.
     scroll_pixel_remainder: f32,
-    /// `true` while the remainder is painted as a pixel offset: set by trackpad (pixel) deltas, cleared by wheel clicks
-    /// and by viewport moves the wheel did not make.
+    /// `true` while the remainder may paint as a pixel offset: trackpad (pixel) deltas outside mouse reporting.
     scroll_remainder_is_precise: bool,
     /// Row past the viewport edge revealed by the painted offset, keyed by edge (`true`: above) and viewport position.
     /// A row below can sit in the active area, so a snapshot refetch drops it; rows above are settled scrollback.
