@@ -152,12 +152,13 @@ fn run_writer_loop(state: &(Mutex<WriterState>, Condvar), writer: &ClipboardWrit
 }
 
 /// Replaces the general pasteboard contents with `text` as `NSPasteboardTypeString`.
+///
+/// `NSPasteboard` is not main-thread-only; the autorelease pool frees objects on this non-AppKit thread.
 #[cfg(target_os = "macos")]
 fn write_general_pasteboard(text: &str) {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
     use objc2_foundation::NSString;
 
-    // `NSPasteboard` is not main-thread-only; the pool releases autoreleased objects on this non-AppKit thread.
     objc2::rc::autoreleasepool(|_| {
         let pasteboard = NSPasteboard::generalPasteboard();
         pasteboard.clearContents();
@@ -224,7 +225,6 @@ mod tests {
         entered_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|err| CoreError::backend("wait for first write", err.to_string()))?;
-        // The writer is stuck inside "first", so these calls returning proves they never wait on the pasteboard.
         writer.write("second".into());
         writer.write("third".into());
         assert!(recorded(&writes)?.is_empty());

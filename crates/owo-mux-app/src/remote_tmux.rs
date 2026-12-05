@@ -1725,10 +1725,11 @@ impl RemoteTmuxSessionBackend {
 impl SessionBackend for RemoteTmuxSessionBackend {
     /// Registers the Session and returns without waiting for `new-window`; a failed spawn arrives later as
     /// `SessionOutputEvent::Error`, and input sent before the pane binds is replayed once it does.
+    ///
+    /// A reconnecting Host is refused up front so the caller still rolls the Session back. `Connecting` goes to the
+    /// worker, which orders it after handshake replies already queued; `Disconnected` is idle and the worker reconnects.
     fn spawn_session(&mut self, config: SessionSpawnConfig) -> Result<(), CoreError> {
         let session_id = config.session_id;
-        // Refuse a dropped Host up front so the caller still rolls the Session back. `Connecting` goes to the worker,
-        // which orders it after handshake replies already queued; `Disconnected` is idle, and the worker reconnects.
         if matches!(
             self.connection_status(),
             RemoteConnectionStatus::Reconnecting { .. }
@@ -1819,8 +1820,8 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         }
     }
 
+    /// Drops the output receiver first, since a failed spawn already forgot the Session, then closes it on the worker.
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
-        // A failed spawn already forgot the Session; its receiver still has to go.
         self.output_rxs.remove(&session_id);
         self.require_known_session(session_id)?;
         self.enqueue_command(
@@ -2594,7 +2595,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             WorkerCommand::SpawnSession { config, output_tx } => {
                 let session_id = config.session_id;
                 if self.sessions_by_id.contains_key(&session_id) {
-                    // Unreachable: the backend refuses known ids. Failing it would unregister the live Session.
                     eprintln!(
                         "owo-mux remote tmux ({}) ignored a duplicate spawn of session {session_id}",
                         self.host_config.id
@@ -4776,7 +4776,6 @@ mod tests {
         let session_id = SessionId::new(2);
         let mut seq = 20_u64;
 
-        // Nothing answers `new-window` yet, so a blocking spawn would sit out its 5 s timeout and fail.
         harness
             .backend
             .spawn_session(unit_spawn_config(session_id)?)?;
@@ -4865,7 +4864,6 @@ mod tests {
             .backend
             .spawn_session(unit_spawn_config(session_id)?)?;
 
-        // Deadline is 5 s; the 20 s budget holds under utility QoS, where sleeps stretch about 4x.
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut message = None;
         while message.is_none() && Instant::now() < deadline {
