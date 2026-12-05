@@ -155,7 +155,7 @@ fn remote_file_index_command_quotes_root_bounds_bytes_and_reuses_control_master(
 
     let config = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")?;
     let ssh_args = build_remote_file_index_ssh_args("devbox", Some(&config), remote_root);
-    assert!(ssh_args.contains(&"ControlMaster=no".to_string()));
+    assert!(ssh_args.contains(&"ControlMaster=auto".to_string()));
     assert!(ssh_args.iter().any(|arg| arg.starts_with("ControlPath=")));
     assert!(ssh_args.contains(&"BatchMode=yes".to_string()));
     assert_eq!(ssh_args.last().map(String::as_str), Some(cmd.as_str()));

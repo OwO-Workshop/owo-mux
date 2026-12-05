@@ -1138,6 +1138,28 @@ pub fn default_control_socket_path_checked(
     resolve_control_socket_path(host, darwin_temp.as_deref(), home.as_deref())
 }
 
+/// Resolves the one-off command `ControlPath`: the tmux stream's socket with its `s-` prefix swapped
+/// for `c-`, so large one-off replies ride their own SSH connection instead of queueing ahead of `%output`.
+pub fn command_control_socket_path_checked(
+    host: &RemoteHostConfig,
+) -> Result<PathBuf, HostConfigError> {
+    let stream_path = default_control_socket_path_checked(host)?;
+    let command_name = stream_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("s-"))
+        .map(|suffix| format!("c-{suffix}"))
+        .ok_or_else(|| HostConfigError::InvalidField {
+            host_id: host.id.to_string(),
+            field: "control_path",
+            reason: format!(
+                "stream control socket {} lacks the s- prefix",
+                stream_path.display()
+            ),
+        })?;
+    Ok(stream_path.with_file_name(command_name))
+}
+
 /// Computes a short, collision-resistant per-user OpenSSH `ControlPath` under macOS's per-user
 /// `0o700` temp directory (`confstr(_CS_DARWIN_USER_TEMP_DIR)` / `$DARWIN_USER_TEMP_DIR/owo-ssh/`),
 /// falling back to `~/Library/Caches/owo-mux/ssh/` and never using `/tmp` or a relative path.
@@ -1460,8 +1482,9 @@ pub fn is_valid_absolute_remote_dir(dir: &str) -> bool {
 
 /// Builds non-interactive OpenSSH arguments for running a single remote command over a warm `ControlPersist` socket (`RULE-027`).
 ///
-/// Uses `ControlMaster=no` with the Host's `ControlPath` when `remote_host_config` is present so
-/// auxiliary commands reuse an existing master without usurping mastership or colliding on `-L` forwards.
+/// When `remote_host_config` is present, uses `ControlMaster=auto` on the Host's one-off command
+/// `ControlPath` (`command_control_socket_path_checked`), a master apart from the `tmux -C` stream's
+/// and without `-L` forwards; goes direct when `control_persist_secs` is 0 or the socket directory can't be prepared.
 pub fn build_ssh_multiplexed_command_args(
     ssh_alias: &str,
     remote_host_config: Option<&RemoteHostConfig>,
@@ -1489,16 +1512,32 @@ pub fn build_ssh_multiplexed_command_args(
         format!("ServerAliveCountMax={alive_count}"),
     ];
 
-    if let Some(config) = remote_host_config
-        && let Ok(socket_path) = default_control_socket_path_checked(config)
+    // Persist 0 would make a one-off a foreground master that others' sessions hang on; go direct instead.
+    let command_socket = remote_host_config
+        .filter(|config| config.control_persist_secs > 0)
+        .and_then(|config| {
+            match command_control_socket_path_checked(config)
+                .and_then(|path| prepare_ssh_control_socket_dir(&path).map(|()| path))
+            {
+                Ok(path) => Some((config, path)),
+                // `ControlMaster=auto` exits 255 without the socket dir, so fall back to a direct connection.
+                Err(err) => {
+                    eprintln!("owo-mux one-off ssh to {ssh_alias} skipping multiplexing: {err}");
+                    None
+                }
+            }
+        });
+    if let Some((config, socket_path)) = command_socket
         && let Some(control_path) = socket_path.to_str()
     {
         let compression_value = if config.compression { "yes" } else { "no" };
         args.extend([
             "-o".to_string(),
-            "ControlMaster=no".to_string(),
+            "ControlMaster=auto".to_string(),
             "-o".to_string(),
             format!("ControlPath={control_path}"),
+            "-o".to_string(),
+            format!("ControlPersist={}", config.control_persist_secs),
             "-o".to_string(),
             format!("Compression={compression_value}"),
         ]);

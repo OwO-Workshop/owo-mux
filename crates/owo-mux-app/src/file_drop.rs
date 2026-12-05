@@ -293,7 +293,7 @@ pub fn build_remote_subdir_extract_script(
     ))
 }
 
-/// Builds non-interactive OpenSSH arguments reusing the Host's warm `ControlPersist` socket (`ControlMaster=no`).
+/// Builds non-interactive OpenSSH arguments reusing the Host's warm one-off command `ControlPersist` socket.
 pub fn build_remote_staging_ssh_args(
     ssh_alias: &str,
     remote_host_config: Option<&RemoteHostConfig>,

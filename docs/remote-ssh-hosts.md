@@ -1,6 +1,6 @@
 # Remote SSH Hosts (`tmux -C` + OpenSSH `ControlPersist`)
 
-OwO Mux connects to remote SSH Hosts (such as a remote build workstation `devbox`) using `tmux` Control Mode over a persistent multiplexed OpenSSH `ControlMaster`/`ControlPersist` connection. Local (`local`) and remote (`devbox`) Sessions live side-by-side in one Sidebar, pre-existing `tmux` sessions on `devbox` are adopted automatically, and remote Sessions survive laptop lid-closes and Wi-Fi drops.
+OwO Mux connects to remote SSH Hosts (such as a remote build workstation `devbox`) using `tmux` Control Mode over a persistent multiplexed OpenSSH `ControlMaster`/`ControlPersist` connection. Local (`local`) and remote (`devbox`) Sessions live side-by-side in one Sidebar, pre-existing `tmux` sessions on `devbox` are adopted automatically, and remote Sessions survive laptop lid-closes and Wi-Fi drops. One-off commands (ticket sync, probes, file index, artifact pulls) run over a second per-Host master (`c-<hash>.sock` beside the stream's `s-<hash>.sock`), so a large reply never queues ahead of the `tmux -C` stream; `ps` shows two `ssh: ... [mux]` masters per Host.
 
 ## 1. Configure `~/.config/owo/mux.toml`
 

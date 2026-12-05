@@ -9,7 +9,7 @@ use owo_mux_app::file_drop::{
     next_drop_id, parse_remote_staging_dir, plan_drop_entries, stage_dropped_paths_with_executor,
 };
 use owo_mux_core::{
-    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, HostId, RemoteHostConfig, default_control_socket_path,
+    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, HostId, RemoteHostConfig, command_control_socket_path_checked,
 };
 
 struct TempTestDir(PathBuf);
@@ -138,7 +138,7 @@ fn builds_remote_staging_script_ssh_control_persist_args_and_parses_marker()
     ));
 
     let host = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")?;
-    let expected_sock = default_control_socket_path(&host)
+    let expected_sock = command_control_socket_path_checked(&host)?
         .to_string_lossy()
         .into_owned();
     let args = build_remote_staging_ssh_args("devbox", Some(&host), &default_script);
@@ -150,7 +150,7 @@ fn builds_remote_staging_script_ssh_control_persist_args_and_parses_marker()
             &format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
         ]
     }));
-    assert!(args.windows(2).any(|w| w == ["-o", "ControlMaster=no"]));
+    assert!(args.windows(2).any(|w| w == ["-o", "ControlMaster=auto"]));
     assert!(
         args.windows(2)
             .any(|w| w == ["-o", &format!("ControlPath={expected_sock}")])

@@ -19,7 +19,7 @@ use owo_mux_app::{
 use owo_mux_core::{
     CoreError, DispatchRequest, Host, HostId, LEGACY_CONFIG_DEPRECATION_WARNING,
     LEGACY_WORKTREE_SETUP_HOOK_RELATIVE_PATH, RemoteHostConfig, RepoSlug, TicketSource,
-    WORKTREE_SETUP_HOOK_RELATIVE_PATH, default_control_socket_path, plan_worktree_dispatch,
+    WORKTREE_SETUP_HOOK_RELATIVE_PATH, command_control_socket_path_checked, plan_worktree_dispatch,
 };
 
 /// Polls an immediately-ready `GhTicketSource` fixture future without spawning an async runtime.
@@ -543,7 +543,8 @@ fn remote_git_probe_reuses_control_persist_socket_and_distinguishes_non_git_from
 -> Result<(), CoreError> {
     let remote_cfg = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")
         .map_err(CoreError::from)?;
-    let expected_control_path = default_control_socket_path(&remote_cfg)
+    let expected_control_path = command_control_socket_path_checked(&remote_cfg)
+        .map_err(CoreError::from)?
         .to_string_lossy()
         .into_owned();
 
@@ -556,11 +557,11 @@ fn remote_git_probe_reuses_control_persist_socket_and_distinguishes_non_git_from
     let args = build_remote_git_probe_ssh_args("devbox", Some(&remote_cfg), dir_with_quote);
     assert!(args.contains(&"-T".to_string()));
     assert!(args.contains(&"BatchMode=yes".to_string()));
-    assert!(args.contains(&"ControlMaster=no".to_string()));
+    assert!(args.contains(&"ControlMaster=auto".to_string()));
     assert!(args.contains(&format!("ControlPath={expected_control_path}")));
     assert!(args.contains(&"ServerAliveInterval=15".to_string()));
     assert!(args.contains(&"ServerAliveCountMax=3".to_string()));
-    assert!(!args.iter().any(|arg| arg.starts_with("ControlPersist=")));
+    assert!(args.contains(&"ControlPersist=600".to_string()));
     assert!(!args.contains(&"-L".to_string()));
     assert_eq!(
         args.get(args.len().saturating_sub(2)).map(String::as_str),
@@ -977,7 +978,8 @@ fn system_gh_runner_builds_safe_remote_ssh_args_and_rejects_invalid_inputs() -> 
 {
     let remote_cfg = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")
         .map_err(CoreError::from)?;
-    let expected_control_path = default_control_socket_path(&remote_cfg)
+    let expected_control_path = command_control_socket_path_checked(&remote_cfg)
+        .map_err(CoreError::from)?
         .to_string_lossy()
         .into_owned();
 
@@ -1001,7 +1003,7 @@ fn system_gh_runner_builds_safe_remote_ssh_args_and_rejects_invalid_inputs() -> 
     assert!(ssh_args.contains(&"-T".to_string()));
     assert!(ssh_args.contains(&"BatchMode=yes".to_string()));
     assert!(ssh_args.contains(&"ConnectTimeout=5".to_string()));
-    assert!(ssh_args.contains(&"ControlMaster=no".to_string()));
+    assert!(ssh_args.contains(&"ControlMaster=auto".to_string()));
     assert!(ssh_args.contains(&format!("ControlPath={expected_control_path}")));
     assert_eq!(
         ssh_args
