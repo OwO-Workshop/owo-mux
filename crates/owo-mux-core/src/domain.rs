@@ -447,6 +447,8 @@ pub struct Session {
     pub external_app: Option<ExternalAppTarget>,
     /// Original terminal title saved when an existing PTY Session is adopted in-place by an external app.
     pub adopted_prior_title: Option<String>,
+    /// True once the user explicitly renamed this Session; every auto-title path leaves `title` alone until cleared.
+    pub user_named: bool,
 }
 
 impl Session {

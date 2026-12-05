@@ -605,6 +605,7 @@ impl CockpitController {
             folder_id: None,
             external_app: None,
             adopted_prior_title: None,
+            user_named: false,
         });
         self.buddies.push(Buddy {
             id: buddy_id,
@@ -657,7 +658,9 @@ impl CockpitController {
 
         if let Some(index) = matched_index {
             let session = &mut self.sessions[index];
-            session.title = trimmed_title.to_string();
+            if !session.user_named {
+                session.title = trimmed_title.to_string();
+            }
             if let Some(ref mut existing) = session.external_app {
                 if validated_target.pid.is_some() {
                     existing.pid = validated_target.pid;
@@ -707,6 +710,7 @@ impl CockpitController {
             folder_id: resolved_folder_id,
             external_app: Some(validated_target),
             adopted_prior_title: None,
+            user_named: false,
         });
         self.buddies.push(Buddy {
             id: buddy_id,
@@ -763,7 +767,9 @@ impl CockpitController {
         if session.external_app.is_none() && session.adopted_prior_title.is_none() {
             session.adopted_prior_title = Some(session.title.clone());
         }
-        session.title = trimmed_title.to_string();
+        if !session.user_named {
+            session.title = trimmed_title.to_string();
+        }
         session.external_app = Some(validated_target);
         session.status = SessionStatus::Running;
         session.unread_attention = false;
@@ -1087,6 +1093,48 @@ impl CockpitController {
             .find(|candidate| candidate.id == session_id)
             .ok_or(CoreError::UnknownSession(session_id))?;
         session.title = trimmed.to_string();
+        session.user_named = true;
+        if session.adopted_prior_title.is_some() {
+            // Release and persistence restore this title, so the user's rename must land here too.
+            session.adopted_prior_title = Some(trimmed.to_string());
+        }
+        Ok(())
+    }
+
+    /// Applies an automatic (terminal-reported) title, returning `false` without change when the user named the Session.
+    pub fn apply_auto_session_title(
+        &mut self,
+        session_id: SessionId,
+        title: String,
+    ) -> Result<bool, CoreError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::EmptySessionTitle);
+        }
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        if session.user_named {
+            return Ok(false);
+        }
+        session.title = trimmed.to_string();
+        Ok(true)
+    }
+
+    /// Marks whether the user named this Session (restored from `sessions.json` or cleared by a blank rename).
+    pub fn set_session_user_named(
+        &mut self,
+        session_id: SessionId,
+        user_named: bool,
+    ) -> Result<(), CoreError> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        session.user_named = user_named;
         Ok(())
     }
 

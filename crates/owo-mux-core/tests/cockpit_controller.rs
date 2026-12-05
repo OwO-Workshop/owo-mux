@@ -1044,3 +1044,64 @@ fn adopt_and_release_external_app_session_preserves_slot_buddy_folder_and_restor
     assert_eq!(controller.sessions()[0].id, first);
     Ok(())
 }
+
+#[test]
+fn user_named_session_title_is_immune_to_auto_title_paths_until_cleared() -> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let local = HostId::new("local");
+    let shell = controller.create_session(&local, "zsh".into(), None)?;
+    assert_eq!(controller.session(shell).map(|s| s.user_named), Some(false));
+
+    assert!(controller.apply_auto_session_title(shell, "claude".into())?);
+    assert_eq!(
+        controller.session(shell).map(|s| s.title.as_str()),
+        Some("claude")
+    );
+
+    controller.set_session_title(shell, "My Pick".into())?;
+    assert_eq!(controller.session(shell).map(|s| s.user_named), Some(true));
+    assert!(!controller.apply_auto_session_title(shell, "codex".into())?);
+    assert_eq!(
+        controller.session(shell).map(|s| s.title.as_str()),
+        Some("My Pick")
+    );
+
+    let target = ExternalAppTarget::new(Some("com.example.viewer".into()), None, Some(77), None)?;
+    controller.adopt_external_app_session(shell, "Viewer".into(), target, None)?;
+    assert_eq!(
+        controller.session(shell).map(|s| s.title.as_str()),
+        Some("My Pick")
+    );
+    controller.set_session_title(shell, "Renamed While Adopted".into())?;
+    controller.release_external_app_session(shell)?;
+    assert_eq!(
+        controller.session(shell).map(|s| s.title.as_str()),
+        Some("Renamed While Adopted")
+    );
+
+    let ext = controller.register_external_app_session(
+        &local,
+        "Monitor".into(),
+        ExternalAppTarget::new(None, None, Some(88), None)?,
+        None,
+    )?;
+    controller.set_session_title(ext, "Pinned Monitor".into())?;
+    controller.register_external_app_session(
+        &local,
+        "Monitor v2".into(),
+        ExternalAppTarget::new(None, None, Some(88), None)?,
+        None,
+    )?;
+    assert_eq!(
+        controller.session(ext).map(|s| s.title.as_str()),
+        Some("Pinned Monitor")
+    );
+
+    controller.set_session_user_named(shell, false)?;
+    assert!(controller.apply_auto_session_title(shell, "codex".into())?);
+    assert_eq!(
+        controller.session(shell).map(|s| s.title.as_str()),
+        Some("codex")
+    );
+    Ok(())
+}

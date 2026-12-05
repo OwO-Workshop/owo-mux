@@ -56,8 +56,10 @@ static NEXT_TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct PersistedSession {
     /// Owning Host identifier (`local`, `devbox`, etc.) for this Session.
     pub host_id: HostId,
-    /// User-visible Session title preserved across restarts (immune to OSC auto-rename).
+    /// User-visible Session title preserved across restarts.
     pub title: String,
+    /// Whether the user explicitly named this Session, keeping `title` immune to OSC and other auto-renames.
+    pub user_named: bool,
     /// Last known working directory restored on local relaunch (falling back to `$HOME` if missing).
     pub working_directory: Option<String>,
     /// Canonical Ticket identifier linked to this Session, if any.
@@ -736,6 +738,7 @@ where
                     .adopted_prior_title
                     .clone()
                     .unwrap_or_else(|| session.title.clone()),
+                user_named: session.user_named,
                 working_directory: session.working_directory.clone(),
                 linked_ticket_id: session.linked_ticket_id.clone(),
                 buddy_species,
@@ -882,6 +885,10 @@ where
         eprintln!("owo-mux ignoring invalid persisted agent profile: {err}");
     }
 
+    if persisted.user_named {
+        runtime.rename_session(session_id, persisted.title.clone())?;
+    }
+
     Ok(())
 }
 
@@ -921,6 +928,9 @@ fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
         optional_string_to_json(session.buddy_note.as_deref()),
     );
     map.insert("active".into(), JsonValue::Bool(session.active));
+    if session.user_named {
+        map.insert("user_named".into(), JsonValue::Bool(true));
+    }
     map.insert(
         "tmux_pane_id".into(),
         optional_string_to_json(session.tmux_pane_id.as_deref()),
@@ -1124,9 +1134,20 @@ fn parse_persisted_session(
         }
     };
 
+    let user_named = match map.get("user_named") {
+        None => false,
+        Some(JsonValue::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(SessionPersistenceError::Parse(format!(
+                "sessions[{index}].user_named must be a boolean"
+            )));
+        }
+    };
+
     Ok(PersistedSession {
         host_id: HostId::new(host_id),
         title,
+        user_named,
         working_directory,
         linked_ticket_id,
         buddy_species,

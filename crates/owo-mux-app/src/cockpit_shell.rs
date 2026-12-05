@@ -9878,7 +9878,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Commits a non-blank manual Session or Folder rename, persists `sessions.json`, and returns focus to the terminal.
+    /// Commits a manual Session rename (blank clears the user-chosen name) or non-blank Folder rename, persists `sessions.json`, and returns focus to the terminal.
     fn apply_inline_rename_outcome(
         &mut self,
         outcome: InlineSidebarRenameOutcome,
@@ -22495,6 +22495,7 @@ mod tests {
                 PersistedSession {
                     host_id: local.clone(),
                     title: "Frontend".into(),
+                    user_named: false,
                     working_directory: None,
                     linked_ticket_id: None,
                     buddy_species: None,
@@ -22512,6 +22513,7 @@ mod tests {
                 PersistedSession {
                     host_id: local.clone(),
                     title: "Backend".into(),
+                    user_named: false,
                     working_directory: None,
                     linked_ticket_id: None,
                     buddy_species: None,
@@ -22822,6 +22824,7 @@ mod tests {
                 PersistedSession {
                     host_id: HostId::new("local"),
                     title: "zsh #4".into(),
+                    user_named: false,
                     working_directory: Some("/tmp".into()),
                     linked_ticket_id: None,
                     buddy_species: None,
@@ -22836,6 +22839,7 @@ mod tests {
                 PersistedSession {
                     host_id: HostId::new("local"),
                     title: "Legacy PTY".into(),
+                    user_named: false,
                     working_directory: Some("/tmp".into()),
                     linked_ticket_id: None,
                     buddy_species: None,
@@ -23034,6 +23038,7 @@ mod tests {
             sessions: vec![PersistedSession {
                 host_id: mini.clone(),
                 title: "Mini".into(),
+                user_named: false,
                 working_directory: None,
                 linked_ticket_id: None,
                 buddy_species: None,
@@ -23061,6 +23066,7 @@ mod tests {
                 PersistedSession {
                     host_id: mbp.clone(),
                     title: "Local".into(),
+                    user_named: false,
                     working_directory: None,
                     linked_ticket_id: None,
                     buddy_species: None,
@@ -23127,6 +23133,7 @@ mod tests {
                 PersistedSession {
                     host_id: mini.clone(),
                     title: "Saved First".into(),
+                    user_named: false,
                     working_directory: Some("/workspace/a".into()),
                     linked_ticket_id: None,
                     buddy_species: None,
@@ -23141,6 +23148,7 @@ mod tests {
                 PersistedSession {
                     host_id: mini.clone(),
                     title: "Saved Second".into(),
+                    user_named: false,
                     working_directory: Some("/workspace/b".into()),
                     linked_ticket_id: None,
                     buddy_species: None,
@@ -24593,6 +24601,7 @@ mod tests {
             PersistedSession {
                 host_id: HostId::new("devbox"),
                 title: "Remote".into(),
+                user_named: false,
                 working_directory: None,
                 linked_ticket_id: None,
                 buddy_species: Some(owo_mux_core::BuddySpecies::Clack),
@@ -25416,6 +25425,7 @@ command = "true"
                 PersistedSession {
                     host_id: local_id.clone(),
                     title: "echo_agent #1".into(),
+                    user_named: false,
                     working_directory: Some("/tmp".into()),
                     linked_ticket_id: None,
                     buddy_species: None,
@@ -25430,6 +25440,7 @@ command = "true"
                 PersistedSession {
                     host_id: local_id.clone(),
                     title: "removed_profile #2".into(),
+                    user_named: false,
                     working_directory: Some("/tmp".into()),
                     linked_ticket_id: None,
                     buddy_species: None,
@@ -25554,6 +25565,7 @@ command = "true"
                 PersistedSession {
                     host_id: devbox.clone(),
                     title: "Top".into(),
+                    user_named: false,
                     working_directory: None,
                     linked_ticket_id: None,
                     buddy_species: None,
@@ -25571,6 +25583,7 @@ command = "true"
                 PersistedSession {
                     host_id: devbox.clone(),
                     title: "Bottom".into(),
+                    user_named: false,
                     working_directory: None,
                     linked_ticket_id: None,
                     buddy_species: None,

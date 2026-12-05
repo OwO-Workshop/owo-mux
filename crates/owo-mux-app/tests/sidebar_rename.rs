@@ -59,18 +59,24 @@ fn inline_rename_supports_cursor_navigation_backspace_delete_and_unicode() {
 }
 
 #[test]
-fn inline_rename_ignores_blank_or_whitespace_names_on_commit_and_sanitizes_pasted_newlines() {
+fn inline_rename_commits_blank_names_as_clear_and_sanitizes_pasted_newlines() {
     let session_id = SessionId::new(7);
     let mut rename = InlineSessionRename::new(session_id, "Original");
 
     rename.backspace();
     assert_eq!(rename.draft(), "");
-    assert_eq!(rename.commit(), InlineRenameOutcome::Cancel);
+    assert_eq!(
+        rename.commit(),
+        InlineRenameOutcome::Commit(session_id, String::new())
+    );
     rename.select_all();
     assert!(!rename.is_all_selected());
 
     rename.insert_text("   \t  ");
-    assert_eq!(rename.commit(), InlineRenameOutcome::Cancel);
+    assert_eq!(
+        rename.commit(),
+        InlineRenameOutcome::Commit(session_id, String::new())
+    );
 
     rename.select_all();
     rename.insert_text("Line One\r\nLine Two\t");

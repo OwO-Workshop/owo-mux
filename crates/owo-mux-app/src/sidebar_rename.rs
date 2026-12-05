@@ -16,7 +16,7 @@ pub enum SidebarRenameTarget {
 pub enum InlineSidebarRenameOutcome {
     /// Stay in inline edit mode after updating the draft or cursor.
     Continue,
-    /// Commit the trimmed non-empty name for the target entity and exit edit mode.
+    /// Commit the trimmed name (blank only for a Session, meaning "clear the user-chosen name") and exit edit mode.
     Commit(SidebarRenameTarget, String),
     /// Cancel editing without modifying the target entity's existing name.
     Cancel,
@@ -209,10 +209,12 @@ impl InlineSidebarRename {
         self.cursor_char_index = self.draft.chars().count();
     }
 
-    /// Finalizes editing: returns `Commit` for non-blank trimmed text, or `Cancel` for blank drafts.
+    /// Finalizes editing: returns `Commit` with the trimmed text, except a blank Folder draft which returns `Cancel`.
+    ///
+    /// A blank Session draft commits `""`, which clears the user-chosen name and returns the Session to auto-naming.
     pub fn commit(&self) -> InlineSidebarRenameOutcome {
         let trimmed = self.draft.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && matches!(self.target, SidebarRenameTarget::Folder(_)) {
             InlineSidebarRenameOutcome::Cancel
         } else {
             InlineSidebarRenameOutcome::Commit(self.target.clone(), trimmed.to_string())
@@ -298,7 +300,7 @@ impl InlineSidebarRename {
 pub enum InlineRenameOutcome {
     /// Stay in inline edit mode after updating the draft or cursor.
     Continue,
-    /// Commit the trimmed non-empty title for the target Session and exit edit mode.
+    /// Commit the trimmed title (blank clears the user-chosen name) for the target Session and exit edit mode.
     Commit(SessionId, String),
     /// Cancel editing without modifying the Session's existing title.
     Cancel,
@@ -387,7 +389,7 @@ impl InlineSessionRename {
         self.inner.move_end();
     }
 
-    /// Finalizes editing: returns `Commit` for non-blank trimmed titles, or `Cancel` for blank drafts.
+    /// Finalizes editing: returns `Commit` with the trimmed title; a blank title clears the user-chosen name.
     pub fn commit(&self) -> InlineRenameOutcome {
         self.map_outcome(self.inner.commit())
     }

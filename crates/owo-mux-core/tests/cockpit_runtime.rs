@@ -86,32 +86,33 @@ fn runtime_spawns_routes_output_syncs_osc_title_updates_pwd_forwards_input_and_h
     Ok(())
 }
 
+fn session_title(runtime: &SimRuntime, session_id: SessionId) -> Option<String> {
+    runtime
+        .controller()
+        .session(session_id)
+        .map(|s| s.title.clone())
+}
+
+fn session_user_named(runtime: &SimRuntime, session_id: SessionId) -> Option<bool> {
+    runtime
+        .controller()
+        .session(session_id)
+        .map(|s| s.user_named)
+}
+
 #[test]
-fn runtime_rename_session_updates_title_rejects_blank_and_allows_subsequent_osc_rename()
+fn runtime_rename_session_pins_title_against_osc_and_blank_rename_returns_to_auto_naming()
 -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
     let session_id = runtime.spawn_local_session("zsh".into(), None)?;
+    assert_eq!(session_user_named(&runtime, session_id), Some(false));
 
     runtime.rename_session(session_id, "  My Build Agent  ".into())?;
     assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
+        session_title(&runtime, session_id).as_deref(),
         Some("My Build Agent")
     );
-
-    assert_eq!(
-        runtime.rename_session(session_id, "   \t ".into()),
-        Err(CoreError::EmptySessionTitle)
-    );
-    assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
-        Some("My Build Agent")
-    );
+    assert_eq!(session_user_named(&runtime, session_id), Some(true));
 
     let missing_id = SessionId::new(999);
     assert_eq!(
@@ -125,11 +126,24 @@ fn runtime_rename_session_updates_title_rejects_blank_and_allows_subsequent_osc_
     )?;
     runtime.pump_events()?;
     assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
-        Some("claude")
+        session_title(&runtime, session_id).as_deref(),
+        Some("My Build Agent")
+    );
+
+    runtime.rename_session(session_id, "   \t ".into())?;
+    assert_eq!(session_user_named(&runtime, session_id), Some(false));
+    assert_eq!(
+        session_title(&runtime, session_id).as_deref(),
+        Some("My Build Agent")
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]2;codex\x07".to_vec())?;
+    runtime.pump_events()?;
+    assert_eq!(
+        session_title(&runtime, session_id).as_deref(),
+        Some("codex")
     );
     Ok(())
 }
@@ -1576,7 +1590,7 @@ fn runtime_tmux_pane_title_syncs_and_filters_bare_hostnames_and_blank_titles()
 }
 
 #[test]
-fn runtime_manual_sidebar_rename_survives_spinner_and_unchanged_pane_title_until_next_rename()
+fn runtime_manual_sidebar_rename_survives_spinner_and_every_later_osc_or_pane_title()
 -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
     let session_id = runtime.spawn_local_session("zsh".into(), None)?;
@@ -1621,57 +1635,30 @@ fn runtime_manual_sidebar_rename_survives_spinner_and_unchanged_pane_title_until
         Some("My Custom Tab")
     );
 
-    runtime
-        .session_backend_mut()
-        .push_output(session_id, b"\x1b]2;Stage One\x07".to_vec())?;
-    let stage_one = runtime.pump_events_detailed_at(1_100)?;
-    assert!(stage_one.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
-        Some("Stage One")
-    );
+    for (at_ms, raw) in [
+        (1_100, b"\x1b]2;Stage One\x07".to_vec()),
+        (1_700, b"\x1b]2;Payment Fix\x07".to_vec()),
+    ] {
+        runtime.session_backend_mut().push_output(session_id, raw)?;
+        runtime.pump_events_detailed_at(at_ms)?;
+        assert_eq!(
+            session_title(&runtime, session_id).as_deref(),
+            Some("My Custom Tab")
+        );
+    }
 
-    runtime.rename_session(session_id, "Pinned Name".into())?;
-    runtime
-        .session_backend_mut()
-        .set_pane_title(session_id, Some("Stage One".into()))?;
-    let catchup_poll = runtime.pump_events_detailed_at(1_600)?;
-    assert!(!catchup_poll.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
-        Some("Pinned Name")
-    );
-
-    runtime
-        .session_backend_mut()
-        .push_output(session_id, b"\x1b]2;Payment Fix\x07".to_vec())?;
-    let next_osc = runtime.pump_events_detailed_at(1_700)?;
-    assert!(next_osc.chrome_dirty);
-    assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
-        Some("Payment Fix")
-    );
-
-    runtime.rename_session(session_id, "Final Label".into())?;
     runtime
         .session_backend_mut()
         .set_pane_title(session_id, Some("Release Prep".into()))?;
-    let next_pane = runtime.pump_events_detailed_at(2_300)?;
-    assert!(next_pane.chrome_dirty);
+    runtime.pump_events_detailed_at(2_300)?;
     assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
+        session_title(&runtime, session_id).as_deref(),
+        Some("My Custom Tab")
+    );
+
+    runtime.rename_session(session_id, String::new())?;
+    assert_eq!(
+        session_title(&runtime, session_id).as_deref(),
         Some("Release Prep")
     );
     Ok(())
@@ -1731,14 +1718,10 @@ fn runtime_manual_rename_before_first_poll_preserves_signal2_agent_and_blocks_sp
     runtime
         .session_backend_mut()
         .set_pane_title(session_id, Some("Auth Refactor".into()))?;
-    let rename_poll = runtime.pump_events_detailed_at(1_500)?;
-    assert!(rename_poll.chrome_dirty);
+    runtime.pump_events_detailed_at(1_500)?;
     assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
-        Some("Auth Refactor")
+        session_title(&runtime, session_id).as_deref(),
+        Some("Custom Claude Tab")
     );
     Ok(())
 }

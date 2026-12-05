@@ -445,6 +445,7 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_degrades_legacy_entries_c
         sessions: vec![PersistedSession {
             host_id: HostId::new("local"),
             title: "Mixed".into(),
+            user_named: false,
             working_directory: None,
             linked_ticket_id: None,
             buddy_species: Some(BuddySpecies::Clack),

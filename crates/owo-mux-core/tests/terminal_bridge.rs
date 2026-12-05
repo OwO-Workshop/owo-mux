@@ -35,6 +35,7 @@ fn make_session(id: u64, title: &str, status: SessionStatus) -> Session {
         folder_id: None,
         external_app: None,
         adopted_prior_title: None,
+        user_named: false,
     }
 }
 
