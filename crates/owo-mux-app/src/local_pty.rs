@@ -737,6 +737,7 @@ impl SessionBackend for LocalPtySessionBackend {
         self.poll_events_prioritized(None)
     }
 
+    /// Drains the active Session first, then background Sessions round-robin; a one-chunk byte floor keeps them draining while the active one floods.
     fn poll_events_prioritized(
         &mut self,
         active_session: Option<SessionId>,
@@ -772,7 +773,6 @@ impl SessionBackend for LocalPtySessionBackend {
             self.bg_poll_cursor = self.bg_poll_cursor.wrapping_add(1);
             let mut remaining = MAX_BACKGROUND_CHUNKS_PER_POLL;
             let per_session_budget = per_session_raw.max(1);
-            // One-chunk floor keeps background Sessions draining while the active Session floods.
             let mut remaining_bytes = MAX_OUTPUT_BYTES_PER_POLL
                 .saturating_sub(active_bytes)
                 .max(PTY_READ_BUFFER_BYTES);
@@ -961,6 +961,7 @@ fn snapshot_probe_target(
 }
 
 /// Background `QOS_CLASS_UTILITY` loop running staggered active probes and 1 Hz batched idle sweeps off the GPUI main thread.
+/// Due redraw restores run under `probe_state`, so a `resize_session` either cancels one or lands after it.
 fn run_pty_probe_loop(
     probe_state: Arc<(Mutex<PtyProbeState>, Condvar)>,
     metadata_dirty: Arc<AtomicBool>,
@@ -1060,7 +1061,6 @@ fn run_pty_probe_loop(
             (guard, due_restores, batch)
         };
 
-        // Restores run under `probe_state` so a `resize_session` either cancels one or lands after it.
         for (session_id, restore) in due_restores {
             match restore.master.lock() {
                 Ok(master) => {

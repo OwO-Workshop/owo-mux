@@ -122,9 +122,9 @@ fn paste_encoding_normalizes_newlines_and_prevents_nested_bracketed_paste_escape
     );
 }
 
+/// Mirrors Ghostty `clipboard-paste-protection`: unbracketed newlines would run line by line.
 #[test]
 fn multi_line_paste_is_unsafe_only_without_bracketed_paste() {
-    // Ghostty `clipboard-paste-protection`: newlines would run line by line when not bracketed.
     assert!(is_unsafe_paste("rm -rf build\nls", false));
     assert!(is_unsafe_paste("echo hi\r", false));
     assert!(is_unsafe_paste("ls\n", false));

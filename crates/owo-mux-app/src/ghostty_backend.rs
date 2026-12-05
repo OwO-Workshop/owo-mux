@@ -1611,6 +1611,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
         Ok(None)
     }
 
+    /// Applies `config` to the live terminal and drops cached rows; the scrollback origin is recounted at once, since a lower limit can prune rows.
     fn apply_terminal_config(&mut self, config: &TerminalVtConfig) {
         if let Err(err) = self
             .terminal
@@ -1677,7 +1678,6 @@ impl TerminalBackend for GhosttyTerminalBackend {
         self.backing_snapshot = None;
         self.row_fingerprints.clear();
         self.graphemes_need_compaction = false;
-        // A lower scrollback limit can prune rows right now; count them before the next snapshot.
         self.refresh_scrollback_origin(false);
     }
 }
@@ -2238,9 +2238,9 @@ const fn resolve_style_color(color: StyleColor, palette: &[RgbColor; 256]) -> Op
 }
 
 /// Folds one cell's visible glyph, style, and width into a fast 64-bit word-level row fingerprint.
+/// Faint packs into bit 7 of the width byte, which `display_width` (0..=2) never uses.
 #[inline]
 fn fold_cell_hash(mut hash: u64, cell: &TerminalCell, snapshot: &TerminalSnapshot) -> u64 {
-    // `display_width` is 0..=2, so bit 7 of its byte is free for faint.
     let flags = u64::from(cell.display_width)
         | (u64::from(cell.style.faint) << 7)
         | (u64::from(cell.style.bold) << 8)
@@ -2924,6 +2924,7 @@ mod tests {
         Ok(())
     }
 
+    /// Only faint differs from the plain row, so the row generation must still bump for cached rows to repaint dimmed.
     #[test]
     fn ghostty_faint_sgr_reaches_snapshot_and_clears_after_reset() -> Result<(), CoreError> {
         let size = TerminalSize::new(16, 2, 8, 16)?;
@@ -2942,7 +2943,6 @@ mod tests {
             vec![Some(true); 5]
         );
         assert_eq!(faint_at(6), Some(false));
-        // Same glyphs, only faint differs: the row fingerprint must still bump so cached rows repaint dimmed.
         assert_ne!(snap.row_meta[0].row_generation, plain_generation);
         Ok(())
     }
@@ -3146,12 +3146,12 @@ mod tests {
         )
     }
 
+    /// Runs through `AppTerminalBackend`, so a missing `scrollback_text` forward fails here; also copies a drag spanning more than one screen.
     #[test]
     fn anchored_selection_copies_original_text_after_new_output_and_scrolling()
     -> Result<(), CoreError> {
         use owo_mux_core::{AnchoredSelection, TerminalSelection, TerminalSelectionMode};
 
-        // Through the app's wrapper, so a missing forward of `scrollback_text` fails here.
         let mut backend =
             crate::app_adapters::AppTerminalBackend::new_live(TerminalSize::new(20, 6, 8, 16)?)?;
         for idx in 0..4 {
@@ -3193,7 +3193,6 @@ mod tests {
             "pinned-1"
         );
 
-        // A drag spanning more than one screen copies every row in between.
         let multi_screen = AnchoredSelection {
             anchor: selection.anchor,
             focus: owo_mux_core::TerminalScrollbackPoint {
@@ -3210,6 +3209,7 @@ mod tests {
         Ok(())
     }
 
+    /// Covers a single feed larger than the whole scrollback (it prunes the sentinel pin itself: evict, not misplace) and resize reflow.
     #[test]
     fn anchored_selection_reads_as_evicted_once_scrollback_drops_its_rows() -> Result<(), CoreError>
     {
@@ -3250,7 +3250,6 @@ mod tests {
             None
         );
 
-        // One feed larger than the whole scrollback prunes the sentinel pin itself; that must evict, not misplace.
         let single_feed = AnchoredSelection::from_viewport(
             TerminalSelection::new(
                 TerminalCellPoint { col: 0, row: 2 },
@@ -3268,7 +3267,6 @@ mod tests {
             None
         );
 
-        // Resize reflows rows, so selections taken before it read as evicted too.
         let live = AnchoredSelection::from_viewport(
             TerminalSelection::new(
                 TerminalCellPoint { col: 0, row: 0 },

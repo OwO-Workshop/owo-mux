@@ -830,6 +830,7 @@ where
     }
 
     /// Encodes a keyboard press for `session_id` (respecting DECCKM application cursor mode and primary-screen Cmd line edits) and writes it to its PTY.
+    /// A webview Session writes nothing and returns 0: its WKWebView takes its own keystrokes.
     pub fn send_key_to_session(
         &mut self,
         session_id: SessionId,
@@ -837,7 +838,6 @@ where
     ) -> Result<usize, CoreError> {
         match self.controller.session(session_id) {
             None => return Err(CoreError::UnknownSession(session_id)),
-            // The WKWebView takes its own keystrokes; a webview Session has no PTY to write to.
             Some(session) if session.is_webview() => return Ok(0),
             Some(_) => {}
         }
@@ -868,6 +868,7 @@ where
     }
 
     /// Encodes pasted text for `session_id` (respecting bracketed paste) and writes it to its PTY.
+    /// A webview Session writes nothing and returns 0: its WKWebView takes its own keystrokes.
     pub fn send_paste_to_session(
         &mut self,
         session_id: SessionId,
@@ -875,7 +876,6 @@ where
     ) -> Result<usize, CoreError> {
         match self.controller.session(session_id) {
             None => return Err(CoreError::UnknownSession(session_id)),
-            // The WKWebView takes its own keystrokes; a webview Session has no PTY to write to.
             Some(session) if session.is_webview() => return Ok(0),
             Some(_) => {}
         }

@@ -473,6 +473,7 @@ skip_permissions_flag = ""
     Ok(())
 }
 
+/// Claude rejects `--session-id` next to `--resume`/`--continue`, and a caller's own id wins.
 #[test]
 fn claude_launches_bind_a_per_pane_session_id_unless_the_caller_picks_one() -> Result<(), CoreError>
 {
@@ -486,7 +487,6 @@ fn claude_launches_bind_a_per_pane_session_id_unless_the_caller_picks_one() -> R
     let bound_path = registry.apply_session_id_flag("/opt/homebrew/bin/claude", Vec::new(), id);
     assert_eq!(bound_path, vec!["--session-id".to_string(), id.into()]);
 
-    // Claude rejects --session-id next to --resume/--continue, and a caller's own id wins.
     for own in [
         vec!["--session-id".to_string(), "abc".into()],
         vec!["--session-id=abc".to_string()],

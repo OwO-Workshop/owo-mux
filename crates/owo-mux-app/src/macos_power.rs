@@ -117,6 +117,7 @@ impl MacOsPowerAssertion {
 }
 
 impl PowerAssertion for MacOsPowerAssertion {
+    /// A failed AC lid-close assertion only logs: idle-sleep prevention still works without it.
     fn acquire_idle_sleep_assertion(
         &mut self,
         reason: &str,
@@ -133,7 +134,6 @@ impl PowerAssertion for MacOsPowerAssertion {
         {
             let raw_id =
                 macos_ffi::create_assertion(IOPM_ASSERT_PREVENT_USER_IDLE_SYSTEM_SLEEP, trimmed)?;
-            // Idle-sleep prevention still works without the AC lid-close pair, so degrade instead of failing.
             let system_sleep_id =
                 match macos_ffi::create_assertion(IOPM_ASSERT_PREVENT_SYSTEM_SLEEP, trimmed) {
                     Ok(id) => Some(id),
@@ -156,6 +156,7 @@ impl PowerAssertion for MacOsPowerAssertion {
         }
     }
 
+    /// Releases the lid-close pair first and keeps the idle handle tracked, so a failed idle release can be retried.
     fn release_assertion(&mut self, handle: PowerAssertionHandle) -> Result<(), CoreError> {
         let Some(&system_sleep_id) = self.active_handles.get(&handle) else {
             return Err(CoreError::backend(
@@ -168,7 +169,6 @@ impl PowerAssertion for MacOsPowerAssertion {
         {
             if let Some(id) = system_sleep_id {
                 macos_ffi::release_assertion(id)?;
-                // Keep the idle handle tracked (pair cleared) so a failed idle release can be retried.
                 self.active_handles.insert(handle, None);
             }
             macos_ffi::release_assertion(handle.raw())?;

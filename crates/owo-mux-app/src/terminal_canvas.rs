@@ -3749,6 +3749,7 @@ mod tests {
         assert_eq!(state.selection_for(None, &snapshot), None);
     }
 
+    /// The selection stays when scrolling pushes it out of view, and another Session's row numbers never evict it.
     #[test]
     fn selection_state_keeps_selection_pinned_to_text_across_scrolling_and_eviction() {
         let snapshot = sample_snapshot();
@@ -3760,7 +3761,6 @@ mod tests {
             viewport_top: 4,
         };
 
-        // Selected while the viewport showed absolute rows 4..7.
         state.handle_left_mouse_down(
             session_a,
             TerminalCellPoint { col: 0, row: 1 },
@@ -3777,7 +3777,6 @@ mod tests {
             ))
         );
 
-        // Scrolled up two rows: absolute row 5 drops below the 3-row viewport, yet the selection stays.
         let mut up = sample_snapshot();
         up.scrollback = TerminalScrollback {
             first_row: 0,
@@ -3802,12 +3801,12 @@ mod tests {
             viewport_top: 6,
         };
         assert!(!state.clear_if_evicted(Some(session_a), snapshot.scrollback));
-        // Another Session's row numbers never evict this Session's selection.
         assert!(!state.clear_if_evicted(Some(SessionId::new(2)), evicting));
         assert!(state.clear_if_evicted(Some(session_a), evicting));
         assert!(!state.has_selection_for(Some(session_a)));
     }
 
+    /// After auto-scroll, a drag past the bottom lands on the new last row and an anchor scrolled off the top clamps to the first visible cell.
     #[test]
     fn selection_drag_keeps_extending_after_the_viewport_scrolls() {
         let session_a = SessionId::new(1);
@@ -3830,7 +3829,6 @@ mod tests {
             top.scrollback,
         );
 
-        // Auto-scroll moved the viewport down 5 rows; dragging past the bottom lands on the new last row.
         let mut scrolled = sample_snapshot();
         scrolled.scrollback = TerminalScrollback {
             first_row: 0,
@@ -3843,7 +3841,6 @@ mod tests {
             anchored.map(|selection| (selection.anchor, selection.focus.row)),
             Some((TerminalScrollbackPoint { row: 10, col: 2 }, 17))
         );
-        // The anchor scrolled off the top, so the highlight clamps to the first visible cell.
         assert_eq!(
             state
                 .selection_for(Some(session_a), &scrolled)

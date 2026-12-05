@@ -3159,7 +3159,6 @@ fn tier4_edge_cases_enforce_sidebar_popover_terminal_toggle_wasm_reload_closed_t
     );
     let _ = sim.execute(ControlCommand::ResetLayout)?;
 
-    // Web URLs go to the default browser, never the in-app Artifact host (`#388`).
     let live = sim.execute(ControlCommand::OpenArtifact {
         target: "https://example.com/live".into(),
         title: Some("Live Preview".into()),
