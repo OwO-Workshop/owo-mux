@@ -1229,3 +1229,83 @@ fn local_pty_injects_owo_mux_session_id_and_tracks_session_pid_ownership() -> Re
     backend.close_session(session_id)?;
     Ok(())
 }
+
+#[test]
+fn local_pty_output_burst_drains_in_budgeted_ordered_polls_with_input_between()
+-> Result<(), CoreError> {
+    // ≈600 KiB of `seq` output; the 10 MiB byte-budget burst lives in the drain unit tests because macOS PTY reads are ~1 KiB.
+    const LAST_LINE: u32 = 100_000;
+    const MAX_BYTES_PER_POLL: usize = 512 * 1024 + 64 * 1024;
+    let mut backend = LocalPtySessionBackend::new();
+    let session_id = SessionId::new(356);
+    backend.spawn_session(SessionSpawnConfig {
+        session_id,
+        host_id: HostId::new("local"),
+        title: Some("burst".into()),
+        program: Some("/bin/sh".into()),
+        args: vec![
+            "-c".into(),
+            format!("stty -echo; seq 1 {LAST_LINE}; read reply; echo REPLY:$reply; sleep 1"),
+        ],
+        working_directory: Some("/tmp".into()),
+        initial_size: TerminalSize::new(80, 24, 8, 16)?,
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut output = Vec::new();
+    let mut output_polls = 0usize;
+    let mut input_written_at: Option<usize> = None;
+    while Instant::now() < deadline {
+        let polled: Vec<u8> = backend
+            .poll_events_prioritized(Some(session_id))
+            .into_iter()
+            .filter_map(|event| match event {
+                SessionOutputEvent::Output { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            polled.len() <= MAX_BYTES_PER_POLL,
+            "one poll drained {} bytes, over the per-frame budget",
+            polled.len()
+        );
+        if !polled.is_empty() {
+            output_polls += 1;
+        }
+        output.extend_from_slice(&polled);
+        if output_polls == 1 && input_written_at.is_none() {
+            backend.write_input(session_id, b"ping\r")?;
+            input_written_at = Some(output.len());
+        }
+        // Scan only the new tail so the poll loop stays cheap and does not starve sibling PTY tests.
+        let tail_start = output.len().saturating_sub(polled.len() + b"REPLY:ping".len());
+        if output[tail_start..]
+            .windows(b"REPLY:ping".len())
+            .any(|window| window == b"REPLY:ping")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    backend.close_session(session_id)?;
+
+    let text = String::from_utf8_lossy(&output);
+    let (burst, _) = text
+        .split_once("REPLY:ping")
+        .ok_or_else(|| CoreError::backend("burst test", "reply after burst never arrived"))?;
+    let numbers: Vec<u32> = burst
+        .lines()
+        .filter_map(|line| line.trim_end_matches('\r').parse().ok())
+        .collect();
+    assert!(
+        numbers.iter().copied().eq(1..=LAST_LINE),
+        "burst lines must arrive complete and in order (got {})",
+        numbers.len()
+    );
+    assert!(
+        input_written_at.is_some_and(|written_at| written_at < burst.len()),
+        "input must be written while the burst is still draining"
+    );
+    assert!(output_polls > 1, "burst must span several polls");
+    Ok(())
+}
