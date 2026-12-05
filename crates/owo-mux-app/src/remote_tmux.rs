@@ -2596,7 +2596,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 let session_id = config.session_id;
                 if self.sessions_by_id.contains_key(&session_id) {
                     eprintln!(
-                        "owo-mux remote tmux ({}) ignored a duplicate spawn of session {session_id}",
+                        "owo-mux remote tmux ({}) ignored a duplicate spawn of a bound Session",
                         self.host_config.id
                     );
                     return;
