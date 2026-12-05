@@ -1,395 +1,264 @@
-//! Microbenchmark modeling 10 concurrent PTY producer threads (1 active + 9 background)
-//! at 10 MB/s each feeding per-session 64 KiB bounded queues with active-session priority
-//! drain and chunk coalescing at 60 Hz (16 ms) vs 120 Hz (8.33 ms).
+//! Multi-session drain benchmark through the real Session backends (#373).
+//!
+//! Ten Sessions (1 active + 9 background) each loop a real Claude Code capture as fast as their PTY drains. Every
+//! UI tick calls the backend's own `poll_events_prioritized` (the ~512 KiB per-poll cap from #356; for `tmux -C`
+//! also the worker's overflow queue from #366), parses each Session's bytes into its ghostty-vt terminal and
+//! snapshots the active one, at 60 Hz and 120 Hz. Backends: `LocalPtySessionBackend` and a real local `tmux -C`
+//! server through `RemoteTmuxSessionBackend::new_local` on a private socket.
 
 mod common;
 
 use std::error::Error;
 use std::hint::black_box;
-use std::io;
-use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TrySendError};
-use std::sync::{Arc, Barrier};
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{
-    BYTES_PER_KIB_USIZE, BYTES_PER_MIB, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX,
-    DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MS_PER_SEC, NS_PER_SEC_U128, WARMUP_ITERS,
-    percentile_f64,
+    BYTES_PER_KIB, BYTES_PER_MIB, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX,
+    DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MS_PER_SEC, WARMUP_ITERS, percentile_f64,
 };
-use owo_mux_app::{GhosttyTerminalBackend, ThreadQosClass, apply_thread_qos};
-use owo_mux_core::{TerminalBackend, TerminalSize};
+use owo_mux_app::{GhosttyTerminalBackend, LocalPtySessionBackend, RemoteTmuxSessionBackend};
+use owo_mux_core::{
+    HostId, LocalHostConfig, SessionBackend, SessionId, SessionOutputEvent, SessionSpawnConfig,
+    TerminalBackend, TerminalSize,
+};
 
-/// Total concurrent producer threads (index 0 is active; indices 1..10 are background).
-const SESSION_COUNT: usize = 10;
-/// Active session index whose delivery latency and viewport snapshots are tracked.
-const ACTIVE_SESSION_IDX: usize = 0;
-/// Target offered output rate per producer thread in bytes per second (10 MB/s).
-const PRODUCER_BYTES_PER_SEC: u64 = 10_000_000;
-/// Read chunk size per emitted event (64 KiB, matching `LocalPtySessionBackend::PTY_READ_BUFFER_BYTES`).
-const CHUNK_BYTES: usize = 64 * BYTES_PER_KIB_USIZE;
-/// Per-session bounded event queue depth (matching `LocalPtySessionBackend::MAX_QUEUED_CHUNKS_PER_SESSION`).
-const CHANNEL_CAPACITY_PER_SESSION: usize = 128;
-/// Maximum active-session chunks drained and coalesced per UI poll tick.
-const MAX_ACTIVE_CHUNKS_PER_POLL: usize = 64;
-/// Maximum combined background-session chunks drained per UI poll tick.
-const MAX_BG_CHUNKS_PER_POLL: usize = 64;
-/// Measurement window duration in milliseconds per consumer cadence.
-const RUN_DURATION_MS: u64 = 1_500;
-/// Minimum remaining producer wait in microseconds worth sleeping rather than yielding.
-const MIN_PRODUCER_SLEEP_US: u64 = 250;
-/// Initial preallocated capacity for active-session latency samples.
-const LATENCY_SAMPLE_CAPACITY: usize = 4_096;
-/// Median percentile rank reported for active delivery latency.
-const P50: usize = 50;
-/// 99th percentile rank reported for active delivery latency.
-const P99: usize = 99;
-/// Consumer polling cadences compared: 60 Hz (`16 ms`) vs ProMotion 120 Hz (`8.33 ms`).
-const CONSUMER_CADENCES: [(&str, u64); 2] = [("60Hz (16.00ms)", 16_000), ("120Hz (8.33ms)", 8_333)];
+/// Concurrent Sessions; `SessionId` 1 is the active one.
+const SESSION_COUNT: u64 = 10;
+/// The active Session the backends drain first.
+const ACTIVE: SessionId = SessionId::new(1);
+/// Measured window per (backend, cadence); long enough for `common::MIN_SAMPLES` ticks at 60 Hz.
+const RUN_DURATION: Duration = Duration::from_millis(2_500);
+/// Time allowed for the Sessions to start producing before the first window opens.
+const WARMUP: Duration = Duration::from_millis(500);
+/// UI tick cadences compared: 60 Hz and ProMotion 120 Hz.
+const CADENCES: [(&str, Duration); 2] = [
+    ("60Hz", Duration::from_micros(16_667)),
+    ("120Hz", Duration::from_micros(8_333)),
+];
+/// Upper bound on one poll's output: the 512 KiB budget (`MAX_OUTPUT_BYTES_PER_POLL` in local_pty.rs,
+/// `MAX_REMOTE_OUTPUT_BYTES_PER_POLL` in remote_tmux.rs) plus one 64 KiB chunk of overshoot for the active drain
+/// and one for the background floor.
+const POLL_BYTES_CEILING: usize = 512 * 1024 + 2 * 64 * 1024;
+/// Host id the Sessions spawn on.
+const HOST: &str = "local";
 
-/// Queued output chunk emitted by a producer thread with its emission timestamp.
-struct TimedChunk {
-    /// Monotonic timestamp recorded immediately before enqueueing into the per-session channel.
-    produced_at: Instant,
-    /// Complete ANSI-aligned payload bytes emitted by the producer.
-    payload: Vec<u8>,
-}
+/// Kills the bench's private `tmux` server and removes its socket however the run ends.
+struct TmuxServerGuard(String);
 
-/// Per-producer send/drop counters returned on thread join.
-struct ProducerStats {
-    /// Zero-based session index owned by this producer thread.
-    session_idx: usize,
-    /// Chunks successfully accepted by the per-session bounded channel.
-    sent_chunks: u64,
-    /// Chunks dropped because the per-session bounded channel was full.
-    dropped_chunks: u64,
-}
-
-/// Builds a reusable 64 KiB ANSI build-log chunk without slicing any escape sequence across the boundary.
-fn build_chunk_template(session_idx: usize) -> Vec<u8> {
-    let line = format!(
-        "\x1b[38;2;122;184;255m[s{session_idx:02}]\x1b[0m compiling module_target_{session_idx:02} ok (elapsed 12ms)\r\n"
-    );
-    let line_bytes = line.as_bytes();
-    let mut out = Vec::with_capacity(CHUNK_BYTES);
-    while out.len() + line_bytes.len() <= CHUNK_BYTES {
-        out.extend_from_slice(line_bytes);
-    }
-    let remaining = CHUNK_BYTES - out.len();
-    if remaining >= 2 {
-        out.resize(CHUNK_BYTES - 2, b' ');
-        out.extend_from_slice(b"\r\n");
-    } else if remaining == 1 {
-        out.push(b'\n');
-    }
-    out
-}
-
-/// Drains up to `max_chunks` from one per-session receiver, coalescing consecutive payloads before VT ingestion.
-fn drain_coalesced_channel(
-    rx: &Receiver<TimedChunk>,
-    max_chunks: usize,
-    latencies_out: Option<&mut Vec<f64>>,
-) -> (usize, Vec<u8>) {
-    let mut drained = 0usize;
-    let mut coalesced = Vec::new();
-    let mut latencies = latencies_out;
-
-    while drained < max_chunks {
-        match rx.try_recv() {
-            Ok(chunk) => {
-                drained += 1;
-                if let Some(samples) = latencies.as_deref_mut() {
-                    // Clamp latency at zero if two threads observe identical ticks.
-                    let latency_ms = Instant::now()
-                        .saturating_duration_since(chunk.produced_at)
-                        .as_secs_f64()
-                        * MS_PER_SEC;
-                    samples.push(latency_ms);
-                }
-                if coalesced.is_empty() {
-                    coalesced = chunk.payload;
-                } else {
-                    coalesced.extend_from_slice(&chunk.payload);
+impl Drop for TmuxServerGuard {
+    fn drop(&mut self) {
+        let socket_path = Command::new("tmux")
+            .args(["-L", &self.0, "display-message", "-p", "#{socket_path}"])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+        let killed = Command::new("tmux")
+            .args(["-L", &self.0, "kill-server"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Err(err) = killed {
+            eprintln!(
+                "multi_session_scaling: tmux -L {} kill-server: {err}",
+                self.0
+            );
+        }
+        // tmux leaves the socket file behind after kill-server.
+        match socket_path {
+            Ok(path) if !path.is_empty() => {
+                if let Err(err) = std::fs::remove_file(&path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("multi_session_scaling: remove {path}: {err}");
                 }
             }
-            Err(_) => break,
+            Ok(_) => {}
+            Err(err) => eprintln!("multi_session_scaling: tmux socket_path: {err}"),
         }
     }
-    (drained, coalesced)
 }
 
-/// Runs one 10-producer multi-session scaling scenario at `tick_interval_us`.
-fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dyn Error>> {
+/// Builds Session `session`'s spawn config running the `flood` shell loop.
+fn spawn_config(session: u64, flood: &str) -> Result<SessionSpawnConfig, Box<dyn Error>> {
+    Ok(SessionSpawnConfig {
+        session_id: SessionId::new(session),
+        host_id: HostId::new(HOST),
+        title: Some(format!("flood-{session}")),
+        program: Some("/bin/sh".into()),
+        args: vec!["-c".into(), flood.into()],
+        working_directory: Some("/tmp".into()),
+        initial_size: TerminalSize::new(
+            DEFAULT_TERMINAL_COLS,
+            DEFAULT_TERMINAL_ROWS,
+            DEFAULT_CELL_WIDTH_PX,
+            DEFAULT_CELL_HEIGHT_PX,
+        )?,
+    })
+}
+
+/// Spawns every Session, retrying while a `tmux` backend is still syncing its server.
+fn spawn_all(backend: &mut dyn SessionBackend, flood: &str) -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for session in 1..=SESSION_COUNT {
+        loop {
+            match backend.spawn_session(spawn_config(session, flood)?) {
+                Ok(()) => break,
+                // Retried until the deadline; the last error is the one returned.
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                Err(err) => return Err(Box::new(err)),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs one measured window: poll → parse every Session → snapshot the active one, once per `tick`.
+fn measure(
+    label: &str,
+    backend: &mut dyn SessionBackend,
+    cadence: &str,
+    tick: Duration,
+) -> Result<(), Box<dyn Error>> {
     let size = TerminalSize::new(
         DEFAULT_TERMINAL_COLS,
         DEFAULT_TERMINAL_ROWS,
         DEFAULT_CELL_WIDTH_PX,
         DEFAULT_CELL_HEIGHT_PX,
     )?;
-    let mut terminals = Vec::with_capacity(SESSION_COUNT);
-    for _ in 0..SESSION_COUNT {
-        terminals.push(GhosttyTerminalBackend::new(size)?);
-    }
-
-    let mut receivers: Vec<Receiver<TimedChunk>> = Vec::with_capacity(SESSION_COUNT);
-    let stop = Arc::new(AtomicBool::new(false));
-    let start_barrier = Arc::new(Barrier::new(SESSION_COUNT + 1));
-    let chunk_interval_ns =
-        (CHUNK_BYTES as u128 * NS_PER_SEC_U128) / u128::from(PRODUCER_BYTES_PER_SEC);
-    let chunk_interval_ns = u64::try_from(chunk_interval_ns)
-        .map_err(|_| io::Error::other("chunk interval overflowed u64"))?;
-
-    let mut handles = Vec::with_capacity(SESSION_COUNT);
-    for session_idx in 0..SESSION_COUNT {
-        let (thread_tx, rx) = mpsc::sync_channel::<TimedChunk>(CHANNEL_CAPACITY_PER_SESSION);
-        receivers.push(rx);
-        let thread_stop = Arc::clone(&stop);
-        let thread_barrier = Arc::clone(&start_barrier);
-        let template = build_chunk_template(session_idx);
-        let qos = ThreadQosClass::for_active(session_idx == ACTIVE_SESSION_IDX);
-
-        let spawn_res = thread::Builder::new()
-            .name(format!("bench-pty-{session_idx}"))
-            .spawn(move || {
-                apply_thread_qos(qos);
-                thread_barrier.wait();
-                let start = Instant::now();
-                let mut sent_chunks = 0u64;
-                let mut dropped_chunks = 0u64;
-                let mut emitted = 0u64;
-
-                while !thread_stop.load(Ordering::Acquire) {
-                    // Clamp deadline offset at u64::MAX so long runs never wrap.
-                    let next_emit_ns = emitted.saturating_mul(chunk_interval_ns);
-                    let target = start + Duration::from_nanos(next_emit_ns);
-                    let now = Instant::now();
-                    if target > now {
-                        // Clamp non-monotonic clock skew at zero wait.
-                        let wait = target.saturating_duration_since(now);
-                        if wait >= Duration::from_micros(MIN_PRODUCER_SLEEP_US) {
-                            thread::sleep(wait);
-                        } else {
-                            thread::yield_now();
-                        }
-                        continue;
-                    }
-
-                    let chunk = TimedChunk {
-                        produced_at: Instant::now(),
-                        payload: template.clone(),
-                    };
-                    match thread_tx.try_send(chunk) {
-                        Ok(()) => {
-                            // Saturate chunk counters rather than wrapping on long stress runs.
-                            sent_chunks = sent_chunks.saturating_add(1);
-                        }
-                        Err(TrySendError::Full(_)) => {
-                            // Saturate drop counters rather than wrapping on full-queue floods.
-                            dropped_chunks = dropped_chunks.saturating_add(1);
-                        }
-                        Err(TrySendError::Disconnected(_)) => break,
-                    }
-                    // Saturate emitted count alongside send/drop counters.
-                    emitted = emitted.saturating_add(1);
-                }
-
-                ProducerStats {
-                    session_idx,
-                    sent_chunks,
-                    dropped_chunks,
-                }
-            });
-        match spawn_res {
-            Ok(handle) => handles.push(handle),
-            Err(err) => {
-                // Signal stop so no partial producer set leaks on spawn failure.
-                stop.store(true, Ordering::Release);
-                return Err(Box::new(io::Error::other(format!(
-                    "failed to spawn producer {session_idx}: {err}"
-                ))));
-            }
-        }
-    }
-
-    let tick_interval = Duration::from_micros(tick_interval_us);
-    let run_duration = Duration::from_millis(RUN_DURATION_MS);
-
-    start_barrier.wait();
-    let run_start = Instant::now();
-    let deadline = run_start + run_duration;
-
-    let mut active_latencies_ms: Vec<f64> = Vec::with_capacity(LATENCY_SAMPLE_CAPACITY);
-    let mut processed_bytes = 0u64;
-    let mut ticks = 0u64;
-    let mut active_snapshots = 0u64;
-    let mut bg_cursor = 0usize;
-    let mut consumer_error: Option<Box<dyn Error>> = None;
-
-    while Instant::now() < deadline {
+    let mut terminals = (0..SESSION_COUNT)
+        .map(|_| GhosttyTerminalBackend::new(size))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut tick_ms = Vec::new();
+    let mut max_poll_bytes = 0usize;
+    let mut total_bytes = 0usize;
+    let mut active_bytes = 0usize;
+    let started = Instant::now();
+    while started.elapsed() < RUN_DURATION {
         let tick_start = Instant::now();
+        let mut poll_bytes = 0usize;
         let mut active_dirty = false;
-
-        if let Some(active_rx) = receivers.get(ACTIVE_SESSION_IDX) {
-            let (_, coalesced) = drain_coalesced_channel(
-                active_rx,
-                MAX_ACTIVE_CHUNKS_PER_POLL,
-                Some(&mut active_latencies_ms),
-            );
-            if !coalesced.is_empty() {
-                if let Some(terminal) = terminals.get_mut(ACTIVE_SESSION_IDX) {
-                    if let Err(err) = terminal.feed_bytes(&coalesced) {
-                        consumer_error = Some(Box::new(err));
-                    } else {
-                        let _ = terminal.drain_events();
-                    }
-                }
-                // Saturate byte totals to avoid wrapping under sustained floods.
-                processed_bytes = processed_bytes.saturating_add(coalesced.len() as u64);
-                active_dirty = true;
-            }
-        }
-
-        if consumer_error.is_some() {
-            break;
-        }
-
-        let bg_count = SESSION_COUNT.saturating_sub(1);
-        if let Some(per_bg_raw) = MAX_BG_CHUNKS_PER_POLL.checked_div(bg_count) {
-            let mut remaining = MAX_BG_CHUNKS_PER_POLL;
-            let per_bg_budget = per_bg_raw.max(1);
-            let start = bg_cursor % bg_count;
-            bg_cursor = bg_cursor.wrapping_add(1);
-            for offset in 0..bg_count {
-                if remaining == 0 {
-                    break;
-                }
-                let session_idx = 1 + ((start + offset) % bg_count);
-                if let Some(rx) = receivers.get(session_idx) {
-                    let (drained, coalesced) =
-                        drain_coalesced_channel(rx, remaining.min(per_bg_budget), None);
-                    remaining = remaining.saturating_sub(drained);
-                    if !coalesced.is_empty() {
-                        if let Some(terminal) = terminals.get_mut(session_idx) {
-                            if let Err(err) = terminal.feed_bytes(&coalesced) {
-                                consumer_error = Some(Box::new(err));
-                                break;
-                            }
-                            let _ = terminal.drain_events();
-                        }
-                        processed_bytes = processed_bytes.saturating_add(coalesced.len() as u64);
-                    }
+        for event in backend.poll_events_prioritized(Some(ACTIVE)) {
+            if let SessionOutputEvent::Output { session_id, bytes } = event {
+                let idx = usize::try_from(session_id.raw().saturating_sub(1))?;
+                let terminal = terminals
+                    .get_mut(idx)
+                    .ok_or("output for a Session the bench did not spawn")?;
+                terminal.feed_bytes(&bytes)?;
+                black_box(terminal.drain_events());
+                poll_bytes += bytes.len();
+                if session_id == ACTIVE {
+                    active_bytes += bytes.len();
+                    active_dirty = true;
                 }
             }
         }
-
-        if consumer_error.is_some() {
-            break;
+        if active_dirty && let Some(active) = terminals.first_mut() {
+            black_box(active.snapshot_shared()?);
         }
-
-        if active_dirty && let Some(active_term) = terminals.get_mut(ACTIVE_SESSION_IDX) {
-            match active_term.snapshot_shared() {
-                Ok(snap) => {
-                    black_box(snap);
-                    // Saturate snapshot count across long runs.
-                    active_snapshots = active_snapshots.saturating_add(1);
-                }
-                Err(err) => {
-                    consumer_error = Some(Box::new(err));
-                    break;
-                }
-            }
-        }
-
-        // Saturate tick counter across long runs.
-        ticks = ticks.saturating_add(1);
-        let next_tick = tick_start + tick_interval;
-        let now = Instant::now();
-        if next_tick > now {
-            // Clamp sleep duration at zero when the tick already overran its budget.
-            thread::sleep(next_tick.saturating_duration_since(now));
-        }
+        tick_ms.push(tick_start.elapsed().as_secs_f64() * MS_PER_SEC);
+        max_poll_bytes = max_poll_bytes.max(poll_bytes);
+        total_bytes += poll_bytes;
+        thread::sleep(tick.saturating_sub(tick_start.elapsed()));
     }
-
-    stop.store(true, Ordering::Release);
-    let elapsed_secs = run_start.elapsed().as_secs_f64().max(f64::EPSILON);
-
-    let mut active_dropped = 0u64;
-    let mut bg_dropped = 0u64;
-    let mut total_offered_chunks = 0u64;
-    for handle in handles {
-        let stats = handle
-            .join()
-            .map_err(|_| io::Error::other("producer thread terminated abnormally"))?;
-        // Saturate aggregated chunk counts across all 10 producers.
-        total_offered_chunks = total_offered_chunks
-            .saturating_add(stats.sent_chunks)
-            .saturating_add(stats.dropped_chunks);
-        if stats.session_idx == ACTIVE_SESSION_IDX {
-            active_dropped = active_dropped.saturating_add(stats.dropped_chunks);
-        } else {
-            bg_dropped = bg_dropped.saturating_add(stats.dropped_chunks);
-        }
+    if max_poll_bytes > POLL_BYTES_CEILING {
+        return Err(
+            format!("{label}: one poll drained {max_poll_bytes} bytes, over the cap").into(),
+        );
     }
-
-    if let Some(err) = consumer_error {
-        return Err(err);
-    }
-
-    let processed_mib_s = (processed_bytes as f64 / BYTES_PER_MIB) / elapsed_secs;
-    let offered_mib_s =
-        ((total_offered_chunks as f64 * CHUNK_BYTES as f64) / BYTES_PER_MIB) / elapsed_secs;
-
-    let measured_latencies_ms = active_latencies_ms.get(WARMUP_ITERS..).unwrap_or_default();
+    let secs = started.elapsed().as_secs_f64().max(f64::EPSILON);
+    let tick_ms = tick_ms.get(WARMUP_ITERS..).unwrap_or_default();
     println!(
-        "{:<16} {:>9.2} {:>9.2} {:>10.2} {:>10.2} {:>10} {:>10} {:>6}/{:<5}",
-        label,
-        percentile_f64(measured_latencies_ms, P50),
-        percentile_f64(measured_latencies_ms, P99),
-        processed_mib_s,
-        offered_mib_s,
-        active_dropped,
-        bg_dropped,
-        active_snapshots,
-        ticks,
+        "{label:<10} {cadence:<6} {:>6} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>10.0} {:>9.1} {:>7.1}",
+        tick_ms.len(),
+        percentile_f64(tick_ms, 50),
+        percentile_f64(tick_ms, 95),
+        percentile_f64(tick_ms, 99),
+        percentile_f64(tick_ms, 100),
+        max_poll_bytes as f64 / BYTES_PER_KIB,
+        total_bytes as f64 / BYTES_PER_MIB / secs,
+        100.0 * active_bytes as f64 / total_bytes.max(1) as f64,
     );
-    common::record(&latency_id(label), "ms", measured_latencies_ms)
+    common::record(&tick_id(label, cadence), "ms", tick_ms)
 }
 
-/// Metric id for one cadence's active-session delivery latency, e.g. `multi_session_scaling/60hz/active_latency`.
-fn latency_id(label: &str) -> String {
-    let cadence = label.split(' ').next().unwrap_or(label).to_lowercase();
-    format!("multi_session_scaling/{cadence}/active_latency")
+/// Metric id for one backend and cadence's UI tick cost, e.g. `multi_session_scaling/local_pty/120hz/tick`.
+fn tick_id(label: &str, cadence: &str) -> String {
+    format!(
+        "multi_session_scaling/{label}/{}/tick",
+        cadence.to_lowercase()
+    )
 }
 
-/// Runs both 60 Hz and 120 Hz multi-session scaling scenarios.
+/// Whether any cadence of backend `label` passes `OWO_BENCH_FILTER`.
+fn backend_selected(label: &str) -> bool {
+    CADENCES
+        .iter()
+        .any(|&(cadence, _)| common::selected(&tick_id(label, cadence)))
+}
+
+/// Spawns the Sessions on `backend`, measures every cadence, then closes them.
+fn bench_backend(
+    label: &str,
+    backend: &mut dyn SessionBackend,
+    flood: &str,
+) -> Result<(), Box<dyn Error>> {
+    spawn_all(backend, flood)?;
+    thread::sleep(WARMUP);
+    for &(cadence, tick) in &CADENCES {
+        if common::selected(&tick_id(label, cadence)) {
+            measure(label, backend, cadence, tick)?;
+        }
+    }
+    for session in 1..=SESSION_COUNT {
+        backend.close_session(SessionId::new(session))?;
+    }
+    Ok(())
+}
+
+/// Runs the local PTY backend, then a private local `tmux -C` server.
 fn run() -> Result<(), Box<dyn Error>> {
+    let capture = Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/fixtures/claude_reply.vt");
+    // One `cat` streams the capture 512 times (~5 MiB) per fork, like the 34 MB `cat` burst in #367.
+    let quoted = format!("'{}' ", capture.display());
+    let flood = format!("while :; do cat {}; done", quoted.repeat(512));
     common::init()?;
-    let chunk_kib = CHUNK_BYTES / BYTES_PER_KIB_USIZE;
+
     println!(
-        "=== multi_session_scaling ({SESSION_COUNT} producers @ 10 MB/s, chunk={chunk_kib}KiB, per_session_queue={CHANNEL_CAPACITY_PER_SESSION}, window={RUN_DURATION_MS}ms) ==="
+        "=== multi_session_scaling ({SESSION_COUNT} Sessions looping claude_reply.vt, window={}ms) ===",
+        RUN_DURATION.as_millis()
     );
     println!(
-        "{:<16} {:>9} {:>9} {:>10} {:>10} {:>10} {:>10} {:>12}",
-        "cadence",
-        "act_p50ms",
-        "act_p99ms",
-        "proc_MiB/s",
-        "off_MiB/s",
-        "act_drop",
-        "bg_drop",
-        "snaps/ticks"
+        "{:<10} {:<6} {:>6} {:>8} {:>8} {:>8} {:>8} {:>10} {:>9} {:>7}",
+        "backend",
+        "tick",
+        "ticks",
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "max_ms",
+        "maxpollKB",
+        "MiB/s",
+        "act%"
     );
 
-    for &(label, tick_us) in &CONSUMER_CADENCES {
-        if !common::selected(&latency_id(label)) {
-            continue;
-        }
-        run_cadence_scenario(label, tick_us)?;
+    if backend_selected("local_pty") {
+        bench_backend("local_pty", &mut LocalPtySessionBackend::new(), &flood)?;
+    }
+    if !backend_selected("local_tmux") {
+        return Ok(());
     }
 
+    let socket = format!("owo-mux-bench-{}", std::process::id());
+    let _guard = TmuxServerGuard(socket.clone());
+    let mut local = LocalHostConfig::new(HostId::new(HOST), "Local")?;
+    local.tmux_socket = socket;
+    bench_backend(
+        "local_tmux",
+        &mut RemoteTmuxSessionBackend::new_local(&local)?,
+        &flood,
+    )?;
     Ok(())
 }
 

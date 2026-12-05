@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
 use std::time::Instant;
 
 use common::{
-    DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, MIN_SAMPLES, US_PER_SEC, WARMUP_ITERS,
-    percentile_f64,
+    AGENT_CAPTURES, CAPTURE_FRAME_BYTES, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX,
+    MIN_SAMPLES, US_PER_SEC, WARMUP_ITERS, load_capture, percentile_f64,
 };
 use owo_mux_app::GhosttyTerminalBackend;
 use owo_mux_core::{TerminalBackend, TerminalSize};
@@ -350,6 +350,46 @@ fn bench_grid_case(cols: u16, rows: u16, dirty_pct: usize) -> Result<(), Box<dyn
     Ok(())
 }
 
+/// Benchmarks `snapshot_shared()` after each `CAPTURE_FRAME_BYTES` frame of a real agent capture, replayed
+/// until `WARMUP_FRAMES + SAMPLE_FRAMES` frames ran.
+fn bench_capture_case(cols: u16, rows: u16, name: &str) -> Result<(), Box<dyn Error>> {
+    let size = TerminalSize::new(cols, rows, DEFAULT_CELL_WIDTH_PX, DEFAULT_CELL_HEIGHT_PX)?;
+    let mut backend = GhosttyTerminalBackend::new(size)?;
+    let capture = load_capture(name)?;
+    let mut shared_us = Vec::with_capacity(SAMPLE_FRAMES);
+    for (frame, chunk) in capture
+        .chunks(CAPTURE_FRAME_BYTES)
+        .cycle()
+        .take(WARMUP_FRAMES + SAMPLE_FRAMES)
+        .enumerate()
+    {
+        backend.feed_bytes(chunk)?;
+        let _ = backend.drain_events();
+        let start = Instant::now();
+        let shared = backend.snapshot_shared()?;
+        let elapsed_us = start.elapsed().as_secs_f64() * US_PER_SEC;
+        black_box(&shared);
+        if frame >= WARMUP_FRAMES {
+            shared_us.push(elapsed_us);
+        }
+    }
+    println!(
+        "{:<10} {:>7} {:>6} {:>10.1} {:>10.1} {:>10.1}   {name}",
+        "snap_cap",
+        format!("{cols}x{rows}"),
+        "frame",
+        percentile_f64(&shared_us, P50),
+        percentile_f64(&shared_us, P95),
+        percentile_f64(&shared_us, P99),
+    );
+    common::record(&capture_id(cols, rows, name), "us", &shared_us)
+}
+
+/// Metric id for one capture replay's `snapshot_shared()` cost, e.g. `snapshot_bench/120x40/capture/claude_reply`.
+fn capture_id(cols: u16, rows: u16, name: &str) -> String {
+    format!("snapshot_bench/{cols}x{rows}/capture/{name}")
+}
+
 /// Runs all grid-size and dirty-row benchmark scenarios.
 fn run() -> Result<(), Box<dyn Error>> {
     common::init()?;
@@ -365,6 +405,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 continue;
             }
             bench_grid_case(cols, rows, dirty_pct)?;
+        }
+        for name in AGENT_CAPTURES {
+            if common::selected(&capture_id(cols, rows, name)) {
+                bench_capture_case(cols, rows, name)?;
+            }
         }
     }
 

@@ -180,7 +180,7 @@ use crate::system_metrics::{
 use crate::terminal_bridge::TerminalBridgeController;
 use crate::terminal_canvas::{
     ShapedRowCache, TerminalContextMenuState, TerminalRenderConfig, TerminalSelectionState,
-    clamp_menu_origin, compute_terminal_size_from_pixels_with_padding,
+    accumulate_scroll_lines, clamp_menu_origin, compute_terminal_size_from_pixels_with_padding,
     estimate_terminal_context_menu_height, measure_cell_width_with_config, paint_terminal_snapshot,
     resolve_anchored_copy_text, resolve_cmd_shift_c_copy_text,
 };
@@ -225,8 +225,6 @@ const INITIAL_CELL_HEIGHT_PX: u32 = 19;
 const CURSOR_BLINK_HALF_PERIOD_MS: u64 = 530;
 /// Maximum logical width in pixels for the floating bottom-left `Cmd`-hovered URL preview chip.
 const TERMINAL_LINK_PREVIEW_MAX_WIDTH_PX: f32 = 520.0;
-/// Maximum lines scrolled per wheel event to keep viewport updates bounded and overflow-safe.
-const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 /// Maximum mouse wheel button reports (`64`/`65`) sent per wheel event to prevent PTY flooding during fast trackpad flicks.
 const MAX_MOUSE_WHEEL_STEPS_PER_EVENT: usize = 20;
 /// Starting counter for numbered Session labels spawned after the initial Session.
@@ -22391,24 +22389,6 @@ const fn scroll_dirty_mask(dismissed_context_menu: bool) -> PanelDirtyMask {
     }
 }
 
-/// Adds `delta_px` to the carried sub-line `remainder_px` and returns the whole lines to scroll (clamped to
-/// `MAX_SCROLL_LINES_PER_EVENT`) plus the new remainder; a direction flip drops the old remainder.
-fn accumulate_scroll_lines(remainder_px: f32, delta_px: f32, line_height_px: f32) -> (isize, f32) {
-    let carried = if remainder_px * delta_px < 0.0 {
-        0.0
-    } else {
-        remainder_px
-    };
-    let accumulated = carried + delta_px;
-    // Snap f32 drift so ten 0.1-line ticks land on exactly one line instead of 0.9999.
-    let whole_lines = (accumulated / line_height_px + 1e-4_f32.copysign(accumulated)).trunc();
-    let clamped = whole_lines.clamp(
-        -(MAX_SCROLL_LINES_PER_EVENT as f32),
-        MAX_SCROLL_LINES_PER_EVENT as f32,
-    ) as isize;
-    (clamped, accumulated - whole_lines * line_height_px)
-}
-
 /// Cancels an armed or active Sidebar Session or Folder drag on unmodified `Escape`, returning `true` when consumed.
 fn handle_sidebar_drag_escape_key(
     sidebar_drag: &mut Option<SessionDragReorderState>,
@@ -27631,28 +27611,6 @@ command = "true"
             Some((host_id, slug, None, expected_key))
         );
         Ok(())
-    }
-
-    #[test]
-    fn ten_tenth_line_wheel_ticks_scroll_exactly_one_line() {
-        let line_height_px = 17.0;
-        let (total, remainder) = (0..10).fold((0_isize, 0.0_f32), |(total, remainder), _| {
-            let (lines, next) =
-                accumulate_scroll_lines(remainder, 0.1 * line_height_px, line_height_px);
-            (total + lines, next)
-        });
-        assert_eq!(total, 1);
-        assert!(remainder.abs() < 0.01 * line_height_px);
-    }
-
-    #[test]
-    fn scroll_accumulator_drops_remainder_on_direction_flip_and_clamps() {
-        assert_eq!(accumulate_scroll_lines(8.0, -4.0, 16.0), (0, -4.0));
-        assert_eq!(
-            accumulate_scroll_lines(0.0, 16.0 * 1_000.0, 16.0).0,
-            MAX_SCROLL_LINES_PER_EVENT
-        );
-        assert_eq!(accumulate_scroll_lines(0.0, -48.0, 16.0).0, -3);
     }
 
     #[test]

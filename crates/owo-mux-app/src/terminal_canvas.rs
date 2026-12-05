@@ -37,6 +37,8 @@ pub const TERMINAL_FONT_SIZE_PX: f32 = DEFAULT_TERMINAL_FONT_SIZE_PX as f32;
 pub const TERMINAL_LINE_HEIGHT_PX: f32 = DEFAULT_TERMINAL_LINE_HEIGHT_PX;
 /// Inner horizontal/vertical padding around the terminal cell grid.
 pub const TERMINAL_PADDING_PX: f32 = 10.0;
+/// Maximum lines scrolled per wheel event to keep viewport updates bounded and overflow-safe.
+pub const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 /// Fallback monospace advance width when CoreText reports zero width.
 const FALLBACK_CELL_WIDTH_PX: f32 = 7.8;
 /// Most lines one pointer move past the canvas edge auto-scrolls a selection drag.
@@ -3464,6 +3466,28 @@ fn to_hsla(color: TerminalRgb) -> Hsla {
     rgb(color.to_u32()).into()
 }
 
+/// Adds `delta_px` to the carried sub-line `remainder_px` and returns the whole lines to scroll (clamped to
+/// `MAX_SCROLL_LINES_PER_EVENT`) plus the new remainder; a direction flip drops the old remainder.
+pub fn accumulate_scroll_lines(
+    remainder_px: f32,
+    delta_px: f32,
+    line_height_px: f32,
+) -> (isize, f32) {
+    let carried = if remainder_px * delta_px < 0.0 {
+        0.0
+    } else {
+        remainder_px
+    };
+    let accumulated = carried + delta_px;
+    // Snap f32 drift so ten 0.1-line ticks land on exactly one line instead of 0.9999.
+    let whole_lines = (accumulated / line_height_px + 1e-4_f32.copysign(accumulated)).trunc();
+    let clamped = whole_lines.clamp(
+        -(MAX_SCROLL_LINES_PER_EVENT as f32),
+        MAX_SCROLL_LINES_PER_EVENT as f32,
+    ) as isize;
+    (clamped, accumulated - whole_lines * line_height_px)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6308,5 +6332,27 @@ mod tests {
             resolve(90.0, 40.0),
             Some((0.0, 0.0, TerminalCellPoint { col: 0, row: 0 }))
         );
+    }
+
+    #[test]
+    fn ten_tenth_line_wheel_ticks_scroll_exactly_one_line() {
+        let line_height_px = 17.0;
+        let (total, remainder) = (0..10).fold((0_isize, 0.0_f32), |(total, remainder), _| {
+            let (lines, next) =
+                accumulate_scroll_lines(remainder, 0.1 * line_height_px, line_height_px);
+            (total + lines, next)
+        });
+        assert_eq!(total, 1);
+        assert!(remainder.abs() < 0.01 * line_height_px);
+    }
+
+    #[test]
+    fn scroll_accumulator_drops_remainder_on_direction_flip_and_clamps() {
+        assert_eq!(accumulate_scroll_lines(8.0, -4.0, 16.0), (0, -4.0));
+        assert_eq!(
+            accumulate_scroll_lines(0.0, 16.0 * 1_000.0, 16.0).0,
+            MAX_SCROLL_LINES_PER_EVENT
+        );
+        assert_eq!(accumulate_scroll_lines(0.0, -48.0, 16.0).0, -3);
     }
 }

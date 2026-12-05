@@ -1,0 +1,194 @@
+aagy --mode auto[?2004l
+[?2026$p[?2027$p]11;?]7501;?[>4m[?1049h[?25l[?2027h[?5W[?2004h[>4;2m[>5u[?u[H[2J
+[6`[38;5;179m▄[38;5;208;48;5;208m▀[38;5;203;48;5;209m▀[49m▄[m
+[5`[38;5;149;48;5;113m▀[38;5;143;48;5;107m▀[38;5;173;48;5;173m▀[38;5;209;48;5;209m▀[38;5;203;48;5;167m▀▀[m
+[4`[38;5;107;48;5;113m▀[38;5;71;48;5;72m▀[38;5;72;48;5;68m▀[38;5;67;49m▀[38;5;103m▀[38;5;98;48;5;68m▀[38;5;97;48;5;62m▀[38;5;132;48;5;97m▀[m
+  [38;5;78m▄[48;5;74m▀[38;5;73m▀[m    [38;5;68;48;5;69m▀▀[49m▄[m
+ [38;5;75m▄[38;5;79;48;5;75m▀[38;5;75;49m▀[m      [38;5;69m▀[48;5;69m▀[49m▄[m
+
+ Welcome to the [38;5;69mAntigravity CLI[m. You are currently not signed in.
+
+ ⣷  Signing in...[?2026h[H[38;5;179;1mAccessing workspace:[m
+[K
+[1m~/projects/demo                                  [m
+[K
+Do you trust the contents of this project?
+[K
+[38;5;69mAntigravity CLI[m requires permission to read, edit, and execute files here.
+[K
+[38;5;111m> Yes, I trust this folder[m
+  [38;5;103mNo, exit[m[K
+
+  [38;5;111;1m↑/↓[38;5;103;22m Navigate · [38;5;111;1menter[38;5;103;22m Confirm[m[?2026l[?2026h[13;69H[38;5;103mGemini 4 Neon · high · [38;5;215;1mAI: 17 (/credits to add more)[m[?2026l[?2026h[13;62H[38;5;215mauto[38;5;103m · [m[?2026l[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[>4m[<1u[?1049l[?2026h[>4;2m[>5u[?u[0 q[J
+[6C[38;5;179m▄[38;5;208;48;5;208m▀[38;5;203;48;5;209m▀[49m▄[m        [38;5;111;1mAntigravity CLI 1.5.23[m
+[35D[38;5;149;48;5;113m▀[38;5;143;48;5;107m▀[38;5;173;48;5;173m▀[38;5;209;48;5;209m▀[38;5;203;48;5;167m▀▀[m       [38;5;103mdev@example.com                (Google AI Plan )[m
+[62D[38;5;107;48;5;113m▀[38;5;71;48;5;72m▀[38;5;72;48;5;68m▀[38;5;67;49m▀[38;5;103m▀[38;5;98;48;5;68m▀[38;5;97;48;5;62m▀[38;5;132;48;5;97m▀[m      [38;5;103mGemini 4 Neon (High)[m
+   [38;5;78m▄[48;5;74m▀[38;5;73m▀[m    [38;5;68;48;5;69m▀▀[49m▄[m     [38;5;103m~/projects/demo                                  [m
+  [38;5;75m▄[38;5;79;48;5;75m▀[38;5;75;49m▀[m      [38;5;69m▀[48;5;69m▀[49m▄[m
+
+
+ [38;5;179m┃[m [1mAuto is now the default agent mode[m
+ [38;5;179m┃[m Press Shift+Tab to switch agent modes, or change Agent Mode in /config.
+ [38;5;179m┃[m [38;5;103mesc to dismiss[m
+[38;5;239m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[38;5;111m>[m [38;5;103mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)[m
+[38;5;239m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[38;5;103m? for shortcuts[m[46X[46C[38;5;215mauto[38;5;103m · Gemini 4 Neon · high · [38;5;215;1mAI: 17 (/credits to add more)[m[2A[2C[?25h[?2026l[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2026hR[K[?2026l[?2026head main.rs
+
+[46C[1K [38;5;215ma[m[2A[48D[?2026l[?2026h, run `rustc[C[?2026l[?2026h--version`,[C[?2026l[?2026hthen expla[?2026l[?2026hin main.rs[?2026l[?2026h in[C[?2026l[?2026hfour shor[?2026l[?2026ht bull[?2026l[?2004h[>4;2m[?2026het poi[?2026l[?2026hnts.[?2026l[?2026h[86D[K[?2026l[?2026h
+
+[38;5;103m? for shortcuts[m[2A[13D[?2026l[?2026h
+
+[J[7A[38;5;239m────────────────────────────────────────────────────────────[m
+[38;5;111;1m> Read main.rs, run `rustc --version`, then explain main.rs in four short bullet points.[m
+⣷  [38;5;103mGenerating...[m[K
+[38;5;239m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[38;5;111m>[m[K
+[38;5;239m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[38;5;103mesc to cancel[m[48X[48C[38;5;215mauto[38;5;103m · Gemini 4 Neon · high · [38;5;215;1mAI: 17 (/credits to add more)[m[2A[2C[?2026l[?2026h[2A⣯ 
+
+[?2026l[?2026h[2A⣟ 
+
+[?2026l[?2026h[2A⡿ 
+
+[?2026l[?2026h[2A⢿ 
+
+[?2026l[?2026h[2A⣻  [38;5;111mG[m
+
+[?2026l[?2026h[2A⣽  [38;5;111mGe[m
+
+[?2026l[?2026h[2A⣾  [38;5;111mGen[m
+
+[4D[?2026l]9;Antigravity CLI is ready for input[?2026h[2A[K
+[38;5;210m⚠ Your AI credits balance is too low to continue.[m[K
+[38;5;103mError ID: 00000000-0000-0000-0000-000000000000-1-2008[m
+[K
+[38;5;239m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[38;5;111m>[m
+[38;5;239m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[38;5;103m? for shortcuts[m[46X[46C[38;5;215mauto[38;5;103m · Gemini 4 Neon · high · [38;5;215;1mAI: 17 (/credits to add more)[m[2A[2C[?2026l[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2026h/
+
+[38;5;111m> /add-dir[52X[52C[m  [38;5;110mAdd a directory to the workspace[m[K
+  /agents[55X[55C[38;5;110mList available custom agents[m
+  /artifact[53X[53C[38;5;110mView and review artifacts[m
+  /btw[58X[58C[38;5;110mAsk a side question without interrupting the current...[m
+  /changelog[52X[52C[38;5;110mShow release notes and changes[m
+[38;5;110m   ↓ 88 more[m
+
+  [38;5;111;1m↑/↓[38;5;103;22m Navigate · [38;5;111;1menter[38;5;103;22m Select · [38;5;111;1mtab[38;5;103;22m Complete[m
+[38;5;103m? for shortcuts[m[46X[46C[38;5;215mauto[38;5;103m · Gemini 4 Neon · high · [38;5;215;1mAI: 17 (/credits to add more)[m[10A[3C[?2026l[?2026hmod
+
+[38;5;111mmodel[54X[54C[m  [38;5;110mSet a model, or run a single prompt on another model[m
+  /mattpocock-skills:productivity:teach[25X				[38;5;110mTeach the user a new skill or concept, within this w...[m
+  /mattpocock-skills:productivity:handoff[23X			[38;5;110mCompact the current conversation into a handoff docu...[m
+  /mattpocock-skills:productivity:grill-me[22X			[38;5;110mA relentless interview to sharpen a plan or design.[m[K
+  /mattpocock-skills:productivity:grilling[22X			[38;5;110mGrill the user relentlessly about a plan, decision, ...[m
+[5C[38;5;110m12 [m
+
+
+[38;5;103mesc to cancel[m  [10A[9D[?2026l[?2026h
+
+
+
+
+
+
+[J[7A[2C[38;5;111m/model[m
+
+[C[14P
+[12Cengineering:domain-modeling  [38;5;110mBuild and sharpen a project's domain model. Use when discussing co[m
+[K
+  [38;5;111;1m↑/↓[38;5;103;22m Navigate · [38;5;111;1menter[38;5;103;22m Select · [38;5;111;1mtab[38;5;103;22m Complete[m[K
+[38;5;103mesc to cancel[m[48X[48C[38;5;215mauto[38;5;103m · Gemini 4 Neon · high · [38;5;215;1mAI: 17 (/credits to add more)[m[6A[8C[?2026l[?2004h[>4;2m[?2026h
+
+
+[J[3A[2C[K
+
+[38;5;103mesc to cancel[m[48X[48C[38;5;215mauto[38;5;103m · Gemini 4 Neon · high · [38;5;215;1mAI: 17 (/credits to add more)[m[2A[2C[?2026l[?2026h[?25l[0 q
+
+[1mSwitch Model[m[K
+
+  Search: [37;7m [m
+[38;5;239m────────────────────[m
+
+[38;5;111m> Gemini 4 Neon    [38;5;110m (current)[m
+  Gemini 4 Carbon
+  Gemini 4 Hydrogen
+  Orchestrator
+  Claude Opus 5.5
+  Claude Sonnet 5.5
+
+  Effort  [38;5;111m◂[m [38;5;210m     ●━━━━━━━━━━●━━━━━━━━━━◉[38;5;110m──────────○     [m [38;5;111m▸[m
+[46D[38;5;110m    low      medium   [38;5;210;1m   high    [38;5;110;22m   xhigh   [m
+[44D[38;5;110;3mDeeper reasoning for complex problems — slower but stronger[m
+
+[1mKeyboard: [38;5;111;22m↑/↓[m [38;5;103mNavigate[m  [38;5;111m←/→[m [38;5;103mEffort[m  [38;5;111menter[m [38;5;103mSelect[m  [38;5;111mesc[m [38;5;103mGo Back[m
+
+[38;5;103m? for shortcuts[m[46X[46C[38;5;215mauto[38;5;103m · Gemini 4 Neon · high · [38;5;215;1mAI: 17 (/credits to add more)[m[?2026l[?2026h[60C[1K [38;5;215ma[m[?2026l[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2026h[13A  Gemini 4 Neon    
+[38;5;111m> Gemini 4 Carbon  [m
+
+
+
+
+
+[7D[38;5;215m       ●━━━━━━━━━━━━━━◉[38;5;110m──────────────○       [m [38;5;111m▸[m
+		[38;5;110m  low      [38;5;215;1m    medium     [38;5;110;22m     high      [m
+[45D[38;5;110;3mBalanced speed and reasoning quality for most tasks[m[K[?2026l[?2026h[8A  Gemini 4 Carbon[K
+[38;5;111m> Gemini 4 Hydrogen[m
+
+
+
+
+[38;5;215m●━━━━━━━━━━◉[38;5;110m──────────○──────────○ [m[P
+		[38;5;110mlow    [38;5;215;1m  medium   [38;5;110;22m   high       xhigh [m[P[?2026l[?2026hM	  [38;5;110m◂[m [38;5;149m     ◉[38;5;110m──────────○[m
+[17D[38;5;149;1m    low    [38;5;110;22m  medium   [m
+[22D[38;5;110;3mFaster responses, lighter reasoning — great for simpler tasks[m[?2026l[?2026h[0 q[10A[J[17A[27C[38;5;103mHydrogen (Low)[m
+
+
+
+
+
+
+
+
+
+[38;5;111;1m> /model[m[K
+[38;5;111;1m  ⎿  [38;5;110;22mModel set to Gemini 4 Hydrogen (Low)[m
+[K
+[38;5;239m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[38;5;111m>[m
+[38;5;239m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[38;5;103m? for shortcuts[m[43X[43C[38;5;215mauto[38;5;103m · Gemini 4 Hydrogen · low · [38;5;215;1mAI: 17 (/credits to add more)[m[2A[2C[?25h[?2026l[?2004h[>4;2m[?2026hR[?2026l[?2026head main
+
+[46C[1K [38;5;215ma[m[2A[48D[?2026l[?2026h.rs, run[?2026l[?2026h `rustc[C[?2026l[?2026h--version`,[C[?2026l[?2026hthen explain m[?2026l[?2026hain.rs in f[?2026l[?2026hour short bullet poin[?2026l[?2026hts.[?2026l[?2026h[86D[K[?2026l[?2026hM[58C[K
+[38;5;111;1m> Read main.rs, run `rustc --version`, then explain main.rs in four short bullet points.[m
+⣯  [38;5;103mGenerat[38;5;111ming..[38;5;103m.[m[K
+[38;5;239m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[38;5;111m>[m
+[38;5;239m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[38;5;103mesc to cancel[m[45X[45C[38;5;215mauto[38;5;103m · Gemini 4 Hydrogen · low · [38;5;215;1mAI: 17 (/credits to add more)[m[2A[2C[?2026l[?2026h[2A⣟  [38;5;103mGenerati[38;5;111mng...[m
+
+[14D[?2026l[?2026h[2A⡿  [38;5;103mGenerating[m
+
+[11D[?2026l[?2026h[2A⢿  [38;5;103mGenerating.[m
+
+[12D[?2026l[?2026h[2A[12C[38;5;103m.[38;5;111m.[m
+
+[14D[?2026l[?2026h[2A⣻ 
+
+[?2026l[?2026h[2A⣽  [38;5;103mGenerating...[m
+
+[14D[?2026l[?2026h[2A⣾ 
+
+[?2026l[?2026h[2A⣷ 
+
+[?2026l[?2026h[2A⣯ 
+
+[?2026l]9;Antigravity CLI is ready for input[?2026h[2A[K
+[38;5;210m⚠ Your AI credits balance is too low to continue.[m[K
+[38;5;103mError ID: 00000000-0000-0000-0000-000000000000-3-2008[m
+[K
+[38;5;239m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[38;5;111m>[m
+[38;5;239m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[38;5;103m? for shortcuts[m[43X[43C[38;5;215mauto[38;5;103m · Gemini 4 Hydrogen · low · [38;5;215;1mAI: 17 (/credits to add more)[m[2A[2C[?2026l[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m
