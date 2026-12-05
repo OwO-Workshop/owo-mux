@@ -14,8 +14,8 @@ use gpui::{
     AnyElement, AnyView, AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle,
     DispatchPhase, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ScrollDelta, ScrollWheelEvent, Size, StyleRefinement, Subscription, Task, WeakEntity,
-    Window, WindowHandle, canvas, div, prelude::*, px, rgb, rgba,
+    Point, PromptLevel, ScrollDelta, ScrollWheelEvent, Size, StyleRefinement, Subscription, Task,
+    WeakEntity, Window, WindowHandle, canvas, div, prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
     ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction, AgentContextSnapshot,
@@ -82,7 +82,7 @@ use owo_mux_core::{
     expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
     find_matching_session_for_configured_app,
     format_dropped_paths, format_shell_path, group_tickets, handle_removed_keep_alive_popover,
-    is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command,
+    is_safe_openable_url, is_unsafe_paste, is_ticket_sync_stale, is_valid_agent_command,
     load_ambient_state, load_app_settings_or_default, load_default_configured_mux_apps,
     load_ghostty_config_file,
     load_session_history, load_sessions_state, match_configured_repo_for_dir,
@@ -1059,6 +1059,8 @@ pub struct CockpitShell {
     ticket_detail_modal: TicketDetailModalState,
     /// Pending interactive Session close confirmation dialog, present only while awaiting user Cancel/Confirm.
     close_confirm_modal: Option<CloseSessionConfirmModal>,
+    /// `true` while the native multi-line paste confirmation prompt is open (GPUI prompts are not re-entrant).
+    paste_confirm_pending: bool,
     /// Active Cmd+S multi-Host System Monitor modal state, present only while open.
     system_monitor: Option<SystemMonitorState>,
     /// Background 1 Hz Utility-QoS polling task active strictly while `system_monitor` is open (0 Hz when closed).
@@ -1860,6 +1862,7 @@ impl CockpitShell {
             kanban_modal: ZoomModalState::Closed,
             ticket_detail_modal: TicketDetailModalState::default(),
             close_confirm_modal: None,
+            paste_confirm_pending: false,
             system_monitor: None,
             system_monitor_poll_task: None,
             system_monitor_generation: 0,
@@ -2311,6 +2314,7 @@ impl CockpitShell {
             kanban_modal: ZoomModalState::Closed,
             ticket_detail_modal: TicketDetailModalState::default(),
             close_confirm_modal: None,
+            paste_confirm_pending: false,
             system_monitor: None,
             system_monitor_poll_task: None,
             system_monitor_generation: 0,
@@ -13923,16 +13927,53 @@ impl CockpitShell {
         }
     }
 
-    /// Dismisses any terminal context menu and pastes clipboard text into the active Session PTY, recording errors in `last_error`.
-    fn paste_clipboard_to_active(&mut self, cx: &mut Context<Self>) {
+    /// Dismisses any terminal context menu and pastes clipboard text into the active Session PTY, asking first when
+    /// multi-line text would run line by line without bracketed paste (Ghostty `clipboard-paste-protection`).
+    fn paste_clipboard_to_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let closed_menu = self.terminal_selection.dismiss_context_menu();
-        if let Some(item) = cx.read_from_clipboard()
-            && let Some(text) = item.text()
-        {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            if closed_menu {
+                cx.notify();
+            }
+            return;
+        };
+        let Some(active_id) = self.runtime.controller().active_session_id() else {
+            return;
+        };
+        let bracketed = match self.runtime.session_terminal_modes(active_id) {
+            Ok((bracketed, _)) => bracketed,
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if !is_unsafe_paste(&text, bracketed) {
             self.paste_text_to_active(&text, cx);
-        } else if closed_menu {
-            cx.notify();
+            return;
         }
+        if self.paste_confirm_pending {
+            return;
+        }
+        self.paste_confirm_pending = true;
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Paste multiple lines?",
+            Some("This app has not enabled bracketed paste, so each line will run as its own command."),
+            &["Paste", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let confirmed = matches!(answer.await, Ok(0));
+            // The shell entity is gone only when its window closed, so there is nothing left to paste into.
+            let _ = this.update(cx, |shell, cx| {
+                shell.paste_confirm_pending = false;
+                if confirmed && shell.runtime.controller().active_session_id() == Some(active_id) {
+                    shell.paste_text_to_active(&text, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Refreshes the cached snapshot if stale and selects the entire visible viewport of the active Session.
@@ -15322,7 +15363,7 @@ impl CockpitShell {
                     }
                 }
                 PlainCommandShortcut::Cut => self.cut_selected_terminal_text(cx),
-                PlainCommandShortcut::Paste => self.paste_clipboard_to_active(cx),
+                PlainCommandShortcut::Paste => self.paste_clipboard_to_active(window, cx),
             }
             return true;
         }
@@ -15755,7 +15796,7 @@ impl CockpitShell {
         id: &'static str,
         label: &'static str,
         shortcut_hint: Option<&'static str>,
-        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = self.theme_colors;
@@ -15773,9 +15814,9 @@ impl CockpitShell {
             .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |shell, _, _window, cx| {
+                cx.listener(move |shell, _, window, cx| {
                     cx.stop_propagation();
-                    on_click(shell, cx);
+                    on_click(shell, window, cx);
                     shell.terminal_selection.dismiss_context_menu();
                     cx.notify();
                 }),
@@ -15822,7 +15863,7 @@ impl CockpitShell {
             id,
             label,
             None,
-            move |shell, cx| {
+            move |shell, _, cx| {
                 if let Some(menu) = shell.terminal_selection.take_context_menu()
                     && let Some(text) = extract(menu)
                 {
@@ -15852,7 +15893,7 @@ impl CockpitShell {
                 "terminal-context-copy",
                 "Copy",
                 Some("⌘C"),
-                |shell, cx| shell.copy_selected_terminal_text(cx),
+                |shell, _, cx| shell.copy_selected_terminal_text(cx),
                 cx,
             ));
         }
@@ -15872,7 +15913,7 @@ impl CockpitShell {
                         "terminal-context-open-url",
                         "Open URL",
                         Some("⌘Click"),
-                        |shell, cx| {
+                        |shell, _, cx| {
                             if let Some(state) = shell.terminal_selection.take_context_menu()
                                 && let Some(SmartCopyTarget::Url(uri)) = state.target
                                 && is_safe_openable_url(&uri)
@@ -15908,7 +15949,7 @@ impl CockpitShell {
                 "terminal-context-open-in-browser",
                 "Open in Browser",
                 None,
-                |shell, cx| {
+                |shell, _, cx| {
                     if let Some(state) = shell.terminal_selection.take_context_menu()
                         && let Some(target) = state.target
                     {
@@ -15952,7 +15993,7 @@ impl CockpitShell {
             "terminal-context-copy-visible",
             "Copy Visible Screen",
             Some("⌘⇧C"),
-            |shell, cx| shell.copy_visible_terminal_text(cx),
+            |shell, _, cx| shell.copy_visible_terminal_text(cx),
             cx,
         ));
 
@@ -15960,7 +16001,7 @@ impl CockpitShell {
             "terminal-context-paste",
             "Paste",
             Some("⌘V"),
-            |shell, cx| shell.paste_clipboard_to_active(cx),
+            |shell, window, cx| shell.paste_clipboard_to_active(window, cx),
             cx,
         );
 

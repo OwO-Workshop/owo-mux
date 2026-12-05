@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use owo_mux_core::{
     DropPathError, KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes,
-    format_dropped_paths, format_shell_path, shell_single_quote,
+    format_dropped_paths, format_shell_path, is_unsafe_paste, shell_single_quote,
 };
 
 #[test]
@@ -120,6 +120,17 @@ fn paste_encoding_normalizes_newlines_and_prevents_nested_bracketed_paste_escape
         encode_paste_bytes("safe\x1b[20\x1b[201~1~injected\u{9b}201~end", true),
         b"\x1b[200~safeinjectedend\x1b[201~"
     );
+}
+
+#[test]
+fn multi_line_paste_is_unsafe_only_without_bracketed_paste() {
+    // Ghostty `clipboard-paste-protection`: newlines would run line by line when not bracketed.
+    assert!(is_unsafe_paste("rm -rf build\nls", false));
+    assert!(is_unsafe_paste("echo hi\r", false));
+    assert!(is_unsafe_paste("ls\n", false));
+    assert!(!is_unsafe_paste("ls -la", false));
+    assert!(!is_unsafe_paste("", false));
+    assert!(!is_unsafe_paste("line one\nline two", true));
 }
 
 #[test]

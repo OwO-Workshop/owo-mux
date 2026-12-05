@@ -242,7 +242,8 @@ pub use input::{
     TerminalMouseEvent, TerminalMouseFormat, TerminalMouseSurface, TerminalMouseTrackingMode,
     encode_alt_scroll_bytes, encode_key_input, encode_key_input_with_options,
     encode_mouse_event_pure, encode_paste_bytes, encode_primary_screen_cmd_shortcut,
-    format_dropped_paths, format_shell_path, plan_click_to_cursor_bytes, shell_single_quote,
+    format_dropped_paths, format_shell_path, is_unsafe_paste, plan_click_to_cursor_bytes,
+    shell_single_quote,
 };
 pub use json::{
     JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, encode_base64,
