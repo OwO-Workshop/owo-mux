@@ -321,6 +321,87 @@ fn staged_asset_saves_update_memory_now_and_leave_disk_to_the_returned_change() 
 }
 
 #[test]
+fn staged_buddy_saves_and_removals_leave_disk_to_the_returned_change() -> TestResult {
+    let dir = fresh_temp_assets_dir("staged-buddy")?;
+    let mut registry = AssetRegistry::load_from_dir(&dir)?;
+    let buddy_dir = dir.join("buddies").join("pixel_fox");
+    fs::create_dir_all(&buddy_dir)?;
+    fs::write(buddy_dir.join("error_0.png"), b"stale frame")?;
+    let mut states = BTreeMap::new();
+    states.insert(
+        CustomBuddyState::Idle,
+        vec![CustomBuddyFrameInput::Rgba {
+            width: 1,
+            height: 1,
+            rgba: vec![10, 20, 30, 255],
+        }],
+    );
+
+    let (saved, change) = registry.stage_buddy_sprite("pixel_fox", None, None, states)?;
+    assert_eq!(registry.buddy("pixel_fox"), Some(&saved));
+    assert!(
+        !buddy_dir.join("manifest.json").exists(),
+        "staging must not touch disk"
+    );
+    let change = change.ok_or("expected a buddy dir write")?;
+    assert_eq!(change.path(), buddy_dir.as_path());
+    change.apply()?;
+    assert!(buddy_dir.join("manifest.json").is_file());
+    assert!(buddy_dir.join("idle_0.rgba").is_file());
+    assert!(
+        !buddy_dir.join("error_0.png").exists(),
+        "apply sweeps frames the new save no longer has"
+    );
+    assert_eq!(
+        AssetRegistry::load_from_dir(&dir)?.buddy("pixel_fox"),
+        Some(&saved)
+    );
+
+    let (removed, change) = registry.stage_buddy_sprite_removal("pixel_fox")?;
+    assert_eq!(removed, saved);
+    assert!(registry.buddy("pixel_fox").is_none());
+    assert!(buddy_dir.exists(), "staging a removal must not touch disk");
+    assert_eq!(
+        change,
+        Some(AssetFileChange::RemoveDir {
+            dir: buddy_dir.clone()
+        })
+    );
+    change.ok_or("expected a buddy dir removal")?.apply()?;
+    assert!(!buddy_dir.exists());
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn scan_packs_reads_without_a_registry_and_replace_packs_swaps_them_in() -> TestResult {
+    let dir = fresh_temp_assets_dir("scan-packs")?;
+    let mut registry = AssetRegistry::load_from_dir(&dir)?;
+    let pack_dir = dir.join("packs/demo-pack");
+    fs::create_dir_all(&pack_dir)?;
+    fs::write(pack_dir.join("bot.png"), minimal_png_header_bytes(2, 2))?;
+    fs::write(
+        pack_dir.join("pack.json"),
+        r#"{"version": 1, "id": "demo-pack", "label": "Demo Pack", "hidden": false,
+  "characters": [{"id": "bot", "strip_png": "bot.png", "frame_width": 2, "frame_height": 2, "frames_per_pose": 1}]}"#,
+    )?;
+
+    let scanned = AssetRegistry::scan_packs(&dir)?;
+    assert!(
+        registry.pack("demo-pack").is_none(),
+        "scanning must not touch the registry"
+    );
+    registry.replace_packs(scanned);
+    assert_eq!(
+        registry.packs(),
+        AssetRegistry::load_from_dir(&dir)?.packs()
+    );
+    assert!(registry.pack("demo-pack").is_some());
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
 fn palette_crud_persists_atomically_and_reloads_cleanly() -> TestResult {
     let dir = fresh_temp_assets_dir("palette-crud")?;
     let mut registry = AssetRegistry::load_from_dir(&dir)?;
