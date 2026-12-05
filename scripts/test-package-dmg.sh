@@ -465,7 +465,7 @@ test_package_dmg_default_build_and_cli_validation() {
 
     cat > "${fake_bin}/cargo" <<EOF
 #!/usr/bin/env bash
-printf 'cargo %s\n' "\$*" >> "${cargo_log}"
+printf 'cargo %s|JOBS=%s|PRI=%s\n' "\$*" "\${CARGO_BUILD_JOBS:-}" "\$(ps -o pri= -p \$\$ | tr -d ' ')" >> "${cargo_log}"
 if [[ "\${1:-}" == "metadata" ]]; then
     printf '{"target_directory":"%s"}\n' "${fake_target}"
     exit 0
@@ -476,6 +476,7 @@ exit 0
 EOF
     chmod 0755 "${fake_bin}/cargo"
 
+    env -u CARGO_BUILD_JOBS \
     CI=true \
     OWO_MUX_TMPDIR="${dir}/tmp" \
     OWO_MUX_CARGO_BIN="${fake_bin}/cargo" \
@@ -486,7 +487,9 @@ EOF
     local expected_version
     expected_version="$(awk '/^\[workspace\.package\]/{f=1;next}/^\[/{f=0}f && /^version/{gsub(/.*=[[:space:]]*"/,"");gsub(/".*/,"");print;exit}' "${REPO_ROOT}/Cargo.toml")"
     assert_file_exists "${dir}/out/OwOMux-${expected_version}-arm64.dmg"
-    assert_contains "$(cat "${cargo_log}")" "cargo build --release --bin owo-mux" "default build invoked cargo"
+    local utility_pri
+    utility_pri="$(taskpolicy -c utility sh -c 'ps -o pri= -p $$' | tr -d ' ')"
+    assert_contains "$(cat "${cargo_log}")" "cargo build --release --bin owo-mux|JOBS=4|PRI=${utility_pri}" "default build invoked cargo at utility QoS with a job cap"
 
     # Reject invalid version, leading-dash version, empty option value, and regular-file --out-dir
     local dummy_bin="${dir}/owo-mux"

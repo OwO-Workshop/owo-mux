@@ -71,3 +71,21 @@ Pass an explicit remote absolute path as a second argument (e.g. `doctor devbox 
 - Input bytes are sent via binary-safe `send-keys -t %<pane> -H <hex...>` (chunked to 256 bytes per command).
 - Backpressure uses `refresh-client -f pause-after=<secs>`; when `tmux` emits `%pause %<pane>`, OwO Mux snapshots state via `capture-pane -t %<pane> -p -e -J -S -` and resumes with `refresh-client -A '%<pane>:continue'`.
 - Closing an adopted pre-existing remote pane detaches it from OwO Mux without killing the remote pane; closing a OwO Mux-spawned remote Session terminates its remote pane (`kill-pane`). Closing OwO Mux sends `detach-client` and drops only the local SSH client - remote `tmux` sessions keep running independently on the remote Host.
+
+## 5. Hosting Remote Sessions on a Busy Build Box
+
+When the remote Host also compiles Rust, a full `cargo` build competes with the agents, `tmux` and `sshd` that serve your OwO Mux panes. Measured on a Mac mini build box: load average 24 during builds, with 5.8 of 7.2 GB swap in use, and every builder sharing the default QoS with the interactive processes, so remote panes stuttered.
+
+The macOS QoS clamp fixes the ordering. `taskpolicy -c utility` runs a process and all its children at utility QoS, so the scheduler serves default-QoS work first. A utility-clamped thread's wake latency p99 rises from 4.5 ms to 26 ms; that delay lands on the build, not on your terminal.
+
+- `./scripts/ship.sh` and `./scripts/package-dmg.sh` already run their release build as `taskpolicy -c utility` with `CARGO_BUILD_JOBS=4` (a caller's `CARGO_BUILD_JOBS` wins).
+- `./scripts/bench.sh`, including the `ship.sh` bench gate, runs at normal priority so measurements stay comparable with the recorded baselines.
+
+To clamp your own `cargo` runs on the build box, add this to its `~/.zshrc` (opt-in; OwO Mux never edits your dotfiles):
+
+```zsh
+# Run interactive cargo below terminal priority; `command cargo` bypasses it (use it for `cargo bench`).
+cargo() { CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" taskpolicy -c utility command cargo "$@"; }
+```
+
+Check a running build: `ps -o pid,pri,command -p "$(pgrep -n rustc)"` shows `PRI` 20 when clamped and 31 at default QoS.

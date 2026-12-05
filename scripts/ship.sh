@@ -150,7 +150,8 @@ if [[ "${NO_BUILD}" -eq 0 ]]; then
         build_args+=(-p owo-mux-app --no-default-features)
     fi
     build_args+=(--bin owo-mux)
-    (cd "${REPO_ROOT}" && "${CARGO_BIN}" "${build_args[@]}")
+    # Utility QoS and a job cap keep the build behind terminals, tmux and sshd on a shared build box (#408).
+    (cd "${REPO_ROOT}" && CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" taskpolicy -c utility "${CARGO_BIN}" "${build_args[@]}")
 
     gate_args=(--gate)
     if [[ "${STRICT}" -eq 1 ]]; then
