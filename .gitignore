@@ -20,3 +20,4 @@ play-kit/
 
 # Packaged macOS .app / .dmg release artifacts (built by scripts/package-dmg.sh)
 dist/
+__pycache__/
