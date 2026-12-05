@@ -20,7 +20,10 @@ fn make_temp_dir(prefix: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         "owo-mux-agent-shim-{prefix}-{}-{seq}",
         std::process::id()
     ));
-    let _ = fs::remove_dir_all(&dir);
+    match fs::remove_dir_all(&dir) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+        _ => {}
+    }
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -51,8 +54,13 @@ fn resolves_the_newest_installed_harness_version_numerically() -> TestResult {
     for version in ["0.2.0", "0.2.3", "0.2.10", "0.10.0-rc", "latest"] {
         write_file(&plugin_script(&home, version), "")?;
     }
-    // A newer version dir without the script never wins.
+    // A newer version dir without the script, or one Claude Code marked orphaned, never wins.
     fs::create_dir_all(home.join(".claude/plugins/cache/owo-harness/owo-harness/9.9.9"))?;
+    write_file(&plugin_script(&home, "0.3.0"), "")?;
+    write_file(
+        &home.join(".claude/plugins/cache/owo-harness/owo-harness/0.3.0/.orphaned_at"),
+        "",
+    )?;
     assert_eq!(
         resolve_harness_status_line_script(&home, None),
         Some(plugin_script(&home, "0.2.10"))
@@ -172,6 +180,7 @@ fn settings_insert_keeps_every_other_key_and_is_a_noop_when_present() -> TestRes
     };
     assert!(parse_json(&from_empty)?.get("statusLine").is_some());
 
+    assert!(insert_status_line_into_settings(" \n", script)?.is_some());
     assert!(insert_status_line_into_settings("// c\n{}", script).is_err());
     assert!(insert_status_line_into_settings("[1]", script).is_err());
     Ok(())
@@ -187,8 +196,10 @@ fn enabling_writes_through_symlinks_and_creates_a_missing_file() -> TestResult {
     fs::create_dir_all(home.join(".claude"))?;
     std::os::unix::fs::symlink(&target, &settings)?;
 
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644))?;
     assert!(enable_status_line_in_settings_file(&settings, script)?);
     assert!(fs::symlink_metadata(&settings)?.file_type().is_symlink());
+    assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o644);
     let parsed = parse_json(&fs::read_to_string(&target)?)?;
     assert_eq!(
         parsed.get("theme").and_then(|value| value.as_str()),

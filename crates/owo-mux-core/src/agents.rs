@@ -350,8 +350,10 @@ impl AgentRegistry {
     }
 
     /// Prepends `<settings_flag> {"statusLine":…}` pointing at `script` when `agent_id_or_cmd` resolves to a
-    /// built-in profile with a `StatusLineHook`, `args` lack that flag and start with no passthrough subcommand,
-    /// and no user or project settings file declares a `statusLine` (`status_line_missing`).
+    /// built-in profile with a `StatusLineHook`, `args` lack that flag and start with no passthrough subcommand
+    /// (`mcp`, `config`, …), and no user or project settings file declares a `statusLine`. `NotFound` files count
+    /// as empty; any other read or parse failure skips the injection so a user's own statusline is never
+    /// overridden (the flag's settings win over theirs).
     pub fn apply_status_line_settings(
         &self,
         agent_id_or_cmd: &str,
@@ -361,24 +363,41 @@ impl AgentRegistry {
         cwd: Option<&Path>,
         read_settings: impl Fn(&Path) -> io::Result<String>,
     ) -> Vec<String> {
-        let Some(settings) = status_line_settings_value(script) else {
+        let Some(status_line) = status_line_settings_value(script) else {
             return args;
         };
         let Some(hook) = self.status_line_hook(agent_id_or_cmd) else {
             return args;
         };
         let flag_with_value = format!("{}=", hook.settings_flag);
-        if args
-            .iter()
-            .any(|arg| arg == &hook.settings_flag || arg.starts_with(&flag_with_value))
+        let passthrough = args
+            .first()
+            .is_some_and(|first| hook.passthrough_subcommands.contains(first));
+        if passthrough
             || args
-                .first()
-                .is_some_and(|first| hook.passthrough_subcommands.contains(first))
-            || !self.status_line_missing(agent_id_or_cmd, home, cwd, read_settings)
+                .iter()
+                .any(|arg| arg == &hook.settings_flag || arg.starts_with(&flag_with_value))
         {
             return args;
         }
-        let settings = JsonValue::Object(BTreeMap::from([("statusLine".to_string(), settings)]));
+        let user_files = hook.user_settings_files.iter().map(|rel| home.join(rel));
+        let project_files = cwd.into_iter().flat_map(|dir| {
+            hook.project_settings_files
+                .iter()
+                .map(move |rel| dir.join(rel))
+        });
+        let declared_or_unknown =
+            user_files
+                .chain(project_files)
+                .any(|path| match read_settings(&path) {
+                    Ok(raw) => settings_json_declares_status_line(&raw) != Some(false),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                });
+        if declared_or_unknown {
+            return args;
+        }
+        let settings = JsonValue::Object(BTreeMap::from([("statusLine".to_string(), status_line)]));
         args.splice(
             0..0,
             [hook.settings_flag.clone(), settings.to_json_string()],
@@ -386,36 +405,8 @@ impl AgentRegistry {
         args
     }
 
-    /// Returns `true` when `agent_id_or_cmd` has a `StatusLineHook` and no user or project settings file declares a
-    /// non-empty `statusLine.command`. `NotFound` files count as empty; any other read or parse failure counts as
-    /// declared so a user's own statusline is never overridden (an injected `--settings` wins over theirs).
-    pub fn status_line_missing(
-        &self,
-        agent_id_or_cmd: &str,
-        home: &Path,
-        cwd: Option<&Path>,
-        read_settings: impl Fn(&Path) -> io::Result<String>,
-    ) -> bool {
-        let Some(hook) = self.status_line_hook(agent_id_or_cmd) else {
-            return false;
-        };
-        let user_files = hook.user_settings_files.iter().map(|rel| home.join(rel));
-        let project_files = cwd.into_iter().flat_map(|dir| {
-            hook.project_settings_files
-                .iter()
-                .map(move |rel| dir.join(rel))
-        });
-        !user_files
-            .chain(project_files)
-            .any(|path| match read_settings(&path) {
-                Ok(raw) => settings_json_declares_status_line(&raw) != Some(false),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-                Err(_) => true,
-            })
-    }
-
     /// Returns the user settings file a one-click "Enable OwO status line" would edit for `agent_id_or_cmd`, or
-    /// `None` when its user settings already hold a `statusLine` key or can't take one (`#371`).
+    /// `None` when it already holds a `statusLine` key or can't take one (unreadable, not a JSON object) (`#371`).
     pub fn status_line_enable_target(
         &self,
         agent_id_or_cmd: &str,
@@ -429,15 +420,14 @@ impl AgentRegistry {
         );
         let raw = match read_settings(&path) {
             Ok(raw) => raw,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => "{}".to_string(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
             Err(_) => return None,
         };
-        let would_edit = matches!(
+        matches!(
             insert_status_line_into_settings(&raw, Path::new("statusline.py")),
             Ok(Some(_))
-        );
-        (would_edit && self.status_line_missing(agent_id_or_cmd, home, None, &read_settings))
-            .then_some(path)
+        )
+        .then_some(path)
     }
 
     fn status_line_hook(&self, agent_id_or_cmd: &str) -> Option<&StatusLineHook> {
@@ -461,21 +451,13 @@ impl AgentRegistry {
             return args;
         };
         let picks_session = args.iter().any(|arg| {
-            [
-                flag,
-                "--resume",
-                "-r",
-                "--continue",
-                "-c",
-                "--from-pr",
-                "--teleport",
-            ]
-            .iter()
-            .any(|taken| arg == taken || arg.starts_with(&format!("{taken}=")))
+            [flag, "--resume", "-r", "--continue", "-c", "--from-pr", "--teleport"]
+                .iter()
+                .any(|taken| arg == taken || arg.starts_with(&format!("{taken}=")))
         });
-        let subcommand = args
-            .first()
-            .is_some_and(|first| CLAUDE_SUBCOMMANDS.contains(&first.as_str()));
+        let subcommand = args.first().is_some_and(|first| {
+            CLAUDE_SUBCOMMANDS.contains(&first.as_str())
+        });
         if !picks_session && !subcommand {
             args.splice(0..0, [flag.to_string(), session_id.to_string()]);
         }

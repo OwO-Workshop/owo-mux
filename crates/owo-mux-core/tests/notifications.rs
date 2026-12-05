@@ -277,6 +277,21 @@ fn toast_center_routes_lid_sleep_override_micro_approval_action() -> TestResult 
         Some(ToastClickOutcome::ApproveLidSleepOverride)
     );
     assert!(center.toasts().is_empty());
+    let enable = center
+        .push(
+            ToastRequest::new(ToastKind::NeedsAttention, "Enable OwO status line").with_action(
+                ToastActionButton::new("Enable", ToastAction::EnableStatusLine),
+            ),
+            &settings,
+            2_000,
+            &mut bell,
+        )
+        .toast_id
+        .ok_or("expected status line toast id")?;
+    assert_eq!(
+        center.trigger_toast_action(enable),
+        Some(ToastClickOutcome::EnableStatusLine)
+    );
     Ok(())
 }
 

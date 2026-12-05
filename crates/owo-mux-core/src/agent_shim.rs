@@ -33,7 +33,7 @@ pub(crate) fn status_line_settings_value(script: &Path) -> Option<JsonValue> {
     ])))
 }
 
-/// Resolves the harness `statusline.py` to run: the newest installed owo-harness plugin version (numeric
+/// Resolves the harness `statusline.py` to run: the newest installed, non-orphaned owo-harness plugin version (numeric
 /// `MAJOR.MINOR.PATCH` order, never a hard-coded version), else the `$OWO_HOME` harness clone (`#340`).
 pub fn resolve_harness_status_line_script(
     home: &Path,
@@ -46,7 +46,9 @@ pub fn resolve_harness_status_line_script(
         .filter_map(|entry| {
             let version = parse_version(entry.file_name().to_str()?)?;
             let script = entry.path().join(HARNESS_STATUS_LINE_SCRIPT);
-            script.is_file().then_some((version, script))
+            // Claude Code marks superseded plugin versions with `.orphaned_at` before pruning them.
+            let live = script.is_file() && !entry.path().join(".orphaned_at").exists();
+            live.then_some((version, script))
         })
         .max_by(|(left, _), (right, _)| left.cmp(right))
         .map(|(_, script)| script);
@@ -65,7 +67,6 @@ fn parse_version(name: &str) -> Option<Vec<u64>> {
     name.split('.')
         .map(|part| part.parse::<u64>().ok())
         .collect::<Option<Vec<_>>>()
-        .filter(|parts| !parts.is_empty())
 }
 
 /// Finds the real `name` executable on `path_var`, skipping `shim_dir` and anything that resolves into it, so
@@ -86,12 +87,13 @@ pub fn find_real_agent_binary(name: &str, path_var: &OsStr, shim_dir: &Path) -> 
 }
 
 /// Inserts only a `statusLine` key running `script` into the settings JSON object `raw`, leaving every other
-/// byte as written. `Ok(None)` when a `statusLine` key already exists; an error when `raw` is not a plain JSON
-/// object (comments included), so nothing is ever written over a file OwO can't read.
+/// byte as written; a blank file counts as `{}`. `Ok(None)` when a `statusLine` key already exists; an error when
+/// `raw` is not a plain JSON object (comments included), so nothing is ever written over a file OwO can't read.
 pub fn insert_status_line_into_settings(
     raw: &str,
     script: &Path,
 ) -> Result<Option<String>, CoreError> {
+    let raw = if raw.trim().is_empty() { "{}\n" } else { raw };
     let invalid = |detail: &str| CoreError::backend("edit statusLine settings", detail);
     let parsed = parse_json(raw).map_err(|err| invalid(&err.to_string()))?;
     if parsed.as_object().is_none() {
@@ -115,7 +117,8 @@ pub fn insert_status_line_into_settings(
 }
 
 /// Adds the `statusLine` key to the settings file at `path` (created when missing; a symlink is followed and its
-/// target edited) with an atomic same-directory rename. Returns `false` when a `statusLine` key already exists.
+/// target edited) with an atomic same-directory rename that keeps the file's mode. Returns `false` when a
+/// `statusLine` key already exists.
 pub fn enable_status_line_in_settings_file(path: &Path, script: &Path) -> Result<bool, CoreError> {
     let target = match fs::canonicalize(path) {
         Ok(target) => target,
@@ -124,14 +127,19 @@ pub fn enable_status_line_in_settings_file(path: &Path, script: &Path) -> Result
     };
     let raw = match fs::read_to_string(&target) {
         Ok(raw) => raw,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => "{}\n".to_string(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(CoreError::backend("read settings", err.to_string())),
     };
     let Some(edited) = insert_status_line_into_settings(&raw, script)? else {
         return Ok(false);
     };
+    let mode = fs::metadata(&target).ok().map(|meta| meta.permissions());
     write_text_file_atomic(&target, &edited).map_err(|(context, err)| {
         CoreError::backend("write settings", format!("{context}: {err}"))
     })?;
+    if let Some(mode) = mode {
+        fs::set_permissions(&target, mode)
+            .map_err(|err| CoreError::backend("restore settings mode", err.to_string()))?;
+    }
     Ok(true)
 }

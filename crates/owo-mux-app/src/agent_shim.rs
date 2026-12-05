@@ -23,6 +23,8 @@ pub(crate) const AGENT_SHIM_RELATIVE_PATH: &str = "Library/Application Support/o
 pub const AGENT_WRAP_SUBCOMMAND: &str = "agent-wrap";
 /// Env var carrying the user's own `ZDOTDIR` (or `$HOME`) through the shim's zsh startup files.
 const USER_ZDOTDIR_ENV: &str = "OWO_MUX_USER_ZDOTDIR";
+/// Statusline command the one-click toast writes into settings, under the shim root.
+const STATUS_LINE_LAUNCHER: &str = "owo-statusline";
 /// Agents with a `StatusLineHook` that get a PATH wrapper.
 const WRAPPED_AGENTS: [&str; 2] = ["claude", "agy"];
 
@@ -41,11 +43,12 @@ fn zsh_chain(file: &str) -> String {
     )
 }
 
-/// `.zshrc`: chain, restore the user's `ZDOTDIR` (so `.zlogin` and nested shells are theirs), then put the
-/// wrappers first on PATH.
+/// `.zshrc`: move `/etc/zshrc`'s `HISTFILE` (set from the shim `ZDOTDIR`) back to the user's, chain, restore the
+/// user's `ZDOTDIR` (so `.zlogin` and nested shells are theirs), then put the wrappers first on PATH.
 fn zshrc() -> String {
     format!(
-        "{}ZDOTDIR=${USER_ZDOTDIR_ENV}\n\
+        "[[ $HISTFILE == \"$ZDOTDIR/.zsh_history\" ]] && HISTFILE=${USER_ZDOTDIR_ENV}/.zsh_history\n\
+         {}ZDOTDIR=${USER_ZDOTDIR_ENV}\n\
          owo_mux_agent_bin=${{OWO_MUX_SHIM_ZDOTDIR:h}}/bin\n\
          path=(\"$owo_mux_agent_bin\" ${{path:#$owo_mux_agent_bin}})\n\
          unset {USER_ZDOTDIR_ENV} OWO_MUX_SHIM_ZDOTDIR owo_mux_agent_bin\n",
@@ -61,8 +64,35 @@ fn wrapper_script(exe: &str, bin_dir: &str, agent: &str) -> String {
         "#!/bin/sh\n\
          # OwO Mux (#371): adds the shared harness statusline when none is configured, then runs the real {agent}.\n\
          if [ -x {exe} ]; then exec {exe} {AGENT_WRAP_SUBCOMMAND} {bin} {agent} \"$@\"; fi\n\
-         PATH=$(printf '%s\\n' \"$PATH\" | tr ':' '\\n' | grep -vxF {bin} | paste -sd: -) exec {agent} \"$@\"\n"
+         PATH=$(printf '%s\\n' \"$PATH\" | tr ':' '\\n' | grep -vxF -e {bin} -e {bin}/ | paste -sd: -) exec {agent} \"$@\"\n"
     )
+}
+
+/// `owo-statusline`: runs the newest installed, non-orphaned owo-harness `statusline.py` at every call (else the
+/// `$OWO_HOME` clone), so the settings entry never pins a plugin version Claude Code later prunes.
+const STATUS_LINE_LAUNCHER_SCRIPT: &str = r#"#!/bin/sh
+# OwO Mux (#371): runs the newest installed owo-harness statusline.py; written by OwO Mux at launch.
+cache="$HOME/.claude/plugins/cache/owo-harness/owo-harness"
+script=
+for version in $(ls "$cache" 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -t. -k1,1n -k2,2n -k3,3n); do
+  candidate="$cache/$version/tools/statusline/statusline.py"
+  [ -f "$candidate" ] && [ ! -e "$cache/$version/.orphaned_at" ] && script=$candidate
+done
+if [ -z "$script" ]; then
+  for owo in "$OWO_HOME" "$HOME/.owo" "$HOME/context"; do
+    if [ -n "$owo" ] && [ -f "$owo/harness/tools/statusline/statusline.py" ]; then
+      script="$owo/harness/tools/statusline/statusline.py"
+      break
+    fi
+  done
+fi
+[ -n "$script" ] && exec "$script"
+"#;
+
+/// Absolute path of the `owo-statusline` launcher the toast writes into settings.
+pub(crate) fn status_line_launcher(home: &Path) -> PathBuf {
+    home.join(AGENT_SHIM_RELATIVE_PATH)
+        .join(STATUS_LINE_LAUNCHER)
 }
 
 /// Writes the wrappers and zsh startup files under `root`, rewriting only files whose content changed.
@@ -82,6 +112,11 @@ pub(crate) fn install_agent_shims(root: &Path, exe: &Path) -> Result<(), CoreErr
             (zsh_dir.join(".zshenv"), zsh_chain(".zshenv"), 0o644),
             (zsh_dir.join(".zprofile"), zsh_chain(".zprofile"), 0o644),
             (zsh_dir.join(".zshrc"), zshrc(), 0o644),
+            (
+                root.join(STATUS_LINE_LAUNCHER),
+                STATUS_LINE_LAUNCHER_SCRIPT.to_string(),
+                0o755,
+            ),
         ]);
     for (path, body, mode) in files {
         write_if_changed(&path, &body, mode).map_err(|err| {
@@ -106,15 +141,19 @@ pub(crate) fn install_local_agent_shims() {
     }
 }
 
+/// Writes via a sibling temp file and `rename` so a shell starting mid-install never reads a half-written file.
 fn write_if_changed(path: &Path, body: &str, mode: u32) -> io::Result<()> {
     if fs::read_to_string(path).is_ok_and(|current| current == body) {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, body)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "shim path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let tmp = path.with_extension(format!("owo-tmp-{}", std::process::id()));
+    fs::write(&tmp, body)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    fs::rename(&tmp, path)
 }
 
 /// Env for a local default-shell Session: `ZDOTDIR` → the installed zsh shim, carrying the user's own `ZDOTDIR`
@@ -129,8 +168,9 @@ pub(crate) fn zsh_shim_env(
     if !is_zsh || !zsh_dir.join(".zshrc").is_file() {
         return Vec::new();
     }
+    // An inherited shim ZDOTDIR (OwO launched from an OwO Session) would make `.zshenv` source itself.
     let user_zdotdir = user_zdotdir
-        .filter(|dir| !dir.is_empty())
+        .filter(|dir| !dir.is_empty() && Path::new(dir) != zsh_dir)
         .unwrap_or_else(|| home.as_os_str().to_os_string());
     vec![
         (OsString::from("ZDOTDIR"), zsh_dir.into_os_string()),
@@ -154,31 +194,35 @@ pub fn run_agent_wrapper(args: &[String]) -> io::Error {
             format!("{agent}: command not found"),
         );
     };
-    let args = wrapped_agent_args(agent, agent_args.to_vec());
+    let args = match std::env::var_os("HOME").filter(|raw| !raw.is_empty()) {
+        Some(home) => apply_harness_status_line(
+            &AgentRegistry::builtin(),
+            agent,
+            agent_args.to_vec(),
+            Path::new(&home),
+            std::env::current_dir().ok().as_deref(),
+        ),
+        None => agent_args.to_vec(),
+    };
     std::process::Command::new(real).args(args).exec()
 }
 
-/// Adds the harness statusline `--settings` to `args` per `AgentRegistry::apply_status_line_settings`.
-fn wrapped_agent_args(agent: &str, args: Vec<String>) -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME")
-        .filter(|raw| !raw.is_empty())
-        .map(PathBuf::from)
-    else {
-        return args;
-    };
+/// Adds the newest harness statusline `--settings` to `args` per `AgentRegistry::apply_status_line_settings`;
+/// shared by OwO-launched agents (`#340`) and the typed-agent wrapper.
+pub(crate) fn apply_harness_status_line(
+    agents: &AgentRegistry,
+    agent: &str,
+    args: Vec<String>,
+    home: &Path,
+    cwd: Option<&Path>,
+) -> Vec<String> {
     let owo_home = std::env::var("OWO_HOME").ok();
-    let Some(script) = resolve_harness_status_line_script(&home, owo_home.as_deref()) else {
+    let Some(script) = resolve_harness_status_line_script(home, owo_home.as_deref()) else {
         return args;
     };
-    let cwd = std::env::current_dir().ok();
-    AgentRegistry::builtin().apply_status_line_settings(
-        agent,
-        args,
-        &script,
-        &home,
-        cwd.as_deref(),
-        |path: &Path| fs::read_to_string(path),
-    )
+    agents.apply_status_line_settings(agent, args, &script, home, cwd, |path: &Path| {
+        fs::read_to_string(path)
+    })
 }
 
 #[cfg(test)]
@@ -197,7 +241,10 @@ mod tests {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = fs::remove_dir_all(&dir);
+        match fs::remove_dir_all(&dir) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
         fs::create_dir_all(&dir)?;
         Ok(dir)
     }
@@ -252,10 +299,11 @@ mod tests {
                 "-l",
                 "-i",
                 "-c",
-                "print -r -- \"$path[1]|$ZDOTDIR|$OWO_TEST_RC$OWO_TEST_ENV|${commands[claude]}\"",
+                "print -r -- \"$path[1]|$ZDOTDIR|$OWO_TEST_RC$OWO_TEST_ENV|${commands[claude]}|$HISTFILE\"",
             ])
             .env("HOME", &home)
-            .env_remove("ZDOTDIR");
+            .env_remove("ZDOTDIR")
+            .env_remove("HISTFILE");
         for (key, value) in zsh_shim_env("/bin/zsh", &home, None) {
             command.env(key, value);
         }
@@ -263,10 +311,11 @@ mod tests {
         let stdout = String::from_utf8(output.stdout)?;
         let bin = root.join("bin");
         let expected = format!(
-            "{}|{}|11|{}",
+            "{}|{}|11|{}|{}",
             bin.display(),
             home.display(),
-            bin.join("claude").display()
+            bin.join("claude").display(),
+            home.join(".zsh_history").display()
         );
         assert_eq!(stdout.lines().last(), Some(expected.as_str()));
         fs::remove_dir_all(&home)?;
@@ -293,6 +342,30 @@ mod tests {
             .env("PATH", path)
             .output()?;
         assert_eq!(String::from_utf8(output.stdout)?, "real hi there\n");
+        fs::remove_dir_all(&home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn status_line_launcher_runs_the_newest_non_orphaned_harness() -> TestResult {
+        let home = temp_home("launcher")?;
+        install_agent_shims(
+            &home.join(AGENT_SHIM_RELATIVE_PATH),
+            Path::new("/x/owo-mux"),
+        )?;
+        let cache = home.join(".claude/plugins/cache/owo-harness/owo-harness");
+        for version in ["0.2.2", "0.2.3", "0.2.10"] {
+            let script = cache.join(version).join("tools/statusline/statusline.py");
+            fs::create_dir_all(script.parent().ok_or("no parent")?)?;
+            fs::write(&script, format!("#!/bin/sh\necho {version}\n"))?;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        }
+        fs::write(cache.join("0.2.10/.orphaned_at"), "")?;
+        let output = Command::new(status_line_launcher(&home))
+            .env("HOME", &home)
+            .env_remove("OWO_HOME")
+            .output()?;
+        assert_eq!(String::from_utf8(output.stdout)?, "0.2.3\n");
         fs::remove_dir_all(&home)?;
         Ok(())
     }

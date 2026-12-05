@@ -136,6 +136,7 @@ use crate::macos_capture;
 use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_environment};
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
+use crate::agent_shim::{apply_harness_status_line, status_line_launcher};
 use owo_mux_core::{
     enable_status_line_in_settings_file, format_uuid_v4, resolve_harness_status_line_script,
 };
@@ -796,12 +797,14 @@ struct StatusLineOffer {
     /// Checked once per app run, on the first local Claude Code or agy Session.
     checked: bool,
     toast: Option<ToastId>,
-    /// User settings file the click edits.
-    target: Option<PathBuf>,
+    /// `(user settings file, owo-statusline launcher)` the click writes.
+    target: Option<(PathBuf, PathBuf)>,
 }
 
 /// Marker written when the user dismisses the status line toast with `×` ("don't ask again").
 const STATUS_LINE_DECLINED_MARKER: &str = "status-line-offer-declined";
+/// Dedupe key for the single status line Micro-Approval toast.
+const STATUS_LINE_OFFER_DEDUPE_KEY: &str = "status-line-offer";
 
 /// How often the battery level is re-read while OwO holds `disablesleep 1`, for the 20% safety valve.
 const LID_SLEEP_BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -3839,7 +3842,11 @@ impl CockpitShell {
         };
         let home = PathBuf::from(home);
         let owo_home = std::env::var("OWO_HOME").ok();
+        let launcher = status_line_launcher(&home);
+        // shortcut: a custom CLAUDE_CONFIG_DIR is never offered; read it if users with one ask for the toast.
         if dir.join(STATUS_LINE_DECLINED_MARKER).exists()
+            || std::env::var_os("CLAUDE_CONFIG_DIR").is_some()
+            || !launcher.is_file()
             || resolve_harness_status_line_script(&home, owo_home.as_deref()).is_none()
         {
             return;
@@ -3863,28 +3870,21 @@ impl CockpitShell {
                 "Enable",
                 ToastAction::EnableStatusLine,
             ))
-            .with_dedupe_key(STATUS_LINE_DECLINED_MARKER);
+            .with_dedupe_key(STATUS_LINE_OFFER_DEDUPE_KEY);
         let outcome = self.push_toast(request, cx);
-        self.status_line_offer.toast = outcome.toast_id;
-        self.status_line_offer.target = Some(target);
+        if outcome.shown {
+            self.status_line_offer.toast = outcome.toast_id;
+            self.status_line_offer.target = Some((target, launcher));
+        }
     }
 
     /// Writes the `statusLine` key the user just approved; failures surface as an Error toast.
     fn enable_status_line(&mut self, cx: &mut Context<Self>) {
         self.status_line_offer.toast = None;
-        let Some(target) = self.status_line_offer.target.take() else {
+        let Some((target, launcher)) = self.status_line_offer.target.take() else {
             return;
         };
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let owo_home = std::env::var("OWO_HOME").ok();
-        let result = resolve_harness_status_line_script(&home, owo_home.as_deref())
-            .ok_or_else(|| {
-                CoreError::backend("enable status line", "harness statusline.py not found")
-            })
-            .and_then(|script| enable_status_line_in_settings_file(&target, &script));
-        if let Err(err) = result {
+        if let Err(err) = enable_status_line_in_settings_file(&target, &launcher) {
             let request =
                 ToastRequest::new(ToastKind::Error, "Couldn't enable the OwO status line")
                     .with_body(err.to_string());
@@ -20597,18 +20597,7 @@ fn apply_local_harness_status_line(
             .strip_prefix("~/")
             .map_or_else(|| PathBuf::from(dir), |rest| home.join(rest)),
     };
-    let owo_home = std::env::var("OWO_HOME").ok();
-    let Some(script) = resolve_harness_status_line_script(&home, owo_home.as_deref()) else {
-        return args;
-    };
-    agents.apply_status_line_settings(
-        agent_id_or_cmd,
-        args,
-        &script,
-        &home,
-        Some(&cwd),
-        |path: &Path| std::fs::read_to_string(path),
-    )
+    apply_harness_status_line(agents, agent_id_or_cmd, args, &home, Some(&cwd))
 }
 
 /// Prepends a fresh `--session-id <uuid>` for a local launch of a profile that binds one (`claude`), so the
