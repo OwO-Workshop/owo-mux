@@ -50,8 +50,7 @@ pub use agent_detect::{
 pub use agents::{
     AgentProfile, AgentRegistry, BASE_SCRUBBED_PARENT_ENV_VARS, BUILTIN_AGENT_IDS,
     DEFAULT_AGENT_FALLBACK, PROMPT_PLACEHOLDER, StatusLineHook, is_valid_agent_id,
-    is_valid_env_var_name, resolve_default_agent, resolve_harness_statusline_script,
-    settings_json_declares_status_line,
+    is_valid_env_var_name, resolve_default_agent,
 };
 pub use ambient::{
     AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AMBIENT_PHASE_SPEED,

@@ -2,10 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use owo_mux_core::{
-    AgentRegistry, CoreError, parse_footer_telemetry, resolve_harness_statusline_script,
-    settings_json_declares_status_line,
-};
+use owo_mux_core::{AgentRegistry, CoreError, parse_footer_telemetry};
 
 const HOME: &str = "/Users/tester";
 const CWD: &str = "/work/repo";
@@ -28,7 +25,7 @@ fn apply(agent: &str, args: Vec<String>, files: &[(&str, &str)]) -> Vec<String> 
     AgentRegistry::builtin().apply_status_line_settings(
         agent,
         args,
-        Some(Path::new(SCRIPT)),
+        Path::new(SCRIPT),
         Path::new(HOME),
         Some(Path::new(CWD)),
         fake_fs(files),
@@ -100,10 +97,32 @@ fn skips_injection_when_settings_are_unreadable_or_flag_already_present() {
         Vec::<String>::new()
     );
 
+    assert_eq!(
+        apply(
+            "claude",
+            Vec::new(),
+            &[("/work/repo/.claude/settings.local.json", "[]")]
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        apply(
+            "claude",
+            Vec::new(),
+            &[(
+                "/work/repo/.claude/settings.json",
+                r#"{"statusLine":{"type":"command","command":"  "}}"#
+            )]
+        )
+        .len(),
+        2,
+        "a blank statusLine.command counts as none"
+    );
+
     let denied = AgentRegistry::builtin().apply_status_line_settings(
         "claude",
         Vec::new(),
-        Some(Path::new(SCRIPT)),
+        Path::new(SCRIPT),
         Path::new(HOME),
         Some(Path::new(CWD)),
         |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
@@ -112,85 +131,49 @@ fn skips_injection_when_settings_are_unreadable_or_flag_already_present() {
 
     let own = vec!["--settings".to_string(), "/tmp/mine.json".into()];
     assert_eq!(apply("claude", own.clone(), &[]), own);
+    let own_eq = vec!["--settings=/tmp/mine.json".to_string()];
+    assert_eq!(apply("claude", own_eq.clone(), &[]), own_eq);
 }
 
 #[test]
-fn leaves_other_agents_and_missing_script_untouched() {
+fn leaves_other_agents_untouched() {
     for agent in ["codex", "zsh", "opencode", "/usr/bin/aider", "mybot"] {
         assert_eq!(apply(agent, vec!["x".into()], &[]), vec!["x".to_string()]);
     }
-    let no_script = AgentRegistry::builtin().apply_status_line_settings(
+}
+
+#[test]
+fn custom_profiles_and_replaced_commands_never_get_an_injected_statusline() -> Result<(), CoreError>
+{
+    let registry = AgentRegistry::parse_toml(
+        "[agents.claude-safe]\ncommand = \"claude\"\n\n[agents.claude]\ncommand = \"my-wrapper\"\n",
+    )?;
+    for agent in ["claude-safe", "claude"] {
+        let args = registry.apply_status_line_settings(
+            agent,
+            Vec::new(),
+            Path::new(SCRIPT),
+            Path::new(HOME),
+            None,
+            fake_fs(&[]),
+        );
+        assert_eq!(args, Vec::<String>::new(), "{agent} must not be hooked");
+    }
+    let skip_only = AgentRegistry::parse_toml("[agents.claude]\nskip_permissions_flag = \"\"\n")?;
+    let args = skip_only.apply_status_line_settings(
         "claude",
         Vec::new(),
-        None,
+        Path::new(SCRIPT),
         Path::new(HOME),
         None,
         fake_fs(&[]),
     );
-    assert_eq!(no_script, Vec::<String>::new());
-}
-
-#[test]
-fn custom_profiles_never_get_an_injected_statusline() -> Result<(), CoreError> {
-    let registry = AgentRegistry::parse_toml("[agents.claude-safe]\ncommand = \"claude\"\n")?;
-    let args = registry.apply_status_line_settings(
-        "claude-safe",
-        Vec::new(),
-        Some(Path::new(SCRIPT)),
-        Path::new(HOME),
-        None,
-        fake_fs(&[]),
+    assert_eq!(
+        args.len(),
+        2,
+        "overrides that keep the command keep the hook"
     );
-    assert_eq!(args, Vec::<String>::new());
     Ok(())
-}
-
-#[test]
-fn settings_statusline_detection_requires_a_non_empty_command() {
-    assert_eq!(settings_json_declares_status_line("{}"), Some(false));
-    assert_eq!(
-        settings_json_declares_status_line(r#"{"statusLine":{"type":"","command":"  "}}"#),
-        Some(false)
-    );
-    assert_eq!(
-        settings_json_declares_status_line(r#"{"statusLine":{"type":"command","command":"x"}}"#),
-        Some(true)
-    );
-    assert_eq!(settings_json_declares_status_line("[]"), None);
-    assert_eq!(settings_json_declares_status_line(""), None);
-}
-
-#[test]
-fn harness_script_resolves_owo_home_then_dot_owo_then_context() {
-    let home = Path::new(HOME);
-    let rel = "harness/tools/statusline/statusline.py";
-    let only = |hit: PathBuf| move |path: &Path| path == hit;
-
-    assert_eq!(
-        resolve_harness_statusline_script(None, home, only(home.join("context").join(rel))),
-        Some(home.join("context").join(rel))
-    );
-    assert_eq!(
-        resolve_harness_statusline_script(None, home, only(home.join(".owo").join(rel))),
-        Some(home.join(".owo").join(rel))
-    );
-    assert_eq!(
-        resolve_harness_statusline_script(
-            Some("/opt/owo"),
-            home,
-            only(home.join(".owo").join(rel))
-        ),
-        None,
-        "an explicit OWO_HOME is the only candidate"
-    );
-    assert_eq!(
-        resolve_harness_statusline_script(
-            Some("/opt/owo"),
-            home,
-            only(Path::new("/opt/owo").join(rel))
-        ),
-        Some(Path::new("/opt/owo").join(rel))
-    );
 }
 
 #[test]

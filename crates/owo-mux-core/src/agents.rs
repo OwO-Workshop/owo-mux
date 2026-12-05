@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 use crate::agent_detect::INTERACTIVE_SHELL_COMMANDS;
@@ -74,27 +74,8 @@ pub struct StatusLineHook {
     pub project_settings_files: Vec<String>,
 }
 
-/// Path of the shared harness statusline script under `$OWO_HOME`.
-const HARNESS_STATUSLINE_RELATIVE_PATH: &str = "harness/tools/statusline/statusline.py";
-
-/// Resolves the shared harness `statusline.py`: an explicit `$OWO_HOME` only, else `~/.owo` then `~/context`.
-pub fn resolve_harness_statusline_script(
-    owo_home_env: Option<&str>,
-    home: &Path,
-    is_file: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    let roots: Vec<PathBuf> = match owo_home_env.map(str::trim).filter(|raw| !raw.is_empty()) {
-        Some(explicit) => vec![PathBuf::from(explicit)],
-        None => vec![home.join(".owo"), home.join("context")],
-    };
-    roots
-        .into_iter()
-        .map(|root| root.join(HARNESS_STATUSLINE_RELATIVE_PATH))
-        .find(|candidate| is_file(candidate))
-}
-
 /// Returns whether a settings JSON document declares a non-empty `statusLine.command`; `None` when it is not a JSON object.
-pub fn settings_json_declares_status_line(raw: &str) -> Option<bool> {
+fn settings_json_declares_status_line(raw: &str) -> Option<bool> {
     let parsed = parse_json(raw).ok()?;
     parsed.as_object()?;
     Some(
@@ -360,12 +341,12 @@ impl AgentRegistry {
         &self,
         agent_id_or_cmd: &str,
         mut args: Vec<String>,
-        script: Option<&Path>,
+        script: &Path,
         home: &Path,
         cwd: Option<&Path>,
         read_settings: impl Fn(&Path) -> io::Result<String>,
     ) -> Vec<String> {
-        let Some(script) = script.and_then(Path::to_str) else {
+        let Some(script) = script.to_str() else {
             return args;
         };
         let Some(hook) = self
@@ -374,7 +355,11 @@ impl AgentRegistry {
         else {
             return args;
         };
-        if args.iter().any(|arg| arg == &hook.settings_flag) {
+        let flag_with_value = format!("{}=", hook.settings_flag);
+        if args
+            .iter()
+            .any(|arg| arg == &hook.settings_flag || arg.starts_with(&flag_with_value))
+        {
             return args;
         }
         let user_files = hook.user_settings_files.iter().map(|rel| home.join(rel));
@@ -383,13 +368,14 @@ impl AgentRegistry {
                 .iter()
                 .map(move |rel| dir.join(rel))
         });
-        let declared_or_unknown = user_files.chain(project_files).any(|path| {
-            match read_settings(&path) {
-                Ok(raw) => settings_json_declares_status_line(&raw) != Some(false),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-                Err(_) => true,
-            }
-        });
+        let declared_or_unknown =
+            user_files
+                .chain(project_files)
+                .any(|path| match read_settings(&path) {
+                    Ok(raw) => settings_json_declares_status_line(&raw) != Some(false),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                });
         if declared_or_unknown {
             return args;
         }
@@ -400,9 +386,11 @@ impl AgentRegistry {
                 JsonValue::String(shell_single_quote(script)),
             ),
         ]));
-        let settings =
-            JsonValue::Object(BTreeMap::from([("statusLine".to_string(), status_line)]));
-        args.splice(0..0, [hook.settings_flag.clone(), settings.to_json_string()]);
+        let settings = JsonValue::Object(BTreeMap::from([("statusLine".to_string(), status_line)]));
+        args.splice(
+            0..0,
+            [hook.settings_flag.clone(), settings.to_json_string()],
+        );
         args
     }
 
@@ -796,6 +784,8 @@ impl AgentProfileDraft {
     fn apply_override_to(self, target: &mut AgentProfile) {
         if let Some(command) = self.command {
             target.command = command;
+            // A replaced executable (e.g. a wrapper script) may not accept the built-in `--settings` flag.
+            target.status_line = None;
         }
         if let Some(prompt_args) = self.prompt_args {
             target.prompt_args = prompt_args;

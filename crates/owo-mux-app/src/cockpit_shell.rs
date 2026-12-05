@@ -130,7 +130,7 @@ use crate::macos_capture;
 use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_environment};
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
-use owo_mux_core::resolve_harness_statusline_script;
+use owo_mux_core::resolve_owo_home_from_env;
 #[cfg(any(test, feature = "sim-harness"))]
 use owo_mux_core::{SpeakSnippet, SpeakStatus, SpeakTranscriptSummary};
 #[cfg(any(test, feature = "sim-harness"))]
@@ -20066,17 +20066,31 @@ fn apply_local_harness_status_line(
     args: Vec<String>,
     working_directory: Option<&str>,
 ) -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+    let Some(home) = std::env::var_os("HOME")
+        .filter(|raw| !raw.is_empty())
+        .map(PathBuf::from)
+    else {
         return args;
     };
+    // Mirror the PTY: `~` expands to HOME, and no working directory starts the session in HOME.
+    let cwd = match working_directory {
+        Some("~") | None => home.clone(),
+        Some(dir) => dir
+            .strip_prefix("~/")
+            .map_or_else(|| PathBuf::from(dir), |rest| home.join(rest)),
+    };
     let owo_home = std::env::var("OWO_HOME").ok();
-    let script = resolve_harness_statusline_script(owo_home.as_deref(), &home, Path::is_file);
+    let script = resolve_owo_home_from_env(owo_home.as_deref(), &home)
+        .join("harness/tools/statusline/statusline.py");
+    if !script.is_file() {
+        return args;
+    }
     agents.apply_status_line_settings(
         agent_id_or_cmd,
         args,
-        script.as_deref(),
+        &script,
         &home,
-        working_directory.map(Path::new),
+        Some(&cwd),
         |path: &Path| std::fs::read_to_string(path),
     )
 }
