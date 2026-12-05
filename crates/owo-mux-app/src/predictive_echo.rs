@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use owo_mux_core::{
-    CellGlyph, CellSemanticContent, ECHO_LATENCY_MAX_SAMPLE, EchoLatencySummary, SessionId,
-    TerminalCell, TerminalKeyInput, TerminalSnapshot,
+    ABSENT_ROW_ID, CellGlyph, CellSemanticContent, ECHO_LATENCY_MAX_SAMPLE, EchoLatencySummary,
+    SessionId, TerminalCell, TerminalCellStyle, TerminalKeyInput, TerminalSnapshot,
 };
 
 /// Median echo latency above which a pane gets predictions (WezTerm `local_echo_threshold_ms`).
@@ -24,8 +24,6 @@ const PREDICTION_EXPIRY_MS: u64 = ECHO_LATENCY_MAX_SAMPLE.as_millis() as u64;
 /// Pane state sampled when a key is sent, deciding whether that key may be predicted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PredictionGate {
-    /// `terminal.predictive_echo` setting.
-    pub enabled: bool,
     /// Rolling echo latency of the pane (`None` for local panes or before the first sample).
     pub echo_latency: Option<EchoLatencySummary>,
     /// Alternate screen active: full-screen apps draw their own input.
@@ -37,9 +35,9 @@ pub struct PredictionGate {
 }
 
 impl PredictionGate {
+    /// Returns `true` when the pane is slow enough and in a mode where typed text echoes in place.
     fn allows(self) -> bool {
-        self.enabled
-            && !self.alternate_screen
+        !self.alternate_screen
             && !self.mouse_tracking
             && self.viewport_live
             && self
@@ -48,6 +46,7 @@ impl PredictionGate {
     }
 }
 
+/// One typed character expected at absolute scrollback `row` and `col`, sent at `sent_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Prediction {
     row: u64,
@@ -66,6 +65,11 @@ pub struct PredictiveEcho {
 }
 
 impl PredictiveEcho {
+    /// Returns `true` when `on_key` would read the cursor, so the caller needs a fresh pre-key snapshot.
+    pub fn needs_fresh_snapshot(&self, input: &TerminalKeyInput, gate: PredictionGate) -> bool {
+        self.pending.is_empty() && gate.allows() && predictable_char(input).is_some()
+    }
+
     /// Notes a key just written to `session_id`; predicts it when allowed, otherwise rolls back.
     ///
     /// `snapshot` is the pane before the key's echo. Returns `true` when the drawn overlay changed.
@@ -87,7 +91,7 @@ impl PredictiveEcho {
             None => cursor_cell(snapshot),
         };
         match (predictable_char(input).filter(|_| gate.allows()), next_cell) {
-            (Some(ch), Some((row, col))) if col < snapshot.cols => {
+            (Some(ch), Some((row, col))) if fits_one_cell(snapshot, row, col) => {
                 self.pending.push(Prediction {
                     row,
                     col,
@@ -101,6 +105,13 @@ impl PredictiveEcho {
                 was_drawn
             }
         }
+    }
+
+    /// Drops every prediction and starts a hidden epoch (paste, resize, setting off); returns `true` when the overlay changed.
+    pub fn rollback(&mut self) -> bool {
+        let was_drawn = self.is_drawn();
+        self.reset();
+        was_drawn
     }
 
     /// Confirms or rolls back predictions against the real `snapshot` of `active` at `now_ms`.
@@ -121,8 +132,8 @@ impl PredictiveEcho {
             if cursor <= (first.row, first.col) {
                 return;
             }
-            let echoed = cell_index(snapshot, first.row, first.col)
-                .and_then(|index| snapshot.cells.get(index))
+            let echoed = viewport_row(snapshot, first.row)
+                .and_then(|row| snapshot.cell(usize::from(row), usize::from(first.col)))
                 .is_some_and(|cell| cell.glyph == CellGlyph::from_char(first.ch));
             if !echoed {
                 self.reset();
@@ -135,7 +146,8 @@ impl PredictiveEcho {
 
     /// Returns `snapshot` with drawn predictions as faint cells and the cursor after them.
     ///
-    /// Hands back the same `Arc` when nothing is drawn.
+    /// Hands back the same `Arc` when nothing is drawn. Touched rows lose their row id so the
+    /// painter's shaped-row cache neither serves the real row nor keeps the predicted one.
     pub fn overlay(
         &self,
         active: Option<SessionId>,
@@ -144,20 +156,28 @@ impl PredictiveEcho {
         if !self.is_drawn() || self.session_id != active {
             return snapshot;
         }
+        // shortcut: clones the grid every frame while predictions show; cache the overlay if typing profiles show it.
         let mut predicted = Arc::unwrap_or_clone(snapshot);
         for prediction in &self.pending {
-            if let Some(index) = cell_index(&predicted, prediction.row, prediction.col)
-                && let Some(cell) = predicted.cells.get_mut(index)
+            let Some(row) = viewport_row(&predicted, prediction.row).map(usize::from) else {
+                continue;
+            };
+            if let Some(cell) = predicted
+                .row_cells_mut(row)
+                .and_then(|cells| cells.get_mut(usize::from(prediction.col)))
             {
-                let mut style = cell.style;
-                style.faint = true;
-                style.invisible = false;
                 *cell = TerminalCell {
                     glyph: CellGlyph::from_char(prediction.ch),
-                    style,
+                    style: TerminalCellStyle {
+                        faint: true,
+                        ..TerminalCellStyle::default()
+                    },
                     display_width: 1,
                     semantic_content: CellSemanticContent::Input,
                 };
+            }
+            if let Some(meta) = predicted.row_meta.get_mut(row) {
+                meta.row_id = ABSENT_ROW_ID;
             }
         }
         if let Some(last) = self.pending.last()
@@ -191,15 +211,18 @@ impl PredictiveEcho {
         was_drawn
     }
 
+    /// Returns `true` once the oldest prediction is past its expiry.
     fn expire(&self, now_ms: u64) -> bool {
         self.deadline_ms()
             .is_some_and(|deadline| now_ms >= deadline)
     }
 
+    /// Returns `true` when predictions are pending in a trusted epoch.
     fn is_drawn(&self) -> bool {
         self.trusted && !self.pending.is_empty()
     }
 
+    /// Clears pending predictions and distrusts the epoch.
     fn reset(&mut self) {
         self.pending.clear();
         self.trusted = false;
@@ -219,9 +242,9 @@ fn predictable_char(input: &TerminalKeyInput) -> Option<char> {
     (chars.next().is_none() && (ch.is_ascii_graphic() || ch == ' ')).then_some(ch)
 }
 
-/// Absolute `(row, col)` of the visible cursor, or `None` when the cursor is hidden or off-screen.
+/// Absolute `(row, col)` of the visible cursor, or `None` when it is hidden, off-screen or on a wide tail.
 fn cursor_cell(snapshot: &TerminalSnapshot) -> Option<(u64, u16)> {
-    snapshot.cursor.visible.then(|| {
+    (snapshot.cursor.visible && !snapshot.cursor.at_wide_tail).then(|| {
         (
             snapshot.scrollback.viewport_top + u64::from(snapshot.cursor.row),
             snapshot.cursor.col,
@@ -229,6 +252,7 @@ fn cursor_cell(snapshot: &TerminalSnapshot) -> Option<(u64, u16)> {
     })
 }
 
+/// Converts an absolute scrollback row to a viewport row, or `None` when it is out of view.
 fn viewport_row(snapshot: &TerminalSnapshot, row: u64) -> Option<u16> {
     let offset = row.checked_sub(snapshot.scrollback.viewport_top)?;
     u16::try_from(offset)
@@ -236,9 +260,14 @@ fn viewport_row(snapshot: &TerminalSnapshot, row: u64) -> Option<u16> {
         .filter(|offset| *offset < snapshot.rows)
 }
 
-fn cell_index(snapshot: &TerminalSnapshot, row: u64, col: u16) -> Option<usize> {
-    let row = viewport_row(snapshot, row)?;
-    (col < snapshot.cols).then(|| usize::from(row) * usize::from(snapshot.cols) + usize::from(col))
+/// Returns `true` when `(row, col)` is a narrow in-view cell left of the last column.
+///
+/// The last column is refused: the cursor parks on it with a pending wrap, so its echo never passes the cursor.
+fn fits_one_cell(snapshot: &TerminalSnapshot, row: u64, col: u16) -> bool {
+    col.saturating_add(1) < snapshot.cols
+        && viewport_row(snapshot, row)
+            .and_then(|row| snapshot.cell(usize::from(row), usize::from(col)))
+            .is_some_and(|cell| cell.display_width == 1)
 }
 
 #[cfg(test)]
@@ -253,7 +282,6 @@ mod tests {
 
     fn remote_gate(latency: Duration) -> PredictionGate {
         PredictionGate {
-            enabled: true,
             echo_latency: Some(EchoLatencySummary {
                 sample_count: 8,
                 p50: latency,
@@ -365,6 +393,20 @@ mod tests {
         }
         assert!(!cell(&predicted, 2)?.style.faint, "the echoed `l` is real");
         assert_eq!((predicted.cursor.row, predicted.cursor.col), (0, 6));
+        assert_eq!(
+            predicted.row_meta.first().map(|meta| meta.row_id),
+            Some(ABSENT_ROW_ID),
+            "an overlaid row bypasses the shaped-row cache"
+        );
+        assert_ne!(
+            pane.terminal
+                .snapshot()?
+                .row_meta
+                .first()
+                .map(|meta| meta.row_id),
+            Some(ABSENT_ROW_ID),
+            "the real row keeps its cache identity"
+        );
 
         pane.remote_echo(b"s -")?;
         let real = pane.frame()?;
@@ -437,13 +479,9 @@ mod tests {
     }
 
     #[test]
-    fn alt_screen_mouse_mode_low_latency_and_setting_off_never_predict() -> Result<(), CoreError> {
+    fn alt_screen_mouse_mode_scrolled_and_low_latency_never_predict() -> Result<(), CoreError> {
         let base = remote_gate(SIMULATED_LATENCY);
         let closed = [
-            PredictionGate {
-                enabled: false,
-                ..base
-            },
             PredictionGate {
                 alternate_screen: true,
                 ..base
@@ -509,14 +547,56 @@ mod tests {
 
     #[test]
     fn predictions_stop_at_the_right_margin() -> Result<(), CoreError> {
-        let mut pane = LaggyPane::new(b"0123456789012345678")?;
+        let mut pane = LaggyPane::new(b"012345678901234567")?;
         pane.key(&typed("x"))?;
         assert!(
             pane.echo.deadline_ms().is_some(),
-            "the last column is predictable"
+            "the next-to-last column is predictable"
         );
         pane.key(&typed("y"))?;
-        assert_eq!(pane.echo.deadline_ms(), None, "past the margin rolls back");
+        assert_eq!(
+            pane.echo.deadline_ms(),
+            None,
+            "the last column never confirms, so it rolls back"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_drops_drawn_predictions_and_hides_the_next_epoch() -> Result<(), CoreError> {
+        let mut pane = trusted_pane()?;
+        pane.key(&typed("s"))?;
+        assert!(
+            pane.echo.rollback(),
+            "a paste or resize repaints a drawn overlay"
+        );
+        assert!(!pane.echo.rollback());
+        assert!(
+            !pane.key(&typed("u"))?,
+            "after a paste of `sudo x\\n` nothing typed is drawn"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn needs_fresh_snapshot_only_for_the_first_predictable_key_of_a_burst() -> Result<(), CoreError>
+    {
+        let mut pane = trusted_pane()?;
+        let closed = PredictionGate {
+            echo_latency: None,
+            ..pane.gate
+        };
+        assert!(
+            !pane.echo.needs_fresh_snapshot(&typed("s"), closed),
+            "local pane"
+        );
+        assert!(!pane.echo.needs_fresh_snapshot(&named("enter"), pane.gate));
+        assert!(pane.echo.needs_fresh_snapshot(&typed("s"), pane.gate));
+        pane.key(&typed("s"))?;
+        assert!(
+            !pane.echo.needs_fresh_snapshot(&typed("t"), pane.gate),
+            "pending carries the column"
+        );
         Ok(())
     }
 }

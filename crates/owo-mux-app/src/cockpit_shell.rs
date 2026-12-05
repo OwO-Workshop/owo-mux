@@ -3018,7 +3018,7 @@ impl CockpitShell {
         } else {
             with_cursor_blink
         };
-        let with_adopted_pid = self
+        let with_predictive_echo = self
             .predictive_echo
             .deadline_ms()
             .map_or(with_adopted_pid, |deadline| with_adopted_pid.min(deadline));
@@ -3031,9 +3031,9 @@ impl CockpitShell {
         ) {
             Some(fallback_deadline) => {
                 let hud_deadline = self.debug_hud_next_refresh_ms.unwrap_or(fallback_deadline);
-                with_adopted_pid.min(hud_deadline)
+                with_predictive_echo.min(hud_deadline)
             }
-            None => with_adopted_pid,
+            None => with_predictive_echo,
         }
     }
 
@@ -11261,6 +11261,7 @@ impl CockpitShell {
         }
 
         let prompt = build_ticket_dispatch_prompt(&record);
+        self.predictive_echo.rollback();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Err(err) = self
             .runtime
@@ -14030,6 +14031,7 @@ impl CockpitShell {
             match self.runtime.resize_viewport(target_size) {
                 Ok(()) => {
                     if target_size != previous_size {
+                        self.predictive_echo.rollback();
                         let had_menu = self.terminal_selection.dismiss_context_menu();
                         self.terminal_selection.clear();
                         if had_menu {
@@ -15404,6 +15406,7 @@ impl CockpitShell {
         formatted_paths: &str,
         clear_error_on_success: bool,
     ) {
+        self.predictive_echo.rollback();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         match self
             .runtime
@@ -15722,9 +15725,15 @@ impl CockpitShell {
     fn send_terminal_key_input(&mut self, input: &TerminalKeyInput, cx: &mut Context<Self>) {
         let now_ms = self.elapsed_ms();
         self.runtime.set_timestamp_ms(now_ms);
-        let prediction = self.predictive_echo_gate();
-        if prediction.is_some() {
-            self.ensure_fresh_snapshot();
+        let mut prediction = self.predictive_echo_gate();
+        // A failed pre-key snapshot skips the prediction; its error outlives the clear below.
+        let mut snapshot_error = None;
+        if prediction
+            .is_some_and(|(_, gate)| self.predictive_echo.needs_fresh_snapshot(input, gate))
+            && !self.ensure_fresh_snapshot()
+        {
+            prediction = None;
+            snapshot_error = self.last_error.take();
         }
         match self.runtime.send_key_to_active(input) {
             Ok(true) => {
@@ -15732,9 +15741,10 @@ impl CockpitShell {
                     (Some((session_id, gate)), Some(snapshot)) => self
                         .predictive_echo
                         .on_key(session_id, input, gate, snapshot, now_ms),
-                    _ => false,
+                    _ => self.predictive_echo.rollback(),
                 };
-                let cleared_error = self.last_error.take().is_some();
+                let cleared_error = self.last_error.take().is_some() || snapshot_error.is_some();
+                self.last_error = snapshot_error;
                 self.snapshot_dirty = true;
                 let cleared_selection = self.terminal_selection.clear();
                 let blink_changed = self.reset_cursor_blink_solid(now_ms);
@@ -15763,16 +15773,16 @@ impl CockpitShell {
         }
     }
 
-    /// Samples the active pane for predictive echo, or `None` when the setting is off or no Session is active.
+    /// Samples the active pane for predictive echo, or `None` when the setting is off, no Session is active, or the pane has no echo reading (local panes).
     fn predictive_echo_gate(&self) -> Option<(SessionId, PredictionGate)> {
         if !self.app_settings.terminal.predictive_echo {
             return None;
         }
         let session_id = self.runtime.controller().active_session_id()?;
+        let echo_latency = self.runtime.session_backend().echo_latency(session_id)?;
         // A failed mode query counts as unsafe to predict.
         let gate = PredictionGate {
-            enabled: true,
-            echo_latency: self.runtime.session_backend().echo_latency(session_id),
+            echo_latency: Some(echo_latency),
             alternate_screen: !matches!(self.runtime.active_screen_is_alternate(), Ok(false)),
             mouse_tracking: !matches!(self.runtime.active_mouse_tracking_enabled(), Ok(false)),
             viewport_live: self
@@ -18960,6 +18970,7 @@ impl CockpitShell {
 
     /// Pastes `text` into the active Session PTY via bracketed paste, updating snapshot dirtiness and surfacing errors cleanly.
     fn paste_text_to_active(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.predictive_echo.rollback();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         match self.runtime.send_paste_to_active(text) {
             Ok(_) => {
@@ -19533,6 +19544,7 @@ impl CockpitShell {
             &pill.recommended_audit,
             pill.days_overdue,
         );
+        self.predictive_echo.rollback();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Err(err) = self
             .runtime
