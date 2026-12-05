@@ -196,7 +196,7 @@ use crate::terminal_canvas::{
     ShapedRowCache, TerminalContextMenuState, TerminalRenderConfig, TerminalSelectionState,
     clamp_menu_origin, compute_terminal_size_from_pixels_with_padding,
     estimate_terminal_context_menu_height, measure_cell_width_with_config, paint_terminal_snapshot,
-    resolve_cmd_shift_c_copy_text, resolve_selected_copy_text,
+    resolve_anchored_copy_text, resolve_cmd_shift_c_copy_text,
 };
 use crate::theme::{
     ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_WIDTH_PX,
@@ -14084,7 +14084,12 @@ impl CockpitShell {
             cx.notify();
         }
         let active_session_id = self.runtime.controller().active_session_id();
-        let active_selection = self.terminal_selection.selection_for(active_session_id);
+        let active_selection = self.cached_snapshot.as_deref().and_then(|snapshot| {
+            self.terminal_selection
+                .clear_if_evicted(active_session_id, snapshot.scrollback);
+            self.terminal_selection
+                .selection_for(active_session_id, snapshot)
+        });
         (
             active_session_id,
             self.cached_snapshot.clone(),
@@ -14092,12 +14097,21 @@ impl CockpitShell {
         )
     }
 
-    /// Extracts the currently selected text from the cached active terminal snapshot, or `None` if no selection is active.
-    fn selected_terminal_text(&self) -> Option<String> {
+    /// Extracts the active selection's text, reading scrollback for rows no longer on screen, or `None` if nothing is selected.
+    fn selected_terminal_text(&mut self) -> Result<Option<String>, CoreError> {
+        if !self.ensure_fresh_snapshot() {
+            return Err(CoreError::backend(
+                "terminal copy",
+                self.last_error.clone().unwrap_or_default(),
+            ));
+        }
         let active_selection = self
             .terminal_selection
-            .selection_for(self.runtime.controller().active_session_id());
-        resolve_selected_copy_text(self.cached_snapshot.as_deref(), active_selection)
+            .anchored_selection_for(self.runtime.controller().active_session_id());
+        let snapshot = self.cached_snapshot.clone();
+        resolve_anchored_copy_text(snapshot.as_deref(), active_selection, |start, end| {
+            self.runtime.active_scrollback_text(start, end)
+        })
     }
 
     /// Writes `text` to the system clipboard when non-empty and clears any visible error banner.
@@ -14112,8 +14126,13 @@ impl CockpitShell {
 
     /// Writes the active terminal selection (if any) to the system clipboard and clears `last_error`.
     fn copy_selected_terminal_text(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.selected_terminal_text() {
-            self.copy_text_to_clipboard(text, cx);
+        match self.selected_terminal_text() {
+            Ok(Some(text)) => self.copy_text_to_clipboard(text, cx),
+            Ok(None) => {}
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
         }
     }
 
@@ -14139,18 +14158,25 @@ impl CockpitShell {
             return false;
         }
         let active_id = self.runtime.controller().active_session_id();
-        let Some(selection) = self.terminal_selection.selection_for(active_id) else {
+        if !self.terminal_selection.has_selection_for(active_id) {
             if closed_menu {
                 cx.notify();
             }
             return false;
-        };
+        }
         if !self.ensure_fresh_snapshot() {
             cx.stop_propagation();
             cx.notify();
             return true;
         }
-        let Some(snapshot) = self.cached_snapshot.clone() else {
+        // Only cut what is wholly on screen; a clamped projection would cut part of the selection.
+        let Some((snapshot, selection)) = self.cached_snapshot.clone().and_then(|snapshot| {
+            let anchored = self.terminal_selection.anchored_selection_for(active_id)?;
+            let selection = anchored
+                .is_fully_visible(&snapshot)
+                .then(|| anchored.to_viewport(&snapshot))??;
+            Some((snapshot, selection))
+        }) else {
             if closed_menu {
                 cx.notify();
             }
@@ -14201,14 +14227,15 @@ impl CockpitShell {
 
     /// Copies the active selection when non-empty, otherwise copies the trimmed visible terminal screen (`Cmd+Shift+C`).
     fn copy_visible_or_selected_terminal_text(&mut self, cx: &mut Context<Self>) {
-        let active_selection = self
-            .terminal_selection
-            .selection_for(self.runtime.controller().active_session_id());
-        match resolve_cmd_shift_c_copy_text(
-            self.cached_snapshot.as_deref(),
-            active_selection,
-            || self.runtime.active_visible_text(),
-        ) {
+        let selected = match self.selected_terminal_text() {
+            Ok(selected) => selected,
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        match resolve_cmd_shift_c_copy_text(selected, || self.runtime.active_visible_text()) {
             Ok(Some(text)) => self.copy_text_to_clipboard(text, cx),
             Ok(None) => {}
             Err(err) => {
@@ -14321,7 +14348,7 @@ impl CockpitShell {
         let had_open_overlay = self.has_open_overlay(active_id);
         let had_dismissible_state = had_open_overlay
             || self.sidebar_rename.is_some()
-            || self.terminal_selection.selection_for(active_id).is_some();
+            || self.terminal_selection.has_selection_for(active_id);
         self.focus_terminal_from_pointer(window, cx);
         self.terminal_selection.dismiss_context_menu();
 
@@ -14351,11 +14378,10 @@ impl CockpitShell {
             self.forward_terminal_mouse_press(active_id, TerminalMouseButton::Left, event, cx);
             return;
         }
-        let Some(cell) = self
-            .cached_snapshot
-            .as_deref()
-            .and_then(|snapshot| self.terminal_selection.hit_test(event.position, snapshot))
-        else {
+        let Some((cell, scrollback)) = self.cached_snapshot.as_deref().and_then(|snapshot| {
+            let cell = self.terminal_selection.hit_test(event.position, snapshot)?;
+            Some((cell, snapshot.scrollback))
+        }) else {
             self.terminal_selection.clear();
             cx.notify();
             return;
@@ -14379,6 +14405,7 @@ impl CockpitShell {
             cell,
             event.click_count,
             should_extend_selection_on_shift_click(event.modifiers.shift, mouse_tracking),
+            scrollback,
         );
         let is_plain_single_click = !mouse_tracking
             && !had_dismissible_state
@@ -14736,6 +14763,7 @@ impl CockpitShell {
         let active_id = self.runtime.controller().active_session_id();
         if self.terminal_selection.is_dragging() {
             self.clear_hovered_terminal_link(false, cx);
+            self.autoscroll_selection_drag(event, cx);
             if self.terminal_selection.handle_mouse_drag(
                 active_id,
                 event.position,
@@ -14797,6 +14825,33 @@ impl CockpitShell {
         }
     }
 
+    /// Scrolls the viewport while a selection drag is past the canvas top or bottom edge, so the drag keeps extending.
+    ///
+    /// shortcut: scrolls only on pointer moves (no repeat timer while the pointer holds still past the edge), add one if users ask.
+    fn autoscroll_selection_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let lines = self
+            .terminal_selection
+            .drag_autoscroll_lines(event.position);
+        if lines == 0 || !event.dragging() {
+            return;
+        }
+        match self
+            .runtime
+            .scroll_active_viewport(TerminalScroll::Delta(lines))
+        {
+            Ok(()) => {
+                self.snapshot_dirty = true;
+                if !self.ensure_fresh_snapshot() {
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
     /// Finalizes any active right-drawer resize drag, TUI mouse release reporting, local text-selection drag, or plain zero-drag single click-to-position cursor.
     fn handle_root_mouse_up(
         &mut self,
@@ -14847,11 +14902,14 @@ impl CockpitShell {
     }
 
     /// Copies the active terminal text selection to the macOS clipboard when non-empty.
-    fn copy_active_terminal_selection_to_clipboard(&self, cx: &mut Context<Self>) {
-        let active_id = self.runtime.controller().active_session_id();
-        let selection = self.terminal_selection.selection_for(active_id);
-        if let Some(text) = resolve_selected_copy_text(self.cached_snapshot.as_deref(), selection) {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+    fn copy_active_terminal_selection_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        match self.selected_terminal_text() {
+            Ok(Some(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Ok(None) => {}
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
         }
     }
 
@@ -15785,7 +15843,6 @@ impl CockpitShell {
                 self.last_error = None;
                 self.snapshot_dirty = true;
                 let dismissed_context_menu = self.terminal_selection.dismiss_context_menu();
-                self.terminal_selection.clear();
                 self.reschedule_deadline_timer_if_sooner(cx);
                 self.notify_panels(scroll_dirty_mask(dismissed_context_menu), cx);
             }
@@ -16180,7 +16237,9 @@ impl CockpitShell {
         const SMART_CONTEXT_MENU_DIVIDER_COUNT: usize = 1;
 
         let colors = self.theme_colors;
-        let has_selection = self.selected_terminal_text().is_some();
+        let has_selection = self
+            .terminal_selection
+            .has_selection_for(self.runtime.controller().active_session_id());
 
         let mut copy_rows: Vec<AnyElement> = Vec::new();
         if has_selection {

@@ -380,6 +380,8 @@ pub struct TerminalSnapshot {
     pub graphemes: Vec<String>,
     pub cursor: TerminalCursor,
     pub palette: TerminalPalette,
+    /// Absolute scrollback position of this viewport; all zero for backends without scrollback.
+    pub scrollback: TerminalScrollback,
 }
 
 impl TerminalSnapshot {
@@ -396,6 +398,7 @@ impl TerminalSnapshot {
             graphemes: Vec::new(),
             cursor: TerminalCursor::hidden(),
             palette: TerminalPalette::default(),
+            scrollback: TerminalScrollback::default(),
         }
     }
 
@@ -567,6 +570,27 @@ impl TerminalSnapshot {
         }
         lines
     }
+}
+
+/// Absolute scrollback row numbers for a viewport, modelled on Ghostty's tracked selection pins.
+///
+/// Rows count from the first row the terminal ever kept, so a row keeps its number through
+/// viewport scrolling and new output; rows below `first_row` were evicted from scrollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerminalScrollback {
+    /// Absolute row of the oldest row still held in scrollback.
+    pub first_row: u64,
+    /// Absolute row drawn at viewport row 0.
+    pub viewport_top: u64,
+}
+
+/// Cell named by its absolute scrollback row (see `TerminalScrollback`) and column.
+///
+/// Field order gives the derived `Ord` reading order: row first, then column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TerminalScrollbackPoint {
+    pub row: u64,
+    pub col: u16,
 }
 
 /// Viewport scroll command applied to a terminal engine.
@@ -776,6 +800,18 @@ pub trait TerminalBackend {
 
     /// Applies live VT-level terminal configuration (palette, default colors, cursor style/blink, scrollback, clipboard policy).
     fn apply_terminal_config(&mut self, _config: &TerminalVtConfig) {}
+
+    /// Formats plain text from `start` to `end` (inclusive, absolute scrollback rows), joining soft wraps and trimming line ends.
+    ///
+    /// Returns `Ok(None)` when the backend keeps no scrollback or either end was evicted.
+    fn scrollback_text(
+        &mut self,
+        start: TerminalScrollbackPoint,
+        end: TerminalScrollbackPoint,
+    ) -> Result<Option<String>, CoreError> {
+        let _ = (start, end);
+        Ok(None)
+    }
 }
 
 /// Minimal pure-Rust in-memory `TerminalBackend` sim shipped behind `test` / `feature = "sim"` (PROG-039, PROG-045).
@@ -1389,6 +1425,7 @@ impl TerminalBackend for SimTerminalBackend {
                 at_wide_tail: false,
             },
             palette,
+            scrollback: TerminalScrollback::default(),
         })
     }
 

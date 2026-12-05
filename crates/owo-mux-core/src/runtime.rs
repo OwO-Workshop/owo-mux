@@ -34,7 +34,8 @@ use crate::telemetry::{
 };
 use crate::terminal::{
     MAX_OSC52_CLIPBOARD_BYTES, ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent,
-    TerminalBackend, TerminalEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
+    TerminalBackend, TerminalEvent, TerminalScroll, TerminalScrollbackPoint, TerminalSize,
+    TerminalSnapshot,
 };
 use crate::terminal_settings::{TerminalClipboardWritePolicy, TerminalVtConfig};
 use crate::tickets::decode_working_directory_path;
@@ -1721,6 +1722,18 @@ where
         };
         match self.terminals.get(&active_id) {
             Some(terminal) => terminal.hyperlink_at(col, row),
+            None => Ok(None),
+        }
+    }
+
+    /// Formats plain text between absolute scrollback points in the active Session, or `None` when unsupported or evicted.
+    pub fn active_scrollback_text(
+        &mut self,
+        start: TerminalScrollbackPoint,
+        end: TerminalScrollbackPoint,
+    ) -> Result<Option<String>, CoreError> {
+        match self.active_terminal_mut() {
+            Some(terminal) => terminal.scrollback_text(start, end),
             None => Ok(None),
         }
     }

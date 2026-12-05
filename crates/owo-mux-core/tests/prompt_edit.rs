@@ -826,6 +826,7 @@ fn cmd_line_editing_shortcuts_emit_emacs_bytes_on_primary_and_ignore_alternate_s
         graphemes: Vec::new(),
         cursor: TerminalCursor::new(5, 0, true),
         palette: TerminalPalette::default(),
+        scrollback: Default::default(),
     };
     if let Some(cell) = osc_snap.cells.get_mut(0) {
         *cell = TerminalCell {
