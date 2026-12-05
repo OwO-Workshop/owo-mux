@@ -868,7 +868,7 @@ pub fn parse_palette_query(raw: &str) -> ParsedPaletteQuery<'_> {
 pub enum PaletteActionKind {
     /// Spawns a new local terminal Session (`Cmd+N`).
     NewSession,
-    /// Opens OwO Mux Settings (`owo-ui://mux/`) inside Center Stage (`Cmd+,`).
+    /// Opens OwO Mux Settings (`Cmd+,`), routed by the app's `ui_surface_route`.
     OpenSettings,
     /// Opens an allowlisted `owo-ui://<surface>/` product surface inside Center Stage.
     OpenUiSurface(OwOUiSurface),

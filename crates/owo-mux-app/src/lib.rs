@@ -204,7 +204,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                     cockpit_entity.take().map(|entity| entity.downgrade());
                 cx.on_action(move |_: &OpenSettings, cx| {
                     let _ = window_handle.update(cx, |shell, window, cx| {
-                        shell.open_settings_in_center_stage(Some(window), cx);
+                        shell.open_mux_settings(Some(window), cx);
                     });
                 });
                 let slot_for_close = Rc::clone(&settings_slot);

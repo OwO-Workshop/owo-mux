@@ -10132,7 +10132,7 @@ impl CockpitShell {
                 self.focus_session_by_id(session_id, window, cx);
             }
             ToastClickOutcome::OpenSettings => {
-                self.open_settings_in_center_stage(Some(window), cx);
+                self.open_mux_settings(Some(window), cx);
             }
             ToastClickOutcome::ApproveLidSleepOverride => self.approve_lid_sleep_override(cx),
             ToastClickOutcome::EnableStatusLine => self.enable_status_line(cx),
@@ -13321,22 +13321,46 @@ impl CockpitShell {
         .detach();
     }
 
-    /// Opens (or focuses) the OwO Mux Settings webview Session (`owo-ui://mux/`).
-    pub(crate) fn open_settings_in_center_stage(
+    /// Opens OwO Mux Settings for every settings entry point (menu, Cmd+,, toasts, palette), routed by `ui_surface_route`.
+    pub(crate) fn open_mux_settings(
         &mut self,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         self.refresh_local_addon_statuses(cx);
-        if let Err(err) = self.open_ui_webview_session(
-            OwOUiWebViewTarget {
-                surface: OwOUiSurface::Mux,
-                path: None,
-            },
-            window.as_deref_mut(),
-            cx,
-        ) {
-            self.last_error = Some(err.to_string());
+        match ui_surface_route(OwOUiSurface::Mux) {
+            UiSurfaceRoute::GpuiSettingsWindow => {
+                let slot = Rc::clone(&self.settings_slot);
+                let settings_window_id = Rc::clone(&self.settings_window_id);
+                // Spawned so the window never opens while this shell is mutably borrowed.
+                cx.spawn(async move |this, cx| {
+                    if let Err(err) = cx.update(|cx| {
+                        if let Some(cockpit) = this.upgrade() {
+                            settings_window::open_or_focus_settings_window(
+                                &cockpit,
+                                &slot,
+                                &settings_window_id,
+                                cx,
+                            );
+                        }
+                    }) {
+                        eprintln!("owo-mux failed to open the Settings window: {err}");
+                    }
+                })
+                .detach();
+            }
+            UiSurfaceRoute::WebviewSession(surface) => {
+                if let Err(err) = self.open_ui_webview_session(
+                    OwOUiWebViewTarget {
+                        surface,
+                        path: None,
+                    },
+                    window.as_deref_mut(),
+                    cx,
+                ) {
+                    self.last_error = Some(err.to_string());
+                }
+            }
         }
         if let Some(window) = window {
             self.focus_handle.focus(window);
@@ -17867,7 +17891,7 @@ impl CockpitShell {
             QuickActionSpec {
                 id: "action:open-settings",
                 title: "Open Settings",
-                subtitle: "Open OwO Mux Settings inside Center Stage".into(),
+                subtitle: "Open the OwO Mux Settings window".into(),
                 keywords: "settings preferences config mux options owo ui",
                 shortcut: Some("⌘,"),
                 kind: PaletteActionKind::OpenSettings,
@@ -18413,7 +18437,7 @@ impl CockpitShell {
             PaletteItemKind::Action(action) => match action {
                 PaletteActionKind::NewSession => self.spawn_new_session(window, cx),
                 PaletteActionKind::OpenSettings => {
-                    self.open_settings_in_center_stage(Some(window), cx);
+                    self.open_mux_settings(Some(window), cx);
                 }
                 PaletteActionKind::OpenUiSurface(surface) => {
                     if let Err(err) = self.open_ui_webview_session(
@@ -22975,6 +22999,23 @@ fn build_addon_lifecycle_process(
     command
 }
 
+/// Where an `owo ui` surface opens: the native GPUI Settings window or a webview Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UiSurfaceRoute {
+    GpuiSettingsWindow,
+    WebviewSession(OwOUiSurface),
+}
+
+/// Picks the UI that opens `surface` from a settings entry point.
+///
+/// shortcut: `owo ui mux` only shows socket status, so Mux settings stay in the GPUI window; route `Mux` to `WebviewSession` once owo-control#18 lands (#365).
+pub(crate) fn ui_surface_route(surface: OwOUiSurface) -> UiSurfaceRoute {
+    match surface {
+        OwOUiSurface::Mux => UiSurfaceRoute::GpuiSettingsWindow,
+        other => UiSurfaceRoute::WebviewSession(other),
+    }
+}
+
 /// Searches `PATH` and standard macOS Homebrew binary prefixes for an executable named `program` (zero shell interpolation).
 fn resolve_executable_path(program: &str, fallback_dirs: &[&str]) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -23097,6 +23138,23 @@ mod tests {
     use super::*;
 
     type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
+
+    #[test]
+    fn mux_settings_route_opens_gpui_window_for_mux_and_webview_for_other_surfaces() {
+        assert_eq!(
+            ui_surface_route(OwOUiSurface::Mux),
+            UiSurfaceRoute::GpuiSettingsWindow
+        );
+        for surface in OwOUiSurface::ALL
+            .into_iter()
+            .filter(|surface| *surface != OwOUiSurface::Mux)
+        {
+            assert_eq!(
+                ui_surface_route(surface),
+                UiSurfaceRoute::WebviewSession(surface)
+            );
+        }
+    }
 
     /// Builds an in-memory `CockpitRuntime` backed by simulated Session and Terminal ports.
     fn build_sim_runtime() -> Result<SimRuntime, CoreError> {
