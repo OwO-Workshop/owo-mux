@@ -280,6 +280,11 @@ pub fn encode_primary_screen_cmd_shortcut(
     }
 }
 
+/// Returns `true` when pasting `text` would run as typed lines (CR/LF outside bracketed paste) and should be confirmed first, matching Ghostty's `clipboard-paste-protection`.
+pub fn is_unsafe_paste(text: &str, bracketed_paste: bool) -> bool {
+    !bracketed_paste && text.contains(['\n', '\r'])
+}
+
 /// Encodes clipboard text for terminal pasting, normalizing line endings and wrapping in bracketed paste when active.
 pub fn encode_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
     let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
