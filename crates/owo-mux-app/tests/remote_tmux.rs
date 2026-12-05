@@ -1621,10 +1621,20 @@ fn real_local_tmux_survives_detach_reattach_kills_on_close_tracks_liveness_and_a
         Vec::new(),
         Some("/tmp".into()),
     )?;
-    let pane1_id = runtime1
-        .session_backend()
-        .session_tmux_pane_id(session1)
-        .ok_or_else(|| CoreError::backend("test", "expected pane id for spawned local tab"))?;
+    // Spawn returns before tmux answers `new-window`, so the pane id lands a round trip later.
+    let pane_deadline = Instant::now() + Duration::from_secs(5);
+    let pane1_id = loop {
+        if let Some(pane_id) = runtime1.session_backend().session_tmux_pane_id(session1) {
+            break pane_id;
+        }
+        if Instant::now() >= pane_deadline {
+            return Err(CoreError::backend(
+                "test",
+                "expected pane id for spawned local tab",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
 
     let server_opts = Command::new(&tmux_bin)
         .args(["-L", &socket_name, "show-options", "-s"])
