@@ -1823,7 +1823,8 @@ if [[ "${1:-}" == "--run-single" ]]; then
     exit 0
 fi
 
-TEST_ROOT="$(mktemp -d "${TMP_BASE}/owo-mux-ship-tests.XXXXXX")"
+# pwd -P: macOS TMPDIR is /var/..., a symlink to /private/var, and the scripts under test canonicalize.
+TEST_ROOT="$(cd "$(mktemp -d "${TMP_BASE}/owo-mux-ship-tests.XXXXXX")" && pwd -P)"
 cleanup() {
     rm -rf "${TEST_ROOT}"
 }
