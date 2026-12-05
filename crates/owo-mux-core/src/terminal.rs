@@ -1052,8 +1052,6 @@ impl SimTerminalBackend {
         while let Some(&code) = codes.get(idx) {
             match code {
                 Some(0) => self.current_style = TerminalCellStyle::default(),
-                Some(2) => self.current_style.faint = true,
-                Some(22) => self.current_style.faint = false,
                 Some(7) => self.current_style.inverse = true,
                 Some(27) => self.current_style.inverse = false,
                 Some(color @ 40..=47) => {

@@ -605,6 +605,8 @@ pub fn resolve_cell_colors_with_min_contrast(
 }
 
 /// Blends a faint (SGR 2) cell's foreground 50% toward its own opaque cell background, matching Ghostty's default `faint-opacity = 0.5`.
+///
+/// Runs after `minimum_contrast` on purpose, as Ghostty does, so faint text may sit below the configured ratio.
 fn faint_fg(style: TerminalCellStyle, fg: TerminalRgb, bg: TerminalRgb) -> TerminalRgb {
     if !style.faint {
         return fg;
@@ -3350,11 +3352,7 @@ mod tests {
 
     #[test]
     fn faint_cells_dim_fg_toward_cell_bg_but_keep_selection_fg() {
-        let rgb_of = |v: u32| TerminalRgb {
-            r: (v >> 16) as u8,
-            g: (v >> 8) as u8,
-            b: v as u8,
-        };
+        let rgb_of = TerminalRgb::from_u32;
         let palette = TerminalPalette {
             default_fg: rgb_of(0xF0F0F0),
             default_bg: rgb_of(0x101010),
