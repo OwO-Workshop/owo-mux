@@ -3089,18 +3089,23 @@ fn write_dir_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), AssetE
         write_bytes_file_atomic(&path, bytes)
             .map_err(|(context, err)| AssetError::io(context, &err))?;
     }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if files.iter().any(|(kept, _)| kept == name_str) {
-                continue;
-            }
-            let path = entry.path();
-            if reject_if_symlink(&path).is_ok() {
-                let _ = fs::remove_file(&path);
+    let entries =
+        fs::read_dir(dir).map_err(|err| AssetError::io(format!("read {}", dir.display()), &err))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if files.iter().any(|(kept, _)| kept == name_str) {
+            continue;
+        }
+        let path = entry.path();
+        if reject_if_symlink(&path).is_ok() {
+            match fs::remove_file(&path) {
+                Err(err) if err.kind() != ErrorKind::NotFound => {
+                    return Err(AssetError::io(format!("remove {}", path.display()), &err));
+                }
+                _ => {}
             }
         }
     }
@@ -3159,15 +3164,6 @@ impl AssetRegistry {
         registry.load_buddies_dir(&root_dir.join(BUDDIES_SUBDIR))?;
         registry.packs = Self::scan_packs(root_dir)?;
         Ok(registry)
-    }
-
-    /// Reloads local Buddy sprite packs from `<root_dir>/packs/` in place without disturbing palettes, ambients, or standalone buddies.
-    pub fn reload_packs(&mut self) -> Result<(), AssetError> {
-        let Some(root_dir) = &self.root_dir else {
-            return Ok(());
-        };
-        self.packs = Self::scan_packs(root_dir)?;
-        Ok(())
     }
 
     /// Reads every valid local Buddy sprite pack under `<root_dir>/packs/` without a registry, so a background thread can do the scan.

@@ -516,13 +516,18 @@ mod tests {
         let started_tx = Mutex::new(started_tx);
         let release_rx = Mutex::new(release_rx);
         let mut worker = PersistenceWorker::with_writer(Box::new(move |_path, _payload| {
-            if let Ok(tx) = started_tx.lock() {
-                let _ = tx.send(());
-            }
-            if let Ok(rx) = release_rx.lock() {
-                let _ = rx.recv_timeout(Duration::from_secs(10));
-            }
-            Ok(())
+            let gate_err =
+                |context: &str, err: String| (context.to_string(), std::io::Error::other(err));
+            started_tx
+                .lock()
+                .map_err(|err| gate_err("lock started", err.to_string()))?
+                .send(())
+                .map_err(|err| gate_err("signal started", err.to_string()))?;
+            release_rx
+                .lock()
+                .map_err(|err| gate_err("lock release", err.to_string()))?
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|err| gate_err("wait for release", err.to_string()))
         }));
         worker.enqueue(dir.path().join("sessions.json"), "busy".into());
         started_rx

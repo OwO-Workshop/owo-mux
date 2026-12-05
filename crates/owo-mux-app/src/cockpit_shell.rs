@@ -984,6 +984,8 @@ pub struct CockpitShell {
     custom_buddy_characters: BTreeMap<String, Arc<CustomBuddyCharacter>>,
     /// Pre-decoded visible local Buddy sprite packs loaded from `assets/packs/`.
     local_buddy_packs: Vec<Arc<LocalBuddyPack>>,
+    /// Counts started pack reloads so only the latest one's result is applied.
+    pack_reload_generation: u64,
     /// Lazily initialized `0o700` temp cache retaining remote SSH-pulled HTML files until app quit (`Drop`/`cleanup`).
     remote_artifact_cache: Option<Arc<RemoteArtifactCache>>,
     /// Session-scoped index of already-pulled remote artifacts keyed by normalized `RemoteArtifactRequest` for instant hover previews (`#236`).
@@ -1848,6 +1850,7 @@ impl CockpitShell {
             custom_palette_id,
             custom_buddy_characters,
             local_buddy_packs,
+            pack_reload_generation: 0,
             remote_artifact_cache: None,
             cached_remote_artifacts: HashMap::new(),
             remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
@@ -2318,6 +2321,7 @@ impl CockpitShell {
             custom_palette_id: None,
             custom_buddy_characters: BTreeMap::new(),
             local_buddy_packs: Vec::new(),
+            pack_reload_generation: 0,
             remote_artifact_cache: None,
             cached_remote_artifacts: HashMap::new(),
             remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
@@ -7330,6 +7334,8 @@ impl CockpitShell {
             return;
         };
         let unlocked = self.app_settings.easter_egg_packs_unlocked;
+        self.pack_reload_generation += 1;
+        let generation = self.pack_reload_generation;
         cx.spawn(async move |this, cx| {
             let scanned = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
                 AssetRegistry::scan_packs(&root_dir).map(|packs| {
@@ -7339,6 +7345,9 @@ impl CockpitShell {
             })
             .await;
             let _ = this.update(cx, |shell, cx| {
+                if generation != shell.pack_reload_generation {
+                    return;
+                }
                 match scanned {
                     Ok((packs, decoded)) => {
                         shell.assets.replace_packs(packs);
@@ -21047,7 +21056,7 @@ fn decode_custom_buddy_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> 
     Ok((buf.width, buf.height, buf.rgba))
 }
 
-/// Decodes all visible local Buddy sprite packs from `assets` under `easter_egg_unlocked`, logging corrupt packs without failing startup (`RULE-025`).
+/// Decodes all visible local Buddy sprite packs in `packs` under `easter_egg_unlocked`, logging corrupt packs without failing startup (`RULE-025`).
 fn decode_visible_local_buddy_packs(
     packs: &BTreeMap<String, LocalBuddyPackAsset>,
     easter_egg_unlocked: bool,
