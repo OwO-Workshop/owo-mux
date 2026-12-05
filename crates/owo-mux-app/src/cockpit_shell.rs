@@ -938,7 +938,7 @@ pub struct CockpitShell {
     scroll_remainder_is_precise: bool,
     /// Row past the viewport edge revealed by the painted offset, keyed by edge (`true`: above) and viewport position.
     /// A row below can sit in the active area, so a snapshot refetch drops it; rows above are settled scrollback.
-    smooth_scroll_edge: Option<((bool, TerminalScrollback), Option<Arc<TerminalSnapshot>>)>,
+    smooth_scroll_edge: Option<CachedEdgeRow>,
     /// Viewport top and live-bottom state the remainder was last painted against; `None` after a wheel event.
     smooth_scroll_anchor: Option<(u64, bool)>,
     /// Monotonic counter appended to default labels of newly spawned Sessions (`#2`, `#3`, ...).
@@ -22150,6 +22150,9 @@ fn arm_drag_autoscroll_frame(window: &mut Window, entity: gpui::WeakEntity<Cockp
 
 /// Panels to repaint after a scroll or selection-drag tick: only the terminal, plus shell chrome when a
 /// shell-drawn context menu was dismissed.
+/// Edge row read for `(above, viewport position)`; `None` inside when no row exists past that edge.
+type CachedEdgeRow = ((bool, TerminalScrollback), Option<Arc<TerminalSnapshot>>);
+
 /// Prepaint's smooth-scroll result: the pixel offset, the edge row it reveals, and the selection projected onto it.
 struct PreparedSmoothScroll {
     /// Remainder painted as the grid's pixel offset (see `SmoothScrollFrame::offset_px`).
