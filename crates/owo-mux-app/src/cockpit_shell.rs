@@ -139,7 +139,8 @@ use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_q
 use crate::macos_window;
 use crate::agent_shim::{apply_harness_status_line, status_line_launcher};
 use owo_mux_core::{
-    enable_status_line_in_settings_file, format_uuid_v4, resolve_harness_status_line_script,
+    enable_status_line_in_settings_file, format_uuid_v4, has_markdown_structure,
+    resolve_harness_status_line_script, selection_to_markdown,
 };
 #[cfg(any(test, feature = "sim-harness"))]
 use owo_mux_core::{SpeakSnippet, SpeakStatus, SpeakTranscriptSummary};
@@ -193,7 +194,7 @@ use crate::system_metrics::{
     collect_provider_usage_and_agent_context_for_host,
     collect_status_bar_metrics_for_host_and_agent, current_epoch_secs,
     invalidate_all_agy_usage_caches, local_today_ymd, local_usage_cache_file_present,
-    read_local_agent_context_and_codex_quota,
+    read_local_agent_context_and_codex_quota, read_local_claude_transcript_tail,
 };
 use crate::terminal_bridge::TerminalBridgeController;
 use crate::terminal_canvas::{
@@ -14318,6 +14319,45 @@ impl CockpitShell {
         }
     }
 
+    /// Copies the active selection as markdown (#375): its source blocks from a bound local Claude pane's
+    /// transcript, else the converted render. The transcript read runs `ps` and file I/O on a Utility queue.
+    fn copy_selected_terminal_text_as_markdown(&mut self, cx: &mut Context<Self>) {
+        let selected = match self.selected_terminal_text() {
+            Ok(Some(text)) => text,
+            Ok(None) => return,
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let probe = self.active_local_claude_probe_target();
+        cx.spawn(async move |this, cx| {
+            let markdown = spawn_future_on_qos_queue(ThreadQosClass::Utility, async move {
+                let transcript = probe.as_ref().and_then(read_local_claude_transcript_tail);
+                selection_to_markdown(&selected, transcript.as_deref())
+            })
+            .await;
+            // The shell is gone when the window closed mid-copy; there is nothing left to copy into.
+            let _ = this.update(cx, |shell, cx| shell.copy_text_to_clipboard(markdown, cx));
+        })
+        .detach();
+    }
+
+    /// Probe target of the active Session when it is a local Claude Code pane, whose `--session-id` binds a
+    /// transcript Copy as Markdown can read.
+    fn active_local_claude_probe_target(&self) -> Option<AgentProbeTarget> {
+        let active_id = self.runtime.controller().active_session_id()?;
+        let session = self.runtime.controller().session(active_id)?;
+        if session.detected_agent != DetectedAgentKind::ClaudeCode
+            || &session.host_id != self.runtime.local_host_id()
+        {
+            return None;
+        }
+        self.agent_probe_target_for_session(active_id)
+            .map(|(_, target)| target)
+    }
+
     /// Shared executor for editable terminal selection deletion (`Backspace`/`Delete`) and cut (`Cmd+X`) (`RULE-027`).
     ///
     /// Returns `true` when the keystroke was handled (either deleted/cut or surfaced an error) and `false` when
@@ -14692,6 +14732,12 @@ impl CockpitShell {
                 };
                 (None, None, None, output_block)
             };
+            let markdown_copy = self.terminal_selection.has_selection_for(Some(active_id))
+                && (self.active_local_claude_probe_target().is_some()
+                    || matches!(
+                        self.selected_terminal_text(),
+                        Ok(Some(text)) if has_markdown_structure(&text)
+                    ));
             self.terminal_selection.open_context_menu(
                 active_id,
                 TerminalContextMenuState {
@@ -14700,6 +14746,7 @@ impl CockpitShell {
                     word,
                     line,
                     output_block,
+                    markdown_copy,
                 },
             );
         }
@@ -15788,6 +15835,23 @@ impl CockpitShell {
             return true;
         }
 
+        if is_copy_as_markdown_shortcut(
+            key,
+            KeyModifiers {
+                control,
+                alt,
+                shift,
+                platform: true,
+            },
+        ) {
+            let closed_menu = self.terminal_selection.dismiss_context_menu();
+            self.copy_selected_terminal_text_as_markdown(cx);
+            if closed_menu {
+                cx.notify();
+            }
+            return true;
+        }
+
         if is_copy_visible_screen_shortcut(
             key,
             KeyModifiers {
@@ -16436,6 +16500,15 @@ impl CockpitShell {
                 |shell, _, cx| shell.copy_selected_terminal_text(cx),
                 cx,
             ));
+            if menu.markdown_copy {
+                copy_rows.push(self.render_terminal_context_menu_action(
+                    "terminal-context-copy-markdown",
+                    "Copy as Markdown",
+                    Some("⌥⇧⌘C"),
+                    |shell, _, cx| shell.copy_selected_terminal_text_as_markdown(cx),
+                    cx,
+                ));
+            }
         }
         match &menu.target {
             Some(SmartCopyTarget::Url(url)) => {
@@ -21996,6 +22069,16 @@ fn is_toggle_sidebar_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift && key == "\\"
 }
 
+/// Returns `true` when `(key, modifiers)` matches `Cmd+Option+Shift+C` (Copy as Markdown, #375). Option can turn
+/// the key into `ç`/`Ç` on some layouts, so those count too.
+fn is_copy_as_markdown_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.platform
+        && modifiers.shift
+        && modifiers.alt
+        && !modifiers.control
+        && (key.eq_ignore_ascii_case("c") || key == "ç" || key == "Ç")
+}
+
 /// Returns `true` when `(key, modifiers)` matches the `Cmd+Shift+C` smart visible-screen copy shortcut.
 fn is_copy_visible_screen_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     modifiers.platform
@@ -24195,6 +24278,33 @@ mod tests {
             key_modifiers(false, true, false, true)
         ));
         assert!(!is_copy_visible_screen_shortcut("v", cmd_shift));
+    }
+
+    #[test]
+    fn copy_as_markdown_shortcut_matches_only_cmd_option_shift_c() {
+        let cmd_opt_shift = key_modifiers(true, false, true, true);
+        assert!(is_copy_as_markdown_shortcut("c", cmd_opt_shift));
+        assert!(is_copy_as_markdown_shortcut("C", cmd_opt_shift));
+        assert!(is_copy_as_markdown_shortcut("Ç", cmd_opt_shift));
+        assert!(!is_copy_visible_screen_shortcut("c", cmd_opt_shift));
+
+        assert!(!is_copy_as_markdown_shortcut(
+            "c",
+            key_modifiers(true, false, false, true)
+        ));
+        assert!(!is_copy_as_markdown_shortcut(
+            "c",
+            key_modifiers(true, false, true, false)
+        ));
+        assert!(!is_copy_as_markdown_shortcut(
+            "c",
+            key_modifiers(true, true, true, true)
+        ));
+        assert!(!is_copy_as_markdown_shortcut(
+            "c",
+            key_modifiers(false, false, true, true)
+        ));
+        assert!(!is_copy_as_markdown_shortcut("v", cmd_opt_shift));
     }
 
     #[test]

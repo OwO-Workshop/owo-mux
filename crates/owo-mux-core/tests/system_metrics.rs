@@ -2422,7 +2422,7 @@ fn claude_panes_in_one_cwd_read_their_own_session_transcript() -> TestResult {
     use owo_mux_core::{
         DetectedAgentKind, StatusBarInput, StatusBarSettings,
         extract_claude_session_id_from_ps_tree, load_claude_session_context_from_home,
-        merge_session_telemetry_with_structured, project_status_bar_for_agent,
+        load_claude_transcript_tail_from_home, merge_session_telemetry_with_structured, project_status_bar_for_agent,
     };
 
     let pane_a = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
@@ -2490,6 +2490,15 @@ fn claude_panes_in_one_cwd_read_their_own_session_transcript() -> TestResult {
             Some("cccccccc-3333-4333-8333-cccccccccccc")
         )
         .is_none()
+    );
+    // Copy as Markdown (#375) reads only the bound pane's own transcript.
+    assert_eq!(
+        load_claude_transcript_tail_from_home(&root, &cwd, pane_a, 1 << 20),
+        Some(turn(10_000))
+    );
+    assert_eq!(
+        load_claude_transcript_tail_from_home(&root, &cwd, "../../etc/passwd", 1 << 20),
+        None
     );
     // Adopted or external sessions with no bound id keep the newest-transcript fallback.
     let unbound =

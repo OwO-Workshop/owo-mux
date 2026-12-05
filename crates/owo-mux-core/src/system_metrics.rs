@@ -4240,14 +4240,9 @@ fn encode_claude_project_dir_candidates(path: &str) -> [String; 2] {
     [all_non_alnum, slashes_only]
 }
 
-/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of the Claude Code JSONL transcript under
-/// `home_dir/.claude/projects/<encoded-cwd>/`, matching both literal and canonicalized `cwd`. A pane bound by
-/// `--session-id` reads only `<session_id>.jsonl`; unbound (adopted or external) panes read the newest transcript.
-pub fn load_claude_session_context_from_home(
-    home_dir: &Path,
-    cwd: &str,
-    session_id: Option<&str>,
-) -> Option<AgentContextSnapshot> {
+/// Existing Claude Code project directories under `home_dir/.claude/projects/` for `cwd`, matching both literal
+/// and canonicalized `cwd`; `None` when `cwd` is empty or the projects root is missing.
+fn claude_project_dirs(home_dir: &Path, cwd: &str) -> Option<Vec<PathBuf>> {
     let normalized_cwd = normalize_workspace_path_key(cwd);
     if normalized_cwd.is_empty() {
         return None;
@@ -4275,6 +4270,34 @@ pub fn load_claude_session_context_from_home(
             }
         }
     }
+    Some(project_dirs)
+}
+
+/// Reads the trailing `max_bytes` of the Claude Code transcript `<session_id>.jsonl` a pane is bound to by
+/// `--session-id` (#341), for Copy as Markdown's source lookup. `None` for an invalid id or a missing transcript.
+pub fn load_claude_transcript_tail_from_home(
+    home_dir: &Path,
+    cwd: &str,
+    session_id: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    if !is_valid_agy_conversation_uuid(session_id) {
+        return None;
+    }
+    claude_project_dirs(home_dir, cwd)?
+        .iter()
+        .find_map(|dir| read_file_tail_bounded(&dir.join(format!("{session_id}.jsonl")), max_bytes))
+}
+
+/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of the Claude Code JSONL transcript under
+/// `home_dir/.claude/projects/<encoded-cwd>/`, matching both literal and canonicalized `cwd`. A pane bound by
+/// `--session-id` reads only `<session_id>.jsonl`; unbound (adopted or external) panes read the newest transcript.
+pub fn load_claude_session_context_from_home(
+    home_dir: &Path,
+    cwd: &str,
+    session_id: Option<&str>,
+) -> Option<AgentContextSnapshot> {
+    let project_dirs = claude_project_dirs(home_dir, cwd)?;
 
     // shortcut: `/clear` or an in-app `/resume` moves Claude to a new transcript while argv keeps the launch id, so
     // the pane shows the old one until relaunch; upgrade by reading `session_id` from the #340 statusline payload.
