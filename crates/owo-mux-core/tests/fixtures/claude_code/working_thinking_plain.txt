@@ -1,0 +1,14 @@
+
+  Waiting 5 seconds then counting lines in notes file · 3s
+  ⎿  $ sleep 5; wc -l notes.txt (4s)
+     (ctrl+b ctrl+b (twice) to run in background)
+
+
+
+✳ Precipitating… (6s · ↓ 98 tokens)
+  ⎿  Tip: Press ← on an empty prompt to see all your sessions
+
+────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt
