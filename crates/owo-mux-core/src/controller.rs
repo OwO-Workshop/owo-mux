@@ -8,6 +8,7 @@ use crate::domain::{
     Ticket, TicketId, TicketState, sanitize_folder_name, validate_external_app_subtitle,
 };
 use crate::error::CoreError;
+use crate::owo_ui::OwOUiWebViewTarget;
 use crate::settings::debug_overlay_next_deadline_ms;
 
 /// Starting value for monotonically assigned Session and Buddy identifiers.
@@ -605,6 +606,7 @@ impl CockpitController {
             folder_id: None,
             external_app: None,
             adopted_prior_title: None,
+            webview: None,
             user_named: false,
         });
         self.buddies.push(Buddy {
@@ -616,6 +618,29 @@ impl CockpitController {
         self.active_session_id = Some(session_id);
 
         Ok(session_id)
+    }
+
+    /// Focuses the webview Session already showing `target`, or creates and focuses a new one on
+    /// `host_id`; returns the Session and whether it was created. No PTY is spawned.
+    pub fn open_webview_session(
+        &mut self,
+        host_id: &HostId,
+        target: OwOUiWebViewTarget,
+    ) -> Result<(SessionId, bool), CoreError> {
+        if let Some(existing) = self
+            .sessions
+            .iter()
+            .find(|session| session.webview.as_ref() == Some(&target))
+            .map(|session| session.id)
+        {
+            self.focus_session(existing)?;
+            return Ok((existing, false));
+        }
+        let session_id = self.create_session(host_id, target.title(), None)?;
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+            session.webview = Some(target);
+        }
+        Ok((session_id, true))
     }
 
     /// Registers or idempotently updates a generic external desktop app Session on `host_id`.
@@ -710,6 +735,7 @@ impl CockpitController {
             folder_id: resolved_folder_id,
             external_app: Some(validated_target),
             adopted_prior_title: None,
+            webview: None,
             user_named: false,
         });
         self.buddies.push(Buddy {

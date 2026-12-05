@@ -5543,7 +5543,9 @@ fn ctl_ui_open_and_close_parse_strict_surface_allowlist() -> TestResult {
         assert_eq!(
             with_flag,
             CliCommand::Ctl {
-                command: ControlCommand::OpenUiSurface { surface },
+                command: ControlCommand::OpenUiSurface {
+                    target: owo_mux_core::OwOUiWebViewTarget::new(surface, None)?,
+                },
                 socket_path: None,
             }
         );
@@ -5558,10 +5560,42 @@ fn ctl_ui_open_and_close_parse_strict_surface_allowlist() -> TestResult {
         assert_eq!(
             with_positional,
             CliCommand::Ctl {
-                command: ControlCommand::OpenUiSurface { surface },
+                command: ControlCommand::OpenUiSurface {
+                    target: owo_mux_core::OwOUiWebViewTarget::new(surface, None)?,
+                },
                 socket_path: None,
             }
         );
+    }
+
+    let cli = |args: &[&str]| {
+        parse_cli_args(
+            ["owo-mux", "ctl", "ui", "open"]
+                .iter()
+                .chain(args)
+                .map(|arg| (*arg).to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let print_jobs = CliCommand::Ctl {
+        command: ControlCommand::OpenUiSurface {
+            target: owo_mux_core::OwOUiWebViewTarget::new(
+                owo_mux_core::OwOUiSurface::Print,
+                Some("jobs"),
+            )?,
+        },
+        socket_path: None,
+    };
+    assert_eq!(cli(&["--surface", "print", "--path", "jobs"])?, print_jobs);
+    assert_eq!(cli(&["--path", "jobs", "print"])?, print_jobs);
+    for bad in [
+        &["--surface", "print", "--path", "../etc"][..],
+        &["--surface", "print", "--path", "/jobs"],
+        &["--surface", "print", "--path", "https://evil.example"],
+        &["--surface", "print", "--path", "a", "--path", "b"],
+        &["--surface", "bogus", "--path", "jobs"],
+    ] {
+        assert!(cli(bad).is_err(), "accepted {bad:?}");
     }
 
     let closed = parse_cli_args([

@@ -8,6 +8,7 @@ use crate::artifact_discovery::{
     SessionArtifacts, parse_osc8_artifact_candidate, scan_snapshot_wrapped_artifacts,
 };
 use crate::controller::{CockpitController, ExternalAppReleaseOutcome};
+use crate::owo_ui::OwOUiWebViewTarget;
 use crate::domain::{
     ExternalAppTarget, Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionStatus,
     SessionTelemetry, Ticket, TicketId,
@@ -426,6 +427,19 @@ where
     ) -> Result<SessionId, CoreError> {
         let host_id = self.local_host_id.clone();
         self.spawn_session(&host_id, title, None, Vec::new(), working_directory)
+    }
+
+    /// Focuses or creates the local `owo ui` webview Session for `target` without spawning a PTY;
+    /// returns the Session and whether it was created.
+    pub fn open_webview_session(
+        &mut self,
+        target: OwOUiWebViewTarget,
+    ) -> Result<(SessionId, bool), CoreError> {
+        let host_id = self.local_host_id.clone();
+        let opened = self.controller.open_webview_session(&host_id, target)?;
+        self.cancel_pending_prompt_edits();
+        self.reconcile_all_focus_deferred();
+        Ok(opened)
     }
 
     /// Registers or idempotently updates a generic external desktop app Session on the local Host

@@ -26,7 +26,8 @@ use owo_mux_core::{
     MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, MAX_TERMINAL_LINE_HEIGHT_PERCENT,
     MAX_TERMINAL_PADDING_PX, MIN_CURSOR_OPACITY_PERCENT, MIN_MINIMUM_CONTRAST_TENTHS,
     MIN_MOUSE_SCROLL_MULTIPLIER, MIN_TERMINAL_LINE_HEIGHT_PERCENT, MIN_TERMINAL_PADDING_PX,
-    McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, OwOUiSurface, PopoverAction,
+    McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, OwOUiSurface, OwOUiWebViewTarget,
+    PopoverAction,
     RepoSlug, RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus, SettingsTab, SidebarMode,
     StatusBarSettingsUpdate, TerminalClipboardWritePolicy, TerminalCursorStyle,
     TerminalPalettePreset, TerminalSettingsUpdate, ThemeOverrides, ThemePreset, TicketId,
@@ -221,7 +222,7 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl settings terminal-themes
   owo-mux ctl toast send [--kind <info|attention|error|success>] --title <text> [--body <text>] [--session <id>] [--action <open_settings|configure>] [--action-label <text>]
   owo-mux ctl toast dismiss [<toast_id>]
-  owo-mux ctl ui open --surface <config|mux|speak|hardware|harness|install|approve>
+  owo-mux ctl ui open --surface <config|mux|speak|hardware|harness|install|approve|print> [--path <route>]
   owo-mux ctl ui close
   owo-mux ctl ui settings (open [--tab <appearance|terminal|workspace|alerts|hosts>] | close)
   owo-mux ctl ui kanban (open | close)
@@ -3916,12 +3917,13 @@ fn parse_ctl_debug_hud(
     })
 }
 
-/// Parses `owo-mux ctl ui open --surface <config|mux|speak|hardware|harness|install|approve>` (or positional `<surface>`).
+/// Parses `owo-mux ctl ui open --surface <surface> [--path <route>]` (or positional `<surface>`).
 fn parse_ctl_ui_open(
     mut cursor: std::vec::IntoIter<String>,
     mut socket_path: Option<PathBuf>,
 ) -> Result<CliCommand, CliError> {
     let mut raw_surface: Option<String> = None;
+    let mut raw_path: Option<String> = None;
 
     while let Some(arg) = cursor.next() {
         if arg == "-h" || arg == "--help" {
@@ -3933,6 +3935,11 @@ fn parse_ctl_ui_open(
         if let Some(value) = take_non_empty_option(&arg, "--surface", &mut cursor)? {
             reject_duplicate_option(&raw_surface, "--surface")?;
             raw_surface = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--path", &mut cursor)? {
+            reject_duplicate_option(&raw_path, "--path")?;
+            raw_path = Some(value);
             continue;
         }
         if arg.starts_with('-') {
@@ -3947,17 +3954,23 @@ fn parse_ctl_ui_open(
 
     let surface_str = raw_surface.ok_or_else(|| CliError::InvalidValue {
         flag: "--surface",
-        message: "missing required surface (`config|mux|speak|hardware|harness|install|approve`)"
+        message: "missing required surface (`config|mux|speak|hardware|harness|install|approve|print`)"
             .into(),
     })?;
     let surface = OwOUiSurface::parse(&surface_str).ok_or_else(|| CliError::InvalidValue {
         flag: "--surface",
         message: format!(
-            "unknown surface `{surface_str}` (expected config, mux, speak, hardware, harness, install, or approve)"
+            "unknown surface `{surface_str}` (expected config, mux, speak, hardware, harness, install, approve, or print)"
         ),
     })?;
+    let target = OwOUiWebViewTarget::new(surface, raw_path.as_deref()).map_err(|err| {
+        CliError::InvalidValue {
+            flag: "--path",
+            message: err.to_string(),
+        }
+    })?;
     Ok(CliCommand::Ctl {
-        command: ControlCommand::OpenUiSurface { surface },
+        command: ControlCommand::OpenUiSurface { target },
         socket_path,
     })
 }

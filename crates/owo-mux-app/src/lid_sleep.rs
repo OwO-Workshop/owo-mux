@@ -492,6 +492,7 @@ mod tests {
             folder_id: None,
             external_app: None,
             adopted_prior_title: None,
+            webview: None,
             user_named: false,
         };
         let sessions = [

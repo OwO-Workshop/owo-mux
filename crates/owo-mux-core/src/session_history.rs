@@ -77,6 +77,7 @@ impl SessionHistoryEntry {
             tmux_pane_id: self.tmux_pane_id.clone(),
             folder_id: None,
             agent_profile: None,
+            webview: None,
         }
     }
 }
@@ -329,7 +330,8 @@ where
 {
     let session = controller.session(session_id)?;
     let title = session.title.trim();
-    if title.is_empty() {
+    // Reopening from history spawns a PTY, which a webview Session never had.
+    if title.is_empty() || session.is_webview() {
         return None;
     }
     let buddy_icon = buddies.icon_override(session_id);

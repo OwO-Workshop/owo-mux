@@ -25,6 +25,7 @@ fn make_session(id: u64, title: &str, status: SessionStatus, unread_attention: b
         folder_id: None,
         external_app: None,
         adopted_prior_title: None,
+        webview: None,
         user_named: false,
     }
 }

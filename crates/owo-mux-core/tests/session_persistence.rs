@@ -97,6 +97,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 tmux_pane_id: None,
                 folder_id: None,
                 agent_profile: None,
+                webview: None,
             },
             PersistedSession {
                 host_id: HostId::new("devbox"),
@@ -112,6 +113,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 tmux_pane_id: Some("%3".into()),
                 folder_id: None,
                 agent_profile: None,
+                webview: None,
             },
         ],
         folders: Vec::new(),
@@ -151,6 +153,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             tmux_pane_id: None,
             folder_id: None,
             agent_profile: None,
+            webview: None,
         }],
         folders: Vec::new(),
         sidebar_mode: SidebarMode::Expanded,
@@ -174,6 +177,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             tmux_pane_id: None,
             folder_id: None,
             agent_profile: None,
+            webview: None,
         }],
         folders: Vec::new(),
         sidebar_mode: SidebarMode::Condensed,
@@ -299,6 +303,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             tmux_pane_id: Some("%7".into()),
             folder_id: None,
             agent_profile: None,
+            webview: None,
         },
         PersistedSession {
             host_id: HostId::new("devbox"),
@@ -314,6 +319,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             tmux_pane_id: Some("%3".into()),
             folder_id: None,
             agent_profile: None,
+            webview: None,
         },
     ];
 
@@ -420,6 +426,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
         tmux_pane_id: None,
         folder_id: None,
         agent_profile: None,
+        webview: None,
     };
     apply_restored_session_metadata(&mut runtime, &mut buddies, s1, &standalone)?;
     assert_eq!(buddies.species_override(s1), Some(BuddySpecies::Spark));
@@ -441,6 +448,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
         tmux_pane_id: None,
         folder_id: None,
         agent_profile: None,
+        webview: None,
     };
     apply_restored_session_metadata(&mut runtime, &mut buddies, s2, &hand_edited)?;
     assert_eq!(buddies.species_override(s2), Some(BuddySpecies::Hex));
@@ -671,6 +679,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         tmux_pane_id: Some("%5".into()),
         folder_id: None,
         agent_profile: None,
+        webview: None,
     };
     let pending_mini_mid = PersistedSession {
         host_id: devbox_id.clone(),
@@ -686,6 +695,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         tmux_pane_id: Some("%2".into()),
         folder_id: None,
         agent_profile: None,
+        webview: None,
     };
 
     let local_slot1 = runtime.adopt_session(&local, "Local Slot 1".into(), None)?;
@@ -820,6 +830,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
                 tmux_pane_id: Some("%99".into()),
                 folder_id: None,
                 agent_profile: None,
+                webview: None,
             },
         )],
         &HashMap::new(),
@@ -1048,6 +1059,7 @@ fn sessions_state_persists_folders_backward_compatibly_and_normalizes_dangling_f
         tmux_pane_id: Some("%11".into()),
         folder_id: Some(folder.id.clone()),
         agent_profile: None,
+        webview: None,
     }];
 
     let captured =
@@ -1121,6 +1133,7 @@ fn reordered_folders_round_trip_through_sessions_json_and_remote_adoption()
             tmux_pane_id: Some("%21".into()),
             folder_id: Some(f_gamma.id.clone()),
             agent_profile: None,
+            webview: None,
         },
     )];
     let live_saved_slots = HashMap::from([(s_local, 0usize)]);
@@ -1277,6 +1290,7 @@ fn restart_round_trip_persists_empty_folders_agent_profiles_cwds_ordering_and_mi
         tmux_pane_id: Some("%9".into()),
         folder_id: Some(active_folder.id.clone()),
         agent_profile: Some("agy".into()),
+        webview: None,
     }];
 
     let captured =
@@ -1544,5 +1558,41 @@ fn user_named_session_title_survives_osc_title_and_restart_round_trip()
         title_of(&restarted, restored),
         Some(("Auth Refactor".into(), true))
     );
+    Ok(())
+}
+
+#[test]
+fn webview_sessions_persist_round_trip_and_reject_invalid_targets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut runtime = build_sim_runtime()?;
+    let buddies = BuddyStateController::new();
+    runtime.spawn_local_session("zsh".into(), None)?;
+    let jobs = owo_mux_core::OwOUiWebViewTarget::new(owo_mux_core::OwOUiSurface::Print, Some("jobs"))?;
+    let mux = owo_mux_core::OwOUiWebViewTarget::new(owo_mux_core::OwOUiSurface::Mux, None)?;
+    runtime.open_webview_session(jobs.clone())?;
+    runtime.open_webview_session(mux.clone())?;
+
+    let captured = capture_persisted_sessions(runtime.controller(), &buddies, &[], |_| None);
+    let webviews: Vec<_> = captured.sessions.iter().map(|s| s.webview.clone()).collect();
+    assert_eq!(webviews, vec![None, Some(jobs), Some(mux)]);
+    assert!(captured.sessions[2].active);
+
+    let reparsed = parse_sessions_state(&serialize_sessions_state(&captured))?;
+    assert_eq!(reparsed, captured);
+
+    for bad in [
+        r#"{"surface":"admin","path":null}"#,
+        r#"{"surface":"print","path":"../x"}"#,
+        r#""print""#,
+    ] {
+        let doc = format!(
+            r#"{{"version":1,"sessions":[{{"host_id":"local","title":"x","webview":{bad}}}]}}"#
+        );
+        assert!(parse_sessions_state(&doc).is_err(), "accepted {bad}");
+    }
+    let legacy = parse_sessions_state(
+        r#"{"version":1,"sessions":[{"host_id":"local","title":"x"}]}"#,
+    )?;
+    assert_eq!(legacy.sessions[0].webview, None);
     Ok(())
 }

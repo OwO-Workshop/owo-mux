@@ -12,7 +12,8 @@ use std::thread;
 
 use owo_mux_core::{
     CenterStageView, CoreError, OWO_UI_MAX_POST_BODY_BYTES, OWO_UI_STRICT_CSP, OpenCenterTabList,
-    OwOUiSurface, SidebarMenuTarget, ThemeColors, ThemePreset, build_owo_artifact_uri,
+    OwOUiSurface, OwOUiWebViewTarget, SessionId, SidebarMenuTarget, ThemeColors, ThemePreset,
+    build_owo_artifact_uri, validate_owo_ui_route_path,
     build_sidebar_menu_items, default_owo_ui_socket_path_from, fetch_owo_ui_unix_socket,
     format_owo_ui_http_request, is_owo_ui_socket_unavailable_error,
     parse_owo_artifact_request_path, parse_owo_ui_http_response, parse_owo_ui_request_target,
@@ -48,8 +49,9 @@ impl Drop for TempDir {
 }
 
 #[test]
-fn surface_enum_roundtrips_all_seven_variants_and_rejects_unknowns() {
-    assert_eq!(OwOUiSurface::ALL.len(), 7);
+fn surface_enum_roundtrips_all_eight_variants_and_rejects_unknowns() {
+    assert_eq!(OwOUiSurface::ALL.len(), 8);
+    assert_eq!(OwOUiSurface::parse("print"), Some(OwOUiSurface::Print));
     for surface in OwOUiSurface::ALL {
         assert_eq!(OwOUiSurface::parse(surface.as_str()), Some(surface));
         assert_eq!(
@@ -68,7 +70,7 @@ fn surface_enum_roundtrips_all_seven_variants_and_rejects_unknowns() {
 }
 
 #[test]
-fn center_stage_view_helpers_and_json_serialization() {
+fn center_stage_view_helpers_and_json_serialization() -> Result<(), CoreError> {
     let terminal = CenterStageView::Terminal;
     assert!(terminal.is_terminal());
     assert_eq!(terminal.surface(), None);
@@ -81,15 +83,18 @@ fn center_stage_view_helpers_and_json_serialization() {
         Some("terminal")
     );
 
-    let ui = CenterStageView::OwOUi {
-        surface: OwOUiSurface::Mux,
+    let ui = CenterStageView::WebViewSession {
+        session_id: SessionId::new(7),
+        target: OwOUiWebViewTarget::new(OwOUiSurface::Print, Some("jobs"))?,
     };
     assert!(!ui.is_terminal());
-    assert_eq!(ui.surface(), Some(OwOUiSurface::Mux));
-    assert_eq!(ui.kind_str(), "owo_ui");
-    assert_eq!(ui.title(), "Settings");
+    assert_eq!(ui.surface(), Some(OwOUiSurface::Print));
+    assert_eq!(ui.kind_str(), "webview_session");
+    assert_eq!(ui.title(), "OwO Print · jobs");
     let ui_json = ui.to_json();
-    assert_eq!(ui_json.get("surface").and_then(|v| v.as_str()), Some("mux"));
+    assert_eq!(ui_json.get("surface").and_then(|v| v.as_str()), Some("print"));
+    assert_eq!(ui_json.get("path").and_then(|v| v.as_str()), Some("jobs"));
+    assert_eq!(ui_json.get("session_id").and_then(|v| v.as_i64()), Some(7));
 
     let artifact = CenterStageView::Artifact {
         path: PathBuf::from("/workspace/report.html"),
@@ -108,6 +113,48 @@ fn center_stage_view_helpers_and_json_serialization() {
         art_json.get("artifact_path").and_then(|v| v.as_str()),
         Some("/workspace/report.html")
     );
+    Ok(())
+}
+
+#[test]
+fn webview_target_validates_route_path_and_builds_client_side_route_uri() -> Result<(), CoreError> {
+    let bare = OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?;
+    assert_eq!(bare.path, None);
+    assert_eq!(bare.uri(), "owo-ui://mux/");
+    assert_eq!(bare.title(), "Settings");
+    assert_eq!(OwOUiWebViewTarget::new(OwOUiSurface::Mux, Some("  "))?, bare);
+
+    let deep = OwOUiWebViewTarget::new(OwOUiSurface::Hardware, Some("setup/keys_2-a"))?;
+    assert_eq!(deep.path.as_deref(), Some("setup/keys_2-a"));
+    assert_eq!(deep.uri(), "owo-ui://hardware/#/setup/keys_2-a");
+    assert_eq!(
+        parse_owo_ui_request_target(&deep.uri())?,
+        (OwOUiSurface::Hardware, "/hardware".to_string())
+    );
+    assert_eq!(OwOUiWebViewTarget::from_json(&deep.to_json()), Some(deep));
+
+    for bad in [
+        "..",
+        "a/../b",
+        "./a",
+        "/jobs",
+        "jobs/",
+        "a//b",
+        "https://evil.example",
+        "javascript:alert(1)",
+        "a%2fb",
+        "a\\b",
+        "a b",
+        "a?x=1",
+        "a#b",
+        "jöbs",
+        &"a".repeat(129),
+    ] {
+        assert!(validate_owo_ui_route_path(bad).is_err(), "accepted {bad:?}");
+        assert!(OwOUiWebViewTarget::new(OwOUiSurface::Print, Some(bad)).is_err());
+    }
+    assert_eq!(validate_owo_ui_route_path(&"a".repeat(128))?, "a".repeat(128));
+    Ok(())
 }
 
 #[test]
@@ -436,48 +483,23 @@ fn offline_fallback_html_is_self_contained_theme_matched_and_escaped() {
 }
 
 #[test]
-fn open_center_tabs_lifecycle_and_ephemeral_sidebar_menu_items() {
+fn open_center_tabs_hold_only_artifacts_and_project_ephemeral_sidebar_menu_items() {
     let mut tabs = OpenCenterTabList::new();
     assert!(tabs.is_empty());
     assert_eq!(tabs.len(), 0);
     assert!(build_sidebar_menu_items(tabs.tabs(), &CenterStageView::Terminal).is_empty());
 
     assert!(!tabs.open(CenterStageView::Terminal));
+    let webview_session = CenterStageView::WebViewSession {
+        session_id: SessionId::new(3),
+        target: OwOUiWebViewTarget {
+            surface: OwOUiSurface::Mux,
+            path: None,
+        },
+    };
+    assert!(!tabs.open(webview_session.clone()));
     assert!(tabs.is_empty());
-
-    let settings_view = CenterStageView::OwOUi {
-        surface: OwOUiSurface::Mux,
-    };
-    assert!(tabs.open(settings_view.clone()));
-    assert!(!tabs.open(settings_view.clone()));
-    assert_eq!(tabs.len(), 1);
-
-    let with_settings = build_sidebar_menu_items(tabs.tabs(), &settings_view);
-    assert_eq!(with_settings.len(), 1);
-    assert_eq!(with_settings[0].label, "Settings");
-    assert_eq!(
-        with_settings[0].target,
-        SidebarMenuTarget::OwOUi(OwOUiSurface::Mux)
-    );
-    assert!(with_settings[0].target.is_closable_tab());
-    assert!(with_settings[0].active);
-
-    let speak_view = CenterStageView::OwOUi {
-        surface: OwOUiSurface::Speak,
-    };
-    assert!(tabs.open(speak_view.clone()));
-    assert_eq!(tabs.len(), 2);
-
-    let with_speak_active = build_sidebar_menu_items(tabs.tabs(), &speak_view);
-    let labels: Vec<&str> = with_speak_active.iter().map(|i| i.label.as_str()).collect();
-    assert_eq!(labels, vec!["Settings", "OwO Speak"]);
-    assert!(!with_speak_active[0].active);
-    assert!(with_speak_active[1].active);
-
-    let while_on_terminal = build_sidebar_menu_items(tabs.tabs(), &CenterStageView::Terminal);
-    assert_eq!(while_on_terminal.len(), 2);
-    assert!(!while_on_terminal[0].active);
-    assert!(!while_on_terminal[1].active);
+    assert!(build_sidebar_menu_items(tabs.tabs(), &webview_session).is_empty());
 
     let artifact_a = CenterStageView::Artifact {
         path: PathBuf::from("/workspace/plan.html"),
@@ -493,32 +515,35 @@ fn open_center_tabs_lifecycle_and_ephemeral_sidebar_menu_items() {
         path: PathBuf::from("/workspace/plan.html"),
         title: "Plan Preview v2".to_string(),
     }));
-    assert_eq!(tabs.len(), 4);
+    assert_eq!(tabs.len(), 2);
 
     let with_artifacts = build_sidebar_menu_items(tabs.tabs(), &artifact_b);
-    assert_eq!(with_artifacts.len(), 4);
-    assert_eq!(with_artifacts[2].label, "Plan Preview v2");
-    assert_eq!(with_artifacts[3].label, "Audit Report");
-    assert_ne!(with_artifacts[2].id, with_artifacts[3].id);
-    assert!(!with_artifacts[2].active);
-    assert!(with_artifacts[3].active);
-    assert!(with_artifacts[2].target.is_closable_tab());
+    assert_eq!(with_artifacts.len(), 2);
+    assert_eq!(with_artifacts[0].label, "Plan Preview v2");
+    assert_eq!(with_artifacts[1].label, "Audit Report");
+    assert_ne!(with_artifacts[0].id, with_artifacts[1].id);
+    assert!(!with_artifacts[0].active);
+    assert!(with_artifacts[1].active);
+    assert!(with_artifacts[0].target.is_closable_tab());
     assert!(!SidebarMenuTarget::ConfiguredApp {
         app_id: "viewer".into()
     }
     .is_closable_tab());
 
-    assert!(tabs.close_target(&SidebarMenuTarget::OwOUi(OwOUiSurface::Speak)));
-    assert!(!tabs.close_target(&SidebarMenuTarget::OwOUi(OwOUiSurface::Speak)));
+    let close_a = SidebarMenuTarget::ActiveArtifact {
+        path: PathBuf::from("/workspace/plan.html"),
+        title: String::new(),
+    };
+    assert!(tabs.close_target(&close_a));
+    assert!(!tabs.close_target(&close_a));
     assert!(!tabs.close_target(&SidebarMenuTarget::ConfiguredApp {
         app_id: "viewer".into()
     }));
-    assert_eq!(tabs.len(), 3);
+    assert_eq!(tabs.len(), 1);
 
     assert!(tabs.close_artifacts());
-    assert_eq!(tabs.len(), 1);
-    assert!(tabs.close_view(&settings_view));
     assert!(tabs.is_empty());
+    assert!(!tabs.close_view(&artifact_a));
     assert!(build_sidebar_menu_items(tabs.tabs(), &CenterStageView::Terminal).is_empty());
 }
 
