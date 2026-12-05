@@ -527,15 +527,17 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
+        use std::cell::Cell;
         use std::ffi::c_void;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         use super::super::{DEFAULT_HANG_THRESHOLD, HangReport, install_on_current_thread};
         use super::{
             ACTIVITY_BEFORE_WAITING, CFRunLoopAddObserver, CFRunLoopGetCurrent,
-            CFRunLoopObserverCreate, CfRunLoopActivity,
+            CFRunLoopObserverCreate, CfRunLoopActivity, CfRunLoopObserverCallback, END_ACTIVITIES,
+            START_ACTIVITIES,
         };
 
         /// `CFRunLoopTimerCallBack`.
@@ -568,15 +570,21 @@ mod imp {
 
         extern "C" fn no_op(_timer: *mut c_void, _info: *mut c_void) {}
 
-        extern "C" fn sleep_10ms(_timer: *mut c_void, _info: *mut c_void) {
-            std::thread::sleep(Duration::from_millis(10));
+        /// Spins rather than sleeps: utility-QoS timer leeway stretches a 10 ms sleep to about 80 ms.
+        extern "C" fn spin_10ms(_timer: *mut c_void, _info: *mut c_void) {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(10) {
+                std::hint::spin_loop();
+            }
         }
 
         /// Runs `body` on a fresh thread with the detector installed, then returns every report
-        /// produced (collected until 300 ms pass with none).
-        fn reports_from(body: fn() -> Result<(), String>) -> Result<Vec<HangReport>, String> {
+        /// produced (collected until 300 ms pass with none) and what `body` returned.
+        fn reports_from<T: Send + 'static>(
+            body: fn() -> Result<T, String>,
+        ) -> Result<(Vec<HangReport>, T), String> {
             let (tx, rx) = mpsc::channel();
-            let runner = std::thread::spawn(move || -> Result<(), String> {
+            let runner = std::thread::spawn(move || -> Result<T, String> {
                 install_on_current_thread(DEFAULT_HANG_THRESHOLD, move |report| {
                     if let Err(err) = tx.send(report) {
                         eprintln!("hang report dropped: {err}");
@@ -586,10 +594,12 @@ mod imp {
                 add_timer(1000.0, 1000.0, no_op)?;
                 body()
             });
-            runner
+            let out = runner
                 .join()
                 .map_err(|payload| format!("run-loop thread panicked: {payload:?}"))??;
-            Ok(std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(300)).ok()).collect())
+            let reports =
+                std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(300)).ok()).collect();
+            Ok((reports, out))
         }
 
         /// Adds a timer firing `callout` after `delay` seconds, repeating every `interval` (0: once).
@@ -635,26 +645,99 @@ mod imp {
 
         #[test]
         fn deliberate_600ms_sleep_reports_one_off_cpu_hang_with_stack() -> Result<(), String> {
-            assert_one_off_cpu_hang(&reports_from(|| run_timer(sleep_test_hang))?);
+            assert_one_off_cpu_hang(&reports_from(|| run_timer(sleep_test_hang))?.0);
             Ok(())
+        }
+
+        /// Short-pass attempts before the test gives up on finding one that load left short.
+        const SHORT_PASS_ATTEMPTS: usize = 5;
+        /// Margin for the few observer callouts that can run between the detector's stamps and the
+        /// test's own.
+        const STRETCH_SLACK: Duration = Duration::from_millis(10);
+
+        thread_local! {
+            /// When the open stretch began, as the test's observers saw it.
+            static STRETCH_START: Cell<Option<Instant>> = const { Cell::new(None) };
+            /// Longest finished stretch the test's observers measured on this thread.
+            static LONGEST_STRETCH: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        }
+
+        extern "C" fn stretch_starts(_: *mut c_void, _: CfRunLoopActivity, _: *mut c_void) {
+            if STRETCH_START.get().is_none() {
+                STRETCH_START.set(Some(Instant::now()));
+            }
+        }
+
+        extern "C" fn stretch_ends(_: *mut c_void, _: CfRunLoopActivity, _: *mut c_void) {
+            if let Some(start) = STRETCH_START.take() {
+                LONGEST_STRETCH.set(LONGEST_STRETCH.get().max(start.elapsed()));
+            }
+        }
+
+        /// Adds a repeating observer for `activities` at `order` in the default mode.
+        fn add_test_observer(
+            activities: CfRunLoopActivity,
+            order: isize,
+            callout: CfRunLoopObserverCallback,
+        ) -> Result<(), String> {
+            // SAFETY: CF calls on this thread's own run loop; the loop retains the observer.
+            unsafe {
+                let observer = CFRunLoopObserverCreate(
+                    std::ptr::null(),
+                    activities,
+                    1,
+                    order,
+                    callout,
+                    std::ptr::null_mut(),
+                );
+                if observer.is_null() {
+                    return Err("CFRunLoopObserverCreate returned null".into());
+                }
+                CFRunLoopAddObserver(CFRunLoopGetCurrent(), observer, kCFRunLoopDefaultMode);
+            }
+            Ok(())
+        }
+
+        /// Runs the 10 ms pass and returns the longest stretch the run loop actually ran, measured
+        /// from the first activity that starts one (so it covers the detector's own stamps).
+        fn measured_short_pass() -> Result<Duration, String> {
+            add_test_observer(START_ACTIVITIES, isize::MIN, stretch_starts)?;
+            add_test_observer(END_ACTIVITIES, isize::MAX, stretch_ends)?;
+            run_timer(spin_10ms)?;
+            Ok(LONGEST_STRETCH.get())
         }
 
         #[test]
         fn short_pass_reports_nothing() -> Result<(), String> {
-            assert_eq!(reports_from(|| run_timer(sleep_10ms))?, Vec::new());
-            Ok(())
+            // Load can stretch a 10 ms pass past the threshold, and then a report is right; so only
+            // attempts whose measured stretches all stayed short are checked, and one must exist.
+            let mut too_long = Vec::new();
+            for _ in 0..SHORT_PASS_ATTEMPTS {
+                let (reports, longest) = reports_from(measured_short_pass)?;
+                if longest + STRETCH_SLACK < DEFAULT_HANG_THRESHOLD {
+                    assert_eq!(reports, Vec::new(), "longest measured stretch {longest:?}");
+                    return Ok(());
+                }
+                too_long.push(longest);
+            }
+            Err(format!(
+                "load stretched every attempt past the threshold: {too_long:?}"
+            ))
         }
 
         #[test]
         fn work_between_run_loop_exits_counts_like_appkit_event_dispatch() -> Result<(), String> {
-            assert_one_off_cpu_hang(&reports_from(|| {
-                // SAFETY: CF calls on this thread's own run loop.
-                unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0) };
-                std::thread::sleep(TEST_HANG);
-                // SAFETY: as above.
-                unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0) };
-                Ok(())
-            })?);
+            assert_one_off_cpu_hang(
+                &reports_from(|| {
+                    // SAFETY: CF calls on this thread's own run loop.
+                    unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0) };
+                    std::thread::sleep(TEST_HANG);
+                    // SAFETY: as above.
+                    unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0) };
+                    Ok(())
+                })?
+                .0,
+            );
             Ok(())
         }
 
@@ -673,25 +756,32 @@ mod imp {
 
         #[test]
         fn stall_in_late_before_waiting_observer_counts_like_ca_commit() -> Result<(), String> {
-            assert_one_off_cpu_hang(&reports_from(|| {
-                // SAFETY: CF calls on this thread's own run loop; the loop retains the observer.
-                unsafe {
-                    let observer = CFRunLoopObserverCreate(
-                        std::ptr::null(),
-                        ACTIVITY_BEFORE_WAITING,
-                        1,
-                        2_000_000,
-                        sleep_test_hang_once,
-                        std::ptr::null_mut(),
-                    );
-                    if observer.is_null() {
-                        return Err("CFRunLoopObserverCreate returned null".into());
+            assert_one_off_cpu_hang(
+                &reports_from(|| {
+                    // SAFETY: CF calls on this thread's own run loop; the loop retains the observer.
+                    unsafe {
+                        let observer = CFRunLoopObserverCreate(
+                            std::ptr::null(),
+                            ACTIVITY_BEFORE_WAITING,
+                            1,
+                            2_000_000,
+                            sleep_test_hang_once,
+                            std::ptr::null_mut(),
+                        );
+                        if observer.is_null() {
+                            return Err("CFRunLoopObserverCreate returned null".into());
+                        }
+                        CFRunLoopAddObserver(
+                            CFRunLoopGetCurrent(),
+                            observer,
+                            kCFRunLoopDefaultMode,
+                        );
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0);
                     }
-                    CFRunLoopAddObserver(CFRunLoopGetCurrent(), observer, kCFRunLoopDefaultMode);
-                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0);
-                }
-                Ok(())
-            })?);
+                    Ok(())
+                })?
+                .0,
+            );
             Ok(())
         }
     }
