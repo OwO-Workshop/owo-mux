@@ -111,8 +111,6 @@ const REMOTE_USAGE_MISSING_SENTINEL: &str = "__OWO_MUX_USAGE_MISSING__";
 const AGY_CONVERSATION_UUID_MIN_LEN: usize = 8;
 /// Maximum character length accepted for an `agy` `--conversation=<UUID>` identifier (`PROG-051`).
 const AGY_CONVERSATION_UUID_MAX_LEN: usize = 64;
-/// Fallback context window in tokens for Codex CLI models when `model_context_window` is omitted (`PROG-051`).
-const CODEX_DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
 /// Relative directory under `$HOME` storing Codex CLI rollout JSONL logs (`PROG-051`).
 const CODEX_SESSIONS_RELATIVE_PATH: &str = ".codex/sessions";
 /// Bounded leading bytes inspected from a Codex rollout file to match `session_meta.payload.cwd` (`PROG-051`).
@@ -1544,7 +1542,7 @@ pub fn project_status_bar_with_context_and_pool(
 /// - `ClaudeCode`: `Model·effort · ctx % tok · ⚡ sub · 5h · 7d · pace`
 /// - `GeminiAntigravity`: `Model·effort · ctx % tok · ⚡ sub · Gem/3P · 5h (or dim 5h off) · 7d · pace`
 /// - `Codex`: `Model · ctx % tok · ⚡ sub · 5h · 7d · pace` (omits `plan n/a` when rate limits are absent)
-/// - `GeminiCli`: `Model · ctx % tok · ⚡ sub` (no subscription plan quota)
+/// - `GeminiCli`: `Model · ctx -- tok · ⚡ sub` (logs report no window; no subscription plan quota)
 /// - `OpenCli`: `Model · ctx % tok · ⚡ sub · $cost` (no subscription plan quota)
 /// - `Shell`: quiet bar (`CPU · RAM · Disk` pill only, plus `⚡ sub` if explicitly > 0)
 pub fn project_status_bar_for_agent(
@@ -1617,7 +1615,7 @@ pub fn project_status_bar_for_agent(
                     kind: StatusBarSegmentKind::ContextWindow,
                     prefix: "ctx".to_string(),
                     value: "--".to_string(),
-                    suffix: None,
+                    suffix: input.telemetry.context_tokens.map(format_compact_tokens),
                     tone: StatusBarTone::Dim,
                 });
             }
@@ -2776,11 +2774,11 @@ impl AgySessionContext {
 /// Structured read-only context occupancy and model metadata parsed from an agent's local store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentContextSnapshot {
-    /// Rounded percentage of the model's context window currently filled (`0..=100`).
+    /// Rounded percentage of the model's context window currently filled (`0..=100`; meaningless when `context_window` is `0`, see `context_percent`).
     pub context_used_percent: u8,
     /// Prompt/context tokens currently occupied on the latest turn.
     pub context_tokens: u64,
-    /// Model context window capacity in tokens used to compute `context_used_percent`.
+    /// Model context window capacity in tokens used to compute `context_used_percent` (`0` when unknown).
     pub context_window: u64,
     /// Compact human-readable token count (`999`, `82k`, `268k`, `1.2M`).
     pub formatted_tokens: String,
@@ -2793,10 +2791,15 @@ pub struct AgentContextSnapshot {
 }
 
 impl AgentContextSnapshot {
+    /// Context fill percentage, or `None` when the agent's logs did not report a window.
+    pub fn context_percent(&self) -> Option<u8> {
+        (self.context_window > 0).then_some(self.context_used_percent.min(100))
+    }
+
     /// Converts this structured store snapshot into a Tier-2 `SessionTelemetry` for per-field merging.
     pub fn to_session_telemetry(&self) -> SessionTelemetry {
         SessionTelemetry {
-            context_used_percent: Some(self.context_used_percent.min(100)),
+            context_used_percent: self.context_percent(),
             active_subagents: None,
             model_label: self.model_label.clone(),
             effort_label: self.effort_label.clone(),
@@ -2823,7 +2826,9 @@ pub fn merge_session_telemetry_with_structured(
     };
     let mut fallback = snapshot.to_session_telemetry();
     if let Some(primary_pct) = primary.context_used_percent
-        && primary_pct.min(100) != snapshot.context_used_percent.min(100)
+        && snapshot
+            .context_percent()
+            .is_some_and(|pct| pct != primary_pct.min(100))
     {
         fallback.context_tokens = None;
     }
@@ -3947,7 +3952,8 @@ pub fn parse_codex_rollout_tail(jsonl_tail: &str) -> Option<CodexSessionTelemetr
     let effort_label = explicit_effort.or(parsed_effort);
 
     let context = last_tokens.map(|tokens| {
-        let window = context_window.unwrap_or(CODEX_DEFAULT_CONTEXT_WINDOW);
+        // Codex's window comes only from its own log; missing means unknown (`0`), never an assumed default.
+        let window = context_window.unwrap_or(0);
         AgentContextSnapshot {
             context_used_percent: compute_context_percent(tokens, window),
             context_tokens: tokens,
@@ -4268,8 +4274,8 @@ pub fn load_claude_session_context_from_home(
 }
 
 /// Parses a Gemini CLI chat JSON document for the last model turn's numeric prompt token count
-/// (`tokens.input` or `usageMetadata.promptTokenCount`) and `model`, computing `context_used_percent`
-/// against the 1M Gemini context window.
+/// (`tokens.input` or `usageMetadata.promptTokenCount`) and `model`. Gemini CLI logs carry no window,
+/// so `context_window` is `0` (unknown) and the status bar shows `ctx --` with the token count.
 pub fn parse_gemini_cli_chat_usage(json_text: &str) -> Option<AgentContextSnapshot> {
     let trimmed = json_text.trim();
     if trimmed.is_empty() {
@@ -4315,7 +4321,7 @@ pub fn parse_gemini_cli_chat_usage(json_text: &str) -> Option<AgentContextSnapsh
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .or(root_model);
-        let context_window = AGY_CONTEXT_WINDOW_DEFAULT;
+        let context_window = 0;
         let (model_label, effort_label) = match raw_model.and_then(split_agent_model_label_and_effort)
         {
             Some((label, eff)) => (Some(label), eff),

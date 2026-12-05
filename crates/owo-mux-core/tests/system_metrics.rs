@@ -2354,6 +2354,70 @@ fn parses_claude_transcript_tail_and_loads_from_home_for_200k_and_1m_models() ->
 }
 
 #[test]
+fn codex_context_window_comes_only_from_its_own_model_context_window() -> TestResult {
+    use owo_mux_core::parse_codex_rollout_tail;
+
+    let with_window = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":100000},"model_context_window":400000}}}"#;
+    let ctx = parse_codex_rollout_tail(with_window)
+        .and_then(|t| t.context)
+        .ok_or("expected codex context with window")?;
+    assert_eq!(ctx.context_window, 400_000);
+    assert_eq!(ctx.context_percent(), Some(25));
+
+    let without_window = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":100000}}}}"#;
+    let ctx_unknown = parse_codex_rollout_tail(without_window)
+        .and_then(|t| t.context)
+        .ok_or("expected codex context without window")?;
+    assert_eq!(ctx_unknown.context_tokens, 100_000);
+    assert_eq!(ctx_unknown.context_window, 0);
+    assert_eq!(ctx_unknown.context_percent(), None);
+    assert_eq!(ctx_unknown.to_session_telemetry().context_used_percent, None);
+    assert_eq!(
+        ctx_unknown.to_session_telemetry().context_tokens,
+        Some(100_000)
+    );
+    Ok(())
+}
+
+#[test]
+fn gemini_cli_unknown_window_renders_ctx_dashes_with_token_count() -> TestResult {
+    use owo_mux_core::{
+        DetectedAgentKind, SessionTelemetry, StatusBarInput, StatusBarSettings, UsageCacheState,
+        merge_session_telemetry_with_structured, parse_gemini_cli_chat_usage,
+        project_status_bar_for_agent,
+    };
+
+    let chat_json = r#"{"messages":[{"type":"gemini","model":"gemini-2.5-pro","tokens":{"input":140000}}]}"#;
+    let snapshot = parse_gemini_cli_chat_usage(chat_json).ok_or("expected gemini cli context")?;
+    let telemetry =
+        merge_session_telemetry_with_structured(SessionTelemetry::default(), Some(&snapshot));
+    assert_eq!(telemetry.context_used_percent, None);
+    assert_eq!(telemetry.context_tokens, Some(140_000));
+
+    let view = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings: StatusBarSettings::default(),
+            telemetry,
+            usage: &UsageCacheState::Missing,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::GeminiCli,
+        None,
+        None,
+    )
+    .ok_or("expected gemini cli view")?;
+    assert!(
+        view.plain_text().contains("ctx -- 140k"),
+        "unexpected view: {}",
+        view.plain_text()
+    );
+    Ok(())
+}
+
+#[test]
 fn parses_gemini_cli_chat_usage_and_loads_from_home() -> TestResult {
     use owo_mux_core::{load_gemini_cli_session_context_from_home, parse_gemini_cli_chat_usage};
 
@@ -2368,8 +2432,8 @@ fn parses_gemini_cli_chat_usage_and_loads_from_home() -> TestResult {
     }"#;
     let parsed = parse_gemini_cli_chat_usage(chat_json).ok_or("expected gemini cli context")?;
     assert_eq!(parsed.context_tokens, 140_000);
-    assert_eq!(parsed.context_window, 1_000_000);
-    assert_eq!(parsed.context_used_percent, 14);
+    assert_eq!(parsed.context_window, 0);
+    assert_eq!(parsed.context_percent(), None);
     assert_eq!(parsed.formatted_tokens, "140k");
     assert_eq!(parsed.model_label.as_deref(), Some("Gemini 2.5 Pro"));
 
@@ -2382,7 +2446,7 @@ fn parses_gemini_cli_chat_usage_and_loads_from_home() -> TestResult {
     let parsed_meta =
         parse_gemini_cli_chat_usage(usage_metadata_json).ok_or("expected usageMetadata context")?;
     assert_eq!(parsed_meta.context_tokens, 260_000);
-    assert_eq!(parsed_meta.context_used_percent, 26);
+    assert_eq!(parsed_meta.context_percent(), None);
     assert_eq!(parsed_meta.model_label.as_deref(), Some("Gemini 3 Pro"));
 
     assert!(parse_gemini_cli_chat_usage("{\"messages\":[]}").is_none());
@@ -2403,7 +2467,7 @@ fn parses_gemini_cli_chat_usage_and_loads_from_home() -> TestResult {
 
     let loaded = load_gemini_cli_session_context_from_home(&root, &repo_dir.to_string_lossy())
         .ok_or("expected gemini cli context from home")?;
-    assert_eq!(loaded.context_used_percent, 14);
+    assert_eq!(loaded.context_percent(), None);
     assert_eq!(loaded.formatted_tokens, "140k");
 
     fs::remove_dir_all(&root)?;
@@ -2811,7 +2875,7 @@ fn executes_remote_agent_scripts_for_codex_claude_gemini_and_agy_without_prose_l
     let gemini_ctx = gemini_parsed
         .gemini_context
         .ok_or("expected parsed remote gemini cli context")?;
-    assert_eq!(gemini_ctx.context_used_percent, 18);
+    assert_eq!(gemini_ctx.context_percent(), None);
     assert_eq!(gemini_ctx.formatted_tokens, "180k");
     assert_eq!(gemini_ctx.model_label.as_deref(), Some("Gemini 2.5 Pro"));
 
