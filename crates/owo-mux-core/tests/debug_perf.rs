@@ -1,9 +1,14 @@
 use owo_mux_core::{
     DEBUG_FRAME_RING_CAPACITY, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
     FRAME_TIME_GOOD_MAX_MS, FRAME_TIME_WARN_MAX_MS, FrameTimeTier, FrameTimingBar,
-    FrameTimingRingBuffer, PtyThroughputTracker, debug_hud_next_deadline_ms, frame_time_tier,
-    run_debug_benchmark_suite,
+    FrameTimingRingBuffer, PtyThroughputTracker, SimTerminalBackend, TerminalBackend, TerminalSize,
+    debug_hud_next_deadline_ms, frame_time_tier, run_debug_benchmark_suite,
 };
+
+/// Builds the 120x40 simulated terminal the suite feeds in tests.
+fn sim_terminal() -> Result<SimTerminalBackend, Box<dyn std::error::Error>> {
+    Ok(SimTerminalBackend::new(TerminalSize::new(120, 40, 8, 19)?))
+}
 
 #[test]
 fn frame_time_tier_classifies_exact_boundaries_and_non_finite_values() {
@@ -147,8 +152,10 @@ fn debug_hud_timer_is_strictly_zero_hz_unless_debug_hud_and_window_are_all_activ
 }
 
 #[test]
-fn debug_benchmark_suite_runs_all_four_workloads_and_serializes_clean_json() {
-    let report = run_debug_benchmark_suite();
+fn debug_benchmark_suite_runs_all_four_workloads_and_serializes_clean_json()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut vt = sim_terminal()?;
+    let report = run_debug_benchmark_suite(&mut vt);
     assert_eq!(report.results.len(), 4);
     assert!(report.total_elapsed_ms.is_finite());
     assert!(report.total_elapsed_ms >= 0.0);
@@ -174,4 +181,30 @@ fn debug_benchmark_suite_runs_all_four_workloads_and_serializes_clean_json() {
     assert_eq!(results_array.map(<[_]>::len), Some(4));
     assert!(json.get("total_elapsed_ms").is_some());
     assert!(json.get("all_passed").and_then(|v| v.as_bool()).is_some());
+    Ok(())
+}
+
+#[test]
+fn vt_parse_throughput_feeds_the_corpus_through_the_terminal_backend()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut vt = sim_terminal()?;
+    let report = run_debug_benchmark_suite(&mut vt);
+    let vt_metric = report.results.first().map(|m| m.name.as_str());
+    assert_eq!(vt_metric, Some("vt_parse_throughput"));
+
+    let snapshot = vt.snapshot()?;
+    let parsed_corpus = (0..usize::from(snapshot.rows)).any(|row| {
+        snapshot
+            .row_text_trimmed(row)
+            .contains("Finished test suite")
+    });
+    assert!(
+        parsed_corpus,
+        "vt_parse_throughput never wrote the corpus into the terminal grid"
+    );
+    assert!(
+        vt.drain_events().is_empty(),
+        "suite must drain the terminal events it produced"
+    );
+    Ok(())
 }

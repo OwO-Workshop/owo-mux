@@ -12,11 +12,11 @@ use crate::palette::{
     DEFAULT_MAX_PALETTE_RESULTS, PaletteCategory, PaletteItem, PaletteItemKind, rank_palette_items,
 };
 use crate::settings::{StatusBarSettings, debug_overlay_next_deadline_ms};
-use crate::state_detector::OscSignalScanner;
 use crate::system_metrics::{
     CpuMetrics, MemoryMetrics, StatusBarInput, StorageVolume, SystemMetricsSnapshot,
     UsageCacheState, project_status_bar,
 };
+use crate::terminal::TerminalBackend;
 
 /// Fixed rolling frame capacity of `FrameTimingRingBuffer` (120 frames = 1 s at 120 Hz / 2 s at 60 Hz).
 pub const DEBUG_FRAME_RING_CAPACITY: usize = 120;
@@ -513,10 +513,12 @@ pub struct DebugHudSnapshot {
 }
 
 /// Runs the fast, repeatable 4-workload core benchmark suite (`< 80 ms` total) and returns a structured report.
-pub fn run_debug_benchmark_suite() -> DebugBenchmarkSuiteReport {
+///
+/// `vt` is the terminal the `vt_parse_throughput` workload feeds; the app passes a fresh ghostty-vt backend.
+pub fn run_debug_benchmark_suite(vt: &mut dyn TerminalBackend) -> DebugBenchmarkSuiteReport {
     let suite_start = Instant::now();
     let results = vec![
-        bench_vt_parse_throughput(),
+        bench_vt_parse_throughput(vt),
         bench_palette_fuzzy_rank(),
         bench_ambient_frame_render(),
         bench_status_bar_projection(),
@@ -530,8 +532,8 @@ pub fn run_debug_benchmark_suite() -> DebugBenchmarkSuiteReport {
     }
 }
 
-/// Benchmarks realistic ANSI SGR + OSC + artifact-stream scanning throughput (`MB/s`).
-fn bench_vt_parse_throughput() -> DebugBenchmarkMetric {
+/// Benchmarks realistic ANSI SGR + OSC VT parsing through `vt` plus artifact-stream scanning throughput (`MB/s`).
+fn bench_vt_parse_throughput(vt: &mut dyn TerminalBackend) -> DebugBenchmarkMetric {
     const SAMPLE_LINES: [&[u8]; 5] = [
         b"\x1b]133;A\x07dev@workstation ~/workspace/owo-mux % \x1b]133;B\x07cargo test --workspace\r\n",
         b"\x1b]7501;state=working:progress=42:ctx=38\x1b\\\x1b[1;38;2;122;184;255m   Compiling\x1b[0m owo-mux-core v0.1.0\r\n",
@@ -546,18 +548,23 @@ fn bench_vt_parse_throughput() -> DebugBenchmarkMetric {
         }
     }
 
-    let mut osc_scanner = OscSignalScanner::new();
     let mut artifact_scanner = ArtifactStreamScanner::new();
-    let mut terminal_events = Vec::with_capacity(64);
     let mut artifact_candidates = Vec::with_capacity(32);
 
     let start = Instant::now();
     for chunk in corpus.chunks(BENCH_VT_CHUNK_BYTES) {
-        terminal_events.clear();
         artifact_candidates.clear();
-        osc_scanner.feed(chunk, &mut terminal_events);
+        if let Err(err) = vt.feed_bytes(chunk) {
+            return DebugBenchmarkMetric {
+                name: "vt_parse_throughput".into(),
+                value_label: format!("error: {err}"),
+                elapsed_us: 0,
+                budget_us: BENCH_VT_BUDGET_US,
+                passed: false,
+            };
+        }
+        black_box(vt.drain_events().len());
         artifact_scanner.feed(chunk, &mut artifact_candidates);
-        black_box(terminal_events.len());
         black_box(artifact_candidates.len());
     }
     let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);

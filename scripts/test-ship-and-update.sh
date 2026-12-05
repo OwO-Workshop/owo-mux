@@ -101,6 +101,7 @@ test_bash_syntax_all_scripts() {
     bash -n "${REPO_ROOT}/scripts/update-from-remote.sh"
     bash -n "${REPO_ROOT}/scripts/macos-aqua-tmux-bootstrap.sh"
     bash -n "${REPO_ROOT}/scripts/bench-runtime-macos.sh"
+    bash -n "${REPO_ROOT}/scripts/bench.sh"
     bash -n "${REPO_ROOT}/scripts/test-ship-and-update.sh"
     bash -n "${REPO_ROOT}/scripts/package-dmg.sh"
     bash -n "${REPO_ROOT}/scripts/test-package-dmg.sh"
@@ -112,6 +113,7 @@ test_bash_syntax_all_scripts() {
             "${REPO_ROOT}/scripts/update-from-remote.sh" \
             "${REPO_ROOT}/scripts/macos-aqua-tmux-bootstrap.sh" \
             "${REPO_ROOT}/scripts/bench-runtime-macos.sh" \
+            "${REPO_ROOT}/scripts/bench.sh" \
             "${REPO_ROOT}/scripts/test-ship-and-update.sh" \
             "${REPO_ROOT}/scripts/package-dmg.sh" \
             "${REPO_ROOT}/scripts/test-package-dmg.sh" \
@@ -1678,6 +1680,135 @@ test_readme_documents_one_line_commands() {
     grep -Fq './scripts/restore-sessions.sh restore' "${REPO_ROOT}/README.md"
 }
 
+test_bench_unit_tests() {
+    python3 -I "${REPO_ROOT}/scripts/test_bench_baseline.py" 2>&1
+}
+
+test_bench_baseline_save_refusals_and_ship_gate() {
+    local dir="$1"
+    local repo="${dir}/repo"
+    local fake_bin_dir="${dir}/bin"
+    local fake_target="${dir}/target"
+    local baseline_root="${dir}/baselines"
+    mkdir -p "${repo}/scripts" "${fake_bin_dir}" "${fake_target}/release"
+    cp "${REPO_ROOT}/scripts/bench.sh" "${REPO_ROOT}/scripts/bench_baseline.py" "${REPO_ROOT}/scripts/ship.sh" "${repo}/scripts/"
+    git -C "${repo}" init -q
+    git -C "${repo}" add scripts
+    git -C "${repo}" -c user.name=t -c user.email=t@example.invalid commit -qm init
+
+    # Fake cargo: `bench` appends two metrics at p50=${FAKE_P50}; build/metadata mimic ship.sh's needs.
+    cat > "${fake_bin_dir}/cargo" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}" in
+    bench)
+        printf '%s\n' "\$*" >> "${dir}/bench-args.log"
+        for id in vt_pipeline/ghostty_feed/dense_sgr/64KiB palette_bench/pal; do
+            printf '{"id":"%s","unit":"ms","samples":100,"p50":%s,"p95":1,"p99":1,"min":1,"max":1,"mad":0,"thermal_state":"%s"}\n' "\${id}" "\${FAKE_P50}" "\${FAKE_THERMAL:-nominal}" >> "\${OWO_BENCH_JSON}"
+        done
+        ;;
+    build)
+        printf '#!/usr/bin/env bash\necho owo-mux-gated\n' > "${fake_target}/release/owo-mux"
+        chmod +x "${fake_target}/release/owo-mux"
+        ;;
+    metadata) printf '{"target_directory":"%s"}\n' "${fake_target}" ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod +x "${fake_bin_dir}/cargo"
+    cat > "${fake_bin_dir}/pmset" <<'EOF'
+#!/usr/bin/env bash
+printf '\tCPU_Speed_Limit \t= %s\n' "${FAKE_SPEED_LIMIT:-100}"
+EOF
+    chmod +x "${fake_bin_dir}/pmset"
+
+    local -a env_common=(
+        OWO_MUX_REPO_ROOT="${repo}"
+        OWO_MUX_CARGO_BIN="${fake_bin_dir}/cargo"
+        OWO_BENCH_PMSET_BIN="${fake_bin_dir}/pmset"
+        OWO_BENCH_MACHINE_CLASS=m-series-test
+        OWO_BENCH_BASELINE_ROOT="${baseline_root}"
+        TMPDIR="${dir}"
+    )
+    local status=0 out="" short_sha
+    short_sha="$(git -C "${repo}" rev-parse --short HEAD)"
+
+    # 0. No baseline yet: gate warns by default, fails with --strict.
+    out="$(env "${env_common[@]}" FAKE_P50=10 "${repo}/scripts/bench.sh" --gate 2>&1)"
+    grep -Fq "has no baseline for m-series-test" <<<"${out}"
+    status=0
+    env "${env_common[@]}" FAKE_P50=10 "${repo}/scripts/bench.sh" --gate --strict >/dev/null 2>&1 || status=$?
+    assert_eq "${status}" "1" "strict gate without baseline exit code"
+
+    # 1. Throttled Mac (pmset before the run, or ProcessInfo during it): refuses to save a baseline.
+    status=0
+    out="$(env "${env_common[@]}" FAKE_P50=10 FAKE_SPEED_LIMIT=60 "${repo}/scripts/bench.sh" 2>&1)" || status=$?
+    assert_eq "${status}" "1" "throttled baseline exit code"
+    grep -Fq "thermally throttled" <<<"${out}"
+    status=0
+    out="$(env "${env_common[@]}" FAKE_P50=10 FAKE_THERMAL=serious "${repo}/scripts/bench.sh" 2>&1)" || status=$?
+    assert_eq "${status}" "1" "throttled-during-run baseline exit code"
+    grep -Fq "baseline not saved" <<<"${out}"
+    [[ ! -e "${baseline_root}/m-series-test" ]]
+
+    # 2. Nominal: full suite saves <short-sha>.json with thermal state and metrics.
+    env "${env_common[@]}" FAKE_P50=10 "${repo}/scripts/bench.sh" >/dev/null
+    local saved="${baseline_root}/m-series-test/${short_sha}.json"
+    assert_file_exists "${saved}"
+    grep -Fq -- "--benches" "${dir}/bench-args.log"
+    python3 -I - "${saved}" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["machine_class"] == "m-series-test", doc
+assert doc["thermal_state"] == {"before": "nominal", "after": "nominal", "overall": "nominal"}, doc
+assert doc["metrics"]["palette_bench/pal"]["p50"] == 10, doc
+PY
+
+    # 3. Dirty tree: refuses to save.
+    printf 'dirty\n' >> "${repo}/scripts/bench_baseline.py"
+    status=0
+    out="$(env "${env_common[@]}" FAKE_P50=10 "${repo}/scripts/bench.sh" 2>&1)" || status=$?
+    assert_eq "${status}" "1" "dirty tree baseline exit code"
+    grep -Fq "uncommitted changes" <<<"${out}"
+    git -C "${repo}" checkout -q -- scripts/bench_baseline.py
+
+    # 4. Gate within 10%: quiet pass, runs only the quick subset.
+    out="$(env "${env_common[@]}" FAKE_P50=10.9 "${repo}/scripts/bench.sh" --gate 2>&1)"
+    grep -Fq "0 of 2 metrics" <<<"${out}"
+    grep -Fq -- "--bench vt_pipeline --bench snapshot_bench" <<<"$(tail -n 1 "${dir}/bench-args.log")"
+
+    # 5. Gate >10% worse: warns by default, fails with --strict.
+    out="$(env "${env_common[@]}" FAKE_P50=12 "${repo}/scripts/bench.sh" --gate 2>&1)"
+    grep -Fq "2 of 2 metrics" <<<"${out}"
+    grep -Fq "warning: bench gate found regressions" <<<"${out}"
+    status=0
+    env "${env_common[@]}" FAKE_P50=12 "${repo}/scripts/bench.sh" --gate --strict >/dev/null 2>&1 || status=$?
+    assert_eq "${status}" "1" "strict gate regression exit code"
+    out="$(env "${env_common[@]}" FAKE_P50=12 FAKE_THERMAL=critical "${repo}/scripts/bench.sh" --gate --strict 2>&1)"
+    grep -Fq "Mac was throttled, so not failing" <<<"${out}"
+
+    # 6. ship.sh: --strict with --no-build is rejected; strict regression publishes nothing; default warns and publishes.
+    status=0
+    env "${env_common[@]}" "${repo}/scripts/ship.sh" --no-build --strict >/dev/null 2>&1 || status=$?
+    assert_eq "${status}" "2" "ship --no-build --strict exit code"
+    local -a ship_env=(
+        "${env_common[@]}"
+        FAKE_P50=12
+        OWO_MUX_PRECOMPILED_SHADERS=0
+        OWO_MUX_TMPDIR="${dir}/ship-tmp"
+    )
+    status=0
+    out="$(env "${ship_env[@]}" OWO_MUX_PLAY_KIT_DIR="${dir}/kit-strict" OWO_MUX_INSTALL_BIN="${dir}/install-strict/owo-mux" \
+        "${repo}/scripts/ship.sh" --strict 2>&1)" || status=$?
+    assert_eq "${status}" "1" "ship --strict regression exit code"
+    grep -Fq "nothing published" <<<"${out}"
+    [[ ! -e "${dir}/kit-strict" ]]
+    out="$(env "${ship_env[@]}" OWO_MUX_PLAY_KIT_DIR="${dir}/kit" OWO_MUX_INSTALL_BIN="${dir}/install/owo-mux" \
+        "${repo}/scripts/ship.sh" 2>&1)"
+    grep -Fq "warning: bench gate found regressions" <<<"${out}"
+    assert_eq "$("${dir}/kit/owo-mux")" "owo-mux-gated" "ship publishes after a non-strict gate warning"
+}
+
 if [[ "${1:-}" == "--run-single" ]]; then
     test_name="${2:?missing test name}"
     test_workdir="${3:?missing workdir}"
@@ -1697,6 +1828,8 @@ run_test test_ship_resolves_target_directory_symlink_and_tmpdir
 run_test test_ship_no_build_and_error_paths
 run_test test_ship_apple_m1_rustflags_and_precompiled_metal_probe
 run_test test_bench_runtime_macos_behavioral
+run_test test_bench_unit_tests
+run_test test_bench_baseline_save_refusals_and_ship_gate
 run_test test_restore_sessions_snapshot_ctl_authoritative_ignores_stale_and_default_tmux
 run_test test_restore_sessions_snapshot_fallback_reads_config_local_id_and_filters_dead_panes
 run_test test_restore_sessions_snapshot_fallback_and_corrupt_error

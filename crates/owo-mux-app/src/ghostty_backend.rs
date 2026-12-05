@@ -31,13 +31,13 @@ use ghostty_vt::terminal::{
 };
 use owo_mux_core::{
     ABSENT_ROW_ID, CellGlyph, CellSemanticContent, CoreError, DEFAULT_TERMINAL_BG,
-    DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, JsonValue, KeyModifiers,
-    MAX_OSC52_CLIPBOARD_BYTES, OscSignalScanner, TerminalBackend, TerminalCell, TerminalCellPoint,
-    TerminalCellStyle, TerminalClipboardWritePolicy, TerminalCursor, TerminalCursorStyle,
-    TerminalEvent, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
-    TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRowMeta, TerminalScroll,
-    TerminalScrollback, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot, TerminalVtConfig,
-    parse_json,
+    DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, DebugBenchmarkSuiteReport, JsonValue,
+    KeyModifiers, MAX_OSC52_CLIPBOARD_BYTES, OscSignalScanner, TerminalBackend, TerminalCell,
+    TerminalCellPoint, TerminalCellStyle, TerminalClipboardWritePolicy, TerminalCursor,
+    TerminalCursorStyle, TerminalEvent, TerminalMouseAction, TerminalMouseButton,
+    TerminalMouseEvent, TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRowMeta,
+    TerminalScroll, TerminalScrollback, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot,
+    TerminalVtConfig, parse_json, run_debug_benchmark_suite,
 };
 
 /// Default scrollback memory cap per Session terminal (~10 MB, matching Ghostty defaults).
@@ -1007,6 +1007,12 @@ fn extract_tail_visible_lines_from_render_state<'a>(
     let end = last_non_empty + 1;
     let start = end.saturating_sub(max_rows);
     Ok(upper_lines[start..end].to_vec())
+}
+
+/// Runs the in-app Debug benchmark suite with a fresh ghostty-vt terminal as its `vt_parse_throughput` parser.
+pub fn run_ghostty_debug_benchmark_suite() -> Result<DebugBenchmarkSuiteReport, CoreError> {
+    let mut vt = GhosttyTerminalBackend::new(TerminalSize::new(120, 40, 8, 19)?)?;
+    Ok(run_debug_benchmark_suite(&mut vt))
 }
 
 impl TerminalBackend for GhosttyTerminalBackend {

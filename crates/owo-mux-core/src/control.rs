@@ -11341,7 +11341,15 @@ impl ControlServer for SimControlServer {
                         DEBUG_MODE_REQUIRED_ERROR.into(),
                     ));
                 }
-                Ok(run_debug_benchmark_suite().to_json())
+                let size = TerminalSize::new(
+                    SIM_TERMINAL_COLS,
+                    SIM_TERMINAL_ROWS,
+                    SIM_CELL_WIDTH_PX,
+                    SIM_CELL_HEIGHT_PX,
+                )
+                .map_err(|err| ControlError::ExecutionFailed(err.to_string()))?;
+                let mut vt = SimTerminalBackend::new(size);
+                Ok(run_debug_benchmark_suite(&mut vt).to_json())
             }
             ControlCommand::CaptureScreenshot {
                 window,

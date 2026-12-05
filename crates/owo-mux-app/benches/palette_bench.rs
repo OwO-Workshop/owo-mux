@@ -4,12 +4,13 @@
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::error::Error;
 use std::hint::black_box;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, compiler_fence};
 use std::time::Instant;
 
-use common::{US_PER_SEC, percentile_f64};
+use common::{MIN_SAMPLES, US_PER_SEC, WARMUP_ITERS, percentile_f64};
 use owo_mux_core::{
     DEFAULT_MAX_PALETTE_RESULTS, HostId, PaletteActionKind, PaletteCategory, PaletteItem,
     PaletteItemKind, SessionId, SessionStatus, ThemePreset, rank_palette_items,
@@ -17,10 +18,8 @@ use owo_mux_core::{
 
 /// Number of synthetic workspace file entries populated into the Command Palette benchmark corpus.
 const WORKSPACE_FILE_COUNT: usize = 10_000;
-/// Number of unmeasured warmup passes executed per query before collecting latency samples.
-const WARMUP_ITERS: usize = 3;
 /// Number of timed passes collected per query to compute `p50_us` and `p95_us`.
-const MEASURE_ITERS: usize = 25;
+const MEASURE_ITERS: usize = MIN_SAMPLES;
 /// Median percentile rank reported for query latency.
 const P50: usize = 50;
 /// 95th percentile rank reported for query latency.
@@ -91,6 +90,8 @@ struct PaletteQueryMetrics {
     p95_us: f64,
     /// Exact heap allocation count performed inside one `rank_palette_items` call.
     allocs_per_keystroke: usize,
+    /// Raw timed keystroke ranking latencies in microseconds.
+    samples_us: Vec<f64>,
 }
 
 /// Builds a deterministic 10,000-file + Sessions + Actions Command Palette corpus using generic paths.
@@ -269,11 +270,13 @@ fn bench_query(items: &[PaletteItem], query: &str) -> PaletteQueryMetrics {
         p50_us: percentile_f64(&samples_us, P50),
         p95_us: percentile_f64(&samples_us, P95),
         allocs_per_keystroke,
+        samples_us,
     }
 }
 
 /// Runs all 10,000-file Command Palette benchmark scenarios and prints a tabular summary.
-fn main() -> ExitCode {
+fn run() -> Result<(), Box<dyn Error>> {
+    common::init()?;
     let items = build_palette_corpus();
     let queries = [
         "p",
@@ -295,12 +298,27 @@ fn main() -> ExitCode {
     );
 
     for query in queries {
+        let id = format!("palette_bench/{}", query.replace(' ', "_"));
+        if !common::selected(&id) {
+            continue;
+        }
         let metrics = bench_query(&items, query);
         println!(
             "{:<16} {:>8} {:>10.1} {:>10.1} {:>18}",
             query, metrics.returned, metrics.p50_us, metrics.p95_us, metrics.allocs_per_keystroke,
         );
+        common::record(&id, "us", &metrics.samples_us)?;
     }
 
-    ExitCode::SUCCESS
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("palette_bench failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

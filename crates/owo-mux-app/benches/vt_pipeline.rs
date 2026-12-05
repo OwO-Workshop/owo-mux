@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use common::{
     BYTES_PER_KIB, BYTES_PER_KIB_USIZE, BYTES_PER_MIB, DEFAULT_CELL_HEIGHT_PX,
-    DEFAULT_CELL_WIDTH_PX, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MS_PER_SEC, NS_PER_SEC,
-    percentile_f64,
+    DEFAULT_CELL_WIDTH_PX, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MIN_SAMPLES, MS_PER_SEC,
+    NS_PER_SEC, WARMUP_ITERS, percentile_f64,
 };
 use owo_mux_app::GhosttyTerminalBackend;
 use owo_mux_core::{
@@ -24,10 +24,8 @@ use owo_mux_core::{
 const CORPUS_BYTES: usize = 10 * 1024 * 1024;
 /// Chunk sizes exercised to compare local PTY 8 KiB reads against coalesced 64 KiB batches.
 const CHUNK_SIZES: [usize; 2] = [8 * BYTES_PER_KIB_USIZE, 64 * BYTES_PER_KIB_USIZE];
-/// Number of unmeasured warmup passes executed before collecting samples.
-const WARMUP_ITERS: usize = 1;
 /// Number of timed passes collected per scenario to compute median throughput.
-const MEASURE_ITERS: usize = 3;
+const MEASURE_ITERS: usize = MIN_SAMPLES;
 /// Preallocated event buffer capacity for standalone `OscSignalScanner` passes.
 const EVENT_VEC_CAPACITY: usize = 256;
 /// Median percentile rank reported for throughput and latency.
@@ -43,6 +41,8 @@ struct PipelineMetrics {
     ns_per_kib: f64,
     /// Total decoded events (`TerminalEvent` or `TmuxControlEvent`) parsed across the 10 MiB pass.
     events_emitted: usize,
+    /// Raw timed pass durations in milliseconds.
+    durations_ms: Vec<f64>,
 }
 
 /// Builds a deterministic corpus up to `CORPUS_BYTES` by repeating `lines`, optionally stopping on whole lines.
@@ -181,6 +181,7 @@ fn summarize_pipeline(
         mib_per_sec,
         ns_per_kib,
         events_emitted,
+        durations_ms: durations.iter().map(|secs| secs * MS_PER_SEC).collect(),
     }
 }
 
@@ -301,8 +302,38 @@ fn bench_tmux_ingest(corpus: &[u8], chunk_size: usize) -> Result<PipelineMetrics
     Ok(summarize_pipeline(&durations, corpus.len(), last_events))
 }
 
+/// Prints one table row for `metrics` and records its samples as `vt_pipeline/<stage>/<corpus>/<chunk>`.
+fn report(
+    stage: &str,
+    corpus: &str,
+    chunk_label: &str,
+    metrics: &PipelineMetrics,
+) -> Result<(), Box<dyn Error>> {
+    println!(
+        "{:<18} {:<14} {:>8} {:>10.2} {:>10.2} {:>10.1} {:>10}",
+        stage,
+        corpus,
+        chunk_label,
+        metrics.median_secs * MS_PER_SEC,
+        metrics.mib_per_sec,
+        metrics.ns_per_kib,
+        metrics.events_emitted,
+    );
+    common::record(
+        &cell_id(stage, corpus, chunk_label),
+        "ms",
+        &metrics.durations_ms,
+    )
+}
+
+/// Stable metric id for one benchmark cell.
+fn cell_id(stage: &str, corpus: &str, chunk_label: &str) -> String {
+    format!("vt_pipeline/{stage}/{corpus}/{chunk_label}")
+}
+
 /// Executes all `vt_pipeline` benchmark scenarios and prints a tabular summary.
 fn run() -> Result<(), Box<dyn Error>> {
+    common::init()?;
     let size = TerminalSize::new(
         DEFAULT_TERMINAL_COLS,
         DEFAULT_TERMINAL_ROWS,
@@ -329,75 +360,37 @@ fn run() -> Result<(), Box<dyn Error>> {
     for (corpus_name, corpus) in &corpora {
         for &chunk_size in &CHUNK_SIZES {
             let chunk_label = format!("{}KiB", chunk_size / BYTES_PER_KIB_USIZE);
-
-            let ghostty = bench_ghostty_feed(corpus, chunk_size, size)?;
-            println!(
-                "{:<18} {:<14} {:>8} {:>10.2} {:>10.2} {:>10.1} {:>10}",
-                "ghostty_feed",
-                corpus_name,
-                chunk_label,
-                ghostty.median_secs * MS_PER_SEC,
-                ghostty.mib_per_sec,
-                ghostty.ns_per_kib,
-                ghostty.events_emitted,
-            );
-
-            let scanner = bench_osc_scanner(corpus, chunk_size);
-            println!(
-                "{:<18} {:<14} {:>8} {:>10.2} {:>10.2} {:>10.1} {:>10}",
-                "osc_scanner",
-                corpus_name,
-                chunk_label,
-                scanner.median_secs * MS_PER_SEC,
-                scanner.mib_per_sec,
-                scanner.ns_per_kib,
-                scanner.events_emitted,
-            );
-
-            let artifact = bench_artifact_scanner(corpus, chunk_size);
-            println!(
-                "{:<18} {:<14} {:>8} {:>10.2} {:>10.2} {:>10.1} {:>10}",
-                "artifact_scanner",
-                corpus_name,
-                chunk_label,
-                artifact.median_secs * MS_PER_SEC,
-                artifact.mib_per_sec,
-                artifact.ns_per_kib,
-                artifact.events_emitted,
-            );
+            if common::selected(&cell_id("ghostty_feed", corpus_name, &chunk_label)) {
+                let ghostty = bench_ghostty_feed(corpus, chunk_size, size)?;
+                report("ghostty_feed", corpus_name, &chunk_label, &ghostty)?;
+            }
+            if common::selected(&cell_id("osc_scanner", corpus_name, &chunk_label)) {
+                let scanner = bench_osc_scanner(corpus, chunk_size);
+                report("osc_scanner", corpus_name, &chunk_label, &scanner)?;
+            }
+            if common::selected(&cell_id("artifact_scanner", corpus_name, &chunk_label)) {
+                let artifact = bench_artifact_scanner(corpus, chunk_size);
+                report("artifact_scanner", corpus_name, &chunk_label, &artifact)?;
+            }
         }
     }
 
     let artifact_sparse = build_artifact_sparse_corpus();
     for &chunk_size in &CHUNK_SIZES {
         let chunk_label = format!("{}KiB", chunk_size / BYTES_PER_KIB_USIZE);
-        let artifact = bench_artifact_scanner(&artifact_sparse, chunk_size);
-        println!(
-            "{:<18} {:<14} {:>8} {:>10.2} {:>10.2} {:>10.1} {:>10}",
-            "artifact_scanner",
-            "artifact_mix",
-            chunk_label,
-            artifact.median_secs * MS_PER_SEC,
-            artifact.mib_per_sec,
-            artifact.ns_per_kib,
-            artifact.events_emitted,
-        );
+        if common::selected(&cell_id("artifact_scanner", "artifact_mix", &chunk_label)) {
+            let artifact = bench_artifact_scanner(&artifact_sparse, chunk_size);
+            report("artifact_scanner", "artifact_mix", &chunk_label, &artifact)?;
+        }
     }
 
     for (corpus_name, corpus) in &tmux_corpora {
         for &chunk_size in &CHUNK_SIZES {
             let chunk_label = format!("{}KiB", chunk_size / BYTES_PER_KIB_USIZE);
-            let tmux = bench_tmux_ingest(corpus, chunk_size)?;
-            println!(
-                "{:<18} {:<14} {:>8} {:>10.2} {:>10.2} {:>10.1} {:>10}",
-                "tmux_ingest",
-                corpus_name,
-                chunk_label,
-                tmux.median_secs * MS_PER_SEC,
-                tmux.mib_per_sec,
-                tmux.ns_per_kib,
-                tmux.events_emitted,
-            );
+            if common::selected(&cell_id("tmux_ingest", corpus_name, &chunk_label)) {
+                let tmux = bench_tmux_ingest(corpus, chunk_size)?;
+                report("tmux_ingest", corpus_name, &chunk_label, &tmux)?;
+            }
         }
     }
 

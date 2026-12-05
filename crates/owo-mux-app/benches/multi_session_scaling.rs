@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use common::{
     BYTES_PER_KIB_USIZE, BYTES_PER_MIB, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX,
-    DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MS_PER_SEC, NS_PER_SEC_U128, percentile_f64,
+    DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MS_PER_SEC, NS_PER_SEC_U128, WARMUP_ITERS,
+    percentile_f64,
 };
 use owo_mux_app::{GhosttyTerminalBackend, ThreadQosClass, apply_thread_qos};
 use owo_mux_core::{TerminalBackend, TerminalSize};
@@ -341,11 +342,12 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
     let offered_mib_s =
         ((total_offered_chunks as f64 * CHUNK_BYTES as f64) / BYTES_PER_MIB) / elapsed_secs;
 
+    let measured_latencies_ms = active_latencies_ms.get(WARMUP_ITERS..).unwrap_or_default();
     println!(
         "{:<16} {:>9.2} {:>9.2} {:>10.2} {:>10.2} {:>10} {:>10} {:>6}/{:<5}",
         label,
-        percentile_f64(&active_latencies_ms, P50),
-        percentile_f64(&active_latencies_ms, P99),
+        percentile_f64(measured_latencies_ms, P50),
+        percentile_f64(measured_latencies_ms, P99),
         processed_mib_s,
         offered_mib_s,
         active_dropped,
@@ -353,12 +355,18 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
         active_snapshots,
         ticks,
     );
+    common::record(&latency_id(label), "ms", measured_latencies_ms)
+}
 
-    Ok(())
+/// Metric id for one cadence's active-session delivery latency, e.g. `multi_session_scaling/60hz/active_latency`.
+fn latency_id(label: &str) -> String {
+    let cadence = label.split(' ').next().unwrap_or(label).to_lowercase();
+    format!("multi_session_scaling/{cadence}/active_latency")
 }
 
 /// Runs both 60 Hz and 120 Hz multi-session scaling scenarios.
 fn run() -> Result<(), Box<dyn Error>> {
+    common::init()?;
     let chunk_kib = CHUNK_BYTES / BYTES_PER_KIB_USIZE;
     println!(
         "=== multi_session_scaling ({SESSION_COUNT} producers @ 10 MB/s, chunk={chunk_kib}KiB, per_session_queue={CHANNEL_CAPACITY_PER_SESSION}, window={RUN_DURATION_MS}ms) ==="
@@ -376,6 +384,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     );
 
     for &(label, tick_us) in &CONSUMER_CADENCES {
+        if !common::selected(&latency_id(label)) {
+            continue;
+        }
         run_cadence_scenario(label, tick_us)?;
     }
 
