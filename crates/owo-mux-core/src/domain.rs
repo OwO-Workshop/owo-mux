@@ -215,7 +215,23 @@ pub const MAX_EXTERNAL_APP_SUBTITLE_CHARS: usize = 160;
 const fn is_shell_metacharacter(ch: char) -> bool {
     matches!(
         ch,
-        ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '{' | '}' | '\\' | '"' | '\'' | '*' | '?' | '~' | '!'
+        ';' | '|'
+            | '&'
+            | '$'
+            | '`'
+            | '('
+            | ')'
+            | '<'
+            | '>'
+            | '{'
+            | '}'
+            | '\\'
+            | '"'
+            | '\''
+            | '*'
+            | '?'
+            | '~'
+            | '!'
     )
 }
 
@@ -243,12 +259,10 @@ pub fn validate_external_app_bundle_id(raw: &str) -> Result<String, CoreError> {
             ),
         });
     }
-    if trimmed.chars().any(|ch| {
-        ch.is_control()
-            || ch.is_whitespace()
-            || is_shell_metacharacter(ch)
-            || ch == '/'
-    }) {
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || is_shell_metacharacter(ch) || ch == '/')
+    {
         return Err(CoreError::InvalidConfig {
             key: "external_app.bundle_id".into(),
             message: "bundle_id contains invalid characters".into(),

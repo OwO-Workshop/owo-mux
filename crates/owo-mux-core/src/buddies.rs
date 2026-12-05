@@ -614,7 +614,8 @@ impl BuddyStateController {
                 entry.sprite_override.as_ref(),
                 Some(BuddySpriteOverride::CustomCharacter(ch)) if ch.id() == character.id()
             ) {
-                entry.sprite_override = Some(BuddySpriteOverride::CustomCharacter(character.clone()));
+                entry.sprite_override =
+                    Some(BuddySpriteOverride::CustomCharacter(character.clone()));
             }
         }
     }

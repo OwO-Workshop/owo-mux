@@ -931,7 +931,7 @@ fn cockpit_runtime_delegates_active_hyperlink_and_output_block_queries() -> Resu
 
 #[test]
 fn extract_openable_url_span_handles_http_https_www_wrapping_punctuation_wide_glyphs_and_rejects_unsafe()
-{
+ {
     let snapshot = make_snapshot_from_rows(
         vec![
             ("see (https://example.com/a?x=1&y=2).", false),
@@ -939,9 +939,18 @@ fn extract_openable_url_span_handles_http_https_www_wrapping_punctuation_wide_gl
                 "[docs](https://en.wikipedia.org/wiki/Rust_(lang)), ok",
                 false,
             ),
-            ("visit www.example.com/docs/intro. and http://127.0.0.1:8080/ok!", false),
-            ("bad file:///etc/passwd javascript:alert(1) data:text/html,hi", false),
-            ("no foo.www.example.com a_www.example.com /www.example.com www.rs", false),
+            (
+                "visit www.example.com/docs/intro. and http://127.0.0.1:8080/ok!",
+                false,
+            ),
+            (
+                "bad file:///etc/passwd javascript:alert(1) data:text/html,hi",
+                false,
+            ),
+            (
+                "no foo.www.example.com a_www.example.com /www.example.com www.rs",
+                false,
+            ),
         ],
         66,
     );
@@ -1023,10 +1032,7 @@ fn extract_openable_url_span_handles_http_https_www_wrapping_punctuation_wide_gl
     }
 
     let wrapped = make_snapshot_from_rows(
-        vec![
-            ("prefix www.exampl", true),
-            ("e.com/a_(b). ok", false),
-        ],
+        vec![("prefix www.exampl", true), ("e.com/a_(b). ok", false)],
         17,
     );
     let expected_wrapped = TerminalLinkSpan {
@@ -1066,14 +1072,22 @@ fn extract_openable_url_span_handles_http_https_www_wrapping_punctuation_wide_gl
     for ch in "https://example.com/".chars() {
         wide_cells.push(TerminalCell::from_char(ch, TerminalCellStyle::default(), 1));
     }
-    wide_cells.push(TerminalCell::from_char('漢', TerminalCellStyle::default(), 2));
+    wide_cells.push(TerminalCell::from_char(
+        '漢',
+        TerminalCellStyle::default(),
+        2,
+    ));
     wide_cells.push(TerminalCell {
         glyph: CellGlyph::EMPTY,
         style: TerminalCellStyle::default(),
         display_width: 0,
         ..TerminalCell::blank()
     });
-    wide_cells.push(TerminalCell::from_char('a', TerminalCellStyle::default(), 1));
+    wide_cells.push(TerminalCell::from_char(
+        'a',
+        TerminalCellStyle::default(),
+        1,
+    ));
     wide_cells.push(TerminalCell::blank());
     let wide_cols = wide_cells.len() as u16;
     let wide_snapshot = TerminalSnapshot {
@@ -1100,9 +1114,10 @@ fn extract_openable_url_span_handles_http_https_www_wrapping_punctuation_wide_gl
     );
 
     let extra_www = make_snapshot_from_rows(
-        vec![
-            ("url=\"www.example.com:8080/p\" bad www.example.com:99999/x", false),
-        ],
+        vec![(
+            "url=\"www.example.com:8080/p\" bad www.example.com:99999/x",
+            false,
+        )],
         60,
     );
     assert_eq!(
@@ -1134,8 +1149,8 @@ fn resolve_cmd_hover_link_prefers_safe_osc8_spans_across_wraps_and_blocks_unsafe
     );
 
     let osc8_lookup = |col: u16, row: u16| -> Option<String> {
-        let on_first_link = (row == 0 && (19..=23).contains(&col))
-            || (row == 1 && (0..=3).contains(&col));
+        let on_first_link =
+            (row == 0 && (19..=23).contains(&col)) || (row == 1 && (0..=3).contains(&col));
         if on_first_link {
             Some("https://example.com/docs".to_string())
         } else if row == 1 && (5..=7).contains(&col) {
@@ -1230,10 +1245,13 @@ fn resolve_cmd_hover_link_prefers_safe_osc8_spans_across_wraps_and_blocks_unsafe
         scrollback: Default::default(),
     };
     assert_eq!(
-        resolve_cmd_hover_link(&wide_osc8, TerminalCellPoint { col: 2, row: 0 }, |col, row| {
-            (row == 0 && (col == 1 || col == 3))
-                .then(|| "https://example.com/cjk".to_string())
-        }),
+        resolve_cmd_hover_link(
+            &wide_osc8,
+            TerminalCellPoint { col: 2, row: 0 },
+            |col, row| {
+                (row == 0 && (col == 1 || col == 3)).then(|| "https://example.com/cjk".to_string())
+            }
+        ),
         Some(TerminalLinkSpan {
             url: "https://example.com/cjk".to_string(),
             segments: vec![TerminalLinkRowSpan {

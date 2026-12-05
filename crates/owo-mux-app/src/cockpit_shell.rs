@@ -5,9 +5,9 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -18,154 +18,132 @@ use gpui::{
     WeakEntity, Window, WindowHandle, canvas, div, prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
-    ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction, AgentContextSnapshot,
-    AgentRegistry, AgyQuotaSnapshot, AMBIENT_TARGET_FPS, AmbientPreset, AmbientSliverState,
-    AppSettings, ArtifactError,
-    ArtifactOpenRoute, ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry,
-    AttentionColorUpdate,
-    BridgesConfig,
-    BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
+    AMBIENT_TARGET_FPS, ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction,
+    AgentContextSnapshot, AgentRegistry, AgyQuotaSnapshot, AmbientPreset, AmbientSliverState,
+    AppSettings, ArtifactError, ArtifactOpenRoute, ArtifactResolver, ArtifactStateSnapshot,
+    ArtifactTarget, AssetRegistry, AttentionColorUpdate, BridgesConfig, BuddyIconId,
+    BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
     CockpitStateSnapshot, ConfiguredMuxApp, ContextDrawerWasmPluginSummary, ContextPluginId,
-    ControlCommand,
-    ControlError, CoreError, CustomAmbientSpec,
-    CustomBuddyCharacter, CycleDirection, DAILY_AUDIT_REFRESH_INTERVAL_MS, DEBUG_HUD_BAR_COUNT,
-    DEBUG_HUD_REFRESH_INTERVAL_MS,
-    DEBUG_MODE_REQUIRED_ERROR, DEFAULT_AGENT_FALLBACK, DEFAULT_MOUSE_SCROLL_MULTIPLIER,
-    DEFAULT_SPEAK_LIST_LIMIT, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS,
-    DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode, DetectedAgentKind,
-    DiscoveredArtifact, DiscoveredArtifactTarget,
+    ControlCommand, ControlError, CoreError, CustomAmbientSpec, CustomBuddyCharacter,
+    CycleDirection, DAILY_AUDIT_REFRESH_INTERVAL_MS, DEBUG_HUD_BAR_COUNT,
+    DEBUG_HUD_REFRESH_INTERVAL_MS, DEBUG_MODE_REQUIRED_ERROR, DEFAULT_AGENT_FALLBACK,
+    DEFAULT_MOUSE_SCROLL_MULTIPLIER, DEFAULT_SPEAK_LIST_LIMIT, DEFAULT_TERMINAL_FONT_SIZE_PX,
+    DEFAULT_TOAST_AUTO_DISMISS_SECS, DebugBenchmarkSuiteReport, DebugHudSnapshot,
+    DefaultSidebarMode, DetectedAgentKind, DiscoveredArtifact, DiscoveredArtifactTarget,
     DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, EasterEggClickOutcome,
     EasterEggClickTracker, ExternalAppTarget, FocusTarget, FrameTimingRingBuffer,
-    GhosttyImportReport, Host,
-    HostConnectionStatus, HostId,
-    HostKind, IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
-    LocalBuddyPack, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
-    MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig,
-    McpPolicy, NotificationSettingsUpdate, OwOAddonId, OwOUiSurface, OwOUiWebViewTarget,
-    OwoMuxConfig, center_view_for_session, open_artifact_in_browser_response,
-    open_ui_surface_response,
-    PaletteActionKind,
+    GhosttyImportReport, Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue,
+    KeepAliveController, KeyModifiers, LayoutPreset, LocalBuddyPack,
+    MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION,
+    MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig, McpPolicy, NotificationSettingsUpdate,
+    OwOAddonId, OwOUiSurface, OwOUiWebViewTarget, OwoMuxConfig, PaletteActionKind,
     PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
-    PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion, PowerSource,
-    PtyThroughputTracker, PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig,
-    RepoSlug, ResolvedArtifact,
-    RightDrawerTab,
-    SPEAK_BG_PROBE_INTERVAL_MS, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
-    SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow, SessionBackend, SessionHistory,
-    SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
-    SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem, SettingsStateSnapshot,
-    SettingsTab, SidebarMenuTarget, SidebarMode, SmartCopyTarget,
-    SpeakBridgeError, SpeakBridgePort,
-    SpeakRefreshDecision, SpeakStoreFingerprint, SpeakTabMode, StatusBarAuditPill, StatusBarInput,
-    StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
+    PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion,
+    PowerSource, PtyThroughputTracker, PumpOutcome, QuotaProvider, RegisteredWasmPanel,
+    RemoteHostConfig, RepoSlug, ResolvedArtifact, RightDrawerTab, SPEAK_BG_PROBE_INTERVAL_MS,
+    STATUS_BAR_USAGE_REFRESH_INTERVAL_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow,
+    SessionBackend, SessionHistory, SessionHistoryEntry, SessionHistoryError, SessionId,
+    SessionStatus, SessionTerminalTextSnapshot, SessionTrackerAction, SessionTrackerItem,
+    SettingsStateSnapshot, SettingsTab, SidebarMenuTarget, SidebarMode, SmartCopyTarget,
+    SpeakBridgeError, SpeakBridgePort, SpeakRefreshDecision, SpeakStoreFingerprint, SpeakTabMode,
+    StatusBarAuditPill, StatusBarInput, StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalCursor,
     TerminalKeyInput, TerminalLinkSpan, TerminalMouseAction, TerminalMouseButton,
     TerminalMouseEvent, TerminalScroll, TerminalSettings, TerminalSettingsUpdate, TerminalSize,
-    TerminalSnapshot, ThemeColors,
-    ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase,
-    TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, ToastAction, ToastActionButton, ToastCenter,
-    ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest, UiHeartbeat,
-    UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UnixSpeakBridgeClient,
-    UsageCacheState, WebViewBounds, WindowsStateSnapshot,
-    add_remote_host_to_config_path_with_legacy,
-    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
-    apply_restored_session_metadata, artifact_kind_wire_name, build_attach_pane_palette_item,
-    build_daily_audit_nudge_prompt, build_reopen_session_palette_item,
-    build_sidebar_app_menu_items, build_sidebar_menu_items,
-    build_terminal_text_palette_items,
-    build_ticket_dispatch_prompt, capture_closed_session_history_entry,
-    capture_persisted_sessions_preserving_order, clamp_mouse_scroll_multiplier,
-    clamp_terminal_font_size_px, clamp_terminal_padding_px, clear_dismissed_remote_pane,
-    current_epoch_ms, debug_hud_next_deadline_ms, decode_working_directory_path,
-    default_ambient_state_path,
+    TerminalSnapshot, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId,
+    TicketRecord, TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, ToastAction,
+    ToastActionButton, ToastCenter, ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome,
+    ToastRequest, UiHeartbeat, UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem,
+    UnixSpeakBridgeClient, UsageCacheState, WebViewBounds, WindowsStateSnapshot,
+    add_remote_host_to_config_path_with_legacy, apply_buddy_note_command,
+    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
+    artifact_kind_wire_name, build_attach_pane_palette_item, build_daily_audit_nudge_prompt,
+    build_reopen_session_palette_item, build_sidebar_app_menu_items, build_sidebar_menu_items,
+    build_terminal_text_palette_items, build_ticket_dispatch_prompt,
+    capture_closed_session_history_entry, capture_persisted_sessions_preserving_order,
+    center_view_for_session, clamp_mouse_scroll_multiplier, clamp_terminal_font_size_px,
+    clamp_terminal_padding_px, clear_dismissed_remote_pane, current_epoch_ms,
+    debug_hud_next_deadline_ms, decode_working_directory_path, default_ambient_state_path,
     default_assets_dir, default_ghostty_config_paths, default_session_history_path,
     default_sessions_state_path, default_settings_path, detect_owo_control_installed,
-    detect_owo_speak_installed,
-    encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick, execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    detect_owo_speak_installed, encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick,
+    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
     expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
-    find_matching_session_for_configured_app,
-    format_dropped_paths, format_shell_path, group_tickets, handle_removed_keep_alive_popover,
-    is_safe_openable_url, is_unsafe_paste, is_ticket_sync_stale, is_valid_agent_command,
-    load_ambient_state, load_app_settings_or_default, load_default_configured_mux_apps,
-    load_ghostty_config_file,
-    load_session_history, load_sessions_state, match_configured_repo_for_dir,
-    merge_repo_ticket_records, merge_session_telemetry_with_structured, normalize_html_artifact_path,
-    parse_local_pack_character_id, persisted_adoption_target_index,
-    plan_worktree_dispatch_with_registry, probe_speak_store_fingerprint,
-    project_status_bar_audit_pill, project_status_bar_for_agent, quota_provider_for_agent,
-    record_dismissed_remote_pane,
-    remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
-    resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_lifecycle_command,
-    resolve_and_parse_ghostty_import, resolve_launch_invocation, resolve_owo_cli_binary,
-    resolve_relative_artifact_path, resolve_restored_working_directory, resolve_cmd_hover_link,
+    find_matching_session_for_configured_app, format_dropped_paths, format_shell_path,
+    group_tickets, handle_removed_keep_alive_popover, is_safe_openable_url, is_ticket_sync_stale,
+    is_unsafe_paste, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
+    load_default_configured_mux_apps, load_ghostty_config_file, load_session_history,
+    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
+    merge_session_telemetry_with_structured, normalize_html_artifact_path,
+    open_artifact_in_browser_response, open_ui_surface_response, parse_local_pack_character_id,
+    persisted_adoption_target_index, plan_worktree_dispatch_with_registry,
+    probe_speak_store_fingerprint, project_status_bar_audit_pill, project_status_bar_for_agent,
+    quota_provider_for_agent, record_dismissed_remote_pane, remove_remote_host_from_config_path,
+    remove_remote_host_from_config_path_with_legacy, resolve_active_context_plugin,
+    resolve_active_session_repo, resolve_addon_lifecycle_command, resolve_and_parse_ghostty_import,
+    resolve_cmd_hover_link, resolve_launch_invocation, resolve_owo_cli_binary,
+    resolve_relative_artifact_path, resolve_restored_working_directory,
     resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
     resolve_target_session_id, run_debug_benchmark_suite, sanitize_speak_terminal_insert_text,
     select_agy_quota_pool_for_model, serialize_ambient_state, serialize_ambients_list_payload,
     serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
     serialize_close_result, serialize_cockpit_state, serialize_configured_apps_payload,
-    serialize_cycle_result,
-    serialize_debug_hud_toggle_payload, serialize_dismiss_toasts_payload,
-    serialize_dispatch_launcher_payload,
-    serialize_dispatch_result, serialize_ghostty_import_payload, serialize_keep_alive_payload,
-    serialize_launch_configured_app_payload, serialize_layout_payload, serialize_navigate_ui_payload, serialize_palettes_list_payload,
-    serialize_panels_payload, serialize_send_toast_payload, serialize_session_history,
-    serialize_sessions_state, serialize_settings_state_payload, serialize_terminal_themes_payload,
-    serialize_tickets_payload, serialize_tickets_state_payload,
-    session_id_to_json, should_auto_adopt_discovered_remote_pane,
+    serialize_cycle_result, serialize_debug_hud_toggle_payload, serialize_dismiss_toasts_payload,
+    serialize_dispatch_launcher_payload, serialize_dispatch_result,
+    serialize_ghostty_import_payload, serialize_keep_alive_payload,
+    serialize_launch_configured_app_payload, serialize_layout_payload,
+    serialize_navigate_ui_payload, serialize_palettes_list_payload, serialize_panels_payload,
+    serialize_send_toast_payload, serialize_session_history, serialize_sessions_state,
+    serialize_settings_state_payload, serialize_terminal_themes_payload, serialize_tickets_payload,
+    serialize_tickets_state_payload, session_id_to_json, should_auto_adopt_discovered_remote_pane,
     should_auto_refresh_visible_tickets, should_probe_speak_bridge, speak_next_deadline_ms,
     step_toast_auto_dismiss_secs, tickets_next_deadline_ms, validate_font_family,
 };
 
+use crate::agent_shim::{apply_harness_status_line, status_line_launcher};
 use crate::app_adapters::{
     AppBellPlayer, AppPowerAssertion, AppSessionBackend, AppTerminalBackend,
 };
-use crate::buddy_sprites::{decode_pack_strip_png, decode_rgba_png};
-use crate::control_socket::{self, PtySessionPidProvider, UnixControlListener};
-use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::artifact_snapshot::{
     ArtifactSnapshotCache, ArtifactSnapshotCacheKey, CapturedArtifactSnapshot,
     OffscreenArtifactSnapshotter,
 };
+use crate::buddy_sprites::{decode_pack_strip_png, decode_rgba_png};
+use crate::control_socket::{self, PtySessionPidProvider, UnixControlListener};
+use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::file_index::join_workspace_path;
 use crate::gh_tickets::{GhTicketSource, load_tickets_config};
 use crate::lid_sleep::{
     EngageOutcome, LID_SLEEP_APPROVAL_DEDUPE_KEY, LID_SLEEP_MARKER_FILE_NAME,
-    LID_SLEEP_MIN_BATTERY_PERCENT, LID_SLEEP_WATCHDOG_GRACE, LidSleepAction, LidSleepInputs, LidSleepState,
-    LiveSleepOverride, SleepOverride, count_live_local_sessions, engage_lid_sleep_override,
-    reconcile_lid_sleep, recover_stale_lid_sleep_marker, release_lid_sleep_override,
+    LID_SLEEP_MIN_BATTERY_PERCENT, LID_SLEEP_WATCHDOG_GRACE, LidSleepAction, LidSleepInputs,
+    LidSleepState, LiveSleepOverride, SleepOverride, count_live_local_sessions,
+    engage_lid_sleep_override, reconcile_lid_sleep, recover_stale_lid_sleep_marker,
+    release_lid_sleep_override,
 };
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_capture;
 use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_environment};
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
-use crate::agent_shim::{apply_harness_status_line, status_line_launcher};
-use owo_mux_core::{
-    enable_status_line_in_settings_file, format_uuid_v4, has_markdown_structure,
-    resolve_harness_status_line_script, selection_to_markdown,
-};
-#[cfg(any(test, feature = "sim-harness"))]
-use owo_mux_core::{SpeakSnippet, SpeakStatus, SpeakTranscriptSummary};
 #[cfg(any(test, feature = "sim-harness"))]
 use crate::panels::ArtifactPreviewStatus;
 use crate::panels::{
     AddonLifecycleState, AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps,
-    ArtifactPanelHost, ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
-    CenterStageWebViewHost, CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome, MonitorHostPill,
+    ArtifactPanelHost, ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState,
+    BuddyCharacterPickerState, BuddyCharacterPickerViewport, CenterStageWebViewHost,
+    CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome, MonitorHostPill,
     PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
-    RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
-    SessionTrackerState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
-    SidebarItemSpan, SpeakFilterTab, SystemMonitorRenderProps, SystemMonitorState,
-    TicketDetailModalState, TicketsPanelState, TranscriptsPanelState, ZoomModalState,
-    ZoomModalViewport,
+    RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState, SessionTrackerState,
+    SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget, SidebarItemSpan,
+    SpeakFilterTab, SystemMonitorRenderProps, SystemMonitorState, TicketDetailModalState,
+    TicketsPanelState, TranscriptsPanelState, ZoomModalState, ZoomModalViewport,
     active_builtin_icon_for_session, apply_buddy_picker_sprite, artifact_row_subtitle,
     compute_artifact_preview_layout, detect_completed_tickets, detect_installed_agents,
     drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
     render_ambient_sliver, render_ambient_style_popover_overlay, render_buddy_character_picker,
     render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
-    render_debug_hud_right_overlay, render_right_drawer,
-    render_runbook_step_popover, render_session_tracker,
-    render_sidebar_panel, render_status_bar, render_system_monitor_modal,
+    render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
+    render_session_tracker, render_sidebar_panel, render_status_bar, render_system_monitor_modal,
     render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
     sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
     select_buddy_picker_local_pack, select_buddy_picker_pack,
@@ -216,6 +194,12 @@ use crate::worktree_dispatch::{
 };
 use crate::{
     LaunchOptions, ResetLayout, ToggleCommandPalette, ToggleSystemMonitor, ToggleTicketsKanban,
+};
+#[cfg(any(test, feature = "sim-harness"))]
+use owo_mux_core::{SpeakSnippet, SpeakStatus, SpeakTranscriptSummary};
+use owo_mux_core::{
+    enable_status_line_in_settings_file, format_uuid_v4, has_markdown_structure,
+    resolve_harness_status_line_script, selection_to_markdown,
 };
 
 /// Maximum idle sleep between `UiHeartbeat` refreshes (0.5 Hz, well inside `health`'s 5 s stall threshold).
@@ -493,9 +477,11 @@ fn resolve_status_bar_quota(
                     CachedQuotaPayload::Single(state) => {
                         (state.clone(), cached.estimated_now_epoch_secs(), None)
                     }
-                    CachedQuotaPayload::Antigravity(_) => {
-                        (UsageCacheState::Missing, cached.estimated_now_epoch_secs(), None)
-                    }
+                    CachedQuotaPayload::Antigravity(_) => (
+                        UsageCacheState::Missing,
+                        cached.estimated_now_epoch_secs(),
+                        None,
+                    ),
                 },
                 None => (UsageCacheState::Missing, fallback_now_epoch_secs, None),
             }
@@ -2068,14 +2054,15 @@ impl CockpitShell {
             .push(fixture.tickets_repo.clone());
         let mut tickets = TicketsPanelState::new(tickets_config, None);
         tickets.current_repo = Some(fixture.tickets_repo.clone());
-        tickets.discovered_repos.insert(fixture.tickets_repo.clone());
+        tickets
+            .discovered_repos
+            .insert(fixture.tickets_repo.clone());
         tickets.records = fixture.tickets.clone();
         tickets.record_repo_synced(&fixture.tickets_repo, fixture.now_ms);
         tickets.rebuild_grouped(runtime.controller());
 
-        let mut keep_alive = KeepAliveController::new(AppPowerAssertion::sim(
-            fixture.power_environment,
-        ));
+        let mut keep_alive =
+            KeepAliveController::new(AppPowerAssertion::sim(fixture.power_environment));
         if fixture.keep_alive_enabled {
             let _ = keep_alive.enable()?;
             let _ = keep_alive.apply_probed_environment(fixture.power_environment);
@@ -2487,9 +2474,12 @@ impl CockpitShell {
             }
             cx.notify();
         } else if self.center_webview.close_active_tab() {
-            self.notify_panels(PanelDirtyMask::SIDEBAR
-                .union(PanelDirtyMask::TERMINAL)
-                .union(PanelDirtyMask::SHELL_CHROME), cx);
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR
+                    .union(PanelDirtyMask::TERMINAL)
+                    .union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
             cx.notify();
         }
     }
@@ -2626,11 +2616,15 @@ impl CockpitShell {
         }
         self.debug_pty_tracker.clear();
         let now_ms = self.elapsed_ms();
-        self.debug_pty_tracker.record_chunk(pty_bytes, vt_parse_us, now_ms);
+        self.debug_pty_tracker
+            .record_chunk(pty_bytes, vt_parse_us, now_ms);
         self.debug_sim_remote_latency_ms = remote_latency_ms;
         self.debug_benchmark_running = false;
         self.debug_benchmark_report = Some(benchmark_report);
-        self.notify_panels(PanelDirtyMask::STATUS_BAR.union(PanelDirtyMask::SHELL_CHROME), cx);
+        self.notify_panels(
+            PanelDirtyMask::STATUS_BAR.union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
         cx.notify();
     }
 
@@ -2862,7 +2856,10 @@ impl CockpitShell {
 
     /// Returns `true` when the Right Context Drawer is completely hidden (`0 px`).
     fn is_right_drawer_hidden(&self) -> bool {
-        self.runtime.controller().active_right_drawer_tab().is_none()
+        self.runtime
+            .controller()
+            .active_right_drawer_tab()
+            .is_none()
     }
 
     /// Returns `true` when at least one live Session displays a yellow (`NeedsAttention`) or red (`Error`) breathing outline.
@@ -2951,23 +2948,30 @@ impl CockpitShell {
                 None
             };
             let status_bar_deadline = if self.is_status_bar_audit_pill_visible() {
-                self.status_bar_breathing_next_ms.or_else(|| {
-                    status_bar_breathing_next_deadline_ms(now_ms, true)
-                })
+                self.status_bar_breathing_next_ms
+                    .or_else(|| status_bar_breathing_next_deadline_ms(now_ms, true))
             } else {
                 None
             };
             let audit_refresh_deadline = if !self.sim_mode && self.app_settings.status_bar.visible {
                 self.active_daily_audit_target()
                     .and_then(|(_, _, _, key)| self.daily_audit_by_key.get(&key))
-                    .map(|cached| cached.fetched_at_ms.saturating_add(DAILY_AUDIT_REFRESH_INTERVAL_MS))
+                    .map(|cached| {
+                        cached
+                            .fetched_at_ms
+                            .saturating_add(DAILY_AUDIT_REFRESH_INTERVAL_MS)
+                    })
             } else {
                 None
             };
-            [sidebar_deadline, status_bar_deadline, audit_refresh_deadline]
-                .into_iter()
-                .flatten()
-                .fold(with_speak, u64::min)
+            [
+                sidebar_deadline,
+                status_bar_deadline,
+                audit_refresh_deadline,
+            ]
+            .into_iter()
+            .flatten()
+            .fold(with_speak, u64::min)
         } else {
             with_speak
         };
@@ -3005,19 +3009,14 @@ impl CockpitShell {
     /// Returns `true` when at least one adopted PTY Session tracks an external app OS `pid` (0 Hz check when `false`).
     fn has_pid_tracked_adopted_session(&self) -> bool {
         !self.sim_mode
-            && self
-                .runtime
-                .controller()
-                .sessions()
-                .iter()
-                .any(|session| {
-                    session.is_adopted_external_app()
-                        && session
-                            .external_app
-                            .as_ref()
-                            .and_then(|target| target.pid)
-                            .is_some()
-                })
+            && self.runtime.controller().sessions().iter().any(|session| {
+                session.is_adopted_external_app()
+                    && session
+                        .external_app
+                        .as_ref()
+                        .and_then(|target| target.pid)
+                        .is_some()
+            })
     }
 
     /// Checks OS PID liveness for adopted PTY external apps and restores any whose external process exited.
@@ -3656,11 +3655,7 @@ impl CockpitShell {
             }
             LidSleepAction::Release => {
                 if let Err(err) = self.release_lid_sleep_marker() {
-                    self.warn_lid_sleep(
-                        "Lid sleep stays off until OwO quits",
-                        err.to_string(),
-                        cx,
-                    );
+                    self.warn_lid_sleep("Lid sleep stays off until OwO quits", err.to_string(), cx);
                 }
                 cx.notify();
             }
@@ -4109,8 +4104,10 @@ impl CockpitShell {
             ControlCommand::NavigateUi {
                 target: UiNavigationTarget::BorderlessFullScreen { enabled },
             } => {
-                let target_name = UiNavigationTarget::BorderlessFullScreen { enabled }.target_wire_name();
-                let action_name = UiNavigationTarget::BorderlessFullScreen { enabled }.action_wire_name();
+                let target_name =
+                    UiNavigationTarget::BorderlessFullScreen { enabled }.target_wire_name();
+                let action_name =
+                    UiNavigationTarget::BorderlessFullScreen { enabled }.action_wire_name();
                 let window_handle = self.window_handle;
                 cx.spawn(async move |this, cx| {
                     if timed_out.load(Ordering::SeqCst) {
@@ -4743,9 +4740,12 @@ impl CockpitShell {
                     _ => self.center_webview.close_active_tab(),
                 };
                 self.pending_terminal_focus = true;
-                self.notify_panels(PanelDirtyMask::SIDEBAR
-                .union(PanelDirtyMask::TERMINAL)
-                .union(PanelDirtyMask::SHELL_CHROME), cx);
+                self.notify_panels(
+                    PanelDirtyMask::SIDEBAR
+                        .union(PanelDirtyMask::TERMINAL)
+                        .union(PanelDirtyMask::SHELL_CHROME),
+                    cx,
+                );
                 let mut out = BTreeMap::new();
                 out.insert("closed".into(), JsonValue::Bool(true));
                 out.insert("had_active_view".into(), JsonValue::Bool(had_active_view));
@@ -5265,8 +5265,11 @@ impl CockpitShell {
                         true,
                     ),
                     None => (
-                        self.runtime
-                            .register_external_app_session(title, target, folder.as_deref()),
+                        self.runtime.register_external_app_session(
+                            title,
+                            target,
+                            folder.as_deref(),
+                        ),
                         false,
                     ),
                 };
@@ -5427,7 +5430,10 @@ impl CockpitShell {
                     .controller()
                     .session(resolved_id)
                     .is_some_and(|session| session.is_external_app());
-                if activate && !is_external_app && let Err(err) = self.ensure_window_activatable(cx) {
+                if activate
+                    && !is_external_app
+                    && let Err(err) = self.ensure_window_activatable(cx)
+                {
                     return (Err(err), false);
                 }
                 let previous_active = self.runtime.controller().active_session_id();
@@ -6739,9 +6745,12 @@ impl CockpitShell {
             && self.center_webview.show_terminal();
         self.sync_center_stage_to_active_session();
         if artifact_closed || !self.center_webview.is_terminal() {
-            self.notify_panels(PanelDirtyMask::SIDEBAR
-                .union(PanelDirtyMask::TERMINAL)
-                .union(PanelDirtyMask::SHELL_CHROME), cx);
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR
+                    .union(PanelDirtyMask::TERMINAL)
+                    .union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
         }
         self.dismiss_transient_overlays();
         self.last_terminal_pointer_position = None;
@@ -7643,10 +7652,7 @@ impl CockpitShell {
             ambient_picker_open: self.ambient_sliver.is_picker_open(),
             system_monitor_open: self.system_monitor.is_some(),
             session_tracker_open: self.session_tracker.is_some(),
-            runbook_popover_ticket_id: self
-                .tickets
-                .active_runbook_popover_ticket_id()
-                .cloned(),
+            runbook_popover_ticket_id: self.tickets.active_runbook_popover_ticket_id().cloned(),
             debug_hud_open: self.debug_hud_open,
             sidebar_mode: self.sidebar_mode,
             right_tab: self.runtime.controller().active_right_drawer_tab(),
@@ -8429,9 +8435,9 @@ impl CockpitShell {
         let resolved_path = match path {
             Some(explicit) => explicit.to_path_buf(),
             None => {
-                let home = std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .ok_or_else(|| "HOME is not set; pass an explicit Ghostty config path".to_string())?;
+                let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+                    "HOME is not set; pass an explicit Ghostty config path".to_string()
+                })?;
                 default_ghostty_config_paths(&home)
                     .into_iter()
                     .find(|candidate| candidate.exists())
@@ -9233,8 +9239,10 @@ impl CockpitShell {
         if !effective_open {
             self.debug_hud_next_refresh_ms = None;
         } else if !self.sim_mode {
-            self.debug_hud_next_refresh_ms =
-                Some(self.elapsed_ms().saturating_add(DEBUG_HUD_REFRESH_INTERVAL_MS));
+            self.debug_hud_next_refresh_ms = Some(
+                self.elapsed_ms()
+                    .saturating_add(DEBUG_HUD_REFRESH_INTERVAL_MS),
+            );
         }
         self.reschedule_deadline_timer(cx);
         self.notify_panels(
@@ -9588,7 +9596,9 @@ impl CockpitShell {
             .active_structured_context_target()
             .map(|(session_id, _)| session_id);
         let needs_initial_metrics = self.app_settings.status_bar.show_system_summary
-            && !self.last_system_metrics_by_host.contains_key(&target_host_id);
+            && !self
+                .last_system_metrics_by_host
+                .contains_key(&target_host_id);
         let needs_initial_usage = self
             .status_bar_needs_plan_usage_polling(&target_host_id, target_provider)
             && !self
@@ -10726,13 +10736,17 @@ impl CockpitShell {
         self.reconcile_speak_installed(speak_now, cx);
         if self.addons_state.installed_flags != prev_flags || self.owo_cli_installed != prev_owo_cli
         {
-            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SIDEBAR), cx);
+            self.notify_panels(
+                PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SIDEBAR),
+                cx,
+            );
         }
     }
 
     /// Applies an updated passive `speak_installed` detection result, clearing or warming the `OwO Speak` bridge cleanly.
     fn reconcile_speak_installed(&mut self, installed: bool, cx: &mut Context<Self>) {
-        self.addons_state.set_installed(OwOAddonId::Speak, installed);
+        self.addons_state
+            .set_installed(OwOAddonId::Speak, installed);
         if self.speak_installed == installed {
             return;
         }
@@ -10856,7 +10870,8 @@ impl CockpitShell {
         if mode != SpeakTabMode::Hidden && !self.sim_mode {
             let installed = self.probe_speak_installed_passive();
             self.speak_installed = installed;
-            self.addons_state.set_installed(OwOAddonId::Speak, installed);
+            self.addons_state
+                .set_installed(OwOAddonId::Speak, installed);
             self.speak_last_install_probe_ms = Some(self.elapsed_ms());
         }
         let now_visible = self.effective_speak_transcripts_enabled();
@@ -11188,24 +11203,23 @@ impl CockpitShell {
                 let status = client.fetch_status()?;
                 let page = client.list_transcripts(0, DEFAULT_SPEAK_LIST_LIMIT)?;
                 let snippets = client.list_snippets().unwrap_or_default();
-                let refreshed_detail =
-                    if let Some((open_id, prev_updated_ms)) = open_detail_key {
-                        let summary_changed = page
-                            .transcripts
-                            .iter()
-                            .find(|item| item.id == open_id)
-                            .is_some_and(|item| item.updated_at_unix_ms != prev_updated_ms);
-                        let status_newer = status
-                            .latest_updated_at_unix_ms
-                            .is_some_and(|latest| latest > prev_updated_ms);
-                        if force_refresh_detail || summary_changed || status_newer {
-                            client.get_transcript(&open_id).ok()
-                        } else {
-                            None
-                        }
+                let refreshed_detail = if let Some((open_id, prev_updated_ms)) = open_detail_key {
+                    let summary_changed = page
+                        .transcripts
+                        .iter()
+                        .find(|item| item.id == open_id)
+                        .is_some_and(|item| item.updated_at_unix_ms != prev_updated_ms);
+                    let status_newer = status
+                        .latest_updated_at_unix_ms
+                        .is_some_and(|latest| latest > prev_updated_ms);
+                    if force_refresh_detail || summary_changed || status_newer {
+                        client.get_transcript(&open_id).ok()
                     } else {
                         None
-                    };
+                    }
+                } else {
+                    None
+                };
                 Ok::<_, SpeakBridgeError>((status, page, snippets, refreshed_detail))
             })
             .await;
@@ -11409,7 +11423,11 @@ impl CockpitShell {
                     return;
                 }
                 self.active_context_override = Some(ContextPluginId::Control);
-                if self.runtime.controller().active_right_drawer_tab().is_none()
+                if self
+                    .runtime
+                    .controller()
+                    .active_right_drawer_tab()
+                    .is_none()
                     && let Err(err) = self
                         .runtime
                         .select_right_drawer_tab(RightDrawerTab::Tickets)
@@ -11429,7 +11447,11 @@ impl CockpitShell {
                     return;
                 }
                 self.active_context_override = Some(ContextPluginId::Wasm(panel_id));
-                if self.runtime.controller().active_right_drawer_tab().is_none()
+                if self
+                    .runtime
+                    .controller()
+                    .active_right_drawer_tab()
+                    .is_none()
                     && let Err(err) = self
                         .runtime
                         .select_right_drawer_tab(RightDrawerTab::Artifact)
@@ -12281,8 +12303,8 @@ impl CockpitShell {
         if !audit_pill_visible {
             self.status_bar_breathing_next_ms = None;
         }
-        let audit_breathing_changed =
-            self.window_is_active && (self.status_bar_breathing_next_ms.is_some() != audit_pill_visible);
+        let audit_breathing_changed = self.window_is_active
+            && (self.status_bar_breathing_next_ms.is_some() != audit_pill_visible);
         if self.tickets.current_repo != previous_current_repo
             || self.tickets.sync_phase.is_syncing() != previous_syncing
             || audit_breathing_changed
@@ -12677,9 +12699,11 @@ impl CockpitShell {
             self.artifact_snapshotter.cancel();
             self.artifact_preview_host.close();
             if let Some(fetch_gen) = existing_fetch_generation {
-                let _ = self
-                    .artifact_hover_preview
-                    .complete_preview_ready(fetch_gen, &key, cached_image);
+                let _ = self.artifact_hover_preview.complete_preview_ready(
+                    fetch_gen,
+                    &key,
+                    cached_image,
+                );
             } else {
                 self.artifact_hover_preview
                     .set_preview_ready(key, title, cached_image);
@@ -12729,13 +12753,7 @@ impl CockpitShell {
                 .artifact_hover_preview
                 .set_preview_loading(key.clone(), title.clone()),
         };
-        self.start_artifact_preview_snapshot(
-            fetch_generation,
-            key,
-            target_url,
-            cache_key,
-            cx,
-        );
+        self.start_artifact_preview_snapshot(fetch_generation, key, target_url, cache_key, cx);
         self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
     }
 
@@ -12754,13 +12772,16 @@ impl CockpitShell {
         let (wakeup_signal, wakeup_rx) = wakeup_channel();
         let slot_for_callback = Arc::clone(&result_slot);
 
-        if let Err(err) = self.artifact_snapshotter.capture_url(&target_url, move |res| {
-            match slot_for_callback.lock() {
-                Ok(mut guard) => *guard = Some(res),
-                Err(poisoned) => *poisoned.into_inner() = Some(res),
-            }
-            wakeup_signal.signal();
-        }) {
+        if let Err(err) = self
+            .artifact_snapshotter
+            .capture_url(&target_url, move |res| {
+                match slot_for_callback.lock() {
+                    Ok(mut guard) => *guard = Some(res),
+                    Err(poisoned) => *poisoned.into_inner() = Some(res),
+                }
+                wakeup_signal.signal();
+            })
+        {
             self.artifact_preview_host.close();
             let _ = self.artifact_hover_preview.complete_preview_error(
                 fetch_generation,
@@ -12797,10 +12818,11 @@ impl CockpitShell {
                         shell
                             .artifact_snapshot_cache
                             .insert(cache_key, captured.image);
-                        if shell
-                            .artifact_hover_preview
-                            .complete_preview_ready(fetch_generation, &key, image)
-                        {
+                        if shell.artifact_hover_preview.complete_preview_ready(
+                            fetch_generation,
+                            &key,
+                            image,
+                        ) {
                             shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
                         }
                     }
@@ -13140,7 +13162,8 @@ impl CockpitShell {
             self.artifact_preview_snapshot_task = None;
             self.artifact_snapshotter.cancel();
             self.artifact_preview_host.close();
-            self.artifact_hover_preview.set_preview_link_card(key, title);
+            self.artifact_hover_preview
+                .set_preview_link_card(key, title);
             self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
             return;
         }
@@ -13446,9 +13469,12 @@ impl CockpitShell {
                     self.last_error = Some(err.to_string());
                 }
                 self.sync_modal_webview_occlusion();
-                self.notify_panels(PanelDirtyMask::SIDEBAR
-                .union(PanelDirtyMask::TERMINAL)
-                .union(PanelDirtyMask::SHELL_CHROME), cx);
+                self.notify_panels(
+                    PanelDirtyMask::SIDEBAR
+                        .union(PanelDirtyMask::TERMINAL)
+                        .union(PanelDirtyMask::SHELL_CHROME),
+                    cx,
+                );
             }
             SidebarMenuTarget::ConfiguredApp { app_id } => {
                 if let Err(err) = self.launch_or_focus_configured_app(&app_id, Some(window), cx) {
@@ -13502,12 +13528,13 @@ impl CockpitShell {
         let home_dir = std::env::var_os("HOME")
             .map(PathBuf::from)
             .or_else(|| self.sim_mode.then(|| PathBuf::from("/Users/sim")));
-        let (program, args) = resolve_launch_invocation(&app, home_dir.as_deref()).map_err(
-            |err| ControlError::InvalidParams {
-                tool: "launch_configured_app".into(),
-                message: err.to_string(),
-            },
-        )?;
+        let (program, args) =
+            resolve_launch_invocation(&app, home_dir.as_deref()).map_err(|err| {
+                ControlError::InvalidParams {
+                    tool: "launch_configured_app".into(),
+                    message: err.to_string(),
+                }
+            })?;
 
         if let Some(existing_id) =
             find_matching_session_for_configured_app(self.runtime.controller().sessions(), &app)
@@ -13566,7 +13593,9 @@ impl CockpitShell {
                         app.id
                     ))
                 })?;
-            let child_pid = (!is_open_wrapper).then(|| child.id()).filter(|&pid| pid > 0);
+            let child_pid = (!is_open_wrapper)
+                .then(|| child.id())
+                .filter(|&pid| pid > 0);
             let _ = std::thread::Builder::new()
                 .name(format!("owo-app-reap-{}", app.id))
                 .spawn(move || {
@@ -13575,20 +13604,20 @@ impl CockpitShell {
             child_pid
         };
 
-        let target = app
-            .to_external_app_target(spawned_pid)
-            .map_err(|err| ControlError::InvalidParams {
-                tool: "launch_configured_app".into(),
-                message: err.to_string(),
-            })?;
+        let target =
+            app.to_external_app_target(spawned_pid)
+                .map_err(|err| ControlError::InvalidParams {
+                    tool: "launch_configured_app".into(),
+                    message: err.to_string(),
+                })?;
         let session_id = self.runtime.register_external_app_session(
             app.title.clone(),
             target,
             app.folder.as_deref(),
         )?;
-        let _ = self
-            .runtime
-            .set_session_status_with_subtitle(session_id, SessionStatus::Running, None);
+        let _ =
+            self.runtime
+                .set_session_status_with_subtitle(session_id, SessionStatus::Running, None);
 
         self.dismiss_transient_overlays();
         self.center_webview.show_terminal();
@@ -13759,8 +13788,8 @@ impl CockpitShell {
                             self.sync_modal_webview_occlusion();
                             self.notify_panels(
                                 PanelDirtyMask::SIDEBAR
-                .union(PanelDirtyMask::TERMINAL)
-                .union(PanelDirtyMask::SHELL_CHROME),
+                                    .union(PanelDirtyMask::TERMINAL)
+                                    .union(PanelDirtyMask::SHELL_CHROME),
                                 cx,
                             );
                         }
@@ -13955,8 +13984,10 @@ impl CockpitShell {
                 if !is_current {
                     if let Ok(fetched) = &fetch_result {
                         cache.remove_fetch_dir(&fetched.fetch_dir);
-                    } else if matches!(fetch_result, Err(RemoteArtifactError::RemoteNotFound { .. }))
-                        && let Some((key, expected_seq)) = artifact_origin
+                    } else if matches!(
+                        fetch_result,
+                        Err(RemoteArtifactError::RemoteNotFound { .. })
+                    ) && let Some((key, expected_seq)) = artifact_origin
                     {
                         shell.prune_missing_discovered_artifact(
                             key.session_id,
@@ -13988,8 +14019,8 @@ impl CockpitShell {
                                 shell.sync_modal_webview_occlusion();
                                 shell.notify_panels(
                                     PanelDirtyMask::SIDEBAR
-                .union(PanelDirtyMask::TERMINAL)
-                .union(PanelDirtyMask::SHELL_CHROME),
+                                        .union(PanelDirtyMask::TERMINAL)
+                                        .union(PanelDirtyMask::SHELL_CHROME),
                                     cx,
                                 );
                             }
@@ -14377,8 +14408,10 @@ impl CockpitShell {
             }
             if self.should_blink_cursor() {
                 if self.cursor_blink_next_toggle_ms.is_none() {
-                    self.cursor_blink_next_toggle_ms =
-                        Some(self.elapsed_ms().saturating_add(CURSOR_BLINK_HALF_PERIOD_MS));
+                    self.cursor_blink_next_toggle_ms = Some(
+                        self.elapsed_ms()
+                            .saturating_add(CURSOR_BLINK_HALF_PERIOD_MS),
+                    );
                     self.reschedule_deadline_timer_if_sooner(cx);
                 }
             } else {
@@ -14705,9 +14738,7 @@ impl CockpitShell {
         };
         if is_cmd_click_open_url_gesture(event.click_count, to_key_modifiers(event.modifiers)) {
             self.terminal_selection.clear();
-            if !had_open_overlay
-                && let Some(link) = self.resolve_terminal_link_at(event.position)
-            {
+            if !had_open_overlay && let Some(link) = self.resolve_terminal_link_at(event.position) {
                 self.last_error = None;
                 cx.open_url(&link.url);
             }
@@ -16342,142 +16373,144 @@ impl CockpitShell {
             .on_scroll_wheel(cx.listener(|shell, event, _window, cx| {
                 shell.handle_scroll_wheel(event, cx);
             }))
-            .child(if let Some((ext_session_id, ext_title, ext_status, ext_subtitle)) =
-                active_external_app
-            {
-                let shell_for_bounds = cx.entity().clone();
-                let bounds_tracker = canvas(
-                    move |bounds, window, cx| {
-                        shell_for_bounds.update(cx, |shell, _cx| {
-                            shell.record_stage_local_bounds(bounds);
-                            shell.sync_stage_rect_from_window(window);
-                        });
-                    },
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .inset_0();
-                let status_text = match ext_status {
-                    SessionStatus::Running => "Running",
-                    SessionStatus::NeedsAttention => "Needs Attention",
-                    SessionStatus::Error => "Error",
-                    SessionStatus::Stopped => "Stopped",
-                };
-                let status_color = match ext_status {
-                    SessionStatus::Running => colors.status_running,
-                    SessionStatus::NeedsAttention => colors.status_attention,
-                    SessionStatus::Error => colors.status_error,
-                    SessionStatus::Stopped => colors.text_muted,
-                };
-                div()
-                    .id("external-app-stage-placeholder")
-                    .relative()
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .when(ambient_visible, |el| {
-                        el.pt(px(AMBIENT_TERMINAL_TOP_INSET_PX))
-                    })
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .child(bounds_tracker)
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(colors.text_primary))
-                            .child(format!("External App · {ext_title}")),
+            .child(
+                if let Some((ext_session_id, ext_title, ext_status, ext_subtitle)) =
+                    active_external_app
+                {
+                    let shell_for_bounds = cx.entity().clone();
+                    let bounds_tracker = canvas(
+                        move |bounds, window, cx| {
+                            shell_for_bounds.update(cx, |shell, _cx| {
+                                shell.record_stage_local_bounds(bounds);
+                                shell.sync_stage_rect_from_window(window);
+                            });
+                        },
+                        |_, (), _, _| {},
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(rgb(status_color))
-                            .child(status_text)
-                            .when_some(ext_subtitle, |el, sub| {
-                                el.child(
-                                    div()
-                                        .text_color(rgb(colors.text_secondary))
-                                        .child(format!("· {sub}")),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("external-app-focus-button")
-                            .px_3()
-                            .py_1p5()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(colors.border_accent))
-                            .bg(rgb(colors.bg_surface))
-                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(rgb(colors.text_primary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |shell, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    shell.activate_external_app_for_session(ext_session_id);
-                                    cx.notify();
+                    .absolute()
+                    .inset_0();
+                    let status_text = match ext_status {
+                        SessionStatus::Running => "Running",
+                        SessionStatus::NeedsAttention => "Needs Attention",
+                        SessionStatus::Error => "Error",
+                        SessionStatus::Stopped => "Stopped",
+                    };
+                    let status_color = match ext_status {
+                        SessionStatus::Running => colors.status_running,
+                        SessionStatus::NeedsAttention => colors.status_attention,
+                        SessionStatus::Error => colors.status_error,
+                        SessionStatus::Stopped => colors.text_muted,
+                    };
+                    div()
+                        .id("external-app-stage-placeholder")
+                        .relative()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .when(ambient_visible, |el| {
+                            el.pt(px(AMBIENT_TERMINAL_TOP_INSET_PX))
+                        })
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .child(bounds_tracker)
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.text_primary))
+                                .child(format!("External App · {ext_title}")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_sm()
+                                .text_color(rgb(status_color))
+                                .child(status_text)
+                                .when_some(ext_subtitle, |el, sub| {
+                                    el.child(
+                                        div()
+                                            .text_color(rgb(colors.text_secondary))
+                                            .child(format!("· {sub}")),
+                                    )
                                 }),
-                            )
-                            .child("Focus App"),
-                    )
-            } else if has_active_session {
-                div()
-                    .id("terminal-surface-wrapper")
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .when(ambient_visible, |el| {
-                        el.pt(px(AMBIENT_TERMINAL_TOP_INSET_PX))
-                    })
-                    .cursor(if mouse_hidden_while_typing {
-                        CursorStyle::None
-                    } else if hovered_link_active {
-                        CursorStyle::PointingHand
-                    } else {
-                        CursorStyle::IBeam
-                    })
-                    .on_hover(cx.listener(|shell, hovered: &bool, _window, cx| {
-                        if !*hovered {
-                            shell.clear_hovered_terminal_link(true, cx);
-                        }
-                    }))
-                    .on_mouse_move(cx.listener(Self::handle_terminal_mouse_move))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(Self::handle_terminal_mouse_down),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(Self::handle_terminal_middle_click),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(Self::handle_terminal_right_click),
-                    )
-                    .child(terminal_surface)
-            } else {
-                div()
-                    .id("terminal-empty-placeholder")
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(rgb(colors.text_secondary))
-                    .child("Press ⌘N to start a local interactive Terminal Session.")
-            })
+                        )
+                        .child(
+                            div()
+                                .id("external-app-focus-button")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(colors.border_accent))
+                                .bg(rgb(colors.bg_surface))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(rgb(colors.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |shell, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        shell.activate_external_app_for_session(ext_session_id);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Focus App"),
+                        )
+                } else if has_active_session {
+                    div()
+                        .id("terminal-surface-wrapper")
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .when(ambient_visible, |el| {
+                            el.pt(px(AMBIENT_TERMINAL_TOP_INSET_PX))
+                        })
+                        .cursor(if mouse_hidden_while_typing {
+                            CursorStyle::None
+                        } else if hovered_link_active {
+                            CursorStyle::PointingHand
+                        } else {
+                            CursorStyle::IBeam
+                        })
+                        .on_hover(cx.listener(|shell, hovered: &bool, _window, cx| {
+                            if !*hovered {
+                                shell.clear_hovered_terminal_link(true, cx);
+                            }
+                        }))
+                        .on_mouse_move(cx.listener(Self::handle_terminal_mouse_move))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(Self::handle_terminal_mouse_down),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(Self::handle_terminal_middle_click),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(Self::handle_terminal_right_click),
+                        )
+                        .child(terminal_surface)
+                } else {
+                    div()
+                        .id("terminal-empty-placeholder")
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(rgb(colors.text_secondary))
+                        .child("Press ⌘N to start a local interactive Terminal Session.")
+                },
+            )
             .when_some(hovered_link, |el, link| {
                 el.child(
                     div()
@@ -18114,7 +18147,11 @@ impl CockpitShell {
                 id: format!("action:open-ui-{}", surface.as_str()),
                 category: PaletteCategory::Action,
                 title: format!("Open {}", surface.label()),
-                subtitle: format!("Open {} inside Center Stage ({})", surface.label(), surface.uri()),
+                subtitle: format!(
+                    "Open {} inside Center Stage ({})",
+                    surface.label(),
+                    surface.uri()
+                ),
                 keywords: keywords.into(),
                 shortcut: None,
                 default_priority: action_priority,
@@ -18163,11 +18200,9 @@ impl CockpitShell {
         }
 
         for app in &self.configured_apps {
-            let is_running = find_matching_session_for_configured_app(
-                self.runtime.controller().sessions(),
-                app,
-            )
-            .is_some();
+            let is_running =
+                find_matching_session_for_configured_app(self.runtime.controller().sessions(), app)
+                    .is_some();
             let base_subtitle = if is_running {
                 "Focus external app"
             } else {
@@ -20998,9 +21033,7 @@ fn restore_startup_sessions(
                             session_id,
                             &entry,
                         ) {
-                            eprintln!(
-                                "owo-mux failed to restore webview session metadata: {err}"
-                            );
+                            eprintln!("owo-mux failed to restore webview session metadata: {err}");
                         }
                         if let Some(custom_id) = entry.custom_buddy_id.clone() {
                             restored_custom_buddies.push((session_id, custom_id));
@@ -23064,7 +23097,10 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Checks whether a local `DiscoveredArtifactTarget::FilePath` exists on disk using `ArtifactResolver` (`RULE-027`, `#284`).
-fn check_local_artifact_existence(raw_path: &str, session_cwd: Option<&str>) -> LocalArtifactExistence {
+fn check_local_artifact_existence(
+    raw_path: &str,
+    session_cwd: Option<&str>,
+) -> LocalArtifactExistence {
     let resolved_path = resolve_relative_artifact_path(raw_path, session_cwd);
     if !resolved_path.starts_with('/') && !resolved_path.starts_with("~/") {
         return LocalArtifactExistence::Unknown;
@@ -24782,7 +24818,10 @@ mod tests {
         assert_eq!(resolve_toast_bottom_inset_px(true, true), 0.0);
         assert_eq!(resolve_toast_bottom_inset_px(false, false), 0.0);
         assert_eq!(resolve_toast_bottom_inset_px(false, true), 0.0);
-        assert_eq!(sidebar_breathing_next_deadline_ms(1_000, false, false), None);
+        assert_eq!(
+            sidebar_breathing_next_deadline_ms(1_000, false, false),
+            None
+        );
         assert_eq!(
             sidebar_breathing_next_deadline_ms(1_000, true, false),
             Some(1_000 + crate::theme::BREATHING_FRAME_INTERVAL_MS)
@@ -25011,7 +25050,7 @@ mod tests {
 
     #[test]
     fn build_discovered_artifact_palette_items_projects_valid_html_artifacts_and_drops_degenerate_titles()
-    {
+     {
         let local_host = HostId::new("local");
         let session_id = SessionId::new(4);
         let discovered = vec![
@@ -25032,7 +25071,9 @@ mod tests {
                 title: "...".into(),
                 kind: owo_mux_core::DiscoveredArtifactKind::Html,
                 source: owo_mux_core::DiscoveredArtifactSource::Text,
-                target: DiscoveredArtifactTarget::FilePath("/workspace/docs/degenerate.html".into()),
+                target: DiscoveredArtifactTarget::FilePath(
+                    "/workspace/docs/degenerate.html".into(),
+                ),
                 dedup_key: "file:/workspace/docs/degenerate.html".into(),
                 last_seen_seq: 11,
                 is_remote_file: false,
@@ -26570,8 +26611,8 @@ command = "true"
         let mut buddies = BuddiesSliverState::new();
         let mut last_error = None;
         let agents = AgentRegistry::parse_toml("")?;
-        let webview_entry = |title: &str, target: OwOUiWebViewTarget, active: bool| {
-            PersistedSession {
+        let webview_entry =
+            |title: &str, target: OwOUiWebViewTarget, active: bool| PersistedSession {
                 host_id: local_id.clone(),
                 title: title.into(),
                 user_named: false,
@@ -26586,8 +26627,7 @@ command = "true"
                 folder_id: None,
                 agent_profile: None,
                 webview: Some(target),
-            }
-        };
+            };
         let mux = OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?;
         let jobs = OwOUiWebViewTarget::new(OwOUiSurface::Print, Some("jobs"))?;
         let mut shell_entry = webview_entry("zsh #1", mux.clone(), false);
@@ -26621,7 +26661,10 @@ command = "true"
         let sessions = runtime.controller().sessions();
         let webviews: Vec<_> = sessions.iter().map(|s| s.webview.clone()).collect();
         assert_eq!(webviews, vec![Some(mux), None, Some(jobs)]);
-        assert_eq!(runtime.controller().active_session_id(), Some(sessions[2].id));
+        assert_eq!(
+            runtime.controller().active_session_id(),
+            Some(sessions[2].id)
+        );
 
         for session_id in sessions.iter().map(|s| s.id).collect::<Vec<_>>() {
             runtime.close_session(session_id)?;
@@ -27054,9 +27097,7 @@ command = "true"
 
     #[test]
     fn status_bar_quota_cache_isolates_providers_and_selects_active_agy_model_pool() {
-        use owo_mux_core::{
-            AgentUsageMetrics, AgyQuotaPool, AgyQuotaPoolKind, QuotaWindowState,
-        };
+        use owo_mux_core::{AgentUsageMetrics, AgyQuotaPool, AgyQuotaPoolKind, QuotaWindowState};
 
         let mut cache: BTreeMap<(HostId, QuotaProvider), CachedHostUsage> = BTreeMap::new();
         let host = HostId::new("local");
@@ -27356,7 +27397,12 @@ command = "true"
     fn cursor_blink_gating_is_strictly_zero_hz_when_off_unfocused_inactive_or_hidden() {
         let mut cursor = TerminalCursor::new(0, 0, true);
         cursor.blinking = false;
-        assert!(!should_blink_terminal_cursor(true, true, Some(cursor), None));
+        assert!(!should_blink_terminal_cursor(
+            true,
+            true,
+            Some(cursor),
+            None
+        ));
         assert!(!should_blink_terminal_cursor(
             true,
             true,
@@ -27519,14 +27565,9 @@ command = "true"
             })
             .collect();
         assert!(
-            brew_envs.contains(&(
-                "HOMEBREW_NO_AUTO_UPDATE".to_string(),
-                Some("1".to_string())
-            ))
+            brew_envs.contains(&("HOMEBREW_NO_AUTO_UPDATE".to_string(), Some("1".to_string())))
         );
-        assert!(
-            brew_envs.contains(&("HOMEBREW_NO_ENV_HINTS".to_string(), Some("1".to_string())))
-        );
+        assert!(brew_envs.contains(&("HOMEBREW_NO_ENV_HINTS".to_string(), Some("1".to_string()))));
 
         let owo_cmd = build_addon_lifecycle_process(
             Path::new("/opt/homebrew/bin/owo"),

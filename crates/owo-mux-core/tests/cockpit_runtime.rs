@@ -2059,8 +2059,12 @@ fn snapshot_all_session_recent_lines_captures_scrollback_and_viewport_for_every_
 -> Result<(), CoreError> {
     let local_host = Host::local(HostId::new("local"), "Local");
     let size = TerminalSize::new(40, 4, 8, 16)?;
-    let mut runtime =
-        CockpitRuntime::new(local_host, SimSessionBackend::new(), size, build_sim_terminal);
+    let mut runtime = CockpitRuntime::new(
+        local_host,
+        SimSessionBackend::new(),
+        size,
+        build_sim_terminal,
+    );
 
     let first_id = runtime.spawn_local_session("Build Session".into(), None)?;
     let second_id = runtime.spawn_local_session("Server Session".into(), None)?;
@@ -2346,11 +2350,17 @@ fn runtime_settles_adopted_idle_pane_in_2s_through_redraws_and_flags_visible_err
         Some(SessionStatus::Running)
     );
     assert_eq!(
-        runtime.controller().session(adopted_error).map(|s| s.status),
+        runtime
+            .controller()
+            .session(adopted_error)
+            .map(|s| s.status),
         Some(SessionStatus::Error)
     );
     assert_eq!(
-        runtime.controller().session(adopted_active).map(|s| s.status),
+        runtime
+            .controller()
+            .session(adopted_active)
+            .map(|s| s.status),
         Some(SessionStatus::Running)
     );
 
@@ -2366,7 +2376,10 @@ fn runtime_settles_adopted_idle_pane_in_2s_through_redraws_and_flags_visible_err
         Some(SessionStatus::Running)
     );
     assert_eq!(
-        runtime.controller().session(adopted_error).map(|s| s.status),
+        runtime
+            .controller()
+            .session(adopted_error)
+            .map(|s| s.status),
         Some(SessionStatus::Error)
     );
 
@@ -2397,7 +2410,10 @@ fn runtime_settles_adopted_idle_pane_in_2s_through_redraws_and_flags_visible_err
             Some(SessionStatus::Stopped)
         );
         assert_eq!(
-            runtime.controller().session(adopted_error).map(|s| s.status),
+            runtime
+                .controller()
+                .session(adopted_error)
+                .map(|s| s.status),
             Some(SessionStatus::Error)
         );
     }
@@ -2406,7 +2422,10 @@ fn runtime_settles_adopted_idle_pane_in_2s_through_redraws_and_flags_visible_err
     runtime.set_timestamp_ms(retry_at);
     runtime.send_raw_input(adopted_error, b"retry\r")?;
     assert_eq!(
-        runtime.controller().session(adopted_error).map(|s| s.status),
+        runtime
+            .controller()
+            .session(adopted_error)
+            .map(|s| s.status),
         Some(SessionStatus::Running)
     );
     runtime
@@ -2414,7 +2433,10 @@ fn runtime_settles_adopted_idle_pane_in_2s_through_redraws_and_flags_visible_err
         .push_output(adopted_error, active_work_screen.as_bytes().to_vec())?;
     runtime.pump_events_at(retry_at + 1_000)?;
     assert_eq!(
-        runtime.controller().session(adopted_error).map(|s| s.status),
+        runtime
+            .controller()
+            .session(adopted_error)
+            .map(|s| s.status),
         Some(SessionStatus::Running)
     );
 
@@ -2596,10 +2618,9 @@ fn force_refresh_all_session_tracking_updates_focused_and_unfocused_sessions_imm
             foreground_job_active: false,
         }),
     )?;
-    runtime.session_backend_mut().set_working_directory(
-        unfocused_liveness_and_cwd,
-        Some("/repo/d-refreshed".into()),
-    )?;
+    runtime
+        .session_backend_mut()
+        .set_working_directory(unfocused_liveness_and_cwd, Some("/repo/d-refreshed".into()))?;
 
     runtime.pump_events_at(1_100)?;
     assert_eq!(
@@ -2637,11 +2658,10 @@ fn force_refresh_all_session_tracking_updates_focused_and_unfocused_sessions_imm
     assert!(runtime.force_refresh_all_session_tracking()?);
 
     assert_eq!(
-        runtime.controller().session(focused_error_then_idle).map(|s| (
-            s.status,
-            s.telemetry.context_used_percent,
-            s.detected_agent
-        )),
+        runtime
+            .controller()
+            .session(focused_error_then_idle)
+            .map(|s| (s.status, s.telemetry.context_used_percent, s.detected_agent)),
         Some((
             SessionStatus::Error,
             Some(63),
@@ -2649,12 +2669,15 @@ fn force_refresh_all_session_tracking_updates_focused_and_unfocused_sessions_imm
         ))
     );
     assert_eq!(
-        runtime.controller().session(unfocused_interactive).map(|s| (
-            s.status,
-            s.unread_attention,
-            s.telemetry.context_used_percent,
-            s.detected_agent
-        )),
+        runtime
+            .controller()
+            .session(unfocused_interactive)
+            .map(|s| (
+                s.status,
+                s.unread_attention,
+                s.telemetry.context_used_percent,
+                s.detected_agent
+            )),
         Some((
             SessionStatus::NeedsAttention,
             true,
@@ -2789,7 +2812,10 @@ fn adopted_pty_session_prioritizes_explicit_status_over_pty_heuristics_and_auto_
         Some("Approval required"),
     )?;
     assert_eq!(
-        runtime.controller().session(pty_session).map(|s| (s.status, s.unread_attention)),
+        runtime
+            .controller()
+            .session(pty_session)
+            .map(|s| (s.status, s.unread_attention)),
         Some((SessionStatus::NeedsAttention, true))
     );
 

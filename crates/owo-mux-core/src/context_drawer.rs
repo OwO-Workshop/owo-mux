@@ -170,9 +170,7 @@ pub fn resolve_active_context_plugin(
 ) -> ContextPluginId {
     match active_override {
         Some(ContextPluginId::Control) if control_visible => return ContextPluginId::Control,
-        Some(ContextPluginId::Wasm(id))
-            if wasm_plugins.iter().any(|plugin| plugin.id == *id) =>
-        {
+        Some(ContextPluginId::Wasm(id)) if wasm_plugins.iter().any(|plugin| plugin.id == *id) => {
             return ContextPluginId::Wasm(id.clone());
         }
         _ => {}

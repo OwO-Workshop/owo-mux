@@ -2893,7 +2893,12 @@ fn blend_assembly_press(
     if v >= anvil_top_v - 0.02 && v <= frame.press_bottom_v + 0.025 && dx.abs() < 0.25 {
         let ax = 1.0 - smoothstep(0.19, 0.245, dx.abs());
         let ay = smoothstep(anvil_top_v - 0.02, anvil_top_v + 0.015, v)
-            * (1.0 - smoothstep(frame.press_bottom_v - 0.015, frame.press_bottom_v + 0.022, v));
+            * (1.0
+                - smoothstep(
+                    frame.press_bottom_v - 0.015,
+                    frame.press_bottom_v + 0.022,
+                    v,
+                ));
         let lower_band = smoothstep(frame.press_bottom_v - 0.04, frame.press_bottom_v, v);
         let anvil_rgb = lerp_rgb((0.28, 0.32, 0.39), (0.94, 0.68, 0.16), lower_band * 0.85);
         rgb = lerp_rgb(rgb, anvil_rgb, ax * ay * 0.96);
@@ -3130,7 +3135,11 @@ fn blend_assembly_beacon(
     }
     let glow = 1.0 / (1.0 + 320.0 * d2);
     let core = 1.0 - smoothstep(0.0, 0.0022, d2);
-    add_rgb(rgb, beacon.rgb, (0.62 * glow + 0.72 * core) * beacon.brightness)
+    add_rgb(
+        rgb,
+        beacon.rgb,
+        (0.62 * glow + 0.72 * core) * beacon.brightness,
+    )
 }
 
 /// Assembly Line: industrial factory workshop backdrop, scrolling conveyor with rotating rollers, transforming workpieces, hydraulic press, robotic arc welder sparks, and QC laser scanner.
@@ -3458,7 +3467,9 @@ impl CorridorCrawlFrame {
                 let bob = match spec.kind {
                     CorridorSpriteKind::SecurityDrone => 0.048 * fast_sin(loop_t * TAU * 8.0),
                     CorridorSpriteKind::EnergyBeacon => 0.022 * fast_sin(loop_t * TAU * 10.0 + 1.2),
-                    CorridorSpriteKind::PincerCrab => 0.018 * fast_sin(loop_t * TAU * 6.0 + 2.4).abs(),
+                    CorridorSpriteKind::PincerCrab => {
+                        0.018 * fast_sin(loop_t * TAU * 6.0 + 2.4).abs()
+                    }
                 };
                 let center_v = horizon_v + (spec.vertical_offset + bob) / transform_y;
                 let half_u = half_v / sprite_aspect;
@@ -3606,13 +3617,12 @@ fn sample_corridor_wall(
         1 => {
             let plate_grad = 0.86 + 0.24 * (1.0 - (tex_v - 0.50).abs() * 1.4);
             let mut rgb = (0.25 * plate_grad, 0.28 * plate_grad, 0.34 * plate_grad);
-            let trim_mask = (1.0 - smoothstep(0.06, 0.13, tex_v))
-                .max(smoothstep(0.87, 0.94, tex_v));
+            let trim_mask =
+                (1.0 - smoothstep(0.06, 0.13, tex_v)).max(smoothstep(0.87, 0.94, tex_v));
             let seam_h = (1.0 - smoothstep(0.015, 0.055, (tex_v - 0.50).abs()))
                 .max(1.0 - smoothstep(0.012, 0.045, (tex_v - 0.15).abs()))
                 .max(1.0 - smoothstep(0.012, 0.045, (tex_v - 0.85).abs()));
-            let seam_v = (1.0 - smoothstep(0.03, 0.09, tex_u))
-                .max(smoothstep(0.91, 0.97, tex_u));
+            let seam_v = (1.0 - smoothstep(0.03, 0.09, tex_u)).max(smoothstep(0.91, 0.97, tex_u));
             rgb = lerp_rgb(rgb, (0.12, 0.14, 0.18), seam_h.max(seam_v) * 0.85);
             rgb = lerp_rgb(rgb, (0.14, 0.16, 0.20), trim_mask);
             let rivet_x = (1.0 - smoothstep(0.02, 0.07, (tex_u - 0.16).abs()))
@@ -3628,10 +3638,10 @@ fn sample_corridor_wall(
             let offset_u = wrap_positive(tex_u + ((row as i32) & 1) as f32 * 0.25, 1.0);
             let col = (offset_u * 2.0).floor();
             let col_frac = offset_u * 2.0 - col;
-            let mortar_v = (1.0 - smoothstep(0.08, 0.22, row_frac))
-                .max(smoothstep(0.86, 0.98, row_frac));
-            let mortar_u = (1.0 - smoothstep(0.05, 0.15, col_frac))
-                .max(smoothstep(0.90, 0.99, col_frac));
+            let mortar_v =
+                (1.0 - smoothstep(0.08, 0.22, row_frac)).max(smoothstep(0.86, 0.98, row_frac));
+            let mortar_u =
+                (1.0 - smoothstep(0.05, 0.15, col_frac)).max(smoothstep(0.90, 0.99, col_frac));
             let mortar = mortar_v.max(mortar_u);
             let hash = (((row as i32) * 13 + (col as i32) * 7).rem_euclid(5)) as f32;
             let tone = 0.86 + hash * 0.06;
@@ -3652,8 +3662,8 @@ fn sample_corridor_wall(
             let hazard_col = lerp_rgb((0.10, 0.10, 0.12), (0.86, 0.54, 0.10), stripe_amber);
             let rib = 1.0 - smoothstep(0.03, 0.10, (tex_v - 0.50).abs());
             let frame_col = lerp_rgb((0.19, 0.21, 0.25), (0.31, 0.34, 0.38), rib);
-            let edge_frame = (1.0 - smoothstep(0.04, 0.11, tex_u))
-                .max(smoothstep(0.89, 0.96, tex_u));
+            let edge_frame =
+                (1.0 - smoothstep(0.04, 0.11, tex_u)).max(smoothstep(0.89, 0.96, tex_u));
             let base_col = lerp_rgb(frame_col, hazard_col, hazard_band);
             emissive = (
                 0.13 * hazard_band * stripe_amber,
@@ -3839,9 +3849,15 @@ fn sample_corridor_sprite(
             }
         }
         CorridorSpriteKind::PincerCrab => {
-            let claw_lift = if fast_sin(loop_t * TAU * 6.0) > 0.0 { 0 } else { 1 };
-            let in_left_claw = (px == 1 || px == 2) && (py == 2 + claw_lift || py == 3 + claw_lift || py == 4 + claw_lift);
-            let in_right_claw = (px == 9 || px == 10) && (py == 2 + claw_lift || py == 3 + claw_lift || py == 4 + claw_lift);
+            let claw_lift = if fast_sin(loop_t * TAU * 6.0) > 0.0 {
+                0
+            } else {
+                1
+            };
+            let in_left_claw = (px == 1 || px == 2)
+                && (py == 2 + claw_lift || py == 3 + claw_lift || py == 4 + claw_lift);
+            let in_right_claw = (px == 9 || px == 10)
+                && (py == 2 + claw_lift || py == 3 + claw_lift || py == 4 + claw_lift);
             let in_shell = (4..=8).contains(&py) && (3..=8).contains(&px);
             let in_legs = (py == 9 || py == 10) && (px == 2 || px == 4 || px == 7 || px == 9);
             let in_eyes = py == 5 && (px == 4 || px == 7);
@@ -4051,9 +4067,12 @@ impl TorchlitDungeonFrame {
             let wave_tip = fast_sin(omega_t * 29.0 + phase * 3.1 + 2.2);
             let wave_dance = fast_sin(omega_t * 43.0 + phase * 1.9 + 0.4);
 
-            let flicker =
-                (1.00 + 0.075 * wave_slow + 0.055 * wave_mid + 0.045 * wave_brisk + 0.025 * wave_tip)
-                    .clamp(0.78, 1.22);
+            let flicker = (1.00
+                + 0.075 * wave_slow
+                + 0.055 * wave_mid
+                + 0.045 * wave_brisk
+                + 0.025 * wave_tip)
+                .clamp(0.78, 1.22);
             let light_sx = sx + 0.028 * wave_mid + 0.018 * wave_tip;
             let light_v = 0.40 - 0.025 * wave_slow - 0.016 * wave_brisk;
             let sway_primary = 0.055 * wave_mid + 0.042 * wave_tip;
@@ -4309,7 +4328,8 @@ fn shade_torchlit_dungeon_pixel(
                 let half_w = 0.055 * (1.0 - ch).max(0.0).sqrt();
                 if half_w > 0.002 && fx.abs() < half_w {
                     let core = 1.0 - (fx / half_w).abs();
-                    let cheat = (core * (1.0 - ch * 0.55) * (0.75 + 0.45 * ct.flicker)).clamp(0.0, 0.92);
+                    let cheat =
+                        (core * (1.0 - ch * 0.55) * (0.75 + 0.45 * ct.flicker)).clamp(0.0, 0.92);
                     let fcol = dungeon_flame_ramp(cheat);
                     inner_rgb = lerp_rgb(inner_rgb, fcol, smoothstep(0.08, 0.35, cheat) * 0.85);
                 }
@@ -4349,7 +4369,9 @@ fn shade_torchlit_dungeon_pixel(
                 (v * 7.5).floor() as i32 + 12
             };
             let v_seam = if v < 0.44 {
-                let frac = ((du_center / DUNGEON_ARCH_OUTER_HALF_U) * 4.5).fract().abs();
+                let frac = ((du_center / DUNGEON_ARCH_OUTER_HALF_U) * 4.5)
+                    .fract()
+                    .abs();
                 smoothstep(0.0, 0.11, frac) * smoothstep(0.0, 0.11, 1.0 - frac)
             } else {
                 let frac = (v * 7.5).fract();
@@ -4358,14 +4380,16 @@ fn shade_torchlit_dungeon_pixel(
             let vhash = dungeon_stone_hash(47, block_idx);
             let outer_edge = smoothstep(0.0, 0.010, DUNGEON_ARCH_OUTER_HALF_U - abs_du)
                 * smoothstep(0.0, 0.035, v - outer_arch_top);
-            let inner_bevel = 1.0 - smoothstep(0.0, 0.022, abs_du - DUNGEON_ARCH_INNER_HALF_U).min(
-                if abs_du < DUNGEON_ARCH_INNER_HALF_U {
-                    smoothstep(0.0, 0.06, inner_arch_top - v)
-                } else {
-                    1.0
-                },
-            );
-            let v_luma = (0.31 + vhash * 0.13 + inner_bevel * 0.08) * (0.45 + 0.55 * v_seam * outer_edge);
+            let inner_bevel = 1.0
+                - smoothstep(0.0, 0.022, abs_du - DUNGEON_ARCH_INNER_HALF_U).min(
+                    if abs_du < DUNGEON_ARCH_INNER_HALF_U {
+                        smoothstep(0.0, 0.06, inner_arch_top - v)
+                    } else {
+                        1.0
+                    },
+                );
+            let v_luma =
+                (0.31 + vhash * 0.13 + inner_bevel * 0.08) * (0.45 + 0.55 * v_seam * outer_edge);
             albedo = (v_luma * 1.04, v_luma * 0.99, v_luma * 0.96);
             relief = 0.95 + inner_bevel * 0.45 + light_dir_bias * 0.18;
         }
@@ -4415,7 +4439,11 @@ fn shade_torchlit_dungeon_pixel(
                 rgb = lerp_rgb(rgb, cup_rgb, 0.94);
             } else if in_mount_arm {
                 let plate_rgb = (0.13, 0.11, 0.11);
-                rgb = lerp_rgb(rgb, add_rgb(plate_rgb, (0.45, 0.20, 0.04), 0.22 * torch.flicker), 0.88);
+                rgb = lerp_rgb(
+                    rgb,
+                    add_rgb(plate_rgb, (0.45, 0.20, 0.04), 0.22 * torch.flicker),
+                    0.88,
+                );
             } else if in_shaft {
                 let wood_highlight = smoothstep(shaft_half_w, 0.0, abs_dx) * 0.10;
                 let shaft_rgb = (
@@ -4427,17 +4455,24 @@ fn shade_torchlit_dungeon_pixel(
             }
         }
 
-        if v <= DUNGEON_TORCH_CUP_V + 0.02 && v >= DUNGEON_TORCH_CUP_V - torch.flame_height - 0.08 && abs_dx < 0.34 {
+        if v <= DUNGEON_TORCH_CUP_V + 0.02
+            && v >= DUNGEON_TORCH_CUP_V - torch.flame_height - 0.08
+            && abs_dx < 0.34
+        {
             let h = (DUNGEON_TORCH_CUP_V + 0.01 - v) / torch.flame_height;
             if (0.0..=1.08).contains(&h) {
                 let h_clamped = h.clamp(0.0, 1.0);
                 let rise_wave = fast_sin(h_clamped * 5.2 - frame.omega_t * 16.0 + torch.phase);
-                let sway = h_clamped * h_clamped * (torch.sway_primary + torch.sway_secondary * rise_wave);
-                let curl = dungeon_value_noise(dx * 5.5 + torch.phase, v * 8.0 + frame.secs * 2.5) * 0.028 * h_clamped;
+                let sway =
+                    h_clamped * h_clamped * (torch.sway_primary + torch.sway_secondary * rise_wave);
+                let curl = dungeon_value_noise(dx * 5.5 + torch.phase, v * 8.0 + frame.secs * 2.5)
+                    * 0.028
+                    * h_clamped;
                 let fx = dx - sway - curl;
 
                 let taper = (1.0 - h_clamped).max(0.0);
-                let main_w = (0.175 * taper.sqrt() * (0.62 + 0.38 * (1.0 - h_clamped * 0.55))).max(0.004);
+                let main_w =
+                    (0.175 * taper.sqrt() * (0.62 + 0.38 * (1.0 - h_clamped * 0.55))).max(0.004);
                 let main_norm = (fx / main_w).abs();
                 let main_heat = (1.0 - main_norm * main_norm).max(0.0) * (1.0 - 0.36 * h_clamped);
 
@@ -4461,7 +4496,8 @@ fn shade_torchlit_dungeon_pixel(
                     0.0
                 };
 
-                let core_boost = smoothstep(0.46, 0.05, h_clamped) * smoothstep(0.11, 0.0, fx.abs()) * 0.30;
+                let core_boost =
+                    smoothstep(0.46, 0.05, h_clamped) * smoothstep(0.11, 0.0, fx.abs()) * 0.30;
                 let heat = (main_heat.max(lick_l_heat).max(lick_r_heat) + core_boost)
                     * (0.86 + 0.22 * torch.flicker);
                 if heat > 0.04 {
@@ -4497,11 +4533,7 @@ fn shade_torchlit_dungeon_pixel(
 }
 
 /// Torchlit Dungeon: weathered stone dungeon archway flanked by flickering wall torches, drifting embers, and dynamic warm firelight.
-fn render_torchlit_dungeon_pixel(
-    u: f32,
-    v: f32,
-    frame: &TorchlitDungeonFrame,
-) -> (f32, f32, f32) {
+fn render_torchlit_dungeon_pixel(u: f32, v: f32, frame: &TorchlitDungeonFrame) -> (f32, f32, f32) {
     shade_torchlit_dungeon_pixel(u, u * frame.aspect, v, frame)
 }
 
@@ -5635,7 +5667,8 @@ fn synthesize_assembly_line_row(
             frame.aspect,
         );
         for x in cols {
-            let rgb = blend_assembly_trolley((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, frame);
+            let rgb =
+                blend_assembly_trolley((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, frame);
             row.r[x] = rgb.0;
             row.g[x] = rgb.1;
             row.b[x] = rgb.2;
@@ -5668,7 +5701,12 @@ fn synthesize_assembly_line_row(
     }
 
     if v <= 0.62 {
-        let cols = sx_span_to_cols(frame.press_x - 0.36, frame.press_x + 0.36, width, frame.aspect);
+        let cols = sx_span_to_cols(
+            frame.press_x - 0.36,
+            frame.press_x + 0.36,
+            width,
+            frame.aspect,
+        );
         for x in cols {
             let rgb = blend_assembly_press((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, frame);
             row.r[x] = rgb.0;
@@ -5678,7 +5716,12 @@ fn synthesize_assembly_line_row(
     }
 
     if v <= 0.68 {
-        let cols = sx_span_to_cols(frame.weld_x - 0.44, frame.weld_x + 0.44, width, frame.aspect);
+        let cols = sx_span_to_cols(
+            frame.weld_x - 0.44,
+            frame.weld_x + 0.44,
+            width,
+            frame.aspect,
+        );
         for x in cols {
             let rgb =
                 blend_assembly_welder_arm((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, frame);
@@ -5689,7 +5732,12 @@ fn synthesize_assembly_line_row(
     }
 
     if v <= 0.78 {
-        let cols = sx_span_to_cols(frame.scan_x - 0.46, frame.scan_x + 0.46, width, frame.aspect);
+        let cols = sx_span_to_cols(
+            frame.scan_x - 0.46,
+            frame.scan_x + 0.46,
+            width,
+            frame.aspect,
+        );
         for x in cols {
             let rgb =
                 blend_assembly_scanner((row.r[x], row.g[x], row.b[x]), tables.sx[x], v, frame);
@@ -5766,14 +5814,8 @@ fn synthesize_corridor_crawl_row(
     let row_dist = (CORRIDOR_WALL_HEIGHT_SCALE / dy).min(14.0);
     let row_fog = corridor_fog(row_dist);
     for x in 0..width {
-        let rgb = shade_corridor_pixel(
-            tables.u[x],
-            v,
-            row_dist,
-            row_fog,
-            &tables.columns[x],
-            frame,
-        );
+        let rgb =
+            shade_corridor_pixel(tables.u[x], v, row_dist, row_fog, &tables.columns[x], frame);
         row.r[x] = rgb.0;
         row.g[x] = rgb.1;
         row.b[x] = rgb.2;
@@ -5860,10 +5902,13 @@ fn eval_custom_ambient_rgb(
         let energy = match layer.kind {
             AmbientLayerKind::Wave => {
                 let wave_y = layer.y_center
-                    + layer.amplitude * fast_sin(u * layer.frequency + t * layer.speed + layer.phase)
+                    + layer.amplitude
+                        * fast_sin(u * layer.frequency + t * layer.speed + layer.phase)
                     + 0.45
                         * layer.amplitude
-                        * fast_cos(u * (layer.frequency * 1.7) - t * (layer.speed * 0.65) + layer.phase);
+                        * fast_cos(
+                            u * (layer.frequency * 1.7) - t * (layer.speed * 0.65) + layer.phase,
+                        );
                 let dy = v - wave_y;
                 let glow = 1.0 / (1.0 + layer.sharpness * dy * dy);
                 glow * layer.opacity
@@ -5881,9 +5926,11 @@ fn eval_custom_ambient_rgb(
             AmbientLayerKind::Caustic => {
                 let c1 = fast_sin(ax * layer.frequency + secs * layer.speed + layer.phase);
                 let c2 = fast_cos(
-                    ax * (layer.frequency * 0.72) - v * 4.2 - secs * (layer.speed * 0.8) + layer.phase,
+                    ax * (layer.frequency * 0.72) - v * 4.2 - secs * (layer.speed * 0.8)
+                        + layer.phase,
                 );
-                let shimmer = ((0.5 + 0.5 * c1 * c2).max(0.0)).powf(layer.sharpness.clamp(1.0, 6.0));
+                let shimmer =
+                    ((0.5 + 0.5 * c1 * c2).max(0.0)).powf(layer.sharpness.clamp(1.0, 6.0));
                 let depth_fade = (1.0 - v * (0.75 - 0.35 * layer.y_center)).clamp(0.15, 1.0);
                 shimmer * depth_fade * layer.opacity
             }
@@ -5920,7 +5967,11 @@ fn eval_custom_ambient_rgb(
                         let twinkle = 0.65 + 0.35 * fast_sin(secs * (1.8 + r1 * 2.5) + r0 * TAU);
                         let glow = 1.0 / (1.0 + 3.6 * norm);
                         let core = 1.0 - smoothstep(0.0, 0.8, norm);
-                        rgb = add_rgb(rgb, color, (0.45 * glow + 0.65 * core) * twinkle * group.opacity);
+                        rgb = add_rgb(
+                            rgb,
+                            color,
+                            (0.45 * glow + 0.65 * core) * twinkle * group.opacity,
+                        );
                     }
                 }
                 AmbientParticleMotion::Swim => {
@@ -5943,7 +5994,8 @@ fn eval_custom_ambient_rgb(
                             let tail_t = ((-dx) - rx * 0.65) / (rx * 1.1);
                             let tail_half = ry * (0.25 + 0.75 * tail_t);
                             if (dy - wag).abs() < tail_half {
-                                let mask = 1.0 - smoothstep(tail_half * 0.4, tail_half, (dy - wag).abs());
+                                let mask =
+                                    1.0 - smoothstep(tail_half * 0.4, tail_half, (dy - wag).abs());
                                 rgb = lerp_rgb(rgb, color, mask * group.opacity.min(1.0) * 0.85);
                             }
                         }
@@ -5951,7 +6003,8 @@ fn eval_custom_ambient_rgb(
                 }
                 AmbientParticleMotion::Float => {
                     let base_x = (0.06 + 0.88 * r0) * aspect;
-                    let cy = 1.12 - wrap_positive(r1 + secs * group.speed * (0.22 + 0.25 * r2), 1.24);
+                    let cy =
+                        1.12 - wrap_positive(r1 + secs * group.speed * (0.22 + 0.25 * r2), 1.24);
                     let cx = base_x + 0.08 * fast_sin(secs * 1.5 + r0 * TAU + cy * 4.0);
                     let dx = ax - cx;
                     let dy = v - cy;
@@ -5970,7 +6023,11 @@ fn eval_custom_ambient_rgb(
     }
 
     for (event_idx, event) in spec.events.iter().enumerate() {
-        let shifted = phase_ms.wrapping_add(event.period_ms.saturating_sub(event.offset_ms % event.period_ms));
+        let shifted = phase_ms.wrapping_add(
+            event
+                .period_ms
+                .saturating_sub(event.offset_ms % event.period_ms),
+        );
         let cycle_index = shifted / event.period_ms;
         let cycle_ms = shifted % event.period_ms;
         if cycle_ms >= event.duration_ms {
@@ -6001,7 +6058,11 @@ fn eval_custom_ambient_rgb(
                 let head_cutoff = event.size * 3.5;
                 if head_d2 < head_cutoff * head_cutoff {
                     let head_glow = 1.0 / (1.0 + 220.0 * head_d2);
-                    rgb = add_rgb(rgb, (1.0, 0.99, 0.97), head_glow * 1.2 * event.intensity * fade);
+                    rgb = add_rgb(
+                        rgb,
+                        (1.0, 0.99, 0.97),
+                        head_glow * 1.2 * event.intensity * fade,
+                    );
                 }
                 let tail_len = 0.85 + 0.45 * anchor_rand;
                 if along >= 0.0 && along <= tail_len {
@@ -6009,7 +6070,11 @@ fn eval_custom_ambient_rgb(
                     let width_at_t = event.size * (0.4 + 1.4 * tail_t);
                     if perp < width_at_t * 2.2 {
                         let radial = 1.0 - smoothstep(0.0, width_at_t * 2.2, perp);
-                        rgb = add_rgb(rgb, color, radial * tail_t * tail_t * event.intensity * fade);
+                        rgb = add_rgb(
+                            rgb,
+                            color,
+                            radial * tail_t * tail_t * event.intensity * fade,
+                        );
                     }
                 }
             }
@@ -6022,7 +6087,8 @@ fn eval_custom_ambient_rgb(
                         continue;
                     }
                     let spread = ((sub as f32) - 2.0) * 0.14;
-                    let bx = vent_x + spread * local_p + 0.04 * fast_sin(local_p * TAU + sub as f32);
+                    let bx =
+                        vent_x + spread * local_p + 0.04 * fast_sin(local_p * TAU + sub as f32);
                     let by = 0.92 - 0.82 * local_p;
                     let dx = ax - bx;
                     let dy = v - by;

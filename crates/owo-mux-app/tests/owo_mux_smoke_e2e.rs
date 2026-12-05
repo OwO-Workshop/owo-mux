@@ -23,10 +23,8 @@ struct TempSmokeOutDir {
 impl TempSmokeOutDir {
     fn create() -> Result<Self, CoreError> {
         let seq = NEXT_E2E_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "owo-mux-smoke-e2e-{}-{seq}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("owo-mux-smoke-e2e-{}-{seq}", std::process::id()));
         fs::create_dir_all(&path).map_err(|err| {
             CoreError::backend(
                 "smoke_e2e",
@@ -51,9 +49,10 @@ impl Drop for TempSmokeOutDir {
 fn smoke_binary_validates_cli_args_and_prints_help() -> Result<(), CoreError> {
     let bin = env!("CARGO_BIN_EXE_owo-mux-smoke");
 
-    let help_output = Command::new(bin).arg("--help").output().map_err(|err| {
-        CoreError::backend("smoke_e2e", format!("failed to run --help: {err}"))
-    })?;
+    let help_output = Command::new(bin)
+        .arg("--help")
+        .output()
+        .map_err(|err| CoreError::backend("smoke_e2e", format!("failed to run --help: {err}")))?;
     assert!(
         help_output.status.success(),
         "--help should exit 0, got {:?}",

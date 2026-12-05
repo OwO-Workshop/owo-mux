@@ -632,7 +632,12 @@ fn local_pack_synthetic_png_strip_decodes_chroma_keys_slices_and_renders_in_atla
     let mut rgba = vec![0u8; (sheet_w * sheet_h * 4) as usize];
     for row in 0..4u32 {
         for frame in 0..frames_per_pose {
-            let accent = [((row + 1) * 50) as u8, ((frame + 1) * 55) as u8, 200u8, 255u8];
+            let accent = [
+                ((row + 1) * 50) as u8,
+                ((frame + 1) * 55) as u8,
+                200u8,
+                255u8,
+            ];
             for py in 0..frame_h {
                 for px in 0..frame_w {
                     let x = frame * frame_w + px;
@@ -696,7 +701,10 @@ fn local_pack_synthetic_png_strip_decodes_chroma_keys_slices_and_renders_in_atla
         .ok_or("missing frame 0")?;
     assert_eq!(&frame0.rgba()[0..4], &[0, 0, 0, 0]);
     let inner_idx = ((frame_w + 1) * 4) as usize;
-    assert_eq!(&frame0.rgba()[inner_idx..inner_idx + 4], &[50, 55, 200, 255]);
+    assert_eq!(
+        &frame0.rgba()[inner_idx..inner_idx + 4],
+        &[50, 55, 200, 255]
+    );
 
     let mut atlas = BuddySpriteAtlas::new();
     let render_img = atlas.custom_image(frame0)?;

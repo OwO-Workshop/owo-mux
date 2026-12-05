@@ -385,7 +385,9 @@ fn context_plugin_tile_element_id(id: &ContextPluginId) -> SharedString {
         ContextPluginId::Artifacts => SharedString::from("right-drawer-tab-artifacts"),
         ContextPluginId::Dictation => SharedString::from("right-drawer-tab-transcripts"),
         ContextPluginId::Control => SharedString::from("right-drawer-tab-control"),
-        ContextPluginId::Wasm(slug) => SharedString::from(format!("right-drawer-plugin-wasm-{slug}")),
+        ContextPluginId::Wasm(slug) => {
+            SharedString::from(format!("right-drawer-plugin-wasm-{slug}"))
+        }
     }
 }
 

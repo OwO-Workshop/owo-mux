@@ -3257,9 +3257,8 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
     assert!(
         matches!(
             missing_sysmon_action,
-            Err(CliError::MissingSubcommand(
-                "owo-mux ctl ui system-monitor"
-            )) | Err(CliError::MissingValue(_))
+            Err(CliError::MissingSubcommand("owo-mux ctl ui system-monitor"))
+                | Err(CliError::MissingValue(_))
         ),
         "expected owo-mux branded error for missing system-monitor action, got {missing_sysmon_action:?}"
     );
@@ -5431,22 +5430,101 @@ fn ctl_settings_terminal_flags_and_json_parse_and_validate() -> TestResult {
     );
 
     for invalid_argv in [
-        vec!["owo-mux", "ctl", "settings", "set", "--terminal-font-size", "16", "--terminal-json", r#"{"font_size_px":14}"#],
-        vec!["owo-mux", "ctl", "settings", "set", "--terminal-palette", "nord", "--terminal-json", r#"{"ansi_palette_preset":"dracula"}"#],
-        vec!["owo-mux", "ctl", "settings", "set", "--terminal-line-height", "99"],
-        vec!["owo-mux", "ctl", "settings", "set", "--terminal-cursor-opacity", "101"],
-        vec!["owo-mux", "ctl", "settings", "set", "--terminal-min-contrast", "0.5"],
-        vec!["owo-mux", "ctl", "settings", "set", "--terminal-min-contrast", "22.0"],
-        vec!["owo-mux", "ctl", "settings", "set", "--terminal-padding-x", "49"],
-        vec!["owo-mux", "ctl", "settings", "set", "--terminal-scroll-multiplier", "11"],
-        vec!["owo-mux", "ctl", "settings", "set", "--terminal-scrollback-bytes", "104857601"],
-        vec!["owo-mux", "ctl", "settings", "set", "--terminal-json", r#"{"unknown_field":true}"#],
-        vec!["owo-mux", "ctl", "ui", "settings", "close", "--tab", "terminal"],
+        vec![
+            "owo-mux",
+            "ctl",
+            "settings",
+            "set",
+            "--terminal-font-size",
+            "16",
+            "--terminal-json",
+            r#"{"font_size_px":14}"#,
+        ],
+        vec![
+            "owo-mux",
+            "ctl",
+            "settings",
+            "set",
+            "--terminal-palette",
+            "nord",
+            "--terminal-json",
+            r#"{"ansi_palette_preset":"dracula"}"#,
+        ],
+        vec![
+            "owo-mux",
+            "ctl",
+            "settings",
+            "set",
+            "--terminal-line-height",
+            "99",
+        ],
+        vec![
+            "owo-mux",
+            "ctl",
+            "settings",
+            "set",
+            "--terminal-cursor-opacity",
+            "101",
+        ],
+        vec![
+            "owo-mux",
+            "ctl",
+            "settings",
+            "set",
+            "--terminal-min-contrast",
+            "0.5",
+        ],
+        vec![
+            "owo-mux",
+            "ctl",
+            "settings",
+            "set",
+            "--terminal-min-contrast",
+            "22.0",
+        ],
+        vec![
+            "owo-mux",
+            "ctl",
+            "settings",
+            "set",
+            "--terminal-padding-x",
+            "49",
+        ],
+        vec![
+            "owo-mux",
+            "ctl",
+            "settings",
+            "set",
+            "--terminal-scroll-multiplier",
+            "11",
+        ],
+        vec![
+            "owo-mux",
+            "ctl",
+            "settings",
+            "set",
+            "--terminal-scrollback-bytes",
+            "104857601",
+        ],
+        vec![
+            "owo-mux",
+            "ctl",
+            "settings",
+            "set",
+            "--terminal-json",
+            r#"{"unknown_field":true}"#,
+        ],
+        vec![
+            "owo-mux", "ctl", "ui", "settings", "close", "--tab", "terminal",
+        ],
         vec!["owo-mux", "ctl", "ui", "settings", "open", "--tab", "bogus"],
     ] {
         let args: Vec<String> = invalid_argv.into_iter().map(String::from).collect();
         assert!(
-            matches!(parse_cli_args(args.clone()), Err(CliError::InvalidValue { .. })),
+            matches!(
+                parse_cli_args(args.clone()),
+                Err(CliError::InvalidValue { .. })
+            ),
             "expected InvalidValue for {args:?}"
         );
     }
@@ -5546,7 +5624,10 @@ fn ctl_terminal_settings_themes_ghostty_import_and_settings_tab_round_trip_over_
         content: None,
         dry_run: false,
     })?;
-    assert_eq!(applied.get("applied").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        applied.get("applied").and_then(JsonValue::as_bool),
+        Some(true)
+    );
     assert_eq!(
         applied
             .get("settings")
@@ -5655,12 +5736,7 @@ fn ctl_ui_open_and_close_parse_strict_surface_allowlist() -> TestResult {
         assert!(cli(bad).is_err(), "accepted {bad:?}");
     }
 
-    let closed = parse_cli_args([
-        "owo-mux".into(),
-        "ctl".into(),
-        "ui".into(),
-        "close".into(),
-    ])?;
+    let closed = parse_cli_args(["owo-mux".into(), "ctl".into(), "ui".into(), "close".into()])?;
     assert_eq!(
         closed,
         CliCommand::Ctl {
@@ -5680,15 +5756,7 @@ fn ctl_ui_open_and_close_parse_strict_surface_allowlist() -> TestResult {
         ])
         .is_err()
     );
-    assert!(
-        parse_cli_args([
-            "owo-mux".into(),
-            "ctl".into(),
-            "ui".into(),
-            "open".into(),
-        ])
-        .is_err()
-    );
+    assert!(parse_cli_args(["owo-mux".into(), "ctl".into(), "ui".into(), "open".into(),]).is_err());
 
     Ok(())
 }
@@ -5792,12 +5860,7 @@ fn cli_settings_update_and_set_debug_mode_parity_and_validation() -> TestResult 
 
 #[test]
 fn cli_debug_hud_and_bench_commands_parse_and_validate() -> TestResult {
-    let toggle = parse_cli_args([
-        "owo-mux".into(),
-        "ctl".into(),
-        "debug".into(),
-        "hud".into(),
-    ])?;
+    let toggle = parse_cli_args(["owo-mux".into(), "ctl".into(), "debug".into(), "hud".into()])?;
     assert_eq!(
         toggle,
         CliCommand::Ctl {
@@ -6120,7 +6183,11 @@ fn control_socket_watch_stage_streams_initial_and_changed_ndjson_and_unsubscribe
         Arc::new(UiHeartbeat::new_now()),
         Arc::new(|| Some(HashSet::new())),
         Some(Arc::clone(&hub)),
-        |_cmd| Err(ControlError::ExecutionFailed("unused in stream test".into())),
+        |_cmd| {
+            Err(ControlError::ExecutionFailed(
+                "unused in stream test".into(),
+            ))
+        },
     )?;
 
     let mut stream = UnixStream::connect(&socket_path)?;
@@ -6135,12 +6202,26 @@ fn control_socket_watch_stage_streams_initial_and_changed_ndjson_and_unsubscribe
     let n = reader.read_line(&mut line)?;
     assert!(n > 0);
     let initial = parse_json(line.trim())?;
-    assert_eq!(initial.get("session_id").and_then(JsonValue::as_u64), Some(2));
-    assert_eq!(initial.get("selected").and_then(JsonValue::as_bool), Some(false));
-    assert_eq!(initial.get("mux_visible").and_then(JsonValue::as_bool), Some(true));
-    assert_eq!(initial.get("mux_frontmost").and_then(JsonValue::as_bool), Some(true));
     assert_eq!(
-        initial.get("native_fullscreen").and_then(JsonValue::as_bool),
+        initial.get("session_id").and_then(JsonValue::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        initial.get("selected").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        initial.get("mux_visible").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        initial.get("mux_frontmost").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        initial
+            .get("native_fullscreen")
+            .and_then(JsonValue::as_bool),
         Some(false)
     );
     assert_eq!(initial.get("x").and_then(JsonValue::as_i64), Some(240));
@@ -6153,7 +6234,10 @@ fn control_socket_watch_stage_streams_initial_and_changed_ndjson_and_unsubscribe
     line.clear();
     assert!(reader.read_line(&mut line)? > 0);
     let selected = parse_json(line.trim())?;
-    assert_eq!(selected.get("selected").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        selected.get("selected").and_then(JsonValue::as_bool),
+        Some(true)
+    );
 
     hub.update_frontmost(FrontmostAppInfo {
         pid: Some(9999),
@@ -6326,8 +6410,14 @@ folder = "Apps"
         .and_then(JsonValue::as_u64)
         .ok_or("missing session_id")?;
 
-    let (focus_code, focus_json) =
-        run_ctl_cli_command(&["ctl", "apps", "launch", "sample_viewer", "--socket", &sock_str])?;
+    let (focus_code, focus_json) = run_ctl_cli_command(&[
+        "ctl",
+        "apps",
+        "launch",
+        "sample_viewer",
+        "--socket",
+        &sock_str,
+    ])?;
     assert_eq!(focus_code, Some(0));
     assert_eq!(
         focus_json.get("session_id").and_then(JsonValue::as_u64),
@@ -6342,8 +6432,8 @@ folder = "Apps"
 
 #[test]
 fn adopt_and_release_app_cli_parsing_and_live_socket_peer_ownership() -> TestResult {
-    use std::collections::HashMap;
     use owo_mux_core::ActivePtyPidSnapshot;
+    use std::collections::HashMap;
 
     let adopt_parsed = parse_cli_args([
         "owo-mux".into(),
@@ -6510,8 +6600,14 @@ fn adopt_and_release_app_cli_parsing_and_live_socket_peer_ownership() -> TestRes
         folder: None,
         adopt_session_id: Some(s1),
     })?;
-    assert_eq!(own_adopt.get("session_id").and_then(JsonValue::as_u64), Some(1));
-    assert_eq!(own_adopt.get("adopted").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        own_adopt.get("session_id").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        own_adopt.get("adopted").and_then(JsonValue::as_bool),
+        Some(true)
+    );
 
     let own_status = pty_client.execute_ctl(ControlCommand::SetSessionStatus {
         session_id: s1,
@@ -6562,7 +6658,10 @@ fn adopt_and_release_app_cli_parsing_and_live_socket_peer_ownership() -> TestRes
         ext_adopt.get("session_id").and_then(JsonValue::as_u64),
         Some(s2_raw)
     );
-    assert_eq!(ext_adopt.get("adopted").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        ext_adopt.get("adopted").and_then(JsonValue::as_bool),
+        Some(true)
+    );
 
     let ext_release =
         ext_client.execute_ctl(ControlCommand::ReleaseExternalAppSession { session_id: s2 })?;
@@ -6678,8 +6777,10 @@ fn ctl_cli_covers_gpui_only_settings_hosts_and_addons() -> TestResult {
 fn ctl_hosts_add_rejects_yes_flag_as_unknown_argument() {
     assert!(matches!(
         parse_cli_args(
-            ["owo-mux", "ctl", "hosts", "add", "devbox", "--ssh", "devbox", "--yes"]
-                .map(str::to_string)
+            [
+                "owo-mux", "ctl", "hosts", "add", "devbox", "--ssh", "devbox", "--yes"
+            ]
+            .map(str::to_string)
         ),
         Err(CliError::UnknownArgument { .. })
     ));

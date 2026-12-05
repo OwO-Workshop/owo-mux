@@ -1282,7 +1282,11 @@ fn detector_classifies_visible_error_banners_above_bare_prompt_without_prose_fal
             "────────────────────────────────────────",
             ">",
         ],
-        &["⚠ API Error", "────────────────────────────────────────", ">"],
+        &[
+            "⚠ API Error",
+            "────────────────────────────────────────",
+            ">",
+        ],
         &[
             "Fatal error: worker runtime crashed",
             "────────────────────────────────────────",

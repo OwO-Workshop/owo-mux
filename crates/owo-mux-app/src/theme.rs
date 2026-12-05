@@ -509,8 +509,8 @@ pub(crate) fn smooth_breathing_intensity(now_ms: u64, period_ms: u64) -> f32 {
 /// Each `session_seed` receives a distinct initial phase offset plus per-slot varied breath duration (`1.6–2.6 s`)
 /// and placement inside a `5.4 s` window, producing natural rest pauses between smooth inhale/exhale pulses without lockstep (`RULE-024`).
 pub(crate) fn organic_attention_breath_intensity(now_ms: u64, session_seed: u64) -> f32 {
-    let initial_offset_ms =
-        splitmix64(session_seed ^ SPLITMIX64_GOLDEN_GAMMA) % ATTENTION_BREATH_INITIAL_OFFSET_SPAN_MS;
+    let initial_offset_ms = splitmix64(session_seed ^ SPLITMIX64_GOLDEN_GAMMA)
+        % ATTENTION_BREATH_INITIAL_OFFSET_SPAN_MS;
     let shifted = now_ms.wrapping_add(initial_offset_ms);
     let slot_idx = shifted / ATTENTION_BREATH_SLOT_MS;
     let slot_pos = shifted % ATTENTION_BREATH_SLOT_MS;
@@ -570,16 +570,17 @@ mod tests {
         let light_bg_override =
             terminal_selection_colors_with_overrides(dark_theme, Some(0xF5E0DC), None);
         assert_eq!(light_bg_override.background, rgb_from_u32(0xF5E0DC));
-        assert!(wcag_contrast_ratio(light_bg_override.background, light_bg_override.foreground) >= 4.5);
+        assert!(
+            wcag_contrast_ratio(light_bg_override.background, light_bg_override.foreground) >= 4.5
+        );
         let dark_bg_override =
             terminal_selection_colors_with_overrides(dark_theme, Some(0x1E1E2E), None);
         assert_eq!(dark_bg_override.background, rgb_from_u32(0x1E1E2E));
-        assert!(wcag_contrast_ratio(dark_bg_override.background, dark_bg_override.foreground) >= 4.5);
-        let explicit_both = terminal_selection_colors_with_overrides(
-            dark_theme,
-            Some(0x283457),
-            Some(0xC0CAF5),
+        assert!(
+            wcag_contrast_ratio(dark_bg_override.background, dark_bg_override.foreground) >= 4.5
         );
+        let explicit_both =
+            terminal_selection_colors_with_overrides(dark_theme, Some(0x283457), Some(0xC0CAF5));
         assert_eq!(explicit_both.background, rgb_from_u32(0x283457));
         assert_eq!(explicit_both.foreground, rgb_from_u32(0xC0CAF5));
     }
@@ -1162,7 +1163,8 @@ mod tests {
     }
 
     #[test]
-    fn organic_attention_breath_intensity_varies_per_session_has_rest_gaps_and_handles_huge_uptime() {
+    fn organic_attention_breath_intensity_varies_per_session_has_rest_gaps_and_handles_huge_uptime()
+    {
         let samples_ms: Vec<u64> = (0..20_000).step_by(50).collect();
         let mut traces = Vec::new();
         for seed in [1u64, 2, 3, 42] {
@@ -1171,7 +1173,9 @@ mod tests {
                 .map(|&t| organic_attention_breath_intensity(t, seed))
                 .collect();
             assert!(
-                trace.iter().all(|v| (0.0..=1.0).contains(v) && v.is_finite()),
+                trace
+                    .iter()
+                    .all(|v| (0.0..=1.0).contains(v) && v.is_finite()),
                 "all intensities must stay in 0.0..=1.0 for seed {seed}"
             );
             let peak = trace.iter().copied().fold(0.0f32, f32::max);

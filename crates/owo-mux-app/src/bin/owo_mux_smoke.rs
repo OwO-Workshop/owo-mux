@@ -475,7 +475,10 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                 ];
                 shell.sim_load_speak_fixture(status, transcripts, snippets, cx);
                 shell
-                    .sim_navigate_ui(UiNavigationTarget::RightTab(RightDrawerTab::Transcripts), cx)
+                    .sim_navigate_ui(
+                        UiNavigationTarget::RightTab(RightDrawerTab::Transcripts),
+                        cx,
+                    )
                     .map_err(|err| format!("failed to open speak dictation tab: {err}"))?;
                 Ok(())
             }
@@ -491,13 +494,12 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
             SmokeShotId::DebugF3Hud => {
                 shell.sim_close_center_view(cx);
                 let sample_frames_us: [u32; 56] = [
-                    4_100, 4_350, 4_800, 5_120, 4_600, 3_950, 4_400, 6_200,
-                    7_400, 8_900, 10_400, 6_800, 5_200, 4_750, 4_300, 4_150,
-                    5_600, 7_100, 9_800, 12_600, 18_400, 11_200, 7_900, 5_400,
-                    4_900, 4_550, 4_200, 4_850, 5_300, 6_100, 8_600, 9_400,
-                    7_200, 5_100, 4_650, 4_300, 4_050, 4_450, 6_900, 13_800,
-                    21_200, 14_500, 9_100, 6_400, 5_000, 4_700, 4_400, 4_250,
-                    4_950, 5_800, 7_600, 8_800, 6_300, 5_150, 4_600, 4_350,
+                    4_100, 4_350, 4_800, 5_120, 4_600, 3_950, 4_400, 6_200, 7_400, 8_900, 10_400,
+                    6_800, 5_200, 4_750, 4_300, 4_150, 5_600, 7_100, 9_800, 12_600, 18_400, 11_200,
+                    7_900, 5_400, 4_900, 4_550, 4_200, 4_850, 5_300, 6_100, 8_600, 9_400, 7_200,
+                    5_100, 4_650, 4_300, 4_050, 4_450, 6_900, 13_800, 21_200, 14_500, 9_100, 6_400,
+                    5_000, 4_700, 4_400, 4_250, 4_950, 5_800, 7_600, 8_800, 6_300, 5_150, 4_600,
+                    4_350,
                 ];
                 let bench_report = run_debug_benchmark_suite();
                 shell.sim_seed_debug_hud_fixture(
@@ -996,15 +998,16 @@ mod tests {
 
     use owo_mux_app::smoke_checks::{ShotDeltaKind, SmokeCliAction, parse_smoke_cli_args};
 
-    use super::{
-        COMMAND_PALETTE_LIVE_QUERY, SMOKE_SHOT_PLAN, SmokeShotId, SmokeShotVerification,
-    };
+    use super::{COMMAND_PALETTE_LIVE_QUERY, SMOKE_SHOT_PLAN, SmokeShotId, SmokeShotVerification};
 
     #[test]
     fn smoke_shot_plan_covers_all_seventeen_unique_ui_states_in_order() {
         assert_eq!(SMOKE_SHOT_PLAN.len(), 17);
         assert_eq!(SMOKE_SHOT_PLAN[0].id, SmokeShotId::DefaultExpanded);
-        assert_eq!(SMOKE_SHOT_PLAN[0].verification, SmokeShotVerification::Baseline);
+        assert_eq!(
+            SMOKE_SHOT_PLAN[0].verification,
+            SmokeShotVerification::Baseline
+        );
         assert_eq!(SMOKE_SHOT_PLAN[0].file, "01-default-expanded.png");
 
         let mut names = HashSet::new();

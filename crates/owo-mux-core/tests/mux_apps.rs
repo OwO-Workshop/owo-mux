@@ -17,7 +17,10 @@ fn unique_test_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let dir = base.join(format!("owo-mux-apps-{label}-{}-{nanos}", std::process::id()));
+    let dir = base.join(format!(
+        "owo-mux-apps-{label}-{}-{nanos}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -80,7 +83,14 @@ command = "/usr/local/bin/alpha-alt"
 
 #[test]
 fn parse_mux_apps_toml_rejects_invalid_ids_missing_fields_and_duplicates() -> TestResult {
-    for bad_id in ["", "UpperCase", "-leading-dash", "has.dot", "a/b", &"a".repeat(49)] {
+    for bad_id in [
+        "",
+        "UpperCase",
+        "-leading-dash",
+        "has.dot",
+        "a/b",
+        &"a".repeat(49),
+    ] {
         assert!(
             validate_mux_app_id(bad_id).is_err(),
             "expected invalid id `{bad_id}` to fail"

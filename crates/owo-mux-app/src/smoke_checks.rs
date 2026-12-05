@@ -234,10 +234,9 @@ fn assign_dimension(
     if slot.is_some() {
         return Err(format!("duplicate `{flag}` flag"));
     }
-    let parsed: u32 = raw_value
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid `{flag}` value `{raw_value}` (expected integer {min}..={max})"))?;
+    let parsed: u32 = raw_value.trim().parse().map_err(|_| {
+        format!("invalid `{flag}` value `{raw_value}` (expected integer {min}..={max})")
+    })?;
     if parsed < min || parsed > max {
         return Err(format!(
             "`{flag}` value {parsed} out of range (expected {min}..={max})"
@@ -404,7 +403,12 @@ impl SmokeShotReport {
         map.insert("checks_passed".into(), JsonValue::Bool(self.checks_passed));
         map.insert(
             "checks".into(),
-            JsonValue::Array(self.checks.iter().map(InvariantCheckResult::to_json).collect()),
+            JsonValue::Array(
+                self.checks
+                    .iter()
+                    .map(InvariantCheckResult::to_json)
+                    .collect(),
+            ),
         );
         JsonValue::Object(map)
     }
@@ -460,21 +464,27 @@ impl SmokeManifest {
 /// Decodes an RGBA8 PNG byte slice into a validated `DecodedRgbaImage` (`RULE-025`).
 pub fn decode_rgba_png(png_bytes: &[u8]) -> Result<DecodedRgbaImage, CoreError> {
     let decoder = png::Decoder::new(Cursor::new(png_bytes));
-    let mut reader = decoder
-        .read_info()
-        .map_err(|err| CoreError::backend("smoke_checks", format!("PNG header decode failed: {err}")))?;
+    let mut reader = decoder.read_info().map_err(|err| {
+        CoreError::backend("smoke_checks", format!("PNG header decode failed: {err}"))
+    })?;
     let buf_size = reader.output_buffer_size().ok_or_else(|| {
-        CoreError::backend("smoke_checks", "PNG decoder output_buffer_size returned None")
+        CoreError::backend(
+            "smoke_checks",
+            "PNG decoder output_buffer_size returned None",
+        )
     })?;
     let mut buffer = vec![0u8; buf_size];
-    let info = reader
-        .next_frame(&mut buffer)
-        .map_err(|err| CoreError::backend("smoke_checks", format!("PNG frame decode failed: {err}")))?;
+    let info = reader.next_frame(&mut buffer).map_err(|err| {
+        CoreError::backend("smoke_checks", format!("PNG frame decode failed: {err}"))
+    })?;
 
     if info.width == 0 || info.height == 0 {
         return Err(CoreError::backend(
             "smoke_checks",
-            format!("decoded PNG has zero dimensions ({}x{})", info.width, info.height),
+            format!(
+                "decoded PNG has zero dimensions ({}x{})",
+                info.width, info.height
+            ),
         ));
     }
     if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
@@ -488,7 +498,11 @@ pub fn decode_rgba_png(png_bytes: &[u8]) -> Result<DecodedRgbaImage, CoreError> 
     }
     let expected_bytes = usize::try_from(info.width)
         .ok()
-        .and_then(|w| usize::try_from(info.height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|w| {
+            usize::try_from(info.height)
+                .ok()
+                .and_then(|h| w.checked_mul(h))
+        })
         .and_then(|pixels| pixels.checked_mul(RGBA_BYTES_PER_PIXEL))
         .ok_or_else(|| CoreError::backend("smoke_checks", "PNG byte length overflowed usize"))?;
     let actual_bytes = info.buffer_size();
@@ -696,8 +710,8 @@ pub fn check_ambient_bar_non_blank(
     ambient_rect: PixelRect,
 ) -> Result<InvariantCheckResult, CoreError> {
     let stats = compute_region_stats(image, ambient_rect)?;
-    let passed = stats.distinct_rgb_colors >= MIN_AMBIENT_DISTINCT_COLORS
-        && stats.luminance_variance > 0.0;
+    let passed =
+        stats.distinct_rgb_colors >= MIN_AMBIENT_DISTINCT_COLORS && stats.luminance_variance > 0.0;
     Ok(InvariantCheckResult {
         name: "ambient_bar_non_blank".into(),
         passed,
@@ -1162,10 +1176,7 @@ pub fn evaluate_delta_shot_checks(
                 candidate,
                 regions.terminal,
             )?);
-            checks.push(check_ambient_bar_non_blank(
-                candidate,
-                regions.ambient_bar,
-            )?);
+            checks.push(check_ambient_bar_non_blank(candidate, regions.ambient_bar)?);
             checks.push(check_region_delta(
                 "ambient_assembly_line_delta",
                 baseline,
@@ -1380,7 +1391,10 @@ fn validate_rect_in_image(image: &DecodedRgbaImage, rect: PixelRect) -> Result<(
     if rect.width == 0 || rect.height == 0 {
         return Err(CoreError::backend(
             "smoke_checks",
-            format!("region rect must be non-empty (got {}x{})", rect.width, rect.height),
+            format!(
+                "region rect must be non-empty (got {}x{})",
+                rect.width, rect.height
+            ),
         ));
     }
     let end_x = rect
@@ -1652,18 +1666,16 @@ mod tests {
             ShotDeltaKind::TerminalStyling,
             ShotDeltaKind::SpeakDictationTab,
         ] {
-            let identical_checks = evaluate_delta_shot_checks(
-                &baseline, &baseline, 1440, 900, 1, &regions, kind,
-            )?;
+            let identical_checks =
+                evaluate_delta_shot_checks(&baseline, &baseline, 1440, 900, 1, &regions, kind)?;
             assert!(
                 identical_checks.iter().any(|c| !c.passed),
                 "identical frame must fail delta check for {kind:?}"
             );
 
             let shifted = gradient_image(1440, 900, 99);
-            let shifted_checks = evaluate_delta_shot_checks(
-                &baseline, &shifted, 1440, 900, 1, &regions, kind,
-            )?;
+            let shifted_checks =
+                evaluate_delta_shot_checks(&baseline, &shifted, 1440, 900, 1, &regions, kind)?;
             assert!(
                 shifted_checks.iter().all(|c| c.passed),
                 "changed frame must pass delta check for {kind:?}: {shifted_checks:?}"
@@ -1777,8 +1789,9 @@ mod tests {
         };
 
         let pretty = manifest.to_pretty_json_string();
-        let parsed = parse_json(&pretty)
-            .map_err(|err| CoreError::backend("test", format!("manifest JSON parse failed: {err}")))?;
+        let parsed = parse_json(&pretty).map_err(|err| {
+            CoreError::backend("test", format!("manifest JSON parse failed: {err}"))
+        })?;
         assert_eq!(parsed.get("width").and_then(|v| v.as_u64()), Some(1440));
         assert_eq!(parsed.get("height").and_then(|v| v.as_u64()), Some(900));
         assert_eq!(
@@ -1799,10 +1812,8 @@ mod tests {
             Some("01-default-expanded.png")
         );
 
-        let dir = std::env::temp_dir().join(format!(
-            "owo-mux-smoke-checks-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("owo-mux-smoke-checks-test-{}", std::process::id()));
         fs::create_dir_all(&dir)
             .map_err(|err| CoreError::backend("test", format!("create_dir_all failed: {err}")))?;
         let target = dir.join("manifest.json");

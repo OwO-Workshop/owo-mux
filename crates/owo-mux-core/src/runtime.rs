@@ -8,7 +8,6 @@ use crate::artifact_discovery::{
     SessionArtifacts, parse_osc8_artifact_candidate, scan_snapshot_wrapped_artifacts,
 };
 use crate::controller::{CockpitController, ExternalAppReleaseOutcome};
-use crate::owo_ui::OwOUiWebViewTarget;
 use crate::domain::{
     ExternalAppTarget, Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionStatus,
     SessionTelemetry, Ticket, TicketId,
@@ -19,6 +18,7 @@ use crate::input::{
     TerminalMouseSurface, encode_alt_scroll_bytes, encode_key_input_with_options,
     encode_paste_bytes, encode_primary_screen_cmd_shortcut,
 };
+use crate::owo_ui::OwOUiWebViewTarget;
 use crate::prompt_edit::{
     ClickCursorPlan, MultiRowDeleteJob, PendingCursorMove, PendingCursorResolution,
     PromptShellState, SelectionDeletePlan, SelectionDeleteStep, advance_selection_delete,
@@ -465,9 +465,9 @@ where
         target: ExternalAppTarget,
         folder: Option<&str>,
     ) -> Result<SessionId, CoreError> {
-        let adopted_id =
-            self.controller
-                .adopt_external_app_session(target_id, title, target, folder)?;
+        let adopted_id = self
+            .controller
+            .adopt_external_app_session(target_id, title, target, folder)?;
         self.cancel_pending_prompt_edits();
         self.reconcile_all_focus_deferred();
         Ok(adopted_id)

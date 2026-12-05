@@ -557,7 +557,10 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
 
     assert_eq!(classify_status_bar_plan_tone(-1.0), StatusBarTone::Green);
     assert_eq!(classify_status_bar_plan_tone(-0.1), StatusBarTone::Green);
-    assert_eq!(classify_status_bar_plan_tone(f32::NAN), StatusBarTone::Green);
+    assert_eq!(
+        classify_status_bar_plan_tone(f32::NAN),
+        StatusBarTone::Green
+    );
     assert_eq!(classify_status_bar_plan_tone(49.4), StatusBarTone::Green);
     assert_eq!(classify_status_bar_plan_tone(49.6), StatusBarTone::Yellow);
     assert_eq!(classify_status_bar_plan_tone(50.0), StatusBarTone::Yellow);
@@ -664,13 +667,22 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
     );
     assert!(!full_view.plain_text().contains('\u{2615}'));
     assert_eq!(full_view.segments.len(), 5);
-    assert_eq!(full_view.segments[0].kind, StatusBarSegmentKind::ContextWindow);
+    assert_eq!(
+        full_view.segments[0].kind,
+        StatusBarSegmentKind::ContextWindow
+    );
     assert_eq!(full_view.segments[0].tone, StatusBarTone::Green);
     assert_eq!(full_view.segments[1].kind, StatusBarSegmentKind::Subagents);
     assert_eq!(full_view.segments[1].value, "⚡ 2");
-    assert_eq!(full_view.segments[2].kind, StatusBarSegmentKind::FiveHourQuota);
+    assert_eq!(
+        full_view.segments[2].kind,
+        StatusBarSegmentKind::FiveHourQuota
+    );
     assert_eq!(full_view.segments[2].tone, StatusBarTone::Green);
-    assert_eq!(full_view.segments[3].kind, StatusBarSegmentKind::SevenDayQuota);
+    assert_eq!(
+        full_view.segments[3].kind,
+        StatusBarSegmentKind::SevenDayQuota
+    );
     assert_eq!(full_view.segments[3].tone, StatusBarTone::Green);
     assert_eq!(full_view.segments[4].kind, StatusBarSegmentKind::Pace);
     assert_eq!(full_view.segments[4].tone, StatusBarTone::Green);
@@ -736,7 +748,10 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
         .as_ref()
         .ok_or("expected threshold system stats")?;
     assert_eq!(threshold_pill.host_label.as_deref(), Some("Build Box"));
-    assert_eq!(threshold_pill.label, "Build Box · CPU 60% · RAM 85% · Disk 59%");
+    assert_eq!(
+        threshold_pill.label,
+        "Build Box · CPU 60% · RAM 85% · Disk 59%"
+    );
     assert_eq!(threshold_pill.metrics[0].tone, StatusBarTone::Yellow);
     assert_eq!(threshold_pill.metrics[1].tone, StatusBarTone::Red);
     assert_eq!(threshold_pill.metrics[2].tone, StatusBarTone::Green);
@@ -807,10 +822,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
             .iter()
             .all(|seg| seg.kind != StatusBarSegmentKind::Subagents)
     );
-    let stale_badge = stale_view
-        .segments
-        .last()
-        .ok_or("expected stale badge")?;
+    let stale_badge = stale_view.segments.last().ok_or("expected stale badge")?;
     assert_eq!(stale_badge.kind, StatusBarSegmentKind::StaleIndicator);
     assert_eq!(stale_badge.value, "(stale)");
     assert_eq!(stale_badge.tone, StatusBarTone::Dim);
@@ -960,9 +972,7 @@ fn status_bar_color_scales_projection_stale_missing_and_remote_usage_script() ->
 
 #[test]
 fn parses_agy_usage_json_with_epoch_filtering_countdowns_pace_and_malformed_inputs() -> TestResult {
-    use owo_mux_core::{
-        format_reset_countdown, parse_agy_usage_json, parse_rfc3339_utc_epoch,
-    };
+    use owo_mux_core::{format_reset_countdown, parse_agy_usage_json, parse_rfc3339_utc_epoch};
 
     assert_eq!(parse_rfc3339_utc_epoch("1970-01-01T00:00:00Z"), Some(0));
     assert_eq!(
@@ -985,7 +995,10 @@ fn parses_agy_usage_json_with_epoch_filtering_countdowns_pace_and_malformed_inpu
     assert_eq!(format_reset_countdown(Some(0), now_epoch), "");
     assert_eq!(format_reset_countdown(Some(86_400), now_epoch), "");
     assert_eq!(format_reset_countdown(Some(now_epoch), now_epoch), "now");
-    assert_eq!(format_reset_countdown(Some(now_epoch - 5), now_epoch), "now");
+    assert_eq!(
+        format_reset_countdown(Some(now_epoch - 5), now_epoch),
+        "now"
+    );
     assert_eq!(
         format_reset_countdown(Some(now_epoch + 59), now_epoch),
         "<1m"
@@ -1075,7 +1088,8 @@ fn parses_agy_usage_json_with_epoch_filtering_countdowns_pace_and_malformed_inpu
 }
 
 #[test]
-fn parses_agy_transcript_context_with_truncated_head_model_windows_tokens_and_labels() -> TestResult {
+fn parses_agy_transcript_context_with_truncated_head_model_windows_tokens_and_labels() -> TestResult
+{
     use owo_mux_core::{
         AgySessionContext, agy_context_window_for_model, format_agy_model_label,
         format_compact_tokens, parse_agy_transcript_context,
@@ -1571,8 +1585,10 @@ fn executes_remote_usage_and_context_shell_script_end_to_end_across_missing_fres
         parse_collected_usage_and_context_output,
     };
 
-    let root =
-        std::env::temp_dir().join(format!("owo-mux-remote-sh-probe-test-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "owo-mux-remote-sh-probe-test-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&root);
     let fake_home = root.join("home");
     let local_bin = fake_home.join(".local/bin");
@@ -1615,10 +1631,8 @@ fn executes_remote_usage_and_context_shell_script_end_to_end_across_missing_fres
         "{\"model\":\"gemini-4-neon-high\",\"input_tokens\":7659,\"cache_read_tokens\":74638}\n",
     )?;
 
-    let script = build_remote_usage_cache_script_with_options(
-        Some(&real_repo.to_string_lossy()),
-        true,
-    );
+    let script =
+        build_remote_usage_cache_script_with_options(Some(&real_repo.to_string_lossy()), true);
     let run_probe = || -> Result<String, Box<dyn std::error::Error>> {
         let output = Command::new("/bin/sh")
             .arg("-c")
@@ -1729,7 +1743,10 @@ fn parses_agy_disabled_five_hour_window_and_multi_pool_quota_snapshot() -> TestR
     assert_eq!(gem.five_hour_state, QuotaWindowState::Disabled);
     assert_eq!(gem.seven_day_state, QuotaWindowState::Active(100));
     assert!(gem.usage.five_hour_disabled);
-    assert_eq!(gem.usage.five_hour_window_state(), QuotaWindowState::Disabled);
+    assert_eq!(
+        gem.usage.five_hour_window_state(),
+        QuotaWindowState::Disabled
+    );
     assert_eq!(gem.usage.five_hour_reset, "");
     assert!((gem.usage.seven_day_percent - 100.0).abs() < 0.05);
 
@@ -1798,7 +1815,10 @@ fn parses_agy_disabled_five_hour_window_and_multi_pool_quota_snapshot() -> TestR
     }"#;
     let parsed_omitted = parse_agy_usage_pools_json(disabled_without_fraction, now_epoch)
         .ok_or("expected disabled bucket without remaining_fraction to parse")?;
-    assert_eq!(parsed_omitted.pools[0].five_hour_state, QuotaWindowState::Disabled);
+    assert_eq!(
+        parsed_omitted.pools[0].five_hour_state,
+        QuotaWindowState::Disabled
+    );
     assert!(parsed_omitted.pools[0].usage.five_hour_disabled);
     Ok(())
 }
@@ -1836,7 +1856,10 @@ fn projects_disabled_five_hour_window_as_dim_off_and_renders_inline_pool_badge()
         system_metrics: None,
     })
     .ok_or("expected visible disabled 5h view")?;
-    assert_eq!(plain_view.segments[0].kind, StatusBarSegmentKind::FiveHourQuota);
+    assert_eq!(
+        plain_view.segments[0].kind,
+        StatusBarSegmentKind::FiveHourQuota
+    );
     assert_eq!(plain_view.segments[0].prefix, "5h");
     assert_eq!(plain_view.segments[0].value, "off");
     assert_eq!(plain_view.segments[0].suffix, None);
@@ -1870,7 +1893,10 @@ fn projects_disabled_five_hour_window_as_dim_off_and_renders_inline_pool_badge()
     assert_eq!(gem_view.segments[2].prefix, "");
     assert_eq!(gem_view.segments[2].value, "Gem");
     assert_eq!(gem_view.segments[2].tone, StatusBarTone::Dim);
-    assert_eq!(gem_view.segments[3].kind, StatusBarSegmentKind::FiveHourQuota);
+    assert_eq!(
+        gem_view.segments[3].kind,
+        StatusBarSegmentKind::FiveHourQuota
+    );
     assert_eq!(gem_view.segments[3].value, "off");
     assert_eq!(gem_view.segments[3].tone, StatusBarTone::Dim);
     assert_eq!(
@@ -1898,10 +1924,12 @@ fn projects_disabled_five_hour_window_as_dim_off_and_renders_inline_pool_badge()
     )
     .ok_or("expected plan unavailable view")?;
     assert_eq!(missing_view.plain_text(), "plan n/a");
-    assert!(missing_view
-        .segments
-        .iter()
-        .all(|seg| seg.kind != StatusBarSegmentKind::QuotaPool));
+    assert!(
+        missing_view
+            .segments
+            .iter()
+            .all(|seg| seg.kind != StatusBarSegmentKind::QuotaPool)
+    );
     Ok(())
 }
 
@@ -1953,7 +1981,8 @@ fn maps_agents_to_quota_providers_builds_isolated_remote_scripts_and_caches_snap
     assert!(agy_script.contains("===AGY_CONTEXT==="));
     assert!(!agy_script.contains("NEED_AGY_USAGE=0"));
 
-    let shell_script = build_remote_usage_cache_script_for_provider(None, QuotaProvider::None, true);
+    let shell_script =
+        build_remote_usage_cache_script_for_provider(None, QuotaProvider::None, true);
     assert!(!shell_script.contains("===USAGE==="));
     assert!(!shell_script.contains("===AGY_USAGE==="));
 
@@ -2086,8 +2115,14 @@ fn extracts_agy_conversation_uuid_from_argv_and_ps_tree_with_strict_validation()
         extract_agy_conversation_id_from_ps_tree(&ps_tree, 103).as_deref(),
         Some(uuid_c)
     );
-    assert_eq!(extract_agy_conversation_id_from_ps_tree(&ps_tree, 104), None);
-    assert_eq!(extract_agy_conversation_id_from_ps_tree(&ps_tree, 999), None);
+    assert_eq!(
+        extract_agy_conversation_id_from_ps_tree(&ps_tree, 104),
+        None
+    );
+    assert_eq!(
+        extract_agy_conversation_id_from_ps_tree(&ps_tree, 999),
+        None
+    );
     Ok(())
 }
 
@@ -2162,9 +2197,7 @@ fn binds_parallel_agy_panes_by_uuid_and_breaks_symlink_fallback_ties_by_newest_t
     let map_json = JsonValue::Object(conv_map).to_json_string();
     fs::write(cache_dir.join("last_conversations.json"), &map_json)?;
 
-    let real_canon = fs::canonicalize(&real_repo)?
-        .to_string_lossy()
-        .into_owned();
+    let real_canon = fs::canonicalize(&real_repo)?.to_string_lossy().into_owned();
     let all_ids = resolve_agy_conversation_ids_from_map(
         &map_json,
         &alias_repo.to_string_lossy(),
@@ -2179,9 +2212,8 @@ fn binds_parallel_agy_panes_by_uuid_and_breaks_symlink_fallback_ties_by_newest_t
     assert!(all_ids.iter().any(|id| id == cid_older));
     assert!(all_ids.iter().any(|id| id == cid_newer));
 
-    let fallback_ctx =
-        load_agy_session_context_from_home(&root, &alias_repo.to_string_lossy())
-            .ok_or("expected newest transcript via symlink tie-break")?;
+    let fallback_ctx = load_agy_session_context_from_home(&root, &alias_repo.to_string_lossy())
+        .ok_or("expected newest transcript via symlink tie-break")?;
     assert_eq!(fallback_ctx.context_used_percent, 44);
     assert_eq!(fallback_ctx.formatted_tokens, "440k");
     assert_eq!(
@@ -2315,7 +2347,10 @@ fn parses_claude_transcript_tail_and_loads_from_home_for_200k_and_1m_models() ->
     assert_eq!(parsed_200k.context_window, 0);
     assert_eq!(parsed_200k.context_percent(), None);
     assert_eq!(parsed_200k.formatted_tokens, "100k");
-    assert_eq!(parsed_200k.model_label.as_deref(), Some("Claude Sonnet 4.5"));
+    assert_eq!(
+        parsed_200k.model_label.as_deref(),
+        Some("Claude Sonnet 4.5")
+    );
 
     assert!(parse_claude_transcript_tail("").is_none());
     assert!(
@@ -2371,7 +2406,10 @@ fn codex_context_window_comes_only_from_its_own_model_context_window() -> TestRe
     assert_eq!(ctx_unknown.context_tokens, 100_000);
     assert_eq!(ctx_unknown.context_window, 0);
     assert_eq!(ctx_unknown.context_percent(), None);
-    assert_eq!(ctx_unknown.to_session_telemetry().context_used_percent, None);
+    assert_eq!(
+        ctx_unknown.to_session_telemetry().context_used_percent,
+        None
+    );
     assert_eq!(
         ctx_unknown.to_session_telemetry().context_tokens,
         Some(100_000)
@@ -2387,7 +2425,8 @@ fn gemini_cli_unknown_window_renders_ctx_dashes_with_token_count() -> TestResult
         project_status_bar_for_agent,
     };
 
-    let chat_json = r#"{"messages":[{"type":"gemini","model":"gemini-2.5-pro","tokens":{"input":140000}}]}"#;
+    let chat_json =
+        r#"{"messages":[{"type":"gemini","model":"gemini-2.5-pro","tokens":{"input":140000}}]}"#;
     let snapshot = parse_gemini_cli_chat_usage(chat_json).ok_or("expected gemini cli context")?;
     let telemetry =
         merge_session_telemetry_with_structured(SessionTelemetry::default(), Some(&snapshot));
@@ -2422,7 +2461,8 @@ fn claude_panes_in_one_cwd_read_their_own_session_transcript() -> TestResult {
     use owo_mux_core::{
         DetectedAgentKind, StatusBarInput, StatusBarSettings,
         extract_claude_session_id_from_ps_tree, load_claude_session_context_from_home,
-        load_claude_transcript_tail_from_home, merge_session_telemetry_with_structured, project_status_bar_for_agent,
+        load_claude_transcript_tail_from_home, merge_session_telemetry_with_structured,
+        project_status_bar_for_agent,
     };
 
     let pane_a = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
@@ -2868,8 +2908,8 @@ fn projects_tailored_per_agent_statusline_layouts_and_per_field_telemetry_merge(
 
 #[cfg(unix)]
 #[test]
-fn executes_remote_agent_scripts_for_codex_claude_gemini_and_agy_without_prose_leakage() -> TestResult
-{
+fn executes_remote_agent_scripts_for_codex_claude_gemini_and_agy_without_prose_leakage()
+-> TestResult {
     use std::process::Command;
 
     use owo_mux_core::{

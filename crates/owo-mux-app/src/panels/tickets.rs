@@ -17,10 +17,10 @@ use owo_mux_core::{
     SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter, TicketId,
     TicketRecord, TicketSource, TicketStageTone, TicketSyncPhase, TicketsConfig,
     TicketsStatusBarInput, TicketsStatusBarView, TicketsStatusTone, group_tickets,
-    is_safe_openable_url,
-    merge_watched_repos, parse_runbook_step_label, plan_worktree_dispatch_with_registry,
-    project_kanban_columns, project_runbook_progress_popover, project_ticket_status_bar,
-    project_tickets_status_bar, relative_sync_age_bucket, resolve_default_agent,
+    is_safe_openable_url, merge_watched_repos, parse_runbook_step_label,
+    plan_worktree_dispatch_with_registry, project_kanban_columns, project_runbook_progress_popover,
+    project_ticket_status_bar, project_tickets_status_bar, relative_sync_age_bucket,
+    resolve_default_agent,
 };
 
 use crate::cockpit_shell::CockpitShell;
@@ -5799,7 +5799,10 @@ prompt_args = ["--work", "{prompt}"]
             "SETTINGS_TOGGLE_KNOB_PX",
         ];
         let sources: [(&str, &str); 13] = [
-            ("panels/ambient_sliver.rs", include_str!("ambient_sliver.rs")),
+            (
+                "panels/ambient_sliver.rs",
+                include_str!("ambient_sliver.rs"),
+            ),
             (
                 "panels/artifact_webview.rs",
                 include_str!("artifact_webview.rs"),

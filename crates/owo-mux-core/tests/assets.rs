@@ -795,7 +795,10 @@ fn local_buddy_pack_rejects_path_traversal_symlinks_and_bad_slugs() -> TestResul
 
     let bad_slug_dir = dir.join("packs/bad-char-pack");
     fs::create_dir_all(&bad_slug_dir)?;
-    fs::write(bad_slug_dir.join("hero.png"), minimal_png_header_bytes(2, 2))?;
+    fs::write(
+        bad_slug_dir.join("hero.png"),
+        minimal_png_header_bytes(2, 2),
+    )?;
     fs::write(
         bad_slug_dir.join("pack.json"),
         r#"{
@@ -818,10 +821,7 @@ fn local_buddy_pack_rejects_path_traversal_symlinks_and_bad_slugs() -> TestResul
     {
         let symlink_pack_dir = dir.join("packs/symlink-pack");
         fs::create_dir_all(&symlink_pack_dir)?;
-        std::os::unix::fs::symlink(
-            dir.join("outside.png"),
-            symlink_pack_dir.join("linked.png"),
-        )?;
+        std::os::unix::fs::symlink(dir.join("outside.png"), symlink_pack_dir.join("linked.png"))?;
         fs::write(
             symlink_pack_dir.join("pack.json"),
             r#"{
@@ -854,8 +854,7 @@ fn local_buddy_pack_rejects_path_traversal_symlinks_and_bad_slugs() -> TestResul
     assert_eq!(&rgba[8..12], &[10, 20, 30, 255]);
 
     let one_row_rgba = vec![99u8; 2 * 2 * 4];
-    let (idle, working, attention, error) =
-        slice_strip_pose_frames(&one_row_rgba, 2, 2, 2, 2, 1)?;
+    let (idle, working, attention, error) = slice_strip_pose_frames(&one_row_rgba, 2, 2, 2, 2, 1)?;
     assert_eq!(idle.len(), 1);
     assert_eq!(working.len(), 1);
     assert_eq!(attention.len(), 1);

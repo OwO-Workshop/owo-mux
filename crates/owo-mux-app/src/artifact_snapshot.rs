@@ -309,24 +309,22 @@ pub fn bgra_rows_to_render_image(
             format!("snapshot dimensions must be non-zero (got {width}x{height})"),
         ));
     }
-    let width_usize = usize::try_from(width).map_err(|_| {
-        CoreError::backend("artifact_snapshot", "snapshot width exceeded usize")
+    let width_usize = usize::try_from(width)
+        .map_err(|_| CoreError::backend("artifact_snapshot", "snapshot width exceeded usize"))?;
+    let height_usize = usize::try_from(height)
+        .map_err(|_| CoreError::backend("artifact_snapshot", "snapshot height exceeded usize"))?;
+    let row_bytes = width_usize.checked_mul(BYTES_PER_PIXEL).ok_or_else(|| {
+        CoreError::backend("artifact_snapshot", "row byte width overflowed usize")
     })?;
-    let height_usize = usize::try_from(height).map_err(|_| {
-        CoreError::backend("artifact_snapshot", "snapshot height exceeded usize")
-    })?;
-    let row_bytes = width_usize
-        .checked_mul(BYTES_PER_PIXEL)
-        .ok_or_else(|| CoreError::backend("artifact_snapshot", "row byte width overflowed usize"))?;
     if bytes_per_row < row_bytes {
         return Err(CoreError::backend(
             "artifact_snapshot",
             format!("bytes_per_row ({bytes_per_row}) is smaller than row width ({row_bytes})"),
         ));
     }
-    let required_src_bytes = bytes_per_row
-        .checked_mul(height_usize)
-        .ok_or_else(|| CoreError::backend("artifact_snapshot", "source buffer size overflowed usize"))?;
+    let required_src_bytes = bytes_per_row.checked_mul(height_usize).ok_or_else(|| {
+        CoreError::backend("artifact_snapshot", "source buffer size overflowed usize")
+    })?;
     if src.len() < required_src_bytes {
         return Err(CoreError::backend(
             "artifact_snapshot",
@@ -336,9 +334,9 @@ pub fn bgra_rows_to_render_image(
             ),
         ));
     }
-    let tight_len = row_bytes
-        .checked_mul(height_usize)
-        .ok_or_else(|| CoreError::backend("artifact_snapshot", "output buffer size overflowed usize"))?;
+    let tight_len = row_bytes.checked_mul(height_usize).ok_or_else(|| {
+        CoreError::backend("artifact_snapshot", "output buffer size overflowed usize")
+    })?;
     let bgra = if bytes_per_row == row_bytes && src.len() == tight_len {
         src.to_vec()
     } else {
@@ -390,7 +388,9 @@ pub fn rgba_to_bgra_render_image(
     let row_bytes = usize::try_from(width)
         .ok()
         .and_then(|w| w.checked_mul(BYTES_PER_PIXEL))
-        .ok_or_else(|| CoreError::backend("artifact_snapshot", "row byte width overflowed usize"))?;
+        .ok_or_else(|| {
+            CoreError::backend("artifact_snapshot", "row byte width overflowed usize")
+        })?;
     bgra_rows_to_render_image(&bgra, width, height, row_bytes)
 }
 
@@ -404,7 +404,9 @@ pub(crate) fn is_allowed_snapshot_navigation(url: &str) -> bool {
         return false;
     };
     let port = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && is_allowed_navigation_url(trimmed)
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && is_allowed_navigation_url(trimmed)
 }
 
 /// Validates a snapshot navigation target URL before dispatching to WebKit (`PROG-064`).
@@ -534,8 +536,8 @@ mod macos_impl {
 
     use super::{
         BYTES_PER_PIXEL, CapturedArtifactSnapshot, SNAPSHOT_PAINT_SETTLE_MS,
-        SNAPSHOT_TARGET_WIDTH_PX, SNAPSHOT_VIEWPORT_HEIGHT_PX,
-        SNAPSHOT_VIEWPORT_WIDTH_PX, SnapshotGenerationTracker, bgra_rows_to_render_image,
+        SNAPSHOT_TARGET_WIDTH_PX, SNAPSHOT_VIEWPORT_HEIGHT_PX, SNAPSHOT_VIEWPORT_WIDTH_PX,
+        SnapshotGenerationTracker, bgra_rows_to_render_image,
     };
 
     /// CoreGraphics `kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little` producing little-endian BGRA8 pixels (`PROG-051`).
@@ -756,7 +758,9 @@ mod macos_impl {
 
     impl SnapshotWebViewDelegate {
         fn new(mtm: MainThreadMarker, state: Rc<RefCell<SnapshotRuntimeState>>) -> Retained<Self> {
-            let this = mtm.alloc::<Self>().set_ivars(SnapshotDelegateIvars { state });
+            let this = mtm
+                .alloc::<Self>()
+                .set_ivars(SnapshotDelegateIvars { state });
             // SAFETY: Standard `[NSObject init]` on freshly allocated subclass on the main thread.
             unsafe { msg_send![super(this), init] }
         }
@@ -974,24 +978,22 @@ mod macos_impl {
         let width_usize = unsafe { CGImageGetWidth(cg_image) };
         // SAFETY: `cg_image` is a validated non-null `CGImageRef`.
         let height_usize = unsafe { CGImageGetHeight(cg_image) };
-        let width = u32::try_from(width_usize).map_err(|_| {
-            CoreError::backend("artifact_snapshot", "CGImage width exceeded u32")
-        })?;
-        let height = u32::try_from(height_usize).map_err(|_| {
-            CoreError::backend("artifact_snapshot", "CGImage height exceeded u32")
-        })?;
+        let width = u32::try_from(width_usize)
+            .map_err(|_| CoreError::backend("artifact_snapshot", "CGImage width exceeded u32"))?;
+        let height = u32::try_from(height_usize)
+            .map_err(|_| CoreError::backend("artifact_snapshot", "CGImage height exceeded u32"))?;
         if width == 0 || height == 0 {
             return Err(CoreError::backend(
                 "artifact_snapshot",
                 format!("CGImage had zero dimensions ({width}x{height})"),
             ));
         }
-        let bytes_per_row = width_usize
-            .checked_mul(BYTES_PER_PIXEL)
-            .ok_or_else(|| CoreError::backend("artifact_snapshot", "row byte width overflowed usize"))?;
-        let total_bytes = bytes_per_row
-            .checked_mul(height_usize)
-            .ok_or_else(|| CoreError::backend("artifact_snapshot", "bitmap buffer size overflowed usize"))?;
+        let bytes_per_row = width_usize.checked_mul(BYTES_PER_PIXEL).ok_or_else(|| {
+            CoreError::backend("artifact_snapshot", "row byte width overflowed usize")
+        })?;
+        let total_bytes = bytes_per_row.checked_mul(height_usize).ok_or_else(|| {
+            CoreError::backend("artifact_snapshot", "bitmap buffer size overflowed usize")
+        })?;
 
         let mut bgra = vec![0u8; total_bytes];
         // SAFETY: Creating an sRGB `CGColorSpaceRef` (falling back to device RGB) managed by `CgColorSpaceGuard`.
@@ -1072,7 +1074,10 @@ mod macos_impl {
         }
 
         /// Lazily constructs the reusable offscreen `1440×900` `WKWebView` on first capture.
-        fn ensure_web_view(&mut self, mtm: MainThreadMarker) -> Result<Retained<WKWebView>, CoreError> {
+        fn ensure_web_view(
+            &mut self,
+            mtm: MainThreadMarker,
+        ) -> Result<Retained<WKWebView>, CoreError> {
             if let Some(existing) = &self.web_view {
                 return Ok(existing.clone());
             }
@@ -1280,8 +1285,8 @@ mod tests {
     fn bgra_rows_to_render_image_strips_row_stride_padding_and_rejects_invalid_inputs()
     -> Result<(), CoreError> {
         let padded_src = vec![
-            0x4C, 0x2A, 0xE1, 0xFF, 0x6E, 0xA9, 0x18, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF,
-            0xF2, 0x6E, 0x2B, 0xFF, 0x00, 0xB7, 0xF5, 0xFF, 0xCA, 0xFE, 0xBA, 0xBE,
+            0x4C, 0x2A, 0xE1, 0xFF, 0x6E, 0xA9, 0x18, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF, 0xF2, 0x6E,
+            0x2B, 0xFF, 0x00, 0xB7, 0xF5, 0xFF, 0xCA, 0xFE, 0xBA, 0xBE,
         ];
         let img = bgra_rows_to_render_image(&padded_src, 2, 2, 12)?;
         let raw = img
@@ -1290,8 +1295,8 @@ mod tests {
         assert_eq!(
             raw,
             &[
-                0x4C, 0x2A, 0xE1, 0xFF, 0x6E, 0xA9, 0x18, 0xFF,
-                0xF2, 0x6E, 0x2B, 0xFF, 0x00, 0xB7, 0xF5, 0xFF,
+                0x4C, 0x2A, 0xE1, 0xFF, 0x6E, 0xA9, 0x18, 0xFF, 0xF2, 0x6E, 0x2B, 0xFF, 0x00, 0xB7,
+                0xF5, 0xFF,
             ]
         );
 
@@ -1310,10 +1315,14 @@ mod tests {
         let mut cache = ArtifactSnapshotCache::new(3);
         assert!(cache.is_empty());
 
-        let k1 = ArtifactSnapshotCacheKey::new("a.html", ArtifactSnapshotRevision::ServerRevision(1));
-        let k2 = ArtifactSnapshotCacheKey::new("b.html", ArtifactSnapshotRevision::ServerRevision(1));
-        let k3 = ArtifactSnapshotCacheKey::new("c.html", ArtifactSnapshotRevision::ServerRevision(1));
-        let k4 = ArtifactSnapshotCacheKey::new("d.html", ArtifactSnapshotRevision::ServerRevision(1));
+        let k1 =
+            ArtifactSnapshotCacheKey::new("a.html", ArtifactSnapshotRevision::ServerRevision(1));
+        let k2 =
+            ArtifactSnapshotCacheKey::new("b.html", ArtifactSnapshotRevision::ServerRevision(1));
+        let k3 =
+            ArtifactSnapshotCacheKey::new("c.html", ArtifactSnapshotRevision::ServerRevision(1));
+        let k4 =
+            ArtifactSnapshotCacheKey::new("d.html", ArtifactSnapshotRevision::ServerRevision(1));
 
         let img1 = make_solid_render_image([0xE1, 0x2A, 0x4C, 0xFF])?;
         let img2 = make_solid_render_image([0x18, 0xA9, 0x6E, 0xFF])?;
@@ -1411,7 +1420,9 @@ mod tests {
         assert!(validate_snapshot_url("http://127.0.0.1:80@example.com/").is_err());
         assert!(validate_snapshot_url("http://127.0.0.1/index.html").is_err());
         assert!(is_allowed_snapshot_navigation("about:blank"));
-        assert!(is_allowed_snapshot_navigation("http://127.0.0.1:41234/?q=1"));
+        assert!(is_allowed_snapshot_navigation(
+            "http://127.0.0.1:41234/?q=1"
+        ));
         assert!(validate_snapshot_url("javascript:alert(1)").is_err());
         assert!(validate_snapshot_url("file:///etc/passwd").is_err());
         assert!(validate_snapshot_url("   ").is_err());

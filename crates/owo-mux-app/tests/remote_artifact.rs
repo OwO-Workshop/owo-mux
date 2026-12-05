@@ -725,12 +725,11 @@ fn batched_remote_existence_probe_quotes_metacharacters_parses_safely_and_execut
     );
     assert!(script.contains(REMOTE_PROBE_DONE_MARKER));
 
-    let invalid_err = build_remote_artifact_existence_probe_command(&[
-        RemoteArtifactRequest::RemoteFile {
+    let invalid_err =
+        build_remote_artifact_existence_probe_command(&[RemoteArtifactRequest::RemoteFile {
             host: "devbox".into(),
             remote_path: "relative/unsafe.html".into(),
-        },
-    ]);
+        }]);
     assert!(matches!(
         invalid_err,
         Err(RemoteArtifactError::InvalidRemotePath { .. })

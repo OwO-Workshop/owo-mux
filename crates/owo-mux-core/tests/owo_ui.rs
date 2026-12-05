@@ -13,11 +13,11 @@ use std::thread;
 use owo_mux_core::{
     CenterStageView, CoreError, OWO_UI_MAX_POST_BODY_BYTES, OWO_UI_STRICT_CSP, OpenCenterTabList,
     OwOUiSurface, OwOUiWebViewTarget, SessionId, SidebarMenuTarget, ThemeColors, ThemePreset,
-    build_owo_artifact_uri, validate_owo_ui_route_path,
-    build_sidebar_menu_items, default_owo_ui_socket_path_from, fetch_owo_ui_unix_socket,
-    format_owo_ui_http_request, is_owo_ui_socket_unavailable_error,
+    build_owo_artifact_uri, build_sidebar_menu_items, default_owo_ui_socket_path_from,
+    fetch_owo_ui_unix_socket, format_owo_ui_http_request, is_owo_ui_socket_unavailable_error,
     parse_owo_artifact_request_path, parse_owo_ui_http_response, parse_owo_ui_request_target,
     render_owo_ui_offline_fallback_html, resolve_owo_cli_binary_in, resolve_scoped_artifact_file,
+    validate_owo_ui_route_path,
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -91,7 +91,10 @@ fn center_stage_view_helpers_and_json_serialization() -> Result<(), CoreError> {
     assert_eq!(ui.kind_str(), "webview_session");
     assert_eq!(ui.title(), "OwO Print · jobs");
     let ui_json = ui.to_json();
-    assert_eq!(ui_json.get("surface").and_then(|v| v.as_str()), Some("print"));
+    assert_eq!(
+        ui_json.get("surface").and_then(|v| v.as_str()),
+        Some("print")
+    );
     assert_eq!(ui_json.get("path").and_then(|v| v.as_str()), Some("jobs"));
     assert_eq!(ui_json.get("session_id").and_then(|v| v.as_i64()), Some(7));
 
@@ -121,7 +124,10 @@ fn webview_target_validates_route_path_and_builds_client_side_route_uri() -> Res
     assert_eq!(bare.path, None);
     assert_eq!(bare.uri(), "owo-ui://mux/");
     assert_eq!(bare.title(), "Settings");
-    assert_eq!(OwOUiWebViewTarget::new(OwOUiSurface::Mux, Some("  "))?, bare);
+    assert_eq!(
+        OwOUiWebViewTarget::new(OwOUiSurface::Mux, Some("  "))?,
+        bare
+    );
 
     let deep = OwOUiWebViewTarget::new(OwOUiSurface::Hardware, Some("setup/keys_2-a"))?;
     assert_eq!(deep.path.as_deref(), Some("setup/keys_2-a"));
@@ -152,7 +158,10 @@ fn webview_target_validates_route_path_and_builds_client_side_route_uri() -> Res
         assert!(validate_owo_ui_route_path(bad).is_err(), "accepted {bad:?}");
         assert!(OwOUiWebViewTarget::new(OwOUiSurface::Print, Some(bad)).is_err());
     }
-    assert_eq!(validate_owo_ui_route_path(&"a".repeat(128))?, "a".repeat(128));
+    assert_eq!(
+        validate_owo_ui_route_path(&"a".repeat(128))?,
+        "a".repeat(128)
+    );
     Ok(())
 }
 
@@ -265,7 +274,10 @@ fn resolve_owo_cli_binary_checks_only_trusted_locations() -> Result<(), Box<dyn 
     let brew_dir = TempDir::new("cli-brew")?;
     let brew_bin = brew_dir.path().join("owo");
 
-    assert_eq!(resolve_owo_cli_binary_in(Some(home.path()), Some(&brew_bin)), None);
+    assert_eq!(
+        resolve_owo_cli_binary_in(Some(home.path()), Some(&brew_bin)),
+        None
+    );
 
     fs::write(&brew_bin, "#!/bin/sh\n")?;
     #[cfg(unix)]
@@ -312,8 +324,8 @@ fn default_socket_path_uses_canonical_app_support_location() {
 #[test]
 fn http_request_and_response_framing_enforces_limits_and_csp() -> Result<(), CoreError> {
     let get_req = format_owo_ui_http_request(OwOUiSurface::Mux, "GET", "/mux", None, &[])?;
-    let get_str = std::str::from_utf8(&get_req)
-        .map_err(|err| CoreError::backend("utf8", err.to_string()))?;
+    let get_str =
+        std::str::from_utf8(&get_req).map_err(|err| CoreError::backend("utf8", err.to_string()))?;
     assert!(get_str.starts_with("GET /mux HTTP/1.1\r\n"));
     assert!(get_str.contains("Host: owo-ui\r\n"));
     assert!(get_str.contains("Origin: owo-ui://mux\r\n"));
@@ -336,8 +348,14 @@ fn http_request_and_response_framing_enforces_limits_and_csp() -> Result<(), Cor
     assert!(format_owo_ui_http_request(OwOUiSurface::Mux, "GET", "/mux", None, b"body").is_err());
     let oversized = vec![b'a'; OWO_UI_MAX_POST_BODY_BYTES + 1];
     assert!(
-        format_owo_ui_http_request(OwOUiSurface::Mux, "POST", "/api/config/set", None, &oversized)
-            .is_err()
+        format_owo_ui_http_request(
+            OwOUiSurface::Mux,
+            "POST",
+            "/api/config/set",
+            None,
+            &oversized
+        )
+        .is_err()
     );
 
     let parsed = parse_owo_ui_http_response(
@@ -359,63 +377,39 @@ fn fetch_owo_ui_unix_socket_roundtrips_get_and_post_and_fails_closed_on_bad_mode
     let dir = TempDir::new("sock-roundtrip")?;
     let sock_path = dir.path().join("ui.sock");
 
-    let missing_err = match fetch_owo_ui_unix_socket(
-        &sock_path,
-        OwOUiSurface::Mux,
-        "GET",
-        "/mux",
-        None,
-        &[],
-    ) {
-        Ok(_) => return Err("missing socket must fail".into()),
-        Err(err) => err,
-    };
+    let missing_err =
+        match fetch_owo_ui_unix_socket(&sock_path, OwOUiSurface::Mux, "GET", "/mux", None, &[]) {
+            Ok(_) => return Err("missing socket must fail".into()),
+            Err(err) => err,
+        };
     assert!(is_owo_ui_socket_unavailable_error(&missing_err));
 
     let listener = UnixListener::bind(&sock_path)?;
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o644))?;
-    let bad_mode_err = match fetch_owo_ui_unix_socket(
-        &sock_path,
-        OwOUiSurface::Mux,
-        "GET",
-        "/mux",
-        None,
-        &[],
-    ) {
-        Ok(_) => return Err("0644 socket must fail closed".into()),
-        Err(err) => err,
-    };
+    let bad_mode_err =
+        match fetch_owo_ui_unix_socket(&sock_path, OwOUiSurface::Mux, "GET", "/mux", None, &[]) {
+            Ok(_) => return Err("0644 socket must fail closed".into()),
+            Err(err) => err,
+        };
     assert!(!is_owo_ui_socket_unavailable_error(&bad_mode_err));
 
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
-    let bad_dir_err = match fetch_owo_ui_unix_socket(
-        &sock_path,
-        OwOUiSurface::Mux,
-        "GET",
-        "/mux",
-        None,
-        &[],
-    ) {
-        Ok(_) => return Err("0755 parent dir must fail closed".into()),
-        Err(err) => err,
-    };
+    let bad_dir_err =
+        match fetch_owo_ui_unix_socket(&sock_path, OwOUiSurface::Mux, "GET", "/mux", None, &[]) {
+            Ok(_) => return Err("0755 parent dir must fail closed".into()),
+            Err(err) => err,
+        };
     assert!(!is_owo_ui_socket_unavailable_error(&bad_dir_err));
 
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     let link_path = dir.path().join("link.sock");
     symlink(&sock_path, &link_path)?;
-    let link_err = match fetch_owo_ui_unix_socket(
-        &link_path,
-        OwOUiSurface::Mux,
-        "GET",
-        "/mux",
-        None,
-        &[],
-    ) {
-        Ok(_) => return Err("symlink socket must fail closed".into()),
-        Err(err) => err,
-    };
+    let link_err =
+        match fetch_owo_ui_unix_socket(&link_path, OwOUiSurface::Mux, "GET", "/mux", None, &[]) {
+            Ok(_) => return Err("symlink socket must fail closed".into()),
+            Err(err) => err,
+        };
     assert!(!is_owo_ui_socket_unavailable_error(&link_err));
 
     let server_handle = thread::spawn(move || -> Result<Vec<String>, std::io::Error> {
@@ -524,10 +518,12 @@ fn open_center_tabs_hold_only_artifacts_and_project_ephemeral_sidebar_menu_items
     assert!(!with_artifacts[0].active);
     assert!(with_artifacts[1].active);
     assert!(with_artifacts[0].target.is_closable_tab());
-    assert!(!SidebarMenuTarget::ConfiguredApp {
-        app_id: "viewer".into()
-    }
-    .is_closable_tab());
+    assert!(
+        !SidebarMenuTarget::ConfiguredApp {
+            app_id: "viewer".into()
+        }
+        .is_closable_tab()
+    );
 
     let close_a = SidebarMenuTarget::ActiveArtifact {
         path: PathBuf::from("/workspace/plan.html"),
@@ -575,12 +571,8 @@ bundle_id = "com.example.viewer"
     assert!(!items_idle[0].active);
     assert!(items_idle[0].tooltip.contains("Launch App"));
 
-    let target = owo_mux_core::ExternalAppTarget::new(
-        Some("com.example.viewer".into()),
-        None,
-        None,
-        None,
-    )?;
+    let target =
+        owo_mux_core::ExternalAppTarget::new(Some("com.example.viewer".into()), None, None, None)?;
     let ext_id = controller.register_external_app_session(
         &local_id,
         "Sample Viewer".into(),

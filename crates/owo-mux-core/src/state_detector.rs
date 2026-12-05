@@ -1738,7 +1738,9 @@ impl SessionStateDetector {
 
 /// Returns `true` when `lower` matches an explicit interactive permission, confirmation, or menu cue.
 fn line_has_interactive_prompt_cue(lower: &str) -> bool {
-    INTERACTIVE_PROMPT_CUES.iter().any(|cue| lower.contains(cue))
+    INTERACTIVE_PROMPT_CUES
+        .iter()
+        .any(|cue| lower.contains(cue))
         || INTERACTIVE_MENU_OPTION_PREFIXES
             .iter()
             .any(|prefix| lower.starts_with(prefix))
@@ -1819,9 +1821,7 @@ fn is_divider_or_border_line(trimmed: &str) -> bool {
 
 /// Returns `true` when `trimmed` is a direct prose question ending with `?` above an input prompt.
 fn line_is_direct_question(trimmed: &str) -> bool {
-    trimmed.ends_with('?')
-        && !trimmed.contains('│')
-        && trimmed.chars().any(char::is_alphabetic)
+    trimmed.ends_with('?') && !trimmed.contains('│') && trimmed.chars().any(char::is_alphabetic)
 }
 
 /// Strips vertical box borders and leading `⎿` continuation glyphs from a candidate TUI error line (`RULE-027`).

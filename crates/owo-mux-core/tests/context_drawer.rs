@@ -150,7 +150,8 @@ fn build_context_plugin_tiles_shortens_repo_subtitle_and_prioritizes_error_over_
 }
 
 #[test]
-fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_install_and_busy_states() {
+fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_install_and_busy_states()
+ {
     let active = ContextPluginId::Tickets;
     let uninstalled_base = ContextDrawerTileInputs {
         active_plugin: &active,
@@ -193,7 +194,10 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
     assert_eq!(three_uninstalled[2].kind, ContextPluginKind::SiblingApp);
     assert_eq!(three_uninstalled[2].count, None);
     assert_eq!(three_uninstalled[2].status_dot, None);
-    assert_eq!(three_uninstalled[2].tooltip, "Dictation · Install OwO Speak");
+    assert_eq!(
+        three_uninstalled[2].tooltip,
+        "Dictation · Install OwO Speak"
+    );
 
     let hidden_installed = build_context_plugin_tiles(&ContextDrawerTileInputs {
         control_visible: false,
@@ -215,7 +219,10 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
     });
     assert_eq!(busy_tiles.len(), 4);
     assert_eq!(busy_tiles[2].subtitle, "Installing…");
-    assert_eq!(busy_tiles[2].status_dot, Some(ContextPluginStatusDot::Syncing));
+    assert_eq!(
+        busy_tiles[2].status_dot,
+        Some(ContextPluginStatusDot::Syncing)
+    );
     assert_eq!(busy_tiles[2].count, None);
     assert_eq!(busy_tiles[2].tooltip, "Dictation · Installing…");
     assert_eq!(busy_tiles[3].id, ContextPluginId::Control);
@@ -223,7 +230,10 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
     assert_eq!(busy_tiles[3].glyph, "◈");
     assert_eq!(busy_tiles[3].kind, ContextPluginKind::SiblingApp);
     assert_eq!(busy_tiles[3].subtitle, "Uninstalling…");
-    assert_eq!(busy_tiles[3].status_dot, Some(ContextPluginStatusDot::Syncing));
+    assert_eq!(
+        busy_tiles[3].status_dot,
+        Some(ContextPluginStatusDot::Syncing)
+    );
     assert_eq!(busy_tiles[3].tooltip, "OwO Control · Uninstalling…");
 
     let active_dictation = ContextPluginId::Dictation;
@@ -240,13 +250,19 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
     assert_eq!(connected.len(), 4);
     assert_eq!(connected[2].subtitle, "OwO Speak");
     assert_eq!(connected[2].count, Some(4));
-    assert_eq!(connected[2].status_dot, Some(ContextPluginStatusDot::Active));
+    assert_eq!(
+        connected[2].status_dot,
+        Some(ContextPluginStatusDot::Active)
+    );
     assert!(connected[2].selected);
     assert_eq!(connected[2].tooltip, "Dictation · OwO Speak · Live (4)");
     assert_eq!(connected[3].id, ContextPluginId::Control);
     assert_eq!(connected[3].title, "OwO Control");
     assert_eq!(connected[3].subtitle, "Settings Hub");
-    assert_eq!(connected[3].status_dot, Some(ContextPluginStatusDot::Active));
+    assert_eq!(
+        connected[3].status_dot,
+        Some(ContextPluginStatusDot::Active)
+    );
     assert!(!connected[3].selected);
     assert_eq!(connected[3].tooltip, "OwO Control · Settings Hub");
 
@@ -255,10 +271,7 @@ fn build_context_plugin_tiles_renders_direct_dictation_and_control_tiles_across_
         ..installed_base
     });
     assert_eq!(connected_empty[2].count, None);
-    assert_eq!(
-        connected_empty[2].tooltip,
-        "Dictation · OwO Speak · Live"
-    );
+    assert_eq!(connected_empty[2].tooltip, "Dictation · OwO Speak · Live");
 
     let offline_with_count = build_context_plugin_tiles(&ContextDrawerTileInputs {
         dictation_connected: false,
@@ -393,13 +406,7 @@ fn build_context_plugin_tiles_appends_registered_wasm_panels_and_tracks_selectio
         ContextPluginId::Tickets
     );
     assert_eq!(
-        resolve_active_context_plugin(
-            RightDrawerTab::Transcripts,
-            None,
-            true,
-            true,
-            &wasm_plugins,
-        ),
+        resolve_active_context_plugin(RightDrawerTab::Transcripts, None, true, true, &wasm_plugins,),
         ContextPluginId::Dictation
     );
     assert_eq!(
@@ -436,7 +443,10 @@ fn context_tile_grid_columns_and_row_ranges_compute_balanced_uniform_rows() {
     assert_eq!(context_tile_grid_columns(3, f32::NAN), 2);
     assert_eq!(context_tile_grid_columns(4, f32::INFINITY), 2);
 
-    assert_eq!(context_tile_row_ranges(0, 3), Vec::<std::ops::Range<usize>>::new());
+    assert_eq!(
+        context_tile_row_ranges(0, 3),
+        Vec::<std::ops::Range<usize>>::new()
+    );
     assert_eq!(context_tile_row_ranges(3, 3), vec![0..3]);
     assert_eq!(context_tile_row_ranges(4, 2), vec![0..2, 2..4]);
     assert_eq!(context_tile_row_ranges(5, 3), vec![0..3, 3..5]);

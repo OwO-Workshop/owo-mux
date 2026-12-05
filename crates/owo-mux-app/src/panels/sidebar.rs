@@ -7,8 +7,8 @@ use gpui::{
     SharedString, Window, canvas, div, img, prelude::*, pulsating_between, px, rgb, rgba,
 };
 use owo_mux_core::{
-    CockpitController, ContextUsageLevel, Host, HostId, HostKind, PanelSlot, Session,
-    SessionId, SessionStatus, SidebarMenuItem, SidebarMenuTarget, SidebarMode, ThemeColors,
+    CockpitController, ContextUsageLevel, Host, HostId, HostKind, PanelSlot, Session, SessionId,
+    SessionStatus, SidebarMenuItem, SidebarMenuTarget, SidebarMode, ThemeColors,
 };
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
@@ -1168,7 +1168,11 @@ fn apply_attention_breathing_palette(
         return palette;
     };
     let breath = theme::organic_attention_breath_intensity(now_ms, session_seed);
-    let dim_accent = theme::blend_rgb(colors.border_subtle, accent_color, ATTENTION_BREATH_REST_MIX);
+    let dim_accent = theme::blend_rgb(
+        colors.border_subtle,
+        accent_color,
+        ATTENTION_BREATH_REST_MIX,
+    );
     SessionItemPalette {
         border_color: Some(theme::blend_rgb(dim_accent, accent_color, breath)),
         bg_color: theme::blend_rgb(
@@ -3089,8 +3093,7 @@ pub(crate) fn render_sidebar_panel(
                 .bg(rgb(colors.border_subtle)),
         );
         for item in menu_items.iter().chain(app_menu_items.iter()) {
-            session_list =
-                session_list.child(render_expanded_sidebar_menu_card(item, colors, cx));
+            session_list = session_list.child(render_expanded_sidebar_menu_card(item, colors, cx));
         }
     }
 
@@ -3353,10 +3356,7 @@ mod tests {
             Some("working")
         );
         assert_eq!(session_status_label(SessionStatus::NeedsAttention), None);
-        assert_eq!(
-            session_status_label(SessionStatus::Stopped),
-            Some("idle")
-        );
+        assert_eq!(session_status_label(SessionStatus::Stopped), Some("idle"));
         assert_eq!(session_status_label(SessionStatus::Error), Some("error"));
     }
 
@@ -4449,11 +4449,12 @@ mod tests {
             sidebar_prod.contains("format!(\"\\u{26a1} {count}\")"),
             "sidebar must use lightning icon with space for subagents"
         );
-        let subagent_badge_idx = sidebar_prod
-            .find(".when_some(subagent_badge,")
-            .ok_or_else(|| {
-                owo_mux_core::CoreError::backend("test", "missing subagent_badge mount")
-            })?;
+        let subagent_badge_idx =
+            sidebar_prod
+                .find(".when_some(subagent_badge,")
+                .ok_or_else(|| {
+                    owo_mux_core::CoreError::backend("test", "missing subagent_badge mount")
+                })?;
         let close_session_idx = sidebar_prod[subagent_badge_idx..]
             .find("\"close-session-{}\"")
             .map(|offset| subagent_badge_idx + offset)
@@ -4737,8 +4738,7 @@ mod tests {
     fn cmd_b_and_attention_breathing_helpers_modulate_outlines_and_preserve_non_attention_states() {
         let colors = ThemeColors::from_preset(ThemePreset::Midnight);
         let trough = super::resolve_cmd_b_breathing_colors(0, colors);
-        let peak =
-            super::resolve_cmd_b_breathing_colors(theme::CMD_B_BREATH_PERIOD_MS / 2, colors);
+        let peak = super::resolve_cmd_b_breathing_colors(theme::CMD_B_BREATH_PERIOD_MS / 2, colors);
         assert_eq!(peak.border, colors.border_accent);
         assert_eq!(peak.text, colors.text_primary);
         assert_ne!(trough.border, peak.border);

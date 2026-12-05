@@ -454,7 +454,12 @@ impl DebugBenchmarkSuiteReport {
         out.insert("all_passed".into(), JsonValue::Bool(self.all_passed));
         out.insert(
             "results".into(),
-            JsonValue::Array(self.results.iter().map(DebugBenchmarkMetric::to_json).collect()),
+            JsonValue::Array(
+                self.results
+                    .iter()
+                    .map(DebugBenchmarkMetric::to_json)
+                    .collect(),
+            ),
         );
         JsonValue::Object(out)
     }

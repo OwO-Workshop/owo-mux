@@ -48,7 +48,10 @@ pub fn bgra_rows_to_rgba(
         ));
     }
     let required_src_bytes = bytes_per_row.checked_mul(height).ok_or_else(|| {
-        CoreError::backend("macos_capture", "capture source buffer size overflowed usize")
+        CoreError::backend(
+            "macos_capture",
+            "capture source buffer size overflowed usize",
+        )
     })?;
     if src.len() < required_src_bytes {
         return Err(CoreError::backend(
@@ -548,7 +551,14 @@ mod macos_ffi {
                 MtlRegion,
                 usize,
             ) = std::mem::transmute(objc_msgSend as *const c_void);
-            func(texture, sel, pixel_bytes, bytes_per_row, region, mipmap_level);
+            func(
+                texture,
+                sel,
+                pixel_bytes,
+                bytes_per_row,
+                region,
+                mipmap_level,
+            );
         }
     }
 
@@ -741,10 +751,7 @@ mod macos_ffi {
 
     /// Returns `true` when both `CGSize` dimensions are finite and strictly positive.
     fn is_valid_drawable_size(size: CgSize) -> bool {
-        size.width.is_finite()
-            && size.height.is_finite()
-            && size.width > 0.0
-            && size.height > 0.0
+        size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0
     }
 
     /// Sets `[NSApplication sharedApplication]` to `NSApplicationActivationPolicyProhibited`.
@@ -769,7 +776,11 @@ mod macos_ffi {
         }
         // SAFETY: `app` is the singleton `NSApplication` instance.
         let accepted = unsafe {
-            msg_send_bool_isize(app, set_policy_sel, NS_APPLICATION_ACTIVATION_POLICY_PROHIBITED)
+            msg_send_bool_isize(
+                app,
+                set_policy_sel,
+                NS_APPLICATION_ACTIVATION_POLICY_PROHIBITED,
+            )
         };
         // SAFETY: `app` is the singleton `NSApplication` instance.
         let final_policy = unsafe { msg_send_isize(app, get_policy_sel) };
@@ -915,7 +926,10 @@ mod macos_ffi {
         };
 
         let width_u32 = u32::try_from(width).map_err(|_| {
-            CoreError::backend("macos_capture", format!("texture width {width} exceeds u32::MAX"))
+            CoreError::backend(
+                "macos_capture",
+                format!("texture width {width} exceeds u32::MAX"),
+            )
         })?;
         let height_u32 = u32::try_from(height).map_err(|_| {
             CoreError::backend(
@@ -970,8 +984,8 @@ mod tests {
         assert_eq!(
             rgba,
             vec![
-                0x33, 0x22, 0x11, 0xFF, 0x66, 0x55, 0x44, 0x80, 0x99, 0x88, 0x77, 0x00, 0xCC,
-                0xBB, 0xAA, 0xEE,
+                0x33, 0x22, 0x11, 0xFF, 0x66, 0x55, 0x44, 0x80, 0x99, 0x88, 0x77, 0x00, 0xCC, 0xBB,
+                0xAA, 0xEE,
             ]
         );
         Ok(())
@@ -982,7 +996,10 @@ mod tests {
     -> TestResult {
         assert_err_contains(bgra_rows_to_rgba(&[0; 16], 0, 2, 8), "non-zero")?;
         assert_err_contains(bgra_rows_to_rgba(&[0; 16], 2, 0, 8), "non-zero")?;
-        assert_err_contains(bgra_rows_to_rgba(&[0; 16], 2, 2, 4), "smaller than row width")?;
+        assert_err_contains(
+            bgra_rows_to_rgba(&[0; 16], 2, 2, 4),
+            "smaller than row width",
+        )?;
         assert_err_contains(bgra_rows_to_rgba(&[0; 15], 2, 2, 8), "too short")?;
         assert_err_contains(bgra_rows_to_rgba(&[], usize::MAX, 1, 4), "overflowed")?;
         assert_err_contains(bgra_rows_to_rgba(&[], 1, usize::MAX, 8), "overflowed")?;
