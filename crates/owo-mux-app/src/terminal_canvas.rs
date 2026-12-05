@@ -5946,4 +5946,28 @@ mod tests {
         );
         assert_eq!(surface.underlines[1].2.color, expected_color);
     }
+
+    #[test]
+    fn mouse_surface_and_position_clamps_points_outside_canvas_to_nearest_cell() {
+        let mut state = TerminalSelectionState::new(8.0);
+        let bounds = Bounds::new(
+            Point::new(px(100.0), px(50.0)),
+            Size::new(px(160.0), px(32.0)),
+        );
+        state.update_geometry_with_padding(bounds, 8.0, 16.0, 0.0, 0.0);
+        let snapshot = TerminalSnapshot::blank(20, 2);
+        let resolve = |x: f32, y: f32| {
+            state
+                .mouse_surface_and_position(Point::new(px(x), px(y)), &snapshot)
+                .map(|(_, surface_x, surface_y, cell)| (surface_x, surface_y, cell))
+        };
+        assert_eq!(
+            resolve(400.0, 200.0),
+            Some((160.0, 32.0, TerminalCellPoint { col: 19, row: 1 }))
+        );
+        assert_eq!(
+            resolve(90.0, 40.0),
+            Some((0.0, 0.0, TerminalCellPoint { col: 0, row: 0 }))
+        );
+    }
 }

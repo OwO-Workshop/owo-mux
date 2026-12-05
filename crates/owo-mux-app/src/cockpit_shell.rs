@@ -14742,7 +14742,7 @@ impl CockpitShell {
                 event.dragging(),
                 self.cached_snapshot.as_deref(),
             ) {
-                cx.notify();
+                self.notify_panels(PanelDirtyMask::TERMINAL, cx);
             }
             return;
         }
@@ -15692,40 +15692,19 @@ impl CockpitShell {
         let scroll_multiplier = f32::from(clamp_mouse_scroll_multiplier(
             self.app_settings.terminal.mouse_scroll_multiplier,
         ));
-        let delta_lines = match event.delta {
-            ScrollDelta::Lines(point) => {
-                self.scroll_pixel_remainder = 0.0;
-                if !point.y.is_finite() {
-                    return;
-                }
-                (point.y * scroll_multiplier).round().clamp(
-                    -(MAX_SCROLL_LINES_PER_EVENT as f32),
-                    MAX_SCROLL_LINES_PER_EVENT as f32,
-                ) as isize
-            }
+        let line_height_px = self.active_terminal_line_height_px();
+        let delta_y_px = match event.delta {
+            ScrollDelta::Lines(point) => point.y * scroll_multiplier * line_height_px,
             ScrollDelta::Pixels(point) => {
-                let raw_delta_y = f32::from(point.y);
-                if !raw_delta_y.is_finite() {
-                    return;
-                }
-                let pixel_scale =
-                    scroll_multiplier / f32::from(DEFAULT_MOUSE_SCROLL_MULTIPLIER);
-                let delta_y = raw_delta_y * pixel_scale;
-                if (delta_y > 0.0 && self.scroll_pixel_remainder < 0.0)
-                    || (delta_y < 0.0 && self.scroll_pixel_remainder > 0.0)
-                {
-                    self.scroll_pixel_remainder = 0.0;
-                }
-                let line_height_px = self.active_terminal_line_height_px();
-                let accumulated = self.scroll_pixel_remainder + delta_y;
-                let whole_lines = (accumulated / line_height_px).trunc();
-                self.scroll_pixel_remainder = accumulated - (whole_lines * line_height_px);
-                whole_lines.clamp(
-                    -(MAX_SCROLL_LINES_PER_EVENT as f32),
-                    MAX_SCROLL_LINES_PER_EVENT as f32,
-                ) as isize
+                f32::from(point.y) * scroll_multiplier / f32::from(DEFAULT_MOUSE_SCROLL_MULTIPLIER)
             }
         };
+        if !delta_y_px.is_finite() {
+            return;
+        }
+        let (delta_lines, remainder) =
+            accumulate_scroll_lines(self.scroll_pixel_remainder, delta_y_px, line_height_px);
+        self.scroll_pixel_remainder = remainder;
 
         let Some(inverted_delta) = delta_lines.checked_neg() else {
             return;
@@ -15737,12 +15716,12 @@ impl CockpitShell {
 
         let mouse_tracking = self.query_active_mouse_tracking(cx);
         if mouse_tracking && !event.modifiers.shift {
-            if self.terminal_selection.contains_point(event.position)
-                && let Some((surface, surface_x_px, surface_y_px, cell)) =
-                    self.cached_snapshot.as_deref().and_then(|snapshot| {
-                        self.terminal_selection
-                            .mouse_surface_and_position(event.position, snapshot)
-                    })
+            // Points in the pane's border or banner clamp to the nearest cell instead of dropping the tick.
+            if let Some((surface, surface_x_px, surface_y_px, cell)) =
+                self.cached_snapshot.as_deref().and_then(|snapshot| {
+                    self.terminal_selection
+                        .mouse_surface_and_position(event.position, snapshot)
+                })
             {
                 let wheel_button = if delta_lines > 0 {
                     TerminalMouseButton::ScrollUp
@@ -15768,7 +15747,7 @@ impl CockpitShell {
                     Ok(true) => {
                         self.last_error = None;
                         self.snapshot_dirty = true;
-                        cx.notify();
+                        self.notify_panels(PanelDirtyMask::TERMINAL, cx);
                     }
                     Ok(false) => {}
                     Err(err) => {
@@ -15785,7 +15764,7 @@ impl CockpitShell {
                 Ok(true) => {
                     self.last_error = None;
                     self.snapshot_dirty = true;
-                    cx.notify();
+                    self.notify_panels(PanelDirtyMask::TERMINAL, cx);
                     return;
                 }
                 Ok(false) => {}
@@ -15807,12 +15786,13 @@ impl CockpitShell {
                 self.snapshot_dirty = true;
                 self.terminal_selection.clear();
                 self.reschedule_deadline_timer_if_sooner(cx);
+                self.notify_panels(PanelDirtyMask::TERMINAL, cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
+                cx.notify();
             }
         }
-        cx.notify();
     }
 
     /// Renders the center full-height raw Terminal canvas (plus top error banner, floating drop-staging overlay, or empty-state prompt).
@@ -21856,6 +21836,24 @@ fn handle_buddy_picker_key(
     outcome
 }
 
+/// Adds `delta_px` to the carried sub-line `remainder_px` and returns the whole lines to scroll (clamped to
+/// `MAX_SCROLL_LINES_PER_EVENT`) plus the new remainder; a direction flip drops the old remainder.
+fn accumulate_scroll_lines(remainder_px: f32, delta_px: f32, line_height_px: f32) -> (isize, f32) {
+    let carried = if remainder_px * delta_px < 0.0 {
+        0.0
+    } else {
+        remainder_px
+    };
+    let accumulated = carried + delta_px;
+    // Snap f32 drift so ten 0.1-line ticks land on exactly one line instead of 0.9999.
+    let whole_lines = (accumulated / line_height_px + 1e-4_f32.copysign(accumulated)).trunc();
+    let clamped = whole_lines.clamp(
+        -(MAX_SCROLL_LINES_PER_EVENT as f32),
+        MAX_SCROLL_LINES_PER_EVENT as f32,
+    ) as isize;
+    (clamped, accumulated - whole_lines * line_height_px)
+}
+
 /// Cancels an armed or active Sidebar Session or Folder drag on unmodified `Escape`, returning `true` when consumed.
 fn handle_sidebar_drag_escape_key(
     sidebar_drag: &mut Option<SessionDragReorderState>,
@@ -26915,5 +26913,27 @@ command = "true"
             Some((host_id, slug, None, expected_key))
         );
         Ok(())
+    }
+
+    #[test]
+    fn ten_tenth_line_wheel_ticks_scroll_exactly_one_line() {
+        let line_height_px = 17.0;
+        let (total, remainder) = (0..10).fold((0_isize, 0.0_f32), |(total, remainder), _| {
+            let (lines, next) =
+                accumulate_scroll_lines(remainder, 0.1 * line_height_px, line_height_px);
+            (total + lines, next)
+        });
+        assert_eq!(total, 1);
+        assert!(remainder.abs() < 0.01 * line_height_px);
+    }
+
+    #[test]
+    fn scroll_accumulator_drops_remainder_on_direction_flip_and_clamps() {
+        assert_eq!(accumulate_scroll_lines(8.0, -4.0, 16.0), (0, -4.0));
+        assert_eq!(
+            accumulate_scroll_lines(0.0, 16.0 * 1_000.0, 16.0).0,
+            MAX_SCROLL_LINES_PER_EVENT
+        );
+        assert_eq!(accumulate_scroll_lines(0.0, -48.0, 16.0).0, -3);
     }
 }
