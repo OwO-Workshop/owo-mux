@@ -405,8 +405,8 @@ pub fn build_remote_git_probe_command(dir: &str) -> String {
 
 /// Builds non-interactive OpenSSH arguments for probing a remote git repository.
 ///
-/// Uses `ControlMaster=no` with the Host's `ControlPath` so the probe reuses an existing warm
-/// `ControlPersist` master created by `RemoteTmuxSessionBackend` without ever usurping mastership.
+/// Runs over the Host's one-off command master (`build_ssh_multiplexed_command_args`), kept apart
+/// from the `RemoteTmuxSessionBackend` stream connection.
 pub fn build_remote_git_probe_ssh_args(
     ssh_alias: &str,
     remote_host_config: Option<&RemoteHostConfig>,

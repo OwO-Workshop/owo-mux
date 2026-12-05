@@ -13,6 +13,7 @@ use owo_mux_core::{
     MAX_OWO_SHARED_CONFIG_BYTES, McpConfig, OwoMuxConfig, RemoteHostConfig, ThemePreset,
     TicketsConfig, add_remote_host_to_config_path, add_remote_host_to_config_path_with_legacy,
     add_remote_host_to_toml, build_remote_tmux_command, build_ssh_control_args,
+    build_ssh_multiplexed_command_args, command_control_socket_path_checked,
     default_control_socket_path, default_control_socket_path_checked,
     default_owo_shared_config_path, load_shared_theme_preset_from_path,
     load_theme_preset_from_config_dir, parse_mcp_config, parse_shared_theme_preset_toml,
@@ -857,6 +858,48 @@ fn host_mutations_seed_from_legacy_config_without_shadowing_existing_sections()
     let after_remove = OwoMuxConfig::load_from_path(&primary2)?;
     assert_eq!(after_remove.hosts.len(), 1);
     assert_eq!(after_remove.hosts[0].id, HostId::new("gamma"));
+    Ok(())
+}
+
+#[test]
+fn one_off_commands_use_their_own_ssh_master_apart_from_the_tmux_stream()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox.internal")?;
+    host.local_forwards = vec!["3000:localhost:3000".into()];
+
+    let stream_sock = default_control_socket_path_checked(&host)?;
+    let command_sock = command_control_socket_path_checked(&host)?;
+    assert_ne!(stream_sock, command_sock);
+    assert_eq!(stream_sock.parent(), command_sock.parent());
+    assert_eq!(
+        stream_sock.as_os_str().len(),
+        command_sock.as_os_str().len()
+    );
+    assert!(
+        command_sock
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("c-"))
+    );
+
+    let args = build_ssh_multiplexed_command_args("devbox.internal", Some(&host), "true");
+    let command_path = command_sock.to_string_lossy();
+    assert!(args.windows(2).any(|w| w == ["-o", "ControlMaster=auto"]));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["-o", &format!("ControlPath={command_path}")])
+    );
+    assert!(args.windows(2).any(|w| w == ["-o", "ControlPersist=600"]));
+    assert!(!args.contains(&"-L".to_string()));
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg == &format!("ControlPath={}", stream_sock.to_string_lossy()))
+    );
+
+    host.control_persist_secs = 0;
+    let direct = build_ssh_multiplexed_command_args("devbox.internal", Some(&host), "true");
+    assert!(!direct.iter().any(|arg| arg.starts_with("Control")));
     Ok(())
 }
 

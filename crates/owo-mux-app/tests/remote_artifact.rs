@@ -172,7 +172,7 @@ fn ssh_args_and_path_quoting_use_control_persist_and_reject_unsafe_or_non_render
     assert!(plan.local_filename.ends_with(".html"));
 
     let ssh_args = build_remote_artifact_ssh_args(devbox, &plan.remote_command);
-    assert!(ssh_args.contains(&"ControlMaster=no".to_string()));
+    assert!(ssh_args.contains(&"ControlMaster=auto".to_string()));
     assert!(ssh_args.iter().any(|arg| arg.starts_with("ControlPath=")));
     assert!(ssh_args.contains(&"BatchMode=yes".to_string()));
     let sep_idx = ssh_args
