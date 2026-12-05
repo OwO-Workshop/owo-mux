@@ -32,7 +32,7 @@ use crate::remote_tmux::{
 /// `test` / `feature = "sim-harness"`) `SimSessionBackend` (`PROG-045`).
 pub enum AppSessionBackend {
     /// Live local PTY / `tmux` and remote SSH `tmux -CC` multi-host session backend.
-    Live(MultiHostSessionBackend),
+    Live(Box<MultiHostSessionBackend>),
     /// In-memory deterministic session backend compiled strictly for tests and `sim-harness`.
     #[cfg(any(test, feature = "sim-harness"))]
     Sim {
@@ -46,7 +46,7 @@ pub enum AppSessionBackend {
 impl AppSessionBackend {
     /// Wraps a live `MultiHostSessionBackend`.
     pub fn live(backend: MultiHostSessionBackend) -> Self {
-        Self::Live(backend)
+        Self::Live(Box::new(backend))
     }
 
     /// Creates an in-memory simulated session backend with synthetic remote Host statuses.
