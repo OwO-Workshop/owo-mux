@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(any(test, feature = "sim"))]
 use crate::agents::AgentRegistry;
-use crate::ambient::{AmbientPreset, AmbientSliverState};
+use crate::ambient::AmbientPreset;
+#[cfg(any(test, feature = "sim"))]
+use crate::ambient::AmbientSliverState;
 use crate::artifact_discovery::DiscoveredArtifact;
 #[cfg(any(test, feature = "sim"))]
 use crate::artifacts::ArtifactResolver;
@@ -21,6 +23,7 @@ use crate::buddies::{
     parse_species_name,
 };
 use crate::controller::CockpitController;
+#[cfg(any(test, feature = "sim"))]
 use crate::debug_perf::{DEBUG_MODE_REQUIRED_ERROR, run_debug_benchmark_suite};
 #[cfg(any(test, feature = "sim"))]
 use crate::domain::{ArtifactTarget, Host};
@@ -44,11 +47,11 @@ use crate::json::{JsonValue, decode_base64, parse_json};
 use crate::mux_apps::{find_matching_session_for_configured_app, resolve_launch_invocation};
 use crate::mux_apps::{ConfiguredMuxApp, validate_mux_app_id};
 #[cfg(any(test, feature = "sim"))]
-use crate::notifications::SimBellPlayer;
+use crate::notifications::{SimBellPlayer, ToastCenter, ToastRequest};
 use crate::notifications::{
     MAX_TOAST_ACTION_LABEL_CHARS, MAX_TOAST_BODY_CHARS, MAX_TOAST_TITLE_CHARS, Toast, ToastAction,
-    ToastActionButton, ToastCenter, ToastId, ToastKind, ToastPushOutcome, ToastRequest,
-    resolve_toast_accent_color, serialize_toast_payload,
+    ToastActionButton, ToastId, ToastKind, ToastPushOutcome, resolve_toast_accent_color,
+    serialize_toast_payload,
 };
 use crate::owo_ui::{CenterStageView, OwOUiSurface};
 use crate::power::KeepAliveSummary;
