@@ -250,6 +250,37 @@ fn toast_center_routes_click_to_focus_dismiss_and_configure_action() -> TestResu
 }
 
 #[test]
+fn toast_center_routes_lid_sleep_override_micro_approval_action() -> TestResult {
+    let settings = NotificationSettings::default();
+    let mut bell = SimBellPlayer::new();
+    let mut center = ToastCenter::new();
+    let pushed = center.push(
+        ToastRequest::new(
+            ToastKind::NeedsAttention,
+            "Keep the Mac awake with the lid closed?",
+        )
+        .with_action(ToastActionButton::new(
+            "Allow (admin)",
+            ToastAction::ApproveLidSleepOverride,
+        )),
+        &settings,
+        1_000,
+        &mut bell,
+    );
+    let id = pushed.toast_id.ok_or("expected approval toast id")?;
+    assert_eq!(
+        ToastAction::ApproveLidSleepOverride.as_str(),
+        "approve_lid_sleep_override"
+    );
+    assert_eq!(
+        center.trigger_toast_action(id),
+        Some(ToastClickOutcome::ApproveLidSleepOverride)
+    );
+    assert!(center.toasts().is_empty());
+    Ok(())
+}
+
+#[test]
 fn toast_center_respects_category_toggles_and_audio_only_bell_mode() {
     let mut bell = SimBellPlayer::new();
     let mut center = ToastCenter::new();

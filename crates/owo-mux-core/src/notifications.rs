@@ -143,6 +143,8 @@ pub enum ToastAction {
     FocusSession(SessionId),
     /// Open the native Settings window (for example `"Configure"` on Host errors).
     OpenSettings,
+    /// Micro-Approval to disable lid-close sleep on battery via the macOS admin prompt (`#351`).
+    ApproveLidSleepOverride,
 }
 
 impl ToastAction {
@@ -151,6 +153,7 @@ impl ToastAction {
         match self {
             Self::FocusSession(_) => "focus_session",
             Self::OpenSettings => "open_settings",
+            Self::ApproveLidSleepOverride => "approve_lid_sleep_override",
         }
     }
 }
@@ -310,6 +313,8 @@ pub enum ToastClickOutcome {
     FocusSession(SessionId),
     /// Open the native Settings window.
     OpenSettings,
+    /// Run the admin-authorized lid-close sleep override the user just approved.
+    ApproveLidSleepOverride,
 }
 
 /// Testable seam for playing a non-blocking system alert chime (`PROG-038`).
@@ -542,6 +547,7 @@ impl ToastCenter {
         Some(match action {
             ToastAction::FocusSession(session_id) => ToastClickOutcome::FocusSession(session_id),
             ToastAction::OpenSettings => ToastClickOutcome::OpenSettings,
+            ToastAction::ApproveLidSleepOverride => ToastClickOutcome::ApproveLidSleepOverride,
         })
     }
 

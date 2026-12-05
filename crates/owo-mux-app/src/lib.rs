@@ -11,6 +11,7 @@ pub mod file_drop;
 pub mod file_index;
 mod gh_tickets;
 mod ghostty_backend;
+mod lid_sleep;
 mod local_pty;
 pub mod macos_capture;
 mod macos_power;

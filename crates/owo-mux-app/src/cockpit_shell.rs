@@ -43,7 +43,7 @@ use owo_mux_core::{
     McpPolicy, NotificationSettingsUpdate, OwOAddonId, OwOUiSurface, OwoMuxConfig,
     PaletteActionKind,
     PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
-    PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion,
+    PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion, PowerSource,
     PtyThroughputTracker, PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig,
     RepoSlug, ResolvedArtifact,
     RightDrawerTab,
@@ -60,7 +60,7 @@ use owo_mux_core::{
     TerminalMouseEvent, TerminalScroll, TerminalSettings, TerminalSettingsUpdate, TerminalSize,
     TerminalSnapshot, ThemeColors,
     ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase,
-    TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, ToastActionButton, ToastCenter,
+    TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, ToastAction, ToastActionButton, ToastCenter,
     ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest, UiHeartbeat,
     UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UnixSpeakBridgeClient,
     UsageCacheState, WebViewBounds, WindowsStateSnapshot,
@@ -125,6 +125,12 @@ use crate::artifact_snapshot::{
 };
 use crate::file_index::join_workspace_path;
 use crate::gh_tickets::{GhTicketSource, load_tickets_config};
+use crate::lid_sleep::{
+    EngageOutcome, LID_SLEEP_APPROVAL_DEDUPE_KEY, LID_SLEEP_MARKER_FILE_NAME,
+    LID_SLEEP_MIN_BATTERY_PERCENT, LID_SLEEP_WATCHDOG_GRACE, LidSleepAction, LidSleepInputs, LidSleepState,
+    LiveSleepOverride, SleepOverride, count_live_local_sessions, engage_lid_sleep_override,
+    reconcile_lid_sleep, recover_stale_lid_sleep_marker, release_lid_sleep_override,
+};
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_capture;
 use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_environment};
@@ -768,6 +774,21 @@ pub enum SimArtifactPreviewState {
     Error(String),
 }
 
+/// Battery lid-close sleep override owned by `CockpitShell` (`#351`); `marker == None` keeps it inert (sim, no `$HOME`).
+#[derive(Default)]
+struct LidSleepWiring {
+    state: LidSleepState,
+    marker: Option<PathBuf>,
+    battery_percent: Option<u8>,
+    approval_toast: Option<ToastId>,
+    battery_poll_task: Option<Task<()>>,
+    /// When OwO last removed the marker; the old watchdog may still show `SleepDisabled=1` for a moment.
+    released_at: Option<Instant>,
+}
+
+/// How often the battery level is re-read while OwO holds `disablesleep 1`, for the 20% safety valve.
+const LID_SLEEP_BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Top-level GPUI desktop shell for OwO Mux.
 ///
 /// Hosts the canonical Panel layout:
@@ -799,6 +820,8 @@ pub struct CockpitShell {
     power_probe_in_flight: bool,
     /// Latches a follow-up power probe when a notification arrives while a previous probe is still in flight.
     power_probe_requeue: bool,
+    /// Battery lid-close sleep override (`pmset disablesleep`) driven by Keep Alive (`#351`).
+    lid_sleep: LidSleepWiring,
     /// Cached Left Sidebar child view entity (`AnyView::cached`).
     sidebar_view: Entity<SidebarPanelView>,
     /// Cached Center Terminal child view entity (`AnyView::cached`).
@@ -1734,6 +1757,7 @@ impl CockpitShell {
             power_probe_fallback_next_ms: None,
             power_probe_in_flight: false,
             power_probe_requeue: false,
+            lid_sleep: LidSleepWiring::default(),
             sidebar_view,
             terminal_view,
             ambient_view,
@@ -1923,6 +1947,12 @@ impl CockpitShell {
             #[cfg(any(test, feature = "sim-harness"))]
             debug_sim_remote_latency_ms: None,
         };
+        shell.lid_sleep.marker = shell
+            .settings_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| dir.join(LID_SLEEP_MARKER_FILE_NAME));
+        shell.recover_stale_lid_sleep_marker(cx);
         if shell.keep_alive.is_enabled() {
             shell.sync_keep_alive_power_observer();
             shell.trigger_keep_alive_environment_probe(cx);
@@ -2186,6 +2216,7 @@ impl CockpitShell {
             power_probe_fallback_next_ms: None,
             power_probe_in_flight: false,
             power_probe_requeue: false,
+            lid_sleep: LidSleepWiring::default(),
             sidebar_view,
             terminal_view,
             ambient_view,
@@ -2730,6 +2761,7 @@ impl CockpitShell {
     fn drain_pty_events_and_side_effects(&mut self, cx: &mut Context<Self>) -> bool {
         let now_ms = self.elapsed_ms();
         let dirty_mask = self.pump_runtime_and_side_effects(now_ms, cx);
+        self.reconcile_lid_sleep_override(cx);
         self.reschedule_deadline_timer_if_sooner(cx);
         if !dirty_mask.is_empty() {
             self.notify_panels(dirty_mask, cx);
@@ -3496,8 +3528,265 @@ impl CockpitShell {
         self.power_env_observer = None;
         self.power_probe_fallback_next_ms = None;
         self.power_probe_requeue = false;
+        if self.lid_sleep.state == LidSleepState::Engaged
+            && let Err(err) = self.release_lid_sleep_marker()
+        {
+            // The watchdog still restores sleep once this pid exits.
+            eprintln!("owo-mux failed to release lid sleep override on quit: {err}");
+        }
         if let Err(err) = self.keep_alive.disable() {
             eprintln!("owo-mux failed to release Keep Alive assertion on quit: {err}");
+        }
+    }
+
+    /// Restores a `disablesleep` marker that a crash or reboot left behind, off the UI thread (`#351`).
+    fn recover_stale_lid_sleep_marker(&mut self, cx: &mut Context<Self>) {
+        let Some(marker) = self.lid_sleep.marker.clone() else {
+            return;
+        };
+        if !marker.exists() {
+            return;
+        }
+        // Engaging parks reconcile so a fresh engage can't race this marker removal.
+        self.lid_sleep.state = LidSleepState::Engaging;
+        cx.spawn(async move |this, cx| {
+            let outcome = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                recover_stale_lid_sleep_marker(&mut LiveSleepOverride, &marker)
+            })
+            .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.lid_sleep.state = LidSleepState::Off;
+                if let Err(err) = outcome {
+                    shell.warn_lid_sleep(
+                        "Lid sleep may still be off from the last run",
+                        format!("Run `sudo pmset -a disablesleep 0` to restore it: {err}"),
+                        cx,
+                    );
+                }
+                shell.reconcile_lid_sleep_override(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Drives the battery lid-sleep override from Keep Alive, power source, live local Sessions and battery level (`#351`).
+    fn reconcile_lid_sleep_override(&mut self, cx: &mut Context<Self>) {
+        if self.lid_sleep.marker.is_none() {
+            return;
+        }
+        let source = self.keep_alive.environment().source;
+        if source != PowerSource::Battery {
+            self.lid_sleep.battery_percent = None;
+        }
+        let controller = self.runtime.controller();
+        let inputs = LidSleepInputs {
+            keep_alive_enabled: self.keep_alive.is_enabled(),
+            source,
+            live_local_sessions: count_live_local_sessions(
+                controller.hosts(),
+                controller.sessions(),
+            ),
+            battery_percent: self.lid_sleep.battery_percent,
+        };
+        if self.lid_sleep.state == LidSleepState::AwaitingApproval
+            && let Some(id) = self.lid_sleep.approval_toast
+            && !self.toasts.toasts().iter().any(|toast| toast.id == id)
+        {
+            self.lid_sleep.approval_toast = None;
+            self.lid_sleep.state = LidSleepState::Declined;
+            self.warn_lid_sleep(
+                "The lid will sleep on battery",
+                "The Keep Alive lid-sleep approval was dismissed. Toggle Keep Alive to be asked again."
+                    .to_string(),
+                cx,
+            );
+        }
+        let (next, action) = reconcile_lid_sleep(self.lid_sleep.state, inputs);
+        self.lid_sleep.state = next;
+        match action {
+            LidSleepAction::None => {}
+            LidSleepAction::RequestApproval => self.request_lid_sleep_approval(cx),
+            LidSleepAction::WithdrawApproval => {
+                if let Some(id) = self.lid_sleep.approval_toast.take()
+                    && self.toasts.dismiss(id)
+                {
+                    cx.notify();
+                }
+            }
+            LidSleepAction::Release => {
+                if let Err(err) = self.release_lid_sleep_marker() {
+                    self.warn_lid_sleep(
+                        "Lid sleep stays off until OwO quits",
+                        err.to_string(),
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Reads `SleepDisabled` and the battery level off-thread, then shows the Micro-Approval toast unless it isn't needed.
+    fn request_lid_sleep_approval(&mut self, cx: &mut Context<Self>) {
+        // Reading `SleepDisabled` before our old watchdog restores it would look like a pre-existing setting.
+        let settle = self
+            .lid_sleep
+            .released_at
+            .map(|at| LID_SLEEP_WATCHDOG_GRACE.saturating_sub(at.elapsed()))
+            .unwrap_or_default();
+        cx.spawn(async move |this, cx| {
+            let probe = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                std::thread::sleep(settle);
+                let port = LiveSleepOverride;
+                (port.sleep_disabled(), port.battery_percent())
+            })
+            .await;
+            let _ = this.update(cx, |shell, cx| shell.apply_lid_sleep_precheck(probe, cx));
+        })
+        .detach();
+    }
+
+    fn apply_lid_sleep_precheck(
+        &mut self,
+        (sleep_disabled, battery_percent): (Result<bool, CoreError>, Result<Option<u8>, CoreError>),
+        cx: &mut Context<Self>,
+    ) {
+        if self.lid_sleep.state != LidSleepState::AwaitingApproval {
+            return;
+        }
+        match battery_percent {
+            Ok(percent) => self.lid_sleep.battery_percent = percent,
+            Err(err) => eprintln!("owo-mux failed to read battery level: {err}"),
+        }
+        match sleep_disabled {
+            Ok(true) => {
+                self.lid_sleep.state = LidSleepState::AlreadyDisabled;
+                cx.notify();
+                return;
+            }
+            Ok(false) => {}
+            // The engage step re-reads it, so a failed precheck still asks.
+            Err(err) => eprintln!("owo-mux failed to read pmset SleepDisabled: {err}"),
+        }
+        if self
+            .lid_sleep
+            .battery_percent
+            .is_some_and(|percent| percent < LID_SLEEP_MIN_BATTERY_PERCENT)
+        {
+            self.lid_sleep.state = LidSleepState::Off;
+            return;
+        }
+        let request = ToastRequest::new(
+            ToastKind::NeedsAttention,
+            "Keep the Mac awake with the lid closed?",
+        )
+        .with_body(
+            "On battery, macOS sleeps when the lid closes. Allow asks for your admin password to run `pmset -a disablesleep 1`; OwO turns sleep back on when Keep Alive stops, the last local Session ends, the battery drops below 20%, or OwO quits.",
+        )
+        .with_action(ToastActionButton::new(
+            "Allow (admin)",
+            ToastAction::ApproveLidSleepOverride,
+        ))
+        .with_dedupe_key(LID_SLEEP_APPROVAL_DEDUPE_KEY);
+        let outcome = self.push_toast(request, cx);
+        if outcome.shown {
+            self.lid_sleep.approval_toast = outcome.toast_id;
+        } else {
+            self.lid_sleep.state = LidSleepState::Declined;
+            self.keep_alive_error = Some(
+                "Lid-sleep approval toast is hidden by notification settings; the lid will sleep on battery."
+                    .to_string(),
+            );
+            cx.notify();
+        }
+    }
+
+    /// Runs the admin-authorized `disablesleep 1` the user just approved, off the UI thread.
+    fn approve_lid_sleep_override(&mut self, cx: &mut Context<Self>) {
+        self.lid_sleep.approval_toast = None;
+        let Some(marker) = self.lid_sleep.marker.clone() else {
+            return;
+        };
+        if self.lid_sleep.state != LidSleepState::AwaitingApproval {
+            return;
+        }
+        self.lid_sleep.state = LidSleepState::Engaging;
+        cx.spawn(async move |this, cx| {
+            let outcome = spawn_on_qos_queue(ThreadQosClass::UserInitiated, move || {
+                engage_lid_sleep_override(&mut LiveSleepOverride, &marker)
+            })
+            .await;
+            let _ = this.update(cx, |shell, cx| shell.apply_lid_sleep_engage(outcome, cx));
+        })
+        .detach();
+    }
+
+    fn apply_lid_sleep_engage(
+        &mut self,
+        outcome: Result<EngageOutcome, CoreError>,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            Ok(EngageOutcome::Engaged) => {
+                self.lid_sleep.state = LidSleepState::Engaged;
+                self.start_lid_sleep_battery_poll(cx);
+            }
+            Ok(EngageOutcome::AlreadyDisabled) => {
+                self.lid_sleep.state = LidSleepState::AlreadyDisabled;
+            }
+            Err(err) => {
+                self.lid_sleep.state = LidSleepState::Declined;
+                self.warn_lid_sleep(
+                    "The lid will sleep on battery",
+                    format!("Keep Alive couldn't turn off lid-close sleep: {err}"),
+                    cx,
+                );
+            }
+        }
+        self.reconcile_lid_sleep_override(cx);
+        cx.notify();
+    }
+
+    /// Re-reads the battery level every minute while engaged so the 20% safety valve can fire.
+    fn start_lid_sleep_battery_poll(&mut self, cx: &mut Context<Self>) {
+        self.lid_sleep.battery_poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(LID_SLEEP_BATTERY_POLL_INTERVAL)
+                    .await;
+                let percent = spawn_on_qos_queue(ThreadQosClass::Background, || {
+                    LiveSleepOverride.battery_percent()
+                })
+                .await;
+                let still_engaged = this.update(cx, |shell, cx| {
+                    match percent {
+                        Ok(percent) => shell.lid_sleep.battery_percent = percent,
+                        Err(err) => eprintln!("owo-mux failed to read battery level: {err}"),
+                    }
+                    shell.reconcile_lid_sleep_override(cx);
+                    shell.lid_sleep.state == LidSleepState::Engaged
+                });
+                if !matches!(still_engaged, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Deletes the marker so the root watchdog runs `pmset -a disablesleep 0` (no second admin prompt).
+    fn release_lid_sleep_marker(&mut self) -> Result<(), CoreError> {
+        self.lid_sleep.state = LidSleepState::Off;
+        self.lid_sleep.released_at = Some(Instant::now());
+        match self.lid_sleep.marker.as_deref() {
+            Some(marker) => release_lid_sleep_override(marker),
+            None => Ok(()),
+        }
+    }
+
+    fn warn_lid_sleep(&mut self, title: &str, body: String, cx: &mut Context<Self>) {
+        let request = ToastRequest::new(ToastKind::Error, title).with_body(body);
+        if !self.push_toast(request, cx).shown {
+            eprintln!("owo-mux lid sleep warning (toast hidden): {title}");
         }
     }
 
@@ -7791,7 +8080,11 @@ impl CockpitShell {
             confirm_close_session: self.app_settings.confirm_close_session,
             keep_alive_enabled: self.keep_alive.is_enabled(),
             debug_mode: self.app_settings.debug_mode,
-            keep_alive_headline: keep_alive_summary.headline,
+            keep_alive_headline: if self.lid_sleep.state.lid_sleep_disabled() {
+                "Active — lid sleep off (closed lid stays awake on battery)"
+            } else {
+                keep_alive_summary.headline
+            },
             notifications: self.app_settings.notifications,
             status_bar: self.app_settings.status_bar,
             control_tile_hidden: self.app_settings.control_tile_hidden,
@@ -8914,6 +9207,7 @@ impl CockpitShell {
                     self.reschedule_deadline_timer(cx);
                 }
                 self.persist_settings_now();
+                self.reconcile_lid_sleep_override(cx);
                 cx.notify();
                 Ok(())
             }
@@ -9626,6 +9920,7 @@ impl CockpitShell {
             ToastClickOutcome::OpenSettings => {
                 self.open_settings_in_center_stage(Some(window), cx);
             }
+            ToastClickOutcome::ApproveLidSleepOverride => self.approve_lid_sleep_override(cx),
         }
     }
 
@@ -12001,6 +12296,7 @@ impl CockpitShell {
                     });
                     shell.notify_panels(mask, cx);
                 }
+                shell.reconcile_lid_sleep_override(cx);
                 if std::mem::replace(&mut shell.power_probe_requeue, false)
                     && shell.keep_alive.is_enabled()
                 {
@@ -18610,6 +18906,11 @@ impl CockpitShell {
             quota_pool_badge,
         )?;
         view.audit_pill = self.active_status_bar_audit_pill();
+        if self.lid_sleep.state.lid_sleep_disabled()
+            && let Some(pill) = view.system_pill.as_mut()
+        {
+            pill.tooltip.push_str(" · Lid sleep off");
+        }
         Some(view)
     }
 

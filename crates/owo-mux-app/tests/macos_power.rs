@@ -57,6 +57,14 @@ fn macos_power_assertion_acquires_visible_pmset_assertion_and_releases_cleanly()
             && assertions_while_active.contains(&unique_reason),
         "expected pmset assertions to include active PreventUserIdleSystemSleep with reason {unique_reason:?}, got:\n{assertions_while_active}"
     );
+    for assertion_type in ["PreventUserIdleSystemSleep", "PreventSystemSleep"] {
+        assert!(
+            assertions_while_active.lines().any(|line| {
+                line.contains(&format!(" {assertion_type} ")) && line.contains(&unique_reason)
+            }),
+            "#351: Keep Alive must hold {assertion_type} (AC lid-close) with reason {unique_reason:?}, got:\n{assertions_while_active}"
+        );
+    }
 
     provider.release_assertion(handle)?;
     assert_eq!(provider.active_handle_count(), 0);
