@@ -86,6 +86,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
             PersistedSession {
                 host_id: HostId::new("local"),
                 title: "API \"Gateway\"\nProd".into(),
+                user_named: false,
                 working_directory: Some("/home/user/api".into()),
                 linked_ticket_id: Some(TicketId::new("owner/repo#31")),
                 buddy_species: Some(BuddySpecies::Wisp),
@@ -100,6 +101,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
             PersistedSession {
                 host_id: HostId::new("devbox"),
                 title: "Remote Fuzzer".into(),
+                user_named: false,
                 working_directory: Some("/workspace/owo-mux".into()),
                 linked_ticket_id: None,
                 buddy_species: Some(BuddySpecies::Clack),
@@ -138,6 +140,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
         sessions: vec![PersistedSession {
             host_id: HostId::new("local"),
             title: "First".into(),
+            user_named: false,
             working_directory: Some("/home/user".into()),
             linked_ticket_id: None,
             buddy_species: Some(BuddySpecies::Pincer),
@@ -160,6 +163,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
         sessions: vec![PersistedSession {
             host_id: HostId::new("local"),
             title: "Second".into(),
+            user_named: false,
             working_directory: None,
             linked_ticket_id: Some(TicketId::new("owner/repo#42")),
             buddy_species: Some(BuddySpecies::Spark),
@@ -284,6 +288,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
         PersistedSession {
             host_id: HostId::new("devbox"),
             title: "Offline Pane".into(),
+            user_named: false,
             working_directory: Some("/workspace/blog".into()),
             linked_ticket_id: Some(TicketId::new("owner/repo#99")),
             buddy_species: Some(BuddySpecies::Pip),
@@ -298,6 +303,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
         PersistedSession {
             host_id: HostId::new("devbox"),
             title: "Stale Duplicate".into(),
+            user_named: false,
             working_directory: None,
             linked_ticket_id: None,
             buddy_species: None,
@@ -403,6 +409,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
     let standalone = PersistedSession {
         host_id: HostId::new("local"),
         title: "Local".into(),
+        user_named: false,
         working_directory: None,
         linked_ticket_id: None,
         buddy_species: Some(BuddySpecies::Spark),
@@ -423,6 +430,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
     let hand_edited = PersistedSession {
         host_id: HostId::new("local"),
         title: "Oversized".into(),
+        user_named: false,
         working_directory: None,
         linked_ticket_id: None,
         buddy_species: Some(BuddySpecies::Hex),
@@ -652,6 +660,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
     let pending_mini_top = PersistedSession {
         host_id: devbox_id.clone(),
         title: "DevBox Top".into(),
+        user_named: false,
         working_directory: Some("/workspace".into()),
         linked_ticket_id: None,
         buddy_species: None,
@@ -666,6 +675,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
     let pending_mini_mid = PersistedSession {
         host_id: devbox_id.clone(),
         title: "DevBox Mid".into(),
+        user_named: false,
         working_directory: None,
         linked_ticket_id: None,
         buddy_species: None,
@@ -799,6 +809,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
             PersistedSession {
                 host_id: devbox_id,
                 title: "Offline Pending".into(),
+                user_named: false,
                 working_directory: None,
                 linked_ticket_id: None,
                 buddy_species: None,
@@ -1026,6 +1037,7 @@ fn sessions_state_persists_folders_backward_compatibly_and_normalizes_dangling_f
     let pending_remote = vec![PersistedSession {
         host_id: devbox_id.clone(),
         title: "remote-worker".into(),
+        user_named: false,
         working_directory: Some("/srv/app".into()),
         linked_ticket_id: None,
         buddy_species: None,
@@ -1098,6 +1110,7 @@ fn reordered_folders_round_trip_through_sessions_json_and_remote_adoption()
         PersistedSession {
             host_id: devbox_id.clone(),
             title: "remote-worker".into(),
+            user_named: false,
             working_directory: Some("/srv/app".into()),
             linked_ticket_id: None,
             buddy_species: None,
@@ -1253,6 +1266,7 @@ fn restart_round_trip_persists_empty_folders_agent_profiles_cwds_ordering_and_mi
     let pending_remote = vec![PersistedSession {
         host_id: devbox_id.clone(),
         title: "agy-remote".into(),
+        user_named: false,
         working_directory: Some("/srv/work".into()),
         linked_ticket_id: None,
         buddy_species: None,
@@ -1468,6 +1482,67 @@ fn adopted_pty_session_persists_with_prior_title_while_pure_external_session_is_
     assert_eq!(
         captured.sessions[0].working_directory.as_deref(),
         Some("/work/app")
+    );
+    Ok(())
+}
+
+#[test]
+fn user_named_session_title_survives_osc_title_and_restart_round_trip()
+-> Result<(), Box<dyn std::error::Error>> {
+    let legacy = parse_sessions_state(
+        r#"{"version": 1, "sessions": [{"host_id": "local", "title": "zsh", "active": true}]}"#,
+    )?;
+    assert!(!legacy.sessions[0].user_named);
+
+    let mut runtime = build_sim_runtime()?;
+    let buddies = BuddyStateController::new();
+    let named = runtime.spawn_local_session("zsh".into(), None)?;
+    let unnamed = runtime.spawn_local_session("zsh".into(), None)?;
+    runtime.rename_session(named, "Auth Refactor".into())?;
+    for id in [named, unnamed] {
+        runtime
+            .session_backend_mut()
+            .push_output(id, b"\x1b]2;claude\x07".to_vec())?;
+    }
+    runtime.pump_events()?;
+    let title_of = |rt: &SimRuntime, id: SessionId| {
+        rt.controller()
+            .session(id)
+            .map(|s| (s.title.clone(), s.user_named))
+    };
+    assert_eq!(
+        title_of(&runtime, named),
+        Some(("Auth Refactor".into(), true))
+    );
+    assert_eq!(title_of(&runtime, unnamed), Some(("claude".into(), false)));
+
+    let captured = capture_persisted_sessions(runtime.controller(), &buddies, &[], |_| None);
+    let serialized = serialize_sessions_state(&captured);
+    assert!(serialized.contains("\"user_named\":true"));
+    let reparsed = parse_sessions_state(&serialized)?;
+    let restored_entry = reparsed
+        .sessions
+        .iter()
+        .find(|entry| entry.title == "Auth Refactor")
+        .ok_or("user-named Session missing from sessions.json")?;
+    assert!(restored_entry.user_named);
+
+    let mut restarted = build_sim_runtime()?;
+    let mut restarted_buddies = BuddyStateController::new();
+    let restored = restarted.spawn_local_session(restored_entry.title.clone(), None)?;
+    apply_restored_session_metadata(
+        &mut restarted,
+        &mut restarted_buddies,
+        restored,
+        restored_entry,
+    )?;
+    restarted
+        .session_backend_mut()
+        .push_output(restored, b"\x1b]2;codex\x07".to_vec())?;
+    restarted.pump_events()?;
+    assert_eq!(
+        title_of(&restarted, restored),
+        Some(("Auth Refactor".into(), true))
     );
     Ok(())
 }

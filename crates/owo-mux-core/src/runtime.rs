@@ -669,12 +669,18 @@ where
         Ok(())
     }
 
-    /// Renames a Session via an explicit user-initiated action, trimming whitespace and rejecting blank titles.
+    /// Renames a Session via an explicit user-initiated action, pinning the title against auto-renames;
+    /// a blank title keeps the current title and returns the Session to terminal auto-naming.
     pub fn rename_session(
         &mut self,
         session_id: SessionId,
         title: String,
     ) -> Result<(), CoreError> {
+        if title.trim().is_empty() {
+            self.controller.set_session_user_named(session_id, false)?;
+            self.last_terminal_normalized_title.remove(&session_id);
+            return Ok(());
+        }
         self.controller.set_session_title(session_id, title)?;
         if let Some(pane_title) = self.session_backend.session_pane_title(session_id)
             && self
@@ -690,8 +696,8 @@ where
 
     /// Seeds the last normalized terminal title baseline for `session_id` without changing its current Sidebar title.
     ///
-    /// Keeps persisted or manually renamed titles intact across unchanged `tmux #{pane_title}` polls
-    /// and spinner ticks while still allowing Signal 2 agent detection and subsequent live `/rename` updates.
+    /// Keeps persisted titles intact across unchanged `tmux #{pane_title}` polls and spinner ticks
+    /// while still allowing Signal 2 agent detection and later terminal title changes on unnamed Sessions.
     pub fn seed_terminal_title_baseline(&mut self, session_id: SessionId, raw_title: &str) {
         if self.controller.session(session_id).is_some()
             && let Some(normalized) = normalize_terminal_session_title(raw_title)
@@ -2414,8 +2420,14 @@ where
         if already_matches {
             return Ok(false);
         }
-        ignore_unknown_session(self.controller.set_session_title(session_id, normalized))?;
-        Ok(true)
+        match self
+            .controller
+            .apply_auto_session_title(session_id, normalized)
+        {
+            Ok(applied) => Ok(applied),
+            Err(CoreError::UnknownSession(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns `true` when `session_id` currently has Layer 1 OSC 7501 or Layer 2 terminal footer context %.

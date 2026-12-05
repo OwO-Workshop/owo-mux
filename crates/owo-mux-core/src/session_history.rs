@@ -66,6 +66,7 @@ impl SessionHistoryEntry {
         PersistedSession {
             host_id: self.host_id.clone(),
             title: self.title.clone(),
+            user_named: false,
             working_directory: self.working_directory.clone(),
             linked_ticket_id: self.linked_ticket_id.clone(),
             buddy_species: self.buddy_species,
