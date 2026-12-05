@@ -1,39 +1,32 @@
 //! Always-on main-thread hang detector (`#400`).
 //!
-//! A `CFRunLoopObserver` stamps when the installing thread's run loop starts a pass and clears the
-//! stamp when it goes back to sleep. A parked watchdog thread wakes only while a pass is running;
-//! once a single pass runs past the threshold it suspends the thread just long enough to walk its
-//! frame-pointer chain, then waits for the pass to end and reports wall time, the thread's CPU time
-//! over the observed window (on-CPU vs off-CPU), and the stack. Idle cost is one atomic store per
-//! run-loop activity and a parked thread.
+//! Two `CFRunLoopObserver`s stamp when the installing thread starts a stretch of work (a run-loop
+//! pass, or the event dispatch AppKit does between run-loop exits) and clear the stamp only when
+//! the run loop is about to sleep, after Core Animation's commit and the autorelease drain. A
+//! watchdog thread parks while the thread sleeps; once one stretch runs past the threshold it
+//! suspends the thread just long enough to walk its frame-pointer chain, then waits for the stretch
+//! to end and reports wall time, the thread's CPU time over the observed window (on-CPU vs
+//! off-CPU), and the stack. The watched thread pays one atomic store and one `unpark` per run-loop
+//! activity; the watchdog wakes about every threshold while the thread is busy (a visible window
+//! at 60-120 Hz) and stays parked otherwise.
 
 use std::fmt;
 use std::time::Duration;
 
-/// Main-thread pass length past which a pass counts as a hang.
+/// Main-thread stretch length past which it counts as a hang.
 pub const DEFAULT_HANG_THRESHOLD: Duration = Duration::from_millis(50);
-
-/// Most frames captured per hang; the walk runs while the target thread is suspended.
-const MAX_STACK_FRAMES: usize = 64;
 
 /// One finished main-thread hang.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HangReport {
-    /// Whole pass length, from the run-loop activity that started it to the one that ended it.
+    /// Stretch length, from the run-loop activity that started it to the one that ended it.
     pub wall: Duration,
-    /// Window from detection (threshold crossed) to the end of the pass.
+    /// Window from detection (threshold crossed) to the end of the stretch.
     pub observed: Duration,
-    /// Target thread CPU time spent inside `observed`.
-    pub cpu: Duration,
+    /// Target thread CPU time spent inside `observed`, or `None` when the kernel refused the read.
+    pub cpu: Option<Duration>,
     /// Frames as `image+0xoffset` (or `symbol+0xoffset` when the image exports one), innermost first.
     pub stack: Vec<String>,
-}
-
-impl HangReport {
-    /// True when the thread burned at least half of the observed window on a CPU.
-    pub fn on_cpu(&self) -> bool {
-        is_on_cpu(self.cpu, self.observed)
-    }
 }
 
 /// Classifies a hang window as on-CPU when `cpu` covers at least half of `observed`.
@@ -43,13 +36,16 @@ pub fn is_on_cpu(cpu: Duration, observed: Duration) -> bool {
 
 impl fmt::Display for HangReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (cpu, label) = match self.cpu {
+            Some(cpu) if is_on_cpu(cpu, self.observed) => (cpu.as_millis().to_string(), "on-cpu"),
+            Some(cpu) => (cpu.as_millis().to_string(), "off-cpu"),
+            None => ("?".to_string(), "cpu unknown"),
+        };
         write!(
             f,
-            "owo-mux ui hang: wall={}ms cpu={}ms of last {}ms ({}) stack=[{}]",
+            "owo-mux ui hang: wall={}ms cpu={cpu}ms of last {}ms ({label}) stack=[{}]",
             self.wall.as_millis(),
-            self.cpu.as_millis(),
             self.observed.as_millis(),
-            if self.on_cpu() { "on-cpu" } else { "off-cpu" },
             self.stack.join(" ")
         )
     }
@@ -57,8 +53,8 @@ impl fmt::Display for HangReport {
 
 /// Installs the detector on the calling thread's run loop and spawns its watchdog thread.
 ///
-/// Both live for the rest of the process. `on_hang` runs on the watchdog thread once per hang,
-/// after the hung pass ends.
+/// Both live for the rest of the process; call it once per thread. `on_hang` runs on the watchdog
+/// thread once per hang, after the hung stretch ends.
 pub fn install_on_current_thread<F>(threshold: Duration, on_hang: F) -> Result<(), String>
 where
     F: Fn(HangReport) + Send + 'static,
@@ -72,6 +68,7 @@ mod imp {
 
     use super::HangReport;
 
+    /// Stub for targets without the mach/CoreFoundation FFI below.
     pub(super) fn install(
         _threshold: Duration,
         _on_hang: Box<dyn Fn(HangReport) + Send>,
@@ -84,54 +81,87 @@ mod imp {
 mod imp {
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread::{self, Thread};
     use std::time::{Duration, Instant};
 
-    use super::{HangReport, MAX_STACK_FRAMES};
+    use super::HangReport;
 
+    /// `CFRunLoopActivity` bit set (`CFOptionFlags`).
     type CfRunLoopActivity = usize;
+    /// `CFRunLoopObserverCallBack`.
     type CfRunLoopObserverCallback = extern "C" fn(*mut c_void, CfRunLoopActivity, *mut c_void);
 
+    /// `kCFRunLoopEntry`.
     const ACTIVITY_ENTRY: CfRunLoopActivity = 1;
+    /// `kCFRunLoopBeforeTimers`.
     const ACTIVITY_BEFORE_TIMERS: CfRunLoopActivity = 1 << 1;
+    /// `kCFRunLoopBeforeSources`.
     const ACTIVITY_BEFORE_SOURCES: CfRunLoopActivity = 1 << 2;
+    /// `kCFRunLoopBeforeWaiting`.
     const ACTIVITY_BEFORE_WAITING: CfRunLoopActivity = 1 << 5;
+    /// `kCFRunLoopAfterWaiting`.
     const ACTIVITY_AFTER_WAITING: CfRunLoopActivity = 1 << 6;
+    /// `kCFRunLoopExit`.
     const ACTIVITY_EXIT: CfRunLoopActivity = 1 << 7;
-    const BUSY_ACTIVITIES: CfRunLoopActivity =
+    /// Activities that start a stretch, observed before every other observer.
+    const START_ACTIVITIES: CfRunLoopActivity =
         ACTIVITY_ENTRY | ACTIVITY_BEFORE_TIMERS | ACTIVITY_BEFORE_SOURCES | ACTIVITY_AFTER_WAITING;
-    const IDLE_ACTIVITIES: CfRunLoopActivity = ACTIVITY_BEFORE_WAITING | ACTIVITY_EXIT;
+    /// Activities observed after every other observer: `BeforeWaiting` ends the stretch, `Exit`
+    /// starts a new one because AppKit dispatches the event it just dequeued outside the run loop.
+    const END_ACTIVITIES: CfRunLoopActivity = ACTIVITY_BEFORE_WAITING | ACTIVITY_EXIT;
 
-    /// `ARM_THREAD_STATE64` flavor and its `u32` word count (`<mach/arm/thread_status.h>`).
+    /// `ARM_THREAD_STATE64` flavor (`<mach/arm/thread_status.h>`).
     const ARM_THREAD_STATE64: c_int = 6;
+    /// `ARM_THREAD_STATE64_COUNT`: 33 `u64` registers plus `cpsr` and flags, in `u32` words.
     const ARM_THREAD_STATE64_COUNT: u32 = 68;
-    /// `THREAD_BASIC_INFO` flavor and its `i32` word count (`<mach/thread_info.h>`).
+    /// Index of `__fp` (x29) in `arm_thread_state64_t` viewed as `u64`s.
+    const STATE_FP: usize = 29;
+    /// Index of `__lr` (x30).
+    const STATE_LR: usize = 30;
+    /// Index of `__pc`.
+    const STATE_PC: usize = 32;
+    /// `THREAD_BASIC_INFO` flavor (`<mach/thread_info.h>`).
     const THREAD_BASIC_INFO: c_int = 3;
+    /// `THREAD_BASIC_INFO_COUNT` in `i32` words.
     const THREAD_BASIC_INFO_COUNT: u32 = 10;
+    /// `KERN_SUCCESS`.
     const KERN_SUCCESS: c_int = 0;
-    /// Strips pointer-authentication bits from return addresses signed by arm64e system code.
-    const PAC_STRIP_MASK: u64 = 0x0000_000F_FFFF_FFFF;
-    /// Poll interval while waiting for an already-reported hang to end.
+    /// Keeps the 47-bit user address and drops pointer-authentication bits that arm64e system
+    /// code signs into saved return addresses.
+    const PAC_STRIP_MASK: u64 = 0x0000_7FFF_FFFF_FFFF;
+    /// Most frames captured per hang; the walk runs while the target thread is suspended.
+    const MAX_STACK_FRAMES: usize = 64;
+    /// Poll interval while waiting for a detected hang to end.
     const HANG_END_POLL: Duration = Duration::from_millis(5);
+    /// `OS_SIGNPOST_EVENT`.
+    const SIGNPOST_EVENT: u8 = 0;
 
-    const SIGNPOST_INTERVAL_BEGIN: u8 = 1;
-    const SIGNPOST_INTERVAL_END: u8 = 2;
-
+    /// `CFRunLoopObserverContext`.
     #[repr(C)]
     struct CfRunLoopObserverContext {
+        /// Must be `0`.
         version: isize,
+        /// Passed back to the callback.
         info: *mut c_void,
+        /// Optional retain callback for `info`; null.
         retain: *const c_void,
+        /// Optional release callback for `info`; null.
         release: *const c_void,
+        /// Optional description callback; null.
         copy_description: *const c_void,
     }
 
+    /// `Dl_info` (`<dlfcn.h>`).
     #[repr(C)]
     struct DlInfo {
+        /// Path of the image holding the address.
         fname: *const c_char,
+        /// Load address of that image.
         fbase: *mut c_void,
+        /// Nearest exported symbol, or null.
         sname: *const c_char,
+        /// Address of `sname`.
         saddr: *mut c_void,
     }
 
@@ -178,22 +208,25 @@ mod imp {
         );
     }
 
-    /// Signpost name and empty format, placed where the `os_signpost` C macros put their literals.
+    /// Signpost name, placed where the `os_signpost` C macros put their string literals.
     #[unsafe(link_section = "__TEXT,__oslogstring,cstring_literals")]
     static SIGNPOST_NAME: [u8; 8] = *b"ui-hang\0";
+    /// Empty signpost format string, in the same section.
     #[unsafe(link_section = "__TEXT,__oslogstring,cstring_literals")]
     static SIGNPOST_FORMAT: [u8; 1] = *b"\0";
 
-    /// State shared by the run-loop observer and the watchdog thread.
+    /// State shared by the run-loop observers and the watchdog thread.
     struct Shared {
+        /// Origin of `busy_since_ns`.
         epoch: Instant,
-        /// Nanoseconds since `epoch` when the current pass began; `0` while the run loop sleeps.
+        /// Nanoseconds since `epoch` when the current stretch began; `0` while the run loop sleeps.
         busy_since_ns: AtomicU64,
-        watchdog_parked: AtomicBool,
+        /// Watchdog handle, unparked whenever a stretch starts.
         watchdog: Thread,
     }
 
     impl Shared {
+        /// Nanoseconds since `epoch`, never `0` so it cannot collide with the idle marker.
         fn now_ns(&self) -> u64 {
             u64::try_from(self.epoch.elapsed().as_nanos())
                 .unwrap_or(u64::MAX)
@@ -201,29 +234,64 @@ mod imp {
         }
     }
 
-    /// The watched thread: its mach port for suspend/state/CPU reads and its stack bounds.
+    /// The watched thread.
     #[derive(Clone, Copy)]
     struct Target {
+        /// Mach port for suspend, register and CPU-time reads.
         port: u32,
+        /// Lowest address of its stack.
         stack_lo: u64,
+        /// One past the highest address of its stack.
         stack_hi: u64,
     }
 
+    /// Observer callback: `BeforeWaiting` marks the thread idle, everything else starts a stretch.
     extern "C" fn observe(_observer: *mut c_void, activity: CfRunLoopActivity, info: *mut c_void) {
         // SAFETY: `info` is the `Arc<Shared>` leaked in `install`; it is never freed.
         let shared = unsafe { &*info.cast::<Shared>() };
-        if activity & IDLE_ACTIVITIES != 0 {
+        if activity == ACTIVITY_BEFORE_WAITING {
             shared.busy_since_ns.store(0, Ordering::SeqCst);
             return;
         }
         shared
             .busy_since_ns
             .store(shared.now_ns(), Ordering::SeqCst);
-        if shared.watchdog_parked.swap(false, Ordering::SeqCst) {
-            shared.watchdog.unpark();
-        }
+        shared.watchdog.unpark();
     }
 
+    /// Adds one repeating observer for `activities` at `order` to the current run loop.
+    fn add_observer(
+        activities: CfRunLoopActivity,
+        order: isize,
+        info: *mut c_void,
+    ) -> Result<(), String> {
+        let mut context = CfRunLoopObserverContext {
+            version: 0,
+            info,
+            retain: std::ptr::null(),
+            release: std::ptr::null(),
+            copy_description: std::ptr::null(),
+        };
+        // SAFETY: CF copies `context`; `info` outlives the observer (see `install`).
+        let observer = unsafe {
+            CFRunLoopObserverCreate(
+                std::ptr::null(),
+                activities,
+                1,
+                order,
+                observe,
+                &raw mut context,
+            )
+        };
+        if observer.is_null() {
+            return Err("CFRunLoopObserverCreate returned null".into());
+        }
+        // SAFETY: `observer` is live; the run loop retains it for the rest of the thread's life.
+        unsafe { CFRunLoopAddObserver(CFRunLoopGetCurrent(), observer, kCFRunLoopCommonModes) };
+        Ok(())
+    }
+
+    /// See [`super::install_on_current_thread`].
     pub(super) fn install(
         threshold: Duration,
         on_hang: Box<dyn Fn(HangReport) + Send>,
@@ -242,59 +310,33 @@ mod imp {
         let (shared_tx, shared_rx) = std::sync::mpsc::channel::<Arc<Shared>>();
         let watchdog = thread::Builder::new()
             .name("owo-mux-hang-watchdog".into())
-            .spawn(move || {
-                if let Ok(shared) = shared_rx.recv() {
-                    watch(&shared, target, threshold, &*on_hang);
-                }
+            .spawn(move || match shared_rx.recv() {
+                Ok(shared) => watch(&shared, target, threshold, &*on_hang),
+                Err(err) => eprintln!("owo-mux hang watchdog got no state: {err}"),
             })
             .map_err(|err| format!("spawn hang watchdog: {err}"))?;
         let shared = Arc::new(Shared {
             epoch: Instant::now(),
             busy_since_ns: AtomicU64::new(0),
-            watchdog_parked: AtomicBool::new(false),
             watchdog: watchdog.thread().clone(),
         });
         shared_tx
             .send(Arc::clone(&shared))
             .map_err(|err| format!("hand state to hang watchdog: {err}"))?;
-        let mut context = CfRunLoopObserverContext {
-            version: 0,
-            info: Arc::into_raw(shared).cast_mut().cast(),
-            retain: std::ptr::null(),
-            release: std::ptr::null(),
-            copy_description: std::ptr::null(),
-        };
-        // SAFETY: CF copies `context`; `info` stays valid forever because the Arc is leaked.
-        // The observer is owned by the run loop for the rest of the thread's life.
-        let observer = unsafe {
-            CFRunLoopObserverCreate(
-                std::ptr::null(),
-                BUSY_ACTIVITIES | IDLE_ACTIVITIES,
-                1,
-                0,
-                observe,
-                &raw mut context,
-            )
-        };
-        if observer.is_null() {
-            return Err("CFRunLoopObserverCreate returned null".into());
-        }
-        // SAFETY: `observer` is a live observer and the mode is CF's own constant.
-        unsafe { CFRunLoopAddObserver(CFRunLoopGetCurrent(), observer, kCFRunLoopCommonModes) };
-        Ok(())
+        let info: *mut c_void = Arc::into_raw(shared).cast_mut().cast();
+        add_observer(START_ACTIVITIES, isize::MIN, info)?;
+        add_observer(END_ACTIVITIES, isize::MAX, info)
     }
 
+    /// Watchdog loop: parks while idle, samples once per stretch that crosses `threshold`, reports
+    /// when it ends. Returns when the target thread is gone.
     fn watch(shared: &Shared, target: Target, threshold: Duration, on_hang: &dyn Fn(HangReport)) {
         let threshold_ns = u64::try_from(threshold.as_nanos()).unwrap_or(u64::MAX);
         let signpost_log = SignpostLog::new();
         loop {
             let since = shared.busy_since_ns.load(Ordering::SeqCst);
             if since == 0 {
-                shared.watchdog_parked.store(true, Ordering::SeqCst);
-                if shared.busy_since_ns.load(Ordering::SeqCst) == 0 {
-                    thread::park();
-                }
-                shared.watchdog_parked.store(false, Ordering::SeqCst);
+                thread::park();
                 continue;
             }
             let elapsed = shared.now_ns().saturating_sub(since);
@@ -302,22 +344,28 @@ mod imp {
                 thread::sleep(Duration::from_nanos(threshold_ns - elapsed));
                 continue;
             }
+            let detected_ns = shared.now_ns();
+            let cpu_at_detect = thread_cpu(target.port);
+            let frames = match sample_stack(target) {
+                Ok(frames) => frames,
+                Err(err) => {
+                    eprintln!("owo-mux hang watchdog stopping: {err}");
+                    return;
+                }
+            };
             if shared.busy_since_ns.load(Ordering::SeqCst) != since {
                 continue;
             }
-            let detected_ns = shared.now_ns();
-            let cpu_at_detect = thread_cpu(target.port);
-            let frames = sample_stack(target);
-            let signpost_id = signpost_log.emit(SIGNPOST_INTERVAL_BEGIN, None);
+            // shortcut: a stretch that never ends (deadlock) is never logged or counted here;
+            // `health` still flags it as `ui_stalled`. Log at detection if deadlocks need stacks.
             while shared.busy_since_ns.load(Ordering::SeqCst) == since {
                 thread::sleep(HANG_END_POLL);
             }
             let ended_ns = shared.now_ns();
-            signpost_log.emit(SIGNPOST_INTERVAL_END, signpost_id);
-            let cpu = match (cpu_at_detect, thread_cpu(target.port)) {
-                (Some(start), Some(end)) => end.saturating_sub(start),
-                _ => Duration::ZERO,
-            };
+            signpost_log.emit_event();
+            let cpu = cpu_at_detect
+                .zip(thread_cpu(target.port))
+                .map(|(start, end)| end.saturating_sub(start));
             on_hang(HangReport {
                 wall: Duration::from_nanos(ended_ns.saturating_sub(since)),
                 observed: Duration::from_nanos(ended_ns.saturating_sub(detected_ns)),
@@ -327,32 +375,40 @@ mod imp {
         }
     }
 
-    /// Suspends `target`, copies its pc and frame-pointer chain into a fixed array, and resumes it.
+    /// Suspends `target`, copies its pc, lr and frame-pointer chain into a fixed array, and
+    /// resumes it. Errors when the thread cannot be suspended (it exited).
     ///
     /// Nothing between suspend and resume allocates or takes a lock, so a target suspended while
     /// holding the malloc or dyld lock cannot deadlock the watchdog.
-    fn sample_stack(target: Target) -> Vec<u64> {
+    fn sample_stack(target: Target) -> Result<Vec<u64>, String> {
         let mut frames = [0_u64; MAX_STACK_FRAMES];
         let mut len = 0;
         let mut state = [0_u64; ARM_THREAD_STATE64_COUNT as usize / 2];
         let mut count = ARM_THREAD_STATE64_COUNT;
-        // SAFETY: `target.port` names a live thread of this process; `state` holds
+        // SAFETY: `target.port` names a thread of this process; `state` holds
         // `ARM_THREAD_STATE64_COUNT` words. Frame reads stay inside the target's stack bounds,
         // which are mapped for the life of the thread.
-        unsafe {
-            if thread_suspend(target.port) != KERN_SUCCESS {
-                return Vec::new();
+        let (state_rc, resume_rc) = unsafe {
+            let suspend_rc = thread_suspend(target.port);
+            if suspend_rc != KERN_SUCCESS {
+                return Err(format!("thread_suspend failed ({suspend_rc})"));
             }
-            if thread_get_state(
+            let state_rc = thread_get_state(
                 target.port,
                 ARM_THREAD_STATE64,
                 state.as_mut_ptr().cast(),
                 &raw mut count,
-            ) == KERN_SUCCESS
-            {
-                frames[0] = state[32] & PAC_STRIP_MASK;
-                len = 1;
-                let mut fp = state[29];
+            );
+            if state_rc == KERN_SUCCESS {
+                // lr names the caller when the thread sits in a frameless leaf like a syscall stub.
+                for pc in [state[STATE_PC], state[STATE_LR]] {
+                    let pc = pc & PAC_STRIP_MASK;
+                    if pc != 0 {
+                        frames[len] = pc;
+                        len += 1;
+                    }
+                }
+                let mut fp = state[STATE_FP];
                 while len < MAX_STACK_FRAMES
                     && fp % 8 == 0
                     && fp >= target.stack_lo
@@ -364,17 +420,25 @@ mod imp {
                     if ret == 0 {
                         break;
                     }
-                    frames[len] = ret;
-                    len += 1;
+                    if len == 0 || frames[len - 1] != ret {
+                        frames[len] = ret;
+                        len += 1;
+                    }
                     if next_fp <= fp {
                         break;
                     }
                     fp = next_fp;
                 }
             }
-            thread_resume(target.port);
+            (state_rc, thread_resume(target.port))
+        };
+        if resume_rc != KERN_SUCCESS {
+            eprintln!("owo-mux hang watchdog: thread_resume failed ({resume_rc})");
         }
-        frames[..len].to_vec()
+        if state_rc != KERN_SUCCESS {
+            eprintln!("owo-mux hang watchdog: thread_get_state failed ({state_rc})");
+        }
+        Ok(frames[..len].to_vec())
     }
 
     /// Total user + system CPU time of `port`, or `None` if the kernel refuses.
@@ -423,10 +487,11 @@ mod imp {
         format!("{name}+0x{:x}", pc.saturating_sub(base))
     }
 
-    /// `PointsOfInterest` log handle so hangs show as intervals in Instruments.
+    /// `PointsOfInterest` log handle so hangs show up in Instruments.
     struct SignpostLog(*mut c_void);
 
     impl SignpostLog {
+        /// Opens the app's `PointsOfInterest` log.
         fn new() -> Self {
             // SAFETY: both arguments are NUL-terminated literals; `os_log_create` never fails.
             Self(unsafe {
@@ -437,28 +502,25 @@ mod imp {
             })
         }
 
-        /// Emits a signpost of `kind`, reusing `id` (an interval end) or generating one (a begin).
-        /// Skipped entirely, and returns `None`, unless a tracing tool has the log enabled.
-        fn emit(&self, kind: u8, id: Option<u64>) -> Option<u64> {
+        /// Emits one `ui-hang` event signpost; a no-op unless a tracing tool has the log enabled.
+        fn emit_event(&self) {
             // SAFETY: `self.0` is a live `os_log_t`; name and format live in `__oslogstring` like
             // the C macro's literals; the two-byte buffer is the empty-argument encoding.
             unsafe {
                 if self.0.is_null() || !os_signpost_enabled(self.0) {
-                    return None;
+                    return;
                 }
-                let id = id.unwrap_or_else(|| os_signpost_id_generate(self.0));
                 let mut buf = [0_u8; 2];
                 _os_signpost_emit_with_name_impl(
                     (&raw const __dso_handle).cast(),
                     self.0,
-                    kind,
-                    id,
+                    SIGNPOST_EVENT,
+                    os_signpost_id_generate(self.0),
                     SIGNPOST_NAME.as_ptr().cast(),
                     SIGNPOST_FORMAT.as_ptr().cast(),
                     buf.as_mut_ptr(),
                     2,
                 );
-                Some(id)
             }
         }
     }
@@ -466,11 +528,17 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use std::ffi::c_void;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
         use std::time::Duration;
 
-        use super::super::{HangReport, install_on_current_thread};
+        use super::super::{DEFAULT_HANG_THRESHOLD, HangReport, install_on_current_thread};
+        use super::{
+            ACTIVITY_BEFORE_WAITING, CFRunLoopAddObserver, CFRunLoopGetCurrent,
+            CFRunLoopObserverCreate, CfRunLoopActivity,
+        };
 
+        /// `CFRunLoopTimerCallBack`.
         type TimerCallback = extern "C" fn(*mut c_void, *mut c_void);
 
         #[link(name = "CoreFoundation", kind = "framework")]
@@ -487,7 +555,6 @@ mod imp {
                 context: *mut c_void,
             ) -> *mut c_void;
             fn CFRunLoopAddTimer(run_loop: *mut c_void, timer: *mut c_void, mode: *const c_void);
-            fn CFRunLoopGetCurrent() -> *mut c_void;
             fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after: u8) -> i32;
         }
 
@@ -495,75 +562,137 @@ mod imp {
             std::thread::sleep(Duration::from_millis(120));
         }
 
+        extern "C" fn no_op(_timer: *mut c_void, _info: *mut c_void) {}
+
         extern "C" fn sleep_10ms(_timer: *mut c_void, _info: *mut c_void) {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        /// Runs a fresh run loop on its own thread with the detector installed and one timer that
-        /// fires `callout` after 20 ms, then returns every report the detector produced.
-        fn run_loop_with_timer(callout: TimerCallback) -> Result<Vec<HangReport>, String> {
+        /// Runs `body` on a fresh thread with the detector installed, then returns every report
+        /// produced (collected until 300 ms pass with none).
+        fn reports_from(body: fn() -> Result<(), String>) -> Result<Vec<HangReport>, String> {
             let (tx, rx) = mpsc::channel();
             let runner = std::thread::spawn(move || -> Result<(), String> {
-                install_on_current_thread(super::super::DEFAULT_HANG_THRESHOLD, move |report| {
+                install_on_current_thread(DEFAULT_HANG_THRESHOLD, move |report| {
                     if let Err(err) = tx.send(report) {
                         eprintln!("hang report dropped: {err}");
                     }
                 })?;
-                // SAFETY: CF calls on this thread's own run loop; the timer is owned by the loop.
-                unsafe {
-                    let timer = CFRunLoopTimerCreate(
-                        std::ptr::null(),
-                        CFAbsoluteTimeGetCurrent() + 0.02,
-                        0.0,
-                        0,
-                        0,
-                        callout,
-                        std::ptr::null_mut(),
-                    );
-                    if timer.is_null() {
-                        return Err("CFRunLoopTimerCreate returned null".into());
-                    }
-                    CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);
-                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.4, 0);
-                }
-                Ok(())
+                // An empty mode makes CF sleep without `BeforeWaiting`; a real app loop never is.
+                add_timer(1000.0, 1000.0, no_op)?;
+                body()
             });
             runner
                 .join()
-                .map_err(|_| "run-loop thread panicked".to_string())??;
-            std::thread::sleep(Duration::from_millis(50));
-            Ok(rx.try_iter().collect())
+                .map_err(|payload| format!("run-loop thread panicked: {payload:?}"))??;
+            Ok(std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(300)).ok()).collect())
         }
 
-        #[test]
-        fn deliberate_120ms_sleep_reports_one_off_cpu_hang_with_stack() -> Result<(), String> {
-            let reports = run_loop_with_timer(sleep_120ms)?;
+        /// Adds a timer firing `callout` after `delay` seconds, repeating every `interval` (0: once).
+        fn add_timer(delay: f64, interval: f64, callout: TimerCallback) -> Result<(), String> {
+            // SAFETY: CF calls on this thread's own run loop; the loop owns the timer.
+            unsafe {
+                let timer = CFRunLoopTimerCreate(
+                    std::ptr::null(),
+                    CFAbsoluteTimeGetCurrent() + delay,
+                    interval,
+                    0,
+                    0,
+                    callout,
+                    std::ptr::null_mut(),
+                );
+                if timer.is_null() {
+                    return Err("CFRunLoopTimerCreate returned null".into());
+                }
+                CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);
+            }
+            Ok(())
+        }
+
+        /// Fires `callout` once after 20 ms, then runs the loop for 400 ms.
+        fn run_timer(callout: TimerCallback) -> Result<(), String> {
+            add_timer(0.02, 0.0, callout)?;
+            // SAFETY: CF call on this thread's own run loop.
+            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.4, 0) };
+            Ok(())
+        }
+
+        fn assert_one_off_cpu_hang(reports: &[HangReport]) {
             assert_eq!(reports.len(), 1, "{reports:?}");
             let report = &reports[0];
             eprintln!("{report}");
             assert!(report.wall >= Duration::from_millis(110), "{report}");
             assert!(report.observed <= report.wall, "{report}");
-            assert!(!report.on_cpu(), "{report}");
             assert!(report.stack.len() >= 2, "{report}");
             let line = report.to_string();
             assert!(line.starts_with("owo-mux ui hang: wall="), "{line}");
             assert!(line.contains("(off-cpu)"), "{line}");
+        }
+
+        #[test]
+        fn deliberate_120ms_sleep_reports_one_off_cpu_hang_with_stack() -> Result<(), String> {
+            assert_one_off_cpu_hang(&reports_from(|| run_timer(sleep_120ms))?);
             Ok(())
         }
 
         #[test]
         fn short_pass_reports_nothing() -> Result<(), String> {
-            assert_eq!(run_loop_with_timer(sleep_10ms)?, Vec::new());
+            assert_eq!(reports_from(|| run_timer(sleep_10ms))?, Vec::new());
+            Ok(())
+        }
+
+        #[test]
+        fn work_between_run_loop_exits_counts_like_appkit_event_dispatch() -> Result<(), String> {
+            assert_one_off_cpu_hang(&reports_from(|| {
+                // SAFETY: CF calls on this thread's own run loop.
+                unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0) };
+                std::thread::sleep(Duration::from_millis(120));
+                // SAFETY: as above.
+                unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0) };
+                Ok(())
+            })?);
+            Ok(())
+        }
+
+        /// Set once the late observer has slept, so it stalls only the first `BeforeWaiting`.
+        static LATE_OBSERVER_SLEPT: AtomicBool = AtomicBool::new(false);
+
+        extern "C" fn sleep_120ms_once(_obs: *mut c_void, _act: CfRunLoopActivity, _: *mut c_void) {
+            if !LATE_OBSERVER_SLEPT.swap(true, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+
+        #[test]
+        fn stall_in_late_before_waiting_observer_counts_like_ca_commit() -> Result<(), String> {
+            assert_one_off_cpu_hang(&reports_from(|| {
+                // SAFETY: CF calls on this thread's own run loop; the loop retains the observer.
+                unsafe {
+                    let observer = CFRunLoopObserverCreate(
+                        std::ptr::null(),
+                        ACTIVITY_BEFORE_WAITING,
+                        1,
+                        2_000_000,
+                        sleep_120ms_once,
+                        std::ptr::null_mut(),
+                    );
+                    if observer.is_null() {
+                        return Err("CFRunLoopObserverCreate returned null".into());
+                    }
+                    CFRunLoopAddObserver(CFRunLoopGetCurrent(), observer, kCFRunLoopDefaultMode);
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.3, 0);
+                }
+                Ok(())
+            })?);
             Ok(())
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use super::is_on_cpu;
+    use super::{HangReport, is_on_cpu};
 
     #[test]
     fn on_cpu_needs_half_the_observed_window() {
@@ -571,5 +700,19 @@ mod tests {
         assert!(is_on_cpu(ms(35), ms(70)));
         assert!(!is_on_cpu(ms(34), ms(70)));
         assert!(!is_on_cpu(ms(0), ms(0)));
+    }
+
+    #[test]
+    fn unknown_cpu_is_labelled_not_guessed() {
+        let report = HangReport {
+            wall: Duration::from_millis(80),
+            observed: Duration::from_millis(30),
+            cpu: None,
+            stack: vec!["owo-mux+0x10".into()],
+        };
+        assert_eq!(
+            report.to_string(),
+            "owo-mux ui hang: wall=80ms cpu=?ms of last 30ms (cpu unknown) stack=[owo-mux+0x10]"
+        );
     }
 }
