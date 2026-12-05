@@ -6664,3 +6664,14 @@ fn ctl_cli_covers_gpui_only_settings_hosts_and_addons() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn ctl_hosts_add_rejects_yes_flag_as_unknown_argument() {
+    assert!(matches!(
+        parse_cli_args(
+            ["owo-mux", "ctl", "hosts", "add", "devbox", "--ssh", "devbox", "--yes"]
+                .map(str::to_string)
+        ),
+        Err(CliError::UnknownArgument { .. })
+    ));
+}

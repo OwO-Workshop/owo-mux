@@ -3639,7 +3639,7 @@ fn parse_ctl_tool_args(
         if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
             continue;
         }
-        if arg == "--yes" {
+        if arg == "--yes" && tool != "add_remote_host" {
             args.insert("confirm".to_string(), JsonValue::Bool(true));
             continue;
         }
