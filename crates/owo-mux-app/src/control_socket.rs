@@ -216,7 +216,7 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl tickets dispatch <ticket_id> [--host <id>] [--agent <profile|cmd>]
   owo-mux ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <profile|cmd> | confirm | cancel)
   owo-mux ctl settings get
-  owo-mux ctl settings set|update [--theme <preset|custom_id>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <owo_standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--terminal-font-family <name>] [--terminal-line-height <100..=200>] [--terminal-ligatures <bool>] [--terminal-cursor-style <block|bar|underline|block_hollow>] [--terminal-cursor-blink <bool|default>] [--terminal-cursor-opacity <10..=100>] [--terminal-cursor-color <#RRGGBB|default>] [--terminal-cursor-text-color <#RRGGBB|default>] [--terminal-palette <preset>] [--terminal-bg <#RRGGBB|default>] [--terminal-fg <#RRGGBB|default>] [--terminal-selection-bg <#RRGGBB|default>] [--terminal-selection-fg <#RRGGBB|default>] [--terminal-bold-is-bright <bool>] [--terminal-min-contrast <1.0..=21.0>] [--terminal-padding-x <0..=48>] [--terminal-padding-y <0..=48>] [--terminal-scrollback-bytes <0..=104857600>] [--terminal-scroll-multiplier <1..=10>] [--terminal-copy-on-select <bool>] [--terminal-option-as-alt <bool>] [--terminal-mouse-hide-while-typing <bool>] [--terminal-clipboard-write <allow|deny>] [--terminal-json <json>] [--reset-terminal] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|corridor_crawl|torchlit_dungeon|custom_id>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--debug-mode <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>] [--status-bar-visible <bool>] [--status-bar-show-context-window <bool>] [--status-bar-show-5h-quota <bool>] [--status-bar-show-7d-quota <bool>] [--status-bar-show-pace <bool>] [--status-bar-show-subagents <bool>] [--status-bar-show-system-summary <bool>] [--speak-tab-mode <auto|always|hidden>] [--control-tile-hidden <bool>] [--local-buddy-pack <pack_id>]
+  owo-mux ctl settings set|update [--theme <preset|custom_id>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <owo_standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--terminal-font-family <name>] [--terminal-line-height <100..=200>] [--terminal-ligatures <bool>] [--terminal-cursor-style <block|bar|underline|block_hollow>] [--terminal-cursor-blink <bool|default>] [--terminal-cursor-opacity <10..=100>] [--terminal-cursor-color <#RRGGBB|default>] [--terminal-cursor-text-color <#RRGGBB|default>] [--terminal-palette <preset>] [--terminal-bg <#RRGGBB|default>] [--terminal-fg <#RRGGBB|default>] [--terminal-selection-bg <#RRGGBB|default>] [--terminal-selection-fg <#RRGGBB|default>] [--terminal-bold-is-bright <bool>] [--terminal-min-contrast <1.0..=21.0>] [--terminal-padding-x <0..=48>] [--terminal-padding-y <0..=48>] [--terminal-scrollback-bytes <0..=104857600>] [--terminal-scroll-multiplier <1..=10>] [--terminal-copy-on-select <bool>] [--terminal-option-as-alt <bool>] [--terminal-mouse-hide-while-typing <bool>] [--terminal-predictive-echo <bool>] [--terminal-clipboard-write <allow|deny>] [--terminal-json <json>] [--reset-terminal] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|corridor_crawl|torchlit_dungeon|custom_id>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--debug-mode <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>] [--status-bar-visible <bool>] [--status-bar-show-context-window <bool>] [--status-bar-show-5h-quota <bool>] [--status-bar-show-7d-quota <bool>] [--status-bar-show-pace <bool>] [--status-bar-show-subagents <bool>] [--status-bar-show-system-summary <bool>] [--speak-tab-mode <auto|always|hidden>] [--control-tile-hidden <bool>] [--local-buddy-pack <pack_id>]
   owo-mux ctl settings import-ghostty [--path <file>] [--dry-run]
   owo-mux ctl settings terminal-themes
   owo-mux ctl hosts add <id> --ssh <alias|user@host> [--label <l>] [--tmux-session <name>] [--cwd <dir>]
@@ -2953,6 +2953,11 @@ fn merge_terminal_json_update(
         json_update.clipboard_paste_protection,
         "clipboard_paste_protection",
     )?;
+    merge_opt(
+        &mut target.predictive_echo,
+        json_update.predictive_echo,
+        "predictive_echo",
+    )?;
     Ok(())
 }
 
@@ -3527,6 +3532,12 @@ fn parse_ctl_settings_set(
                 "--terminal-mouse-hide-while-typing",
                 &value,
             )?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--terminal-predictive-echo", &mut cursor)?
+        {
+            reject_duplicate_option(&terminal.predictive_echo, "--terminal-predictive-echo")?;
+            terminal.predictive_echo = Some(parse_cli_bool("--terminal-predictive-echo", &value)?);
             continue;
         }
         if let Some(value) = take_non_empty_option(&arg, "--terminal-clipboard-write", &mut cursor)?

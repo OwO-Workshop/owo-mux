@@ -71,6 +71,7 @@ fn terminal_settings_defaults_clamping_and_text_validation() -> TestResult {
     assert!(!defaults.copy_on_select);
     assert!(defaults.macos_option_as_alt);
     assert!(!defaults.mouse_hide_while_typing);
+    assert!(!defaults.predictive_echo, "predictive echo is opt-in");
     assert_eq!(
         defaults.clipboard_write_policy,
         TerminalClipboardWritePolicy::Allow
@@ -254,6 +255,7 @@ fn terminal_settings_apply_update_and_resolve_vt_config() {
         macos_option_as_alt: Some(false),
         mouse_hide_while_typing: Some(true),
         clipboard_write_policy: Some(TerminalClipboardWritePolicy::Deny),
+        predictive_echo: Some(true),
         ..TerminalSettingsUpdate::default()
     };
     update.ansi_palette_overrides[1] = Some(Some(0xFF0011));
@@ -272,6 +274,7 @@ fn terminal_settings_apply_update_and_resolve_vt_config() {
     assert_eq!(settings.background_color, Some(0x112233));
     assert_eq!(settings.cursor_opacity_percent, MIN_CURSOR_OPACITY_PERCENT);
     assert_eq!(settings.padding_x_px, 20);
+    assert!(settings.predictive_echo);
     assert_eq!(settings.padding_y_px, MAX_TERMINAL_PADDING_PX);
     assert_eq!(settings.scrollback_limit_bytes, MAX_SCROLLBACK_LIMIT_BYTES);
     assert_eq!(
@@ -352,6 +355,7 @@ fn terminal_settings_json_round_trip_and_v1_backward_compat() -> TestResult {
         mouse_hide_while_typing: true,
         clipboard_write_policy: TerminalClipboardWritePolicy::Deny,
         clipboard_paste_protection: false,
+        predictive_echo: true,
         ..TerminalSettings::default()
     };
     custom_terminal.ansi_palette_overrides[0] = Some(0x010203);

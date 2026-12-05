@@ -55,7 +55,7 @@ pub const MAX_MOUSE_SCROLL_MULTIPLIER: u8 = 10;
 const MIN_TERMINAL_LINE_LEAD_PX: f32 = 2.0;
 
 /// Known JSON field keys accepted inside a `terminal` settings object.
-const KNOWN_TERMINAL_SETTINGS_KEYS: [&str; 27] = [
+const KNOWN_TERMINAL_SETTINGS_KEYS: [&str; 28] = [
     "font_family",
     "font_size_px",
     "line_height_percent",
@@ -83,6 +83,7 @@ const KNOWN_TERMINAL_SETTINGS_KEYS: [&str; 27] = [
     "mouse_hide_while_typing",
     "clipboard_write_policy",
     "clipboard_paste_protection",
+    "predictive_echo",
 ];
 
 /// OwO Mux Settings tabs; the slug is the `mux` webview Session route (`#/<slug>`).
@@ -716,6 +717,8 @@ pub struct TerminalSettings {
     pub clipboard_write_policy: TerminalClipboardWritePolicy,
     /// When `true`, asks before pasting multi-line text the program has not opted into bracketed paste for (Ghostty `clipboard-paste-protection`).
     pub clipboard_paste_protection: bool,
+    /// When `true`, draws typed characters dimmed before a slow remote pane echoes them (off by default).
+    pub predictive_echo: bool,
 }
 
 impl Default for TerminalSettings {
@@ -748,6 +751,7 @@ impl Default for TerminalSettings {
             mouse_hide_while_typing: false,
             clipboard_write_policy: TerminalClipboardWritePolicy::Allow,
             clipboard_paste_protection: true,
+            predictive_echo: false,
         }
     }
 }
@@ -785,6 +789,7 @@ pub struct TerminalSettingsUpdate {
     pub mouse_hide_while_typing: Option<bool>,
     pub clipboard_write_policy: Option<TerminalClipboardWritePolicy>,
     pub clipboard_paste_protection: Option<bool>,
+    pub predictive_echo: Option<bool>,
 }
 
 impl TerminalSettingsUpdate {
@@ -818,6 +823,7 @@ impl TerminalSettingsUpdate {
             && self.mouse_hide_while_typing.is_none()
             && self.clipboard_write_policy.is_none()
             && self.clipboard_paste_protection.is_none()
+            && self.predictive_echo.is_none()
     }
 }
 
@@ -896,6 +902,7 @@ impl TerminalSettings {
             mouse_hide_while_typing: self.mouse_hide_while_typing,
             clipboard_write_policy: self.clipboard_write_policy,
             clipboard_paste_protection: self.clipboard_paste_protection,
+            predictive_echo: self.predictive_echo,
         }
     }
 
@@ -999,6 +1006,9 @@ impl TerminalSettings {
         }
         if let Some(protect) = update.clipboard_paste_protection {
             self.clipboard_paste_protection = protect;
+        }
+        if let Some(predict) = update.predictive_echo {
+            self.predictive_echo = predict;
         }
     }
 
@@ -1196,6 +1206,10 @@ pub fn terminal_settings_to_json_map(settings: &TerminalSettings) -> BTreeMap<St
     obj.insert(
         "clipboard_paste_protection".into(),
         JsonValue::Bool(clean.clipboard_paste_protection),
+    );
+    obj.insert(
+        "predictive_echo".into(),
+        JsonValue::Bool(clean.predictive_echo),
     );
     obj
 }
@@ -1516,6 +1530,13 @@ pub fn parse_terminal_settings_update_json_map(
             val,
             "terminal.clipboard_paste_protection",
             true,
+        )?);
+    }
+    if let Some(val) = obj.get("predictive_echo") {
+        update.predictive_echo = Some(parse_bool_or_default(
+            val,
+            "terminal.predictive_echo",
+            false,
         )?);
     }
 

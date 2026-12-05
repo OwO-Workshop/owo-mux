@@ -5126,6 +5126,9 @@ fn terminal_settings_update_to_json_map(
             JsonValue::Bool(protect),
         );
     }
+    if let Some(predict) = update.predictive_echo {
+        obj.insert("predictive_echo".into(), JsonValue::Bool(predict));
+    }
     obj
 }
 
@@ -8910,7 +8913,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "terminal",
                         SchemaType::Scalar("object"),
-                        "Optional nested Ghostty-compatible terminal settings patch (keys: font_family, font_size_px [9..=28], line_height_percent [100..=200], font_ligatures, font_features, ansi_palette_preset, ansi_palette_overrides, background_color, foreground_color, selection_background, selection_foreground, bold_is_bright, minimum_contrast_tenths [10..=210], cursor_style, cursor_blink, cursor_opacity_percent [10..=100], cursor_color, cursor_text_color, padding_x_px [0..=48], padding_y_px [0..=48], scrollback_limit_bytes [0..=104857600], mouse_scroll_multiplier [1..=10], copy_on_select, macos_option_as_alt, mouse_hide_while_typing, clipboard_write_policy, clipboard_paste_protection)",
+                        "Optional nested Ghostty-compatible terminal settings patch (keys: font_family, font_size_px [9..=28], line_height_percent [100..=200], font_ligatures, font_features, ansi_palette_preset, ansi_palette_overrides, background_color, foreground_color, selection_background, selection_foreground, bold_is_bright, minimum_contrast_tenths [10..=210], cursor_style, cursor_blink, cursor_opacity_percent [10..=100], cursor_color, cursor_text_color, padding_x_px [0..=48], padding_y_px [0..=48], scrollback_limit_bytes [0..=104857600], mouse_scroll_multiplier [1..=10], copy_on_select, macos_option_as_alt, mouse_hide_while_typing, clipboard_write_policy, clipboard_paste_protection, predictive_echo)",
                     ),
                     (
                         "reset_terminal_defaults",
