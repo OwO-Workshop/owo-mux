@@ -8145,7 +8145,9 @@ impl CockpitShell {
                 }
             }
         }
-        let fallback_pct = next_context.as_ref().map(|ctx| ctx.context_used_percent);
+        let fallback_pct = next_context
+            .as_ref()
+            .and_then(AgentContextSnapshot::context_percent);
         let now_ms = self.elapsed_ms();
         let telemetry_changed = match self.runtime.set_session_fallback_context_percent(
             session_id,
