@@ -38,6 +38,10 @@ const MAX_QUEUED_WORKER_COMMANDS: usize = 256;
 const MAX_QUEUED_REMOTE_CHUNKS_PER_SESSION: usize = 128;
 /// Maximum coalesced output bytes accumulated per pane before flushing one chunk to its bounded channel (`PROG-051`).
 const MAX_COALESCED_WORKER_OUTPUT_BYTES: usize = 64 * 1024;
+/// Output bytes a pane may park in its worker-side backlog while its channel is full before falling back to a `capture-pane` resync (32 MiB).
+const MAX_BACKLOGGED_REMOTE_BYTES_PER_SESSION: usize = 32 * 1024 * 1024;
+/// Worker wait between retries of a non-empty pane backlog, about one 60 Hz frame.
+const OUTPUT_BACKLOG_RETRY_INTERVAL: Duration = Duration::from_millis(16);
 /// Maximum ready `worker_rx` inputs drained per worker cycle before servicing timers, redraws, and wakeup (`PROG-051`).
 const MAX_WORKER_INPUTS_PER_DRAIN_CYCLE: usize = 64;
 /// Bounded queue of newly discovered pre-existing remote `tmux` panes awaiting adoption.
@@ -927,6 +931,35 @@ struct BoundPane {
     needs_resync: bool,
     passthrough: TmuxPassthroughUnwrapper,
     output_tx: SyncSender<Vec<u8>>,
+    /// Chunks waiting, in order, for room in `output_tx`.
+    backlog: VecDeque<Vec<u8>>,
+    backlog_bytes: usize,
+}
+
+impl BoundPane {
+    /// Moves backlogged chunks into `output_tx` in order until it is full; returns whether any were sent.
+    fn flush_backlog(&mut self) -> bool {
+        let mut sent = false;
+        while let Some(bytes) = self.backlog.pop_front() {
+            let len = bytes.len();
+            match self.output_tx.try_send(bytes) {
+                Ok(()) => {
+                    self.backlog_bytes = self.backlog_bytes.saturating_sub(len);
+                    sent = true;
+                }
+                Err(TrySendError::Full(bytes)) => {
+                    self.backlog.push_front(bytes);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.backlog.clear();
+                    self.backlog_bytes = 0;
+                    break;
+                }
+            }
+        }
+        sent
+    }
 }
 
 /// Active `tmux -C` transport connection and its FIFO queue of pending client commands.
@@ -2033,6 +2066,9 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 continue;
             }
 
+            if self.flush_output_backlogs() {
+                self.signal_wakeup();
+            }
             let timeout = self.time_until_next_timer();
             match self.recv_timeout_worker_input(timeout) {
                 Ok(first_input) => {
@@ -2369,6 +2405,10 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return true,
             }
+            // Output parked before the drop keeps draining while the reconnect backs off.
+            if self.flush_output_backlogs() {
+                self.signal_wakeup();
+            }
         }
         false
     }
@@ -2400,6 +2440,8 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 needs_resync: false,
                 passthrough: TmuxPassthroughUnwrapper::new(),
                 output_tx,
+                backlog: VecDeque::new(),
+                backlog_bytes: 0,
             },
         );
         if let Ok(mut sessions) = self.known_sessions.lock() {
@@ -2964,6 +3006,11 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             }) => {
                 if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
                     bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_sub(1);
+                    // A clearing replay carries the full history, so parked output it supersedes is dropped unparsed.
+                    if clear_first && !block.is_error {
+                        bound.backlog.clear();
+                        bound.backlog_bytes = 0;
+                    }
                 }
                 if block.is_error {
                     self.emit_lifecycle(SessionOutputEvent::Error {
@@ -3395,9 +3442,16 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             .saturating_sub(elapsed)
     }
 
-    /// Returns the shortest remaining wait across the liveness poll interval and any staged pane redraw timers.
+    /// Returns the shortest remaining wait across the liveness poll interval, any staged pane redraw timers, and the backlog retry.
     fn time_until_next_timer(&self) -> Duration {
         let mut timeout = self.time_until_next_liveness_poll();
+        if self
+            .sessions_by_id
+            .values()
+            .any(|bound| !bound.backlog.is_empty())
+        {
+            timeout = timeout.min(OUTPUT_BACKLOG_RETRY_INTERVAL);
+        }
         if !self
             .sessions_by_id
             .values()
@@ -3418,20 +3472,40 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         timeout
     }
 
-    /// Attempts a non-blocking send of one output chunk to `session_id`, marking `needs_resync` on overflow.
+    /// Sends one output chunk to `session_id` behind any backlog, parking it while the channel is full.
     fn try_send_output_chunk(&mut self, session_id: SessionId, bytes: Vec<u8>) -> bool {
         let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
             return false;
         };
-        match bound.output_tx.try_send(bytes) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => {
-                // Schedule a clean `capture-pane` resync rather than silently leaving corrupted VT state.
+        // Output after a drop would land on top of the gap; the pending resync replays it instead.
+        if bound.needs_resync {
+            return false;
+        }
+        match bound
+            .backlog_bytes
+            .checked_add(bytes.len())
+            .filter(|&total| total <= MAX_BACKLOGGED_REMOTE_BYTES_PER_SESSION)
+        {
+            Some(total) => {
+                bound.backlog.push_back(bytes);
+                bound.backlog_bytes = total;
+                bound.flush_backlog()
+            }
+            None => {
+                // shortcut: a flood that outruns the UI by more than the backlog cap still falls back to a `capture-pane` resync; bound `worker_tx` so the ssh reader blocks if that shows up in practice.
+                bound.backlog.clear();
+                bound.backlog_bytes = 0;
                 bound.needs_resync = true;
                 false
             }
-            Err(TrySendError::Disconnected(_)) => false,
         }
+    }
+
+    /// Retries every pane backlog; returns whether any chunk reached the UI.
+    fn flush_output_backlogs(&mut self) -> bool {
+        self.sessions_by_id
+            .values_mut()
+            .fold(false, |sent, bound| bound.flush_backlog() | sent)
     }
 
     fn emit_output(&mut self, session_id: SessionId, bytes: Vec<u8>) {
@@ -4633,6 +4707,127 @@ mod tests {
             let reassembled: Vec<u8> = chunks.into_iter().flatten().collect();
             assert_eq!(reassembled, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ten_mib_active_flood_and_background_trickle_both_arrive_complete_without_resync()
+    -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            mut backend,
+            server_out_tx,
+            client_in_rx,
+            session_ids,
+            ..
+        } = setup_unit_backend_with_panes(2)?;
+        let (active, background) = (session_ids[0], session_ids[1]);
+
+        // 10 MiB is more than the 128-chunk channel holds, so the worker must queue instead of dropping.
+        let line_len = 4096usize;
+        let mut expected_active = Vec::with_capacity(10 * 1024 * 1024);
+        let mut expected_background = Vec::new();
+        for idx in 0..(10 * 1024 * 1024 / line_len) {
+            let mut line = format!("A{idx:07}").into_bytes();
+            line.resize(line_len, b'a' + (idx % 26) as u8);
+            let mut wire = b"%output %0 ".to_vec();
+            wire.extend_from_slice(&line);
+            wire.push(b'\n');
+            expected_active.extend_from_slice(&line);
+            if idx % 20 == 0 {
+                let note = format!("B{idx:07}");
+                wire.extend_from_slice(format!("%output %1 {note}\n").as_bytes());
+                expected_background.extend_from_slice(note.as_bytes());
+            }
+            send_unit_wire(&server_out_tx, &wire)?;
+        }
+        assert!(expected_background.len() >= 1024);
+        send_unit_wire(&server_out_tx, b"%window-renamed @0 flood-done\n")?;
+
+        let list_cmd = client_in_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        assert!(list_cmd.starts_with("list-panes "));
+        send_unit_wire(
+            &server_out_tx,
+            concat!(
+                "%begin 3 20 1\n",
+                "$0\twork\t@0\tflood-done\t%0\t/workspace\t0\t\t\t100\tzsh\n",
+                "$0\twork\t@1\tzsh\t%1\t/workspace\t0\t\t\t101\tzsh\n",
+                "%end 3 20 1\n",
+            )
+            .as_bytes(),
+        )?;
+
+        let mut got_active = Vec::new();
+        let mut got_background = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline
+            && (got_active.len() < expected_active.len()
+                || got_background.len() < expected_background.len())
+        {
+            for event in backend.poll_events_prioritized(Some(active)) {
+                if let owo_mux_core::SessionOutputEvent::Output { session_id, bytes } = event {
+                    if session_id == active {
+                        got_active.extend_from_slice(&bytes);
+                    } else if session_id == background {
+                        got_background.extend_from_slice(&bytes);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(
+            client_in_rx
+                .try_iter()
+                .all(|cmd| !cmd.starts_with("capture-pane")),
+            "a flood must not schedule a capture-pane resync"
+        );
+        assert_eq!(got_background, expected_background);
+        assert!(
+            got_active == expected_active,
+            "active flood must arrive complete and in order (got {} of {} bytes)",
+            got_active.len(),
+            expected_active.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn flood_past_backlog_cap_falls_back_to_one_capture_pane_resync() -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            backend: _backend,
+            server_out_tx,
+            client_in_rx,
+            ..
+        } = setup_unit_backend_with_panes(1)?;
+
+        let line = vec![b'x'; 64 * 1024];
+        let flood_bytes = super::MAX_BACKLOGGED_REMOTE_BYTES_PER_SESSION
+            + 129 * MAX_COALESCED_WORKER_OUTPUT_BYTES;
+        for _ in 0..flood_bytes.div_ceil(line.len()) {
+            let mut wire = b"%output %0 ".to_vec();
+            wire.extend_from_slice(&line);
+            wire.push(b'\n');
+            send_unit_wire(&server_out_tx, &wire)?;
+        }
+        send_unit_wire(&server_out_tx, b"%window-renamed @0 flood-done\n")?;
+
+        let list_cmd = client_in_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        assert!(list_cmd.starts_with("list-panes "));
+        send_unit_wire(
+            &server_out_tx,
+            b"%begin 3 20 1\n$0\twork\t@0\tflood-done\t%0\t/workspace\t0\t\t\t100\tzsh\n%end 3 20 1\n",
+        )?;
+        let resync_cmd = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        assert!(
+            resync_cmd.starts_with("capture-pane "),
+            "overflowing the backlog cap must schedule a resync, got {resync_cmd:?}"
+        );
         Ok(())
     }
 
