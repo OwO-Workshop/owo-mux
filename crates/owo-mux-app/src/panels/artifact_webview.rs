@@ -822,7 +822,7 @@ pub(crate) fn render_artifact_tab_content(
                                                 MouseButton::Left,
                                                 cx.listener(move |shell, _, window, cx| {
                                                     cx.stop_propagation();
-                                                    shell.open_settings_in_center_stage(
+                                                    shell.open_mux_settings(
                                                         Some(window),
                                                         cx,
                                                     );
