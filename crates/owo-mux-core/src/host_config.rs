@@ -1808,7 +1808,7 @@ fn fnv1a_64_pair(first: &str, second: &str) -> u64 {
 }
 
 /// Validates that `host_id` is non-empty, not `.` or `..`, does not start with `'-'`, and contains only ASCII `[A-Za-z0-9._-]`.
-fn validate_host_id(host_id: &str) -> Result<(), HostConfigError> {
+pub(crate) fn validate_host_id(host_id: &str) -> Result<(), HostConfigError> {
     if host_id.trim().is_empty()
         || host_id == "."
         || host_id == ".."

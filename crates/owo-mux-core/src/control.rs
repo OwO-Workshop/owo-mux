@@ -18,6 +18,7 @@ use crate::assets::{
     CustomBuddyState, CustomPaletteAsset, validate_asset_id, validate_custom_ambient_id,
     validate_custom_palette_id,
 };
+use crate::bridges::{AddonLifecycleAction, OwOAddonId, SpeakTabMode};
 use crate::buddies::{
     BuddyError, BuddyStateController, BuddyViewState, CustomSpriteGrid, MAX_CUSTOM_NOTE_CHARS,
     parse_species_name,
@@ -37,8 +38,8 @@ use crate::ghostty_config::{
     load_ghostty_config_file, parse_ghostty_config,
 };
 use crate::host_config::{
-    OwoMuxConfig, parse_toml_string, read_default_config_with_fallback, strip_toml_comment,
-    warn_legacy_config_once,
+    OwoMuxConfig, RemoteHostConfig, parse_toml_string, read_default_config_with_fallback,
+    strip_toml_comment, validate_host_id, warn_legacy_config_once,
 };
 use crate::icon_packs::{BuddyIconId, IconPackId};
 use crate::input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
@@ -406,6 +407,9 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "read_terminal"
         | "capture_screenshot"
         | "launch_configured_app"
+        | "add_remote_host"
+        | "remove_remote_host"
+        | "manage_addon"
         | "quit" => Some(CapabilityTier::Orchestrate),
         _ => None,
     }
@@ -1730,6 +1734,29 @@ pub enum ControlCommand {
         terminal: Box<TerminalSettingsUpdate>,
         /// When `true`, resets all terminal settings to defaults before applying any sibling `terminal` or `terminal_font_size_px` fields.
         reset_terminal_defaults: bool,
+        /// Optional `OwO Speak` Dictation Context Tile mode (`Hidden` disables the tile, `Auto` re-enables it).
+        speak_tab_mode: Option<SpeakTabMode>,
+        /// Optional flag hiding (`true`) or showing (`false`) the `OwO Control` Context Tile.
+        control_tile_hidden: Option<bool>,
+        /// Optional unlocked local Buddy pack ID applied workspace-wide (resolved by ID, never by path).
+        local_buddy_pack: Option<String>,
+    },
+    /// Persists a validated remote SSH Host into `mux.toml` and hot-registers it.
+    AddRemoteHost {
+        /// Validated remote Host config (ID, label, SSH alias, `tmux` session, default working directory).
+        config: RemoteHostConfig,
+    },
+    /// Removes a configured remote SSH Host from `mux.toml` and detaches its Sessions (wire requires `confirm: true`).
+    RemoveRemoteHost {
+        /// Remote Host ID to remove.
+        host_id: HostId,
+    },
+    /// Installs or uninstalls a first-party sibling add-on in the background (uninstall requires `confirm: true`).
+    ManageAddon {
+        /// Allowlisted add-on ID.
+        addon: OwOAddonId,
+        /// Install or uninstall.
+        action: AddonLifecycleAction,
     },
     /// Lists all 11 built-in 16-color terminal palette presets alongside the active preset slug.
     ListTerminalThemes,
@@ -2154,6 +2181,9 @@ impl ControlCommand {
             | Self::ReadTerminal { .. }
             | Self::CaptureScreenshot { .. }
             | Self::LaunchConfiguredApp { .. }
+            | Self::AddRemoteHost { .. }
+            | Self::RemoveRemoteHost { .. }
+            | Self::ManageAddon { .. }
             | Self::Quit => CapabilityTier::Orchestrate,
         }
     }
@@ -2164,6 +2194,9 @@ impl ControlCommand {
             Self::GetState => "get_state",
             Self::GetSettings => "get_settings",
             Self::UpdateSettings { .. } => "update_settings",
+            Self::AddRemoteHost { .. } => "add_remote_host",
+            Self::RemoveRemoteHost { .. } => "remove_remote_host",
+            Self::ManageAddon { .. } => "manage_addon",
             Self::ListTerminalThemes => "list_terminal_themes",
             Self::ImportGhosttyConfig { .. } => "import_ghostty_config",
             Self::SendToast { .. } => "send_toast",
@@ -2289,6 +2322,9 @@ impl ControlCommand {
                         "status_bar_show_system_summary",
                         "terminal",
                         "reset_terminal_defaults",
+                        "speak_tab_mode",
+                        "control_tile_hidden",
+                        "local_buddy_pack",
                     ],
                 )?;
                 let (theme_preset, custom_palette_id) =
@@ -2430,6 +2466,23 @@ impl ControlCommand {
                         });
                     }
                 };
+                let speak_tab_mode = optional_non_empty_string(name, args, "speak_tab_mode")?
+                    .map(|raw| {
+                        SpeakTabMode::parse(&raw).map_err(|err| ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        })
+                    })
+                    .transpose()?;
+                let control_tile_hidden = optional_bool(name, args, "control_tile_hidden")?;
+                let local_buddy_pack = optional_non_empty_string(name, args, "local_buddy_pack")?
+                    .map(|raw| {
+                        validate_asset_id(&raw).map_err(|err| ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        })
+                    })
+                    .transpose()?;
                 if terminal_font_size_px.is_some() && nested_terminal_has_font_size {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
@@ -2458,6 +2511,9 @@ impl ControlCommand {
                     && status_bar.is_empty()
                     && terminal.is_empty()
                     && !reset_terminal_defaults
+                    && speak_tab_mode.is_none()
+                    && control_tile_hidden.is_none()
+                    && local_buddy_pack.is_none()
                 {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
@@ -2486,7 +2542,65 @@ impl ControlCommand {
                     status_bar,
                     terminal: Box::new(terminal),
                     reset_terminal_defaults,
+                    speak_tab_mode,
+                    control_tile_hidden,
+                    local_buddy_pack,
                 })
+            }
+            "add_remote_host" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &[
+                        "host_id",
+                        "ssh_alias",
+                        "label",
+                        "tmux_session",
+                        "default_working_directory",
+                    ],
+                )?;
+                let config = build_rpc_remote_host_config(
+                    &require_non_empty_string(name, args, "host_id")?,
+                    &require_non_empty_string(name, args, "ssh_alias")?,
+                    optional_non_empty_string(name, args, "label")?.as_deref(),
+                    optional_non_empty_string(name, args, "tmux_session")?.as_deref(),
+                    optional_non_empty_string(name, args, "default_working_directory")?.as_deref(),
+                )
+                .map_err(|message| ControlError::InvalidParams {
+                    tool: name.into(),
+                    message,
+                })?;
+                Ok(Self::AddRemoteHost { config })
+            }
+            "remove_remote_host" => {
+                reject_unknown_keys(name, args, &["host_id", "confirm"])?;
+                let raw_id = require_non_empty_string(name, args, "host_id")?;
+                require_confirm(name, args, "removing a remote Host detaches its Sessions")?;
+                validate_host_id(&raw_id).map_err(|err| ControlError::InvalidParams {
+                    tool: name.into(),
+                    message: err.to_string(),
+                })?;
+                Ok(Self::RemoveRemoteHost {
+                    host_id: HostId::new(raw_id),
+                })
+            }
+            "manage_addon" => {
+                reject_unknown_keys(name, args, &["addon", "action", "confirm"])?;
+                let invalid = |message: String| ControlError::InvalidParams {
+                    tool: name.into(),
+                    message,
+                };
+                let addon = OwOAddonId::parse(&require_non_empty_string(name, args, "addon")?)
+                    .map_err(|err| invalid(err.to_string()))?;
+                let action =
+                    parse_addon_lifecycle_action(&require_non_empty_string(name, args, "action")?)
+                        .map_err(invalid)?;
+                if action == AddonLifecycleAction::Uninstall {
+                    require_confirm(name, args, "uninstalling an add-on removes it")?;
+                } else if args.contains_key("confirm") {
+                    optional_bool(name, args, "confirm")?;
+                }
+                Ok(Self::ManageAddon { addon, action })
             }
             "list_terminal_themes" => {
                 reject_unknown_keys(name, args, &[])?;
@@ -3718,7 +3832,25 @@ impl ControlCommand {
                 status_bar,
                 terminal,
                 reset_terminal_defaults,
+                speak_tab_mode,
+                control_tile_hidden,
+                local_buddy_pack,
             } => {
+                if let Some(mode) = speak_tab_mode {
+                    map.insert(
+                        "speak_tab_mode".into(),
+                        JsonValue::String(mode.slug().into()),
+                    );
+                }
+                if let Some(hidden) = control_tile_hidden {
+                    map.insert("control_tile_hidden".into(), JsonValue::Bool(*hidden));
+                }
+                if let Some(pack_id) = local_buddy_pack {
+                    map.insert(
+                        "local_buddy_pack".into(),
+                        JsonValue::String(pack_id.clone()),
+                    );
+                }
                 if let Some(custom_id) = custom_palette_id {
                     map.insert("theme_preset".into(), JsonValue::String(custom_id.clone()));
                 } else if let Some(preset) = theme_preset {
@@ -3878,6 +4010,41 @@ impl ControlCommand {
                         "terminal".into(),
                         JsonValue::Object(terminal_settings_update_to_json_map(terminal)),
                     );
+                }
+            }
+            Self::AddRemoteHost { config } => {
+                map.insert(
+                    "host_id".into(),
+                    JsonValue::String(config.id.as_str().into()),
+                );
+                map.insert(
+                    "ssh_alias".into(),
+                    JsonValue::String(config.ssh_alias.clone()),
+                );
+                map.insert("label".into(), JsonValue::String(config.label.clone()));
+                map.insert(
+                    "tmux_session".into(),
+                    JsonValue::String(config.tmux_session.clone()),
+                );
+                if let Some(dir) = &config.default_working_directory {
+                    map.insert(
+                        "default_working_directory".into(),
+                        JsonValue::String(dir.clone()),
+                    );
+                }
+            }
+            Self::RemoveRemoteHost { host_id } => {
+                map.insert("host_id".into(), JsonValue::String(host_id.as_str().into()));
+                map.insert("confirm".into(), JsonValue::Bool(true));
+            }
+            Self::ManageAddon { addon, action } => {
+                map.insert("addon".into(), JsonValue::String(addon.slug().into()));
+                map.insert(
+                    "action".into(),
+                    JsonValue::String(addon_lifecycle_action_slug(*action).into()),
+                );
+                if *action == AddonLifecycleAction::Uninstall {
+                    map.insert("confirm".into(), JsonValue::Bool(true));
                 }
             }
             Self::ImportGhosttyConfig {
@@ -4445,6 +4612,87 @@ fn optional_non_empty_string(
             message: format!("field `{key}` must be a string"),
         }),
     }
+}
+
+/// Requires `confirm: true` for a destructive tool, mirroring the CLI `--yes` flag.
+fn require_confirm(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    why: &str,
+) -> Result<(), ControlError> {
+    if optional_bool(tool, args, "confirm")? == Some(true) {
+        return Ok(());
+    }
+    Err(ControlError::InvalidParams {
+        tool: tool.into(),
+        message: format!("{why}; pass `confirm: true` (CLI: `--yes`) to proceed"),
+    })
+}
+
+/// Parses an add-on lifecycle action (`install` or `uninstall`).
+fn parse_addon_lifecycle_action(raw: &str) -> Result<AddonLifecycleAction, String> {
+    match raw {
+        "install" => Ok(AddonLifecycleAction::Install),
+        "uninstall" => Ok(AddonLifecycleAction::Uninstall),
+        _ => Err(format!(
+            "unknown add-on action `{raw}` (expected install or uninstall)"
+        )),
+    }
+}
+
+/// Returns the wire slug for an add-on lifecycle action.
+const fn addon_lifecycle_action_slug(action: AddonLifecycleAction) -> &'static str {
+    match action {
+        AddonLifecycleAction::Install => "install",
+        AddonLifecycleAction::Uninstall => "uninstall",
+    }
+}
+
+/// Returns `true` when `raw` is a plain token of ASCII letters, digits and `extra` bytes, not starting with `-`.
+fn is_plain_token(raw: &str, extra: &[u8]) -> bool {
+    !raw.is_empty()
+        && !raw.starts_with('-')
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(&byte))
+}
+
+/// Builds a remote Host config from control RPC input, stricter than `mux.toml` so no shell metacharacter ever reaches `ssh` or remote `tmux`.
+fn build_rpc_remote_host_config(
+    host_id: &str,
+    ssh_alias: &str,
+    label: Option<&str>,
+    tmux_session: Option<&str>,
+    default_working_directory: Option<&str>,
+) -> Result<RemoteHostConfig, String> {
+    if !is_plain_token(ssh_alias, b"._-@:") {
+        return Err(format!(
+            "`ssh_alias` `{ssh_alias}` must be an ssh config alias or [user@]host using only letters, digits, '.', '_', '-', '@', ':' and not start with '-'"
+        ));
+    }
+    if let Some(session) = tmux_session
+        && !is_plain_token(session, b"_-")
+    {
+        return Err(format!(
+            "`tmux_session` `{session}` must use only letters, digits, '_', '-' and not start with '-'"
+        ));
+    }
+    if let Some(dir) = default_working_directory
+        && !(dir.starts_with('/') || dir == "~" || dir.starts_with("~/"))
+    {
+        return Err(format!(
+            "`default_working_directory` `{dir}` must be absolute or start with `~/`"
+        ));
+    }
+    let mut config =
+        RemoteHostConfig::new(HostId::new(host_id), label.unwrap_or(host_id), ssh_alias)
+            .map_err(|err| err.to_string())?;
+    if let Some(session) = tmux_session {
+        config.tmux_session = session.to_string();
+    }
+    config.default_working_directory = default_working_directory.map(str::to_string);
+    config.validate().map_err(|err| err.to_string())?;
+    Ok(config)
 }
 
 /// Extracts an optional boolean field `key` (`None`/`null` -> `Ok(None)`), failing with `InvalidParams` on other types.
@@ -5362,6 +5610,14 @@ pub struct SettingsStateSnapshot {
     pub status_bar: StatusBarSettings,
     /// Count of live Sessions carrying a per-Session Buddy sprite override.
     pub session_override_count: usize,
+    /// `OwO Speak` Dictation Context Tile mode.
+    pub speak_tab_mode: SpeakTabMode,
+    /// Whether the `OwO Control` Context Tile is hidden.
+    pub control_tile_hidden: bool,
+    /// Active workspace-wide local Buddy pack ID, or `None`.
+    pub active_local_pack_id: Option<String>,
+    /// First-party add-ons detected as installed.
+    pub installed_addons: Vec<OwOAddonId>,
 }
 
 impl Default for SettingsStateSnapshot {
@@ -5389,6 +5645,10 @@ impl Default for SettingsStateSnapshot {
             notifications: defaults.notifications,
             status_bar: defaults.status_bar,
             session_override_count: 0,
+            speak_tab_mode: defaults.speak_tab_mode,
+            control_tile_hidden: defaults.control_tile_hidden,
+            active_local_pack_id: None,
+            installed_addons: Vec::new(),
         }
     }
 }
@@ -5537,6 +5797,31 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
     out.insert(
         "session_override_count".into(),
         usize_to_json(settings.session_override_count),
+    );
+    out.insert(
+        "speak_tab_mode".into(),
+        JsonValue::String(settings.speak_tab_mode.slug().into()),
+    );
+    out.insert(
+        "control_tile_hidden".into(),
+        JsonValue::Bool(settings.control_tile_hidden),
+    );
+    out.insert(
+        "active_local_pack_id".into(),
+        settings
+            .active_local_pack_id
+            .clone()
+            .map_or(JsonValue::Null, JsonValue::String),
+    );
+    out.insert(
+        "installed_addons".into(),
+        JsonValue::Array(
+            settings
+                .installed_addons
+                .iter()
+                .map(|addon| JsonValue::String(addon.slug().into()))
+                .collect(),
+        ),
     );
     JsonValue::Object(out)
 }
@@ -7188,6 +7473,9 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
         "get_state"
             | "get_settings"
             | "update_settings"
+            | "add_remote_host"
+            | "remove_remote_host"
+            | "manage_addon"
             | "list_terminal_themes"
             | "import_ghostty_config"
             | "send_toast"
@@ -8345,7 +8633,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "get_settings",
-            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, terminal, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, keep_alive_enabled, debug_mode, notifications, status_bar, and session_override_count).",
+            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, terminal, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, keep_alive_enabled, debug_mode, notifications, status_bar, session_override_count, speak_tab_mode, control_tile_hidden, active_local_pack_id, and installed_addons).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
@@ -8527,6 +8815,21 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "reset_terminal_defaults",
                         SchemaType::Scalar("boolean"),
                         "When true, resets all terminal settings to defaults before applying any sibling terminal or terminal_font_size_px fields",
+                    ),
+                    (
+                        "speak_tab_mode",
+                        SchemaType::StringEnum(&["auto", "always", "hidden"]),
+                        "OwO Speak Dictation Context Tile mode (hidden disables the tile, auto re-enables it)",
+                    ),
+                    (
+                        "control_tile_hidden",
+                        SchemaType::Scalar("boolean"),
+                        "Hide (true) or show (false) the OwO Control Context Tile",
+                    ),
+                    (
+                        "local_buddy_pack",
+                        SchemaType::Scalar("string"),
+                        "Unlocked local Buddy pack id applied workspace-wide",
                     ),
                 ],
                 &[],
@@ -9536,6 +9839,71 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             ),
         ));
         tools.push(tool_descriptor(
+            "add_remote_host",
+            "[orchestrate] Persist a remote SSH Host into mux.toml and connect it live.",
+            json_object_schema(
+                &[
+                    (
+                        "host_id",
+                        SchemaType::Scalar("string"),
+                        "New Host id (letters, digits, '-', '_', '.')",
+                    ),
+                    (
+                        "ssh_alias",
+                        SchemaType::Scalar("string"),
+                        "ssh config alias or [user@]host",
+                    ),
+                    (
+                        "label",
+                        SchemaType::Scalar("string"),
+                        "Optional display label (defaults to host_id)",
+                    ),
+                    (
+                        "tmux_session",
+                        SchemaType::Scalar("string"),
+                        "Optional remote tmux anchor session name",
+                    ),
+                    (
+                        "default_working_directory",
+                        SchemaType::Scalar("string"),
+                        "Optional absolute or ~/ remote directory for new Sessions",
+                    ),
+                ],
+                &["host_id", "ssh_alias"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "remove_remote_host",
+            "[orchestrate] Remove a remote SSH Host from mux.toml and detach its Sessions without killing remote panes. Requires confirm: true.",
+            json_object_schema(
+                &[
+                    ("host_id", SchemaType::Scalar("string"), "Remote Host id to remove"),
+                    ("confirm", SchemaType::Scalar("boolean"), "Must be true"),
+                ],
+                &["host_id", "confirm"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "manage_addon",
+            "[orchestrate] Install or uninstall a first-party OwO add-on in the background via owo/brew argv. Uninstall requires confirm: true.",
+            json_object_schema(
+                &[
+                    (
+                        "addon",
+                        SchemaType::StringEnum(&["speak", "control", "hardware", "harness"]),
+                        "Add-on id",
+                    ),
+                    (
+                        "action",
+                        SchemaType::StringEnum(&["install", "uninstall"]),
+                        "Lifecycle action",
+                    ),
+                    ("confirm", SchemaType::Scalar("boolean"), "Required true for uninstall"),
+                ],
+                &["addon", "action"],
+            ),
+        ));
+        tools.push(tool_descriptor(
             "quit",
             "[orchestrate] Cleanly quit the running OwO Mux desktop application and unlink control.sock.",
             json_object_schema(&[], &[]),
@@ -9872,6 +10240,8 @@ pub struct SimControlServer {
     window_activations: u64,
     /// Flag set to `true` when `ControlCommand::Quit` is executed in tests.
     quit_requested: bool,
+    /// Simulated installed first-party add-ons driven by `manage_addon`.
+    installed_addons: Vec<OwOAddonId>,
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -9962,6 +10332,7 @@ impl SimControlServer {
             sim_toast_clock_ms: 1_000,
             window_activations: 0,
             quit_requested: false,
+            installed_addons: Vec::new(),
         })
     }
 
@@ -10090,6 +10461,10 @@ impl SimControlServer {
             notifications: self.app_settings.notifications,
             status_bar: self.app_settings.status_bar,
             session_override_count,
+            speak_tab_mode: self.app_settings.speak_tab_mode,
+            control_tile_hidden: self.app_settings.control_tile_hidden,
+            active_local_pack_id: self.buddies.active_local_pack_id().map(str::to_string),
+            installed_addons: self.installed_addons.clone(),
         }
     }
 
@@ -10434,7 +10809,27 @@ impl ControlServer for SimControlServer {
                 status_bar,
                 terminal,
                 reset_terminal_defaults,
+                speak_tab_mode,
+                control_tile_hidden,
+                local_buddy_pack,
             } => {
+                let resolved_local_pack = match local_buddy_pack {
+                    Some(ref pack_id) => {
+                        let unlocked = self.app_settings.easter_egg_packs_unlocked;
+                        let asset = self
+                            .assets
+                            .pack(pack_id)
+                            .filter(|pack| !pack.hidden || unlocked)
+                            .ok_or_else(|| {
+                                ControlError::Asset(AssetError::NotFound {
+                                    category: crate::assets::AssetCategory::Buddy,
+                                    id: pack_id.clone(),
+                                })
+                            })?;
+                        Some(asset.to_pack(sim_decode_png_placeholder)?)
+                    }
+                    None => None,
+                };
                 if let Some(ref custom_id) = custom_palette_id
                     && self.assets.palette(custom_id).is_none()
                 {
@@ -10586,9 +10981,43 @@ impl ControlServer for SimControlServer {
                 if !status_bar.is_empty() {
                     status_bar.apply_to(&mut self.app_settings.status_bar);
                 }
+                if let Some(mode) = speak_tab_mode {
+                    self.app_settings.speak_tab_mode = mode;
+                    self.app_settings.speak_transcripts_tab = mode == SpeakTabMode::Always;
+                }
+                if let Some(hidden) = control_tile_hidden {
+                    self.app_settings.control_tile_hidden = hidden;
+                }
+                if let Some(pack) = resolved_local_pack {
+                    self.buddies.set_active_local_pack(Some(pack));
+                }
                 Ok(serialize_settings_state_payload(
                     &self.settings_state_snapshot(),
                 ))
+            }
+            ControlCommand::AddRemoteHost { config } => {
+                self.runtime.register_host(config.to_host())?;
+                Ok(sim_ok_payload("host_id", config.id.as_str()))
+            }
+            ControlCommand::RemoveRemoteHost { host_id } => {
+                let is_remote = self.runtime.controller().hosts().iter().any(|host| {
+                    host.id == host_id && matches!(host.kind, HostKind::RemoteSsh { .. })
+                });
+                if !is_remote {
+                    return Err(ControlError::InvalidParams {
+                        tool: "remove_remote_host".into(),
+                        message: format!("remote Host `{host_id}` is not registered"),
+                    });
+                }
+                self.runtime.unregister_remote_host(&host_id)?;
+                Ok(sim_ok_payload("host_id", host_id.as_str()))
+            }
+            ControlCommand::ManageAddon { addon, action } => {
+                self.installed_addons.retain(|existing| *existing != addon);
+                if action == AddonLifecycleAction::Install {
+                    self.installed_addons.push(addon);
+                }
+                Ok(sim_ok_payload("addon", addon.slug()))
             }
             ControlCommand::ListTerminalThemes => Ok(serialize_terminal_themes_payload(
                 self.app_settings.terminal.ansi_palette_preset,
@@ -11807,6 +12236,14 @@ impl ControlServer for SimControlServer {
 }
 
 /// Pure-Rust simulated PNG decoder extracting validated `IHDR` dimensions for `SimControlServer` (`PROG-039`, `PROG-045`).
+#[cfg(any(test, feature = "sim"))]
+fn sim_ok_payload(key: &str, value: &str) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("ok".into(), JsonValue::Bool(true));
+    out.insert(key.into(), JsonValue::String(value.into()));
+    JsonValue::Object(out)
+}
+
 #[cfg(any(test, feature = "sim"))]
 fn sim_decode_png_placeholder(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.len() < 24 {

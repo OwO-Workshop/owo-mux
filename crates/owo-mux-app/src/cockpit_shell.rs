@@ -4249,7 +4249,24 @@ impl CockpitShell {
                 status_bar,
                 terminal,
                 reset_terminal_defaults,
+                speak_tab_mode,
+                control_tile_hidden,
+                local_buddy_pack,
             } => {
+                if let Some(ref pack_id) = local_buddy_pack
+                    && !self
+                        .local_buddy_packs
+                        .iter()
+                        .any(|pack| pack.id() == pack_id)
+                {
+                    return (
+                        Err(ControlError::Asset(owo_mux_core::AssetError::NotFound {
+                            category: owo_mux_core::AssetCategory::Buddy,
+                            id: pack_id.clone(),
+                        })),
+                        false,
+                    );
+                }
                 if let Some(ref custom_id) = custom_palette_id
                     && self.assets.palette(custom_id).is_none()
                 {
@@ -4376,6 +4393,19 @@ impl CockpitShell {
                 if !status_bar.is_empty() {
                     self.apply_status_bar_settings_update(status_bar, cx);
                 }
+                match speak_tab_mode {
+                    Some(SpeakTabMode::Auto) => self.enable_context_tile(OwOAddonId::Speak, cx),
+                    Some(mode) => self.set_speak_tab_mode(mode, None, cx),
+                    None => {}
+                }
+                match control_tile_hidden {
+                    Some(true) => self.disable_context_tile(OwOAddonId::Control, None, cx),
+                    Some(false) => self.enable_context_tile(OwOAddonId::Control, cx),
+                    None => {}
+                }
+                if let Some(pack_id) = local_buddy_pack {
+                    self.set_active_local_pack(&pack_id, cx);
+                }
                 cx.notify();
                 (
                     Ok(serialize_settings_state_payload(
@@ -4383,6 +4413,33 @@ impl CockpitShell {
                     )),
                     true,
                 )
+            }
+            ControlCommand::AddRemoteHost { config } => {
+                let host_id = config.id.as_str().to_string();
+                match self.add_remote_host(config, cx) {
+                    Ok(()) => (Ok(control_ok_payload("host_id", &host_id)), true),
+                    Err(message) => (Err(ControlError::ExecutionFailed(message)), false),
+                }
+            }
+            ControlCommand::RemoveRemoteHost { host_id } => {
+                match self.remove_remote_host(&host_id, cx) {
+                    Ok(()) => (Ok(control_ok_payload("host_id", host_id.as_str())), true),
+                    Err(message) => (Err(ControlError::ExecutionFailed(message)), false),
+                }
+            }
+            ControlCommand::ManageAddon { addon, action } => {
+                if let Some(busy) = self.addons_state.busy_action(addon) {
+                    return (
+                        Err(ControlError::ExecutionFailed(format!(
+                            "{} is busy ({})",
+                            addon.display_name(),
+                            busy.busy_label()
+                        ))),
+                        false,
+                    );
+                }
+                self.run_addon_lifecycle_action(addon, action, cx);
+                (Ok(control_ok_payload("addon", addon.slug())), true)
             }
             ControlCommand::ListTerminalThemes => (
                 Ok(serialize_terminal_themes_payload(
@@ -7517,6 +7574,17 @@ impl CockpitShell {
             notifications: snapshot.notifications,
             status_bar: snapshot.status_bar,
             session_override_count: snapshot.session_override_count,
+            speak_tab_mode: self.app_settings.speak_tab_mode,
+            control_tile_hidden: self.app_settings.control_tile_hidden,
+            active_local_pack_id: self
+                .buddies
+                .controller
+                .active_local_pack_id()
+                .map(str::to_string),
+            installed_addons: OwOAddonId::ALL
+                .into_iter()
+                .filter(|addon| self.addons_state.is_installed(*addon))
+                .collect(),
         }
     }
 
@@ -21125,6 +21193,14 @@ fn decode_visible_local_buddy_packs(
         }
     }
     decoded
+}
+
+/// Builds the `{"ok": true, <key>: <value>}` acknowledgement for fire-and-confirm control commands.
+fn control_ok_payload(key: &str, value: &str) -> JsonValue {
+    let mut out = std::collections::BTreeMap::new();
+    out.insert("ok".into(), JsonValue::Bool(true));
+    out.insert(key.into(), JsonValue::String(value.into()));
+    JsonValue::Object(out)
 }
 
 /// Resolves a Buddy character ID against standalone custom Buddies and unlocked local Buddy packs (`RULE-027`).

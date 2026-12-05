@@ -361,6 +361,9 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "read_terminal",
         "capture_screenshot",
         "launch_configured_app",
+        "add_remote_host",
+        "remove_remote_host",
+        "manage_addon",
         "quit",
     ] {
         assert!(
@@ -383,7 +386,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 63);
+    assert_eq!(opt_in_names.len(), 66);
     for orchestrate_tool in [
         "create_session",
         "dispatch_ticket",
@@ -396,6 +399,9 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "close_session",
         "read_terminal",
         "capture_screenshot",
+        "add_remote_host",
+        "remove_remote_host",
+        "manage_addon",
         "quit",
     ] {
         assert!(opt_in_names.contains(&orchestrate_tool));
@@ -5311,6 +5317,9 @@ fn ctl_call_blocks_orchestrate_mutations_from_inside_pty_and_unverified_peers_fa
             status_bar: StatusBarSettingsUpdate::default(),
             terminal: Box::default(),
             reset_terminal_defaults: false,
+            speak_tab_mode: None,
+            control_tile_hidden: None,
+            local_buddy_pack: None,
         },
     ];
 
@@ -5380,6 +5389,9 @@ fn ctl_call_blocks_orchestrate_mutations_from_inside_pty_and_unverified_peers_fa
             status_bar: StatusBarSettingsUpdate::default(),
             terminal: Box::default(),
             reset_terminal_defaults: false,
+            speak_tab_mode: None,
+            control_tile_hidden: None,
+            local_buddy_pack: None,
         },
     ];
     for (idx, cmd) in safe_commands.iter().enumerate() {
@@ -7128,5 +7140,316 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
         pure_released.get("closed").and_then(JsonValue::as_bool),
         Some(true)
     );
+    Ok(())
+}
+
+fn json_args(pairs: &[(&str, JsonValue)]) -> JsonValue {
+    JsonValue::Object(
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), value.clone()))
+            .collect(),
+    )
+}
+
+fn tool_error_text(response: &JsonValue) -> Option<String> {
+    if let Some(message) = response
+        .get("error")
+        .and_then(|err| err.get("message"))
+        .and_then(JsonValue::as_str)
+    {
+        return Some(message.to_string());
+    }
+    let result = response.get("result")?;
+    if result.get("isError").and_then(JsonValue::as_bool) != Some(true) {
+        return None;
+    }
+    result
+        .get("content")
+        .and_then(JsonValue::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("text"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
+}
+
+#[test]
+fn gpui_only_settings_fields_round_trip_validate_and_report_in_sim() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let initial =
+        extract_tool_payload(&call_tool(&mut server, 1, "get_settings", json_args(&[]))?)?;
+    assert_eq!(
+        initial.get("speak_tab_mode").and_then(JsonValue::as_str),
+        Some("auto")
+    );
+    assert_eq!(
+        initial
+            .get("control_tile_hidden")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(initial.get("active_local_pack_id"), Some(&JsonValue::Null));
+    assert_eq!(
+        initial
+            .get("installed_addons")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.len()),
+        Some(0)
+    );
+
+    let args = json_args(&[
+        ("speak_tab_mode", JsonValue::String("hidden".into())),
+        ("control_tile_hidden", JsonValue::Bool(true)),
+    ]);
+    let cmd = ControlCommand::from_tool_call("update_settings", &args)?;
+    assert_eq!(cmd.tier(), CapabilityTier::Customize);
+    assert_eq!(
+        cmd,
+        ControlCommand::from_tool_call("update_settings", &cmd.to_wire_params())?
+    );
+    let updated = extract_tool_payload(&call_tool(&mut server, 2, "update_settings", args)?)?;
+    assert_eq!(
+        updated.get("speak_tab_mode").and_then(JsonValue::as_str),
+        Some("hidden")
+    );
+    assert_eq!(
+        updated
+            .get("control_tile_hidden")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let state = extract_tool_payload(&call_tool(&mut server, 3, "get_state", json_args(&[]))?)?;
+    let settings = state.get("settings").ok_or("missing get_state.settings")?;
+    assert_eq!(
+        settings.get("speak_tab_mode").and_then(JsonValue::as_str),
+        Some("hidden")
+    );
+    assert_eq!(
+        settings
+            .get("control_tile_hidden")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    for bad in [
+        json_args(&[("speak_tab_mode", JsonValue::String("sometimes".into()))]),
+        json_args(&[("control_tile_hidden", JsonValue::String("yes".into()))]),
+        json_args(&[("local_buddy_pack", JsonValue::String("../../etc".into()))]),
+        json_args(&[("local_buddy_pack", JsonValue::String("/abs/pack".into()))]),
+    ] {
+        assert!(
+            ControlCommand::from_tool_call("update_settings", &bad).is_err(),
+            "expected rejection for {}",
+            bad.to_json_string()
+        );
+    }
+
+    let unknown_pack = call_tool(
+        &mut server,
+        4,
+        "update_settings",
+        json_args(&[("local_buddy_pack", JsonValue::String("not-a-pack".into()))]),
+    )?;
+    assert!(tool_error_text(&unknown_pack).is_some());
+    Ok(())
+}
+
+#[test]
+fn remote_host_and_addon_tools_validate_confirm_and_execute_in_sim() -> TestResult {
+    let mut default_server = McpServer::new(
+        McpPolicy::default(),
+        SimControlServer::new_with_local_session()?,
+    );
+    let denied = call_tool(
+        &mut default_server,
+        1,
+        "add_remote_host",
+        json_args(&[
+            ("host_id", JsonValue::String("devbox".into())),
+            ("ssh_alias", JsonValue::String("devbox".into())),
+        ]),
+    )?;
+    assert!(
+        tool_error_text(&denied).is_some(),
+        "default policy must deny add_remote_host"
+    );
+
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
+
+    let add_args = json_args(&[
+        ("host_id", JsonValue::String("devbox".into())),
+        ("ssh_alias", JsonValue::String("me@devbox.lan".into())),
+        ("label", JsonValue::String("Dev Box".into())),
+        ("tmux_session", JsonValue::String("owo".into())),
+        (
+            "default_working_directory",
+            JsonValue::String("~/src".into()),
+        ),
+    ]);
+    let add_cmd = ControlCommand::from_tool_call("add_remote_host", &add_args)?;
+    assert_eq!(add_cmd.tier(), CapabilityTier::Orchestrate);
+    assert_eq!(
+        add_cmd,
+        ControlCommand::from_tool_call("add_remote_host", &add_cmd.to_wire_params())?
+    );
+    assert_eq!(
+        tool_tier_by_name("add_remote_host"),
+        Some(CapabilityTier::Orchestrate)
+    );
+    assert_eq!(
+        tool_tier_by_name("remove_remote_host"),
+        Some(CapabilityTier::Orchestrate)
+    );
+    assert_eq!(
+        tool_tier_by_name("manage_addon"),
+        Some(CapabilityTier::Orchestrate)
+    );
+
+    for (field, bad) in [
+        ("host_id", "../devbox"),
+        ("host_id", "-devbox"),
+        ("ssh_alias", "-oProxyCommand=touch"),
+        ("ssh_alias", "devbox;rm"),
+        ("ssh_alias", "dev box"),
+        ("ssh_alias", "$(whoami)"),
+        ("tmux_session", "owo;reboot"),
+        ("default_working_directory", "src\n"),
+        ("default_working_directory", "relative/dir"),
+    ] {
+        let mut pairs = vec![
+            ("host_id", JsonValue::String("devbox".into())),
+            ("ssh_alias", JsonValue::String("devbox".into())),
+        ];
+        pairs.retain(|(key, _)| *key != field);
+        pairs.push((field, JsonValue::String(bad.into())));
+        assert!(
+            ControlCommand::from_tool_call("add_remote_host", &json_args(&pairs)).is_err(),
+            "expected rejection for {field}={bad:?}"
+        );
+    }
+
+    extract_tool_payload(&call_tool(
+        &mut server,
+        2,
+        "add_remote_host",
+        add_args.clone(),
+    )?)?;
+    let has_host = |state: &JsonValue, id: &str| {
+        state
+            .get("hosts")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|hosts| {
+                hosts
+                    .iter()
+                    .any(|host| host.get("id").and_then(JsonValue::as_str) == Some(id))
+            })
+    };
+    let state = extract_tool_payload(&call_tool(&mut server, 3, "get_state", json_args(&[]))?)?;
+    assert!(has_host(&state, "devbox"));
+    let duplicate = call_tool(&mut server, 4, "add_remote_host", add_args)?;
+    assert!(tool_error_text(&duplicate).is_some());
+
+    let no_confirm = json_args(&[("host_id", JsonValue::String("devbox".into()))]);
+    assert!(ControlCommand::from_tool_call("remove_remote_host", &no_confirm).is_err());
+    let false_confirm = json_args(&[
+        ("host_id", JsonValue::String("devbox".into())),
+        ("confirm", JsonValue::Bool(false)),
+    ]);
+    assert!(ControlCommand::from_tool_call("remove_remote_host", &false_confirm).is_err());
+    let remove_args = json_args(&[
+        ("host_id", JsonValue::String("devbox".into())),
+        ("confirm", JsonValue::Bool(true)),
+    ]);
+    let remove_cmd = ControlCommand::from_tool_call("remove_remote_host", &remove_args)?;
+    assert_eq!(
+        remove_cmd,
+        ControlCommand::from_tool_call("remove_remote_host", &remove_cmd.to_wire_params())?
+    );
+    extract_tool_payload(&call_tool(
+        &mut server,
+        5,
+        "remove_remote_host",
+        remove_args.clone(),
+    )?)?;
+    let state = extract_tool_payload(&call_tool(&mut server, 6, "get_state", json_args(&[]))?)?;
+    assert!(!has_host(&state, "devbox"));
+    let missing = call_tool(&mut server, 7, "remove_remote_host", remove_args)?;
+    assert!(tool_error_text(&missing).is_some());
+    let local = call_tool(
+        &mut server,
+        8,
+        "remove_remote_host",
+        json_args(&[
+            ("host_id", JsonValue::String("local".into())),
+            ("confirm", JsonValue::Bool(true)),
+        ]),
+    )?;
+    assert!(tool_error_text(&local).is_some());
+
+    let install = json_args(&[
+        ("addon", JsonValue::String("speak".into())),
+        ("action", JsonValue::String("install".into())),
+    ]);
+    let install_cmd = ControlCommand::from_tool_call("manage_addon", &install)?;
+    assert_eq!(
+        install_cmd,
+        ControlCommand::from_tool_call("manage_addon", &install_cmd.to_wire_params())?
+    );
+    extract_tool_payload(&call_tool(&mut server, 9, "manage_addon", install)?)?;
+    let installed = |payload: &JsonValue| -> Vec<String> {
+        payload
+            .get("installed_addons")
+            .and_then(JsonValue::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let settings =
+        extract_tool_payload(&call_tool(&mut server, 10, "get_settings", json_args(&[]))?)?;
+    assert_eq!(installed(&settings), vec!["speak".to_string()]);
+
+    for bad in [
+        json_args(&[
+            ("addon", JsonValue::String("speak".into())),
+            ("action", JsonValue::String("uninstall".into())),
+        ]),
+        json_args(&[
+            ("addon", JsonValue::String("speak; rm -rf ~".into())),
+            ("action", JsonValue::String("install".into())),
+        ]),
+        json_args(&[
+            ("addon", JsonValue::String("speak".into())),
+            ("action", JsonValue::String("upgrade".into())),
+        ]),
+    ] {
+        assert!(
+            ControlCommand::from_tool_call("manage_addon", &bad).is_err(),
+            "expected rejection for {}",
+            bad.to_json_string()
+        );
+    }
+    let uninstall = json_args(&[
+        ("addon", JsonValue::String("speak".into())),
+        ("action", JsonValue::String("uninstall".into())),
+        ("confirm", JsonValue::Bool(true)),
+    ]);
+    let uninstall_cmd = ControlCommand::from_tool_call("manage_addon", &uninstall)?;
+    assert_eq!(
+        uninstall_cmd,
+        ControlCommand::from_tool_call("manage_addon", &uninstall_cmd.to_wire_params())?
+    );
+    extract_tool_payload(&call_tool(&mut server, 11, "manage_addon", uninstall)?)?;
+    let settings =
+        extract_tool_payload(&call_tool(&mut server, 12, "get_settings", json_args(&[]))?)?;
+    assert!(installed(&settings).is_empty());
     Ok(())
 }
