@@ -144,7 +144,7 @@ Set `OWO_MUX_SIGN_IDENTITY` together with either `APPLE_NOTARY_KEYCHAIN_PROFILE`
 
 ## Benchmarks & Runtime Telemetry
 
-- **Run all 7 Cargo microbenchmarks** (`vt_pipeline`, `snapshot_bench`, `multi_session_scaling`, `buddy_sprites_bench`, `terminal_canvas_bench`, `palette_bench`, `ambient_bench`); each takes at least 100 samples after a warmup at user-interactive QoS and prints p50/p95/p99 plus MAD:
+- **Run all 8 Cargo microbenchmarks** (`vt_pipeline`, `snapshot_bench`, `multi_session_scaling`, `buddy_sprites_bench`, `terminal_canvas_bench`, `palette_bench`, `ambient_bench`, `frame_e2e`); each takes at least 100 samples after a warmup at user-interactive QoS and prints p50/p95/p99 plus MAD:
 
 ```bash
 cargo bench

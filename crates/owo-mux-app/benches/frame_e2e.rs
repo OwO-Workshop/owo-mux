@@ -201,8 +201,18 @@ impl Pane {
     }
 }
 
-/// Prints one result row: sample count, p50/p95/p99/max in µs, then `extra`.
-fn print_row(scenario: &str, grid: &str, samples_us: &[f64], extra: &str) {
+/// Metric id `frame_e2e/<grid>/<scenario>` used for filtering and `scripts/bench.sh` records.
+fn metric_id(grid: &str, scenario: &str) -> String {
+    format!("frame_e2e/{grid}/{scenario}")
+}
+
+/// Prints one result row (sample count, p50/p95/p99/max in µs, then `extra`) and records it.
+fn report(
+    scenario: &str,
+    grid: &str,
+    samples_us: &[f64],
+    extra: &str,
+) -> Result<(), Box<dyn Error>> {
     println!(
         "{scenario:<24} {grid:>7} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1}  {extra}",
         samples_us.len(),
@@ -211,6 +221,7 @@ fn print_row(scenario: &str, grid: &str, samples_us: &[f64], extra: &str) {
         percentile_f64(samples_us, 99),
         percentile_f64(samples_us, 100),
     );
+    common::record(&metric_id(grid, scenario), "us", samples_us)
 }
 
 /// Replays `capture` in `CAPTURE_FRAME_BYTES` frames: parse → snapshot → shape + paint prep, timed per frame.
@@ -252,8 +263,7 @@ fn bench_capture_frames(
         percentile_f64(&paint_us[timed..], 99),
         pane.surface.primitives / total_us.len().max(1),
     );
-    print_row(name, &format!("{cols}x{rows}"), &total_us[timed..], &extra);
-    Ok(())
+    report(name, &format!("{cols}x{rows}"), &total_us[timed..], &extra)
 }
 
 /// Fills a pane to `SCROLLBACK_ROWS` (or the app's scrollback cap) with replayed agent captures followed by colored agent-style log lines.
@@ -326,8 +336,7 @@ fn bench_wheel(
         samples.push(start.elapsed().as_secs_f64() * US_PER_SEC);
     }
     let held = pane.scrollback_rows()?;
-    print_row(label, grid, &samples, &format!("scrollback_rows={held}"));
-    Ok(())
+    report(label, grid, &samples, &format!("scrollback_rows={held}"))
 }
 
 /// Times drag-selection events: a sweep inside the viewport, then edge autoscroll up through the scrollback.
@@ -366,7 +375,7 @@ fn bench_drag(pane: &mut Pane, grid: &str, rows: u16) -> Result<(), Box<dyn Erro
         }
         sweep.push(start.elapsed().as_secs_f64() * US_PER_SEC);
     }
-    print_row("drag_select", grid, &sweep, "");
+    report("drag_select", grid, &sweep, "")?;
 
     let above_top = Point::new(px(width / 3.0), px(-line_height / 2.0));
     let mut autoscroll = Vec::with_capacity(INPUT_EVENTS);
@@ -385,8 +394,7 @@ fn bench_drag(pane: &mut Pane, grid: &str, rows: u16) -> Result<(), Box<dyn Erro
         }
         autoscroll.push(start.elapsed().as_secs_f64() * US_PER_SEC);
     }
-    print_row("drag_autoscroll", grid, &autoscroll, "");
-    Ok(())
+    report("drag_autoscroll", grid, &autoscroll, "")
 }
 
 /// Runs the capture-frame scenarios, then the wheel and drag scenarios, for every grid.
@@ -395,6 +403,7 @@ fn run(text_system: &Arc<WindowTextSystem>, cell_width: Pixels) -> Result<(), Bo
         .iter()
         .map(|&name| Ok((name, load_capture(name)?)))
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    common::init()?;
 
     println!(
         "=== frame_e2e (CoreText shaping, cell_width={:.2}px, frame={CAPTURE_FRAME_BYTES}B, warmup={WARMUP_FRAMES}) ===",
@@ -406,11 +415,25 @@ fn run(text_system: &Arc<WindowTextSystem>, cell_width: Pixels) -> Result<(), Bo
     );
     for &grid in &GRIDS {
         for (name, capture) in &captures {
-            bench_capture_frames(name, capture, grid, text_system, cell_width)?;
+            if common::selected(&metric_id(&format!("{}x{}", grid.0, grid.1), name)) {
+                bench_capture_frames(name, capture, grid, text_system, cell_width)?;
+            }
         }
     }
     for &grid in &GRIDS {
         let label = format!("{}x{}", grid.0, grid.1);
+        let input_scenarios = [
+            "wheel_lines",
+            "wheel_pixels",
+            "drag_select",
+            "drag_autoscroll",
+        ];
+        if !input_scenarios
+            .iter()
+            .any(|scenario| common::selected(&metric_id(&label, scenario)))
+        {
+            continue;
+        }
         let mut pane = filled_pane(grid, text_system, cell_width, &captures)?;
         let line_height = pane.config.sanitized_line_height_px();
         bench_wheel(

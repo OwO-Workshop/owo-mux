@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
 use std::time::Instant;
 
 use common::{
-    AGENT_CAPTURES, CAPTURE_FRAME_BYTES, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, MIN_SAMPLES,
-    US_PER_SEC, WARMUP_ITERS, load_capture, percentile_f64,
+    AGENT_CAPTURES, CAPTURE_FRAME_BYTES, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX,
+    MIN_SAMPLES, US_PER_SEC, WARMUP_ITERS, load_capture, percentile_f64,
 };
 use owo_mux_app::GhosttyTerminalBackend;
 use owo_mux_core::{TerminalBackend, TerminalSize};

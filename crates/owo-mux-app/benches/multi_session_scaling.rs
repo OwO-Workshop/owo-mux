@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     BYTES_PER_KIB, BYTES_PER_MIB, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX,
-    DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MS_PER_SEC, percentile_f64,
+    DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MS_PER_SEC, WARMUP_ITERS, percentile_f64,
 };
 use owo_mux_app::{GhosttyTerminalBackend, LocalPtySessionBackend, RemoteTmuxSessionBackend};
 use owo_mux_core::{
@@ -29,8 +29,8 @@ use owo_mux_core::{
 const SESSION_COUNT: u64 = 10;
 /// The active Session the backends drain first.
 const ACTIVE: SessionId = SessionId::new(1);
-/// Measured window per (backend, cadence).
-const RUN_DURATION: Duration = Duration::from_millis(2_000);
+/// Measured window per (backend, cadence); long enough for `common::MIN_SAMPLES` ticks at 60 Hz.
+const RUN_DURATION: Duration = Duration::from_millis(2_500);
 /// Time allowed for the Sessions to start producing before the first window opens.
 const WARMUP: Duration = Duration::from_millis(500);
 /// UI tick cadences compared: 60 Hz and ProMotion 120 Hz.
@@ -168,18 +168,34 @@ fn measure(
         );
     }
     let secs = started.elapsed().as_secs_f64().max(f64::EPSILON);
+    let tick_ms = tick_ms.get(WARMUP_ITERS..).unwrap_or_default();
     println!(
         "{label:<10} {cadence:<6} {:>6} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>10.0} {:>9.1} {:>7.1}",
         tick_ms.len(),
-        percentile_f64(&tick_ms, 50),
-        percentile_f64(&tick_ms, 95),
-        percentile_f64(&tick_ms, 99),
-        percentile_f64(&tick_ms, 100),
+        percentile_f64(tick_ms, 50),
+        percentile_f64(tick_ms, 95),
+        percentile_f64(tick_ms, 99),
+        percentile_f64(tick_ms, 100),
         max_poll_bytes as f64 / BYTES_PER_KIB,
         total_bytes as f64 / BYTES_PER_MIB / secs,
         100.0 * active_bytes as f64 / total_bytes.max(1) as f64,
     );
-    Ok(())
+    common::record(&tick_id(label, cadence), "ms", tick_ms)
+}
+
+/// Metric id for one backend and cadence's UI tick cost, e.g. `multi_session_scaling/local_pty/120hz/tick`.
+fn tick_id(label: &str, cadence: &str) -> String {
+    format!(
+        "multi_session_scaling/{label}/{}/tick",
+        cadence.to_lowercase()
+    )
+}
+
+/// Whether any cadence of backend `label` passes `OWO_BENCH_FILTER`.
+fn backend_selected(label: &str) -> bool {
+    CADENCES
+        .iter()
+        .any(|&(cadence, _)| common::selected(&tick_id(label, cadence)))
 }
 
 /// Spawns the Sessions on `backend`, measures every cadence, then closes them.
@@ -191,7 +207,9 @@ fn bench_backend(
     spawn_all(backend, flood)?;
     thread::sleep(WARMUP);
     for &(cadence, tick) in &CADENCES {
-        measure(label, backend, cadence, tick)?;
+        if common::selected(&tick_id(label, cadence)) {
+            measure(label, backend, cadence, tick)?;
+        }
     }
     for session in 1..=SESSION_COUNT {
         backend.close_session(SessionId::new(session))?;
@@ -205,6 +223,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // One `cat` streams the capture 512 times (~5 MiB) per fork, like the 34 MB `cat` burst in #367.
     let quoted = format!("'{}' ", capture.display());
     let flood = format!("while :; do cat {}; done", quoted.repeat(512));
+    common::init()?;
 
     println!(
         "=== multi_session_scaling ({SESSION_COUNT} Sessions looping claude_reply.vt, window={}ms) ===",
@@ -224,7 +243,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         "act%"
     );
 
-    bench_backend("local_pty", &mut LocalPtySessionBackend::new(), &flood)?;
+    if backend_selected("local_pty") {
+        bench_backend("local_pty", &mut LocalPtySessionBackend::new(), &flood)?;
+    }
+    if !backend_selected("local_tmux") {
+        return Ok(());
+    }
 
     let socket = format!("owo-mux-bench-{}", std::process::id());
     let _guard = TmuxServerGuard(socket.clone());
