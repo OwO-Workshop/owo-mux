@@ -7965,6 +7965,8 @@ pub struct HealthReport {
     pub version: String,
     /// Optional human-readable diagnostic detail for non-`ok` states.
     pub detail: Option<String>,
+    /// Main-thread passes the hang detector saw run past its threshold since launch, when known.
+    pub ui_hang_count: Option<u64>,
 }
 
 impl HealthReport {
@@ -7979,6 +7981,7 @@ impl HealthReport {
             allow_orchestrate: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
             detail: Some(detail),
+            ui_hang_count: None,
         }
     }
 
@@ -8012,6 +8015,12 @@ impl HealthReport {
         obj.insert("version".into(), JsonValue::String(self.version.clone()));
         if let Some(detail) = &self.detail {
             obj.insert("detail".into(), JsonValue::String(detail.clone()));
+        }
+        if let Some(count) = self.ui_hang_count {
+            obj.insert(
+                "ui_hang_count".into(),
+                JsonValue::Integer(i64::try_from(count).unwrap_or(i64::MAX)),
+            );
         }
         JsonValue::Object(obj)
     }
@@ -8089,6 +8098,14 @@ impl HealthReport {
                 ));
             }
         };
+        let ui_hang_count = match obj.get("ui_hang_count") {
+            None | Some(JsonValue::Null) => None,
+            Some(val) => Some(val.as_u64().ok_or_else(|| {
+                ControlError::ParseError(
+                    "health result `ui_hang_count` must be an unsigned integer".into(),
+                )
+            })?),
+        };
         Ok(Self {
             status,
             pid,
@@ -8097,6 +8114,7 @@ impl HealthReport {
             allow_orchestrate,
             version,
             detail,
+            ui_hang_count,
         })
     }
 }
@@ -8146,6 +8164,8 @@ pub struct UiHeartbeat {
     last_beat_epoch_ms: AtomicU64,
     /// Maximum tolerated milliseconds since the last beat before health reports a UI stall.
     stall_threshold_ms: u64,
+    /// Main-thread hangs counted by the app's hang detector since launch.
+    ui_hang_count: AtomicU64,
 }
 
 impl UiHeartbeat {
@@ -8156,11 +8176,13 @@ impl UiHeartbeat {
                 has_beat: AtomicBool::new(true),
                 last_beat_epoch_ms: AtomicU64::new(ms),
                 stall_threshold_ms,
+                ui_hang_count: AtomicU64::new(0),
             },
             None => Self {
                 has_beat: AtomicBool::new(false),
                 last_beat_epoch_ms: AtomicU64::new(0),
                 stall_threshold_ms,
+                ui_hang_count: AtomicU64::new(0),
             },
         }
     }
@@ -8182,6 +8204,11 @@ impl UiHeartbeat {
     /// Records the current wall-clock epoch millisecond timestamp as the latest UI-loop heartbeat.
     pub fn record_now(&self) {
         self.record_beat(current_epoch_ms());
+    }
+
+    /// Counts one main-thread hang reported by the app's hang detector.
+    pub fn record_ui_hang(&self) {
+        self.ui_hang_count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Reads the latest recorded heartbeat epoch millisecond timestamp, or `None` if never recorded.
@@ -8213,6 +8240,7 @@ impl UiHeartbeat {
             allow_orchestrate: Some(allow_orchestrate),
             version: env!("CARGO_PKG_VERSION").to_string(),
             detail: None,
+            ui_hang_count: Some(self.ui_hang_count.load(Ordering::Relaxed)),
         }
     }
 

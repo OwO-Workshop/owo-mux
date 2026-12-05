@@ -75,9 +75,12 @@ Returns a single read-only JSON snapshot with a closed `status` enum (`ok`, `ui_
   "pid": 48210,
   "socket_path": "~/Library/Application Support/owo-mux/control.sock",
   "status": "ok",
+  "ui_hang_count": 0,
   "version": "0.1.0"
 }
 ```
+
+`ui_hang_count` counts main-thread stretches over 50 ms since launch (each also logs one `owo-mux ui hang:` stderr line with wall, CPU and stack, and an `ui-hang` Points of Interest signpost); older listeners omit it.
 
 On non-`ok` states, `detail` explains the failure (for example socket missing, timeout after 2 s, or `heartbeat_age_ms > 5000`) and the CLI exits with `1`.
 

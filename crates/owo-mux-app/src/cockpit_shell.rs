@@ -113,6 +113,7 @@ use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped
 use crate::file_index::join_workspace_path;
 use crate::gh_tickets::{GhTicketSource, load_tickets_config};
 use crate::ghostty_backend::run_ghostty_debug_benchmark_suite;
+use crate::hang_detector;
 use crate::lid_sleep::{
     EngageOutcome, LID_SLEEP_APPROVAL_DEDUPE_KEY, LID_SLEEP_MARKER_FILE_NAME,
     LID_SLEEP_MIN_BATTERY_PERCENT, LID_SLEEP_WATCHDOG_GRACE, LidSleepAction, LidSleepInputs,
@@ -1531,6 +1532,16 @@ impl CockpitShell {
         focus_handle.focus(window);
         let window_handle = window.window_handle();
         let ui_heartbeat = Arc::new(UiHeartbeat::new_now());
+        let hang_heartbeat = Arc::clone(&ui_heartbeat);
+        if let Err(err_msg) = hang_detector::install_on_current_thread(
+            hang_detector::DEFAULT_HANG_THRESHOLD,
+            move |report| {
+                eprintln!("{report}");
+                hang_heartbeat.record_ui_hang();
+            },
+        ) {
+            eprintln!("owo-mux hang detector unavailable: {err_msg}");
+        }
 
         let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
             let was_active = shell.window_is_active;
