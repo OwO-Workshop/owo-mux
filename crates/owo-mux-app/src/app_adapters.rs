@@ -11,11 +11,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use owo_mux_core::{
-    BellPlayer, CoreError, HostId, PowerAssertion, PowerAssertionHandle, PowerEnvironment,
-    SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness,
-    SessionSpawnConfig, TerminalBackend, TerminalEvent, TerminalMouseEvent, TerminalMouseSurface,
-    TerminalScroll, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot, TerminalVtConfig,
-    ToastKind,
+    BellPlayer, CoreError, EchoLatencySummary, HostId, PowerAssertion, PowerAssertionHandle,
+    PowerEnvironment, SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent,
+    SessionProcessLiveness, SessionSpawnConfig, TerminalBackend, TerminalEvent, TerminalMouseEvent,
+    TerminalMouseSurface, TerminalScroll, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot,
+    TerminalVtConfig, ToastKind,
 };
 #[cfg(any(test, feature = "sim-harness"))]
 use owo_mux_core::{SimBellPlayer, SimPowerAssertion, SimSessionBackend, SimTerminalBackend};
@@ -32,7 +32,7 @@ use crate::remote_tmux::{
 /// `test` / `feature = "sim-harness"`) `SimSessionBackend` (`PROG-045`).
 pub enum AppSessionBackend {
     /// Live local PTY / `tmux` and remote SSH `tmux -CC` multi-host session backend.
-    Live(MultiHostSessionBackend),
+    Live(Box<MultiHostSessionBackend>),
     /// In-memory deterministic session backend compiled strictly for tests and `sim-harness`.
     #[cfg(any(test, feature = "sim-harness"))]
     Sim {
@@ -46,7 +46,7 @@ pub enum AppSessionBackend {
 impl AppSessionBackend {
     /// Wraps a live `MultiHostSessionBackend`.
     pub fn live(backend: MultiHostSessionBackend) -> Self {
-        Self::Live(backend)
+        Self::Live(Box::new(backend))
     }
 
     /// Creates an in-memory simulated session backend with synthetic remote Host statuses.
@@ -167,6 +167,15 @@ impl AppSessionBackend {
     pub fn session_pane_info(&self, session_id: SessionId) -> Option<(DiscoveredRemotePane, bool)> {
         match self {
             Self::Live(backend) => backend.session_pane_info(session_id),
+            #[cfg(any(test, feature = "sim-harness"))]
+            Self::Sim { .. } => None,
+        }
+    }
+
+    /// Returns the rolling echo latency of a remote-Host Session (`None` for local Sessions and in sim mode).
+    pub fn echo_latency(&self, session_id: SessionId) -> Option<EchoLatencySummary> {
+        match self {
+            Self::Live(backend) => backend.echo_latency(session_id),
             #[cfg(any(test, feature = "sim-harness"))]
             Self::Sim { .. } => None,
         }

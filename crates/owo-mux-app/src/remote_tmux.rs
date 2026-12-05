@@ -11,16 +11,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_mux_core::{
-    ActivePtyPidSnapshot, CoreError, HostId, LocalHostConfig, OWO_MUX_SESSION_ID_ENV,
-    RemoteHostConfig, SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent,
-    SessionProcessLiveness, SessionSpawnConfig, TerminalSize, TmuxCommandBlock, TmuxControlEvent,
-    TmuxControlParser, TmuxFlowController, TmuxPaneInfo, TmuxPassthroughUnwrapper,
-    build_remote_tmux_command, build_ssh_control_args, compute_redraw_bounce_size,
-    default_control_socket_path_checked, encode_bracket_paste_query, encode_capture_pane,
-    encode_detach_client, encode_kill_pane, encode_list_panes, encode_new_window,
-    encode_new_window_with_env, encode_refresh_client_pause_after, encode_refresh_client_size,
-    encode_send_keys_hex, encode_set_remain_on_exit, is_idle_shell_command, parse_pane_list,
-    parse_pane_row, prepare_ssh_control_socket_dir, validate_pane_id, validate_window_id,
+    ActivePtyPidSnapshot, CoreError, EchoLatencyEstimator, EchoLatencySummary, HostId,
+    LocalHostConfig, OWO_MUX_SESSION_ID_ENV, RemoteHostConfig, SessionBackend, SessionId,
+    SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
+    TerminalSize, TmuxCommandBlock, TmuxControlEvent, TmuxControlParser, TmuxFlowController,
+    TmuxPaneInfo, TmuxPassthroughUnwrapper, build_remote_tmux_command, build_ssh_control_args,
+    compute_redraw_bounce_size, default_control_socket_path_checked, encode_bracket_paste_query,
+    encode_capture_pane, encode_detach_client, encode_kill_pane, encode_list_panes,
+    encode_new_window, encode_new_window_with_env, encode_refresh_client_pause_after,
+    encode_refresh_client_size, encode_send_keys_hex, encode_set_remain_on_exit,
+    is_echo_probe_input, is_idle_shell_command, parse_pane_list, parse_pane_row,
+    prepare_ssh_control_socket_dir, validate_pane_id, validate_window_id,
 };
 
 use crate::agent_shim::zsh_shim_env;
@@ -1058,6 +1059,8 @@ pub struct RemoteTmuxSessionBackend {
     queued_commands: Arc<AtomicUsize>,
     output_rxs: BTreeMap<SessionId, Receiver<Vec<u8>>>,
     bg_poll_cursor: usize,
+    /// Keystroke-to-first-output estimators, stamped in `write_input` and closed in `poll_events_prioritized`; local tmux panes fill them too but only remote ones are read.
+    echo_latency: HashMap<SessionId, EchoLatencyEstimator>,
     lifecycle_rx: Receiver<SessionOutputEvent>,
     discovered_rx: Receiver<DiscoveredRemotePane>,
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
@@ -1338,6 +1341,7 @@ impl RemoteTmuxSessionBackend {
             queued_commands,
             output_rxs: BTreeMap::new(),
             bg_poll_cursor: 0,
+            echo_latency: HashMap::new(),
             lifecycle_rx,
             discovered_rx,
             known_sessions,
@@ -1443,6 +1447,11 @@ impl RemoteTmuxSessionBackend {
             .lock()
             .ok()
             .and_then(|guard| guard.get(&session_id).cloned())
+    }
+
+    /// Returns the rolling keystroke-to-first-output latency for `session_id`, or `None` before its first sample.
+    pub fn echo_latency(&self, session_id: SessionId) -> Option<EchoLatencySummary> {
+        self.echo_latency.get(&session_id)?.summary()
     }
 
     /// Returns all currently live, unattached `tmux` panes last observed on this Host.
@@ -1733,7 +1742,14 @@ impl SessionBackend for RemoteTmuxSessionBackend {
                 session_id,
                 bytes: bytes.to_vec(),
             },
-        )
+        )?;
+        if is_echo_probe_input(bytes) {
+            self.echo_latency
+                .entry(session_id)
+                .or_default()
+                .record_input(Instant::now());
+        }
+        Ok(())
     }
 
     fn resize_session(
@@ -1780,6 +1796,7 @@ impl SessionBackend for RemoteTmuxSessionBackend {
             WorkerCommand::CloseSession { session_id },
         )?;
         self.output_rxs.remove(&session_id);
+        self.echo_latency.remove(&session_id);
         if let Ok(mut sessions) = self.known_sessions.lock() {
             sessions.remove(&session_id);
         }
@@ -1869,6 +1886,18 @@ impl SessionBackend for RemoteTmuxSessionBackend {
                 remaining = remaining.saturating_sub(drained);
                 remaining_bytes = remaining_bytes.saturating_sub(drained_bytes);
                 hit_any_cap |= capped;
+            }
+        }
+
+        if !self.echo_latency.is_empty() {
+            let now = Instant::now();
+            for event in &events {
+                // shortcut: any output closes the sample, so an agent streaming right after a keystroke reads as a fast echo; upgrade by matching echoed bytes if #410 needs it.
+                if let SessionOutputEvent::Output { session_id, .. } = event
+                    && let Some(echo) = self.echo_latency.get_mut(session_id)
+                {
+                    echo.record_output(now);
+                }
             }
         }
 
@@ -3996,6 +4025,13 @@ impl MultiHostSessionBackend {
         }
     }
 
+    /// Returns the echo latency of `session_id` when it lives on a remote SSH Host; local Sessions return `None`.
+    pub fn echo_latency(&self, session_id: SessionId) -> Option<EchoLatencySummary> {
+        self.remotes
+            .get(self.session_hosts.get(&session_id)?)?
+            .echo_latency(session_id)
+    }
+
     /// Returns `true` when at least one registered remote SSH Host has `adopt_existing_sessions` enabled.
     pub fn has_adopting_remote_hosts(&self) -> bool {
         self.remotes
@@ -4281,7 +4317,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use owo_mux_core::{
-        CoreError, HostId, RemoteHostConfig, SessionBackend, SessionId, TerminalSize, TmuxPaneInfo,
+        CoreError, HostId, RemoteHostConfig, SessionBackend, SessionId, SessionOutputEvent,
+        TerminalSize, TmuxPaneInfo,
     };
 
     use super::{
@@ -4618,6 +4655,49 @@ mod tests {
         let _ = client_in_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        Ok(())
+    }
+
+    #[test]
+    fn write_input_then_first_output_records_one_echo_sample_and_close_forgets_it()
+    -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            mut backend,
+            server_out_tx,
+            client_in_rx,
+            session_ids,
+            ..
+        } = setup_unit_backend_with_panes(1)?;
+        let session_id = session_ids[0];
+        assert_eq!(backend.echo_latency(session_id), None);
+
+        let typed_at = Instant::now();
+        backend.write_input(session_id, b"a")?;
+        let send_keys = client_in_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        assert!(send_keys.starts_with("send-keys "));
+        assert_eq!(backend.echo_latency(session_id), None, "no output yet");
+
+        send_unit_wire(&server_out_tx, b"%output %0 a\n")?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut echoed = false;
+        while !echoed && Instant::now() < deadline {
+            echoed = backend
+                .poll_events_prioritized(Some(session_id))
+                .iter()
+                .any(|event| matches!(event, SessionOutputEvent::Output { .. }));
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(echoed, "echo never arrived");
+        let summary = backend
+            .echo_latency(session_id)
+            .ok_or_else(|| CoreError::backend("unit test", "missing echo sample"))?;
+        assert_eq!(summary.sample_count, 1);
+        assert!(summary.p50 <= typed_at.elapsed());
+
+        backend.close_session(session_id)?;
+        assert_eq!(backend.echo_latency(session_id), None);
         Ok(())
     }
 
