@@ -21,7 +21,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
 
-use common::{AGENT_CAPTURES, US_PER_SEC, load_capture, percentile_f64};
+use common::{AGENT_CAPTURES, CAPTURE_FRAME_BYTES, US_PER_SEC, load_capture, percentile_f64};
 use gpui::{
     Application, Bounds, Font, FontId, GlyphId, Hsla, PaintQuad, Pixels, Point, ShapedLine,
     SharedString, Size, TextRun, UnderlineStyle, WindowBounds, WindowOptions, WindowTextSystem,
@@ -41,15 +41,13 @@ use terminal_canvas::{
 
 /// Grids measured: the default 120×40 pane and a 4K-wide 220×65 pane.
 const GRIDS: [(u16, u16); 2] = [(120, 40), (220, 65)];
-/// Bytes handed to the parser per frame; `pipe-pane` keeps no write boundaries, so frames are fixed slices.
-const FRAME_BYTES: usize = 512;
 /// Minimum timed frames per (capture, grid); captures replay until this many frames ran.
 const MIN_FRAMES: usize = 300;
 /// Unmeasured frames before sampling starts.
 const WARMUP_FRAMES: usize = 20;
 /// Scrollback rows held before the scroll and drag scenarios start.
 const SCROLLBACK_ROWS: u64 = 10_000;
-/// Wheel and drag events timed per scenario; enough for 3-line wheel ticks to cross the whole scrollback.
+/// Wheel and drag events timed per scenario; enough for 3-line wheel ticks to cross a full 120x40 scrollback.
 const INPUT_EVENTS: usize = 6_400;
 /// Lines one notched mouse-wheel event scrolls.
 const WHEEL_LINES_PER_EVENT: f32 = 3.0;
@@ -140,6 +138,7 @@ struct Pane {
 }
 
 impl Pane {
+    /// Creates a `cols`×`rows` pane shaped by `text_system`, laid out like the app with default padding.
     fn new(
         cols: u16,
         rows: u16,
@@ -175,6 +174,7 @@ impl Pane {
         })
     }
 
+    /// Paints `snapshot` with `selection`'s highlight through the paint-prep surface.
     fn paint(&mut self, snapshot: &TerminalSnapshot, selection: &TerminalSelectionState) {
         let colors = self.config.resolved_selection_colors(self.theme);
         paint_terminal_snapshot_to_surface(
@@ -194,12 +194,14 @@ impl Pane {
         );
     }
 
+    /// Rows held above the viewport: from the oldest scrollback row to the viewport top.
     fn scrollback_rows(&mut self) -> Result<u64, Box<dyn Error>> {
         let scrollback = self.terminal.snapshot_shared()?.scrollback;
         Ok(scrollback.viewport_top.saturating_sub(scrollback.first_row))
     }
 }
 
+/// Prints one result row: sample count, p50/p95/p99/max in µs, then `extra`.
 fn print_row(scenario: &str, grid: &str, samples_us: &[f64], extra: &str) {
     println!(
         "{scenario:<24} {grid:>7} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1}  {extra}",
@@ -211,7 +213,7 @@ fn print_row(scenario: &str, grid: &str, samples_us: &[f64], extra: &str) {
     );
 }
 
-/// Replays `capture` in `FRAME_BYTES` frames: parse → snapshot → shape + paint prep, timed per frame.
+/// Replays `capture` in `CAPTURE_FRAME_BYTES` frames: parse → snapshot → shape + paint prep, timed per frame.
 fn bench_capture_frames(
     name: &str,
     capture: &[u8],
@@ -221,13 +223,13 @@ fn bench_capture_frames(
 ) -> Result<(), Box<dyn Error>> {
     let mut pane = Pane::new(cols, rows, Arc::clone(text_system), cell_width)?;
     let no_selection = TerminalSelectionState::new(f32::from(cell_width));
-    let frames_per_replay = capture.len().div_ceil(FRAME_BYTES).max(1);
+    let frames_per_replay = capture.len().div_ceil(CAPTURE_FRAME_BYTES).max(1);
     let replays = (WARMUP_FRAMES + MIN_FRAMES).div_ceil(frames_per_replay);
     let mut total_us = Vec::new();
     let mut parse_us = Vec::new();
     let mut paint_us = Vec::new();
     for frame in capture
-        .chunks(FRAME_BYTES)
+        .chunks(CAPTURE_FRAME_BYTES)
         .cycle()
         .take(replays * frames_per_replay)
     {
@@ -266,6 +268,9 @@ fn filled_pane(
         pane.terminal.feed_bytes(capture)?;
     }
     // Plain-screen lines; the agent TUIs redraw in place, so their captures alone add few scrollback rows.
+    // Mouse tracking left on by the captures is reset, so wheel and drag act on the scrollback as in a shell.
+    pane.terminal
+        .feed_bytes(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l")?;
     let mut row = 0u64;
     let mut held = pane.scrollback_rows()?;
     while held < SCROLLBACK_ROWS {
@@ -337,7 +342,7 @@ fn bench_drag(pane: &mut Pane, grid: &str, rows: u16) -> Result<(), Box<dyn Erro
         TERMINAL_PADDING_PX,
     );
     pane.terminal.scroll_viewport(TerminalScroll::Bottom)?;
-    let snapshot = pane.terminal.snapshot_shared()?;
+    let mut snapshot = pane.terminal.snapshot_shared()?;
     selection.handle_left_mouse_down(
         SESSION,
         TerminalCellPoint {
@@ -348,7 +353,6 @@ fn bench_drag(pane: &mut Pane, grid: &str, rows: u16) -> Result<(), Box<dyn Erro
         false,
         snapshot.scrollback,
     );
-    let mut snapshot = snapshot;
     let width = f32::from(pane.bounds.size.width);
     let height = f32::from(pane.bounds.size.height);
 
@@ -385,6 +389,7 @@ fn bench_drag(pane: &mut Pane, grid: &str, rows: u16) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
+/// Runs the capture-frame scenarios, then the wheel and drag scenarios, for every grid.
 fn run(text_system: &Arc<WindowTextSystem>, cell_width: Pixels) -> Result<(), Box<dyn Error>> {
     let captures = AGENT_CAPTURES
         .iter()
@@ -392,7 +397,7 @@ fn run(text_system: &Arc<WindowTextSystem>, cell_width: Pixels) -> Result<(), Bo
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
 
     println!(
-        "=== frame_e2e (CoreText shaping, cell_width={:.2}px, frame={FRAME_BYTES}B, warmup={WARMUP_FRAMES}) ===",
+        "=== frame_e2e (CoreText shaping, cell_width={:.2}px, frame={CAPTURE_FRAME_BYTES}B, warmup={WARMUP_FRAMES}) ===",
         f32::from(cell_width)
     );
     println!(

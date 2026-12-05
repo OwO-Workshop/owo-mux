@@ -42,6 +42,9 @@ pub const NS_PER_US: f64 = 1_000.0;
 pub const AGENT_CAPTURES: [&str; 4] =
     ["claude_reply", "claude_redraw", "agy_session", "agy_redraw"];
 
+/// Bytes fed per frame when replaying a capture; `pipe-pane` keeps no write boundaries, so frames are fixed slices.
+pub const CAPTURE_FRAME_BYTES: usize = 512;
+
 /// Reads the `benches/fixtures/<name>.vt` capture.
 pub fn load_capture(name: &str) -> std::io::Result<Vec<u8>> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

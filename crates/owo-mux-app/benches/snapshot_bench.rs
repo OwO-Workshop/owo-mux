@@ -11,9 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
 use std::time::Instant;
 
 use common::{
-    AGENT_CAPTURES, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, MIN_SAMPLES, US_PER_SEC,
-    WARMUP_ITERS, load_capture,
-    percentile_f64,
+    AGENT_CAPTURES, CAPTURE_FRAME_BYTES, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, MIN_SAMPLES,
+    US_PER_SEC, WARMUP_ITERS, load_capture, percentile_f64,
 };
 use owo_mux_app::GhosttyTerminalBackend;
 use owo_mux_core::{TerminalBackend, TerminalSize};
@@ -350,9 +349,6 @@ fn bench_grid_case(cols: u16, rows: u16, dirty_pct: usize) -> Result<(), Box<dyn
 
     Ok(())
 }
-
-/// Bytes fed per frame when replaying a real agent capture (`pipe-pane` keeps no write boundaries).
-const CAPTURE_FRAME_BYTES: usize = 512;
 
 /// Benchmarks `snapshot_shared()` after each `CAPTURE_FRAME_BYTES` frame of a real agent capture, replayed
 /// until `WARMUP_FRAMES + SAMPLE_FRAMES` frames ran.

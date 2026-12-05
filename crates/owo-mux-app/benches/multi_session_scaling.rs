@@ -38,8 +38,10 @@ const CADENCES: [(&str, Duration); 2] = [
     ("60Hz", Duration::from_micros(16_667)),
     ("120Hz", Duration::from_micros(8_333)),
 ];
-/// Upper bound on one poll's output: the backends' 512 KiB budget plus the one-chunk background floor.
-const POLL_BYTES_CEILING: usize = 512 * 1024 + 64 * 1024;
+/// Upper bound on one poll's output: the 512 KiB budget (`MAX_OUTPUT_BYTES_PER_POLL` in local_pty.rs,
+/// `MAX_REMOTE_OUTPUT_BYTES_PER_POLL` in remote_tmux.rs) plus one 64 KiB chunk of overshoot for the active drain
+/// and one for the background floor.
+const POLL_BYTES_CEILING: usize = 512 * 1024 + 2 * 64 * 1024;
 /// Host id the Sessions spawn on.
 const HOST: &str = "local";
 
@@ -78,6 +80,7 @@ impl Drop for TmuxServerGuard {
     }
 }
 
+/// Builds Session `session`'s spawn config running the `flood` shell loop.
 fn spawn_config(session: u64, flood: &str) -> Result<SessionSpawnConfig, Box<dyn Error>> {
     Ok(SessionSpawnConfig {
         session_id: SessionId::new(session),
@@ -102,10 +105,8 @@ fn spawn_all(backend: &mut dyn SessionBackend, flood: &str) -> Result<(), Box<dy
         loop {
             match backend.spawn_session(spawn_config(session, flood)?) {
                 Ok(()) => break,
-                Err(err) if Instant::now() < deadline => {
-                    black_box(err);
-                    thread::sleep(Duration::from_millis(50));
-                }
+                // Retried until the deadline; the last error is the one returned.
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
                 Err(err) => return Err(Box::new(err)),
             }
         }
@@ -181,6 +182,7 @@ fn measure(
     Ok(())
 }
 
+/// Spawns the Sessions on `backend`, measures every cadence, then closes them.
 fn bench_backend(
     label: &str,
     backend: &mut dyn SessionBackend,
@@ -197,6 +199,7 @@ fn bench_backend(
     Ok(())
 }
 
+/// Runs the local PTY backend, then a private local `tmux -C` server.
 fn run() -> Result<(), Box<dyn Error>> {
     let capture = Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/fixtures/claude_reply.vt");
     // One `cat` streams the capture 512 times (~5 MiB) per fork, like the 34 MB `cat` burst in #367.
