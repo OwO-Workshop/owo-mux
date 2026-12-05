@@ -49,7 +49,7 @@ pub use agent_detect::{
 };
 pub use agents::{
     AgentProfile, AgentRegistry, BASE_SCRUBBED_PARENT_ENV_VARS, BUILTIN_AGENT_IDS,
-    DEFAULT_AGENT_FALLBACK, PROMPT_PLACEHOLDER, StatusLineHook, is_valid_agent_id,
+    DEFAULT_AGENT_FALLBACK, PROMPT_PLACEHOLDER, StatusLineHook, format_uuid_v4, is_valid_agent_id,
     is_valid_env_var_name, resolve_default_agent,
 };
 pub use ambient::{
@@ -377,7 +377,8 @@ pub use system_metrics::{
     build_remote_usage_cache_script_with_options, classify_load_level, classify_pace_mood,
     classify_status_bar_context_tone, classify_status_bar_pace_tone,
     classify_status_bar_plan_tone, compute_cpu_metrics, extract_agy_conversation_id_from_argv,
-    extract_agy_conversation_id_from_ps_tree, format_agy_model_label, format_bytes,
+    extract_agy_conversation_id_from_ps_tree, extract_claude_session_id_from_ps_tree,
+    format_agy_model_label, format_bytes,
     format_compact_tokens, format_duration_compact, format_reset_countdown, format_status_bar_pace,
     load_agy_session_context_for_conversation_from_home, load_agy_session_context_from_home,
     load_agy_session_context_from_home_with_conversation, load_claude_session_context_from_home,

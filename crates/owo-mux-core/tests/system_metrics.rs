@@ -2302,8 +2302,9 @@ fn parses_claude_transcript_tail_and_loads_from_home_for_200k_and_1m_models() ->
 "#;
     let parsed_1m = parse_claude_transcript_tail(jsonl_1m).ok_or("expected claude 1m context")?;
     assert_eq!(parsed_1m.context_tokens, 200_000);
-    assert_eq!(parsed_1m.context_window, 1_000_000);
-    assert_eq!(parsed_1m.context_used_percent, 20);
+    // The transcript never says which window Claude chose at runtime, so it stays unknown.
+    assert_eq!(parsed_1m.context_window, 0);
+    assert_eq!(parsed_1m.context_percent(), None);
     assert_eq!(parsed_1m.formatted_tokens, "200k");
     assert_eq!(parsed_1m.model_label.as_deref(), Some("Claude Opus 4.6"));
 
@@ -2311,8 +2312,8 @@ fn parses_claude_transcript_tail_and_loads_from_home_for_200k_and_1m_models() ->
     let parsed_200k =
         parse_claude_transcript_tail(jsonl_200k).ok_or("expected claude 200k context")?;
     assert_eq!(parsed_200k.context_tokens, 100_000);
-    assert_eq!(parsed_200k.context_window, 200_000);
-    assert_eq!(parsed_200k.context_used_percent, 50);
+    assert_eq!(parsed_200k.context_window, 0);
+    assert_eq!(parsed_200k.context_percent(), None);
     assert_eq!(parsed_200k.formatted_tokens, "100k");
     assert_eq!(parsed_200k.model_label.as_deref(), Some("Claude Sonnet 4.5"));
 
@@ -2344,9 +2345,8 @@ fn parses_claude_transcript_tail_and_loads_from_home_for_200k_and_1m_models() ->
     fs::create_dir_all(&project_dir)?;
     fs::write(project_dir.join("session-1.jsonl"), jsonl_1m)?;
 
-    let loaded = load_claude_session_context_from_home(&root, &repo_dir.to_string_lossy())
+    let loaded = load_claude_session_context_from_home(&root, &repo_dir.to_string_lossy(), None)
         .ok_or("expected claude context from home")?;
-    assert_eq!(loaded.context_used_percent, 20);
     assert_eq!(loaded.formatted_tokens, "200k");
 
     fs::remove_dir_all(&root)?;
@@ -2414,6 +2414,120 @@ fn gemini_cli_unknown_window_renders_ctx_dashes_with_token_count() -> TestResult
         "unexpected view: {}",
         view.plain_text()
     );
+    Ok(())
+}
+
+#[test]
+fn claude_panes_in_one_cwd_read_their_own_session_transcript() -> TestResult {
+    use owo_mux_core::{
+        DetectedAgentKind, StatusBarInput, StatusBarSettings,
+        extract_claude_session_id_from_ps_tree, load_claude_session_context_from_home,
+        merge_session_telemetry_with_structured, project_status_bar_for_agent,
+    };
+
+    let pane_a = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+    let pane_b = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
+    let ps_tree = format!(
+        "  100     1 -zsh\n  101   100 node /opt/bin/claude --settings {{}} --session-id {pane_a} fix\n  \
+         200     1 -zsh\n  201   200 claude --session-id={pane_b}\n  300     1 -zsh\n  301   300 claude --resume\n  \
+         400     1 -zsh\n  401   400 claude --session-id ../../etc/passwd\n  \
+         402   101 claude -p --session-id {pane_b} nested\n"
+    );
+    assert_eq!(
+        extract_claude_session_id_from_ps_tree(&ps_tree, 100).as_deref(),
+        Some(pane_a)
+    );
+    assert_eq!(
+        extract_claude_session_id_from_ps_tree(&ps_tree, 200).as_deref(),
+        Some(pane_b)
+    );
+    assert_eq!(extract_claude_session_id_from_ps_tree(&ps_tree, 300), None);
+    assert_eq!(extract_claude_session_id_from_ps_tree(&ps_tree, 400), None);
+
+    let turn = |tokens: u64| {
+        format!(
+            r#"{{"type":"assistant","message":{{"model":"claude-opus-4-6","usage":{{"input_tokens":{tokens},"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}}}}"#
+        )
+    };
+    let root =
+        std::env::temp_dir().join(format!("owo-mux-claude-bind-test-{}", std::process::id()));
+    if let Err(err) = fs::remove_dir_all(&root)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err.into());
+    }
+    let repo_dir = root.join("workspace/shared_repo");
+    fs::create_dir_all(&repo_dir)?;
+    let cwd = repo_dir.to_string_lossy().to_string();
+    let slug: String = cwd
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let project_dir = root.join(".claude/projects").join(slug);
+    fs::create_dir_all(&project_dir)?;
+    fs::write(project_dir.join(format!("{pane_a}.jsonl")), turn(10_000))?;
+    // Pane B's transcript is written last, so it is the newest file in the shared project folder.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(project_dir.join(format!("{pane_b}.jsonl")), turn(90_000))?;
+
+    let a = load_claude_session_context_from_home(&root, &cwd, Some(pane_a))
+        .ok_or("expected pane A context")?;
+    let b = load_claude_session_context_from_home(&root, &cwd, Some(pane_b))
+        .ok_or("expected pane B context")?;
+    assert_eq!(a.context_tokens, 10_000);
+    assert_eq!(b.context_tokens, 90_000);
+    // A bound pane whose transcript is not written yet shows nothing rather than another pane's numbers.
+    assert!(
+        load_claude_session_context_from_home(
+            &root,
+            &cwd,
+            Some("cccccccc-3333-4333-8333-cccccccccccc")
+        )
+        .is_none()
+    );
+    // Adopted or external sessions with no bound id keep the newest-transcript fallback.
+    let unbound =
+        load_claude_session_context_from_home(&root, &cwd, None).ok_or("expected fallback")?;
+    assert_eq!(unbound.context_tokens, 90_000);
+    fs::remove_dir_all(&root)?;
+
+    let view = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings: StatusBarSettings::default(),
+            telemetry: merge_session_telemetry_with_structured(Default::default(), Some(&a)),
+            usage: &UsageCacheState::Missing,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::ClaudeCode,
+        None,
+        None,
+    )
+    .ok_or("expected claude view")?;
+    assert!(
+        view.plain_text()
+            .starts_with("Claude Opus 4.6 · ctx -- 10k"),
+        "unknown window must render ctx -- with tokens: {}",
+        view.plain_text()
+    );
+    // With no window the transcript can't be matched to the statusline %, so its tokens are not shown beside it.
+    let with_statusline = merge_session_telemetry_with_structured(
+        owo_mux_core::SessionTelemetry {
+            context_used_percent: Some(42),
+            ..Default::default()
+        },
+        Some(&a),
+    );
+    assert_eq!(with_statusline.context_used_percent, Some(42));
+    assert_eq!(with_statusline.context_tokens, None);
     Ok(())
 }
 
@@ -2858,7 +2972,7 @@ fn executes_remote_agent_scripts_for_codex_claude_gemini_and_agy_without_prose_l
     let claude_ctx = claude_parsed
         .claude_context
         .ok_or("expected parsed remote claude context")?;
-    assert_eq!(claude_ctx.context_used_percent, 20);
+    assert_eq!(claude_ctx.context_percent(), None);
     assert_eq!(claude_ctx.formatted_tokens, "200k");
     assert_eq!(claude_ctx.model_label.as_deref(), Some("Claude Opus 4.6"));
 

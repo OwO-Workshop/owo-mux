@@ -472,3 +472,69 @@ skip_permissions_flag = ""
     assert_eq!(yolo_args, vec!["--yolo".to_string(), "fix bug".to_string()]);
     Ok(())
 }
+
+#[test]
+fn claude_launches_bind_a_per_pane_session_id_unless_the_caller_picks_one() -> Result<(), CoreError>
+{
+    let registry = AgentRegistry::builtin();
+    let id = "0f1e2d3c-4b5a-4978-8695-a4b3c2d1e0f9";
+    let bound = registry.apply_session_id_flag("claude", vec!["fix it".into()], id);
+    assert_eq!(
+        bound,
+        vec!["--session-id".to_string(), id.into(), "fix it".into()]
+    );
+    let bound_path = registry.apply_session_id_flag("/opt/homebrew/bin/claude", Vec::new(), id);
+    assert_eq!(bound_path, vec!["--session-id".to_string(), id.into()]);
+
+    // Claude rejects --session-id next to --resume/--continue, and a caller's own id wins.
+    for own in [
+        vec!["--session-id".to_string(), "abc".into()],
+        vec!["--session-id=abc".to_string()],
+        vec!["--resume".to_string()],
+        vec!["-r".to_string(), "abc".into()],
+        vec!["--resume=abc".to_string()],
+        vec!["--continue".to_string()],
+        vec!["-c".to_string()],
+        vec!["--from-pr".to_string(), "12".into()],
+        vec!["--teleport".to_string()],
+        vec!["mcp".to_string(), "list".into()],
+        vec!["update".to_string()],
+    ] {
+        assert_eq!(
+            registry.apply_session_id_flag("claude", own.clone(), id),
+            own
+        );
+    }
+    for agent in ["agy", "codex", "gemini", "zsh", "mybot"] {
+        assert_eq!(
+            registry.apply_session_id_flag(agent, Vec::new(), id),
+            Vec::<String>::new(),
+            "{agent} must not get --session-id"
+        );
+    }
+
+    let custom = AgentRegistry::parse_toml(
+        "[agents.claude-safe]\ncommand = \"claude\"\n\n[agents.claude]\ncommand = \"my-wrapper\"\n",
+    )?;
+    for agent in ["claude-safe", "claude"] {
+        assert_eq!(
+            custom.apply_session_id_flag(agent, Vec::new(), id),
+            Vec::<String>::new(),
+            "{agent} must not be bound"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn formats_random_bytes_as_a_v4_session_uuid() {
+    use owo_mux_core::format_uuid_v4;
+    assert_eq!(
+        format_uuid_v4([0xff; 16]),
+        "ffffffff-ffff-4fff-bfff-ffffffffffff"
+    );
+    assert_eq!(
+        format_uuid_v4([0; 16]),
+        "00000000-0000-4000-8000-000000000000"
+    );
+}
