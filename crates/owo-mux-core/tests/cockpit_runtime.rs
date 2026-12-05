@@ -1718,14 +1718,10 @@ fn runtime_manual_rename_before_first_poll_preserves_signal2_agent_and_blocks_sp
     runtime
         .session_backend_mut()
         .set_pane_title(session_id, Some("Auth Refactor".into()))?;
-    let rename_poll = runtime.pump_events_detailed_at(1_500)?;
-    assert!(rename_poll.chrome_dirty);
+    runtime.pump_events_detailed_at(1_500)?;
     assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .map(|s| s.title.as_str()),
-        Some("Auth Refactor")
+        session_title(&runtime, session_id).as_deref(),
+        Some("Custom Claude Tab")
     );
     Ok(())
 }
