@@ -1,8 +1,8 @@
 //! Shared timing, percentile, sample-recording, and default terminal geometry helpers for OwO Mux benchmarks.
 //!
 //! Every bench calls `init()` first and `record()` once per metric. `record()` enforces
-//! `MIN_SAMPLES`, prints p50/p95/p99 plus MAD, and appends one JSON line per metric to
-//! `$OWO_BENCH_JSON` for `scripts/bench.sh`. `OWO_BENCH_FILTER` (comma-separated substrings)
+//! `MIN_SAMPLES`, prints p50/p95/p99 plus MAD, and appends one JSON line per metric (with the
+//! macOS thermal state at record time) to `$OWO_BENCH_JSON` for `scripts/bench.sh`. `OWO_BENCH_FILTER` (comma-separated substrings)
 //! limits which metric ids run via `selected()`.
 
 #![allow(dead_code)]
@@ -87,17 +87,15 @@ pub struct Stats {
 }
 
 impl Stats {
-    /// Summarizes `samples`; returns `None` when empty.
-    pub fn from_samples(samples: &[f64]) -> Option<Self> {
-        if samples.is_empty() {
-            return None;
-        }
+    /// Summarizes non-empty `samples`.
+    fn from_samples(samples: &[f64]) -> Self {
+        debug_assert!(!samples.is_empty(), "Stats::from_samples needs samples");
         let mut sorted = samples.to_vec();
         sorted.sort_by(f64::total_cmp);
         let p50 = nearest_rank(&sorted, 50);
         let mut deviations: Vec<f64> = sorted.iter().map(|v| (v - p50).abs()).collect();
         deviations.sort_by(f64::total_cmp);
-        Some(Self {
+        Self {
             n: sorted.len(),
             p50,
             p95: nearest_rank(&sorted, 95),
@@ -105,7 +103,7 @@ impl Stats {
             min: sorted[0],
             max: sorted[sorted.len() - 1],
             mad: nearest_rank(&deviations, 50),
-        })
+        }
     }
 }
 
@@ -114,6 +112,25 @@ pub fn init() -> Result<(), Box<dyn Error>> {
     set_current_thread_qos(ThreadQosClass::UserInteractive)
         .map_err(|err| format!("pin bench thread to user-interactive QoS: {err}"))?;
     Ok(())
+}
+
+/// `ProcessInfo.thermalState` as `nominal`, `fair`, `serious` or `critical`; `serious` and up means throttled.
+#[cfg(target_os = "macos")]
+fn thermal_state() -> &'static str {
+    use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
+    match NSProcessInfo::processInfo().thermalState() {
+        NSProcessInfoThermalState::Nominal => "nominal",
+        NSProcessInfoThermalState::Fair => "fair",
+        NSProcessInfoThermalState::Serious => "serious",
+        NSProcessInfoThermalState::Critical => "critical",
+        _ => "unknown",
+    }
+}
+
+/// Thermal state is only exposed on macOS.
+#[cfg(not(target_os = "macos"))]
+fn thermal_state() -> &'static str {
+    "unknown"
 }
 
 /// Returns whether metric `id` passes `OWO_BENCH_FILTER` (unset or empty lets everything through).
@@ -139,7 +156,7 @@ pub fn record(id: &str, unit: &str, samples: &[f64]) -> Result<(), Box<dyn Error
         )
         .into());
     }
-    let stats = Stats::from_samples(samples).ok_or_else(|| format!("{id}: no samples"))?;
+    let stats = Stats::from_samples(samples);
     println!(
         "  stats {id}: n={} p50={:.3} p95={:.3} p99={:.3} mad={:.3} {unit}",
         stats.n, stats.p50, stats.p95, stats.p99, stats.mad
@@ -161,6 +178,10 @@ pub fn record(id: &str, unit: &str, samples: &[f64]) -> Result<(), Box<dyn Error
         .collect();
     line.insert("id".into(), JsonValue::String(id.to_owned()));
     line.insert("unit".into(), JsonValue::String(unit.to_owned()));
+    line.insert(
+        "thermal_state".into(),
+        JsonValue::String(thermal_state().into()),
+    );
     line.insert(
         "samples".into(),
         JsonValue::Integer(i64::try_from(stats.n).unwrap_or(i64::MAX)),

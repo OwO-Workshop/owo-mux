@@ -33,8 +33,8 @@ def metric(p50: float, unit: str = "us") -> dict:
     return {"unit": unit, "samples": 100, "p50": p50, "p95": p50 * 1.2, "p99": p50 * 1.5, "min": p50, "max": p50 * 2, "mad": 0.1}
 
 
-def doc(metrics: dict, recorded_at: str, quick: bool = False) -> dict:
-    return {"schema": bb.SCHEMA, "recorded_at": recorded_at, "quick": quick, "metrics": metrics}
+def doc(metrics: dict, recorded_at: str) -> dict:
+    return {"schema": bb.SCHEMA, "recorded_at": recorded_at, "metrics": metrics}
 
 
 class MachineClassTest(unittest.TestCase):
@@ -61,6 +61,16 @@ class ThermalStateTest(unittest.TestCase):
         self.assertEqual(bb.thermal_state(PMSET_SPEED_LIMITED), "throttled")
         self.assertEqual(bb.thermal_state(PMSET_WARNING), "throttled")
         self.assertEqual(bb.thermal_state("CPU_Scheduler_Limit = 50\n"), "throttled")
+
+
+class OverallThermalTest(unittest.TestCase):
+    def test_pmset_or_process_info_throttling_wins(self):
+        cool = {"a": {"thermal_state": "nominal"}, "b": {"thermal_state": "fair"}}
+        self.assertEqual(bb.overall_thermal("nominal", "nominal", cool), "nominal")
+        self.assertEqual(bb.overall_thermal("throttled", "nominal", cool), "throttled")
+        self.assertEqual(bb.overall_thermal("nominal", "throttled", cool), "throttled")
+        hot = {**cool, "c": {"thermal_state": "serious"}}
+        self.assertEqual(bb.overall_thermal("nominal", "nominal", hot), "throttled")
 
 
 class MergeTest(unittest.TestCase):
@@ -106,7 +116,7 @@ class CompareTest(unittest.TestCase):
 
     def test_flags_only_regressions_beyond_ten_percent(self):
         base = doc({"fast": metric(100.0), "edge": metric(100.0), "better": metric(100.0), "gone": metric(1.0)}, "2026-12-01T00:00:00Z")
-        cur = doc({"fast": metric(111.0), "edge": metric(110.0), "better": metric(50.0), "new": metric(9.0)}, "2026-12-05T00:00:00Z", quick=True)
+        cur = doc({"fast": metric(111.0), "edge": metric(110.0), "better": metric(50.0), "new": metric(9.0)}, "2026-12-05T00:00:00Z")
         self.assertEqual(bb.regressions(base, cur, 0.10), [("fast", 100.0, 111.0, 1.11)])
 
     def test_unit_mismatch_and_zero_baseline_are_skipped(self):
@@ -114,27 +124,37 @@ class CompareTest(unittest.TestCase):
         cur = doc({"a": metric(500.0, "us"), "z": metric(5.0)}, "t")
         self.assertEqual(bb.regressions(base, cur, 0.10), [])
 
-    def test_latest_full_baseline_wins_over_older_and_quick(self):
+    def test_latest_baseline_wins_and_other_schemas_are_ignored(self):
         self.write("old.json", doc({"m": metric(10.0)}, "2026-12-01T00:00:00Z"))
         self.write("new.json", doc({"m": metric(100.0)}, "2026-12-03T00:00:00Z"))
-        self.write("quick.json", doc({"m": metric(1.0)}, "2026-12-04T00:00:00Z", quick=True))
+        self.write("future.json", {**doc({"m": metric(1.0)}, "2026-12-04T00:00:00Z"), "schema": bb.SCHEMA + 1})
         found = bb.latest_baseline(self.dir)
         self.assertIsNotNone(found)
         self.assertEqual(found[0].name, "new.json")
 
     def test_compare_exit_codes(self):
         code, err = self.run_compare(doc({"m": metric(1.0)}, "t"))
-        self.assertEqual(code, 0)
+        self.assertEqual(code, bb.EXIT_NO_BASELINE)
         self.assertIn("no baseline", err)
 
         self.write("base.json", doc({"m": metric(100.0)}, "2026-12-03T00:00:00Z"))
-        code, err = self.run_compare(doc({"m": metric(105.0)}, "t", quick=True))
+        code, err = self.run_compare(doc({"m": metric(105.0)}, "t"))
         self.assertEqual(code, 0)
         self.assertIn("0 of 1 metrics", err)
 
-        code, err = self.run_compare(doc({"m": metric(125.0)}, "t", quick=True))
+        code, err = self.run_compare(doc({"m": metric(125.0)}, "t"))
         self.assertEqual(code, bb.EXIT_REGRESSION)
         self.assertIn("m p50 100.000 -> 125.000 (+25.0%)", err)
+
+    def test_corrupt_baseline_is_a_usage_error(self):
+        for name, body in (("bad.json", "{not json"), ("list.json", "[1, 2]")):
+            with self.subTest(name=name):
+                path = self.dir / name
+                path.write_text(body, encoding="utf-8")
+                code, err = self.run_compare(doc({"m": metric(1.0)}, "t"))
+                self.assertEqual(code, bb.EXIT_USAGE)
+                self.assertIn(name, err)
+                path.unlink()
 
     def test_corrupt_current_is_a_usage_error(self):
         self.write("base.json", doc({"m": metric(100.0)}, "t"))

@@ -1704,7 +1704,7 @@ case "\${1:-}" in
     bench)
         printf '%s\n' "\$*" >> "${dir}/bench-args.log"
         for id in vt_pipeline/ghostty_feed/dense_sgr/64KiB palette_bench/pal; do
-            printf '{"id":"%s","unit":"ms","samples":100,"p50":%s,"p95":1,"p99":1,"min":1,"max":1,"mad":0}\n' "\${id}" "\${FAKE_P50}" >> "\${OWO_BENCH_JSON}"
+            printf '{"id":"%s","unit":"ms","samples":100,"p50":%s,"p95":1,"p99":1,"min":1,"max":1,"mad":0,"thermal_state":"%s"}\n' "\${id}" "\${FAKE_P50}" "\${FAKE_THERMAL:-nominal}" >> "\${OWO_BENCH_JSON}"
         done
         ;;
     build)
@@ -1733,11 +1733,22 @@ EOF
     local status=0 out="" short_sha
     short_sha="$(git -C "${repo}" rev-parse --short HEAD)"
 
-    # 1. Throttled Mac: refuses to save a baseline.
+    # 0. No baseline yet: gate warns by default, fails with --strict.
+    out="$(env "${env_common[@]}" FAKE_P50=10 "${repo}/scripts/bench.sh" --gate 2>&1)"
+    grep -Fq "has no baseline for m-series-test" <<<"${out}"
+    status=0
+    env "${env_common[@]}" FAKE_P50=10 "${repo}/scripts/bench.sh" --gate --strict >/dev/null 2>&1 || status=$?
+    assert_eq "${status}" "1" "strict gate without baseline exit code"
+
+    # 1. Throttled Mac (pmset before the run, or ProcessInfo during it): refuses to save a baseline.
     status=0
     out="$(env "${env_common[@]}" FAKE_P50=10 FAKE_SPEED_LIMIT=60 "${repo}/scripts/bench.sh" 2>&1)" || status=$?
     assert_eq "${status}" "1" "throttled baseline exit code"
     grep -Fq "thermally throttled" <<<"${out}"
+    status=0
+    out="$(env "${env_common[@]}" FAKE_P50=10 FAKE_THERMAL=serious "${repo}/scripts/bench.sh" 2>&1)" || status=$?
+    assert_eq "${status}" "1" "throttled-during-run baseline exit code"
+    grep -Fq "baseline not saved" <<<"${out}"
     [[ ! -e "${baseline_root}/m-series-test" ]]
 
     # 2. Nominal: full suite saves <short-sha>.json with thermal state and metrics.
@@ -1748,8 +1759,8 @@ EOF
     python3 -I - "${saved}" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
-assert doc["quick"] is False and doc["machine_class"] == "m-series-test", doc
-assert doc["thermal_state"] == {"before": "nominal", "after": "nominal"}, doc
+assert doc["machine_class"] == "m-series-test", doc
+assert doc["thermal_state"] == {"before": "nominal", "after": "nominal", "overall": "nominal"}, doc
 assert doc["metrics"]["palette_bench/pal"]["p50"] == 10, doc
 PY
 
@@ -1773,8 +1784,13 @@ PY
     status=0
     env "${env_common[@]}" FAKE_P50=12 "${repo}/scripts/bench.sh" --gate --strict >/dev/null 2>&1 || status=$?
     assert_eq "${status}" "1" "strict gate regression exit code"
+    out="$(env "${env_common[@]}" FAKE_P50=12 FAKE_THERMAL=critical "${repo}/scripts/bench.sh" --gate --strict 2>&1)"
+    grep -Fq "Mac was throttled, so not failing" <<<"${out}"
 
-    # 6. ship.sh: strict regression publishes nothing; default warns and publishes.
+    # 6. ship.sh: --strict with --no-build is rejected; strict regression publishes nothing; default warns and publishes.
+    status=0
+    env "${env_common[@]}" "${repo}/scripts/ship.sh" --no-build --strict >/dev/null 2>&1 || status=$?
+    assert_eq "${status}" "2" "ship --no-build --strict exit code"
     local -a ship_env=(
         "${env_common[@]}"
         FAKE_P50=12

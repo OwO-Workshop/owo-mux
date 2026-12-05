@@ -342,11 +342,12 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
     let offered_mib_s =
         ((total_offered_chunks as f64 * CHUNK_BYTES as f64) / BYTES_PER_MIB) / elapsed_secs;
 
+    let measured_latencies_ms = active_latencies_ms.get(WARMUP_ITERS..).unwrap_or_default();
     println!(
         "{:<16} {:>9.2} {:>9.2} {:>10.2} {:>10.2} {:>10} {:>10} {:>6}/{:<5}",
         label,
-        percentile_f64(&active_latencies_ms, P50),
-        percentile_f64(&active_latencies_ms, P99),
+        percentile_f64(measured_latencies_ms, P50),
+        percentile_f64(measured_latencies_ms, P99),
         processed_mib_s,
         offered_mib_s,
         active_dropped,
@@ -354,12 +355,13 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
         active_snapshots,
         ticks,
     );
+    common::record(&latency_id(label), "ms", measured_latencies_ms)
+}
+
+/// Metric id for one cadence's active-session delivery latency, e.g. `multi_session_scaling/60hz/active_latency`.
+fn latency_id(label: &str) -> String {
     let cadence = label.split(' ').next().unwrap_or(label).to_lowercase();
-    common::record(
-        &format!("multi_session_scaling/{cadence}/active_latency"),
-        "ms",
-        active_latencies_ms.get(WARMUP_ITERS..).unwrap_or_default(),
-    )
+    format!("multi_session_scaling/{cadence}/active_latency")
 }
 
 /// Runs both 60 Hz and 120 Hz multi-session scaling scenarios.
@@ -382,7 +384,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     );
 
     for &(label, tick_us) in &CONSUMER_CADENCES {
-        if !common::selected(&format!("multi_session_scaling/{}", label.to_lowercase())) {
+        if !common::selected(&latency_id(label)) {
             continue;
         }
         run_cadence_scenario(label, tick_us)?;

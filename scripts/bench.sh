@@ -11,10 +11,12 @@ Usage:
 
 Options:
   --gate       Quick regression check; saves nothing
-  --strict     With --gate, exit 1 on a regression instead of warning
+  --strict     With --gate, exit 1 on a regression or a missing baseline instead of warning
   -h, --help   Print this help message
 
-Refuses to save a baseline from a dirty tree or while macOS reports thermal throttling (pmset -g therm).
+Refuses to save a baseline from a dirty tree, or when pmset -g therm or ProcessInfo.thermalState
+report throttling. A throttled gate run only warns, even with --strict.
+OWO_BENCH_CARGO_ARGS adds cargo flags (ship.sh passes its feature flags so the gate reuses its build).
 USAGE
 }
 
@@ -65,7 +67,7 @@ if [[ "${GATE}" -eq 0 ]] && [[ -n "$(git -C "${REPO_ROOT}" status --porcelain --
 fi
 
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/owo-bench.XXXXXX")"
-trap 'rm -rf "${work_dir}"' EXIT INT TERM
+trap 'rm -rf "${work_dir}"' EXIT
 jsonl="${work_dir}/metrics.jsonl"
 result="${work_dir}/result.json"
 
@@ -76,6 +78,10 @@ if [[ "${GATE}" -eq 0 && "${thermal_before}" != "nominal" ]]; then
 fi
 
 bench_args=(bench -p owo-mux-app)
+if [[ -n "${OWO_BENCH_CARGO_ARGS:-}" ]]; then
+    read -r -a extra_cargo_args <<<"${OWO_BENCH_CARGO_ARGS}"
+    bench_args+=("${extra_cargo_args[@]}")
+fi
 if [[ "${GATE}" -eq 1 ]]; then
     for bench in "${GATE_BENCHES[@]}"; do
         bench_args+=(--bench "${bench}")
@@ -95,14 +101,11 @@ merge_args=(
     --machine-class "${machine_class}"
     --thermal-before "${thermal_before}" --thermal-after "${thermal_after}"
 )
-if [[ "${GATE}" -eq 1 ]]; then
-    merge_args+=(--quick)
-fi
-python3 -I "${HELPER}" "${merge_args[@]}"
+thermal_overall="$(python3 -I "${HELPER}" "${merge_args[@]}")"
 
 if [[ "${GATE}" -eq 0 ]]; then
-    if [[ "${thermal_after}" != "nominal" ]]; then
-        echo "error: Mac throttled during the run (pmset -g therm); baseline not saved" >&2
+    if [[ "${thermal_overall}" != "nominal" ]]; then
+        echo "error: Mac throttled during the run (pmset -g therm / ProcessInfo.thermalState); baseline not saved" >&2
         exit 1
     fi
     mkdir -p "${baseline_dir}"
@@ -112,17 +115,21 @@ if [[ "${GATE}" -eq 0 ]]; then
     exit 0
 fi
 
-if [[ "${thermal_before}" != "nominal" || "${thermal_after}" != "nominal" ]]; then
-    echo "warning: Mac was thermally throttled during the bench gate; results may read slow" >&2
-fi
 status=0
 python3 -I "${HELPER}" compare --baseline-dir "${baseline_dir}" --current "${result}" || status=$?
-if [[ "${status}" -eq 0 ]]; then
+case "${status}" in
+    0) exit 0 ;;
+    1) problem="found regressions" ;;
+    3) problem="has no baseline for ${machine_class}" ;;
+    *) problem="could not compare (see error above)" ;;
+esac
+if [[ "${thermal_overall}" != "nominal" ]]; then
+    echo "warning: bench gate ${problem}, but the Mac was throttled, so not failing" >&2
     exit 0
 fi
 if [[ "${STRICT}" -eq 1 ]]; then
-    echo "error: bench gate failed (--strict)" >&2
+    echo "error: bench gate ${problem} (--strict)" >&2
     exit 1
 fi
-echo "warning: bench gate found regressions (pass --strict to fail)" >&2
+echo "warning: bench gate ${problem} (pass --strict to fail)" >&2
 exit 0

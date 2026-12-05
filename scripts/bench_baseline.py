@@ -3,8 +3,8 @@
 
 Bench binaries append one JSON line per metric to $OWO_BENCH_JSON (see
 crates/owo-mux-app/benches/common/mod.rs). `merge` folds those lines into one result
-file; `compare` checks a result against the newest full baseline of the same machine class.
-Every metric is a latency, so lower is better.
+file; `compare` checks a gate result against the newest baseline of the same machine class.
+Every metric is a latency, so lower is better: a new bench must record a time, never a rate.
 """
 
 from __future__ import annotations
@@ -16,9 +16,12 @@ import re
 import sys
 
 SCHEMA = 1
-DEFAULT_THRESHOLD = 0.10
+THRESHOLD = 0.10
 EXIT_REGRESSION = 1
 EXIT_USAGE = 2
+EXIT_NO_BASELINE = 3
+# ProcessInfo.thermalState values that mean macOS is throttling the CPU.
+THROTTLED_STATES = {"serious", "critical"}
 
 
 def machine_class(brand: str) -> str:
@@ -38,6 +41,14 @@ def thermal_state(pmset_output: str) -> str:
     for value in re.findall(r"warning level\s*(?:set to|=|:)\s*(\d+)", pmset_output, re.IGNORECASE):
         if int(value) > 0:
             return "throttled"
+    return "nominal"
+
+
+def overall_thermal(pmset_before: str, pmset_after: str, metrics: dict) -> str:
+    """`throttled` when pmset saw throttling or any metric recorded a serious/critical thermal state."""
+    during = {m.get("thermal_state") for m in metrics.values()}
+    if "throttled" in (pmset_before, pmset_after) or during & THROTTLED_STATES:
+        return "throttled"
     return "nominal"
 
 
@@ -63,11 +74,16 @@ def merge(jsonl_text: str, meta: dict) -> dict:
 
 
 def latest_baseline(baseline_dir: pathlib.Path) -> tuple[pathlib.Path, dict] | None:
-    """Newest full (non-quick) baseline in `baseline_dir` by `recorded_at`, or None."""
+    """Newest baseline in `baseline_dir` by `recorded_at`, or None."""
     candidates = []
     for path in sorted(baseline_dir.glob("*.json")):
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        if doc.get("schema") == SCHEMA and not doc.get("quick"):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as err:
+            raise ValueError(f"baseline {path} is not JSON: {err}") from err
+        if not isinstance(doc, dict) or not isinstance(doc.get("metrics"), dict):
+            raise ValueError(f"baseline {path} has no metrics object")
+        if doc.get("schema") == SCHEMA:
             candidates.append((doc.get("recorded_at", ""), path, doc))
     if not candidates:
         return None
@@ -89,47 +105,53 @@ def regressions(baseline: dict, current: dict, threshold: float) -> list[tuple[s
 
 
 def cmd_machine_class(args: argparse.Namespace) -> int:
+    """Prints the machine-class key for `args.brand`."""
     print(machine_class(args.brand))
     return 0
 
 
 def cmd_thermal(_args: argparse.Namespace) -> int:
+    """Prints `nominal` or `throttled` for `pmset -g therm` output on stdin."""
     print(thermal_state(sys.stdin.read()))
     return 0
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
+    """Writes the merged result to `args.out` and prints its overall thermal verdict."""
     meta = {
         "commit": args.commit,
         "recorded_at": args.recorded_at,
         "machine_class": args.machine_class,
-        "quick": args.quick,
-        "thermal_state": {"before": args.thermal_before, "after": args.thermal_after},
     }
     doc = merge(pathlib.Path(args.jsonl).read_text(encoding="utf-8"), meta)
+    verdict = overall_thermal(args.thermal_before, args.thermal_after, doc["metrics"])
+    doc["thermal_state"] = {"before": args.thermal_before, "after": args.thermal_after, "overall": verdict}
     pathlib.Path(args.out).write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(verdict)
     return 0
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
+    """Reports p50 regressions vs the newest baseline: exit 0 none, 1 regression, 3 no baseline."""
     current = json.loads(pathlib.Path(args.current).read_text(encoding="utf-8"))
     found = latest_baseline(pathlib.Path(args.baseline_dir))
     if found is None:
         print(f"bench gate: no baseline in {args.baseline_dir}; run ./scripts/bench.sh to record one", file=sys.stderr)
-        return 0
+        return EXIT_NO_BASELINE
     path, baseline = found
     shared = sorted(set(baseline["metrics"]) & set(current["metrics"]))
-    worse = regressions(baseline, current, args.threshold)
+    worse = regressions(baseline, current, THRESHOLD)
     for metric_id, base, cur, ratio in worse:
         print(f"bench gate: {metric_id} p50 {base:.3f} -> {cur:.3f} (+{(ratio - 1) * 100:.1f}%)", file=sys.stderr)
     print(
-        f"bench gate: {len(worse)} of {len(shared)} metrics >{args.threshold * 100:.0f}% worse than {path.name}",
+        f"bench gate: {len(worse)} of {len(shared)} metrics >{THRESHOLD * 100:.0f}% worse than {path.name}",
         file=sys.stderr,
     )
     return EXIT_REGRESSION if worse else 0
 
 
 def main(argv: list[str]) -> int:
+    """CLI entry point; returns the process exit code."""
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -148,13 +170,11 @@ def main(argv: list[str]) -> int:
     p.add_argument("--machine-class", required=True)
     p.add_argument("--thermal-before", required=True)
     p.add_argument("--thermal-after", required=True)
-    p.add_argument("--quick", action="store_true")
     p.set_defaults(func=cmd_merge)
 
     p = sub.add_parser("compare")
     p.add_argument("--baseline-dir", required=True)
     p.add_argument("--current", required=True)
-    p.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
     p.set_defaults(func=cmd_compare)
 
     args = parser.parse_args(argv)

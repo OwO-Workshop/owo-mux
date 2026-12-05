@@ -39,6 +39,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "${STRICT}" -eq 1 && "${NO_BUILD}" -eq 1 ]]; then
+    echo "error: --strict applies to the bench gate, which --no-build skips" >&2
+    exit 2
+fi
+
 # Preflight all required tools and config before creating directories or compiling (PROG-064, PROG-075).
 if ! command -v python3 >/dev/null 2>&1; then
     echo "error: python3 is required" >&2
@@ -151,7 +156,12 @@ if [[ "${NO_BUILD}" -eq 0 ]]; then
     if [[ "${STRICT}" -eq 1 ]]; then
         gate_args+=(--strict)
     fi
-    if ! OWO_MUX_CARGO_BIN="${CARGO_BIN}" "${REPO_ROOT}/scripts/bench.sh" "${gate_args[@]}"; then
+    gate_cargo_args=""
+    if [[ "${USE_PRECOMPILED_SHADERS}" -eq 1 ]]; then
+        gate_cargo_args="--no-default-features"
+    fi
+    if ! OWO_MUX_CARGO_BIN="${CARGO_BIN}" OWO_BENCH_CARGO_ARGS="${gate_cargo_args}" \
+        "${REPO_ROOT}/scripts/bench.sh" "${gate_args[@]}"; then
         if [[ "${STRICT}" -eq 1 ]]; then
             echo "error: bench gate failed; nothing published" >&2
             exit 1
