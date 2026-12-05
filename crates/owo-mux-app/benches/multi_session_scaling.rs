@@ -144,7 +144,7 @@ fn measure(
                 let idx = usize::try_from(session_id.raw().saturating_sub(1))?;
                 let terminal = terminals
                     .get_mut(idx)
-                    .ok_or_else(|| format!("output for unknown {session_id:?}"))?;
+                    .ok_or("output for a Session the bench did not spawn")?;
                 terminal.feed_bytes(&bytes)?;
                 black_box(terminal.drain_events());
                 poll_bytes += bytes.len();
