@@ -1292,7 +1292,7 @@ impl StatusBarSettingsUpdate {
 /// Action button target supported by MCP/CLI `send_toast`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastActionRequest {
-    /// Opens the native Settings window (defaults to label `"Configure"`).
+    /// Opens Settings in the `mux` webview Session (defaults to label `"Configure"`).
     OpenSettings,
 }
 
@@ -1486,11 +1486,11 @@ pub fn parse_terminal_font_size_f64(tool: &str, value: f64) -> Result<u8, Contro
 /// Strongly-typed UI navigation directive executed by `navigate_ui` (`owo-mux ctl ui ...`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiNavigationTarget {
-    /// Open or close the native macOS Settings window.
+    /// Open/focus or close the `mux` webview Session that hosts OwO Mux Settings.
     Settings {
-        /// `true` to open/focus Settings, `false` to close it.
+        /// `true` to open/focus Settings, `false` to close every `mux` Session.
         open: bool,
-        /// Optional Settings window tab selected when opening (`appearance`, `terminal`, `workspace`, `alerts`, `hosts`).
+        /// Optional tab opened as route `#/<tab>` (`appearance`, `terminal`, `workspace`, `alerts`, `hosts`).
         tab: Option<SettingsTab>,
     },
     /// Open or close the 4-column Tickets Kanban board zoom modal.
@@ -1661,7 +1661,7 @@ pub enum ScreenshotWindow {
     /// Primary OwO Mux cockpit window (`CockpitShell`).
     #[default]
     Main,
-    /// Native macOS Settings window (`SettingsWindow`).
+    /// OwO Mux Settings: the main window while the `mux` webview Session is open.
     Settings,
 }
 
@@ -1792,7 +1792,7 @@ pub enum ControlCommand {
         /// Optional target toast ID; when `None`, clears all active toasts.
         toast_id: Option<ToastId>,
     },
-    /// Navigates cockpit UI overlays, modals, popovers, Sidebar mode, right-drawer tab, or Settings window.
+    /// Navigates cockpit UI overlays, modals, popovers, Sidebar mode, right-drawer tab, or the Settings Session.
     NavigateUi {
         /// Validated UI navigation target and action.
         target: UiNavigationTarget,
@@ -5653,9 +5653,9 @@ impl Default for SettingsStateSnapshot {
 /// Live snapshot of cockpit UI overlays, modals, Sidebar mode, and right-drawer tab serialized in `get_state` and `navigate_ui`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UiStateSnapshot {
-    /// Whether the native macOS Settings window is currently open.
+    /// Whether the active Session is the `mux` webview Session (OwO Mux Settings).
     pub settings_open: bool,
-    /// Active or requested Settings window tab while Settings is open, or `None` when closed.
+    /// Tab named by that Session's route (`Appearance` when it has none), or `None` when closed.
     pub settings_tab: Option<SettingsTab>,
     /// Whether the 4-column Tickets Kanban board zoom modal is open/visible.
     pub kanban_open: bool,
@@ -5686,8 +5686,81 @@ pub struct UiStateSnapshot {
 pub struct WindowsStateSnapshot {
     /// CoreGraphics `CGWindowID` (`NSWindow.windowNumber`) for the main `CockpitShell` window, if available.
     pub main_window_id: Option<u32>,
-    /// CoreGraphics `CGWindowID` (`NSWindow.windowNumber`) for the native `SettingsWindow` while open.
+    /// The main window's `CGWindowID` while Settings (the `mux` webview Session) is open, else `None`.
     pub settings_window_id: Option<u32>,
+}
+
+/// IDs of every `mux` webview Session (the Sessions that host OwO Mux Settings).
+pub fn mux_settings_session_ids(controller: &CockpitController) -> Vec<SessionId> {
+    controller
+        .sessions()
+        .iter()
+        .filter(|session| {
+            session
+                .webview
+                .as_ref()
+                .is_some_and(|target| target.surface == OwOUiSurface::Mux)
+        })
+        .map(|session| session.id)
+        .collect()
+}
+
+/// Plans `ui settings open [tab]`: the `mux` target to focus or create, and the stale `mux` Sessions to close first.
+///
+/// No `tab` refocuses any open `mux` Session; a `tab` opens route `#/<tab>` and closes `mux` Sessions on other routes.
+pub fn plan_mux_settings_open(
+    controller: &CockpitController,
+    tab: Option<SettingsTab>,
+) -> (OwOUiWebViewTarget, Vec<SessionId>) {
+    let open_targets = controller
+        .sessions()
+        .iter()
+        .filter_map(|session| Some((session.id, session.webview.as_ref()?)))
+        .filter(|(_, target)| target.surface == OwOUiSurface::Mux);
+    match tab {
+        None => {
+            let target = open_targets
+                .map(|(_, target)| target.clone())
+                .next()
+                .unwrap_or(OwOUiWebViewTarget {
+                    surface: OwOUiSurface::Mux,
+                    path: None,
+                });
+            (target, Vec::new())
+        }
+        Some(tab) => {
+            let target = OwOUiWebViewTarget {
+                surface: OwOUiSurface::Mux,
+                path: Some(tab.slug().to_string()),
+            };
+            let stale = open_targets
+                .filter(|(_, open)| **open != target)
+                .map(|(id, _)| id)
+                .collect();
+            (target, stale)
+        }
+    }
+}
+
+/// Settings `(open, tab)` for `UiStateSnapshot`: open while the active Session is a `mux` webview Session.
+pub fn mux_settings_ui_state(controller: &CockpitController) -> (bool, Option<SettingsTab>) {
+    let active_target = controller
+        .active_session_id()
+        .and_then(|id| controller.session(id))
+        .and_then(|session| session.webview.as_ref())
+        .filter(|target| target.surface == OwOUiSurface::Mux);
+    match active_target {
+        Some(target) => (
+            true,
+            target
+                .path
+                .as_deref()
+                .map_or(Some(SettingsTab::Appearance), |path| {
+                    SettingsTab::parse(path).ok()
+                }),
+        ),
+        None => (false, None),
+    }
 }
 
 /// Shared serializer for `SettingsStateSnapshot` (`RULE-027`).
@@ -8666,7 +8739,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "update_settings",
-            "Update and persist one or more OwO Mux preferences live across the main cockpit and Settings windows.",
+            "Update and persist one or more OwO Mux preferences live across the main cockpit and the Settings Session.",
             json_object_schema(
                 &[
                     (
@@ -8976,7 +9049,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "tab",
                         SchemaType::Scalar("string"),
-                        "Optional Settings window tab when opening settings: appearance, terminal, workspace, alerts, or hosts",
+                        "Optional Settings tab (route of the mux webview Session) when opening settings: appearance, terminal, workspace, alerts, or hosts",
                     ),
                 ],
                 &["target", "action"],
@@ -10221,10 +10294,6 @@ pub struct SimControlServer {
     ambient: AmbientSliverState,
     /// Live 2-state Left Sessions Sidebar mode.
     sidebar_mode: SidebarMode,
-    /// Whether the simulated Settings window is currently open.
-    settings_open: bool,
-    /// Active simulated Settings window tab while Settings is open, or `None` when closed.
-    settings_tab: Option<SettingsTab>,
     /// Whether the simulated Tickets Kanban modal is currently open.
     kanban_open: bool,
     /// Canonical Ticket ID open inside the simulated Ticket Detail modal, if any.
@@ -10247,8 +10316,6 @@ pub struct SimControlServer {
     debug_hud_open: bool,
     /// Simulated macOS `CGWindowID` for the main cockpit window.
     main_window_id: Option<u32>,
-    /// Simulated macOS `CGWindowID` for the Settings window while open.
-    settings_window_id: Option<u32>,
     /// Map of registered WASM Panels keyed by Panel ID.
     wasm_panels: BTreeMap<String, RegisteredWasmPanel>,
     /// Currently loaded registered WASM Panel ID, preserved while the Artifacts tab is hidden.
@@ -10348,8 +10415,6 @@ impl SimControlServer {
             app_settings: AppSettings::default(),
             ambient: AmbientSliverState::default(),
             sidebar_mode: SidebarMode::Expanded,
-            settings_open: false,
-            settings_tab: None,
             kanban_open: false,
             ticket_detail_id: None,
             command_palette_open: false,
@@ -10361,7 +10426,6 @@ impl SimControlServer {
             runbook_popover_ticket_id: None,
             debug_hud_open: false,
             main_window_id: Some(1001),
-            settings_window_id: None,
             wasm_panels: BTreeMap::new(),
             active_wasm_id: None,
             active_artifact: None,
@@ -10472,15 +10536,6 @@ impl SimControlServer {
         self.main_window_id = window_id;
     }
 
-    /// Sets the simulated macOS `CGWindowID` for the Settings window (`get_state` / screenshot tests).
-    pub fn set_settings_window_id(&mut self, window_id: Option<u32>) {
-        self.settings_window_id = window_id;
-        self.settings_open = window_id.is_some();
-        if window_id.is_none() {
-            self.settings_tab = None;
-        }
-    }
-
     /// Builds a `SettingsStateSnapshot` reflecting current simulated preferences and Session override counts.
     fn settings_state_snapshot(&self) -> SettingsStateSnapshot {
         let controller = self.runtime.controller();
@@ -10519,15 +10574,23 @@ impl SimControlServer {
         }
     }
 
+    /// Opens or focuses the `mux` Settings webview Session for `tab`, closing `mux` Sessions on other routes.
+    fn open_sim_mux_settings(&mut self, tab: Option<SettingsTab>) -> Result<(), CoreError> {
+        let (target, stale) = plan_mux_settings_open(self.runtime.controller(), tab);
+        for id in stale {
+            self.runtime.close_session(id)?;
+        }
+        self.runtime.open_webview_session(target)?;
+        self.center_view = CenterStageView::Terminal;
+        Ok(())
+    }
+
     /// Builds a `UiStateSnapshot` reflecting current simulated overlays, modals, Sidebar mode, and right-drawer tab.
     fn ui_state_snapshot(&self) -> UiStateSnapshot {
+        let (settings_open, settings_tab) = mux_settings_ui_state(self.runtime.controller());
         UiStateSnapshot {
-            settings_open: self.settings_open,
-            settings_tab: if self.settings_open {
-                self.settings_tab.or(Some(SettingsTab::Appearance))
-            } else {
-                None
-            },
+            settings_open,
+            settings_tab,
             kanban_open: self.kanban_open,
             ticket_detail_id: self.ticket_detail_id.clone(),
             command_palette_open: self.command_palette_open,
@@ -10546,7 +10609,9 @@ impl SimControlServer {
     fn windows_state_snapshot(&self) -> WindowsStateSnapshot {
         WindowsStateSnapshot {
             main_window_id: self.main_window_id,
-            settings_window_id: self.settings_window_id,
+            settings_window_id: self
+                .main_window_id
+                .filter(|_| mux_settings_ui_state(self.runtime.controller()).0),
         }
     }
 
@@ -11157,20 +11222,12 @@ impl ControlServer for SimControlServer {
                 let action_name = target.action_wire_name();
                 match target {
                     UiNavigationTarget::Settings { open, tab } => {
-                        self.settings_open = open;
-                        self.settings_window_id = if open {
-                            Some(self.settings_window_id.unwrap_or(1002))
-                        } else {
-                            None
-                        };
                         if open {
-                            if let Some(next_tab) = tab {
-                                self.settings_tab = Some(next_tab);
-                            } else if self.settings_tab.is_none() {
-                                self.settings_tab = Some(SettingsTab::Appearance);
-                            }
+                            self.open_sim_mux_settings(tab)?;
                         } else {
-                            self.settings_tab = None;
+                            for id in mux_settings_session_ids(self.runtime.controller()) {
+                                self.runtime.close_session(id)?;
+                            }
                         }
                     }
                     UiNavigationTarget::Kanban { open } => {
@@ -11389,18 +11446,18 @@ impl ControlServer for SimControlServer {
                         ControlError::ExecutionFailed("main OwO Mux window id unavailable".into())
                     })?,
                     ScreenshotWindow::Settings => {
-                        if self.settings_window_id.is_none() {
-                            if open {
-                                self.settings_open = true;
-                                self.settings_window_id = Some(1002);
-                            } else {
+                        if !mux_settings_ui_state(self.runtime.controller()).0 {
+                            if !open {
                                 return Err(ControlError::ExecutionFailed(
-                                    "Settings window is not open; pass `open: true` or open Settings first".into(),
+                                    "Settings is not open; pass `open: true` or open Settings first".into(),
                                 ));
                             }
+                            self.open_sim_mux_settings(None)?;
                         }
-                        self.settings_window_id.ok_or_else(|| {
-                            ControlError::ExecutionFailed("Settings window id unavailable".into())
+                        self.main_window_id.ok_or_else(|| {
+                            ControlError::ExecutionFailed(
+                                "main OwO Mux window id unavailable".into(),
+                            )
                         })?
                     }
                 };

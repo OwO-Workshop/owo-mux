@@ -2751,10 +2751,6 @@ mod tests {
         assert_eq!(icons[8], BuddyIconId::OwOStandard(StandardBuddy::Hoot));
         assert_eq!(icons[15], BuddyIconId::OwOStandard(StandardBuddy::Cloud));
 
-        let strip = crate::settings_window::pack_preview_strip(IconPackId::OwOStandard);
-        assert_eq!(strip.icons.len(), 8);
-        assert_eq!(strip.overflow_count, 8);
-
         assert!(buddy_picker_show_use_for_all(
             IconPackId::Agent,
             IconPackId::OwOStandard,

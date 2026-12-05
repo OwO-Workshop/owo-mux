@@ -33,8 +33,7 @@ pub(crate) use addons::{
 };
 
 pub(crate) use ambient_sliver::{
-    AmbientSliverHost, build_ambient_frame_image, render_ambient_sliver,
-    render_ambient_style_popover_overlay,
+    AmbientSliverHost, render_ambient_sliver, render_ambient_style_popover_overlay,
 };
 #[cfg(any(test, feature = "sim-harness"))]
 pub(crate) use artifact_webview::ArtifactPreviewStatus;
@@ -47,8 +46,8 @@ pub(crate) use artifact_webview::{
 pub(crate) use buddies_sliver::{
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
     active_builtin_icon_for_session, apply_buddy_picker_sprite, render_buddy_character_picker,
-    resolve_icon_sprite_source, select_buddy_picker_custom_tab, select_buddy_picker_local_pack,
-    select_buddy_picker_pack, toggle_buddy_character_picker_with_local_pack,
+    select_buddy_picker_custom_tab, select_buddy_picker_local_pack, select_buddy_picker_pack,
+    toggle_buddy_character_picker_with_local_pack,
 };
 pub(crate) use center_webview::{CenterStageWebViewHost, render_center_stage_webview_panel};
 pub(crate) use command_palette::{CommandPaletteState, render_command_palette};

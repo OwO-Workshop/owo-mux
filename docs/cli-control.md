@@ -568,7 +568,7 @@ owo-mux ctl settings terminal-themes
 }
 ```
 
-- Every mutation updates live UI state across the main cockpit and any open Settings window, clears terminal `shaped_row_cache` where needed, and persists atomically to `settings.json` / `ambient.json`.
+- Every mutation updates live UI state across the main cockpit and the `mux` Settings Session, clears terminal `shaped_row_cache` where needed, and persists atomically to `settings.json` / `ambient.json`.
 - `--apply-to-all` clears all per-Session Buddy sprite overrides immediately so every open Session uses the active Icon Pack (preserving custom Buddy notes).
 - Pass `--attention-color default` (or JSON `"default"` / `null` in MCP) to clear the custom Needs-Attention override back to the active theme preset's default. The same `#RRGGBB`, named swatch, or `"default"` / `null` syntax works for `--toast-info-color`, `--toast-attention-color`, `--toast-error-color`, and `--toast-success-color`.
 - MCP `update_settings` (`customize` tier) accepts both flat `status_bar_*` booleans (`status_bar_visible`, `status_bar_show_context_window`, `status_bar_show_5h_quota`, `status_bar_show_7d_quota`, `status_bar_show_pace`, `status_bar_show_subagents`, `status_bar_show_system_summary`) and an optional nested `status_bar` object with the corresponding unprefixed keys (`visible`, `show_context_window`, etc.).
@@ -637,10 +637,13 @@ Maps to MCP `navigate_ui` (`CapabilityTier::Customize`). Every command returns t
   },
   "windows": {
     "main_window_id": 4242,
-    "settings_window_id": 4299
+    "settings_window_id": 4242
   }
 }
 ```
+
+- `ui settings open [--tab <tab>]` focuses the `mux` webview Session (`owo ui mux`) in Center Stage, creating it when none is open. A tab opens route `#/<tab>` (for example `#/terminal`) and closes any `mux` Session on another route; no tab refocuses the open `mux` Session. `ui settings close` closes every `mux` Session. There is no separate Settings window.
+- `ui.settings_open` is `true` while the active Session is a `mux` webview Session; `ui.settings_tab` is its route tab (`appearance` when it has none). `windows.settings_window_id` repeats `main_window_id` while Settings is open, else `null`.
 
 ### 10. macOS Window Screenshots
 
@@ -651,7 +654,7 @@ owo-mux ctl screenshot [--window main|settings] [--open] [--output <path>]
 Also available via MCP `capture_screenshot` (`CapabilityTier::Orchestrate`, requiring `--allow-orchestrate`).
 
 - By default (when `OWO_MUX_SCREENCAPTURE_BIN` is unset), renders and captures the target GPUI window in-process via macOS Metal `CAMetalLayer` readback (`backend: "metal"`) — requiring zero macOS Screen Recording TCC permissions, zero window popup/focus steal, and working even when the window is occluded or headless — and writes the RGBA PNG atomically with `0o600` permissions.
-- If `--window settings` is requested while Settings is closed: fails cleanly with `execution_failed` unless `--open` is passed, in which case Settings is opened first before capturing.
+- `--window settings` captures the main window showing the `mux` Settings Session. If Settings is closed, it fails cleanly with `execution_failed` unless `--open` is passed, in which case Settings is opened first before capturing. The Metal readback captures GPUI only, so the Settings webview content itself is not in the image; use `/usr/sbin/screencapture -l <window_id>` to see it.
 - When `OWO_MUX_SCREENCAPTURE_BIN` is set (for deterministic offline tests) or in-process Metal capture is unavailable, falls back to client-side `/usr/sbin/screencapture -l <window_id> -x -o <path>`.
 - Defaults `--output` to `~/Library/Caches/owo-mux/screenshots/owo-mux-<window>-<epoch_ms>.png` (`0o700` directory).
 - Returns verified PNG metadata (plus `width`, `height`, and `backend: "metal"` for in-process Metal captures):

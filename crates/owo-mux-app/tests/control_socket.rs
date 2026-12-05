@@ -3716,7 +3716,8 @@ fn ctl_settings_ui_and_screenshot_end_to_end_with_mock_screencapture() -> TestRe
     );
     assert_eq!(
         open_shot_json.get("window_id").and_then(JsonValue::as_u64),
-        Some(1002)
+        // Settings is a webview Session in the main window now (#365).
+        Some(1001)
     );
 
     let tcc_script = write_executable_mock_script(

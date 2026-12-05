@@ -85,7 +85,7 @@ const KNOWN_TERMINAL_SETTINGS_KEYS: [&str; 27] = [
     "clipboard_paste_protection",
 ];
 
-/// Top-level navigation tabs rendered in the OwO Mux Settings window.
+/// OwO Mux Settings tabs; the slug is the `mux` webview Session route (`#/<slug>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsTab {
     #[default]
@@ -97,7 +97,7 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    /// Canonical ordered list of all Settings window tabs.
+    /// Canonical ordered list of all Settings tabs.
     pub const ALL: [Self; 5] = [
         Self::Appearance,
         Self::Terminal,
@@ -117,7 +117,7 @@ impl SettingsTab {
         }
     }
 
-    /// Human-readable tab label rendered in the Settings window segmented bar.
+    /// Human-readable tab label.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",

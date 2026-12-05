@@ -144,7 +144,7 @@ impl DefaultSidebarMode {
         }
     }
 
-    /// Human-readable segmented-control label rendered in the Settings window.
+    /// Human-readable segmented-control label.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Expanded => "Expanded",
@@ -262,7 +262,7 @@ impl StatusBarSettings {
 pub struct AppSettings {
     /// Active workspace-wide Buddy Icon Pack applied to non-overridden Sessions.
     pub icon_pack: IconPackId,
-    /// Active cockpit color Theme Preset applied to both main and Settings windows.
+    /// Active cockpit color Theme Preset.
     pub theme_preset: ThemePreset,
     /// Optional `#RRGGBB` override applied to `ThemeColors::status_attention` (`None` uses the active palette default).
     pub attention_color: Option<u32>,

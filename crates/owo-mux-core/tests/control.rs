@@ -6181,6 +6181,88 @@ fn mcp_navigate_ui_settings_tab_and_validation() -> TestResult {
 }
 
 #[test]
+fn settings_open_lands_on_one_mux_webview_session_not_a_window() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+    let call = |server: &mut McpServer<SimControlServer>, name: &str, args: &str| {
+        call_mcp(
+            server,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#
+            ),
+        )
+        .and_then(|resp| extract_tool_payload(&resp))
+    };
+    let center = |state: &JsonValue, key: &str| {
+        state
+            .get("center_view")
+            .and_then(|c| c.get(key))
+            .and_then(JsonValue::as_str)
+            .map(ToString::to_string)
+    };
+    let mux_sessions = |state: &JsonValue| {
+        state
+            .get("sessions")
+            .and_then(JsonValue::as_array)
+            .map(|sessions| {
+                sessions
+                    .iter()
+                    .filter(|s| {
+                        s.get("webview")
+                            .and_then(|w| w.get("surface"))
+                            .and_then(JsonValue::as_str)
+                            == Some("mux")
+                    })
+                    .count()
+            })
+    };
+    let settings_tab = |state: &JsonValue| {
+        state
+            .get("ui")
+            .and_then(|u| u.get("settings_tab"))
+            .and_then(JsonValue::as_str)
+            .map(ToString::to_string)
+    };
+
+    call(
+        &mut server,
+        "navigate_ui",
+        r#"{"target":"settings","action":"open","tab":"terminal"}"#,
+    )?;
+    let state = call(&mut server, "get_state", "{}")?;
+    assert_eq!(center(&state, "kind").as_deref(), Some("webview_session"));
+    assert_eq!(center(&state, "surface").as_deref(), Some("mux"));
+    assert_eq!(center(&state, "path").as_deref(), Some("terminal"));
+    assert_eq!(mux_sessions(&state), Some(1));
+    assert_eq!(settings_tab(&state).as_deref(), Some("terminal"));
+
+    call(
+        &mut server,
+        "navigate_ui",
+        r#"{"target":"settings","action":"open","tab":"hosts"}"#,
+    )?;
+    call(
+        &mut server,
+        "navigate_ui",
+        r#"{"target":"settings","action":"open"}"#,
+    )?;
+    let state = call(&mut server, "get_state", "{}")?;
+    assert_eq!(center(&state, "path").as_deref(), Some("hosts"));
+    assert_eq!(mux_sessions(&state), Some(1));
+    assert_eq!(settings_tab(&state).as_deref(), Some("hosts"));
+
+    call(
+        &mut server,
+        "navigate_ui",
+        r#"{"target":"settings","action":"close"}"#,
+    )?;
+    let state = call(&mut server, "get_state", "{}")?;
+    assert_eq!(center(&state, "kind").as_deref(), Some("terminal"));
+    assert_eq!(mux_sessions(&state), Some(0));
+    Ok(())
+}
+
+#[test]
 fn open_ui_surface_opens_webview_sessions_refocuses_existing_and_rejects_bad_input() -> TestResult {
     let sim = SimControlServer::new_with_local_session()?;
     let mut server = McpServer::new(McpPolicy::default(), sim);
