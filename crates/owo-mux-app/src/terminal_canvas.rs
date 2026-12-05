@@ -1621,7 +1621,11 @@ impl TerminalSelectionState {
         let Some(bounds) = self.canvas_bounds else {
             return 0;
         };
-        let zone = self.padding_y_px.max(MIN_DRAG_AUTOSCROLL_EDGE_PX);
+        // Capped at a third of the height so a short canvas keeps a middle band that does not scroll.
+        let zone = self
+            .padding_y_px
+            .max(MIN_DRAG_AUTOSCROLL_EDGE_PX)
+            .min(f32::from(bounds.size.height) / 3.0);
         let y = f32::from(position.y);
         let top = f32::from(bounds.origin.y) + zone;
         let bottom = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - zone;
@@ -1687,6 +1691,13 @@ impl TerminalSelectionState {
     /// Returns `true` while a local text-selection drag is in progress.
     pub const fn is_dragging(&self) -> bool {
         self.drag_anchor.is_some()
+    }
+
+    /// Returns `true` while a local text-selection drag is in progress for `session_id`.
+    pub fn is_dragging_session(&self, session_id: Option<SessionId>) -> bool {
+        self.drag_anchor
+            .as_ref()
+            .is_some_and(|(drag_session_id, _)| session_id.as_ref() == Some(drag_session_id))
     }
 
     /// Returns `true` when `position` lies within the latest painted terminal canvas bounds.
@@ -3949,6 +3960,20 @@ mod tests {
         assert_eq!(
             state.drag_autoscroll_lines(Point::new(px(120.0), px(f32::NAN))),
             0
+        );
+
+        let short = Bounds::new(
+            Point::new(px(100.0), px(50.0)),
+            Size::new(px(120.0), px(60.0)),
+        );
+        state.update_geometry_with_padding(short, 8.0, 20.0, 10.0, 48.0);
+        assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(80.0))),
+            0
+        );
+        assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(65.0))),
+            -1
         );
     }
 

@@ -15252,7 +15252,8 @@ impl CockpitShell {
         let Some(autoscroll) = self.drag_autoscroll else {
             return false;
         };
-        let lines = if self.terminal_selection.is_dragging() {
+        let active_id = self.runtime.controller().active_session_id();
+        let lines = if self.terminal_selection.is_dragging_session(active_id) {
             self.terminal_selection
                 .drag_autoscroll_lines(autoscroll.pointer)
         } else {
@@ -15268,6 +15269,10 @@ impl CockpitShell {
             DragAutoscrollTick::Wait => return true,
             DragAutoscrollTick::Scroll { lines, dirty } => (lines, dirty),
         };
+        let before = self
+            .cached_snapshot
+            .as_deref()
+            .map(|snapshot| snapshot.scrollback);
         if let Err(err) = self
             .runtime
             .scroll_active_viewport(TerminalScroll::Delta(lines))
@@ -15283,7 +15288,16 @@ impl CockpitShell {
             cx.notify();
             return false;
         }
-        let active_id = self.runtime.controller().active_session_id();
+        // Disarm at the scrollback top or live bottom instead of rebuilding a snapshot every 15 ms; the next move re-arms.
+        if self
+            .cached_snapshot
+            .as_deref()
+            .map(|snapshot| snapshot.scrollback)
+            == before
+        {
+            self.drag_autoscroll = None;
+            return false;
+        }
         self.terminal_selection.handle_mouse_drag(
             active_id,
             autoscroll.pointer,
@@ -15305,8 +15319,6 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Also covers a paused display link that never ran the Stop frame, so the next drag can re-arm.
-        self.drag_autoscroll = None;
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
             cx.notify();
