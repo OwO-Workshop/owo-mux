@@ -36,7 +36,7 @@ use owo_mux_core::{
 use terminal_canvas::{
     ShapedRowCache, TERMINAL_PADDING_PX, TerminalPaintSurface, TerminalRenderConfig,
     TerminalSelectionState, accumulate_scroll_lines, measure_cell_width_with_config,
-    paint_terminal_snapshot_to_surface,
+    paint_terminal_snapshot_to_surface, smooth_scroll_layout,
 };
 
 /// Grids measured: the default 120×40 pane and a 4K-wide 220×65 pane.
@@ -176,13 +176,25 @@ impl Pane {
 
     /// Paints `snapshot` with `selection`'s highlight through the paint-prep surface.
     fn paint(&mut self, snapshot: &TerminalSnapshot, selection: &TerminalSelectionState) {
-        let colors = self.config.resolved_selection_colors(self.theme);
+        let (bounds, config) = (self.bounds, self.config.clone());
+        self.paint_at(bounds, &config, snapshot, selection);
+    }
+
+    /// Paints `snapshot` into `bounds` under `config` with `selection`'s highlight through the paint-prep surface.
+    fn paint_at(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        config: &TerminalRenderConfig,
+        snapshot: &TerminalSnapshot,
+        selection: &TerminalSelectionState,
+    ) {
+        let colors = config.resolved_selection_colors(self.theme);
         paint_terminal_snapshot_to_surface(
-            self.bounds,
+            bounds,
             Some(SESSION),
             snapshot,
             self.theme,
-            &self.config,
+            config,
             self.cell_width,
             true,
             selection
@@ -339,6 +351,65 @@ fn bench_wheel(
     report(label, grid, &samples, &format!("scrollback_rows={held}"))
 }
 
+/// Times trackpad events as the app paints them since #407: every event repaints the grid at its pixel offset plus
+/// the row it reveals, which is read from Ghostty once per whole-line step or direction change.
+fn bench_wheel_smooth(pane: &mut Pane, grid: &str) -> Result<(), Box<dyn Error>> {
+    let line_height = pane.config.sanitized_line_height_px();
+    let padding_y = pane.config.sanitized_padding_y_px();
+    let edge_config = TerminalRenderConfig {
+        padding_y_px: 0.0,
+        ..pane.config.clone()
+    };
+    let selection = TerminalSelectionState::new(f32::from(pane.cell_width));
+    pane.terminal.scroll_viewport(TerminalScroll::Bottom)?;
+    let mut remainder = 0.0f32;
+    let mut edge: Option<(bool, Option<TerminalSnapshot>)> = None;
+    let mut samples = Vec::with_capacity(INPUT_EVENTS);
+    for event in 0..INPUT_EVENTS {
+        let delta = if event < INPUT_EVENTS / 2 {
+            TRACKPAD_PX_PER_EVENT
+        } else {
+            -TRACKPAD_PX_PER_EVENT
+        };
+        let start = Instant::now();
+        let (lines, next) = accumulate_scroll_lines(remainder, delta, line_height);
+        remainder = next;
+        if lines != 0 {
+            pane.terminal
+                .scroll_viewport(TerminalScroll::Delta(-lines))?;
+            edge = None;
+        }
+        let snapshot = pane.terminal.snapshot_shared()?;
+        let above = remainder > 0.0;
+        if edge.as_ref().is_none_or(|(cached, _)| *cached != above) {
+            edge = Some((above, pane.terminal.viewport_edge_row(above)?));
+        }
+        match edge.as_ref().and_then(|(_, row)| row.as_ref()) {
+            Some(edge_row) if remainder != 0.0 => {
+                let layout = smooth_scroll_layout(
+                    pane.bounds,
+                    snapshot.rows,
+                    line_height,
+                    padding_y,
+                    remainder,
+                );
+                let config = pane.config.clone();
+                pane.paint_at(layout.grid, &config, &snapshot, &selection);
+                pane.paint_at(layout.edge_row, &edge_config, edge_row, &selection);
+            }
+            _ => pane.paint(&snapshot, &selection),
+        }
+        samples.push(start.elapsed().as_secs_f64() * US_PER_SEC);
+    }
+    let held = pane.scrollback_rows()?;
+    report(
+        "wheel_pixels_smooth",
+        grid,
+        &samples,
+        &format!("scrollback_rows={held}"),
+    )
+}
+
 /// Times drag-selection events: a sweep inside the viewport, then edge autoscroll up through the scrollback.
 fn bench_drag(pane: &mut Pane, grid: &str, rows: u16) -> Result<(), Box<dyn Error>> {
     let line_height = pane.config.sanitized_line_height_px();
@@ -425,6 +496,7 @@ fn run(text_system: &Arc<WindowTextSystem>, cell_width: Pixels) -> Result<(), Bo
         let input_scenarios = [
             "wheel_lines",
             "wheel_pixels",
+            "wheel_pixels_smooth",
             "drag_select",
             "drag_autoscroll",
         ];
@@ -443,6 +515,7 @@ fn run(text_system: &Arc<WindowTextSystem>, cell_width: Pixels) -> Result<(), Bo
             &label,
         )?;
         bench_wheel("wheel_pixels", TRACKPAD_PX_PER_EVENT, &mut pane, &label)?;
+        bench_wheel_smooth(&mut pane, &label)?;
         bench_drag(&mut pane, &label, grid.1)?;
     }
     Ok(())
