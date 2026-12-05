@@ -206,7 +206,7 @@ pub use debug_perf::{
     ECHO_LATENCY_MAX_SAMPLE, ECHO_LATENCY_RING_CAPACITY, EchoLatencyEstimator, EchoLatencySummary,
     FRAME_TIME_GOOD_MAX_MS, FRAME_TIME_GRAPH_CEILING_MS, FRAME_TIME_WARN_MAX_MS, FrameTimeTier,
     FrameTimingBar, FrameTimingRingBuffer, FrameTimingSummary, PtyThroughputTracker,
-    debug_hud_next_deadline_ms, frame_time_tier, run_debug_benchmark_suite,
+    debug_hud_next_deadline_ms, frame_time_tier, is_echo_probe_input, run_debug_benchmark_suite,
 };
 pub use domain::{
     Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies,

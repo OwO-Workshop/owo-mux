@@ -20,8 +20,8 @@ use owo_mux_core::{
     encode_capture_pane, encode_detach_client, encode_kill_pane, encode_list_panes,
     encode_new_window, encode_new_window_with_env, encode_refresh_client_pause_after,
     encode_refresh_client_size, encode_send_keys_hex, encode_set_remain_on_exit,
-    is_idle_shell_command, parse_pane_list, parse_pane_row, prepare_ssh_control_socket_dir,
-    validate_pane_id, validate_window_id,
+    is_echo_probe_input, is_idle_shell_command, parse_pane_list, parse_pane_row,
+    prepare_ssh_control_socket_dir, validate_pane_id, validate_window_id,
 };
 
 use crate::agent_shim::zsh_shim_env;
@@ -1059,7 +1059,7 @@ pub struct RemoteTmuxSessionBackend {
     queued_commands: Arc<AtomicUsize>,
     output_rxs: BTreeMap<SessionId, Receiver<Vec<u8>>>,
     bg_poll_cursor: usize,
-    /// Keystroke-to-first-output estimators, stamped in `write_input` and closed in `poll_events_prioritized`.
+    /// Keystroke-to-first-output estimators, stamped in `write_input` and closed in `poll_events_prioritized`; local tmux panes fill them too but only remote ones are read.
     echo_latency: HashMap<SessionId, EchoLatencyEstimator>,
     lifecycle_rx: Receiver<SessionOutputEvent>,
     discovered_rx: Receiver<DiscoveredRemotePane>,
@@ -1743,10 +1743,12 @@ impl SessionBackend for RemoteTmuxSessionBackend {
                 bytes: bytes.to_vec(),
             },
         )?;
-        self.echo_latency
-            .entry(session_id)
-            .or_default()
-            .record_input(Instant::now());
+        if is_echo_probe_input(bytes) {
+            self.echo_latency
+                .entry(session_id)
+                .or_default()
+                .record_input(Instant::now());
+        }
         Ok(())
     }
 

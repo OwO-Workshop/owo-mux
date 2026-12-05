@@ -334,6 +334,13 @@ pub const ECHO_LATENCY_RING_CAPACITY: usize = 64;
 /// Longest input-to-output gap still counted as an echo; longer gaps are input that never echoed (password prompts, stalled links).
 pub const ECHO_LATENCY_MAX_SAMPLE: Duration = Duration::from_secs(2);
 
+/// Returns `true` for writes worth timing as an echo: non-empty and free of `ESC`.
+///
+/// Terminal query replies, focus reports, bracketed pastes and arrow keys all start with `ESC` and echo nothing (or not right away).
+pub fn is_echo_probe_input(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && !bytes.contains(&0x1b)
+}
+
 /// Rolling echo-latency percentiles for one pane, from `EchoLatencyEstimator::summary`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EchoLatencySummary {
@@ -373,9 +380,14 @@ impl EchoLatencyEstimator {
         }
     }
 
-    /// Notes input written to the pane at `now`; keeps the earlier stamp if one is still unanswered.
+    /// Notes input written to the pane at `now`; keeps the earlier stamp while it can still be answered.
     pub fn record_input(&mut self, now: Instant) {
-        self.pending_input.get_or_insert(now);
+        if self
+            .pending_input
+            .is_none_or(|sent| now.saturating_duration_since(sent) > ECHO_LATENCY_MAX_SAMPLE)
+        {
+            self.pending_input = Some(now);
+        }
     }
 
     /// Notes output read from the pane at `now`, closing the pending sample if there is one.
@@ -571,7 +583,7 @@ pub struct DebugHudSnapshot {
     pub active_sessions_count: usize,
     /// Optional remote SSH/tmux RTT or poll latency in milliseconds when the active Session is remote.
     pub remote_latency_ms: Option<u32>,
-    /// Keystroke-to-first-output latency of the active Session when it is a remote pane with samples.
+    /// Keystroke-to-first-output latency of the active Session when it is a remote pane with samples, as seen by the UI thread.
     pub echo_latency: Option<EchoLatencySummary>,
     /// Active ambient visualization preset label (or `"Hidden"`).
     pub ambient_preset_label: String,

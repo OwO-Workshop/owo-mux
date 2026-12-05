@@ -88,9 +88,10 @@ pub(crate) fn format_debug_hud_session_line(snapshot: &DebugHudSnapshot) -> Stri
     }
     if let Some(echo) = snapshot.echo_latency {
         line.push_str(&format!(
-            " · Echo p50/p90: {}/{}ms",
+            " · Echo p50/p90: {}/{}ms ({})",
             echo.p50.as_millis(),
-            echo.p90.as_millis()
+            echo.p90.as_millis(),
+            echo.sample_count
         ));
     }
     line
@@ -652,7 +653,7 @@ mod tests {
         };
         assert_eq!(
             format_debug_hud_session_line(&remote),
-            "Session: shell · Host: devbox · RTT: 31ms · Echo p50/p90: 42/88ms"
+            "Session: shell · Host: devbox · RTT: 31ms · Echo p50/p90: 42/88ms (12)"
         );
     }
 }

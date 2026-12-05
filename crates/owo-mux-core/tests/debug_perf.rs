@@ -5,7 +5,7 @@ use owo_mux_core::{
     ECHO_LATENCY_MAX_SAMPLE, ECHO_LATENCY_RING_CAPACITY, EchoLatencyEstimator, EchoLatencySummary,
     FRAME_TIME_GOOD_MAX_MS, FRAME_TIME_WARN_MAX_MS, FrameTimeTier, FrameTimingBar,
     FrameTimingRingBuffer, PtyThroughputTracker, SimTerminalBackend, TerminalBackend, TerminalSize,
-    debug_hud_next_deadline_ms, frame_time_tier, run_debug_benchmark_suite,
+    debug_hud_next_deadline_ms, frame_time_tier, is_echo_probe_input, run_debug_benchmark_suite,
 };
 
 /// Builds the 120x40 simulated terminal the suite feeds in tests.
@@ -270,6 +270,40 @@ fn echo_latency_estimator_drops_inputs_that_never_echo() {
         Some(ECHO_LATENCY_MAX_SAMPLE),
         "the bound is inclusive"
     );
+}
+
+#[test]
+fn echo_latency_estimator_restamps_an_input_that_never_echoed() {
+    let t0 = Instant::now();
+    let mut echo = EchoLatencyEstimator::new();
+    echo.record_input(t0);
+    let retyped = t0 + ECHO_LATENCY_MAX_SAMPLE + Duration::from_secs(60);
+    echo.record_input(retyped);
+    echo.record_output(retyped + Duration::from_millis(30));
+    assert_eq!(
+        echo.summary().map(|s| s.p50),
+        Some(Duration::from_millis(30))
+    );
+}
+
+#[test]
+fn echo_probe_input_is_plain_typing_not_escape_sequences() {
+    assert!(is_echo_probe_input(b"a"));
+    assert!(is_echo_probe_input(b"\r"));
+    assert!(is_echo_probe_input(b"\x7f"));
+    assert!(is_echo_probe_input("é".as_bytes()));
+    assert!(!is_echo_probe_input(b""));
+    assert!(!is_echo_probe_input(b"\x1b[?62;22c"), "DA reply");
+    assert!(
+        !is_echo_probe_input(b"\x1b[12;40R"),
+        "cursor position report"
+    );
+    assert!(!is_echo_probe_input(b"\x1b[I"), "focus in");
+    assert!(
+        !is_echo_probe_input(b"\x1b[200~paste\x1b[201~"),
+        "bracketed paste"
+    );
+    assert!(!is_echo_probe_input(b"\x1b[A"), "arrow key");
 }
 
 #[test]
