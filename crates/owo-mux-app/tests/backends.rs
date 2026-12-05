@@ -1297,3 +1297,14 @@ fn local_pty_output_burst_drains_in_budgeted_ordered_polls_with_input_between()
     assert!(output_polls > 1, "burst must span several polls");
     Ok(())
 }
+
+#[test]
+fn ghostty_debug_benchmark_suite_parses_vt_through_ghostty() -> Result<(), CoreError> {
+    let report = owo_mux_app::run_ghostty_debug_benchmark_suite()?;
+    let vt = report.results.first();
+    assert_eq!(vt.map(|m| m.name.as_str()), Some("vt_parse_throughput"));
+    let label = vt.map(|m| m.value_label.as_str()).unwrap_or_default();
+    assert!(!label.starts_with("error:"), "ghostty feed failed: {label}");
+    eprintln!("vt_parse_throughput via ghostty: {label}");
+    Ok(())
+}

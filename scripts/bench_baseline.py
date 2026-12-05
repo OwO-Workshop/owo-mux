@@ -20,6 +20,9 @@ THRESHOLD = 0.10
 EXIT_REGRESSION = 1
 EXIT_USAGE = 2
 EXIT_NO_BASELINE = 3
+# Below ~1 us a p50 is a handful of 41.67 ns Apple timer ticks, so 10% is pure quantization noise.
+MIN_GATED_US = 1.0
+US_PER_UNIT = {"ns": 0.001, "us": 1.0, "ms": 1_000.0, "s": 1_000_000.0}
 # ProcessInfo.thermalState values that mean macOS is throttling the CPU.
 THROTTLED_STATES = {"serious", "critical"}
 
@@ -92,11 +95,16 @@ def latest_baseline(baseline_dir: pathlib.Path) -> tuple[pathlib.Path, dict] | N
 
 
 def regressions(baseline: dict, current: dict, threshold: float) -> list[tuple[str, float, float, float]]:
-    """`(id, baseline_p50, current_p50, ratio)` for shared metrics whose p50 grew by more than `threshold`."""
+    """`(id, baseline_p50, current_p50, ratio)` for shared metrics whose p50 grew by more than `threshold`.
+
+    Metrics with a baseline p50 under `MIN_GATED_US` (or an unknown unit) are skipped as timer noise.
+    """
     found = []
     for metric_id, cur in sorted(current["metrics"].items()):
         base = baseline["metrics"].get(metric_id)
-        if base is None or base.get("unit") != cur.get("unit") or base["p50"] <= 0:
+        if base is None or base.get("unit") != cur.get("unit"):
+            continue
+        if base["p50"] * US_PER_UNIT.get(base.get("unit"), 0.0) < MIN_GATED_US:
             continue
         ratio = cur["p50"] / base["p50"]
         if ratio > 1.0 + threshold:

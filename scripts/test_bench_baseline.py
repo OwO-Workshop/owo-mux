@@ -119,9 +119,9 @@ class CompareTest(unittest.TestCase):
         cur = doc({"fast": metric(111.0), "edge": metric(110.0), "better": metric(50.0), "new": metric(9.0)}, "2026-12-05T00:00:00Z")
         self.assertEqual(bb.regressions(base, cur, 0.10), [("fast", 100.0, 111.0, 1.11)])
 
-    def test_unit_mismatch_and_zero_baseline_are_skipped(self):
-        base = doc({"a": metric(100.0, "ms"), "z": metric(0.0)}, "t")
-        cur = doc({"a": metric(500.0, "us"), "z": metric(5.0)}, "t")
+    def test_unit_mismatch_timer_noise_and_unknown_units_are_skipped(self):
+        base = doc({"a": metric(100.0, "ms"), "z": metric(0.0), "tick": metric(0.041), "ns": metric(900.0, "ns"), "odd": metric(5.0, "MiB/s")}, "t")
+        cur = doc({"a": metric(500.0, "us"), "z": metric(5.0), "tick": metric(0.083), "ns": metric(2000.0, "ns"), "odd": metric(50.0, "MiB/s")}, "t")
         self.assertEqual(bb.regressions(base, cur, 0.10), [])
 
     def test_latest_baseline_wins_and_other_schemas_are_ignored(self):
