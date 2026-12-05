@@ -54,6 +54,10 @@ harness = false
 name = "ambient_bench"
 harness = false
 
+[[bench]]
+name = "frame_e2e"
+harness = false
+
 [features]
 default = ["runtime-shaders"]
 # Fallback to runtime MSL shader compilation when Xcode's downloadable Metal Toolchain is absent.

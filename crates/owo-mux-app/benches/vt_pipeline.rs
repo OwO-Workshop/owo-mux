@@ -1,6 +1,6 @@
 //! Microbenchmark for `GhosttyTerminalBackend::feed_bytes`, `OscSignalScanner::feed`,
 //! `ArtifactStreamScanner::feed`, and `TmuxControlParser::feed` + `TmuxPassthroughUnwrapper::feed`
-//! across 10 MiB synthetic corpora at 8 KiB and 64 KiB chunk sizes.
+//! across 10 MiB synthetic corpora and repeated real Claude Code / agy captures at 8 KiB and 64 KiB chunk sizes.
 
 mod common;
 
@@ -10,9 +10,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use common::{
-    BYTES_PER_KIB, BYTES_PER_KIB_USIZE, BYTES_PER_MIB, DEFAULT_CELL_HEIGHT_PX,
+    AGENT_CAPTURES, BYTES_PER_KIB, BYTES_PER_KIB_USIZE, BYTES_PER_MIB, DEFAULT_CELL_HEIGHT_PX,
     DEFAULT_CELL_WIDTH_PX, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MIN_SAMPLES, MS_PER_SEC,
-    NS_PER_SEC, WARMUP_ITERS, percentile_f64,
+    NS_PER_SEC, WARMUP_ITERS, load_capture, percentile_f64,
 };
 use owo_mux_app::GhosttyTerminalBackend;
 use owo_mux_core::{
@@ -340,11 +340,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         DEFAULT_CELL_WIDTH_PX,
         DEFAULT_CELL_HEIGHT_PX,
     )?;
-    let corpora: [(&str, Vec<u8>); 3] = [
+    let mut corpora: Vec<(&str, Vec<u8>)> = vec![
         ("plain_ascii", build_plain_ascii_corpus()),
         ("dense_sgr", build_dense_sgr_corpus()),
         ("osc_7501_133", build_osc_signal_corpus()),
     ];
+    for name in AGENT_CAPTURES {
+        let capture = load_capture(name)?;
+        corpora.push((name, build_corpus(&[capture.as_slice()], true)));
+    }
     let tmux_corpora: [(&str, Vec<u8>); 3] = [
         ("tmux_plain", build_tmux_plain_corpus()),
         ("tmux_mixed", build_tmux_mixed_corpus()),

@@ -38,6 +38,19 @@ pub const NS_PER_SEC: f64 = 1_000_000_000.0;
 pub const NS_PER_SEC_U128: u128 = 1_000_000_000;
 /// Nanoseconds per microsecond.
 pub const NS_PER_US: f64 = 1_000.0;
+/// Scrubbed real agent byte captures under `benches/fixtures/` (recorded with tmux `pipe-pane`, #373).
+pub const AGENT_CAPTURES: [&str; 4] =
+    ["claude_reply", "claude_redraw", "agy_session", "agy_redraw"];
+
+/// Reads the `benches/fixtures/<name>.vt` capture.
+pub fn load_capture(name: &str) -> std::io::Result<Vec<u8>> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("benches/fixtures")
+        .join(format!("{name}.vt"));
+    std::fs::read(&path)
+        .map_err(|err| std::io::Error::new(err.kind(), format!("{}: {err}", path.display())))
+}
+
 /// Percent denominator used for nearest-rank percentile indexing.
 const PERCENT_DENOM: usize = 100;
 /// Minimum timed samples every recorded metric must collect.
