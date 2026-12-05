@@ -75,6 +75,27 @@ fn compact_hud_label(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Formats the Session line: title, Host, and the remote RTT and echo p50/p90 when known.
+pub(crate) fn format_debug_hud_session_line(snapshot: &DebugHudSnapshot) -> String {
+    let session_title =
+        compact_hud_label(&snapshot.active_session_title, DEBUG_HUD_MAX_TITLE_CHARS);
+    let mut line = format!(
+        "Session: {session_title} · Host: {}",
+        snapshot.active_host_label
+    );
+    if let Some(rtt_ms) = snapshot.remote_latency_ms {
+        line.push_str(&format!(" · RTT: {rtt_ms}ms"));
+    }
+    if let Some(echo) = snapshot.echo_latency {
+        line.push_str(&format!(
+            " · Echo p50/p90: {}/{}ms",
+            echo.p50.as_millis(),
+            echo.p90.as_millis()
+        ));
+    }
+    line
+}
+
 /// Formats the optional active-Host CPU / RAM / Disk telemetry line when a `SystemMetricsSnapshot` is available.
 pub(crate) fn format_debug_hud_host_metrics_line(snapshot: &DebugHudSnapshot) -> Option<String> {
     let mut parts: Vec<String> = Vec::with_capacity(3);
@@ -197,18 +218,7 @@ pub(crate) fn render_debug_hud_left_overlay(
         snapshot.last_vt_parse_us
     );
 
-    let session_title =
-        compact_hud_label(&snapshot.active_session_title, DEBUG_HUD_MAX_TITLE_CHARS);
-    let session_line = match snapshot.remote_latency_ms {
-        Some(rtt_ms) => format!(
-            "Session: {session_title} · Host: {} · RTT: {rtt_ms}ms",
-            snapshot.active_host_label
-        ),
-        None => format!(
-            "Session: {session_title} · Host: {}",
-            snapshot.active_host_label
-        ),
-    };
+    let session_line = format_debug_hud_session_line(snapshot);
 
     let ambient_desc = if snapshot.ambient_hz > 0 {
         format!(
@@ -560,13 +570,13 @@ pub(crate) fn render_debug_hud_right_overlay(
 #[cfg(test)]
 mod tests {
     use owo_mux_core::{
-        DebugHudSnapshot, FRAME_TIME_GOOD_MAX_MS, FRAME_TIME_WARN_MAX_MS, FrameTimeTier,
-        FrameTimingSummary, ThemeColors, ThemePreset,
+        DebugHudSnapshot, EchoLatencySummary, FRAME_TIME_GOOD_MAX_MS, FRAME_TIME_WARN_MAX_MS,
+        FrameTimeTier, FrameTimingSummary, ThemeColors, ThemePreset,
     };
 
     use super::{
         DEBUG_HUD_EDGE_INSET_PX, debug_hud_guide_bottom_px, debug_hud_tier_color,
-        debug_hud_top_offset_px, format_debug_hud_host_metrics_line,
+        debug_hud_top_offset_px, format_debug_hud_host_metrics_line, format_debug_hud_session_line,
     };
     use crate::theme::AMBIENT_SLIVER_HEIGHT_PX;
 
@@ -607,6 +617,7 @@ mod tests {
             grid_rows: 36,
             active_sessions_count: 1,
             remote_latency_ms: None,
+            echo_latency: None,
             ambient_preset_label: "Aurora Drift".into(),
             ambient_hz: 24,
             center_stage_kind: "Terminal".into(),
@@ -623,6 +634,25 @@ mod tests {
         assert!(
             line.as_deref()
                 .is_some_and(|text| { text.contains("CPU 24.5%") && text.contains("RAM") })
+        );
+
+        assert_eq!(
+            format_debug_hud_session_line(&snapshot),
+            "Session: shell · Host: Local"
+        );
+        let remote = DebugHudSnapshot {
+            active_host_label: "devbox".into(),
+            remote_latency_ms: Some(31),
+            echo_latency: Some(EchoLatencySummary {
+                sample_count: 12,
+                p50: std::time::Duration::from_micros(42_400),
+                p90: std::time::Duration::from_millis(88),
+            }),
+            ..snapshot
+        };
+        assert_eq!(
+            format_debug_hud_session_line(&remote),
+            "Session: shell · Host: devbox · RTT: 31ms · Echo p50/p90: 42/88ms"
         );
     }
 }

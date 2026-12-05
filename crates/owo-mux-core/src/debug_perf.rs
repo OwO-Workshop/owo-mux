@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::hint::black_box;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::ambient::{
     AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_WIDTH, AmbientPreset, render_ambient_frame,
@@ -329,6 +329,89 @@ const fn nearest_rank_index(len: usize, percentile: usize) -> usize {
     if idx >= len { len - 1 } else { idx }
 }
 
+/// Number of recent echo samples `EchoLatencyEstimator` keeps per pane.
+pub const ECHO_LATENCY_RING_CAPACITY: usize = 64;
+/// Longest input-to-output gap still counted as an echo; longer gaps are input that never echoed (password prompts, stalled links).
+pub const ECHO_LATENCY_MAX_SAMPLE: Duration = Duration::from_secs(2);
+
+/// Rolling echo-latency percentiles for one pane, from `EchoLatencyEstimator::summary`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EchoLatencySummary {
+    /// Number of samples in the window (`1..=ECHO_LATENCY_RING_CAPACITY`).
+    pub sample_count: usize,
+    /// Median keystroke-to-first-output latency (nearest-rank).
+    pub p50: Duration,
+    /// 90th-percentile keystroke-to-first-output latency (nearest-rank).
+    pub p90: Duration,
+}
+
+/// Per-pane keystroke-to-first-output latency estimator with caller-supplied timestamps.
+///
+/// The first input with no output since stamps the pending sample; the next output closes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EchoLatencyEstimator {
+    pending_input: Option<Instant>,
+    samples_us: [u32; ECHO_LATENCY_RING_CAPACITY],
+    head: usize,
+    len: usize,
+}
+
+impl Default for EchoLatencyEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EchoLatencyEstimator {
+    /// Creates an estimator with no samples and no pending input.
+    pub const fn new() -> Self {
+        Self {
+            pending_input: None,
+            samples_us: [0; ECHO_LATENCY_RING_CAPACITY],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// Notes input written to the pane at `now`; keeps the earlier stamp if one is still unanswered.
+    pub fn record_input(&mut self, now: Instant) {
+        self.pending_input.get_or_insert(now);
+    }
+
+    /// Notes output read from the pane at `now`, closing the pending sample if there is one.
+    pub fn record_output(&mut self, now: Instant) {
+        let Some(sent) = self.pending_input.take() else {
+            return;
+        };
+        let latency = now.saturating_duration_since(sent);
+        if latency > ECHO_LATENCY_MAX_SAMPLE {
+            return;
+        }
+        self.samples_us[self.head] = u32::try_from(latency.as_micros()).unwrap_or(u32::MAX);
+        self.head = (self.head + 1) % ECHO_LATENCY_RING_CAPACITY;
+        self.len = (self.len + 1).min(ECHO_LATENCY_RING_CAPACITY);
+    }
+
+    /// Returns `p50` / `p90` over the window, or `None` before the first sample.
+    pub fn summary(&self) -> Option<EchoLatencySummary> {
+        if self.len == 0 {
+            return None;
+        }
+        let mut sorted = [0u32; ECHO_LATENCY_RING_CAPACITY];
+        sorted[..self.len].copy_from_slice(&self.samples_us[..self.len]);
+        let active = &mut sorted[..self.len];
+        active.sort_unstable();
+        let at = |percentile| {
+            Duration::from_micros(u64::from(active[nearest_rank_index(self.len, percentile)]))
+        };
+        Some(EchoLatencySummary {
+            sample_count: self.len,
+            p50: at(50),
+            p90: at(90),
+        })
+    }
+}
+
 /// Fixed-size rolling 1-second PTY throughput and VT parse duration tracker (zero heap allocations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PtyThroughputTracker {
@@ -488,6 +571,8 @@ pub struct DebugHudSnapshot {
     pub active_sessions_count: usize,
     /// Optional remote SSH/tmux RTT or poll latency in milliseconds when the active Session is remote.
     pub remote_latency_ms: Option<u32>,
+    /// Keystroke-to-first-output latency of the active Session when it is a remote pane with samples.
+    pub echo_latency: Option<EchoLatencySummary>,
     /// Active ambient visualization preset label (or `"Hidden"`).
     pub ambient_preset_label: String,
     /// Active ambient animation rate in Hz (`0` when hidden).

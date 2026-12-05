@@ -9077,6 +9077,9 @@ impl CockpitShell {
             grid_rows: viewport_size.rows(),
             active_sessions_count: controller.sessions().len(),
             remote_latency_ms,
+            echo_latency: controller
+                .active_session_id()
+                .and_then(|id| self.runtime.session_backend().echo_latency(id)),
             ambient_preset_label,
             ambient_hz,
             center_stage_kind,

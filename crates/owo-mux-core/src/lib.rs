@@ -203,6 +203,7 @@ pub use daily_audit::{
 pub use debug_perf::{
     DEBUG_FRAME_RING_CAPACITY, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
     DEBUG_MODE_REQUIRED_ERROR, DebugBenchmarkMetric, DebugBenchmarkSuiteReport, DebugHudSnapshot,
+    ECHO_LATENCY_MAX_SAMPLE, ECHO_LATENCY_RING_CAPACITY, EchoLatencyEstimator, EchoLatencySummary,
     FRAME_TIME_GOOD_MAX_MS, FRAME_TIME_GRAPH_CEILING_MS, FRAME_TIME_WARN_MAX_MS, FrameTimeTier,
     FrameTimingBar, FrameTimingRingBuffer, FrameTimingSummary, PtyThroughputTracker,
     debug_hud_next_deadline_ms, frame_time_tier, run_debug_benchmark_suite,
