@@ -1655,6 +1655,12 @@ fn runtime_manual_sidebar_rename_survives_spinner_and_every_later_osc_or_pane_ti
         session_title(&runtime, session_id).as_deref(),
         Some("My Custom Tab")
     );
+
+    runtime.rename_session(session_id, String::new())?;
+    assert_eq!(
+        session_title(&runtime, session_id).as_deref(),
+        Some("Release Prep")
+    );
     Ok(())
 }
 

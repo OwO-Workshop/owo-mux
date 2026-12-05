@@ -1094,6 +1094,10 @@ impl CockpitController {
             .ok_or(CoreError::UnknownSession(session_id))?;
         session.title = trimmed.to_string();
         session.user_named = true;
+        if session.adopted_prior_title.is_some() {
+            // Release and persistence restore this title, so the user's rename must land here too.
+            session.adopted_prior_title = Some(trimmed.to_string());
+        }
         Ok(())
     }
 

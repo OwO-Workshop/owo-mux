@@ -679,6 +679,9 @@ where
         if title.trim().is_empty() {
             self.controller.set_session_user_named(session_id, false)?;
             self.last_terminal_normalized_title.remove(&session_id);
+            if let Some(pane_title) = self.session_backend.session_pane_title(session_id) {
+                self.sync_session_title_from_terminal(session_id, &pane_title, true)?;
+            }
             return Ok(());
         }
         self.controller.set_session_title(session_id, title)?;

@@ -1072,10 +1072,11 @@ fn user_named_session_title_is_immune_to_auto_title_paths_until_cleared() -> Res
         controller.session(shell).map(|s| s.title.as_str()),
         Some("My Pick")
     );
+    controller.set_session_title(shell, "Renamed While Adopted".into())?;
     controller.release_external_app_session(shell)?;
     assert_eq!(
         controller.session(shell).map(|s| s.title.as_str()),
-        Some("My Pick")
+        Some("Renamed While Adopted")
     );
 
     let ext = controller.register_external_app_session(
