@@ -27,7 +27,7 @@ use owo_mux_core::{
     MAX_TERMINAL_PADDING_PX, MIN_CURSOR_OPACITY_PERCENT, MIN_MINIMUM_CONTRAST_TENTHS,
     MIN_MOUSE_SCROLL_MULTIPLIER, MIN_TERMINAL_LINE_HEIGHT_PERCENT, MIN_TERMINAL_PADDING_PX,
     McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, OwOUiSurface, OwOUiWebViewTarget,
-    PopoverAction,
+    PopoverAction, SpeakTabMode,
     RepoSlug, RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus, SettingsTab, SidebarMode,
     StatusBarSettingsUpdate, TerminalClipboardWritePolicy, TerminalCursorStyle,
     TerminalPalettePreset, TerminalSettingsUpdate, ThemeOverrides, ThemePreset, TicketId,
@@ -217,9 +217,12 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl tickets dispatch <ticket_id> [--host <id>] [--agent <profile|cmd>]
   owo-mux ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <profile|cmd> | confirm | cancel)
   owo-mux ctl settings get
-  owo-mux ctl settings set|update [--theme <preset|custom_id>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <owo_standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--terminal-font-family <name>] [--terminal-line-height <100..=200>] [--terminal-ligatures <bool>] [--terminal-cursor-style <block|bar|underline|block_hollow>] [--terminal-cursor-blink <bool|default>] [--terminal-cursor-opacity <10..=100>] [--terminal-cursor-color <#RRGGBB|default>] [--terminal-cursor-text-color <#RRGGBB|default>] [--terminal-palette <preset>] [--terminal-bg <#RRGGBB|default>] [--terminal-fg <#RRGGBB|default>] [--terminal-selection-bg <#RRGGBB|default>] [--terminal-selection-fg <#RRGGBB|default>] [--terminal-bold-is-bright <bool>] [--terminal-min-contrast <1.0..=21.0>] [--terminal-padding-x <0..=48>] [--terminal-padding-y <0..=48>] [--terminal-scrollback-bytes <0..=104857600>] [--terminal-scroll-multiplier <1..=10>] [--terminal-copy-on-select <bool>] [--terminal-option-as-alt <bool>] [--terminal-mouse-hide-while-typing <bool>] [--terminal-clipboard-write <allow|deny>] [--terminal-json <json>] [--reset-terminal] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|corridor_crawl|torchlit_dungeon|custom_id>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--debug-mode <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>] [--status-bar-visible <bool>] [--status-bar-show-context-window <bool>] [--status-bar-show-5h-quota <bool>] [--status-bar-show-7d-quota <bool>] [--status-bar-show-pace <bool>] [--status-bar-show-subagents <bool>] [--status-bar-show-system-summary <bool>]
+  owo-mux ctl settings set|update [--theme <preset|custom_id>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <owo_standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--terminal-font-family <name>] [--terminal-line-height <100..=200>] [--terminal-ligatures <bool>] [--terminal-cursor-style <block|bar|underline|block_hollow>] [--terminal-cursor-blink <bool|default>] [--terminal-cursor-opacity <10..=100>] [--terminal-cursor-color <#RRGGBB|default>] [--terminal-cursor-text-color <#RRGGBB|default>] [--terminal-palette <preset>] [--terminal-bg <#RRGGBB|default>] [--terminal-fg <#RRGGBB|default>] [--terminal-selection-bg <#RRGGBB|default>] [--terminal-selection-fg <#RRGGBB|default>] [--terminal-bold-is-bright <bool>] [--terminal-min-contrast <1.0..=21.0>] [--terminal-padding-x <0..=48>] [--terminal-padding-y <0..=48>] [--terminal-scrollback-bytes <0..=104857600>] [--terminal-scroll-multiplier <1..=10>] [--terminal-copy-on-select <bool>] [--terminal-option-as-alt <bool>] [--terminal-mouse-hide-while-typing <bool>] [--terminal-clipboard-write <allow|deny>] [--terminal-json <json>] [--reset-terminal] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|assembly_line|corridor_crawl|torchlit_dungeon|custom_id>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--debug-mode <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>] [--status-bar-visible <bool>] [--status-bar-show-context-window <bool>] [--status-bar-show-5h-quota <bool>] [--status-bar-show-7d-quota <bool>] [--status-bar-show-pace <bool>] [--status-bar-show-subagents <bool>] [--status-bar-show-system-summary <bool>] [--speak-tab-mode <auto|always|hidden>] [--control-tile-hidden <bool>] [--local-buddy-pack <pack_id>]
   owo-mux ctl settings import-ghostty [--path <file>] [--dry-run]
   owo-mux ctl settings terminal-themes
+  owo-mux ctl hosts add <id> --ssh <alias|user@host> [--label <l>] [--tmux-session <name>] [--cwd <dir>]
+  owo-mux ctl hosts remove <id> --yes
+  owo-mux ctl addons (install | uninstall) <speak|control|hardware|harness> [--yes (required for uninstall)]
   owo-mux ctl toast send [--kind <info|attention|error|success>] --title <text> [--body <text>] [--session <id>] [--action <open_settings|configure>] [--action-label <text>]
   owo-mux ctl toast dismiss [<toast_id>]
   owo-mux ctl ui open --surface <config|mux|speak|hardware|harness|install|approve|print> [--path <route>]
@@ -410,6 +413,24 @@ fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
         "wasm" => parse_ctl_wasm_args(cursor, socket_path),
         "tickets" => parse_ctl_tickets_args(cursor, socket_path),
         "settings" => parse_ctl_settings_args(cursor, socket_path),
+        "hosts" => parse_ctl_tool_args(
+            "owo-mux ctl hosts",
+            &[
+                ("add", "add_remote_host", "host_id"),
+                ("remove", "remove_remote_host", "host_id"),
+            ],
+            cursor,
+            socket_path,
+        ),
+        "addons" => parse_ctl_tool_args(
+            "owo-mux ctl addons",
+            &[
+                ("install", "manage_addon", "addon"),
+                ("uninstall", "manage_addon", "addon"),
+            ],
+            cursor,
+            socket_path,
+        ),
         "toast" => parse_ctl_toast_args(cursor, socket_path),
         "ui" => parse_ctl_ui_args(cursor, socket_path),
         "debug" => parse_ctl_debug_args(cursor, socket_path),
@@ -2026,6 +2047,9 @@ fn parse_ctl_buddies_use(
                 status_bar: StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path,
         }),
@@ -2924,6 +2948,9 @@ fn parse_ctl_settings_set(
     let mut terminal = TerminalSettingsUpdate::default();
     let mut terminal_json: Option<TerminalSettingsUpdate> = None;
     let mut reset_terminal_defaults = false;
+    let mut speak_tab_mode: Option<SpeakTabMode> = None;
+    let mut control_tile_hidden: Option<bool> = None;
+    let mut local_buddy_pack: Option<String> = None;
 
     while let Some(arg) = cursor.next() {
         if arg == "-h" || arg == "--help" {
@@ -3082,6 +3109,33 @@ fn parse_ctl_settings_set(
         if let Some(value) = take_validated_option(&arg, "--debug-mode", &mut cursor)? {
             reject_duplicate_option(&debug_mode, "--debug-mode")?;
             debug_mode = Some(parse_cli_bool("--debug-mode", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--speak-tab-mode", &mut cursor)? {
+            reject_duplicate_option(&speak_tab_mode, "--speak-tab-mode")?;
+            speak_tab_mode =
+                Some(
+                    SpeakTabMode::parse(&value).map_err(|err| CliError::InvalidValue {
+                        flag: "--speak-tab-mode",
+                        message: err.to_string(),
+                    })?,
+                );
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--control-tile-hidden", &mut cursor)? {
+            reject_duplicate_option(&control_tile_hidden, "--control-tile-hidden")?;
+            control_tile_hidden = Some(parse_cli_bool("--control-tile-hidden", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--local-buddy-pack", &mut cursor)? {
+            reject_duplicate_option(&local_buddy_pack, "--local-buddy-pack")?;
+            local_buddy_pack =
+                Some(
+                    validate_asset_id(&value).map_err(|err| CliError::InvalidValue {
+                        flag: "--local-buddy-pack",
+                        message: err.to_string(),
+                    })?,
+                );
             continue;
         }
         if let Some(value) = take_validated_option(&arg, "--toast-enabled", &mut cursor)? {
@@ -3503,10 +3557,20 @@ fn parse_ctl_settings_set(
         && status_bar.is_empty()
         && terminal.is_empty()
         && !reset_terminal_defaults
+        && speak_tab_mode.is_none()
+        && control_tile_hidden.is_none()
+        && local_buddy_pack.is_none()
     {
         return Err(CliError::InvalidValue {
             flag: "settings set",
             message: "specify at least one setting option to update".into(),
+        });
+    }
+
+    if local_buddy_pack.is_some() && matches!(custom_buddy_id, Some(Some(_))) {
+        return Err(CliError::InvalidValue {
+            flag: "--local-buddy-pack",
+            message: "cannot combine `--custom-buddy` and `--local-buddy-pack`".into(),
         });
     }
 
@@ -3532,7 +3596,91 @@ fn parse_ctl_settings_set(
             status_bar,
             terminal: Box::new(terminal),
             reset_terminal_defaults,
+            speak_tab_mode,
+            control_tile_hidden,
+            local_buddy_pack,
         },
+        socket_path,
+    })
+}
+
+/// Parses `<group> <action> <positional> [--flag <value>]... [--yes]` into JSON tool args and
+/// validates them through `ControlCommand::from_tool_call`, so the CLI and RPC share one boundary check.
+fn parse_ctl_tool_args(
+    command_name: &'static str,
+    actions: &[(&str, &'static str, &str)],
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action = match consume_subcommand_token(command_name, &mut cursor, &mut socket_path)? {
+        SubcommandScan::Help => return Ok(CliCommand::Help),
+        SubcommandScan::Token(token) => token,
+    };
+    let Some(&(_, tool, positional_key)) = actions.iter().find(|(name, ..)| *name == action) else {
+        return Err(CliError::UnknownArgument {
+            command: command_name,
+            argument: action,
+        });
+    };
+    const FLAG_KEYS: [(&str, &str); 4] = [
+        ("--ssh", "ssh_alias"),
+        ("--label", "label"),
+        ("--tmux-session", "tmux_session"),
+        ("--cwd", "default_working_directory"),
+    ];
+    let mut args = BTreeMap::new();
+    if tool == "manage_addon" {
+        args.insert("action".to_string(), JsonValue::String(action));
+    }
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg == "--yes" && tool != "add_remote_host" {
+            args.insert("confirm".to_string(), JsonValue::Bool(true));
+            continue;
+        }
+        let mut matched = false;
+        for (flag, key) in FLAG_KEYS {
+            if tool == "add_remote_host"
+                && let Some(value) = take_validated_option(&arg, flag, &mut cursor)?
+            {
+                if args
+                    .insert(key.to_string(), JsonValue::String(value))
+                    .is_some()
+                {
+                    return Err(CliError::InvalidValue {
+                        flag,
+                        message: "option specified more than once".into(),
+                    });
+                }
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        if arg.starts_with('-') || args.contains_key(positional_key) {
+            return Err(CliError::UnknownArgument {
+                command: command_name,
+                argument: arg,
+            });
+        }
+        args.insert(positional_key.to_string(), JsonValue::String(arg));
+    }
+    let command =
+        ControlCommand::from_tool_call(tool, &JsonValue::Object(args)).map_err(|err| {
+            CliError::InvalidValue {
+                flag: command_name,
+                message: err.to_string(),
+            }
+        })?;
+    Ok(CliCommand::Ctl {
+        command,
         socket_path,
     })
 }

@@ -597,7 +597,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(63)
+            Some(66)
         );
         assert_eq!(
             responses[1]
@@ -637,7 +637,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(63)
+            Some(66)
         );
         assert_eq!(
             responses[1]
@@ -2800,6 +2800,9 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -2836,6 +2839,9 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -2872,6 +2878,9 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -2910,6 +2919,9 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -2948,6 +2960,9 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -2986,6 +3001,9 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -3024,6 +3042,9 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -3062,6 +3083,9 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -3098,6 +3122,9 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -3880,6 +3907,9 @@ fn ctl_notification_settings_and_toast_commands_parse_and_execute_end_to_end() -
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -4089,6 +4119,9 @@ fn cli_status_bar_settings_flags_parse_validate_and_round_trip_over_socket() -> 
                 },
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -4388,6 +4421,9 @@ fn cli_parses_custom_palettes_ambients_and_buddies_commands_and_rejects_invalid_
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -4440,6 +4476,9 @@ fn cli_parses_custom_palettes_ambients_and_buddies_commands_and_rejects_invalid_
                 status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -4818,6 +4857,9 @@ fn ctl_call_pty_ancestry_guard_blocks_orchestrate_from_pty_and_allows_external_a
             status_bar: StatusBarSettingsUpdate::default(),
             terminal: Box::default(),
             reset_terminal_defaults: false,
+            speak_tab_mode: None,
+            control_tile_hidden: None,
+            local_buddy_pack: None,
         }),
         Err(ControlError::CapabilityDenied { .. })
     ));
@@ -5237,6 +5279,9 @@ fn ctl_settings_terminal_flags_and_json_parse_and_validate() -> TestResult {
                 status_bar: StatusBarSettingsUpdate::default(),
                 terminal: Box::new(expected_terminal),
                 reset_terminal_defaults: true,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -5254,6 +5299,9 @@ fn ctl_settings_terminal_flags_and_json_parse_and_validate() -> TestResult {
         CliCommand::Ctl {
             command: ControlCommand::UpdateSettings {
                 reset_terminal_defaults: true,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
                 ..
             },
             ..
@@ -5670,6 +5718,9 @@ fn cli_settings_update_and_set_debug_mode_parity_and_validation() -> TestResult 
                 status_bar: StatusBarSettingsUpdate::default(),
                 terminal: Box::default(),
                 reset_terminal_defaults: false,
+                speak_tab_mode: None,
+                control_tile_hidden: None,
+                local_buddy_pack: None,
             },
             socket_path: None,
         }
@@ -6515,4 +6566,112 @@ fn adopt_and_release_app_cli_parsing_and_live_socket_peer_ownership() -> TestRes
         Some(false)
     );
     Ok(())
+}
+
+fn ctl_command(args: &[&str]) -> Result<ControlCommand, Box<dyn std::error::Error>> {
+    let argv = std::iter::once("owo-mux")
+        .chain(std::iter::once("ctl"))
+        .chain(args.iter().copied())
+        .map(str::to_string);
+    match parse_cli_args(argv)? {
+        CliCommand::Ctl { command, .. } => Ok(command),
+        other => Err(format!("expected ctl command, got {other:?}").into()),
+    }
+}
+
+fn tool_command(tool: &str, raw_json: &str) -> Result<ControlCommand, Box<dyn std::error::Error>> {
+    Ok(ControlCommand::from_tool_call(
+        tool,
+        &parse_json(raw_json)?,
+    )?)
+}
+
+#[test]
+fn ctl_cli_covers_gpui_only_settings_hosts_and_addons() -> TestResult {
+    assert_eq!(
+        ctl_command(&[
+            "settings",
+            "set",
+            "--speak-tab-mode",
+            "hidden",
+            "--control-tile-hidden",
+            "true",
+            "--local-buddy-pack",
+            "retro",
+        ])?,
+        tool_command(
+            "update_settings",
+            r#"{"speak_tab_mode":"hidden","control_tile_hidden":true,"local_buddy_pack":"retro"}"#,
+        )?
+    );
+    assert!(ctl_command(&["settings", "set", "--speak-tab-mode", "sometimes"]).is_err());
+    assert!(ctl_command(&["settings", "set", "--local-buddy-pack", "../packs"]).is_err());
+
+    assert_eq!(
+        ctl_command(&[
+            "hosts",
+            "add",
+            "devbox",
+            "--ssh",
+            "me@devbox.lan",
+            "--label",
+            "Dev Box",
+            "--tmux-session",
+            "owo",
+            "--cwd",
+            "~/src",
+        ])?,
+        tool_command(
+            "add_remote_host",
+            r#"{"host_id":"devbox","ssh_alias":"me@devbox.lan","label":"Dev Box","tmux_session":"owo","default_working_directory":"~/src"}"#,
+        )?
+    );
+    assert!(ctl_command(&["hosts", "add", "devbox"]).is_err());
+    assert!(ctl_command(&["hosts", "add", "devbox", "--ssh", "x;reboot"]).is_err());
+    assert_eq!(
+        ctl_command(&["hosts", "remove", "devbox", "--yes"])?,
+        tool_command(
+            "remove_remote_host",
+            r#"{"host_id":"devbox","confirm":true}"#
+        )?
+    );
+    assert!(ctl_command(&["hosts", "remove", "devbox"]).is_err());
+
+    assert_eq!(
+        ctl_command(&["addons", "install", "speak"])?,
+        tool_command("manage_addon", r#"{"addon":"speak","action":"install"}"#)?
+    );
+    assert_eq!(
+        ctl_command(&["addons", "uninstall", "control", "--yes"])?,
+        tool_command(
+            "manage_addon",
+            r#"{"addon":"control","action":"uninstall","confirm":true}"#,
+        )?
+    );
+    assert!(ctl_command(&["addons", "uninstall", "control"]).is_err());
+    assert!(ctl_command(&["addons", "install", "rm -rf"]).is_err());
+
+    let usage = cli_usage_text();
+    for expected in [
+        "owo-mux ctl hosts add",
+        "owo-mux ctl hosts remove <id> --yes",
+        "owo-mux ctl addons (install | uninstall)",
+        "--speak-tab-mode",
+        "--control-tile-hidden",
+        "--local-buddy-pack",
+    ] {
+        assert!(usage.contains(expected), "usage missing {expected}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ctl_hosts_add_rejects_yes_flag_as_unknown_argument() {
+    assert!(matches!(
+        parse_cli_args(
+            ["owo-mux", "ctl", "hosts", "add", "devbox", "--ssh", "devbox", "--yes"]
+                .map(str::to_string)
+        ),
+        Err(CliError::UnknownArgument { .. })
+    ));
 }

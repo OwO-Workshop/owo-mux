@@ -720,6 +720,26 @@ pub enum AddonLifecycleAction {
 }
 
 impl AddonLifecycleAction {
+    /// Parses a strict lowercase action slug (`install` or `uninstall`).
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        match raw {
+            "install" => Ok(Self::Install),
+            "uninstall" => Ok(Self::Uninstall),
+            _ => Err(CoreError::InvalidConfig {
+                key: "addon_action".to_string(),
+                message: format!("unknown add-on action `{raw}` (expected install or uninstall)"),
+            }),
+        }
+    }
+
+    /// Canonical lowercase wire slug.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Uninstall => "uninstall",
+        }
+    }
+
     /// Concise in-progress label displayed inline on tiles and Settings rows while running.
     pub const fn busy_label(self) -> &'static str {
         match self {
