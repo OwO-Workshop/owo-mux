@@ -2483,6 +2483,13 @@ impl ControlCommand {
                         })
                     })
                     .transpose()?;
+                if local_buddy_pack.is_some() && matches!(custom_buddy_id, Some(Some(_))) {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "cannot specify both `custom_buddy_id` and `local_buddy_pack`"
+                            .into(),
+                    });
+                }
                 if terminal_font_size_px.is_some() && nested_terminal_has_font_size {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
@@ -2593,11 +2600,11 @@ impl ControlCommand {
                 let addon = OwOAddonId::parse(&require_non_empty_string(name, args, "addon")?)
                     .map_err(|err| invalid(err.to_string()))?;
                 let action =
-                    parse_addon_lifecycle_action(&require_non_empty_string(name, args, "action")?)
-                        .map_err(invalid)?;
+                    AddonLifecycleAction::parse(&require_non_empty_string(name, args, "action")?)
+                        .map_err(|err| invalid(err.to_string()))?;
                 if action == AddonLifecycleAction::Uninstall {
                     require_confirm(name, args, "uninstalling an add-on removes it")?;
-                } else if args.contains_key("confirm") {
+                } else {
                     optional_bool(name, args, "confirm")?;
                 }
                 Ok(Self::ManageAddon { addon, action })
@@ -4041,7 +4048,7 @@ impl ControlCommand {
                 map.insert("addon".into(), JsonValue::String(addon.slug().into()));
                 map.insert(
                     "action".into(),
-                    JsonValue::String(addon_lifecycle_action_slug(*action).into()),
+                    JsonValue::String(action.slug().into()),
                 );
                 if *action == AddonLifecycleAction::Uninstall {
                     map.insert("confirm".into(), JsonValue::Bool(true));
@@ -4627,25 +4634,6 @@ fn require_confirm(
         tool: tool.into(),
         message: format!("{why}; pass `confirm: true` (CLI: `--yes`) to proceed"),
     })
-}
-
-/// Parses an add-on lifecycle action (`install` or `uninstall`).
-fn parse_addon_lifecycle_action(raw: &str) -> Result<AddonLifecycleAction, String> {
-    match raw {
-        "install" => Ok(AddonLifecycleAction::Install),
-        "uninstall" => Ok(AddonLifecycleAction::Uninstall),
-        _ => Err(format!(
-            "unknown add-on action `{raw}` (expected install or uninstall)"
-        )),
-    }
-}
-
-/// Returns the wire slug for an add-on lifecycle action.
-const fn addon_lifecycle_action_slug(action: AddonLifecycleAction) -> &'static str {
-    match action {
-        AddonLifecycleAction::Install => "install",
-        AddonLifecycleAction::Uninstall => "uninstall",
-    }
 }
 
 /// Returns `true` when `raw` is a plain token of ASCII letters, digits and `extra` bytes, not starting with `-`.
@@ -12235,7 +12223,7 @@ impl ControlServer for SimControlServer {
     }
 }
 
-/// Pure-Rust simulated PNG decoder extracting validated `IHDR` dimensions for `SimControlServer` (`PROG-039`, `PROG-045`).
+/// Builds the simulated `{"ok": true, <key>: <value>}` acknowledgement mirroring `CockpitShell`.
 #[cfg(any(test, feature = "sim"))]
 fn sim_ok_payload(key: &str, value: &str) -> JsonValue {
     let mut out = BTreeMap::new();
@@ -12244,6 +12232,7 @@ fn sim_ok_payload(key: &str, value: &str) -> JsonValue {
     JsonValue::Object(out)
 }
 
+/// Pure-Rust simulated PNG decoder extracting validated `IHDR` dimensions for `SimControlServer` (`PROG-039`, `PROG-045`).
 #[cfg(any(test, feature = "sim"))]
 fn sim_decode_png_placeholder(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.len() < 24 {

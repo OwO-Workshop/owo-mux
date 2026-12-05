@@ -7239,6 +7239,10 @@ fn gpui_only_settings_fields_round_trip_validate_and_report_in_sim() -> TestResu
         json_args(&[("control_tile_hidden", JsonValue::String("yes".into()))]),
         json_args(&[("local_buddy_pack", JsonValue::String("../../etc".into()))]),
         json_args(&[("local_buddy_pack", JsonValue::String("/abs/pack".into()))]),
+        json_args(&[
+            ("local_buddy_pack", JsonValue::String("retro".into())),
+            ("custom_buddy_id", JsonValue::String("mine".into())),
+        ]),
     ] {
         assert!(
             ControlCommand::from_tool_call("update_settings", &bad).is_err(),
