@@ -1338,3 +1338,124 @@ fn remove_prune_restore_re_emit_and_missing_archive_bounds_and_cleanup() -> Resu
     );
     Ok(())
 }
+
+/// Scrubbed `mcp__claude-artifacts__publish_version` tool result as Claude Code renders it (`#372`).
+const CLAUDE_PUBLISH_RESULT_LINE: &str = "  \u{23BF}  {\"contract\":\"0.0.0\",\"favicon\":\"\",\"folder_audience\":\"owner\",\"history\":[\"0000000000-0000\"],\"icon\":\"Chart\",\"read\":\"owner\",\"seq\":1,\"slug\":\"00000000-0000-4000-8000-000000000001\",\"title\":\"Status Page\",\"url\":\"https://claude.ai/artifact/AaaaBbbbCccc1111Dddd22\",\"version\":\"0000000000-0000\"}\n";
+/// Scrubbed agent reply echoing the published claude.ai artifact URL (`#372`).
+const CLAUDE_REPLY_LINE: &str =
+    "\u{23FA} I made a status page, private to you: https://claude.ai/artifact/DdddEeeeFfff2222Gggg33\n";
+/// Scrubbed harness `artifact.sh open "<title>" <url>` output for a claude.ai artifact (`#372`).
+const ARTIFACT_SH_URL_BLOCK: &str =
+    "\u{1F4C4} Artifact - Parked Items\n   https://claude.ai/artifact/DdddEeeeFfff2222Gggg33\n";
+
+#[test]
+fn stream_scanner_discovers_claude_ai_artifact_urls_from_publish_result_reply_and_artifact_sh() {
+    assert!(line_may_contain_artifact(CLAUDE_REPLY_LINE.as_bytes()));
+
+    let mut scanner = ArtifactStreamScanner::new();
+    let mut found: Vec<RawArtifactCandidate> = Vec::new();
+    let stream = format!(
+        "{CLAUDE_PUBLISH_RESULT_LINE}{CLAUDE_REPLY_LINE}{ARTIFACT_SH_URL_BLOCK}\
+         \x1b]8;;https://claude.ai/artifact/GgggHhhh3333JjjjKkkk44\x1b\\https://claude.ai/artifact/GgggHhhh3333JjjjKkkk44\x1b]8;;\x1b\\\n\
+         Not artifacts: https://claude.ai/new https://claude.ai/artifact/ https://claude.ai/artifact/AaaaBbbbCccc https://example.com/artifact/AaaaBbbbCccc1111Dddd22\n"
+    );
+    scanner.feed(stream.as_bytes(), &mut found);
+
+    let targets: Vec<(
+        DiscoveredArtifactKind,
+        DiscoveredArtifactSource,
+        Option<&str>,
+        DiscoveredArtifactTarget,
+    )> = found
+        .iter()
+        .map(|item| {
+            (
+                item.kind,
+                item.source,
+                item.title.as_deref(),
+                item.target.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        targets,
+        vec![
+            (
+                DiscoveredArtifactKind::Url,
+                DiscoveredArtifactSource::Text,
+                None,
+                DiscoveredArtifactTarget::Url("https://claude.ai/artifact/AaaaBbbbCccc1111Dddd22".into())
+            ),
+            (
+                DiscoveredArtifactKind::Url,
+                DiscoveredArtifactSource::Text,
+                None,
+                DiscoveredArtifactTarget::Url("https://claude.ai/artifact/DdddEeeeFfff2222Gggg33".into())
+            ),
+            (
+                DiscoveredArtifactKind::Url,
+                DiscoveredArtifactSource::ArtifactBlock,
+                Some("Parked Items"),
+                DiscoveredArtifactTarget::Url("https://claude.ai/artifact/DdddEeeeFfff2222Gggg33".into())
+            ),
+            (
+                DiscoveredArtifactKind::Url,
+                DiscoveredArtifactSource::Text,
+                None,
+                DiscoveredArtifactTarget::Url("https://claude.ai/artifact/GgggHhhh3333JjjjKkkk44".into())
+            ),
+        ]
+    );
+}
+
+#[test]
+fn runtime_lists_each_claude_ai_artifact_once_newest_first_with_block_title()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime(80, 24)?;
+    let s1 = runtime.spawn_local_session("agent-1".into(), Some("/home/user/repo".into()))?;
+    let s2 = runtime.spawn_local_session("agent-2".into(), None)?;
+    runtime.focus_session(s1)?;
+
+    runtime.session_backend_mut().push_output(
+        s1,
+        format!("{CLAUDE_PUBLISH_RESULT_LINE}Local /home/user/repo/report.html\n").into_bytes(),
+    )?;
+    runtime.pump_events_detailed_at(100)?;
+    runtime.session_backend_mut().push_output(
+        s1,
+        format!(
+            "{CLAUDE_REPLY_LINE}{ARTIFACT_SH_URL_BLOCK}\x1b]8;;https://claude.ai/artifact/AaaaBbbbCccc1111Dddd22\x1b\\Status Page\x1b]8;;\x1b\\\n"
+        )
+        .into_bytes(),
+    )?;
+    runtime.pump_events_detailed_at(200)?;
+
+    let items = runtime.session_artifacts(s1);
+    let rows: Vec<(&str, DiscoveredArtifactKind, String)> = items
+        .iter()
+        .map(|item| (item.title.as_str(), item.kind, item.target.display_target()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "claude.ai/artifact/AaaaBbbbCccc1111Dddd22",
+                DiscoveredArtifactKind::Url,
+                "https://claude.ai/artifact/AaaaBbbbCccc1111Dddd22".to_string()
+            ),
+            (
+                "Parked Items",
+                DiscoveredArtifactKind::Url,
+                "https://claude.ai/artifact/DdddEeeeFfff2222Gggg33".to_string()
+            ),
+            (
+                "report",
+                DiscoveredArtifactKind::Html,
+                "/home/user/repo/report.html".to_string()
+            ),
+        ]
+    );
+    assert!(runtime.session_artifacts(s2).is_empty());
+    assert_eq!(runtime.all_discovered_artifacts().len(), 3);
+    Ok(())
+}

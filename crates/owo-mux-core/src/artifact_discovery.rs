@@ -21,6 +21,10 @@ pub const MAX_ARTIFACTS_PER_SESSION: usize = 64;
 pub(crate) const MAX_STREAM_LINE_BYTES: usize = 2_048;
 /// Maximum subsequent non-empty lines checked for a target paired with a `📄 Artifact - <title>` header (2 handles immediate and blank-line-separated blocks).
 const PENDING_ARTIFACT_HEADER_MAX_LINES: u8 = 2;
+/// URL prefix of claude.ai artifacts published by the `claude-artifacts` MCP and echoed by `artifact.sh`, the only `http(s)` target discovery keeps (`#372`).
+const CLAUDE_ARTIFACT_URL_PREFIX: &str = "https://claude.ai/artifact/";
+/// Byte length of a claude.ai artifact id, 22 matches every observed publish result.
+const CLAUDE_ARTIFACT_ID_LEN: usize = 22;
 /// Maximum Unicode scalar count preserved for a discovered artifact's display title (120 keeps single-line UI rows readable and bounded).
 const MAX_ARTIFACT_TITLE_CHARS: usize = 120;
 /// Maximum byte length accepted for a discovered URL or file path target (4 KiB matches `MAX_OSC8_HYPERLINK_BYTES` for long signed URLs).
@@ -865,7 +869,7 @@ fn process_completed_line(
     }
 }
 
-/// Zero-allocation NEON-gated pre-filter rejecting terminal lines that cannot contain HTML artifacts or `artifact.sh` blocks.
+/// Zero-allocation NEON-gated pre-filter rejecting terminal lines that cannot contain HTML artifacts, claude.ai artifact URLs, or `artifact.sh` blocks.
 pub fn line_may_contain_artifact(line: &[u8]) -> bool {
     if !simd::contains_artifact_hint(line) {
         return false;
@@ -873,14 +877,23 @@ pub fn line_may_contain_artifact(line: &[u8]) -> bool {
     contains_bytes(line, b"Artifact -")
         || contains_ascii_ignore_case(line, b"artifact pull")
         || contains_ascii_ignore_case(line, b"artifact.sh pull")
+        || contains_ascii_ignore_case(line, b"claude.ai/artifact/")
         || contains_html_extension_hint(line)
 }
 
-/// Parses an OSC 8 hyperlink URI into a `RawArtifactCandidate`, accepting only HTML `file://` targets.
+/// Parses an OSC 8 hyperlink URI into a `RawArtifactCandidate`, accepting only HTML `file://` and claude.ai artifact targets.
 pub(crate) fn parse_osc8_artifact_candidate(uri: &str) -> Option<RawArtifactCandidate> {
     let trimmed = uri.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_ARTIFACT_TARGET_BYTES {
         return None;
+    }
+    if let Some(url) = claude_artifact_url(trimmed) {
+        return Some(RawArtifactCandidate {
+            kind: DiscoveredArtifactKind::Url,
+            source: DiscoveredArtifactSource::Osc8,
+            title: None,
+            target: DiscoveredArtifactTarget::Url(url),
+        });
     }
     let path = file_url_to_html_path(trimmed)?;
     Some(RawArtifactCandidate {
@@ -1418,7 +1431,7 @@ fn has_explicit_path_prefix(path: &str) -> bool {
         || path.starts_with("${HOME}/")
 }
 
-/// Extracts HTML `file://` URLs or HTML file paths from a single whitespace-delimited token, ignoring all `http(s)://` URLs.
+/// Extracts HTML `file://` URLs, claude.ai artifact URLs, or HTML file paths from a single whitespace-delimited token, ignoring other `http(s)://` URLs.
 fn extract_html_from_unquoted_token(token: &str, out: &mut Vec<RawArtifactCandidate>) {
     if token.len() > MAX_ARTIFACT_TARGET_BYTES {
         return;
@@ -1449,7 +1462,7 @@ fn extract_html_from_unquoted_token(token: &str, out: &mut Vec<RawArtifactCandid
     }
 }
 
-/// Extracts HTML `file://` URLs embedded in `token` while skipping `http://` and `https://` URLs (`RULE-027`).
+/// Extracts HTML `file://` and claude.ai artifact URLs embedded in `token` while skipping other `http://` and `https://` URLs (`RULE-027`, `#372`).
 ///
 /// Saturates cursor advancement at `usize::MAX` because the loop condition exits immediately at `token.len()` (`PROG-072`).
 fn extract_file_urls_from_token(token: &str, out: &mut Vec<RawArtifactCandidate>) {
@@ -1477,11 +1490,27 @@ fn extract_file_urls_from_token(token: &str, out: &mut Vec<RawArtifactCandidate>
                     title: None,
                     target: DiscoveredArtifactTarget::FilePath(path),
                 });
+            } else if let Some(url) = claude_artifact_url(trimmed_url) {
+                out.push(RawArtifactCandidate {
+                    kind: DiscoveredArtifactKind::Url,
+                    source: DiscoveredArtifactSource::Text,
+                    title: None,
+                    target: DiscoveredArtifactTarget::Url(url),
+                });
             }
         }
         let advance = raw_end_rel.max(1);
         search_from = scheme_start.saturating_add(advance);
     }
+}
+
+/// Returns the canonical URL when `url` is exactly `https://claude.ai/artifact/<id>` with a full-length alphanumeric id and optional trailing `/`.
+///
+/// shortcut: the id length is taken from observed publish results, so a hard-wrapped, cut-off id is rejected; widen it if claude.ai changes its id format.
+fn claude_artifact_url(url: &str) -> Option<String> {
+    let id = strip_ascii_prefix_ignore_case(url, CLAUDE_ARTIFACT_URL_PREFIX)?.trim_end_matches('/');
+    (id.len() == CLAUDE_ARTIFACT_ID_LEN && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .then(|| format!("{CLAUDE_ARTIFACT_URL_PREFIX}{id}"))
 }
 
 /// Extracts an HTML artifact file path from `token` (including Markdown `[label](path)` links and `$HOME/` paths), reusing `selection.rs` helpers (`RULE-027`).
