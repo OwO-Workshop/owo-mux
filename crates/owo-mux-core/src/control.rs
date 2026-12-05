@@ -11,7 +11,7 @@ use crate::ambient::AmbientPreset;
 use crate::ambient::AmbientSliverState;
 use crate::artifact_discovery::DiscoveredArtifact;
 #[cfg(any(test, feature = "sim"))]
-use crate::artifacts::ArtifactResolver;
+use crate::artifacts::{ArtifactOpenRoute, ArtifactResolver};
 use crate::artifacts::{ArtifactError, ArtifactKind};
 use crate::assets::{
     AssetError, AssetRegistry, CustomAmbientSpec, CustomBuddyAsset, CustomBuddyFrameInput,
@@ -1819,7 +1819,7 @@ pub enum ControlCommand {
     },
     /// Resets Panel layout visibility to the default preset (`Cmd+Shift+0` equivalent) and dismisses transient popovers.
     ResetLayout,
-    /// Opens a URL or local HTML/WASM artifact inside the right-drawer Artifacts tab.
+    /// Opens a local HTML/WASM artifact inside the right-drawer Artifacts tab, or an http(s) URL in the default browser (`#388`).
     OpenArtifact {
         /// HTTP(S) URL or local filesystem path to load.
         target: String,
@@ -8983,7 +8983,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "open_artifact",
-            "Open a live http(s) URL, local HTML file, local HTML folder, or WASM directory in the docked Artifact Panel.",
+            "Open a local HTML file, local HTML folder, or WASM directory in the docked Artifact Panel; an http(s) URL opens in the default browser, never inside the app.",
             json_object_schema(
                 &[
                     (
@@ -9940,6 +9940,26 @@ fn tool_descriptor(name: &str, description: &str, input_schema: JsonValue) -> Js
     tool.insert("description".into(), JsonValue::String(description.into()));
     tool.insert("inputSchema".into(), input_schema);
     JsonValue::Object(tool)
+}
+
+/// Builds the shared `open_artifact` result for a web URL handed to the default browser instead of the app (`#388`).
+pub fn open_artifact_in_browser_response(
+    target: String,
+    title: Option<String>,
+    url: String,
+) -> JsonValue {
+    let title = title.unwrap_or_else(|| url.clone());
+    let mut out = BTreeMap::new();
+    out.insert("opened".into(), JsonValue::Bool(true));
+    out.insert("opened_in".into(), JsonValue::String("default_browser".into()));
+    out.insert(
+        "kind".into(),
+        JsonValue::String(artifact_kind_wire_name(ArtifactKind::LiveUrl).into()),
+    );
+    out.insert("target".into(), JsonValue::String(target));
+    out.insert("title".into(), JsonValue::String(title));
+    out.insert("url".into(), JsonValue::String(url));
+    JsonValue::Object(out)
 }
 
 /// Builds the shared `open_ui_surface` result: the webview Session, whether it was created, and the Center Stage view.
@@ -11375,7 +11395,12 @@ impl ControlServer for SimControlServer {
                 Ok(layout)
             }
             ControlCommand::OpenArtifact { target, title } => {
-                let resolved = ArtifactResolver::resolve_user_input(&target)?;
+                let resolved = match ArtifactResolver::route_open_target(&target)? {
+                    ArtifactOpenRoute::InApp(resolved) => resolved,
+                    ArtifactOpenRoute::DefaultBrowser(url) => {
+                        return Ok(open_artifact_in_browser_response(target, title, url));
+                    }
+                };
                 let kind = resolved.kind();
                 let display_title = title.unwrap_or_else(|| resolved.display_label());
                 let (resolved_url, revision) =

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_mux_core::{
-    ArtifactError, ArtifactKind, ArtifactResolver, ArtifactTarget, DEFAULT_ENTRY_FILENAME,
+    ArtifactError, ArtifactKind, ArtifactOpenRoute, ArtifactResolver, ArtifactTarget, DEFAULT_ENTRY_FILENAME,
     ResolvedArtifact, WebViewBounds, compute_artifact_fingerprint, encode_url_path_segments,
     is_allowed_navigation_url, mime_type_for_path,
 };
@@ -151,6 +151,47 @@ fn rejects_disallowed_or_malformed_url_artifacts() {
             reason: "URL authority cannot contain backslashes".into()
         })
     );
+}
+
+#[test]
+fn open_target_routes_local_files_in_app_and_web_urls_to_the_default_browser()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = TempFixtureDir::new("open-route")?;
+    let html_path = fixture.write_file("report.html", b"<html></html>")?;
+    assert!(matches!(
+        ArtifactResolver::route_open_target(&html_path.to_string_lossy())?,
+        ArtifactOpenRoute::InApp(ResolvedArtifact::LocalFile { .. })
+    ));
+    assert_eq!(
+        ArtifactResolver::route_open_target("https://claude.ai/artifact/abc")?,
+        ArtifactOpenRoute::DefaultBrowser("https://claude.ai/artifact/abc".into())
+    );
+    assert_eq!(
+        ArtifactResolver::route_open_target("http://127.0.0.1:3000/preview")?,
+        ArtifactOpenRoute::DefaultBrowser("http://127.0.0.1:3000/preview".into())
+    );
+    for (raw, scheme) in [
+        ("javascript:alert(1)", "javascript"),
+        ("data:text/html,<h1>x</h1>", "data"),
+        ("file:///etc/passwd", "file"),
+        ("owo-ui://mux/", "owo-ui"),
+    ] {
+        assert_eq!(
+            ArtifactResolver::route_open_target(raw),
+            Err(ArtifactError::UnsupportedUrlScheme {
+                scheme: scheme.into()
+            })
+        );
+    }
+    assert!(matches!(
+        ArtifactResolver::route_open_target("https://example.com/\"x\"<b>"),
+        Err(ArtifactError::InvalidUrl { .. })
+    ));
+    assert!(matches!(
+        ArtifactResolver::route_open_target(&fixture.path().join("missing.html").to_string_lossy()),
+        Err(ArtifactError::PathNotFound { .. })
+    ));
+    Ok(())
 }
 
 #[test]

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use owo_mux_core::{
-    BuddySpecies, CapabilityTier, ControlCommand, ControlError, ControlPeerOrigin, ControlServer,
+    ArtifactError, BuddySpecies, CapabilityTier, ControlCommand, ControlError, ControlPeerOrigin, ControlServer,
     CoreError, CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
     DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, FocusTarget, HealthReport, HealthStatus, Host,
     HostConnectionStatus, HostId, JSONRPC_CAPABILITY_DENIED, JSONRPC_INVALID_PARAMS,
@@ -477,11 +477,11 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         JsonValue::Object(url_args),
     )?)?;
     assert_eq!(
-        open_url.get("kind").and_then(JsonValue::as_str),
-        Some("live_url")
+        open_url.get("opened_in").and_then(JsonValue::as_str),
+        Some("default_browser")
     );
     assert!(
-        server
+        !server
             .backend()
             .runtime()
             .controller()
@@ -502,6 +502,13 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
     assert_eq!(
         open_html.get("kind").and_then(JsonValue::as_str),
         Some("local_html_file")
+    );
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact)
     );
 
     let mut wasm_args = BTreeMap::new();
@@ -1592,6 +1599,8 @@ fn mcp_open_artifact_and_set_layout_switch_right_drawer_tabs_and_preserve_artifa
         "<!doctype html><body>WASM</body>",
     )?;
     fs::write(wasm_dir.join("module.wasm"), SAMPLE_MINIMAL_WASM)?;
+    let preview_html = temp.path().join("preview.html");
+    fs::write(&preview_html, "<!doctype html><h1>Preview</h1>")?;
 
     let sim = SimControlServer::new_with_local_session()?;
     let mut server = McpServer::new(McpPolicy::default(), sim);
@@ -1614,7 +1623,7 @@ fn mcp_open_artifact_and_set_layout_switch_right_drawer_tabs_and_preserve_artifa
     let mut open_args = BTreeMap::new();
     open_args.insert(
         "target".into(),
-        JsonValue::String("https://example.com/preview".into()),
+        JsonValue::String(preview_html.to_string_lossy().into_owned()),
     );
     let _ = extract_tool_payload(&call_tool(
         &mut server,
@@ -2454,6 +2463,9 @@ fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands()
 
 #[test]
 fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> TestResult {
+    let temp = TempFixtureDir::new("tier4-artifact")?;
+    let demo_html = temp.path().join("demo.html");
+    fs::write(&demo_html, "<!doctype html><h1>Demo</h1>")?;
     assert_eq!(tool_tier_by_name("get_state"), Some(CapabilityTier::Read));
     assert_eq!(
         tool_tier_by_name("get_keep_alive_status"),
@@ -2817,7 +2829,7 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
     let mut open_url = BTreeMap::new();
     open_url.insert(
         "target".into(),
-        JsonValue::String("https://example.com/demo".into()),
+        JsonValue::String(demo_html.to_string_lossy().into_owned()),
     );
     open_url.insert("title".into(), JsonValue::String("Demo".into()));
     let _ = extract_tool_payload(&call_tool(
@@ -3146,14 +3158,34 @@ fn tier4_edge_cases_enforce_sidebar_popover_terminal_toggle_wasm_reload_closed_t
     );
     let _ = sim.execute(ControlCommand::ResetLayout)?;
 
+    // Web URLs go to the default browser, never the in-app Artifact host (`#388`).
     let live = sim.execute(ControlCommand::OpenArtifact {
         target: "https://example.com/live".into(),
         title: Some("Live Preview".into()),
     })?;
-    assert!(matches!(live.get("revision"), Some(JsonValue::Null)));
-    let live_reload = sim.execute(ControlCommand::ReloadPanel { panel_id: None })?;
-    assert!(matches!(live_reload.get("revision"), Some(JsonValue::Null)));
-    let _ = sim.execute(ControlCommand::CloseArtifact)?;
+    assert_eq!(
+        live.get("opened_in").and_then(JsonValue::as_str),
+        Some("default_browser")
+    );
+    assert_eq!(
+        live.get("url").and_then(JsonValue::as_str),
+        Some("https://example.com/live")
+    );
+    let after_live = sim.execute(ControlCommand::GetState)?;
+    assert_eq!(
+        after_live
+            .get("artifact")
+            .and_then(|a| a.get("open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert!(matches!(
+        sim.execute(ControlCommand::OpenArtifact {
+            target: "javascript:alert(1)".into(),
+            title: None,
+        }),
+        Err(ControlError::Artifact(ArtifactError::UnsupportedUrlScheme { .. }))
+    ));
 
     let reg = sim.execute(ControlCommand::RegisterWasmPanel {
         id: "edge-viz".into(),
