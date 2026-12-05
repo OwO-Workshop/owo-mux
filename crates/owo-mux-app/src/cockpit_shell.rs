@@ -136,7 +136,9 @@ use crate::macos_capture;
 use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_environment};
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
-use owo_mux_core::{format_uuid_v4, resolve_owo_home_from_env};
+use owo_mux_core::{
+    enable_status_line_in_settings_file, format_uuid_v4, resolve_harness_status_line_script,
+};
 #[cfg(any(test, feature = "sim-harness"))]
 use owo_mux_core::{SpeakSnippet, SpeakStatus, SpeakTranscriptSummary};
 #[cfg(any(test, feature = "sim-harness"))]
@@ -786,6 +788,21 @@ struct LidSleepWiring {
     released_at: Option<Instant>,
 }
 
+/// One-click "Enable OwO status line" Micro-Approval (`#371`); `dir == None` keeps it inert (sim, no `$HOME`).
+#[derive(Default)]
+struct StatusLineOffer {
+    /// `~/Library/Application Support/owo-mux`, home of the "don't ask again" marker.
+    dir: Option<PathBuf>,
+    /// Checked once per app run, on the first local Claude Code or agy Session.
+    checked: bool,
+    toast: Option<ToastId>,
+    /// User settings file the click edits.
+    target: Option<PathBuf>,
+}
+
+/// Marker written when the user dismisses the status line toast with `×` ("don't ask again").
+const STATUS_LINE_DECLINED_MARKER: &str = "status-line-offer-declined";
+
 /// How often the battery level is re-read while OwO holds `disablesleep 1`, for the 20% safety valve.
 const LID_SLEEP_BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -822,6 +839,7 @@ pub struct CockpitShell {
     power_probe_requeue: bool,
     /// Battery lid-close sleep override (`pmset disablesleep`) driven by Keep Alive (`#351`).
     lid_sleep: LidSleepWiring,
+    status_line_offer: StatusLineOffer,
     /// Cached Left Sidebar child view entity (`AnyView::cached`).
     sidebar_view: Entity<SidebarPanelView>,
     /// Cached Center Terminal child view entity (`AnyView::cached`).
@@ -1758,6 +1776,7 @@ impl CockpitShell {
             power_probe_in_flight: false,
             power_probe_requeue: false,
             lid_sleep: LidSleepWiring::default(),
+            status_line_offer: StatusLineOffer::default(),
             sidebar_view,
             terminal_view,
             ambient_view,
@@ -1953,6 +1972,11 @@ impl CockpitShell {
             .and_then(Path::parent)
             .map(|dir| dir.join(LID_SLEEP_MARKER_FILE_NAME));
         shell.recover_stale_lid_sleep_marker(cx);
+        shell.status_line_offer.dir = shell
+            .settings_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
         if shell.keep_alive.is_enabled() {
             shell.sync_keep_alive_power_observer();
             shell.trigger_keep_alive_environment_probe(cx);
@@ -2217,6 +2241,7 @@ impl CockpitShell {
             power_probe_in_flight: false,
             power_probe_requeue: false,
             lid_sleep: LidSleepWiring::default(),
+            status_line_offer: StatusLineOffer::default(),
             sidebar_view,
             terminal_view,
             ambient_view,
@@ -2762,6 +2787,7 @@ impl CockpitShell {
         let now_ms = self.elapsed_ms();
         let dirty_mask = self.pump_runtime_and_side_effects(now_ms, cx);
         self.reconcile_lid_sleep_override(cx);
+        self.offer_status_line(cx);
         self.reschedule_deadline_timer_if_sooner(cx);
         if !dirty_mask.is_empty() {
             self.notify_panels(dirty_mask, cx);
@@ -3780,6 +3806,91 @@ impl CockpitShell {
         match self.lid_sleep.marker.as_deref() {
             Some(marker) => release_lid_sleep_override(marker),
             None => Ok(()),
+        }
+    }
+
+    /// Shows the "Enable OwO status line" Micro-Approval once per run when a local Claude Code or agy Session
+    /// appears, the user's settings declare no `statusLine`, a harness script exists, and it wasn't declined.
+    fn offer_status_line(&mut self, cx: &mut Context<Self>) {
+        if self.status_line_offer.checked || self.status_line_offer.dir.is_none() {
+            return;
+        }
+        let local = self.runtime.local_host_id().clone();
+        let Some(agent) = self
+            .runtime
+            .controller()
+            .sessions()
+            .iter()
+            .filter(|session| session.host_id == local)
+            .find_map(|session| match session.detected_agent {
+                DetectedAgentKind::ClaudeCode => Some("claude"),
+                DetectedAgentKind::GeminiAntigravity => Some("agy"),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        self.status_line_offer.checked = true;
+        let Some(dir) = self.status_line_offer.dir.as_deref() else {
+            return;
+        };
+        let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+            return;
+        };
+        let home = PathBuf::from(home);
+        let owo_home = std::env::var("OWO_HOME").ok();
+        if dir.join(STATUS_LINE_DECLINED_MARKER).exists()
+            || resolve_harness_status_line_script(&home, owo_home.as_deref()).is_none()
+        {
+            return;
+        }
+        let Some(target) =
+            self.tickets
+                .config
+                .agents
+                .status_line_enable_target(agent, &home, |path: &Path| {
+                    std::fs::read_to_string(path)
+                })
+        else {
+            return;
+        };
+        let request = ToastRequest::new(ToastKind::NeedsAttention, "Enable OwO status line")
+            .with_body(format!(
+                "Adds only a `statusLine` entry to {} so typed agents show ctx % and 5h/7d usage. Dismiss with × to stop asking.",
+                target.display()
+            ))
+            .with_action(ToastActionButton::new(
+                "Enable",
+                ToastAction::EnableStatusLine,
+            ))
+            .with_dedupe_key(STATUS_LINE_DECLINED_MARKER);
+        let outcome = self.push_toast(request, cx);
+        self.status_line_offer.toast = outcome.toast_id;
+        self.status_line_offer.target = Some(target);
+    }
+
+    /// Writes the `statusLine` key the user just approved; failures surface as an Error toast.
+    fn enable_status_line(&mut self, cx: &mut Context<Self>) {
+        self.status_line_offer.toast = None;
+        let Some(target) = self.status_line_offer.target.take() else {
+            return;
+        };
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let owo_home = std::env::var("OWO_HOME").ok();
+        let result = resolve_harness_status_line_script(&home, owo_home.as_deref())
+            .ok_or_else(|| {
+                CoreError::backend("enable status line", "harness statusline.py not found")
+            })
+            .and_then(|script| enable_status_line_in_settings_file(&target, &script));
+        if let Err(err) = result {
+            let request =
+                ToastRequest::new(ToastKind::Error, "Couldn't enable the OwO status line")
+                    .with_body(err.to_string());
+            if !self.push_toast(request, cx).shown {
+                eprintln!("owo-mux status line enable failed: {err}");
+            }
         }
     }
 
@@ -9899,6 +10010,12 @@ impl CockpitShell {
 
     /// Dismisses toast `toast_id` from its `×` button without switching Sessions or opening Settings.
     pub(crate) fn dismiss_toast_by_id(&mut self, toast_id: ToastId, cx: &mut Context<Self>) {
+        if self.status_line_offer.toast == Some(toast_id)
+            && let Some(dir) = self.status_line_offer.dir.as_deref()
+            && let Err(err) = std::fs::write(dir.join(STATUS_LINE_DECLINED_MARKER), "")
+        {
+            eprintln!("owo-mux failed to remember the declined status line offer: {err}");
+        }
         if self.toasts.dismiss(toast_id) {
             self.reschedule_deadline_timer(cx);
             cx.notify();
@@ -9921,6 +10038,7 @@ impl CockpitShell {
                 self.open_settings_in_center_stage(Some(window), cx);
             }
             ToastClickOutcome::ApproveLidSleepOverride => self.approve_lid_sleep_override(cx),
+            ToastClickOutcome::EnableStatusLine => self.enable_status_line(cx),
         }
     }
 
@@ -20480,11 +20598,9 @@ fn apply_local_harness_status_line(
             .map_or_else(|| PathBuf::from(dir), |rest| home.join(rest)),
     };
     let owo_home = std::env::var("OWO_HOME").ok();
-    let script = resolve_owo_home_from_env(owo_home.as_deref(), &home)
-        .join("harness/tools/statusline/statusline.py");
-    if !script.is_file() {
+    let Some(script) = resolve_harness_status_line_script(&home, owo_home.as_deref()) else {
         return args;
-    }
+    };
     agents.apply_status_line_settings(
         agent_id_or_cmd,
         args,

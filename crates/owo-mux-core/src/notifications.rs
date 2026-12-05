@@ -145,6 +145,8 @@ pub enum ToastAction {
     OpenSettings,
     /// Micro-Approval to disable lid-close sleep on battery via the macOS admin prompt (`#351`).
     ApproveLidSleepOverride,
+    /// Micro-Approval writing only the shared harness `statusLine` key into the agent's user settings (`#371`).
+    EnableStatusLine,
 }
 
 impl ToastAction {
@@ -154,6 +156,7 @@ impl ToastAction {
             Self::FocusSession(_) => "focus_session",
             Self::OpenSettings => "open_settings",
             Self::ApproveLidSleepOverride => "approve_lid_sleep_override",
+            Self::EnableStatusLine => "enable_status_line",
         }
     }
 }
@@ -315,6 +318,8 @@ pub enum ToastClickOutcome {
     OpenSettings,
     /// Run the admin-authorized lid-close sleep override the user just approved.
     ApproveLidSleepOverride,
+    /// Write the harness `statusLine` into the agent's user settings the user just approved.
+    EnableStatusLine,
 }
 
 /// Testable seam for playing a non-blocking system alert chime (`PROG-038`).
@@ -548,6 +553,7 @@ impl ToastCenter {
             ToastAction::FocusSession(session_id) => ToastClickOutcome::FocusSession(session_id),
             ToastAction::OpenSettings => ToastClickOutcome::OpenSettings,
             ToastAction::ApproveLidSleepOverride => ToastClickOutcome::ApproveLidSleepOverride,
+            ToastAction::EnableStatusLine => ToastClickOutcome::EnableStatusLine,
         })
     }
 
