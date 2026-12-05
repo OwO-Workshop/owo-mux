@@ -71,6 +71,7 @@ fn terminal_settings_defaults_clamping_and_text_validation() -> TestResult {
     assert!(!defaults.copy_on_select);
     assert!(defaults.macos_option_as_alt);
     assert!(!defaults.mouse_hide_while_typing);
+    assert!(!defaults.predictive_echo, "predictive echo is opt-in");
     assert_eq!(
         defaults.clipboard_write_policy,
         TerminalClipboardWritePolicy::Allow
@@ -352,6 +353,7 @@ fn terminal_settings_json_round_trip_and_v1_backward_compat() -> TestResult {
         mouse_hide_while_typing: true,
         clipboard_write_policy: TerminalClipboardWritePolicy::Deny,
         clipboard_paste_protection: false,
+        predictive_echo: true,
         ..TerminalSettings::default()
     };
     custom_terminal.ansi_palette_overrides[0] = Some(0x010203);

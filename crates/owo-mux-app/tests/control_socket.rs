@@ -5167,6 +5167,7 @@ fn ctl_settings_terminal_flags_and_json_parse_and_validate() -> TestResult {
         "--terminal-copy-on-select",
         "--terminal-option-as-alt",
         "--terminal-mouse-hide-while-typing",
+        "--terminal-predictive-echo",
         "--terminal-clipboard-write",
         "--terminal-json",
         "--reset-terminal",
@@ -5229,6 +5230,8 @@ fn ctl_settings_terminal_flags_and_json_parse_and_validate() -> TestResult {
         "false".into(),
         "--terminal-mouse-hide-while-typing".into(),
         "true".into(),
+        "--terminal-predictive-echo".into(),
+        "true".into(),
         "--terminal-clipboard-write".into(),
         "deny".into(),
     ])?;
@@ -5262,6 +5265,7 @@ fn ctl_settings_terminal_flags_and_json_parse_and_validate() -> TestResult {
         mouse_hide_while_typing: Some(true),
         clipboard_write_policy: Some(TerminalClipboardWritePolicy::Deny),
         clipboard_paste_protection: None,
+        predictive_echo: Some(true),
     };
 
     assert_eq!(

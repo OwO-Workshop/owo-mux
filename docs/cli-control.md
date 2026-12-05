@@ -457,6 +457,7 @@ owo-mux ctl settings set \
   [--terminal-copy-on-select <true|false>] \
   [--terminal-option-as-alt <true|false>] \
   [--terminal-mouse-hide-while-typing <true|false>] \
+  [--terminal-predictive-echo <true|false>] \
   [--terminal-clipboard-write <allow|deny>] \
   [--terminal-json <json>] \
   [--reset-terminal] \
@@ -556,6 +557,7 @@ owo-mux ctl settings terminal-themes
     "mouse_scroll_multiplier": 3,
     "padding_x_px": 10,
     "padding_y_px": 10,
+    "predictive_echo": false,
     "scrollback_limit_bytes": 10485760,
     "selection_background": null,
     "selection_foreground": null

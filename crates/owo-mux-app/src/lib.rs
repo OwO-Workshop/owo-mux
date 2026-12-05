@@ -23,6 +23,7 @@ pub mod macos_window;
 mod mouse_coalesce;
 mod panels;
 mod persistence_worker;
+mod predictive_echo;
 pub mod remote_artifact;
 mod remote_tmux;
 mod sidebar_rename;

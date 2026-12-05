@@ -5547,7 +5547,7 @@ fn mcp_terminal_settings_get_update_reset_and_mirroring() -> TestResult {
 
     let update_resp = call_mcp(
         &mut server,
-        r##"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"update_settings","arguments":{"terminal":{"font_family":"JetBrains Mono","font_size_px":16,"line_height_percent":160,"font_ligatures":true,"font_features":["+liga","-calt","ss01=2"],"ansi_palette_preset":"catppuccin_mocha","ansi_palette_overrides":{"1":"#FF1122","14":"#33CCFF"},"background_color":"#11121D","foreground_color":"#E6E9FF","selection_background":"#334466","selection_foreground":"#FFFFFF","bold_is_bright":true,"minimum_contrast_tenths":45,"cursor_style":"bar","cursor_blink":true,"cursor_opacity_percent":85,"cursor_color":"#F5E0DC","cursor_text_color":"#11121D","padding_x_px":14,"padding_y_px":12,"scrollback_limit_bytes":20971520,"mouse_scroll_multiplier":5,"copy_on_select":true,"macos_option_as_alt":false,"mouse_hide_while_typing":true,"clipboard_write_policy":"deny"}}}}"##,
+        r##"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"update_settings","arguments":{"terminal":{"font_family":"JetBrains Mono","font_size_px":16,"line_height_percent":160,"font_ligatures":true,"font_features":["+liga","-calt","ss01=2"],"ansi_palette_preset":"catppuccin_mocha","ansi_palette_overrides":{"1":"#FF1122","14":"#33CCFF"},"background_color":"#11121D","foreground_color":"#E6E9FF","selection_background":"#334466","selection_foreground":"#FFFFFF","bold_is_bright":true,"minimum_contrast_tenths":45,"cursor_style":"bar","cursor_blink":true,"cursor_opacity_percent":85,"cursor_color":"#F5E0DC","cursor_text_color":"#11121D","padding_x_px":14,"padding_y_px":12,"scrollback_limit_bytes":20971520,"mouse_scroll_multiplier":5,"copy_on_select":true,"macos_option_as_alt":false,"mouse_hide_while_typing":true,"clipboard_write_policy":"deny","predictive_echo":true}}}}"##,
     )?;
     let updated = extract_tool_payload(&update_resp)?;
     assert_eq!(
@@ -5667,6 +5667,10 @@ fn mcp_terminal_settings_get_update_reset_and_mirroring() -> TestResult {
     assert_eq!(
         term.get("mouse_hide_while_typing")
             .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        term.get("predictive_echo").and_then(JsonValue::as_bool),
         Some(true)
     );
     assert_eq!(
