@@ -972,7 +972,7 @@ fn run_pty_probe_loop(
     let mut next_probe_at = Instant::now();
 
     loop {
-        let (due_restores, batch) = {
+        let (restore_guard, due_restores, batch) = {
             let mut guard = match lock.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
@@ -1057,9 +1057,10 @@ fn run_pty_probe_loop(
                 Vec::new()
             };
 
-            (due_restores, batch)
+            (guard, due_restores, batch)
         };
 
+        // Restores run under `probe_state` so a `resize_session` either cancels one or lands after it.
         for (session_id, restore) in due_restores {
             match restore.master.lock() {
                 Ok(master) => {
@@ -1076,6 +1077,7 @@ fn run_pty_probe_loop(
                 }
             }
         }
+        drop(restore_guard);
 
         if !batch.is_empty() {
             let results: Vec<ProbeResult> = batch.iter().map(probe_single_pty_target).collect();

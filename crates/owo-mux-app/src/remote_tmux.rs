@@ -4499,13 +4499,17 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut discovered = Vec::new();
-        while Instant::now() < deadline && discovered.len() < pane_count {
+        // Waits for the reconcile pass too, or it can overwrite state a test seeds right after setup.
+        while Instant::now() < deadline
+            && (discovered.len() < pane_count || !backend.has_completed_initial_sync())
+        {
             discovered.extend(backend.drain_discovered_panes());
-            if discovered.len() < pane_count {
+            if discovered.len() < pane_count || !backend.has_completed_initial_sync() {
                 thread::sleep(Duration::from_millis(10));
             }
         }
         assert_eq!(discovered.len(), pane_count);
+        assert!(backend.has_completed_initial_sync());
 
         let size = TerminalSize::new(80, 24, 8, 16)?;
         let mut session_ids = Vec::with_capacity(pane_count);
