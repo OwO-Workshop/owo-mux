@@ -14742,7 +14742,7 @@ impl CockpitShell {
                 event.dragging(),
                 self.cached_snapshot.as_deref(),
             ) {
-                self.notify_panels(PanelDirtyMask::TERMINAL, cx);
+                self.notify_panels(scroll_dirty_mask(false), cx);
             }
             return;
         }
@@ -15747,7 +15747,7 @@ impl CockpitShell {
                     Ok(true) => {
                         self.last_error = None;
                         self.snapshot_dirty = true;
-                        self.notify_panels(PanelDirtyMask::TERMINAL, cx);
+                        self.notify_panels(scroll_dirty_mask(false), cx);
                     }
                     Ok(false) => {}
                     Err(err) => {
@@ -15764,7 +15764,7 @@ impl CockpitShell {
                 Ok(true) => {
                     self.last_error = None;
                     self.snapshot_dirty = true;
-                    self.notify_panels(PanelDirtyMask::TERMINAL, cx);
+                    self.notify_panels(scroll_dirty_mask(false), cx);
                     return;
                 }
                 Ok(false) => {}
@@ -15784,9 +15784,10 @@ impl CockpitShell {
             Ok(()) => {
                 self.last_error = None;
                 self.snapshot_dirty = true;
+                let dismissed_context_menu = self.terminal_selection.dismiss_context_menu();
                 self.terminal_selection.clear();
                 self.reschedule_deadline_timer_if_sooner(cx);
-                self.notify_panels(PanelDirtyMask::TERMINAL, cx);
+                self.notify_panels(scroll_dirty_mask(dismissed_context_menu), cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -21836,6 +21837,16 @@ fn handle_buddy_picker_key(
     outcome
 }
 
+/// Panels to repaint after a scroll or selection-drag tick: only the terminal, plus shell chrome when a
+/// shell-drawn context menu was dismissed.
+const fn scroll_dirty_mask(dismissed_context_menu: bool) -> PanelDirtyMask {
+    if dismissed_context_menu {
+        PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME)
+    } else {
+        PanelDirtyMask::TERMINAL
+    }
+}
+
 /// Adds `delta_px` to the carried sub-line `remainder_px` and returns the whole lines to scroll (clamped to
 /// `MAX_SCROLL_LINES_PER_EVENT`) plus the new remainder; a direction flip drops the old remainder.
 fn accumulate_scroll_lines(remainder_px: f32, delta_px: f32, line_height_px: f32) -> (isize, f32) {
@@ -26935,5 +26946,21 @@ command = "true"
             MAX_SCROLL_LINES_PER_EVENT
         );
         assert_eq!(accumulate_scroll_lines(0.0, -48.0, 16.0).0, -3);
+    }
+
+    #[test]
+    fn scroll_dirty_mask_repaints_terminal_only_plus_chrome_for_dismissed_menu() {
+        let siblings = [
+            PanelDirtyMask::SIDEBAR,
+            PanelDirtyMask::AMBIENT,
+            PanelDirtyMask::RIGHT_DRAWER,
+            PanelDirtyMask::STATUS_BAR,
+        ];
+        for dismissed in [false, true] {
+            let mask = scroll_dirty_mask(dismissed);
+            assert!(mask.contains(PanelDirtyMask::TERMINAL));
+            assert!(siblings.iter().all(|panel| !mask.contains(*panel)));
+            assert_eq!(mask.contains(PanelDirtyMask::SHELL_CHROME), dismissed);
+        }
     }
 }
