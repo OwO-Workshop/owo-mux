@@ -87,7 +87,7 @@ cleanup_test_mount() {
     if [[ -n "${TEST_MOUNTED_DEV}" ]]; then
         hdiutil detach -quiet "${TEST_MOUNTED_DEV}" >/dev/null 2>&1 \
             || hdiutil detach -quiet -force "${TEST_MOUNTED_DEV}" >/dev/null 2>&1 || true
-    elif [[ -n "${TEST_MOUNTED_VOL}" ]] && mount | grep -Fq "on ${TEST_MOUNTED_VOL} ("; then
+    elif [[ -n "${TEST_MOUNTED_VOL}" ]] && mount | grep -F "on ${TEST_MOUNTED_VOL} (" >/dev/null; then
         hdiutil detach -quiet "${TEST_MOUNTED_VOL}" >/dev/null 2>&1 \
             || hdiutil detach -quiet -force "${TEST_MOUNTED_VOL}" >/dev/null 2>&1 || true
     fi

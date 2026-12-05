@@ -111,7 +111,7 @@ ask() {
   current=$(_existing "$key" || true)
   # Readline needs the colour codes wrapped in \001..\002 to place the cursor.
   p="  $s$BOLD$e$prompt$s$RESET$e "
-  [[ -n "$current" ]] && p+="$s$DIM$e[Enter keeps current]$s$RESET$e "
+  [[ -n "$current" ]] && p+="$s$DIM${e}[Enter keeps current]$s$RESET$e "
   read -e -r -p "$p" input || rc=1
   if (( rc )) && [[ -z "$input" ]]; then return 1; fi
   [[ -z "$input" && -n "$current" ]] && input="$current"
@@ -137,6 +137,7 @@ ask_secret() {
 # write_env KEY VALUE upserts KEY='VALUE' into ENV_FILE (replaces any existing
 # line) and sets $KEY. Idempotent. Creates ENV_FILE at mode 0600; writes through
 # a symlink and keeps an existing file's mode.
+# shellcheck disable=SC2329 # template helper, unused by the current stages
 write_env() {
   local key="$1" value="$2" tmp sq="'\\''"
   [[ -e "$ENV_FILE" ]] || (umask 077 && : > "$ENV_FILE")
@@ -152,6 +153,7 @@ write_env() {
 
 # set_secret NAME VALUE sets a GitHub Actions repo secret via gh. Falls back
 # to a warning (and records it) if gh is unavailable or unauthenticated.
+# shellcheck disable=SC2329 # template helper, unused by the current stages
 set_secret() {
   local name="$1" value="$2"
   if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
@@ -166,6 +168,7 @@ set_secret() {
 }
 
 # set_var NAME VALUE sets a GitHub Actions repo variable (non-secret).
+# shellcheck disable=SC2329 # template helper, unused by the current stages
 set_var() {
   local name="$1" value="$2"
   if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
@@ -179,6 +182,7 @@ set_var() {
 }
 
 # finish clears, then shows a closing summary of everything configured.
+# shellcheck disable=SC2329 # template helper, unused by the current stages
 finish() {
   _clear
   printf '\n%s%s  ✓ Setup complete%s\n' "$BOLD" "$GREEN" "$RESET"
@@ -200,6 +204,7 @@ finish() {
 
 WIZARD_TMP_DIR=""
 
+# shellcheck disable=SC2329 # runs from the EXIT trap
 cleanup_wizard_tmp() {
   if [[ -n "${WIZARD_TMP_DIR}" && -d "${WIZARD_TMP_DIR}" ]]; then
     rm -rf "${WIZARD_TMP_DIR}"
@@ -298,7 +303,7 @@ list_existing_secret_names() {
 secret_is_configured() {
   local existing_list="$1"
   local name="$2"
-  printf '%s\n' "${existing_list}" | grep -Fxq "${name}"
+  printf '%s\n' "${existing_list}" | grep -Fx "${name}" >/dev/null
 }
 
 list_local_dev_id_identities() {
@@ -346,14 +351,14 @@ validate_p12_file() {
   fi
   local key_check cert_check
   key_check="$(run_pkcs12_with_fallback "${p12_path}" "${p12_pass}" -nocerts -nodes || true)"
-  if ! printf '%s\n' "${key_check}" | grep -Fq -- "PRIVATE KEY-----"; then
+  if ! printf '%s\n' "${key_check}" | grep -F -- "PRIVATE KEY-----" >/dev/null; then
     unset key_check
     echo "error: .p12 archive contains no private key (in Keychain Access, select both the certificate and its private key before exporting)" >&2
     return 1
   fi
   unset key_check
   cert_check="$(run_pkcs12_with_fallback "${p12_path}" "${p12_pass}" -nokeys -clcerts || true)"
-  if ! printf '%s\n' "${cert_check}" | grep -Fq -- "-----BEGIN CERTIFICATE-----"; then
+  if ! printf '%s\n' "${cert_check}" | grep -F -- "-----BEGIN CERTIFICATE-----" >/dev/null; then
     echo "error: .p12 archive does not contain a leaf signing certificate" >&2
     return 1
   fi
