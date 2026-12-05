@@ -55,7 +55,7 @@ pub use gh_tickets::{
     load_tickets_config_from_path, load_tickets_config_from_paths, parse_gh_issue_json,
     parse_gh_issues_json,
 };
-pub use ghostty_backend::GhosttyTerminalBackend;
+pub use ghostty_backend::{GhosttyTerminalBackend, run_ghostty_debug_benchmark_suite};
 pub use local_pty::{DEFAULT_TERM_PROGRAM, LocalPtySessionBackend};
 pub use macos_power::{
     MacOsPowerAssertion, MacOsPowerEnvironmentObserver, probe_macos_power_environment,

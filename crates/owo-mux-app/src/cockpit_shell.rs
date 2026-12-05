@@ -84,7 +84,7 @@ use owo_mux_core::{
     resolve_cmd_hover_link, resolve_launch_invocation, resolve_owo_cli_binary,
     resolve_relative_artifact_path, resolve_restored_working_directory,
     resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
-    resolve_target_session_id, run_debug_benchmark_suite, sanitize_speak_terminal_insert_text,
+    resolve_target_session_id, sanitize_speak_terminal_insert_text,
     select_agy_quota_pool_for_model, serialize_ambient_state, serialize_ambients_list_payload,
     serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
     serialize_close_result, serialize_cockpit_state, serialize_configured_apps_payload,
@@ -113,6 +113,7 @@ use crate::control_socket::{self, PtySessionPidProvider, UnixControlListener};
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::file_index::join_workspace_path;
 use crate::gh_tickets::{GhTicketSource, load_tickets_config};
+use crate::ghostty_backend::run_ghostty_debug_benchmark_suite;
 use crate::lid_sleep::{
     EngageOutcome, LID_SLEEP_APPROVAL_DEDUPE_KEY, LID_SLEEP_MARKER_FILE_NAME,
     LID_SLEEP_MIN_BATTERY_PERCENT, LID_SLEEP_WATCHDOG_GRACE, LidSleepAction, LidSleepInputs,
@@ -1168,7 +1169,7 @@ pub struct CockpitShell {
     debug_benchmark_report: Option<DebugBenchmarkSuiteReport>,
     /// `true` while an asynchronous in-app benchmark run is currently executing.
     debug_benchmark_running: bool,
-    /// Owned background task executing `run_debug_benchmark_suite()` off the GPUI UI thread.
+    /// Owned background task executing `run_ghostty_debug_benchmark_suite()` off the GPUI UI thread.
     debug_benchmark_task: Option<Task<()>>,
     /// Monotonic generation counter invalidating in-flight benchmark completions if Debug Mode turns off.
     debug_benchmark_generation: u64,
@@ -4572,7 +4573,13 @@ impl CockpitShell {
                         false,
                     );
                 }
-                let report = run_debug_benchmark_suite();
+                let report = match run_ghostty_debug_benchmark_suite() {
+                    Ok(report) => report,
+                    Err(err) => {
+                        self.debug_benchmark_running = false;
+                        return (Err(ControlError::ExecutionFailed(err.to_string())), false);
+                    }
+                };
                 let payload = report.to_json();
                 self.debug_benchmark_running = false;
                 self.debug_benchmark_report = Some(report);
@@ -9260,8 +9267,10 @@ impl CockpitShell {
             self.set_debug_hud_open(true, cx);
         }
         if self.sim_mode {
-            let report = run_debug_benchmark_suite();
-            self.debug_benchmark_report = Some(report);
+            match run_ghostty_debug_benchmark_suite() {
+                Ok(report) => self.debug_benchmark_report = Some(report),
+                Err(err) => eprintln!("owo-mux: debug benchmark failed: {err}"),
+            }
             self.notify_panels(PanelDirtyMask::SHELL_CHROME, cx);
             return;
         }
@@ -9272,7 +9281,7 @@ impl CockpitShell {
         let task = cx.spawn(async move |this, cx| {
             let report = cx
                 .background_executor()
-                .spawn(async move { run_debug_benchmark_suite() })
+                .spawn(async move { run_ghostty_debug_benchmark_suite() })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 if shell.debug_benchmark_generation != generation || !shell.app_settings.debug_mode
@@ -9281,7 +9290,10 @@ impl CockpitShell {
                 }
                 shell.debug_benchmark_running = false;
                 shell.debug_benchmark_task = None;
-                shell.debug_benchmark_report = Some(report);
+                match report {
+                    Ok(report) => shell.debug_benchmark_report = Some(report),
+                    Err(err) => eprintln!("owo-mux: debug benchmark failed: {err}"),
+                }
                 shell.notify_panels(PanelDirtyMask::SHELL_CHROME, cx);
             });
         });

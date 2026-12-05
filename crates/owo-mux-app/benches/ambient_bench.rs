@@ -101,6 +101,7 @@ fn expect_nv12_ok(preset: AmbientPreset, res: Option<()>) -> Result<(), Box<dyn 
 
 /// Runs the scalar vs NEON benchmark across all 6 built-in ambient presets and enforces zero heap allocations.
 fn run() -> Result<(), Box<dyn Error>> {
+    common::init()?;
     println!(
         "=== ambient_bench ({}x{}, iters={BENCH_ITERS}) ===",
         AMBIENT_FRAME_WIDTH, AMBIENT_FRAME_HEIGHT
@@ -117,6 +118,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     let step_ms = u64::from(AMBIENT_FRAME_INTERVAL_MS);
 
     for preset in AmbientPreset::ALL {
+        if !common::selected(&format!("ambient_bench/{}/", preset.slug())) {
+            continue;
+        }
         scalar_samples.clear();
         rgba_samples.clear();
         bgra_samples.clear();
@@ -274,6 +278,27 @@ fn run() -> Result<(), Box<dyn Error>> {
             nv12_p50,
             speedup_nv12,
         );
+        let slug = preset.slug();
+        common::record(
+            &format!("ambient_bench/{slug}/scalar"),
+            "us",
+            &scalar_samples,
+        )?;
+        common::record(
+            &format!("ambient_bench/{slug}/neon_rgba"),
+            "us",
+            &rgba_samples,
+        )?;
+        common::record(
+            &format!("ambient_bench/{slug}/neon_bgra"),
+            "us",
+            &bgra_samples,
+        )?;
+        common::record(
+            &format!("ambient_bench/{slug}/neon_nv12"),
+            "us",
+            &nv12_samples,
+        )?;
     }
 
     Ok(())

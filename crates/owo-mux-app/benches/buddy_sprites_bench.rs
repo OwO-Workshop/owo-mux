@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use common::{MS_PER_SEC, NS_PER_US, US_PER_SEC, percentile_f64};
+use common::{MIN_SAMPLES, MS_PER_SEC, NS_PER_US, US_PER_SEC, WARMUP_ITERS, percentile_f64};
 use owo_mux_app::buddy_sprites::BuddySpriteAtlas;
 use owo_mux_app::standard_pack::render_standard_buddy_bgra;
 use owo_mux_core::{
@@ -27,9 +27,9 @@ const OPAQUE_ALPHA: u8 = 255;
 /// Number of sessions configured in `CockpitController` for `frame_signature` benchmarks.
 const SIGNATURE_SESSION_COUNT: usize = 10;
 /// Number of repeated full-atlas warm iterations after embedded PNG sheet decoding.
-const ATLAS_WARM_ITERS: usize = 5;
+const ATLAS_WARM_ITERS: usize = MIN_SAMPLES;
 /// Number of repeated 128x128 custom sprite build iterations.
-const CUSTOM_SPRITE_ITERS: usize = 20;
+const CUSTOM_SPRITE_ITERS: usize = MIN_SAMPLES;
 /// Number of `frame_signature` iterations without custom sprites.
 const SIGNATURE_ITERS_PLAIN: usize = 10_000;
 /// Number of `frame_signature` iterations with 10 x 128x128 custom sprites attached.
@@ -124,7 +124,8 @@ fn build_ten_session_controller() -> Result<CockpitController, Box<dyn Error>> {
 
 /// Benchmarks cold and repeated full-atlas warming, custom 128x128 builds, and `frame_signature`.
 fn run() -> Result<(), Box<dyn Error>> {
-    println!("=== buddy_sprites_bench ===");
+    common::init()?;
+    println!("=== buddy_sprites_bench (warmup={WARMUP_ITERS}, samples>={MIN_SAMPLES}) ===");
 
     let pose_count = BuddySpecies::ALL.len() * BuddyPose::ALL.len();
     let (first_cold_ms, frame_count) = warm_full_atlas()?;
@@ -141,13 +142,20 @@ fn run() -> Result<(), Box<dyn Error>> {
         warm_median_ms,
         (warm_median_ms * US_PER_MS) / (frame_count.max(1) as f64),
     );
+    common::record(
+        "buddy_sprites_bench/atlas_warm_rebuild",
+        "ms",
+        &warm_samples_ms,
+    )?;
 
     let mut standard_samples_ms = Vec::with_capacity(ATLAS_WARM_ITERS);
     let mut standard_frame_count = 0usize;
-    for _ in 0..ATLAS_WARM_ITERS {
+    for iter in 0..(WARMUP_ITERS + ATLAS_WARM_ITERS) {
         let (elapsed_ms, frames) = bench_owo_standard_pack()?;
         standard_frame_count = frames;
-        standard_samples_ms.push(elapsed_ms);
+        if iter >= WARMUP_ITERS {
+            standard_samples_ms.push(elapsed_ms);
+        }
     }
     let standard_median_ms = percentile_f64(&standard_samples_ms, P50);
     println!(
@@ -156,21 +164,30 @@ fn run() -> Result<(), Box<dyn Error>> {
         standard_median_ms,
         (standard_median_ms * US_PER_MS) / (standard_frame_count.max(1) as f64),
     );
+    common::record(
+        "buddy_sprites_bench/owo_standard_pack",
+        "ms",
+        &standard_samples_ms,
+    )?;
 
     let custom_rgba = make_custom_rgba(CUSTOM_SPRITE_DIM, CUSTOM_SPRITE_DIM, CUSTOM_SPRITE_SEED);
     let mut custom_grid_us = Vec::with_capacity(CUSTOM_SPRITE_ITERS);
     let mut custom_image_us = Vec::with_capacity(CUSTOM_SPRITE_ITERS);
-    for _ in 0..CUSTOM_SPRITE_ITERS {
+    for iter in 0..(WARMUP_ITERS + CUSTOM_SPRITE_ITERS) {
         let rgba_clone = custom_rgba.clone();
         let grid_start = Instant::now();
         let grid = CustomSpriteGrid::new(CUSTOM_SPRITE_DIM, CUSTOM_SPRITE_DIM, rgba_clone)?;
-        custom_grid_us.push(grid_start.elapsed().as_secs_f64() * US_PER_SEC);
+        let grid_us = grid_start.elapsed().as_secs_f64() * US_PER_SEC;
 
         let mut atlas = BuddySpriteAtlas::new();
         let img_start = Instant::now();
         let image = atlas.custom_image(&grid)?;
-        custom_image_us.push(img_start.elapsed().as_secs_f64() * US_PER_SEC);
+        let image_us = img_start.elapsed().as_secs_f64() * US_PER_SEC;
         black_box(image);
+        if iter >= WARMUP_ITERS {
+            custom_grid_us.push(grid_us);
+            custom_image_us.push(image_us);
+        }
     }
     println!(
         "{:<34} grid_p50={:>7.1} us  image_p50={:>7.1} us  image_p95={:>7.1} us",
@@ -179,17 +196,26 @@ fn run() -> Result<(), Box<dyn Error>> {
         percentile_f64(&custom_image_us, P50),
         percentile_f64(&custom_image_us, P95),
     );
+    common::record("buddy_sprites_bench/custom_128_grid", "us", &custom_grid_us)?;
+    common::record(
+        "buddy_sprites_bench/custom_128_image",
+        "us",
+        &custom_image_us,
+    )?;
 
     let controller = build_ten_session_controller()?;
     let plain_buddies = BuddyStateController::new();
     let mut plain_samples_us = Vec::with_capacity(SIGNATURE_ITERS_PLAIN);
     let mut acc = 0u64;
-    for iter in 0..SIGNATURE_ITERS_PLAIN {
+    for iter in 0..(WARMUP_ITERS + SIGNATURE_ITERS_PLAIN) {
         // Clamp synthetic monotonic clock if iteration count ever approaches u64::MAX.
         let now_ms = (iter as u64).saturating_mul(SIGNATURE_STEP_MS);
         let start = Instant::now();
         let sig = plain_buddies.frame_signature(black_box(&controller), now_ms);
-        plain_samples_us.push(start.elapsed().as_secs_f64() * US_PER_SEC);
+        let elapsed_us = start.elapsed().as_secs_f64() * US_PER_SEC;
+        if iter >= WARMUP_ITERS {
+            plain_samples_us.push(elapsed_us);
+        }
         acc ^= sig;
     }
     black_box(acc);
@@ -201,6 +227,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         percentile_f64(&plain_samples_us, P95),
         (plain_p50 * NS_PER_US) / (SIGNATURE_SESSION_COUNT as f64),
     );
+    common::record(
+        "buddy_sprites_bench/frame_signature_builtin",
+        "us",
+        &plain_samples_us,
+    )?;
 
     let mut custom_buddies = BuddyStateController::new();
     for (idx, session) in controller.sessions().iter().enumerate() {
@@ -210,12 +241,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let mut custom_sig_samples_us = Vec::with_capacity(SIGNATURE_ITERS_CUSTOM);
     let mut custom_acc = 0u64;
-    for iter in 0..SIGNATURE_ITERS_CUSTOM {
+    for iter in 0..(WARMUP_ITERS + SIGNATURE_ITERS_CUSTOM) {
         // Clamp synthetic monotonic clock if iteration count ever approaches u64::MAX.
         let now_ms = (iter as u64).saturating_mul(SIGNATURE_STEP_MS);
         let start = Instant::now();
         let sig = custom_buddies.frame_signature(black_box(&controller), now_ms);
-        custom_sig_samples_us.push(start.elapsed().as_secs_f64() * US_PER_SEC);
+        let elapsed_us = start.elapsed().as_secs_f64() * US_PER_SEC;
+        if iter >= WARMUP_ITERS {
+            custom_sig_samples_us.push(elapsed_us);
+        }
         custom_acc ^= sig;
     }
     black_box(custom_acc);
@@ -227,6 +261,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         percentile_f64(&custom_sig_samples_us, P95),
         (custom_p50 * NS_PER_US) / (SIGNATURE_SESSION_COUNT as f64),
     );
+    common::record(
+        "buddy_sprites_bench/frame_signature_custom_128",
+        "us",
+        &custom_sig_samples_us,
+    )?;
 
     Ok(())
 }

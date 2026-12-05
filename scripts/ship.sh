@@ -6,19 +6,25 @@ set -euo pipefail
 usage() {
     cat >&2 <<USAGE
 Usage:
-  $0 [--no-build]
+  $0 [--no-build] [--strict]
 
 Options:
-  --no-build   Skip \`cargo build --release --bin owo-mux\` and publish the existing binary
+  --no-build   Skip \`cargo build --release --bin owo-mux\` and the bench gate, and publish the existing binary
+  --strict     Fail (publish nothing) when the bench gate finds a >10% regression instead of warning
   -h, --help   Print this help message
 USAGE
 }
 
 NO_BUILD=0
+STRICT=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-build)
             NO_BUILD=1
+            shift
+            ;;
+        --strict)
+            STRICT=1
             shift
             ;;
         -h|--help)
@@ -140,6 +146,18 @@ if [[ "${NO_BUILD}" -eq 0 ]]; then
     fi
     build_args+=(--bin owo-mux)
     (cd "${REPO_ROOT}" && "${CARGO_BIN}" "${build_args[@]}")
+
+    gate_args=(--gate)
+    if [[ "${STRICT}" -eq 1 ]]; then
+        gate_args+=(--strict)
+    fi
+    if ! OWO_MUX_CARGO_BIN="${CARGO_BIN}" "${REPO_ROOT}/scripts/bench.sh" "${gate_args[@]}"; then
+        if [[ "${STRICT}" -eq 1 ]]; then
+            echo "error: bench gate failed; nothing published" >&2
+            exit 1
+        fi
+        echo "warning: bench gate did not complete; publishing anyway" >&2
+    fi
 fi
 
 if [[ -n "${OWO_MUX_BIN:-}" ]]; then

@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
 use std::time::Instant;
 
-use common::{US_PER_SEC, percentile_f64};
+use common::{MIN_SAMPLES, US_PER_SEC, WARMUP_ITERS, percentile_f64};
 use gpui::{
     Bounds, Font, FontId, FontStyle, FontWeight, Hsla, PaintQuad, Pixels, Point, SharedString,
     Size, TextRun, UnderlineStyle, px,
@@ -58,9 +58,9 @@ const DENSE_BG_ROW_STRIDE: usize = 3;
 /// Stride of rows carrying coalesced underline spans in dense scenarios.
 const DENSE_UNDERLINE_ROW_STRIDE: usize = 5;
 /// Number of unmeasured warmup frames before collecting timing samples.
-const WARMUP_FRAMES: usize = 10;
+const WARMUP_FRAMES: usize = WARMUP_ITERS;
 /// Number of timed frames collected per benchmark case for `p50`/`p95`/`p99`.
-const SAMPLE_FRAMES: usize = 60;
+const SAMPLE_FRAMES: usize = MIN_SAMPLES;
 /// Percentage denominator used when mapping dirty percentages to row counts.
 const PERCENT_DENOM: usize = 100;
 /// 50th percentile rank reported for frame latency.
@@ -543,7 +543,11 @@ fn build_mixed_unicode_snapshot() -> TerminalSnapshot {
 }
 
 /// Runs one `(label, dirty_pct)` scenario and prints latency percentiles, heap allocations, and paint call counts.
-fn bench_scenario(label: &str, mut snapshot: TerminalSnapshot, dirty_pct: usize) {
+fn bench_scenario(
+    label: &str,
+    mut snapshot: TerminalSnapshot,
+    dirty_pct: usize,
+) -> Result<(), Box<dyn Error>> {
     let bounds = Bounds::new(
         Point::new(px(0.0), px(0.0)),
         Size::new(px(BENCH_CANVAS_WIDTH_PX), px(BENCH_CANVAS_HEIGHT_PX)),
@@ -644,10 +648,16 @@ fn bench_scenario(label: &str, mut snapshot: TerminalSnapshot, dirty_pct: usize)
         surface.quads,
         surface.underlines,
     );
+    common::record(
+        &format!("terminal_canvas_bench/{label}/dirty{dirty_pct}"),
+        "us",
+        &samples_us,
+    )
 }
 
 /// Runs all sparse, dense, and mixed `220x65` terminal canvas benchmark scenarios.
 fn run() -> Result<(), Box<dyn Error>> {
+    common::init()?;
     println!(
         "=== terminal_canvas_bench ({BENCH_COLS}x{BENCH_ROWS}, warmup={WARMUP_FRAMES}, samples={SAMPLE_FRAMES}) ==="
     );
@@ -668,25 +678,37 @@ fn run() -> Result<(), Box<dyn Error>> {
     );
 
     for &dirty_pct in &[0usize, 5, 100] {
-        bench_scenario(
-            "sparse_ascii_220x65",
-            build_sparse_ascii_snapshot(),
-            dirty_pct,
-        );
+        if common::selected(&format!(
+            "terminal_canvas_bench/sparse_ascii_220x65/dirty{dirty_pct}"
+        )) {
+            bench_scenario(
+                "sparse_ascii_220x65",
+                build_sparse_ascii_snapshot(),
+                dirty_pct,
+            )?;
+        }
     }
     for &dirty_pct in &[0usize, 5, 100] {
-        bench_scenario(
-            "dense_ascii_220x65",
-            build_dense_ascii_snapshot(),
-            dirty_pct,
-        );
+        if common::selected(&format!(
+            "terminal_canvas_bench/dense_ascii_220x65/dirty{dirty_pct}"
+        )) {
+            bench_scenario(
+                "dense_ascii_220x65",
+                build_dense_ascii_snapshot(),
+                dirty_pct,
+            )?;
+        }
     }
     for &dirty_pct in &[0usize, 5, 100] {
-        bench_scenario(
-            "mixed_unicode_220x65",
-            build_mixed_unicode_snapshot(),
-            dirty_pct,
-        );
+        if common::selected(&format!(
+            "terminal_canvas_bench/mixed_unicode_220x65/dirty{dirty_pct}"
+        )) {
+            bench_scenario(
+                "mixed_unicode_220x65",
+                build_mixed_unicode_snapshot(),
+                dirty_pct,
+            )?;
+        }
     }
 
     Ok(())

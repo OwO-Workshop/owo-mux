@@ -10,7 +10,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
 use std::time::Instant;
 
-use common::{DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, US_PER_SEC, percentile_f64};
+use common::{
+    DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, MIN_SAMPLES, US_PER_SEC, WARMUP_ITERS,
+    percentile_f64,
+};
 use owo_mux_app::GhosttyTerminalBackend;
 use owo_mux_core::{TerminalBackend, TerminalSize};
 
@@ -19,9 +22,9 @@ const GRID_SIZES: [(u16, u16); 2] = [(120, 40), (220, 65)];
 /// Percentage of viewport rows dirtied before each `snapshot()` call.
 const DIRTY_PERCENTAGES: [usize; 3] = [0, 5, 100];
 /// Number of unmeasured warmup frames before collecting timing samples.
-const WARMUP_FRAMES: usize = 5;
+const WARMUP_FRAMES: usize = WARMUP_ITERS;
 /// Number of uninstrumented timed frames per `(grid, dirty_pct)` cell for p50/p95/p99 statistics.
-const SAMPLE_FRAMES: usize = 30;
+const SAMPLE_FRAMES: usize = MIN_SAMPLES;
 /// Percentage denominator used when mapping `DIRTY_PERCENTAGES` to dirty row counts.
 const PERCENT_DENOM: usize = 100;
 /// Estimated per-row ANSI escape overhead in bytes when preallocating dense test payloads.
@@ -338,12 +341,18 @@ fn bench_grid_case(cols: u16, rows: u16, dirty_pct: usize) -> Result<(), Box<dyn
         arc_clone_allocs.alloc_count,
         arc_clone_allocs.alloc_bytes,
     );
+    let prefix = format!("snapshot_bench/{grid_label}/dirty{dirty_pct}");
+    common::record(&format!("{prefix}/snapshot"), "us", &snap_us)?;
+    common::record(&format!("{prefix}/clone"), "us", &clone_us)?;
+    common::record(&format!("{prefix}/snap_arc"), "us", &shared_us)?;
+    common::record(&format!("{prefix}/arc_clone"), "us", &arc_clone_us)?;
 
     Ok(())
 }
 
 /// Runs all grid-size and dirty-row benchmark scenarios.
 fn run() -> Result<(), Box<dyn Error>> {
+    common::init()?;
     println!("=== snapshot_bench (warmup={WARMUP_FRAMES}, samples={SAMPLE_FRAMES}) ===");
     println!(
         "{:<10} {:>7} {:>6} {:>10} {:>10} {:>10} {:>10} {:>12}",
@@ -352,6 +361,9 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     for &(cols, rows) in &GRID_SIZES {
         for &dirty_pct in &DIRTY_PERCENTAGES {
+            if !common::selected(&format!("snapshot_bench/{cols}x{rows}/dirty{dirty_pct}/")) {
+                continue;
+            }
             bench_grid_case(cols, rows, dirty_pct)?;
         }
     }

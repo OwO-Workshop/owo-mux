@@ -227,7 +227,6 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
         AmbientPreset, OwOUiSurface, PanelSlot, RightDrawerTab, SettingsTab, SidebarMode,
         SpeakSnippet, SpeakStatus, SpeakTranscriptMode, SpeakTranscriptSummary,
         TerminalCursorStyle, TerminalPalettePreset, TerminalSettingsUpdate, UiNavigationTarget,
-        run_debug_benchmark_suite,
     };
 
     /// Thin root view wrapping `Result<Entity<CockpitShell>, String>` so startup errors propagate cleanly without panicking (`RULE-025`).
@@ -501,7 +500,8 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                     5_000, 4_700, 4_400, 4_250, 4_950, 5_800, 7_600, 8_800, 6_300, 5_150, 4_600,
                     4_350,
                 ];
-                let bench_report = run_debug_benchmark_suite();
+                let bench_report = owo_mux_app::run_ghostty_debug_benchmark_suite()
+                    .map_err(|err| err.to_string())?;
                 shell.sim_seed_debug_hud_fixture(
                     &sample_frames_us,
                     49_152,

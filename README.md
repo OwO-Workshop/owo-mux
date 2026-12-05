@@ -144,11 +144,19 @@ Set `OWO_MUX_SIGN_IDENTITY` together with either `APPLE_NOTARY_KEYCHAIN_PROFILE`
 
 ## Benchmarks & Runtime Telemetry
 
-- **Run all 4 Cargo microbenchmarks** (`vt_pipeline`, `snapshot_bench`, `multi_session_scaling`, `buddy_sprites_bench`):
+- **Run all 7 Cargo microbenchmarks** (`vt_pipeline`, `snapshot_bench`, `multi_session_scaling`, `buddy_sprites_bench`, `terminal_canvas_bench`, `palette_bench`, `ambient_bench`); each takes at least 100 samples after a warmup at user-interactive QoS and prints p50/p95/p99 plus MAD:
 
 ```bash
 cargo bench
 ```
+
+- **Record a per-commit baseline** in `bench/baselines/<machine-class>/<short-sha>.json` (commit first; refuses while macOS reports thermal throttling):
+
+```bash
+./scripts/bench.sh
+```
+
+- **Regression gate:** `./scripts/ship.sh` runs `./scripts/bench.sh --gate`, a quick subset, and warns when a p50 is more than 10% worse than the newest baseline for this machine class. `./scripts/ship.sh --strict` fails instead.
 
 - **Capture live macOS runtime telemetry** (startup-to-health ms, visible/occluded idle wakeups/sec, 10-session flood CPU/energy):
 

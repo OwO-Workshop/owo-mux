@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use common::{
     BYTES_PER_KIB_USIZE, BYTES_PER_MIB, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX,
-    DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MS_PER_SEC, NS_PER_SEC_U128, percentile_f64,
+    DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MS_PER_SEC, NS_PER_SEC_U128, WARMUP_ITERS,
+    percentile_f64,
 };
 use owo_mux_app::{GhosttyTerminalBackend, ThreadQosClass, apply_thread_qos};
 use owo_mux_core::{TerminalBackend, TerminalSize};
@@ -353,12 +354,17 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
         active_snapshots,
         ticks,
     );
-
-    Ok(())
+    let cadence = label.split(' ').next().unwrap_or(label).to_lowercase();
+    common::record(
+        &format!("multi_session_scaling/{cadence}/active_latency"),
+        "ms",
+        active_latencies_ms.get(WARMUP_ITERS..).unwrap_or_default(),
+    )
 }
 
 /// Runs both 60 Hz and 120 Hz multi-session scaling scenarios.
 fn run() -> Result<(), Box<dyn Error>> {
+    common::init()?;
     let chunk_kib = CHUNK_BYTES / BYTES_PER_KIB_USIZE;
     println!(
         "=== multi_session_scaling ({SESSION_COUNT} producers @ 10 MB/s, chunk={chunk_kib}KiB, per_session_queue={CHANNEL_CAPACITY_PER_SESSION}, window={RUN_DURATION_MS}ms) ==="
@@ -376,6 +382,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     );
 
     for &(label, tick_us) in &CONSUMER_CADENCES {
+        if !common::selected(&format!("multi_session_scaling/{}", label.to_lowercase())) {
+            continue;
+        }
         run_cadence_scenario(label, tick_us)?;
     }
 
