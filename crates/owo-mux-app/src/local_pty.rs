@@ -26,8 +26,8 @@ const MAX_QUEUED_CHUNKS_PER_SESSION: usize = 128;
 const MAX_ACTIVE_CHUNKS_PER_POLL: usize = 64;
 /// Maximum combined background-Session chunks drained per poll tick across round-robin sessions.
 const MAX_BACKGROUND_CHUNKS_PER_POLL: usize = 64;
-/// Maximum coalesced output bytes drained for a single Session in one tick (2 MiB).
-const MAX_COALESCED_BYTES_PER_SESSION_TICK: usize = 2 * 1024 * 1024;
+/// Output bytes drained per backend poll tick across all its Sessions (about 512 KiB) so main-thread VT parsing stays under about 4 ms per frame.
+const MAX_OUTPUT_BYTES_PER_POLL: usize = 512 * 1024;
 /// Bounded per-session write queue so large pastes never block the GPUI main thread.
 const MAX_QUEUED_PTY_WRITES: usize = 256;
 /// Background probe cadence while a foreground job or fresh command warmup is active.
@@ -267,14 +267,18 @@ impl LocalPtySessionBackend {
         }
     }
 
-    /// Drains up to `max_chunks` or `MAX_COALESCED_BYTES_PER_SESSION_TICK` from one Session channel, preserving inline ordering for non-output events.
+    /// Drains up to `max_chunks` or about `max_bytes` (overshooting by at most one chunk) from one Session channel, preserving inline ordering for non-output events.
+    ///
+    /// Returns `(drained_chunks, drained_bytes, hit_cap)`; `hit_cap` means events may remain queued.
     fn drain_session_channel(
         session_id: SessionId,
         rx: &Receiver<SessionOutputEvent>,
         max_chunks: usize,
+        max_bytes: usize,
         out_events: &mut Vec<SessionOutputEvent>,
-    ) -> (usize, bool) {
+    ) -> (usize, usize, bool) {
         let mut drained_chunks = 0usize;
+        let mut drained_bytes = 0usize;
         let mut coalesced_bytes: Option<Vec<u8>> = None;
         let mut hit_cap = false;
 
@@ -282,14 +286,12 @@ impl LocalPtySessionBackend {
             match rx.try_recv() {
                 Ok(SessionOutputEvent::Output { bytes, .. }) => {
                     drained_chunks += 1;
+                    drained_bytes += bytes.len();
                     match &mut coalesced_bytes {
                         Some(buf) => buf.extend_from_slice(&bytes),
                         None => coalesced_bytes = Some(bytes),
                     }
-                    if coalesced_bytes
-                        .as_ref()
-                        .is_some_and(|buf| buf.len() >= MAX_COALESCED_BYTES_PER_SESSION_TICK)
-                    {
+                    if drained_bytes >= max_bytes {
                         hit_cap = true;
                         break;
                     }
@@ -312,7 +314,7 @@ impl LocalPtySessionBackend {
         if let Some(bytes) = coalesced_bytes {
             out_events.push(SessionOutputEvent::Output { session_id, bytes });
         }
-        (drained_chunks, hit_cap)
+        (drained_chunks, drained_bytes, hit_cap)
     }
 }
 
@@ -732,6 +734,7 @@ impl SessionBackend for LocalPtySessionBackend {
     ) -> Vec<SessionOutputEvent> {
         let mut events = Vec::new();
         let mut hit_any_cap = false;
+        let mut active_bytes = 0usize;
 
         for (&session_id, session) in &self.sessions {
             session
@@ -742,12 +745,14 @@ impl SessionBackend for LocalPtySessionBackend {
         if let Some(active_id) = active_session
             && let Some(active) = self.sessions.get(&active_id)
         {
-            let (_, capped) = Self::drain_session_channel(
+            let (_, drained_bytes, capped) = Self::drain_session_channel(
                 active_id,
                 &active.output_rx,
                 MAX_ACTIVE_CHUNKS_PER_POLL,
+                MAX_OUTPUT_BYTES_PER_POLL,
                 &mut events,
             );
+            active_bytes = drained_bytes;
             hit_any_cap |= capped;
         }
 
@@ -758,24 +763,30 @@ impl SessionBackend for LocalPtySessionBackend {
             self.bg_poll_cursor = self.bg_poll_cursor.wrapping_add(1);
             let mut remaining = MAX_BACKGROUND_CHUNKS_PER_POLL;
             let per_session_budget = per_session_raw.max(1);
+            // One-chunk floor keeps background Sessions draining while the active Session floods.
+            let mut remaining_bytes = MAX_OUTPUT_BYTES_PER_POLL
+                .saturating_sub(active_bytes)
+                .max(PTY_READ_BUFFER_BYTES);
 
             let bg_iter = self
                 .sessions
                 .iter()
                 .filter(|&(&id, _)| Some(id) != active_session);
             for (&session_id, session) in bg_iter.clone().skip(start).chain(bg_iter.take(start)) {
-                if remaining == 0 {
+                if remaining == 0 || remaining_bytes == 0 {
                     hit_any_cap = true;
                     break;
                 }
                 let budget = remaining.min(per_session_budget);
-                let (drained, capped) = Self::drain_session_channel(
+                let (drained, drained_bytes, capped) = Self::drain_session_channel(
                     session_id,
                     &session.output_rx,
                     budget,
+                    remaining_bytes,
                     &mut events,
                 );
                 remaining = remaining.saturating_sub(drained);
+                remaining_bytes = remaining_bytes.saturating_sub(drained_bytes);
                 hit_any_cap |= capped;
             }
         }
@@ -1490,7 +1501,10 @@ mod macos_proc {
 mod tests {
     use std::sync::mpsc;
 
-    use super::{LocalPtySessionBackend, expand_tilde_with_home, is_interactive_shell_invocation};
+    use super::{
+        LocalPtySessionBackend, MAX_OUTPUT_BYTES_PER_POLL, PTY_READ_BUFFER_BYTES,
+        expand_tilde_with_home, is_interactive_shell_invocation,
+    };
     use owo_mux_core::{CoreError, SessionBackend, SessionId, SessionOutputEvent};
 
     #[test]
@@ -1520,8 +1534,13 @@ mod tests {
         .map_err(|err| CoreError::backend("send exit", err.to_string()))?;
 
         let mut events = Vec::new();
-        let (drained, hit_cap) =
-            LocalPtySessionBackend::drain_session_channel(session_id, &rx, 16, &mut events);
+        let (drained, _, hit_cap) = LocalPtySessionBackend::drain_session_channel(
+            session_id,
+            &rx,
+            16,
+            MAX_OUTPUT_BYTES_PER_POLL,
+            &mut events,
+        );
         assert_eq!(drained, 4);
         assert!(!hit_cap);
         assert_eq!(
@@ -1541,6 +1560,51 @@ mod tests {
                 },
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn drain_session_channel_splits_ten_mib_burst_across_budgeted_polls_in_order()
+    -> Result<(), CoreError> {
+        let session_id = SessionId::new(9);
+        let (tx, rx) = mpsc::channel::<SessionOutputEvent>();
+        let burst: Vec<u8> = (0..=250u8).cycle().take(10 * 1024 * 1024).collect();
+        for chunk in burst.chunks(PTY_READ_BUFFER_BYTES) {
+            tx.send(SessionOutputEvent::Output {
+                session_id,
+                bytes: chunk.to_vec(),
+            })
+            .map_err(|err| CoreError::backend("send burst chunk", err.to_string()))?;
+        }
+
+        let mut received = Vec::new();
+        let mut polls = 0usize;
+        loop {
+            let mut events = Vec::new();
+            let (_, drained_bytes, hit_cap) = LocalPtySessionBackend::drain_session_channel(
+                session_id,
+                &rx,
+                usize::MAX,
+                MAX_OUTPUT_BYTES_PER_POLL,
+                &mut events,
+            );
+            if drained_bytes == 0 {
+                break;
+            }
+            polls += 1;
+            assert!(drained_bytes <= MAX_OUTPUT_BYTES_PER_POLL);
+            for event in events {
+                if let SessionOutputEvent::Output { bytes, .. } = event {
+                    received.extend_from_slice(&bytes);
+                }
+            }
+            if received.len() < burst.len() {
+                assert!(hit_cap, "a capped poll must report hit_cap so the wakeup re-arms");
+            }
+        }
+
+        assert!(received == burst, "burst bytes must arrive complete and in order");
+        assert_eq!(polls, burst.len().div_ceil(MAX_OUTPUT_BYTES_PER_POLL));
         Ok(())
     }
 

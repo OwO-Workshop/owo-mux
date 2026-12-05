@@ -46,8 +46,8 @@ const MAX_QUEUED_DISCOVERED_PANES: usize = 128;
 const MAX_ACTIVE_REMOTE_CHUNKS_PER_POLL: usize = 64;
 /// Maximum combined background-Session chunks drained per UI poll tick across round-robin panes.
 const MAX_BACKGROUND_REMOTE_CHUNKS_PER_POLL: usize = 64;
-/// Maximum coalesced output bytes drained for a single `tmux` Session in one tick (2 MiB).
-const MAX_COALESCED_REMOTE_BYTES_PER_SESSION_TICK: usize = 2 * 1024 * 1024;
+/// Output bytes drained per backend poll tick across all its `tmux` Sessions (about 512 KiB) so main-thread VT parsing stays under about 4 ms per frame.
+const MAX_REMOTE_OUTPUT_BYTES_PER_POLL: usize = 512 * 1024;
 /// Initial reconnect backoff after an unexpected socket drop or laptop wake.
 const DEFAULT_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 /// Upper bound on exponential reconnect backoff so recovery stays fast after lid-open wake.
@@ -1575,14 +1575,18 @@ impl RemoteTmuxSessionBackend {
         }
     }
 
-    /// Drains and coalesces up to `max_chunks` or `MAX_COALESCED_REMOTE_BYTES_PER_SESSION_TICK` from one `tmux` pane receiver.
+    /// Drains and coalesces up to `max_chunks` or about `max_bytes` (overshooting by at most one chunk) from one `tmux` pane receiver.
+    ///
+    /// Returns `(drained_chunks, drained_bytes, hit_cap)`; `hit_cap` means chunks may remain queued.
     fn drain_remote_channel(
         session_id: SessionId,
         rx: &Receiver<Vec<u8>>,
         max_chunks: usize,
+        max_bytes: usize,
         out_events: &mut Vec<SessionOutputEvent>,
-    ) -> (usize, bool) {
+    ) -> (usize, usize, bool) {
         let mut drained = 0usize;
+        let mut drained_bytes = 0usize;
         let mut coalesced: Option<Vec<u8>> = None;
         let mut hit_cap = false;
 
@@ -1590,14 +1594,12 @@ impl RemoteTmuxSessionBackend {
             match rx.try_recv() {
                 Ok(bytes) => {
                     drained += 1;
+                    drained_bytes += bytes.len();
                     match &mut coalesced {
                         Some(buf) => buf.extend_from_slice(&bytes),
                         None => coalesced = Some(bytes),
                     }
-                    if coalesced
-                        .as_ref()
-                        .is_some_and(|buf| buf.len() >= MAX_COALESCED_REMOTE_BYTES_PER_SESSION_TICK)
-                    {
+                    if drained_bytes >= max_bytes {
                         hit_cap = true;
                         break;
                     }
@@ -1613,7 +1615,7 @@ impl RemoteTmuxSessionBackend {
         if let Some(bytes) = coalesced {
             out_events.push(SessionOutputEvent::Output { session_id, bytes });
         }
-        (drained, hit_cap)
+        (drained, drained_bytes, hit_cap)
     }
 
     fn enqueue_command(&self, context: &str, command: WorkerCommand) -> Result<(), CoreError> {
@@ -1779,16 +1781,19 @@ impl SessionBackend for RemoteTmuxSessionBackend {
 
         let mut events = Vec::new();
         let mut hit_any_cap = false;
+        let mut active_bytes = 0usize;
 
         if let Some(active_id) = active_session
             && let Some(rx) = self.output_rxs.get(&active_id)
         {
-            let (_, capped) = Self::drain_remote_channel(
+            let (_, drained_bytes, capped) = Self::drain_remote_channel(
                 active_id,
                 rx,
                 MAX_ACTIVE_REMOTE_CHUNKS_PER_POLL,
+                MAX_REMOTE_OUTPUT_BYTES_PER_POLL,
                 &mut events,
             );
+            active_bytes = drained_bytes;
             hit_any_cap |= capped;
         }
 
@@ -1801,20 +1806,30 @@ impl SessionBackend for RemoteTmuxSessionBackend {
             self.bg_poll_cursor = self.bg_poll_cursor.wrapping_add(1);
             let mut remaining = MAX_BACKGROUND_REMOTE_CHUNKS_PER_POLL;
             let per_session_budget = per_session_raw.max(1);
+            // One-chunk floor keeps background panes draining while the active pane floods.
+            let mut remaining_bytes = MAX_REMOTE_OUTPUT_BYTES_PER_POLL
+                .saturating_sub(active_bytes)
+                .max(MAX_COALESCED_WORKER_OUTPUT_BYTES);
 
             let bg_iter = self
                 .output_rxs
                 .iter()
                 .filter(|&(&id, _)| Some(id) != active_session);
             for (&session_id, rx) in bg_iter.clone().skip(start).chain(bg_iter.take(start)) {
-                if remaining == 0 {
+                if remaining == 0 || remaining_bytes == 0 {
                     hit_any_cap = true;
                     break;
                 }
                 let budget = remaining.min(per_session_budget);
-                let (drained, capped) =
-                    Self::drain_remote_channel(session_id, rx, budget, &mut events);
+                let (drained, drained_bytes, capped) = Self::drain_remote_channel(
+                    session_id,
+                    rx,
+                    budget,
+                    remaining_bytes,
+                    &mut events,
+                );
                 remaining = remaining.saturating_sub(drained);
+                remaining_bytes = remaining_bytes.saturating_sub(drained_bytes);
                 hit_any_cap |= capped;
             }
         }
@@ -4173,9 +4188,51 @@ mod tests {
 
     use super::{
         AdaptiveLivenessPollBackoff, DiscoveredRemotePane, MAX_COALESCED_WORKER_OUTPUT_BYTES,
-        MAX_QUEUED_WORKER_COMMANDS, RemoteTmuxSessionBackend, TmuxTransport,
-        TmuxTransportConnection, release_command_slot, try_reserve_command_slot,
+        MAX_QUEUED_WORKER_COMMANDS, MAX_REMOTE_OUTPUT_BYTES_PER_POLL, RemoteTmuxSessionBackend,
+        TmuxTransport, TmuxTransportConnection, release_command_slot, try_reserve_command_slot,
     };
+
+    #[test]
+    fn drain_remote_channel_splits_ten_mib_burst_across_budgeted_polls_in_order()
+    -> Result<(), CoreError> {
+        let session_id = SessionId::new(9);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let burst: Vec<u8> = (0..=250u8).cycle().take(10 * 1024 * 1024).collect();
+        for chunk in burst.chunks(MAX_COALESCED_WORKER_OUTPUT_BYTES) {
+            tx.send(chunk.to_vec())
+                .map_err(|err| CoreError::backend("send burst chunk", err.to_string()))?;
+        }
+
+        let mut received = Vec::new();
+        let mut polls = 0usize;
+        loop {
+            let mut events = Vec::new();
+            let (_, drained_bytes, hit_cap) = RemoteTmuxSessionBackend::drain_remote_channel(
+                session_id,
+                &rx,
+                usize::MAX,
+                MAX_REMOTE_OUTPUT_BYTES_PER_POLL,
+                &mut events,
+            );
+            if drained_bytes == 0 {
+                break;
+            }
+            polls += 1;
+            assert!(drained_bytes <= MAX_REMOTE_OUTPUT_BYTES_PER_POLL);
+            for event in events {
+                if let owo_mux_core::SessionOutputEvent::Output { bytes, .. } = event {
+                    received.extend_from_slice(&bytes);
+                }
+            }
+            if received.len() < burst.len() {
+                assert!(hit_cap, "a capped poll must report hit_cap so the wakeup re-arms");
+            }
+        }
+
+        assert!(received == burst, "burst bytes must arrive complete and in order");
+        assert_eq!(polls, burst.len().div_ceil(MAX_REMOTE_OUTPUT_BYTES_PER_POLL));
+        Ok(())
+    }
 
     /// Channel pair used to deterministically pause and release `UnitChannelWriter`.
     type WriteGateSlot = Arc<Mutex<Option<(Sender<()>, Receiver<()>)>>>;
