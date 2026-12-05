@@ -477,6 +477,13 @@ fn runtime_sends_keys_and_reads_visible_text_for_specific_sessions() -> Result<(
         runtime.send_key_to_session(SessionId::new(999), &up_key),
         Err(CoreError::UnknownSession(SessionId::new(999)))
     );
+    let (webview, _) = runtime.open_webview_session(owo_mux_core::OwOUiWebViewTarget::new(
+        owo_mux_core::OwOUiSurface::Mux,
+        None,
+    )?)?;
+    assert_eq!(runtime.send_key_to_session(webview, &up_key), Ok(0));
+    assert_eq!(runtime.send_paste_to_session(webview, "hi"), Ok(0));
+    assert_eq!(runtime.session_backend().written_input(webview), None);
     Ok(())
 }
 

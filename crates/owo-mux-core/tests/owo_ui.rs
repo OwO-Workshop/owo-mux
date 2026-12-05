@@ -61,7 +61,6 @@ fn surface_enum_roundtrips_all_eight_variants_and_rejects_unknowns() {
         assert_eq!(OwOUiSurface::from_json(&surface.to_json()), Some(surface));
         assert_eq!(surface.uri(), format!("owo-ui://{}/", surface.as_str()));
         assert!(!surface.label().is_empty());
-        assert!(!surface.glyph().is_empty());
     }
     assert_eq!(OwOUiSurface::parse(""), None);
     assert_eq!(OwOUiSurface::parse("http://example.com"), None);

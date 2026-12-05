@@ -138,20 +138,6 @@ impl OwOUiSurface {
         }
     }
 
-    /// Compact single-glyph icon rendered beside each `MENUS` entry in Expanded and Condensed sidebar modes.
-    pub const fn glyph(self) -> &'static str {
-        match self {
-            Self::Config => "◈",
-            Self::Mux => "⚙",
-            Self::Speak => "◎",
-            Self::Hardware => "◫",
-            Self::Harness => "⌘",
-            Self::Install => "↓",
-            Self::Approve => "✓",
-            Self::Print => "⎙",
-        }
-    }
-
     /// Returns the canonical entry URI (`owo-ui://<surface>/`) loaded into Center Stage `WKWebView`.
     pub fn uri(self) -> String {
         format!("{OWO_UI_SCHEME}://{}/", self.as_str())
@@ -346,7 +332,7 @@ impl CenterStageView {
         );
         let (session_id, path) = match self {
             Self::WebViewSession { session_id, target } => (
-                JsonValue::Integer(i64::try_from(session_id.raw()).unwrap_or(i64::MAX)),
+                crate::control::session_id_to_json(*session_id),
                 target
                     .path
                     .as_ref()
@@ -1318,7 +1304,7 @@ impl OpenCenterTabList {
         Self { tabs: Vec::new() }
     }
 
-    /// Returns `true` when no ephemeral menu/product/artifact tabs are open.
+    /// Returns `true` when no ephemeral artifact tabs are open.
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty()
     }
@@ -1419,9 +1405,9 @@ fn center_tab_to_sidebar_menu_item(
     }
 }
 
-/// Builds the ordered ephemeral Left Sidebar menu/product/artifact tabs rendered below `SESSIONS` (`RULE-024`, `RULE-027`).
+/// Builds the ordered ephemeral Left Sidebar artifact tabs rendered below `SESSIONS` (`RULE-024`, `RULE-027`).
 ///
-/// Returns an empty `Vec` when no menu/product/artifact tabs are open and `active_center_view` is
+/// Returns an empty `Vec` when no artifact tabs are open and `active_center_view` is
 /// `CenterStageView::Terminal`, so the Left Sidebar shows strictly Sessions with zero divider.
 pub fn build_sidebar_menu_items(
     open_tabs: &[CenterStageView],

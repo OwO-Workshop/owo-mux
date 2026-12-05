@@ -6186,9 +6186,16 @@ fn open_ui_surface_opens_webview_sessions_refocuses_existing_and_rejects_bad_inp
     )?)?;
     assert_eq!(
         closed.get("had_active_view").and_then(JsonValue::as_bool),
-        Some(false)
+        Some(true)
     );
-    assert_eq!(center_kind(&closed).as_deref(), Some("webview_session"));
+    let after_close = get_state(&mut server, 6)?;
+    assert_eq!(
+        after_close
+            .get("sessions")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len),
+        Some(2)
+    );
 
     for surface in owo_mux_core::OwOUiSurface::ALL {
         for path in [None, Some("setup/keys")] {

@@ -637,9 +637,12 @@ impl CockpitController {
             return Ok((existing, false));
         }
         let session_id = self.create_session(host_id, target.title(), None)?;
-        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-            session.webview = Some(target);
-        }
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        session.webview = Some(target);
         Ok((session_id, true))
     }
 

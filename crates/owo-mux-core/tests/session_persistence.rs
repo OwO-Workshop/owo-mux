@@ -1562,7 +1562,7 @@ fn user_named_session_title_survives_osc_title_and_restart_round_trip()
 }
 
 #[test]
-fn webview_sessions_persist_round_trip_and_reject_invalid_targets()
+fn webview_sessions_persist_round_trip_and_drop_invalid_targets()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut runtime = build_sim_runtime()?;
     let buddies = BuddyStateController::new();
@@ -1586,9 +1586,11 @@ fn webview_sessions_persist_round_trip_and_reject_invalid_targets()
         r#""print""#,
     ] {
         let doc = format!(
-            r#"{{"version":1,"sessions":[{{"host_id":"local","title":"x","webview":{bad}}}]}}"#
+            r#"{{"version":1,"sessions":[{{"host_id":"local","title":"bad","webview":{bad}}},{{"host_id":"local","title":"keep"}}]}}"#
         );
-        assert!(parse_sessions_state(&doc).is_err(), "accepted {bad}");
+        let parsed = parse_sessions_state(&doc)?;
+        let titles: Vec<&str> = parsed.sessions.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, vec!["keep"], "kept invalid webview {bad}");
     }
     let legacy = parse_sessions_state(
         r#"{"version":1,"sessions":[{"host_id":"local","title":"x"}]}"#,

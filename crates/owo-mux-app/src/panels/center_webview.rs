@@ -346,7 +346,7 @@ fn handle_owo_artifact_protocol_request(
 pub(crate) struct CenterStageWebViewHost {
     /// Active Center Stage view (`Terminal`, `WebViewSession`, or `Artifact`).
     active_view: CenterStageView,
-    /// Ordered deduplicated list of currently open ephemeral menu/product/artifact sidebar tabs.
+    /// Ordered deduplicated list of currently open ephemeral artifact sidebar tabs.
     open_tabs: OpenCenterTabList,
     /// Single pooled `wry::WebView` lazily mounted inside the main GPUI window on first non-Terminal open.
     webview: Option<WebView>,
@@ -388,7 +388,7 @@ impl CenterStageWebViewHost {
         &self.active_view
     }
 
-    /// Returns the ordered slice of currently open ephemeral menu/product/artifact tabs.
+    /// Returns the ordered slice of currently open ephemeral artifact tabs.
     pub(crate) fn open_tabs(&self) -> &[CenterStageView] {
         self.open_tabs.tabs()
     }

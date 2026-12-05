@@ -102,10 +102,12 @@ pub(crate) fn reconcile_lid_sleep(
     }
 }
 
-/// Counts Running / NeedsAttention Sessions on Hosts that sleep with the lid (local, not lid-safe).
+/// Counts Running / NeedsAttention Sessions on Hosts that sleep with the lid (local, not lid-safe);
+/// webview Sessions run no work, so they never count.
 pub(crate) fn count_live_local_sessions(hosts: &[Host], sessions: &[Session]) -> usize {
     sessions
         .iter()
+        .filter(|session| !session.is_webview())
         .filter(|session| {
             matches!(
                 session.status,
@@ -500,6 +502,13 @@ mod tests {
             session(2, "local", SessionStatus::NeedsAttention),
             session(3, "local", SessionStatus::Stopped),
             session(4, "box", SessionStatus::Running),
+            Session {
+                webview: Some(owo_mux_core::OwOUiWebViewTarget {
+                    surface: owo_mux_core::OwOUiSurface::Mux,
+                    path: None,
+                }),
+                ..session(5, "local", SessionStatus::Running)
+            },
         ];
         assert_eq!(count_live_local_sessions(&[local, remote], &sessions), 2);
     }

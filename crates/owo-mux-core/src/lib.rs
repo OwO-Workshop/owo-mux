@@ -274,7 +274,7 @@ pub use notifications::{
 pub use owo_ui::validate_owo_ui_socket_path_before_connect;
 pub use owo_ui::{
     CenterStageView, OWO_ARTIFACT_SCHEME, OWO_UI_MAX_POST_BODY_BYTES, OWO_UI_MAX_RESPONSE_BYTES,
-    OWO_UI_MAX_ROUTE_PATH_BYTES, OWO_UI_SCHEME, OWO_UI_SOCKET_IO_TIMEOUT_MS, OWO_UI_SOCKET_RELATIVE_PATH,
+    OWO_UI_SCHEME, OWO_UI_SOCKET_IO_TIMEOUT_MS, OWO_UI_SOCKET_RELATIVE_PATH,
     OWO_UI_SOCKET_SECURITY_CONTEXT, OWO_UI_SOCKET_UNAVAILABLE_CONTEXT, OWO_UI_STRICT_CSP,
     OpenCenterTabList, OwOUiHttpResponse, OwOUiSurface, OwOUiWebViewTarget, SidebarMenuItem,
     SidebarMenuTarget,

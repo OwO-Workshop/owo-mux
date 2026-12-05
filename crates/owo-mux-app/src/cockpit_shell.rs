@@ -4654,7 +4654,16 @@ impl CockpitShell {
                 }
             }
             ControlCommand::CloseCenterView => {
-                let had_active_view = self.center_webview.close_active_tab();
+                let had_active_view = match self.center_webview.active_view() {
+                    owo_mux_core::CenterStageView::WebViewSession { session_id, .. } => {
+                        let session_id = *session_id;
+                        if let Err(err) = self.close_session_inner(session_id, cx) {
+                            return (Err(ControlError::Core(err)), true);
+                        }
+                        true
+                    }
+                    _ => self.center_webview.close_active_tab(),
+                };
                 self.pending_terminal_focus = true;
                 self.notify_panels(PanelDirtyMask::SIDEBAR
                 .union(PanelDirtyMask::TERMINAL)
@@ -6648,7 +6657,8 @@ impl CockpitShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let artifact_closed = self.center_webview.show_terminal();
+        let artifact_closed = self.center_webview.active_view().artifact_path().is_some()
+            && self.center_webview.show_terminal();
         self.sync_center_stage_to_active_session();
         if artifact_closed || !self.center_webview.is_terminal() {
             self.notify_panels(PanelDirtyMask::SIDEBAR
@@ -13479,7 +13489,7 @@ impl CockpitShell {
         Ok((session_id, true, app.dock))
     }
 
-    /// Switches Center Stage back to the active Terminal session while keeping open sidebar menu/product/artifact tabs.
+    /// Switches Center Stage back to the active Terminal session while keeping open sidebar artifact tabs.
     pub(crate) fn show_terminal_keep_center_tabs(
         &mut self,
         window: &mut Window,
@@ -13522,7 +13532,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Closes and removes the ephemeral sidebar menu/product/artifact tab matching `target`, returning to Terminal if it was active.
+    /// Closes and removes the ephemeral sidebar artifact tab matching `target`, returning to Terminal if it was active.
     pub(crate) fn close_sidebar_menu_tab(
         &mut self,
         target: SidebarMenuTarget,
@@ -16053,7 +16063,11 @@ impl CockpitShell {
                 })
         });
         let has_active_session = active_session_id.is_some();
-        let has_active_terminal_session = has_active_session && active_external_app.is_none();
+        let active_is_webview = active_session_id
+            .and_then(|id| self.runtime.controller().session(id))
+            .is_some_and(owo_mux_core::Session::is_webview);
+        let has_active_terminal_session =
+            has_active_session && active_external_app.is_none() && !active_is_webview;
         let hovered_link = (!self.has_open_overlay(active_session_id))
             .then(|| self.hovered_terminal_link.clone())
             .flatten();
@@ -20743,6 +20757,7 @@ fn restore_startup_sessions(
     let mut max_seen_label_number: u64 = 0;
     let mut restored_sidebar_mode = default_sidebar_mode;
     let mut restored_custom_buddies: Vec<(SessionId, String)> = Vec::new();
+    let mut restored_active_webview: Option<SessionId> = None;
 
     if let Some(state) = loaded_state {
         restored_sidebar_mode = state.sidebar_mode;
@@ -20775,6 +20790,7 @@ fn restore_startup_sessions(
                         live_saved_session_slots.insert(session_id, saved_slot);
                         if entry.active {
                             active_restored_local = Some(session_id);
+                            restored_active_webview = Some(session_id);
                         }
                         if let Err(err) = apply_restored_session_metadata(
                             runtime,
@@ -20785,6 +20801,9 @@ fn restore_startup_sessions(
                             eprintln!(
                                 "owo-mux failed to restore metadata for webview session {session_id}: {err}"
                             );
+                        }
+                        if let Some(custom_id) = entry.custom_buddy_id.clone() {
+                            restored_custom_buddies.push((session_id, custom_id));
                         }
                     }
                     Err(err) => {
@@ -20924,6 +20943,13 @@ fn restore_startup_sessions(
     if should_spawn_default_local {
         let initial_title = default_shell_label();
         if let Err(err) = runtime.spawn_local_session(initial_title, None)
+            && last_error.is_none()
+        {
+            *last_error = Some(err.to_string());
+        }
+        // The fallback shell steals focus on spawn; give it back to a restored active webview Session.
+        if let Some(active_webview) = restored_active_webview
+            && let Err(err) = runtime.focus_session(active_webview)
             && last_error.is_none()
         {
             *last_error = Some(err.to_string());
@@ -21136,9 +21162,9 @@ enum PlainCommandShortcut {
 /// Target closed when pressing `Cmd+W` in the main cockpit window (`RULE-024`, `RULE-027`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CmdWTarget {
-    /// Closes the currently active Center Stage menu/product/artifact WebView tab.
+    /// Closes the currently active Center Stage artifact WebView tab.
     CloseCenterStageTab,
-    /// Closes the active Terminal Session when Center Stage shows `Terminal`.
+    /// Closes the active Session (terminal or webview) when no artifact tab is open.
     CloseSession(SessionId),
     /// Nothing to close when Terminal is active with no Sessions.
     None,
@@ -26319,7 +26345,7 @@ command = "true"
         assert_eq!(runtime.controller().active_session_id(), Some(sessions[2].id));
 
         for session_id in sessions.iter().map(|s| s.id).collect::<Vec<_>>() {
-            let _ = runtime.close_session(session_id);
+            runtime.close_session(session_id)?;
         }
         Ok(())
     }

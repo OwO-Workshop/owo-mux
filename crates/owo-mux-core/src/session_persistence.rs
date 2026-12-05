@@ -380,6 +380,15 @@ pub fn parse_sessions_state(
     let mut sessions = Vec::with_capacity(raw_sessions.len());
     let mut seen_active = false;
     for (index, item) in raw_sessions.iter().enumerate() {
+        // Drop just this entry (unknown surface after a downgrade, stricter path rules) so one bad
+        // webview Session never costs every saved Session.
+        if let Some(raw) = item.get("webview")
+            && !matches!(raw, JsonValue::Null)
+            && OwOUiWebViewTarget::from_json(raw).is_none()
+        {
+            eprintln!("owo-mux dropping persisted session {index}: invalid webview target");
+            continue;
+        }
         let mut session = parse_persisted_session(item, index)?;
         if let Some(folder_id) = session.folder_id.as_deref()
             && !valid_folder_ids.contains(folder_id)

@@ -1806,7 +1806,7 @@ pub enum ControlCommand {
         /// Allowlisted surface plus optional validated deep-link route.
         target: OwOUiWebViewTarget,
     },
-    /// Closes the active Center Stage local HTML artifact tab and returns to the active Session.
+    /// Closes the active Center Stage artifact tab, or else the active webview Session (like `Cmd+W`).
     CloseCenterView,
     /// Registers a local Rust -> WASM Panel bundle and optionally opens it immediately.
     RegisterWasmPanel {
@@ -8738,7 +8738,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "close_center_view",
-            "Close the active Center Stage local HTML artifact tab and return to the active Session.",
+            "Close the active Center Stage artifact tab, or else the active owo ui webview Session (like Cmd+W).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
@@ -9586,7 +9586,6 @@ fn tool_descriptor(name: &str, description: &str, input_schema: JsonValue) -> Js
     JsonValue::Object(tool)
 }
 
-/// Builds a strict (`additionalProperties: false`) JSON Schema `object` definition from property tuples and required keys.
 /// Builds the shared `open_ui_surface` result: the webview Session, whether it was created, and the Center Stage view.
 pub fn open_ui_surface_response(
     session_id: SessionId,
@@ -9594,26 +9593,19 @@ pub fn open_ui_surface_response(
     target: &OwOUiWebViewTarget,
     center_view: &CenterStageView,
 ) -> JsonValue {
-    let mut out = BTreeMap::new();
+    let mut out = match target.to_json() {
+        JsonValue::Object(map) => map,
+        _ => BTreeMap::new(),
+    };
     out.insert("opened".into(), JsonValue::Bool(true));
     out.insert("created".into(), JsonValue::Bool(created));
-    out.insert(
-        "session_id".into(),
-        JsonValue::Integer(i64::try_from(session_id.raw()).unwrap_or(i64::MAX)),
-    );
-    out.insert("surface".into(), target.surface.to_json());
-    out.insert(
-        "path".into(),
-        target
-            .path
-            .as_ref()
-            .map_or(JsonValue::Null, |path| JsonValue::String(path.clone())),
-    );
+    out.insert("session_id".into(), session_id_to_json(session_id));
     out.insert("uri".into(), JsonValue::String(target.uri()));
     out.insert("center_view".into(), center_view.to_json());
     JsonValue::Object(out)
 }
 
+/// Builds a strict (`additionalProperties: false`) JSON Schema `object` definition from property tuples and required keys.
 fn json_object_schema(properties: &[(&str, SchemaType, &str)], required: &[&str]) -> JsonValue {
     let mut props_map = BTreeMap::new();
     for (prop_name, prop_type, description) in properties {
@@ -11023,7 +11015,14 @@ impl ControlServer for SimControlServer {
                 ))
             }
             ControlCommand::CloseCenterView => {
-                let had_active_view = !self.center_view.is_terminal();
+                let had_active_view = match self.effective_center_view() {
+                    CenterStageView::Terminal => false,
+                    CenterStageView::Artifact { .. } => true,
+                    CenterStageView::WebViewSession { session_id, .. } => {
+                        self.runtime.close_session(session_id)?;
+                        true
+                    }
+                };
                 self.center_view = CenterStageView::Terminal;
                 let mut out = BTreeMap::new();
                 out.insert("closed".into(), JsonValue::Bool(true));

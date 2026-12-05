@@ -835,8 +835,11 @@ where
         session_id: SessionId,
         input: &TerminalKeyInput,
     ) -> Result<usize, CoreError> {
-        if self.controller.session(session_id).is_none() {
-            return Err(CoreError::UnknownSession(session_id));
+        match self.controller.session(session_id) {
+            None => return Err(CoreError::UnknownSession(session_id)),
+            // The WKWebView takes its own keystrokes; a webview Session has no PTY to write to.
+            Some(session) if session.is_webview() => return Ok(0),
+            Some(_) => {}
         }
         self.cancel_pending_prompt_edits();
         let (app_cursor, active_screen_is_alternate) = match self.terminals.get(&session_id) {
@@ -870,8 +873,11 @@ where
         session_id: SessionId,
         text: &str,
     ) -> Result<usize, CoreError> {
-        if self.controller.session(session_id).is_none() {
-            return Err(CoreError::UnknownSession(session_id));
+        match self.controller.session(session_id) {
+            None => return Err(CoreError::UnknownSession(session_id)),
+            // The WKWebView takes its own keystrokes; a webview Session has no PTY to write to.
+            Some(session) if session.is_webview() => return Ok(0),
+            Some(_) => {}
         }
         let bracketed = match self.terminals.get(&session_id) {
             Some(terminal) => terminal.bracketed_paste_enabled()?,
