@@ -413,6 +413,16 @@ impl AppTerminalBackend {
         GhosttyTerminalBackend::new(size).map(Self::Live)
     }
 
+    /// One-row snapshot of the row just past the viewport's top (`above`) or bottom edge, for pixel-smooth scrolling;
+    /// `None` where no such row exists, and always on the sim backend.
+    pub fn viewport_edge_row(&self, above: bool) -> Result<Option<TerminalSnapshot>, CoreError> {
+        match self {
+            Self::Live(backend) => backend.viewport_edge_row(above),
+            #[cfg(any(test, feature = "sim-harness"))]
+            Self::Sim(_) => Ok(None),
+        }
+    }
+
     /// Constructs an in-memory `SimTerminalBackend` wrapped in `AppTerminalBackend::Sim`.
     #[cfg(any(test, feature = "sim-harness"))]
     pub fn new_sim(size: TerminalSize) -> Result<Self, CoreError> {

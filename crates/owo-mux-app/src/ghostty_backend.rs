@@ -50,6 +50,8 @@ const ROW_HASH_ROTATE_BITS: u32 = 5;
 const HYPERLINK_STACK_BUF_BYTES: usize = 512;
 /// Maximum OSC 8 hyperlink URI byte length accepted from untrusted VT streams (8 KiB matches browser URL caps).
 const MAX_HYPERLINK_URI_BYTES: usize = 8 * 1024;
+/// Codepoint buffer for one edge-row grapheme cluster; a longer cluster errors and the caller skips the edge row.
+const EDGE_ROW_GRAPHEME_CHARS: usize = 32;
 /// Expected schema version in the `libghostty-vt 1.0` `ghostty_type_json()` ABI manifest (schema v1).
 const EXPECTED_TYPE_JSON_SCHEMA: u64 = 1;
 /// Packed bit width of one `GhosttyCell` raw word (`u64`).
@@ -690,6 +692,152 @@ impl GhosttyTerminalBackend {
         Ok(TerminalScrollback {
             first_row: self.scrollback_origin,
             viewport_top: self.scrollback_origin.saturating_add(scrollbar.offset),
+        })
+    }
+
+    /// Builds a one-row snapshot of the row just above (`above`) or below the viewport for pixel-smooth scrolling,
+    /// or `None` past the scrollback top, below the live bottom, or on the alternate screen (no scrollback).
+    ///
+    /// Reads cells through `GridRef`, which is too slow for a whole grid, so callers fetch it once per scroll step.
+    pub fn viewport_edge_row(&self, above: bool) -> Result<Option<TerminalSnapshot>, CoreError> {
+        let scrollbar = self
+            .terminal
+            .scrollbar()
+            .map_err(|err| CoreError::backend("ghostty scrollbar", err.to_string()))?;
+        let screen_y = if above {
+            scrollbar.offset.checked_sub(1)
+        } else {
+            scrollbar
+                .offset
+                .checked_add(scrollbar.len)
+                .filter(|&y| y < scrollbar.total)
+        };
+        let Some(screen_y) = screen_y.and_then(|y| u32::try_from(y).ok()) else {
+            return Ok(None);
+        };
+        let palette = self
+            .terminal
+            .color_palette()
+            .map_err(|err| CoreError::backend("ghostty color palette", err.to_string()))?;
+        let cols = self.size.cols();
+        let mut row = TerminalSnapshot::blank(cols, 1);
+        let mut has_bg_or_inverse = false;
+        let mut has_graphemes = false;
+        for col in 0..cols {
+            let grid_ref = match self.terminal.grid_ref(Point::Screen(PointCoordinate {
+                x: col,
+                y: screen_y,
+            })) {
+                Ok(grid_ref) => grid_ref,
+                Err(GhosttyError::InvalidValue) => return Ok(None),
+                Err(err) => {
+                    return Err(CoreError::backend("ghostty edge grid ref", err.to_string()));
+                }
+            };
+            let cell = self.edge_row_cell(&grid_ref, &palette.0, &mut row)?;
+            has_bg_or_inverse |= cell.style.has_bg_or_inverse();
+            has_graphemes |= cell.glyph.is_grapheme_cluster();
+            if let Some(slot) = row.cells.get_mut(usize::from(col)) {
+                *slot = cell;
+            }
+        }
+        if let Some(meta) = row.row_meta.get_mut(0) {
+            meta.has_bg_or_inverse = has_bg_or_inverse;
+            meta.has_graphemes = has_graphemes;
+        }
+        let viewport_top = self.current_scrollback()?.viewport_top;
+        row.scrollback = TerminalScrollback {
+            first_row: self.scrollback_origin,
+            viewport_top: if above {
+                viewport_top.saturating_sub(1)
+            } else {
+                viewport_top.saturating_add(scrollbar.len)
+            },
+        };
+        Ok(Some(row))
+    }
+
+    /// Decodes the cell under `grid_ref` like the render-state extractors do, interning graphemes into `target`.
+    fn edge_row_cell(
+        &self,
+        grid_ref: &GridRef<'_>,
+        palette_256: &[RgbColor; 256],
+        target: &mut TerminalSnapshot,
+    ) -> Result<TerminalCell, CoreError> {
+        let backend_err = |context: &'static str| {
+            move |err: GhosttyError| CoreError::backend(context, err.to_string())
+        };
+        let raw_cell = grid_ref.cell().map_err(backend_err("ghostty edge cell"))?;
+        let display_width =
+            cell_display_width(raw_cell.wide().map_err(backend_err("ghostty edge wide"))?);
+        let semantic_content = if self.has_semantic_prompts {
+            semantic_content_from_ghostty(
+                raw_cell
+                    .semantic_content()
+                    .map_err(backend_err("ghostty edge semantic_content"))?,
+            )
+        } else {
+            CellSemanticContent::Output
+        };
+        let (glyph, bg_only_color) = match raw_cell
+            .content_tag()
+            .map_err(backend_err("ghostty edge content_tag"))?
+        {
+            CellContentTag::Codepoint => (
+                glyph_from_codepoint(
+                    raw_cell
+                        .codepoint()
+                        .map_err(backend_err("ghostty edge codepoint"))?,
+                    display_width,
+                ),
+                None,
+            ),
+            CellContentTag::CodepointGrapheme if display_width == 0 => (CellGlyph::EMPTY, None),
+            CellContentTag::CodepointGrapheme => {
+                let mut buf = ['\0'; EDGE_ROW_GRAPHEME_CHARS];
+                let len = grid_ref
+                    .graphemes(&mut buf)
+                    .map_err(backend_err("ghostty edge graphemes"))?;
+                let text: String = buf.iter().take(len).collect();
+                (target.intern_grapheme(&text), None)
+            }
+            CellContentTag::BgColorRgb => (
+                CellGlyph::EMPTY,
+                Some(from_ghostty_rgb(
+                    raw_cell
+                        .bg_color_rgb()
+                        .map_err(backend_err("ghostty edge bg_rgb"))?,
+                )),
+            ),
+            CellContentTag::BgColorPalette => {
+                let idx = raw_cell
+                    .bg_color_palette()
+                    .map_err(backend_err("ghostty edge bg_palette"))?;
+                (
+                    CellGlyph::EMPTY,
+                    Some(from_ghostty_rgb(palette_256[usize::from(idx.0)])),
+                )
+            }
+        };
+        let mut style = if raw_cell
+            .has_styling()
+            .map_err(backend_err("ghostty edge has_styling"))?
+        {
+            let raw_style = grid_ref
+                .style()
+                .map_err(backend_err("ghostty edge style"))?;
+            resolve_ghostty_style(&raw_style, palette_256, self.bold_is_bright)
+        } else {
+            TerminalCellStyle::default()
+        };
+        if let Some(bg) = bg_only_color {
+            style.bg = Some(bg);
+        }
+        Ok(TerminalCell {
+            glyph,
+            style,
+            display_width,
+            semantic_content,
         })
     }
 
@@ -3150,6 +3298,62 @@ mod tests {
             Some(selection),
             |start, end| backend.scrollback_text(start, end),
         )
+    }
+
+    /// Runs through `AppTerminalBackend` so the forward is covered; styles and the scrollback position must match the row once it scrolls in.
+    #[test]
+    fn viewport_edge_row_reads_the_row_past_each_viewport_edge() -> Result<(), CoreError> {
+        let mut backend =
+            crate::app_adapters::AppTerminalBackend::new_live(TerminalSize::new(20, 4, 8, 16)?)?;
+        for idx in 0..12 {
+            backend.feed_bytes(format!("\x1b[31mline-{idx}\x1b[0m\r\n").as_bytes())?;
+        }
+        assert_eq!(
+            backend.viewport_edge_row(false)?,
+            None,
+            "nothing below the live bottom"
+        );
+        backend.scroll_viewport(TerminalScroll::Delta(-3))?;
+        let viewport = backend.snapshot_shared()?;
+        let edge_text = |above: bool| -> Result<Option<(String, u64)>, CoreError> {
+            Ok(backend
+                .viewport_edge_row(above)?
+                .map(|row| (row.row_text_trimmed(0), row.scrollback.viewport_top)))
+        };
+        let top = viewport.scrollback.viewport_top;
+        assert_eq!(viewport.row_text_trimmed(0), "line-6");
+        assert_eq!(edge_text(true)?, Some(("line-5".to_string(), top - 1)));
+        assert_eq!(edge_text(false)?, Some(("line-10".to_string(), top + 4)));
+
+        let above = backend
+            .viewport_edge_row(true)?
+            .ok_or_else(|| CoreError::backend("test", "row above must exist"))?;
+        assert_eq!(above.rows, 1);
+        assert_eq!(above.cols, viewport.cols);
+        backend.scroll_viewport(TerminalScroll::Delta(-1))?;
+        let scrolled = backend.snapshot_shared()?;
+        assert_eq!(
+            above.row_cells(0),
+            scrolled.row_cells(0),
+            "cells and styles match the real row"
+        );
+
+        backend.scroll_viewport(TerminalScroll::Top)?;
+        assert_eq!(
+            backend.viewport_edge_row(true)?,
+            None,
+            "nothing above the scrollback top"
+        );
+        assert!(backend.viewport_edge_row(false)?.is_some());
+
+        backend.feed_bytes(b"\x1b[?1049h")?;
+        assert_eq!(
+            backend.viewport_edge_row(true)?,
+            None,
+            "alt screen has no scrollback"
+        );
+        assert_eq!(backend.viewport_edge_row(false)?, None);
+        Ok(())
     }
 
     /// Runs through `AppTerminalBackend`, so a missing `scrollback_text` forward fails here; also copies a drag spanning more than one screen.

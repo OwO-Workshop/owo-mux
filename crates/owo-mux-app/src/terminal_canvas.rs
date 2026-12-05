@@ -5,7 +5,7 @@ use std::sync::Arc;
 use gpui::{
     App, Bounds, ContentMask, Font, FontFeatures, FontId, FontStyle, FontWeight, GlyphId, Hsla,
     PaintQuad, Pixels, Point, ScrollDelta, ScrollWheelEvent, ShapedLine, SharedString, Size,
-    TextRun, TouchPhase, UnderlineStyle, Window, fill, outline, px, rgb,
+    TextRun, TouchPhase, UnderlineStyle, Window, fill, outline, point, px, rgb, size,
 };
 use owo_mux_core::{
     ABSENT_ROW_ID, AnchoredSelection, DEFAULT_MOUSE_SCROLL_MULTIPLIER, DEFAULT_TERMINAL_BG,
@@ -1504,6 +1504,8 @@ pub struct TerminalSelectionState {
     line_height_px: f32,
     padding_x_px: f32,
     padding_y_px: f32,
+    /// Pixels the painted grid sits below its whole-row spot during a smooth trackpad scroll (negative: above).
+    scroll_offset_px: f32,
     selection: Option<(SessionId, AnchoredSelection)>,
     drag_anchor: Option<(SessionId, TerminalScrollbackPoint)>,
     drag_mode: TerminalSelectionMode,
@@ -1521,6 +1523,7 @@ impl TerminalSelectionState {
             line_height_px: TERMINAL_LINE_HEIGHT_PX,
             padding_x_px: TERMINAL_PADDING_PX,
             padding_y_px: TERMINAL_PADDING_PX,
+            scroll_offset_px: 0.0,
             selection: None,
             drag_anchor: None,
             drag_mode: TerminalSelectionMode::Character,
@@ -1570,6 +1573,16 @@ impl TerminalSelectionState {
         };
         self.padding_x_px = sanitize_padding_px(padding_x_px);
         self.padding_y_px = sanitize_padding_px(padding_y_px);
+    }
+
+    /// Records the smooth-scroll offset the grid is painted at so `hit_test` maps pointers to the rows on screen.
+    pub const fn set_scroll_offset_px(&mut self, offset_px: f32) {
+        self.scroll_offset_px = offset_px;
+    }
+
+    /// The smooth-scroll offset the grid was last painted at (`0.0` at whole rows).
+    pub const fn scroll_offset_px(&self) -> f32 {
+        self.scroll_offset_px
     }
 
     /// Returns the scrollback-anchored selection when it belongs to `active_session_id`.
@@ -1850,7 +1863,7 @@ impl TerminalSelectionState {
             f32::from(position.y),
             TerminalGridGeometry {
                 bounds_origin_x: f32::from(bounds.origin.x),
-                bounds_origin_y: f32::from(bounds.origin.y),
+                bounds_origin_y: f32::from(bounds.origin.y) + self.scroll_offset_px,
                 padding_x_px: self.padding_x_px,
                 padding_y_px: self.padding_y_px,
                 cell_width_px: self.cell_width_px,
@@ -2090,6 +2103,9 @@ pub fn clamp_menu_origin(
 
 /// Paints a `TerminalSnapshot` directly onto the GPUI Metal scene graph inside a strict clip mask.
 ///
+/// With `smooth_scroll`, the grid paints `offset_px` off its whole-row spot inside the rows' text area, and the revealed
+/// edge row paints with zero vertical padding so its background fill covers only that row, never the grid.
+///
 /// Uses an L1-resident `4 x 94` ASCII direct-glyph table for pure ASCII rows (zero CoreText shaping,
 /// zero space `paint_glyph` calls), trims blank spans with reusable scratch buffers for non-ASCII
 /// fallback rows, and batches all backgrounds (Pass 1) and all glyphs/emojis/underlines (Pass 2)
@@ -2105,25 +2121,128 @@ pub fn paint_terminal_snapshot(
     is_focused: bool,
     selection: Option<(TerminalSelection, TerminalSelectionColors)>,
     hovered_link: Option<&TerminalLinkSpan>,
+    smooth_scroll: Option<SmoothScrollFrame<'_>>,
     shaped_cache: &mut ShapedRowCache,
     window: &mut Window,
     _cx: &mut App,
 ) {
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        paint_terminal_snapshot_to_surface(
+        let Some(smooth) = smooth_scroll else {
+            paint_terminal_snapshot_to_surface(
+                bounds,
+                session_id,
+                snapshot,
+                theme_colors,
+                render_config,
+                cell_width,
+                is_focused,
+                selection,
+                hovered_link,
+                shaped_cache,
+                window,
+            );
+            return;
+        };
+        let layout = smooth_scroll_layout(
             bounds,
-            session_id,
-            snapshot,
-            theme_colors,
-            render_config,
-            cell_width,
-            is_focused,
-            selection,
-            hovered_link,
-            shaped_cache,
-            window,
+            snapshot.rows,
+            render_config.sanitized_line_height_px(),
+            render_config.sanitized_padding_y_px(),
+            smooth.offset_px,
+        );
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: layout.grid_clip,
+            }),
+            |window| {
+                paint_terminal_snapshot_to_surface(
+                    layout.grid,
+                    session_id,
+                    snapshot,
+                    theme_colors,
+                    render_config,
+                    cell_width,
+                    is_focused,
+                    selection,
+                    hovered_link,
+                    shaped_cache,
+                    window,
+                );
+                let edge_config = TerminalRenderConfig {
+                    padding_y_px: 0.0,
+                    ..render_config.clone()
+                };
+                paint_terminal_snapshot_to_surface(
+                    layout.edge_row,
+                    session_id,
+                    smooth.edge_row,
+                    theme_colors,
+                    &edge_config,
+                    cell_width,
+                    is_focused,
+                    smooth.edge_selection,
+                    None,
+                    shaped_cache,
+                    window,
+                );
+            },
         );
     });
+}
+
+/// Sub-row trackpad scroll offset to paint, plus the one row it reveals past the viewport edge.
+#[derive(Clone, Copy)]
+pub struct SmoothScrollFrame<'a> {
+    /// Pixels the grid moves down (positive, revealing `edge_row` above it) or up (negative, revealing it below).
+    pub offset_px: f32,
+    /// One-row snapshot of the row just past the viewport edge the offset reveals.
+    pub edge_row: &'a TerminalSnapshot,
+    /// The active selection projected onto `edge_row`, with its colors.
+    pub edge_selection: Option<(TerminalSelection, TerminalSelectionColors)>,
+}
+
+/// Where a smooth-scrolled frame paints: clipped to `grid_clip`, the grid at `grid`, and the revealed row at `edge_row`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SmoothScrollLayout {
+    /// The rows' text area (inside vertical padding), so partial rows never draw into the padding.
+    grid_clip: Bounds<Pixels>,
+    /// Canvas bounds moved by the offset; painting the grid here puts every row `offset_px` off its whole-row spot.
+    grid: Bounds<Pixels>,
+    /// Exactly one row tall, just above or below the moved grid.
+    edge_row: Bounds<Pixels>,
+}
+
+/// Lays out a smooth-scrolled frame of `rows` rows in `bounds`, moved by `offset_px` (see `SmoothScrollFrame`).
+fn smooth_scroll_layout(
+    bounds: Bounds<Pixels>,
+    rows: u16,
+    line_height_px: f32,
+    padding_y_px: f32,
+    offset_px: f32,
+) -> SmoothScrollLayout {
+    let grid_top = bounds.origin.y + px(padding_y_px);
+    let grid_height_px = (line_height_px * f32::from(rows))
+        .min(f32::from(bounds.size.height) - padding_y_px)
+        .max(0.0);
+    let edge_y = if offset_px > 0.0 {
+        grid_top + px(offset_px - line_height_px)
+    } else {
+        grid_top + px(offset_px + line_height_px * f32::from(rows))
+    };
+    SmoothScrollLayout {
+        grid_clip: Bounds {
+            origin: point(bounds.origin.x, grid_top),
+            size: size(bounds.size.width, px(grid_height_px)),
+        },
+        grid: Bounds {
+            origin: point(bounds.origin.x, bounds.origin.y + px(offset_px)),
+            size: bounds.size,
+        },
+        edge_row: Bounds {
+            origin: point(bounds.origin.x, edge_y),
+            size: size(bounds.size.width, px(line_height_px)),
+        },
+    }
 }
 
 /// Per-frame immutable rendering parameters threaded through Pass 1 and Pass 2 helpers.
@@ -3493,22 +3612,30 @@ pub fn accumulate_scroll_lines(
     } else {
         remainder_px
     };
-    let accumulated = carried + delta_px;
+    split_scroll_lines(carried + delta_px, line_height_px)
+}
+
+/// Splits `accumulated_px` into whole lines (clamped to `MAX_SCROLL_LINES_PER_EVENT`) and the sub-line remainder.
+fn split_scroll_lines(accumulated_px: f32, line_height_px: f32) -> (isize, f32) {
     // Snap f32 drift so ten 0.1-line ticks land on exactly one line instead of 0.9999.
-    let whole_lines = (accumulated / line_height_px + 1e-4_f32.copysign(accumulated)).trunc();
+    let whole_lines = (accumulated_px / line_height_px + 1e-4_f32.copysign(accumulated_px)).trunc();
     let clamped = whole_lines.clamp(
         -(MAX_SCROLL_LINES_PER_EVENT as f32),
         MAX_SCROLL_LINES_PER_EVENT as f32,
     ) as isize;
-    (clamped, accumulated - whole_lines * line_height_px)
+    (clamped, accumulated_px - whole_lines * line_height_px)
 }
 
 /// Turns one wheel event into whole lines to scroll plus the new pixel remainder: a trackpad gesture start drops
 /// the old remainder, and a wheel click scrolls at least one line before `scroll_multiplier` since macOS reports
 /// slow clicks as ~0.1 line. A non-finite delta scrolls nothing and keeps the remainder.
+///
+/// While `remainder_is_painted` (the grid is drawn offset by it), trackpad deltas always carry it, even across a
+/// gesture start or direction flip, so the view never jumps.
 pub fn wheel_scroll_lines(
     event: &ScrollWheelEvent,
     remainder_px: f32,
+    remainder_is_painted: bool,
     scroll_multiplier: f32,
     line_height_px: f32,
 ) -> (isize, f32) {
@@ -3523,6 +3650,9 @@ pub fn wheel_scroll_lines(
     };
     if !delta_px.is_finite() {
         return (0, remainder_px);
+    }
+    if remainder_is_painted && matches!(event.delta, ScrollDelta::Pixels(_)) {
+        return split_scroll_lines(remainder_px + delta_px, line_height_px);
     }
     let carried_px = if matches!(event.touch_phase, TouchPhase::Started) {
         0.0
@@ -6015,6 +6145,76 @@ mod tests {
     }
 
     #[test]
+    fn smooth_scroll_offset_moves_hit_testing_with_the_painted_rows() {
+        let snapshot = sample_snapshot();
+        let mut state = TerminalSelectionState::new(8.0);
+        let bounds = Bounds::new(
+            Point::new(px(100.0), px(50.0)),
+            Size::new(px(200.0), px(120.0)),
+        );
+        state.update_geometry_with_padding(bounds, 8.0, 16.0, 24.0, 6.0);
+        let pos = Point::new(px(100.0 + 24.0 + 17.0), px(50.0 + 6.0 + 18.0));
+        assert_eq!(
+            state.hit_test(pos, &snapshot),
+            Some(TerminalCellPoint { col: 2, row: 1 })
+        );
+        state.set_scroll_offset_px(5.0);
+        assert_eq!(
+            state.hit_test(pos, &snapshot),
+            Some(TerminalCellPoint { col: 2, row: 0 })
+        );
+        state.set_scroll_offset_px(-15.0);
+        assert_eq!(
+            state.hit_test(pos, &snapshot),
+            Some(TerminalCellPoint { col: 2, row: 2 })
+        );
+        state.set_scroll_offset_px(0.0);
+        assert_eq!(
+            state.hit_test(pos, &snapshot),
+            Some(TerminalCellPoint { col: 2, row: 1 })
+        );
+    }
+
+    #[test]
+    fn smooth_scroll_layout_clips_to_the_grid_and_puts_the_edge_row_past_the_moved_grid() {
+        let bounds = Bounds::new(
+            Point::new(px(10.0), px(100.0)),
+            Size::new(px(300.0), px(200.0)),
+        );
+        let down = smooth_scroll_layout(bounds, 4, 20.0, 8.0, 5.0);
+        assert_eq!(
+            down.grid_clip,
+            Bounds::new(
+                Point::new(px(10.0), px(108.0)),
+                Size::new(px(300.0), px(80.0))
+            )
+        );
+        assert_eq!(down.grid.origin, Point::new(px(10.0), px(105.0)));
+        assert_eq!(down.grid.size, bounds.size);
+        assert_eq!(
+            down.edge_row,
+            Bounds::new(
+                Point::new(px(10.0), px(93.0)),
+                Size::new(px(300.0), px(20.0))
+            ),
+            "row above ends where moved row 0 (113) starts"
+        );
+        let up = smooth_scroll_layout(bounds, 4, 20.0, 8.0, -5.0);
+        assert_eq!(up.grid.origin, Point::new(px(10.0), px(95.0)));
+        assert_eq!(
+            up.edge_row.origin,
+            Point::new(px(10.0), px(183.0)),
+            "row below starts where moved row 3 (163..183) ends"
+        );
+        let short = smooth_scroll_layout(bounds, 50, 20.0, 8.0, 5.0);
+        assert_eq!(
+            short.grid_clip.size.height,
+            px(192.0),
+            "clip never runs past the canvas"
+        );
+    }
+
+    #[test]
     fn independent_xy_padding_drives_layout_hit_testing_and_mouse_surface() {
         let size =
             compute_terminal_size_from_pixels_with_padding(848.0, 512.0, 8.0, 16.0, 24.0, 16.0);
@@ -6419,6 +6619,7 @@ mod tests {
             wheel_scroll_lines(
                 &wheel_event(ScrollDelta::Lines(Point::new(0.0, y)), TouchPhase::Moved),
                 0.0,
+                false,
                 multiplier,
                 16.0,
             )
@@ -6436,6 +6637,7 @@ mod tests {
             wheel_scroll_lines(
                 &wheel_event(ScrollDelta::Pixels(Point::new(px(0.0), px(4.0))), phase),
                 10.0,
+                false,
                 multiplier,
                 16.0,
             )
@@ -6445,12 +6647,42 @@ mod tests {
     }
 
     #[test]
+    fn painted_remainder_carries_across_gesture_start_and_direction_flip() {
+        let multiplier = f32::from(DEFAULT_MOUSE_SCROLL_MULTIPLIER);
+        let swipe = |y: f32, phase: TouchPhase, painted: bool| {
+            wheel_scroll_lines(
+                &wheel_event(ScrollDelta::Pixels(Point::new(px(0.0), px(y))), phase),
+                10.0,
+                painted,
+                multiplier,
+                16.0,
+            )
+        };
+        assert_eq!(swipe(4.0, TouchPhase::Started, true), (0, 14.0));
+        assert_eq!(swipe(-4.0, TouchPhase::Moved, true), (0, 6.0));
+        assert_eq!(swipe(8.0, TouchPhase::Moved, true), (1, 2.0));
+        assert_eq!(
+            swipe(-4.0, TouchPhase::Moved, false),
+            (0, -4.0),
+            "hidden remainder still drops on a flip"
+        );
+        let wheel = wheel_scroll_lines(
+            &wheel_event(ScrollDelta::Lines(Point::new(0.0, -0.1)), TouchPhase::Moved),
+            10.0,
+            true,
+            multiplier,
+            16.0,
+        );
+        assert_eq!(wheel, (-3, 0.0), "wheel clicks stay line-based");
+    }
+
+    #[test]
     fn non_finite_wheel_delta_scrolls_nothing_and_keeps_remainder() {
         let event = wheel_event(
             ScrollDelta::Lines(Point::new(0.0, f32::NAN)),
             TouchPhase::Started,
         );
-        assert_eq!(wheel_scroll_lines(&event, 5.0, 3.0, 16.0), (0, 5.0));
+        assert_eq!(wheel_scroll_lines(&event, 5.0, false, 3.0, 16.0), (0, 5.0));
     }
 
     #[test]
