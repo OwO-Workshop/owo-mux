@@ -41,6 +41,18 @@ const MAX_AGENT_ID_LEN: usize = 64;
 /// paths while bounding untrusted config and IPC input, `PROG-051`).
 const MAX_AGENT_COMMAND_BYTES: usize = 512;
 
+/// Claude Code subcommands that take no session flags; a launch starting with one is never bound to a session id.
+const CLAUDE_SUBCOMMANDS: [&str; 8] = [
+    "mcp",
+    "config",
+    "doctor",
+    "update",
+    "install",
+    "plugin",
+    "setup-token",
+    "migrate-installer",
+];
+
 /// Process-wide immutable built-in `AgentRegistry` avoiding per-call allocations on hot helpers.
 static BUILTIN_AGENT_REGISTRY: LazyLock<AgentRegistry> = LazyLock::new(AgentRegistry::builtin);
 
@@ -61,6 +73,8 @@ pub struct AgentProfile {
     pub telemetry_keywords: Vec<String>,
     /// Built-in hook injecting the shared harness statusline at launch (`None` for custom profiles).
     pub status_line: Option<StatusLineHook>,
+    /// Built-in flag binding a launch to a caller-chosen session id (`--session-id` for `claude`; `None` otherwise).
+    pub session_id_flag: Option<String>,
 }
 
 /// How a harness takes an injected `statusLine.command` and where its own settings may already declare one.
@@ -391,6 +405,36 @@ impl AgentRegistry {
             0..0,
             [hook.settings_flag.clone(), settings.to_json_string()],
         );
+        args
+    }
+
+    /// Prepends `<session_id_flag> <session_id>` when `agent_id_or_cmd` resolves to a built-in profile with a
+    /// `session_id_flag`, so the status bar can read that pane's own transcript. Skipped when `args` already pick
+    /// a session (the flag itself, `--resume`/`-r`, `--continue`/`-c`, `--from-pr`, `--teleport`), which Claude
+    /// rejects alongside it, or start with a subcommand such as `mcp` or `update`.
+    pub fn apply_session_id_flag(
+        &self,
+        agent_id_or_cmd: &str,
+        mut args: Vec<String>,
+        session_id: &str,
+    ) -> Vec<String> {
+        let Some(flag) = self
+            .resolve_profile(agent_id_or_cmd)
+            .and_then(|profile| profile.session_id_flag.as_deref())
+        else {
+            return args;
+        };
+        let picks_session = args.iter().any(|arg| {
+            [flag, "--resume", "-r", "--continue", "-c", "--from-pr", "--teleport"]
+                .iter()
+                .any(|taken| arg == taken || arg.starts_with(&format!("{taken}=")))
+        });
+        let subcommand = args.first().is_some_and(|first| {
+            CLAUDE_SUBCOMMANDS.contains(&first.as_str())
+        });
+        if !picks_session && !subcommand {
+            args.splice(0..0, [flag.to_string(), session_id.to_string()]);
+        }
         args
     }
 
@@ -786,6 +830,7 @@ impl AgentProfileDraft {
             target.command = command;
             // A replaced executable (e.g. a wrapper script) may not accept the built-in `--settings` flag.
             target.status_line = None;
+            target.session_id_flag = None;
         }
         if let Some(prompt_args) = self.prompt_args {
             target.prompt_args = prompt_args;
@@ -822,6 +867,7 @@ impl AgentProfileDraft {
             scrub_env: self.scrub_env.unwrap_or_default(),
             telemetry_keywords: self.telemetry_keywords.unwrap_or_default(),
             status_line: None,
+            session_id_flag: None,
         })
     }
 }
@@ -845,6 +891,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
                 user_settings_files: vec![".gemini/antigravity-cli/settings.json".to_string()],
                 project_settings_files: Vec::new(),
             }),
+            session_id_flag: None,
         },
         AgentProfile {
             id: "claude".to_string(),
@@ -866,6 +913,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
                     ".claude/settings.local.json".to_string(),
                 ],
             }),
+            session_id_flag: Some("--session-id".to_string()),
         },
         AgentProfile {
             id: "codex".to_string(),
@@ -881,6 +929,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
                 "o3-mini".to_string(),
             ],
             status_line: None,
+            session_id_flag: None,
         },
         AgentProfile {
             id: "opencode".to_string(),
@@ -890,6 +939,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             scrub_env: Vec::new(),
             telemetry_keywords: vec!["opencode".to_string()],
             status_line: None,
+            session_id_flag: None,
         },
         AgentProfile {
             id: "goose".to_string(),
@@ -904,6 +954,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             scrub_env: Vec::new(),
             telemetry_keywords: vec!["goose".to_string()],
             status_line: None,
+            session_id_flag: None,
         },
         AgentProfile {
             id: "crush".to_string(),
@@ -913,6 +964,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             scrub_env: Vec::new(),
             telemetry_keywords: vec!["crush".to_string()],
             status_line: None,
+            session_id_flag: None,
         },
         AgentProfile {
             id: "aider".to_string(),
@@ -922,6 +974,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             scrub_env: Vec::new(),
             telemetry_keywords: vec!["aider".to_string()],
             status_line: None,
+            session_id_flag: None,
         },
         AgentProfile {
             id: "zsh".to_string(),
@@ -931,6 +984,22 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             scrub_env: Vec::new(),
             telemetry_keywords: Vec::new(),
             status_line: None,
+            session_id_flag: None,
         },
     ]
+}
+
+/// Formats 16 random bytes as an RFC 4122 version-4 UUID string (version and variant bits forced).
+pub fn format_uuid_v4(mut bytes: [u8; 16]) -> String {
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
 }

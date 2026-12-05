@@ -16,7 +16,8 @@ use owo_mux_core::{
     build_remote_usage_cache_script_for_agent, build_remote_usage_cache_script_for_provider,
     build_ssh_multiplexed_command_args, compute_cpu_metrics, current_epoch_ms,
     days_since_epoch_to_civil_date, expand_tilde_path_with_home,
-    extract_agy_conversation_id_from_ps_tree, is_valid_civil_date,
+    extract_agy_conversation_id_from_ps_tree, extract_claude_session_id_from_ps_tree,
+    is_valid_civil_date,
     load_agy_session_context_from_home, load_agy_session_context_from_home_with_conversation,
     load_claude_session_context_from_home, load_codex_session_telemetry_from_home,
     load_gemini_cli_session_context_from_home, load_usage_cache_from_env,
@@ -707,11 +708,15 @@ pub(crate) fn read_local_agy_session_context(active_cwd: Option<&str>) -> Option
     load_agy_session_context_from_home(Path::new(&home), cwd)
 }
 
-/// Resolves a local pane's `--conversation=<UUID>` from its process subtree via `ps -axo pid=,ppid=,args=`.
-fn resolve_local_agy_conversation_id_for_pid(pane_pid: Option<u32>) -> Option<String> {
+/// Resolves a local pane's session id (agy `--conversation=<UUID>`, Claude `--session-id <UUID>`) from its
+/// process subtree via `ps -axo pid=,ppid=,args=` and `extract_from_ps_tree`.
+fn resolve_local_pane_session_id(
+    pane_pid: Option<u32>,
+    extract_from_ps_tree: fn(&str, u32) -> Option<String>,
+) -> Option<String> {
     let pid = pane_pid.filter(|&id| id > 0)?;
     let ps_output = run_local_command("ps", &["-axo", "pid=,ppid=,args="])?;
-    extract_agy_conversation_id_from_ps_tree(&ps_output, pid)
+    extract_from_ps_tree(&ps_output, pid)
 }
 
 /// Reads local structured read-only context telemetry (and Codex 5h/7d rate limits) for `target`
@@ -733,7 +738,10 @@ pub(crate) fn read_local_agent_context_and_codex_quota(
     let home_path = Path::new(&home);
     match target.agent {
         DetectedAgentKind::GeminiAntigravity => {
-            let explicit_cid = resolve_local_agy_conversation_id_for_pid(target.pane_pid);
+            let explicit_cid = resolve_local_pane_session_id(
+                target.pane_pid,
+                extract_agy_conversation_id_from_ps_tree,
+            );
             let ctx = load_agy_session_context_from_home_with_conversation(
                 home_path,
                 cwd,
@@ -749,7 +757,16 @@ pub(crate) fn read_local_agent_context_and_codex_quota(
             let usage = codex.to_usage_metrics(now_epoch_secs);
             (codex.context, usage)
         }
-        DetectedAgentKind::ClaudeCode => (load_claude_session_context_from_home(home_path, cwd), None),
+        DetectedAgentKind::ClaudeCode => {
+            let session_id = resolve_local_pane_session_id(
+                target.pane_pid,
+                extract_claude_session_id_from_ps_tree,
+            );
+            (
+                load_claude_session_context_from_home(home_path, cwd, session_id.as_deref()),
+                None,
+            )
+        }
         DetectedAgentKind::GeminiCli => (
             load_gemini_cli_session_context_from_home(home_path, cwd),
             None,

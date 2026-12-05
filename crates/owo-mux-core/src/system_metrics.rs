@@ -2825,10 +2825,9 @@ pub fn merge_session_telemetry_with_structured(
         return primary;
     };
     let mut fallback = snapshot.to_session_telemetry();
+    // Tokens ride along only when the store's own % matches; an unknown window can't prove the same session.
     if let Some(primary_pct) = primary.context_used_percent
-        && snapshot
-            .context_percent()
-            .is_some_and(|pct| pct != primary_pct.min(100))
+        && snapshot.context_percent() != Some(primary_pct.min(100))
     {
         fallback.context_tokens = None;
     }
@@ -3563,17 +3562,23 @@ fn strip_matching_quotes(token: &str) -> &str {
 ///
 /// Rejects path traversal, slashes, invalid characters, and short `-c` flags to avoid false positives.
 pub fn extract_agy_conversation_id_from_argv(argv: &str) -> Option<String> {
+    extract_uuid_flag_from_argv(argv, "--conversation")
+}
+
+/// Extracts a validated hex-dash `<flag>=<UUID>` or `<flag> <UUID>` value from a process argv string (last wins).
+fn extract_uuid_flag_from_argv(argv: &str, flag: &str) -> Option<String> {
     let tokens: Vec<&str> = argv.split_whitespace().collect();
+    let flag_with_value = format!("{flag}=");
     let mut found: Option<String> = None;
     let mut idx = 0usize;
     while idx < tokens.len() {
         let token = tokens[idx];
-        if let Some(raw_value) = token.strip_prefix("--conversation=") {
+        if let Some(raw_value) = token.strip_prefix(flag_with_value.as_str()) {
             let candidate = strip_matching_quotes(raw_value);
             if is_valid_agy_conversation_uuid(candidate) {
                 found = Some(candidate.to_string());
             }
-        } else if token == "--conversation"
+        } else if token == flag
             && let Some(&next) = tokens.get(idx + 1)
         {
             let candidate = strip_matching_quotes(next);
@@ -3590,6 +3595,27 @@ pub fn extract_agy_conversation_id_from_argv(argv: &str) -> Option<String> {
 /// Extracts a validated `--conversation=<UUID>` from `root_pid` or any descendant process inside
 /// `ps -axo pid=,ppid=,args=` output, isolating parallel `agy` panes sharing one repository (`PROG-038`).
 pub fn extract_agy_conversation_id_from_ps_tree(ps_output: &str, root_pid: u32) -> Option<String> {
+    extract_from_ps_tree(ps_output, root_pid, extract_agy_conversation_id_from_argv).pop()
+}
+
+/// Extracts a validated `--session-id <UUID>` from `root_pid` or any descendant process inside
+/// `ps -axo pid=,ppid=,args=` output, binding each Claude Code pane to its own transcript. The shallowest match
+/// wins, so a nested `claude -p --session-id …` run from the pane's own Bash tool never steals the binding.
+pub fn extract_claude_session_id_from_ps_tree(ps_output: &str, root_pid: u32) -> Option<String> {
+    extract_from_ps_tree(ps_output, root_pid, |argv| {
+        extract_uuid_flag_from_argv(argv, "--session-id")
+    })
+    .into_iter()
+    .next()
+}
+
+/// Walks `root_pid` and its descendants breadth-first in `ps -axo pid=,ppid=,args=` output, returning every id
+/// `extract` finds, shallowest first.
+fn extract_from_ps_tree(
+    ps_output: &str,
+    root_pid: u32,
+    extract: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
     let mut children_by_ppid: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut args_by_pid: BTreeMap<u32, &str> = BTreeMap::new();
 
@@ -3621,7 +3647,7 @@ pub fn extract_agy_conversation_id_from_ps_tree(ps_output: &str, root_pid: u32) 
 
     let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
-    let mut found: Option<String> = None;
+    let mut found = Vec::new();
     queue.push_back(root_pid);
 
     while let Some(pid) = queue.pop_front() {
@@ -3629,9 +3655,9 @@ pub fn extract_agy_conversation_id_from_ps_tree(ps_output: &str, root_pid: u32) 
             continue;
         }
         if let Some(&args) = args_by_pid.get(&pid)
-            && let Some(cid) = extract_agy_conversation_id_from_argv(args)
+            && let Some(cid) = extract(args)
         {
-            found = Some(cid);
+            found.push(cid);
         }
         if let Some(children) = children_by_ppid.get(&pid) {
             for &child in children {
@@ -4129,7 +4155,8 @@ pub fn load_codex_session_telemetry_from_home(
 
 /// Parses the trailing slice of a Claude Code project JSONL log bottom-up for the latest non-sidechain
 /// assistant turn carrying numeric `message.usage` (`input_tokens + cache_creation_input_tokens +
-/// cache_read_input_tokens`) and `message.model`.
+/// cache_read_input_tokens`) and `message.model`. `context_window` is `0` (unknown): the status bar shows
+/// `ctx --` with the token count unless Claude's own statusline reports the percentage.
 pub fn parse_claude_transcript_tail(jsonl_tail: &str) -> Option<AgentContextSnapshot> {
     for line in jsonl_tail.lines().rev() {
         let trimmed = line.trim();
@@ -4177,7 +4204,8 @@ pub fn parse_claude_transcript_tail(jsonl_tail: &str) -> Option<AgentContextSnap
             .unwrap_or(0)
             .saturating_add(cache_creation)
             .saturating_add(cache_read);
-        let context_window = agy_context_window_for_model(raw_model);
+        // Claude picks its window at runtime and the transcript never records it, so it stays unknown (`0`).
+        let context_window = 0;
         let (model_label, effort_label) = match raw_model.and_then(split_agent_model_label_and_effort)
         {
             Some((label, eff)) => (Some(label), eff),
@@ -4212,11 +4240,13 @@ fn encode_claude_project_dir_candidates(path: &str) -> [String; 2] {
     [all_non_alnum, slashes_only]
 }
 
-/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of the newest Claude Code JSONL transcript under
-/// `home_dir/.claude/projects/<encoded-cwd>/*.jsonl`, matching both literal and canonicalized `cwd`.
+/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of the Claude Code JSONL transcript under
+/// `home_dir/.claude/projects/<encoded-cwd>/`, matching both literal and canonicalized `cwd`. A pane bound by
+/// `--session-id` reads only `<session_id>.jsonl`; unbound (adopted or external) panes read the newest transcript.
 pub fn load_claude_session_context_from_home(
     home_dir: &Path,
     cwd: &str,
+    session_id: Option<&str>,
 ) -> Option<AgentContextSnapshot> {
     let normalized_cwd = normalize_workspace_path_key(cwd);
     if normalized_cwd.is_empty() {
@@ -4244,6 +4274,15 @@ pub fn load_claude_session_context_from_home(
                 project_dirs.push(candidate);
             }
         }
+    }
+
+    // shortcut: `/clear` or an in-app `/resume` moves Claude to a new transcript while argv keeps the launch id, so
+    // the pane shows the old one until relaunch; upgrade by reading `session_id` from the #340 statusline payload.
+    if let Some(id) = session_id.filter(|id| is_valid_agy_conversation_uuid(id)) {
+        return project_dirs.iter().find_map(|dir| {
+            read_file_tail_bounded(&dir.join(format!("{id}.jsonl")), AGY_TRANSCRIPT_TAIL_BYTES)
+                .and_then(|tail| parse_claude_transcript_tail(&tail))
+        });
     }
 
     let mut jsonl_files: Vec<(Option<SystemTime>, PathBuf)> = Vec::new();

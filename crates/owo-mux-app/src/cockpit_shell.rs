@@ -130,7 +130,7 @@ use crate::macos_capture;
 use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_environment};
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
-use owo_mux_core::resolve_owo_home_from_env;
+use owo_mux_core::{format_uuid_v4, resolve_owo_home_from_env};
 #[cfg(any(test, feature = "sim-harness"))]
 use owo_mux_core::{SpeakSnippet, SpeakStatus, SpeakTranscriptSummary};
 #[cfg(any(test, feature = "sim-harness"))]
@@ -5295,12 +5295,13 @@ impl CockpitShell {
                             self.app_settings.dangerously_skip_permissions,
                         );
                         if &target_host == self.runtime.local_host_id() {
-                            apply_local_harness_status_line(
+                            let args = apply_local_harness_status_line(
                                 agents,
                                 cmd,
                                 args,
                                 working_directory.as_deref(),
-                            )
+                            );
+                            apply_local_session_id(agents, cmd, args)
                         } else {
                             args
                         }
@@ -5697,11 +5698,15 @@ impl CockpitShell {
             self.app_settings.dangerously_skip_permissions,
         );
         if matches!(host.kind, HostKind::Local) {
-            effective_plan.agent_args = apply_local_harness_status_line(
+            effective_plan.agent_args = apply_local_session_id(
                 &self.tickets.config.agents,
                 &effective_plan.agent_profile,
-                effective_plan.agent_args,
-                Some(&effective_plan.worktree_path),
+                apply_local_harness_status_line(
+                    &self.tickets.config.agents,
+                    &effective_plan.agent_profile,
+                    effective_plan.agent_args,
+                    Some(&effective_plan.worktree_path),
+                ),
             );
         }
         let spawn_command = build_dispatch_spawn_command(&effective_plan, host, &login_shell);
@@ -20147,6 +20152,27 @@ fn apply_local_harness_status_line(
     )
 }
 
+/// Prepends a fresh `--session-id <uuid>` for a local launch of a profile that binds one (`claude`), so the
+/// status bar reads this pane's own transcript (`AgentRegistry::apply_session_id_flag`).
+fn apply_local_session_id(
+    agents: &AgentRegistry,
+    agent_id_or_cmd: &str,
+    args: Vec<String>,
+) -> Vec<String> {
+    let mut bytes = [0u8; 16];
+    let read = std::fs::File::open("/dev/urandom")
+        .and_then(|mut urandom| std::io::Read::read_exact(&mut urandom, &mut bytes));
+    match read {
+        Ok(()) => agents.apply_session_id_flag(agent_id_or_cmd, args, &format_uuid_v4(bytes)),
+        Err(err) => {
+            eprintln!(
+                "owo-mux could not read /dev/urandom for a session id, launching unbound: {err}"
+            );
+            args
+        }
+    }
+}
+
 /// Resolves `(canonical_profile_id, DispatchSpawnCommand)` for spawning or restoring a configured `[agents.<id>]`
 /// profile through the shared login-shell `PATH`-bootstrapped wrapper (`RULE-024`, `RULE-027`).
 fn resolve_agent_profile_spawn_command(
@@ -20161,7 +20187,13 @@ fn resolve_agent_profile_spawn_command(
     let args =
         agents.apply_skip_permissions_flag(&profile.id, Vec::new(), dangerously_skip_permissions);
     let args = if matches!(host.kind, HostKind::Local) {
-        apply_local_harness_status_line(agents, &profile.id, args, working_directory.as_deref())
+        let args = apply_local_harness_status_line(
+            agents,
+            &profile.id,
+            args,
+            working_directory.as_deref(),
+        );
+        apply_local_session_id(agents, &profile.id, args)
     } else {
         args
     };
@@ -25453,6 +25485,17 @@ skip_permissions_flag = "--yolo"
         assert!(claude_cmd.args[2].contains("/opt/homebrew/bin"));
         assert!(claude_cmd.args[2].contains("'claude'"));
         assert!(claude_cmd.args[2].contains("exec '/bin/zsh' -l"));
+        assert!(claude_cmd.args[2].contains("'--session-id'"));
+        let (_, remote_claude) = resolve_agent_profile_spawn_command(
+            &agents,
+            "claude",
+            false,
+            None,
+            &remote_host,
+            "/bin/zsh",
+        )
+        .ok_or_else(|| CoreError::backend("test", "expected remote claude spawn command"))?;
+        assert!(!format!("{:?}", remote_claude.args).contains("--session-id"));
 
         let (skip_id, skip_cmd) = resolve_agent_profile_spawn_command(
             &agents,
