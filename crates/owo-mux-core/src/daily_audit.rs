@@ -564,7 +564,10 @@ pub fn project_status_bar_audit_pill(
         Some(days) => format!("Audit {days}d"),
         None => "Audit".to_string(),
     };
-    let age_detail = match (status.days_since_last_audit, status.last_audit_date.as_deref()) {
+    let age_detail = match (
+        status.days_since_last_audit,
+        status.last_audit_date.as_deref(),
+    ) {
         (Some(days), Some(date)) => format!("Last audited {date} ({days}d ago)"),
         (Some(1), None) => "1 day since last audit".to_string(),
         (Some(days), None) => format!("{days} days since last audit"),
@@ -622,11 +625,7 @@ pub fn build_daily_audit_nudge_prompt(
 /// Builds a safe POSIX shell snippet probing `$OWO_HOME/audits/<slug>.md` on a remote SSH Host
 /// for validated `[A-Za-z0-9._-]` candidate slugs (`None` when empty or any slug fails validation).
 pub fn build_remote_daily_audit_script(candidate_slugs: &[String]) -> Option<String> {
-    if candidate_slugs.is_empty()
-        || !candidate_slugs
-            .iter()
-            .all(|slug| is_valid_audit_slug(slug))
-    {
+    if candidate_slugs.is_empty() || !candidate_slugs.iter().all(|slug| is_valid_audit_slug(slug)) {
         return None;
     }
     let quoted_slugs = candidate_slugs

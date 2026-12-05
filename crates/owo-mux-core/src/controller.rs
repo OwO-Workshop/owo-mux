@@ -922,9 +922,11 @@ impl CockpitController {
 
     /// Resolves an existing folder ID by exact ID or case-insensitive name, or creates a new folder.
     fn resolve_or_create_folder_id(&mut self, name_or_id: &str) -> Result<String, CoreError> {
-        if let Some(existing) = self.folders.iter().find(|folder| {
-            folder.id == name_or_id || folder.name.eq_ignore_ascii_case(name_or_id)
-        }) {
+        if let Some(existing) = self
+            .folders
+            .iter()
+            .find(|folder| folder.id == name_or_id || folder.name.eq_ignore_ascii_case(name_or_id))
+        {
             return Ok(existing.id.clone());
         }
         let created = self.create_folder(name_or_id)?;

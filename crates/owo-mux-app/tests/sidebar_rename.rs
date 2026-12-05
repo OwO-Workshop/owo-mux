@@ -185,7 +185,10 @@ fn inline_sidebar_rename_supports_folder_and_session_targets_with_distinct_char_
 
     let over_folder_limit = "f".repeat(MAX_FOLDER_NAME_CHARS + 8);
     let clamped_folder = InlineSidebarRename::for_folder("folder-2", &over_folder_limit);
-    assert_eq!(clamped_folder.draft().chars().count(), MAX_FOLDER_NAME_CHARS);
+    assert_eq!(
+        clamped_folder.draft().chars().count(),
+        MAX_FOLDER_NAME_CHARS
+    );
 
     let mut blank_folder = InlineSidebarRename::for_folder("folder-3", "   ");
     assert_eq!(blank_folder.commit(), InlineSidebarRenameOutcome::Cancel);
@@ -202,6 +205,9 @@ fn inline_sidebar_rename_supports_folder_and_session_targets_with_distinct_char_
     );
     assert_eq!(
         session_rename.handle_key("enter", None, false, false),
-        InlineSidebarRenameOutcome::Commit(SidebarRenameTarget::Session(session_id), "shell".into())
+        InlineSidebarRenameOutcome::Commit(
+            SidebarRenameTarget::Session(session_id),
+            "shell".into()
+        )
     );
 }

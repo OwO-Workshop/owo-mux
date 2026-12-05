@@ -13,17 +13,16 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyElement, Context, FontWeight, MouseButton, Window, canvas, div, prelude::*, px, rgb,
 };
+#[cfg(unix)]
+use owo_mux_core::validate_owo_ui_socket_path_before_connect;
 use owo_mux_core::{
     CenterStageView, CoreError, OWO_ARTIFACT_SCHEME, OWO_UI_SCHEME, OWO_UI_STRICT_CSP,
-    OpenCenterTabList, OwOUiSurface, OwOUiWebViewTarget, SessionId, SidebarMenuTarget,
-    ThemeColors, WebViewBounds,
-    build_owo_artifact_uri, default_owo_ui_socket_path, fetch_owo_ui_unix_socket,
+    OpenCenterTabList, OwOUiSurface, OwOUiWebViewTarget, SessionId, SidebarMenuTarget, ThemeColors,
+    WebViewBounds, build_owo_artifact_uri, default_owo_ui_socket_path, fetch_owo_ui_unix_socket,
     is_owo_ui_socket_unavailable_error, parse_owo_artifact_request_path,
     parse_owo_ui_request_target, render_owo_ui_offline_fallback_html, resolve_owo_cli_binary,
     resolve_scoped_artifact_file,
 };
-#[cfg(unix)]
-use owo_mux_core::validate_owo_ui_socket_path_before_connect;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::{Request, Response, StatusCode, header};
 use wry::{Rect, WebView, WebViewBuilder};
@@ -163,10 +162,7 @@ fn is_surface_html_entry_target(surface: OwOUiSurface, target: &str) -> bool {
 }
 
 /// Attempts a single lazy detached spawn of `owo ui serve-socket` from trusted install paths and polls for `ui.sock`.
-fn try_lazy_spawn_serve_socket(
-    socket_path: &Path,
-    state: &CenterWebViewProtocolState,
-) -> bool {
+fn try_lazy_spawn_serve_socket(socket_path: &Path, state: &CenterWebViewProtocolState) -> bool {
     let Some(owo_bin) = resolve_owo_cli_binary() else {
         return false;
     };
@@ -247,7 +243,9 @@ fn handle_owo_ui_protocol_request(
 
     match fetch_result {
         Ok(resp) => build_http_response(resp.status, &resp.content_type, Some(resp.csp), resp.body),
-        Err(err) => render_offline_or_503(surface, &target, state.current_theme(), &err.to_string()),
+        Err(err) => {
+            render_offline_or_503(surface, &target, state.current_theme(), &err.to_string())
+        }
     }
 }
 
@@ -646,7 +644,8 @@ impl CenterStageWebViewHost {
             match webview.set_visible(visible) {
                 Ok(()) => self.webview_hidden = should_be_hidden,
                 Err(err) => {
-                    self.last_error = Some(format!("failed to toggle center webview visibility: {err}"));
+                    self.last_error =
+                        Some(format!("failed to toggle center webview visibility: {err}"));
                 }
             }
         }
@@ -671,21 +670,22 @@ impl CenterStageWebViewHost {
 
         let webview = WebViewBuilder::new()
             .with_bounds(rect)
-            .with_asynchronous_custom_protocol(OWO_UI_SCHEME.to_string(), move |_id, req, responder| {
-                let state = Arc::clone(&ui_state);
-                thread::spawn(move || {
-                    let response = handle_owo_ui_protocol_request(&req, None, true, &state);
-                    responder.respond(response);
-                });
-            })
+            .with_asynchronous_custom_protocol(
+                OWO_UI_SCHEME.to_string(),
+                move |_id, req, responder| {
+                    let state = Arc::clone(&ui_state);
+                    thread::spawn(move || {
+                        let response = handle_owo_ui_protocol_request(&req, None, true, &state);
+                        responder.respond(response);
+                    });
+                },
+            )
             .with_custom_protocol(OWO_ARTIFACT_SCHEME.to_string(), move |_id, req| {
                 let root = artifact_state.current_artifact_root();
                 handle_owo_artifact_protocol_request(&req, root.as_deref())
             })
             .with_navigation_handler(|url| is_allowed_center_webview_navigation(&url))
-            .with_new_window_req_handler(|_url, _features| {
-                wry::NewWindowResponse::Deny
-            })
+            .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Deny)
             .with_url(&initial_url)
             .build_as_child(window)
             .map_err(|err| {
@@ -745,37 +745,37 @@ pub(crate) fn render_center_stage_webview_panel(
                 .overflow_hidden()
                 .when(is_artifact, |el| {
                     el.child(
-                    div()
-                        .id("center-stage-back-to-terminal")
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(rgb(colors.bg_surface))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .hover(|style| {
-                            style
-                                .bg(rgb(colors.bg_surface_hover))
-                                .border_color(rgb(colors.border_accent))
-                        })
-                        .tooltip(simple_tooltip_builder(
-                            "Return to active Terminal session (keeps tab open)",
-                            colors,
-                        ))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_primary))
-                        .whitespace_nowrap()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
-                                cx.stop_propagation();
-                                shell.show_terminal_keep_center_tabs(window, cx);
-                            }),
-                        )
-                        .child("← Back to Terminal"),
+                        div()
+                            .id("center-stage-back-to-terminal")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(colors.bg_surface))
+                            .border_1()
+                            .border_color(rgb(colors.border_subtle))
+                            .hover(|style| {
+                                style
+                                    .bg(rgb(colors.bg_surface_hover))
+                                    .border_color(rgb(colors.border_accent))
+                            })
+                            .tooltip(simple_tooltip_builder(
+                                "Return to active Terminal session (keeps tab open)",
+                                colors,
+                            ))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text_primary))
+                            .whitespace_nowrap()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _, window, cx| {
+                                    cx.stop_propagation();
+                                    shell.show_terminal_keep_center_tabs(window, cx);
+                                }),
+                            )
+                            .child("← Back to Terminal"),
                     )
                 })
                 .child(
@@ -909,9 +909,7 @@ pub(crate) fn render_center_stage_webview_panel(
 
     let viewport_placeholder = if sim_mode || error_banner.is_some() {
         let body_copy = error_banner.unwrap_or_else(|| {
-            format!(
-                "Zero-network local WKWebView surface ({subtitle}) · 0600 AF_UNIX · strict CSP"
-            )
+            format!("Zero-network local WKWebView surface ({subtitle}) · 0600 AF_UNIX · strict CSP")
         });
         Some(
             div()
@@ -1061,12 +1059,18 @@ mod tests {
             "owo-artifact://local/report.html"
         ));
 
-        assert!(!is_allowed_center_webview_navigation("https://example.com/"));
-        assert!(!is_allowed_center_webview_navigation("http://127.0.0.1:8080/"));
+        assert!(!is_allowed_center_webview_navigation(
+            "https://example.com/"
+        ));
+        assert!(!is_allowed_center_webview_navigation(
+            "http://127.0.0.1:8080/"
+        ));
         assert!(!is_allowed_center_webview_navigation("file:///etc/passwd"));
         assert!(!is_allowed_center_webview_navigation("javascript:alert(1)"));
         assert!(!is_allowed_center_webview_navigation("owo-ui://unknown/"));
-        assert!(!is_allowed_center_webview_navigation("owo-ui://mux/../secret"));
+        assert!(!is_allowed_center_webview_navigation(
+            "owo-ui://mux/../secret"
+        ));
         assert!(!is_allowed_center_webview_navigation(
             "owo-artifact://local/../secret.html"
         ));
@@ -1089,7 +1093,10 @@ mod tests {
             target: OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?,
         };
         let jobs = OwOUiWebViewTarget::new(OwOUiSurface::Print, Some("jobs"))?;
-        host.show_webview_session(SessionId::new(4), OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?)?;
+        host.show_webview_session(
+            SessionId::new(4),
+            OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?,
+        )?;
         assert_eq!(host.active_view(), &mux);
         assert!(host.open_tabs().is_empty());
         assert_eq!(host.active_uri(), Some("owo-ui://mux/"));
@@ -1104,7 +1111,10 @@ mod tests {
         assert!(host.is_terminal());
         assert!(!host.show_terminal());
 
-        host.show_webview_session(SessionId::new(4), OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?)?;
+        host.show_webview_session(
+            SessionId::new(4),
+            OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?,
+        )?;
         host.set_occluded(true);
         assert!(!host.should_show_native_webview());
         host.set_occluded(false);
@@ -1134,8 +1144,7 @@ mod tests {
         let bad_req = Request::builder()
             .uri("owo-ui://unknown/")
             .body(Vec::new())?;
-        let bad_resp =
-            handle_owo_ui_protocol_request(&bad_req, Some(&missing_sock), false, &state);
+        let bad_resp = handle_owo_ui_protocol_request(&bad_req, Some(&missing_sock), false, &state);
         assert_eq!(bad_resp.status().as_u16(), 403);
         assert_eq!(
             bad_resp

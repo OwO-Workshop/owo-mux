@@ -70,15 +70,15 @@ pub use remote_tmux::{
     TmuxTransport, TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
 };
 pub use settings_window::SettingsWindow;
-#[cfg(any(test, feature = "sim-harness"))]
-pub use sim_fixture::{
-    DEFAULT_SIM_AMBIENT_PHASE_MS, DEFAULT_SIM_EPOCH_SECS, DEFAULT_SIM_NOW_MS,
-    SIM_TICKET_REPO_NAME, SIM_TICKET_REPO_OWNER, SimFixture, SimFolderSeed, SimRemoteHostSeed,
-    SimSessionSeed, SimTempArtifactDir,
-};
 pub use sidebar_rename::{
     InlineRenameOutcome, InlineSessionRename, InlineSidebarRename, InlineSidebarRenameOutcome,
     MAX_FOLDER_NAME_CHARS, MAX_SESSION_TITLE_CHARS, SidebarRenameTarget,
+};
+#[cfg(any(test, feature = "sim-harness"))]
+pub use sim_fixture::{
+    DEFAULT_SIM_AMBIENT_PHASE_MS, DEFAULT_SIM_EPOCH_SECS, DEFAULT_SIM_NOW_MS, SIM_TICKET_REPO_NAME,
+    SIM_TICKET_REPO_OWNER, SimFixture, SimFolderSeed, SimRemoteHostSeed, SimSessionSeed,
+    SimTempArtifactDir,
 };
 pub use wakeup::{WakeupReceiver, WakeupSignal, wakeup_channel};
 pub use worktree_dispatch::{

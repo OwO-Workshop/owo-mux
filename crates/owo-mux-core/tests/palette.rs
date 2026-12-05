@@ -1217,7 +1217,10 @@ fn terminal_snapshot_extraction_normalizes_skips_noise_dedups_most_recent_and_ca
         "\x1b[31merror[E0308]:\x1b[0m   mismatched   types".to_string(),
         "older unique line".to_string(),
         "error[E0308]: mismatched types".to_string(),
-        format!("{}tail-beyond-cap", "x".repeat(MAX_TERMINAL_SNAPSHOT_LINE_CHARS + 20)),
+        format!(
+            "{}tail-beyond-cap",
+            "x".repeat(MAX_TERMINAL_SNAPSHOT_LINE_CHARS + 20)
+        ),
         "é".repeat(MAX_TERMINAL_SNAPSHOT_LINE_CHARS + 10),
     ];
 
@@ -1268,7 +1271,10 @@ fn terminal_snapshot_extraction_normalizes_skips_noise_dedups_most_recent_and_ca
         extract_terminal_snapshot_palette_lines(&snapshot, MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION);
     assert_eq!(
         from_snapshot,
-        vec!["cargo test".to_string(), "hello-world-branch-220".to_string()],
+        vec![
+            "cargo test".to_string(),
+            "hello-world-branch-220".to_string()
+        ],
         "soft-wrapped rows must join into one searchable line and skip border chrome"
     );
 }
@@ -1384,7 +1390,9 @@ fn build_terminal_text_palette_items_caps_fairly_and_ranks_with_empty_query_gati
             session_id: SessionId::new(idx),
             session_title: format!("Session {idx}"),
             host_label: "local".into(),
-            raw_lines: (0..10).map(|line| format!("s{idx}-output-line-{line}")).collect(),
+            raw_lines: (0..10)
+                .map(|line| format!("s{idx}-output-line-{line}"))
+                .collect(),
         })
         .collect();
     let capped = build_terminal_text_palette_items(&many_sessions, 10, 8);
@@ -1577,8 +1585,11 @@ fn rank_palette_items_strictly_prioritizes_commands_sessions_artifacts_and_exclu
         "non-empty search must rank strictly by category priority tier (Action -> Session -> Artifact -> Ticket -> History -> TerminalText), sort by fuzzy score inside each tier, and exclude File"
     );
 
-    let path_search =
-        rank_palette_items("/workspace/docs/audit.html", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    let path_search = rank_palette_items(
+        "/workspace/docs/audit.html",
+        &items,
+        DEFAULT_MAX_PALETTE_RESULTS,
+    );
     assert_eq!(path_search.len(), 2);
     assert_eq!(path_search[0].item.id, "artifact:exact");
     assert_eq!(path_search[1].item.id, "artifact:weak");

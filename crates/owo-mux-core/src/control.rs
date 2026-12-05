@@ -10,9 +10,9 @@ use crate::ambient::AmbientPreset;
 #[cfg(any(test, feature = "sim"))]
 use crate::ambient::AmbientSliverState;
 use crate::artifact_discovery::DiscoveredArtifact;
+use crate::artifacts::{ArtifactError, ArtifactKind};
 #[cfg(any(test, feature = "sim"))]
 use crate::artifacts::{ArtifactOpenRoute, ArtifactResolver};
-use crate::artifacts::{ArtifactError, ArtifactKind};
 use crate::assets::{
     AssetError, AssetRegistry, CustomAmbientSpec, CustomBuddyAsset, CustomBuddyFrameInput,
     CustomBuddyState, CustomPaletteAsset, validate_asset_id, validate_custom_ambient_id,
@@ -44,16 +44,16 @@ use crate::host_config::{
 use crate::icon_packs::{BuddyIconId, IconPackId};
 use crate::input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
 use crate::json::{JsonValue, decode_base64, parse_json};
-#[cfg(any(test, feature = "sim"))]
-use crate::mux_apps::{find_matching_session_for_configured_app, resolve_launch_invocation};
 use crate::mux_apps::{ConfiguredMuxApp, validate_mux_app_id};
 #[cfg(any(test, feature = "sim"))]
-use crate::notifications::{SimBellPlayer, ToastCenter, ToastRequest};
+use crate::mux_apps::{find_matching_session_for_configured_app, resolve_launch_invocation};
 use crate::notifications::{
     MAX_TOAST_ACTION_LABEL_CHARS, MAX_TOAST_BODY_CHARS, MAX_TOAST_TITLE_CHARS, Toast, ToastAction,
     ToastActionButton, ToastId, ToastKind, ToastPushOutcome, resolve_toast_accent_color,
     serialize_toast_payload,
 };
+#[cfg(any(test, feature = "sim"))]
+use crate::notifications::{SimBellPlayer, ToastCenter, ToastRequest};
 use crate::owo_ui::{CenterStageView, OwOUiSurface, OwOUiWebViewTarget, center_view_for_session};
 use crate::power::KeepAliveSummary;
 #[cfg(any(test, feature = "sim"))]
@@ -1601,7 +1601,9 @@ impl UiNavigationTarget {
             Self::RightTab(RightDrawerTab::Tickets) => "tickets",
             Self::RightTab(RightDrawerTab::Artifact) => "artifacts",
             Self::RightTab(RightDrawerTab::Transcripts) => "transcripts",
-            Self::BorderlessFullScreen { enabled: Some(true) } => "on",
+            Self::BorderlessFullScreen {
+                enabled: Some(true),
+            } => "on",
             Self::BorderlessFullScreen {
                 enabled: Some(false),
             } => "off",
@@ -2457,7 +2459,10 @@ impl ControlCommand {
                     None | Some(JsonValue::Null) => (TerminalSettingsUpdate::default(), false),
                     Some(JsonValue::Object(map)) => {
                         let has_font_size = map.contains_key("font_size_px");
-                        (parse_terminal_settings_update_strict(name, map)?, has_font_size)
+                        (
+                            parse_terminal_settings_update_strict(name, map)?,
+                            has_font_size,
+                        )
                     }
                     Some(_) => {
                         return Err(ControlError::InvalidParams {
@@ -2742,7 +2747,14 @@ impl ControlCommand {
                 reject_unknown_keys(
                     name,
                     args,
-                    &["target", "action", "ticket_id", "query", "session_id", "tab"],
+                    &[
+                        "target",
+                        "action",
+                        "ticket_id",
+                        "query",
+                        "session_id",
+                        "tab",
+                    ],
                 )?;
                 let raw_target = require_non_empty_string(name, args, "target")?;
                 let raw_action = require_non_empty_string(name, args, "action")?;
@@ -2754,8 +2766,7 @@ impl ControlCommand {
                     matches!(args.get("query"), Some(v) if !matches!(v, JsonValue::Null));
                 let has_session_id =
                     matches!(args.get("session_id"), Some(v) if !matches!(v, JsonValue::Null));
-                let has_tab =
-                    matches!(args.get("tab"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_tab = matches!(args.get("tab"), Some(v) if !matches!(v, JsonValue::Null));
 
                 let parse_open_close = |action: &str| -> Result<bool, ControlError> {
                     match action {
@@ -2953,8 +2964,9 @@ impl ControlCommand {
                             if has_ticket_id {
                                 return Err(ControlError::InvalidParams {
                                     tool: name.into(),
-                                    message: "`ticket_id` is only valid when opening `runbook_popover`"
-                                        .into(),
+                                    message:
+                                        "`ticket_id` is only valid when opening `runbook_popover`"
+                                            .into(),
                                 });
                             }
                             None
@@ -3462,12 +3474,11 @@ impl ControlCommand {
                 let pid = match args.get("pid") {
                     None | Some(JsonValue::Null) => None,
                     Some(JsonValue::Integer(value)) if *value > 0 => {
-                        let parsed = u32::try_from(*value).map_err(|_| {
-                            ControlError::InvalidParams {
+                        let parsed =
+                            u32::try_from(*value).map_err(|_| ControlError::InvalidParams {
                                 tool: name.into(),
                                 message: "field `pid` exceeds u32 range".into(),
-                            }
-                        })?;
+                            })?;
                         Some(parsed)
                     }
                     _ => {
@@ -3482,12 +3493,13 @@ impl ControlCommand {
                     None | Some(JsonValue::Null) => None,
                     Some(value) => Some(parse_session_id_json_value(name, value)?),
                 };
-                let target = ExternalAppTarget::new(bundle_id, app_name, pid, None).map_err(
-                    |err| ControlError::InvalidParams {
-                        tool: name.into(),
-                        message: err.to_string(),
-                    },
-                )?;
+                let target =
+                    ExternalAppTarget::new(bundle_id, app_name, pid, None).map_err(|err| {
+                        ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        }
+                    })?;
                 Ok(Self::RegisterExternalAppSession {
                     title,
                     bundle_id: target.bundle_id,
@@ -3548,12 +3560,11 @@ impl ControlCommand {
             "launch_configured_app" => {
                 reject_unknown_keys(name, args, &["app_id"])?;
                 let raw_id = require_non_empty_string(name, args, "app_id")?;
-                let app_id = validate_mux_app_id(&raw_id).map_err(|err| {
-                    ControlError::InvalidParams {
+                let app_id =
+                    validate_mux_app_id(&raw_id).map_err(|err| ControlError::InvalidParams {
                         tool: name.into(),
                         message: err.to_string(),
-                    }
-                })?;
+                    })?;
                 Ok(Self::LaunchConfiguredApp { app_id })
             }
             "focus_session" => {
@@ -4046,10 +4057,7 @@ impl ControlCommand {
             }
             Self::ManageAddon { addon, action } => {
                 map.insert("addon".into(), JsonValue::String(addon.slug().into()));
-                map.insert(
-                    "action".into(),
-                    JsonValue::String(action.slug().into()),
-                );
+                map.insert("action".into(), JsonValue::String(action.slug().into()));
                 if *action == AddonLifecycleAction::Uninstall {
                     map.insert("confirm".into(), JsonValue::Bool(true));
                 }
@@ -4114,10 +4122,7 @@ impl ControlCommand {
                         tab: Some(settings_tab),
                         ..
                     } => {
-                        map.insert(
-                            "tab".into(),
-                            JsonValue::String(settings_tab.slug().into()),
-                        );
+                        map.insert("tab".into(), JsonValue::String(settings_tab.slug().into()));
                     }
                     UiNavigationTarget::TicketDetail {
                         ticket_id: Some(id),
@@ -4943,7 +4948,10 @@ fn terminal_settings_update_to_json_map(
         obj.insert("font_family".into(), JsonValue::String(family.clone()));
     }
     if let Some(size_px) = update.font_size_px {
-        obj.insert("font_size_px".into(), JsonValue::Integer(i64::from(size_px)));
+        obj.insert(
+            "font_size_px".into(),
+            JsonValue::Integer(i64::from(size_px)),
+        );
     }
     if let Some(line_height) = update.line_height_percent {
         obj.insert(
@@ -5042,7 +5050,10 @@ fn terminal_settings_update_to_json_map(
         );
     }
     if let Some(style) = update.cursor_style {
-        obj.insert("cursor_style".into(), JsonValue::String(style.slug().into()));
+        obj.insert(
+            "cursor_style".into(),
+            JsonValue::String(style.slug().into()),
+        );
     }
     if let Some(blink) = update.cursor_blink {
         obj.insert(
@@ -5094,10 +5105,7 @@ fn terminal_settings_update_to_json_map(
         obj.insert("copy_on_select".into(), JsonValue::Bool(copy_on_select));
     }
     if let Some(option_as_alt) = update.macos_option_as_alt {
-        obj.insert(
-            "macos_option_as_alt".into(),
-            JsonValue::Bool(option_as_alt),
-        );
+        obj.insert("macos_option_as_alt".into(), JsonValue::Bool(option_as_alt));
     }
     if let Some(hide_mouse) = update.mouse_hide_while_typing {
         obj.insert(
@@ -7109,7 +7117,10 @@ pub fn serialize_ghostty_import_payload(
                 .collect(),
         ),
     );
-    root.insert("settings".into(), serialize_settings_state_payload(settings));
+    root.insert(
+        "settings".into(),
+        serialize_settings_state_payload(settings),
+    );
     JsonValue::Object(root)
 }
 
@@ -9951,7 +9962,10 @@ pub fn open_artifact_in_browser_response(
     let title = title.unwrap_or_else(|| url.clone());
     let mut out = BTreeMap::new();
     out.insert("opened".into(), JsonValue::Bool(true));
-    out.insert("opened_in".into(), JsonValue::String("default_browser".into()));
+    out.insert(
+        "opened_in".into(),
+        JsonValue::String("default_browser".into()),
+    );
     out.insert(
         "kind".into(),
         JsonValue::String(artifact_kind_wire_name(ArtifactKind::LiveUrl).into()),
@@ -11262,7 +11276,9 @@ impl ControlServer for SimControlServer {
                                 .ticket_records
                                 .iter()
                                 .find(|candidate| candidate.id == id)
-                                .ok_or_else(|| ControlError::Core(CoreError::UnknownTicket(id.clone())))?;
+                                .ok_or_else(|| {
+                                    ControlError::Core(CoreError::UnknownTicket(id.clone()))
+                                })?;
                             if record.runbook_step_progress().is_none() {
                                 return Err(ControlError::InvalidParams {
                                     tool: "navigate_ui".into(),
@@ -11814,12 +11830,13 @@ impl ControlServer for SimControlServer {
                 folder,
                 adopt_session_id,
             } => {
-                let target = ExternalAppTarget::new(bundle_id, app_name, pid, None).map_err(
-                    |err| ControlError::InvalidParams {
-                        tool: "register_external_app_session".into(),
-                        message: err.to_string(),
-                    },
-                )?;
+                let target =
+                    ExternalAppTarget::new(bundle_id, app_name, pid, None).map_err(|err| {
+                        ControlError::InvalidParams {
+                            tool: "register_external_app_session".into(),
+                            message: err.to_string(),
+                        }
+                    })?;
                 let (session_id, adopted) = match adopt_session_id {
                     Some(target_id) => (
                         self.runtime.adopt_external_app_session(
@@ -11914,12 +11931,12 @@ impl ControlServer for SimControlServer {
                         app.dock,
                     ));
                 }
-                let target =
-                    app.to_external_app_target(None)
-                        .map_err(|err| ControlError::InvalidParams {
-                            tool: "launch_configured_app".into(),
-                            message: err.to_string(),
-                        })?;
+                let target = app.to_external_app_target(None).map_err(|err| {
+                    ControlError::InvalidParams {
+                        tool: "launch_configured_app".into(),
+                        message: err.to_string(),
+                    }
+                })?;
                 let session_id = self.runtime.register_external_app_session(
                     app.title.clone(),
                     target,

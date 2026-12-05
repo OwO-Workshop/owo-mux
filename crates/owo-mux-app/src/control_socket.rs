@@ -27,26 +27,25 @@ use owo_mux_core::{
     MAX_TERMINAL_PADDING_PX, MIN_CURSOR_OPACITY_PERCENT, MIN_MINIMUM_CONTRAST_TENTHS,
     MIN_MOUSE_SCROLL_MULTIPLIER, MIN_TERMINAL_LINE_HEIGHT_PERCENT, MIN_TERMINAL_PADDING_PX,
     McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, OwOUiSurface, OwOUiWebViewTarget,
-    PopoverAction, SpeakTabMode,
-    RepoSlug, RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus, SettingsTab, SidebarMode,
-    StatusBarSettingsUpdate, TerminalClipboardWritePolicy, TerminalCursorStyle,
-    TerminalPalettePreset, TerminalSettingsUpdate, ThemeOverrides, ThemePreset, TicketId,
-    TicketState, ToastActionRequest, ToastId, ToastKind, UiHeartbeat, UiNavigationTarget,
-    classify_peer_origin_with_session, current_epoch_ms, decode_control_health_response,
-    decode_control_socket_response, encode_control_ctl_request, encode_control_health_request,
-    encode_control_socket_request, encode_control_watch_stage_request, expand_tilde_path,
+    PopoverAction, RepoSlug, RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus,
+    SettingsTab, SidebarMode, SpeakTabMode, StatusBarSettingsUpdate, TerminalClipboardWritePolicy,
+    TerminalCursorStyle, TerminalPalettePreset, TerminalSettingsUpdate, ThemeOverrides,
+    ThemePreset, TicketId, TicketState, ToastActionRequest, ToastId, ToastKind, UiHeartbeat,
+    UiNavigationTarget, classify_peer_origin_with_session, current_epoch_ms,
+    decode_control_health_response, decode_control_socket_response, encode_control_ctl_request,
+    encode_control_health_request, encode_control_socket_request,
+    encode_control_watch_stage_request, expand_tilde_path,
     handle_control_socket_line_with_health_origin_and_session, is_valid_agent_command,
-    jsonrpc_error_line,
-    parse_ambient_or_custom_arg, parse_attention_color_spec, parse_control_watch_stage_request,
-    parse_default_sidebar_mode_arg, parse_hex_rgb_color, parse_json, parse_one_based_index_str,
-    parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str, parse_session_status,
-    parse_sidebar_mode_arg, parse_terminal_font_size_f64, parse_terminal_key_name,
-    parse_terminal_settings_update_strict, parse_theme_or_custom_palette_arg, parse_ticket_filter,
-    parse_ticket_state, parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64,
-    session_id_to_json, validate_asset_id, validate_custom_ambient_id, validate_custom_palette_id,
+    jsonrpc_error_line, parse_ambient_or_custom_arg, parse_attention_color_spec,
+    parse_control_watch_stage_request, parse_default_sidebar_mode_arg, parse_hex_rgb_color,
+    parse_json, parse_one_based_index_str, parse_panel_slot, parse_right_drawer_tab_arg,
+    parse_session_id_str, parse_session_status, parse_sidebar_mode_arg,
+    parse_terminal_font_size_f64, parse_terminal_key_name, parse_terminal_settings_update_strict,
+    parse_theme_or_custom_palette_arg, parse_ticket_filter, parse_ticket_state,
+    parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64, session_id_to_json,
+    validate_asset_id, validate_custom_ambient_id, validate_custom_palette_id,
     validate_external_app_subtitle, validate_font_family, validate_mux_app_id,
-    validate_unix_socket_path,
-    validate_wasm_panel_id,
+    validate_unix_socket_path, validate_wasm_panel_id,
 };
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
@@ -2632,7 +2631,9 @@ fn parse_ctl_settings_args(
             socket_path,
         ),
         "set" | "update" => parse_ctl_settings_set(cursor, socket_path),
-        "import-ghostty" | "import_ghostty" => parse_ctl_settings_import_ghostty(cursor, socket_path),
+        "import-ghostty" | "import_ghostty" => {
+            parse_ctl_settings_import_ghostty(cursor, socket_path)
+        }
         "terminal-themes" | "terminal_themes" => parse_ctl_no_arg_command(
             "owo-mux ctl settings terminal-themes",
             ControlCommand::ListTerminalThemes,
@@ -2723,10 +2724,13 @@ fn parse_cli_bounded_u16(
     min: u16,
     max: u16,
 ) -> Result<u16, CliError> {
-    let parsed = raw.trim().parse::<u16>().map_err(|_| CliError::InvalidValue {
-        flag,
-        message: format!("expected integer in {min}..={max}, got `{raw}`"),
-    })?;
+    let parsed = raw
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| CliError::InvalidValue {
+            flag,
+            message: format!("expected integer in {min}..={max}, got `{raw}`"),
+        })?;
     if parsed < min || parsed > max {
         return Err(CliError::InvalidValue {
             flag,
@@ -2738,10 +2742,13 @@ fn parse_cli_bounded_u16(
 
 /// Parses a CLI `u8` integer strictly bounded inside `[min, max]` without silent clamping.
 fn parse_cli_bounded_u8(flag: &'static str, raw: &str, min: u8, max: u8) -> Result<u8, CliError> {
-    let parsed = raw.trim().parse::<u8>().map_err(|_| CliError::InvalidValue {
-        flag,
-        message: format!("expected integer in {min}..={max}, got `{raw}`"),
-    })?;
+    let parsed = raw
+        .trim()
+        .parse::<u8>()
+        .map_err(|_| CliError::InvalidValue {
+            flag,
+            message: format!("expected integer in {min}..={max}, got `{raw}`"),
+        })?;
     if parsed < min || parsed > max {
         return Err(CliError::InvalidValue {
             flag,
@@ -2762,7 +2769,9 @@ fn parse_cli_min_contrast_tenths(flag: &'static str, raw: &str) -> Result<u16, C
         .filter(|v| v.is_finite())
         .ok_or_else(|| CliError::InvalidValue {
             flag,
-            message: format!("expected contrast ratio in {min_ratio:.1}..={max_ratio:.1}, got `{raw}`"),
+            message: format!(
+                "expected contrast ratio in {min_ratio:.1}..={max_ratio:.1}, got `{raw}`"
+            ),
         })?;
     if parsed < min_ratio || parsed > max_ratio {
         return Err(CliError::InvalidValue {
@@ -2782,11 +2791,7 @@ fn merge_terminal_json_update(
     json_update: TerminalSettingsUpdate,
     flat_font_size: Option<u8>,
 ) -> Result<(), CliError> {
-    fn merge_opt<T>(
-        dst: &mut Option<T>,
-        src: Option<T>,
-        field: &str,
-    ) -> Result<(), CliError> {
+    fn merge_opt<T>(dst: &mut Option<T>, src: Option<T>, field: &str) -> Result<(), CliError> {
         if let Some(val) = src {
             if dst.is_some() {
                 return Err(CliError::InvalidValue {
@@ -2804,13 +2809,22 @@ fn merge_terminal_json_update(
     if flat_font_size.is_some() && json_update.font_size_px.is_some() {
         return Err(CliError::InvalidValue {
             flag: "--terminal-json",
-            message: "cannot specify both `--terminal-font-size` and `--terminal-json` `font_size_px`"
-                .into(),
+            message:
+                "cannot specify both `--terminal-font-size` and `--terminal-json` `font_size_px`"
+                    .into(),
         });
     }
 
-    merge_opt(&mut target.font_family, json_update.font_family, "font_family")?;
-    merge_opt(&mut target.font_size_px, json_update.font_size_px, "font_size_px")?;
+    merge_opt(
+        &mut target.font_family,
+        json_update.font_family,
+        "font_family",
+    )?;
+    merge_opt(
+        &mut target.font_size_px,
+        json_update.font_size_px,
+        "font_size_px",
+    )?;
     merge_opt(
         &mut target.line_height_percent,
         json_update.line_height_percent,
@@ -2869,21 +2883,41 @@ fn merge_terminal_json_update(
         json_update.minimum_contrast_tenths,
         "minimum_contrast_tenths",
     )?;
-    merge_opt(&mut target.cursor_style, json_update.cursor_style, "cursor_style")?;
-    merge_opt(&mut target.cursor_blink, json_update.cursor_blink, "cursor_blink")?;
+    merge_opt(
+        &mut target.cursor_style,
+        json_update.cursor_style,
+        "cursor_style",
+    )?;
+    merge_opt(
+        &mut target.cursor_blink,
+        json_update.cursor_blink,
+        "cursor_blink",
+    )?;
     merge_opt(
         &mut target.cursor_opacity_percent,
         json_update.cursor_opacity_percent,
         "cursor_opacity_percent",
     )?;
-    merge_opt(&mut target.cursor_color, json_update.cursor_color, "cursor_color")?;
+    merge_opt(
+        &mut target.cursor_color,
+        json_update.cursor_color,
+        "cursor_color",
+    )?;
     merge_opt(
         &mut target.cursor_text_color,
         json_update.cursor_text_color,
         "cursor_text_color",
     )?;
-    merge_opt(&mut target.padding_x_px, json_update.padding_x_px, "padding_x_px")?;
-    merge_opt(&mut target.padding_y_px, json_update.padding_y_px, "padding_y_px")?;
+    merge_opt(
+        &mut target.padding_x_px,
+        json_update.padding_x_px,
+        "padding_x_px",
+    )?;
+    merge_opt(
+        &mut target.padding_y_px,
+        json_update.padding_y_px,
+        "padding_y_px",
+    )?;
     merge_opt(
         &mut target.scrollback_limit_bytes,
         json_update.scrollback_limit_bytes,
@@ -3290,12 +3324,13 @@ fn parse_ctl_settings_set(
         }
         if let Some(value) = take_non_empty_option(&arg, "--terminal-font-family", &mut cursor)? {
             reject_duplicate_option(&terminal.font_family, "--terminal-font-family")?;
-            terminal.font_family = Some(validate_font_family(&value).map_err(|err| {
-                CliError::InvalidValue {
-                    flag: "--terminal-font-family",
-                    message: err.to_string(),
-                }
-            })?);
+            terminal.font_family =
+                Some(
+                    validate_font_family(&value).map_err(|err| CliError::InvalidValue {
+                        flag: "--terminal-font-family",
+                        message: err.to_string(),
+                    })?,
+                );
             continue;
         }
         if let Some(value) = take_validated_option(&arg, "--terminal-line-height", &mut cursor)? {
@@ -3315,26 +3350,27 @@ fn parse_ctl_settings_set(
         }
         if let Some(value) = take_non_empty_option(&arg, "--terminal-cursor-style", &mut cursor)? {
             reject_duplicate_option(&terminal.cursor_style, "--terminal-cursor-style")?;
-            terminal.cursor_style = Some(TerminalCursorStyle::parse(&value).map_err(|err| {
-                CliError::InvalidValue {
-                    flag: "--terminal-cursor-style",
-                    message: err.to_string(),
-                }
-            })?);
+            terminal.cursor_style =
+                Some(
+                    TerminalCursorStyle::parse(&value).map_err(|err| CliError::InvalidValue {
+                        flag: "--terminal-cursor-style",
+                        message: err.to_string(),
+                    })?,
+                );
             continue;
         }
         if let Some(value) = take_validated_option(&arg, "--terminal-cursor-blink", &mut cursor)? {
             reject_duplicate_option(&terminal.cursor_blink, "--terminal-cursor-blink")?;
-            terminal.cursor_blink = Some(parse_cli_nullable_bool(
-                "--terminal-cursor-blink",
-                &value,
-            )?);
+            terminal.cursor_blink =
+                Some(parse_cli_nullable_bool("--terminal-cursor-blink", &value)?);
             continue;
         }
-        if let Some(value) =
-            take_validated_option(&arg, "--terminal-cursor-opacity", &mut cursor)?
+        if let Some(value) = take_validated_option(&arg, "--terminal-cursor-opacity", &mut cursor)?
         {
-            reject_duplicate_option(&terminal.cursor_opacity_percent, "--terminal-cursor-opacity")?;
+            reject_duplicate_option(
+                &terminal.cursor_opacity_percent,
+                "--terminal-cursor-opacity",
+            )?;
             terminal.cursor_opacity_percent = Some(parse_cli_bounded_u8(
                 "--terminal-cursor-opacity",
                 &value,
@@ -3392,8 +3428,7 @@ fn parse_ctl_settings_set(
                 Some(parse_cli_nullable_hex("--terminal-selection-fg", &value)?);
             continue;
         }
-        if let Some(value) =
-            take_validated_option(&arg, "--terminal-bold-is-bright", &mut cursor)?
+        if let Some(value) = take_validated_option(&arg, "--terminal-bold-is-bright", &mut cursor)?
         {
             reject_duplicate_option(&terminal.bold_is_bright, "--terminal-bold-is-bright")?;
             terminal.bold_is_bright = Some(parse_cli_bool("--terminal-bold-is-bright", &value)?);
@@ -3434,12 +3469,15 @@ fn parse_ctl_settings_set(
                 &terminal.scrollback_limit_bytes,
                 "--terminal-scrollback-bytes",
             )?;
-            let parsed = value.trim().parse::<usize>().map_err(|_| CliError::InvalidValue {
-                flag: "--terminal-scrollback-bytes",
-                message: format!(
-                    "expected integer in 0..={MAX_SCROLLBACK_LIMIT_BYTES}, got `{value}`"
-                ),
-            })?;
+            let parsed = value
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| CliError::InvalidValue {
+                    flag: "--terminal-scrollback-bytes",
+                    message: format!(
+                        "expected integer in 0..={MAX_SCROLLBACK_LIMIT_BYTES}, got `{value}`"
+                    ),
+                })?;
             if parsed > MAX_SCROLLBACK_LIMIT_BYTES {
                 return Err(CliError::InvalidValue {
                     flag: "--terminal-scrollback-bytes",
@@ -3485,12 +3523,13 @@ fn parse_ctl_settings_set(
                 &terminal.mouse_hide_while_typing,
                 "--terminal-mouse-hide-while-typing",
             )?;
-            terminal.mouse_hide_while_typing =
-                Some(parse_cli_bool("--terminal-mouse-hide-while-typing", &value)?);
+            terminal.mouse_hide_while_typing = Some(parse_cli_bool(
+                "--terminal-mouse-hide-while-typing",
+                &value,
+            )?);
             continue;
         }
-        if let Some(value) =
-            take_non_empty_option(&arg, "--terminal-clipboard-write", &mut cursor)?
+        if let Some(value) = take_non_empty_option(&arg, "--terminal-clipboard-write", &mut cursor)?
         {
             reject_duplicate_option(
                 &terminal.clipboard_write_policy,
@@ -3517,12 +3556,10 @@ fn parse_ctl_settings_set(
                     message: "expected a JSON object".into(),
                 });
             };
-            let parsed_update =
-                parse_terminal_settings_update_strict("update_settings", &map).map_err(|err| {
-                    CliError::InvalidValue {
-                        flag: "--terminal-json",
-                        message: err.to_string(),
-                    }
+            let parsed_update = parse_terminal_settings_update_strict("update_settings", &map)
+                .map_err(|err| CliError::InvalidValue {
+                    flag: "--terminal-json",
+                    message: err.to_string(),
                 })?;
             terminal_json = Some(parsed_update);
             continue;
@@ -4102,8 +4139,9 @@ fn parse_ctl_ui_open(
 
     let surface_str = raw_surface.ok_or_else(|| CliError::InvalidValue {
         flag: "--surface",
-        message: "missing required surface (`config|mux|speak|hardware|harness|install|approve|print`)"
-            .into(),
+        message:
+            "missing required surface (`config|mux|speak|hardware|harness|install|approve|print`)"
+                .into(),
     })?;
     let surface = OwOUiSurface::parse(&surface_str).ok_or_else(|| CliError::InvalidValue {
         flag: "--surface",
@@ -4151,10 +4189,12 @@ fn parse_ctl_ui_settings(
                 });
             }
             reject_duplicate_option(&tab, "--tab")?;
-            tab = Some(SettingsTab::parse(&value).map_err(|err| CliError::InvalidValue {
-                flag: "--tab",
-                message: err.to_string(),
-            })?);
+            tab = Some(
+                SettingsTab::parse(&value).map_err(|err| CliError::InvalidValue {
+                    flag: "--tab",
+                    message: err.to_string(),
+                })?,
+            );
             continue;
         }
         return Err(CliError::UnknownArgument {
@@ -5231,13 +5271,9 @@ fn classify_stream_peer_origin(
             tdev_to_root_pid.entry(tdev).or_insert(root_pid);
         }
     }
-    classify_peer_origin_with_session(
-        peer_pid,
-        peer_tdev,
-        &snapshot,
-        &tdev_to_root_pid,
-        |pid| query_process_bsd_info(pid).map(|(ppid, _)| ppid),
-    )
+    classify_peer_origin_with_session(peer_pid, peer_tdev, &snapshot, &tdev_to_root_pid, |pid| {
+        query_process_bsd_info(pid).map(|(ppid, _)| ppid)
+    })
 }
 
 /// Non-macOS stub failing closed (`ControlPeerOrigin::Unverified`) on auxiliary platforms while macOS enforces `LOCAL_PEERPID`.
@@ -5416,7 +5452,8 @@ fn handle_watch_stage_stream(
         return;
     };
 
-    if writeln!(writer, "{}", initial.to_json().to_json_string()).is_err() || writer.flush().is_err()
+    if writeln!(writer, "{}", initial.to_json().to_json_string()).is_err()
+        || writer.flush().is_err()
     {
         return;
     }
@@ -5516,7 +5553,8 @@ fn handle_watch_stage_stream(
         let _ = writer.flush();
         return;
     };
-    if writeln!(writer, "{}", initial.to_json().to_json_string()).is_err() || writer.flush().is_err()
+    if writeln!(writer, "{}", initial.to_json().to_json_string()).is_err()
+        || writer.flush().is_err()
     {
         return;
     }
@@ -5580,11 +5618,8 @@ fn handle_client_stream(
                             );
                         }
                         Err((error_id, err)) => {
-                            let err_line = jsonrpc_error_line(
-                                error_id,
-                                err.jsonrpc_code(),
-                                &err.to_string(),
-                            );
+                            let err_line =
+                                jsonrpc_error_line(error_id, err.jsonrpc_code(), &err.to_string());
                             let _ = writeln!(writer, "{err_line}");
                             let _ = writer.flush();
                         }
@@ -5894,10 +5929,7 @@ impl UnixControlClient {
         };
         let parsed_first = parse_json(&first_line)?;
         if parsed_first.get("error").is_some()
-            && parsed_first
-                .get("jsonrpc")
-                .and_then(JsonValue::as_str)
-                == Some("2.0")
+            && parsed_first.get("jsonrpc").and_then(JsonValue::as_str) == Some("2.0")
         {
             let _ = decode_control_socket_response(
                 SOCKET_CLIENT_REQUEST_ID,
@@ -6215,9 +6247,7 @@ pub(crate) struct ResolvedScreenshotPath {
 /// and falling back to `/usr/sbin/screencapture` is appropriate.
 fn should_fallback_to_screencapture(err: &ControlError) -> bool {
     match err {
-        ControlError::Core(CoreError::BackendFailure { context, .. }) => {
-            context == "macos_capture"
-        }
+        ControlError::Core(CoreError::BackendFailure { context, .. }) => context == "macos_capture",
         ControlError::ExecutionFailed(message) => {
             message.contains("capture_screenshot must be executed client-side")
                 || message.contains("macos_capture")
@@ -6720,10 +6750,8 @@ mod screenshot_tests {
     #[test]
     fn write_captured_png_atomically_enforces_png_header_and_0600_mode()
     -> Result<(), Box<dyn std::error::Error>> {
-        let base = std::env::temp_dir().join(format!(
-            "owo-mux-atomic-png-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("owo-mux-atomic-png-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let rejected_dir = base.join("never-created");
         let rejected = ResolvedScreenshotPath {

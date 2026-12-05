@@ -10,17 +10,15 @@ use owo_mux_core::{
     AgyUsageThrottleCache, AuditLogReadOutcome, CoreError, CpuMetrics, CpuTicksSample,
     DEFAULT_TOP_MEMORY_PROCESS_LIMIT, DailyAuditStatus, DetectedAgentKind, HostId, QuotaProvider,
     RemoteHostConfig, RepoSlug, SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS, SystemMetricsSnapshot,
-    UsageCacheState, audit_log_candidate_slugs,
-    build_remote_daily_audit_script, build_remote_daily_audit_script_for_cwd,
-    build_remote_metrics_collection_script_with_agy_mode,
+    UsageCacheState, audit_log_candidate_slugs, build_remote_daily_audit_script,
+    build_remote_daily_audit_script_for_cwd, build_remote_metrics_collection_script_with_agy_mode,
     build_remote_usage_cache_script_for_agent, build_remote_usage_cache_script_for_provider,
     build_ssh_multiplexed_command_args, compute_cpu_metrics, current_epoch_ms,
     days_since_epoch_to_civil_date, expand_tilde_path_with_home,
     extract_agy_conversation_id_from_ps_tree, extract_claude_session_id_from_ps_tree,
-    is_valid_civil_date,
-    load_agy_session_context_from_home, load_agy_session_context_from_home_with_conversation,
-    load_claude_session_context_from_home, load_claude_transcript_tail_from_home,
-    load_codex_session_telemetry_from_home,
+    is_valid_civil_date, load_agy_session_context_from_home,
+    load_agy_session_context_from_home_with_conversation, load_claude_session_context_from_home,
+    load_claude_transcript_tail_from_home, load_codex_session_telemetry_from_home,
     load_gemini_cli_session_context_from_home, load_usage_cache_from_env,
     parse_agy_usage_pools_json, parse_collected_metrics_output_with_agy,
     parse_collected_usage_and_context_output, parse_daily_audit_log, parse_df_storage,
@@ -185,7 +183,14 @@ pub fn collect_status_bar_metrics_for_host_and_provider(
     collect_usage: bool,
     active_agy_cwd: Option<&str>,
     explicit_usage_override: Option<&str>,
-) -> Result<(SystemMetricsSnapshot, ProviderQuotaResult, Option<AgySessionContext>), CoreError> {
+) -> Result<
+    (
+        SystemMetricsSnapshot,
+        ProviderQuotaResult,
+        Option<AgySessionContext>,
+    ),
+    CoreError,
+> {
     let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
     let now_epoch_secs = current_epoch_secs();
     match target {
@@ -685,11 +690,7 @@ fn resolve_remote_agy_quota_with_cache(
     local_now_epoch_secs: i64,
 ) -> Option<AgyQuotaSnapshot> {
     if let Some(guard) = probe_guard {
-        guard.finish_snapshot(
-            agy_usage_attempted,
-            agy_quota.clone(),
-            local_now_epoch_secs,
-        );
+        guard.finish_snapshot(agy_usage_attempted, agy_quota.clone(), local_now_epoch_secs);
     }
     if let Some(fresh) = agy_quota {
         return Some(fresh);
@@ -698,7 +699,9 @@ fn resolve_remote_agy_quota_with_cache(
 }
 
 /// Reads local `agy` session transcript context for `active_cwd` under `$HOME`, if present.
-pub(crate) fn read_local_agy_session_context(active_cwd: Option<&str>) -> Option<AgySessionContext> {
+pub(crate) fn read_local_agy_session_context(
+    active_cwd: Option<&str>,
+) -> Option<AgySessionContext> {
     let cwd = active_cwd?.trim();
     if cwd.is_empty() {
         return None;
@@ -821,12 +824,9 @@ pub fn collect_provider_usage_and_agent_context_for_host(
                     QuotaProvider::Claude => {
                         ProviderQuotaResult::Claude(read_local_usage_cache(explicit_override))
                     }
-                    QuotaProvider::Antigravity => {
-                        ProviderQuotaResult::Antigravity(collect_local_agy_quota(
-                            host_id,
-                            now_epoch_secs,
-                        ))
-                    }
+                    QuotaProvider::Antigravity => ProviderQuotaResult::Antigravity(
+                        collect_local_agy_quota(host_id, now_epoch_secs),
+                    ),
                     QuotaProvider::Codex => ProviderQuotaResult::Codex(
                         codex_usage.map_or(UsageCacheState::Missing, UsageCacheState::Available),
                     ),
@@ -892,9 +892,10 @@ pub fn collect_provider_usage_and_agent_context_for_host(
                 DetectedAgentKind::GeminiAntigravity => {
                     probe.agy_context.map(|ctx| ctx.to_agent_context_snapshot())
                 }
-                DetectedAgentKind::Codex => {
-                    probe.codex_telemetry.as_ref().and_then(|t| t.context.clone())
-                }
+                DetectedAgentKind::Codex => probe
+                    .codex_telemetry
+                    .as_ref()
+                    .and_then(|t| t.context.clone()),
                 DetectedAgentKind::ClaudeCode => probe.claude_context,
                 DetectedAgentKind::GeminiCli => probe.gemini_context,
                 DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => None,
@@ -1032,7 +1033,9 @@ fn evaluate_audit_outcome(
     today_ymd: (i32, u32, u32),
 ) -> Option<DailyAuditStatus> {
     match outcome {
-        AuditLogReadOutcome::Present(markdown) => Some(parse_daily_audit_log(Some(&markdown), today_ymd)),
+        AuditLogReadOutcome::Present(markdown) => {
+            Some(parse_daily_audit_log(Some(&markdown), today_ymd))
+        }
         AuditLogReadOutcome::Missing => Some(parse_daily_audit_log(None, today_ymd)),
         AuditLogReadOutcome::NoAuditsDir | AuditLogReadOutcome::Unreadable => None,
     }
@@ -1053,16 +1056,14 @@ pub fn collect_daily_audit_status_for_host(
         MetricsHostTarget::Local { .. } => {
             let (repo_label, folder_name) = match repo {
                 Some(slug) => {
-                    let folder = active_cwd
-                        .and_then(find_local_git_root_name)
-                        .or_else(|| {
-                            active_cwd.and_then(|dir| {
-                                Path::new(dir)
-                                    .file_name()
-                                    .and_then(OsStr::to_str)
-                                    .map(ToString::to_string)
-                            })
-                        });
+                    let folder = active_cwd.and_then(find_local_git_root_name).or_else(|| {
+                        active_cwd.and_then(|dir| {
+                            Path::new(dir)
+                                .file_name()
+                                .and_then(OsStr::to_str)
+                                .map(ToString::to_string)
+                        })
+                    });
                     (slug.full_name(), folder)
                 }
                 None => {
@@ -1095,11 +1096,8 @@ pub fn collect_daily_audit_status_for_host(
             ..
         } => {
             if let Some(slug) = repo {
-                let folder_name = active_cwd.and_then(|dir| {
-                    Path::new(dir.trim())
-                        .file_name()
-                        .and_then(OsStr::to_str)
-                });
+                let folder_name = active_cwd
+                    .and_then(|dir| Path::new(dir.trim()).file_name().and_then(OsStr::to_str));
                 let candidate_slugs = audit_log_candidate_slugs(Some(slug), folder_name);
                 let Some(script) = build_remote_daily_audit_script(&candidate_slugs) else {
                     return Ok(None);
@@ -1202,12 +1200,9 @@ pub fn collect_provider_usage_and_agy_context_for_host(
                     QuotaProvider::Claude => {
                         ProviderQuotaResult::Claude(read_local_usage_cache(explicit_override))
                     }
-                    QuotaProvider::Antigravity => {
-                        ProviderQuotaResult::Antigravity(collect_local_agy_quota(
-                            host_id,
-                            now_epoch_secs,
-                        ))
-                    }
+                    QuotaProvider::Antigravity => ProviderQuotaResult::Antigravity(
+                        collect_local_agy_quota(host_id, now_epoch_secs),
+                    ),
                     QuotaProvider::Codex | QuotaProvider::None => ProviderQuotaResult::None,
                 }
             };
@@ -1221,9 +1216,7 @@ pub fn collect_provider_usage_and_agy_context_for_host(
         } => {
             let want_agy_usage = collect_usage && provider == QuotaProvider::Antigravity;
             let want_claude_usage = collect_usage && provider == QuotaProvider::Claude;
-            let want_context = active_cwd
-                .map(str::trim)
-                .is_some_and(|dir| !dir.is_empty());
+            let want_context = active_cwd.map(str::trim).is_some_and(|dir| !dir.is_empty());
             if !want_agy_usage && !want_claude_usage && !want_context {
                 return Ok((ProviderQuotaResult::None, now_epoch_secs, None));
             }
@@ -1457,7 +1450,8 @@ fn collect_remote_metrics_and_agy_quota(
         probe_guard.is_some(),
         true,
     );
-    let stdout = run_remote_ssh_script("collect_remote_metrics", ssh_alias, remote_config, &script)?;
+    let stdout =
+        run_remote_ssh_script("collect_remote_metrics", ssh_alias, remote_config, &script)?;
     let mut probe = parse_collected_metrics_output_with_agy(
         host_id.clone(),
         &stdout,
@@ -1579,8 +1573,8 @@ mod tests {
     use std::fs;
 
     use owo_mux_core::{
-        AgentUsageMetrics, AgyQuotaPool, AgyQuotaPoolKind, AgyQuotaSnapshot, HostId,
-        QuotaProvider, QuotaWindowState, UsageCacheState,
+        AgentUsageMetrics, AgyQuotaPool, AgyQuotaPoolKind, AgyQuotaSnapshot, HostId, QuotaProvider,
+        QuotaWindowState, UsageCacheState,
     };
 
     use super::{
@@ -1607,7 +1601,8 @@ mod tests {
     #[test]
     fn resolves_agy_binary_across_path_and_home_fallbacks() -> Result<(), Box<dyn std::error::Error>>
     {
-        let root = std::env::temp_dir().join(format!("owo-mux-agy-bin-test-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("owo-mux-agy-bin-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let local_bin = root.join(".local/bin");
         let gemini_bin = root.join(".gemini/antigravity-cli/bin");
@@ -1709,8 +1704,7 @@ mod tests {
         assert_eq!(resolved_agy, Some(agy_snapshot.clone()));
 
         assert!(AgyUsageProbeGuard::begin(host.clone(), 2_030).is_none());
-        let throttled_agy =
-            resolve_remote_agy_quota_with_cache(&host, false, None, None, 2_030);
+        let throttled_agy = resolve_remote_agy_quota_with_cache(&host, false, None, None, 2_030);
         assert_eq!(throttled_agy, Some(agy_snapshot.clone()));
 
         let claude_missing = resolve_provider_quota_isolated(
@@ -1852,10 +1846,8 @@ mod tests {
         assert!(owo_mux_core::is_valid_civil_date(year, month, day));
         assert!(year >= 2020);
 
-        let root = std::env::temp_dir().join(format!(
-            "owo-mux-git-root-probe-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("owo-mux-git-root-probe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let plain_dir = root.join("plain");
         let repo_root = root.join("sample-repo");

@@ -526,8 +526,8 @@ pub(crate) fn render_session_tracker(
     let selected_all = state.input.is_all_selected();
     let selected_idx = state.input.selected_index();
     let selected_item = state.selected_item();
-    let selected_is_live = selected_item
-        .is_some_and(|entry| state.live_session_id_for_item(&entry.item).is_some());
+    let selected_is_live =
+        selected_item.is_some_and(|entry| state.live_session_id_for_item(&entry.item).is_some());
     let hint_text = footer_action_hint_for_live(selected_item, selected_is_live);
     let counts_text = format_tracker_counts(state.unattached_count(), state.history_count());
     let has_history = state.has_history();
@@ -959,8 +959,8 @@ mod tests {
 
     #[test]
     fn session_tracker_routes_live_sessions_to_focus_instead_of_reopen_or_duplicate_attach() {
-        use std::collections::HashMap;
         use owo_mux_core::SessionId;
+        use std::collections::HashMap;
 
         let local_host = HostId::new("local");
         let remote_host = HostId::new("devbox");

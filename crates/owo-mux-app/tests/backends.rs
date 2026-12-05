@@ -1065,7 +1065,9 @@ fn spawn_winsize_probe(
         initial_size,
     })?;
     let mut output = String::new();
-    pump_pty_until(backend, session_id, &mut output, |out| out.contains("READY"));
+    pump_pty_until(backend, session_id, &mut output, |out| {
+        out.contains("READY")
+    });
     assert!(
         output.contains("READY"),
         "expected shell trap to arm before the winsize checks, got {output:?}"
@@ -1094,7 +1096,9 @@ fn local_pty_force_redraw_triggers_sigwinch_and_restores_exact_winsize() -> Resu
     );
 
     backend.write_input(session_id, b"\n")?;
-    pump_pty_until(&mut backend, session_id, &mut output, |out| out.contains("SIZE:"));
+    pump_pty_until(&mut backend, session_id, &mut output, |out| {
+        out.contains("SIZE:")
+    });
     assert!(
         output.contains("SIZE:28 92"),
         "expected settled winsize 28x92 after the bounce, got {output:?}"
@@ -1136,7 +1140,9 @@ fn local_pty_resize_cancels_pending_redraw_restore() -> Result<(), CoreError> {
         redraw_at.elapsed() >= Duration::from_millis(250)
     });
     backend.write_input(session_id, b"\n")?;
-    pump_pty_until(&mut backend, session_id, &mut output, |out| out.contains("SIZE:"));
+    pump_pty_until(&mut backend, session_id, &mut output, |out| {
+        out.contains("SIZE:")
+    });
     assert!(
         output.contains("SIZE:30 110"),
         "pending redraw restore must be cancelled by newer resize, got {output:?}"
@@ -1146,7 +1152,8 @@ fn local_pty_resize_cancels_pending_redraw_restore() -> Result<(), CoreError> {
 }
 
 #[test]
-fn local_pty_injects_owo_mux_session_id_and_tracks_session_pid_ownership() -> Result<(), CoreError> {
+fn local_pty_injects_owo_mux_session_id_and_tracks_session_pid_ownership() -> Result<(), CoreError>
+{
     let mut backend = LocalPtySessionBackend::new();
     let session_id = SessionId::new(42);
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
@@ -1167,10 +1174,14 @@ fn local_pty_injects_owo_mux_session_id_and_tracks_session_pid_ownership() -> Re
     })?;
 
     let sessions_provider = backend.active_pty_sessions_provider();
-    let snapshot = sessions_provider()
-        .ok_or_else(|| CoreError::backend("test", "expected active_pty_sessions_provider snapshot"))?;
+    let snapshot = sessions_provider().ok_or_else(|| {
+        CoreError::backend("test", "expected active_pty_sessions_provider snapshot")
+    })?;
     assert!(
-        snapshot.session_by_root_pid.values().any(|&id| id == session_id),
+        snapshot
+            .session_by_root_pid
+            .values()
+            .any(|&id| id == session_id),
         "expected live local PTY child PID to map to {session_id}, got {snapshot:?}"
     );
     assert!(
@@ -1254,7 +1265,9 @@ fn local_pty_output_burst_drains_in_budgeted_ordered_polls_with_input_between()
             input_written_at = Some(output.len());
         }
         // Scan only the new tail so the poll loop stays cheap and does not starve sibling PTY tests.
-        let tail_start = output.len().saturating_sub(polled.len() + b"REPLY:ping".len());
+        let tail_start = output
+            .len()
+            .saturating_sub(polled.len() + b"REPLY:ping".len());
         if output[tail_start..]
             .windows(b"REPLY:ping".len())
             .any(|window| window == b"REPLY:ping")

@@ -451,13 +451,21 @@ impl AgentRegistry {
             return args;
         };
         let picks_session = args.iter().any(|arg| {
-            [flag, "--resume", "-r", "--continue", "-c", "--from-pr", "--teleport"]
-                .iter()
-                .any(|taken| arg == taken || arg.starts_with(&format!("{taken}=")))
+            [
+                flag,
+                "--resume",
+                "-r",
+                "--continue",
+                "-c",
+                "--from-pr",
+                "--teleport",
+            ]
+            .iter()
+            .any(|taken| arg == taken || arg.starts_with(&format!("{taken}=")))
         });
-        let subcommand = args.first().is_some_and(|first| {
-            CLAUDE_SUBCOMMANDS.contains(&first.as_str())
-        });
+        let subcommand = args
+            .first()
+            .is_some_and(|first| CLAUDE_SUBCOMMANDS.contains(&first.as_str()));
         if !picks_session && !subcommand {
             args.splice(0..0, [flag.to_string(), session_id.to_string()]);
         }

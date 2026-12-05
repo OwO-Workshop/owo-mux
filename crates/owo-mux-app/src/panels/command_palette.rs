@@ -696,7 +696,7 @@ mod tests {
 
     #[test]
     fn palette_chips_match_priority_order_without_files_and_state_ranks_commands_sessions_artifacts()
-    {
+     {
         let chip_labels: Vec<&str> = PREFIX_FILTER_CHIPS.iter().map(|chip| chip.label).collect();
         assert_eq!(
             chip_labels,
@@ -854,7 +854,8 @@ mod tests {
         assert!(
             PREFIX_FILTER_CHIPS
                 .iter()
-                .any(|chip| chip.filter == PalettePrefixFilter::TerminalText && chip.label == "$ Text"),
+                .any(|chip| chip.filter == PalettePrefixFilter::TerminalText
+                    && chip.label == "$ Text"),
             "command palette header must expose the `$ Text` filter chip"
         );
 
@@ -864,7 +865,10 @@ mod tests {
             1,
             "empty All mode must keep TerminalText hidden"
         );
-        assert_eq!(state.ranked_results()[0].item.category, PaletteCategory::Action);
+        assert_eq!(
+            state.ranked_results()[0].item.category,
+            PaletteCategory::Action
+        );
 
         state.toggle_prefix_filter("$ ", PalettePrefixFilter::TerminalText);
         assert_eq!(state.input.query(), "$ ");

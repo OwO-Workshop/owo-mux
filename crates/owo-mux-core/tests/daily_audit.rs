@@ -10,10 +10,9 @@ use owo_mux_core::{
     audit_log_candidate_paths, audit_log_candidate_slugs, build_daily_audit_nudge_prompt,
     build_remote_daily_audit_script, build_remote_daily_audit_script_for_cwd,
     civil_date_to_days_since_epoch, classify_audit_urgency, days_since_epoch_to_civil_date,
-    format_iso_ymd, is_valid_audit_slug, is_valid_civil_date, parse_daily_audit_log,
-    parse_iso_ymd, parse_remote_daily_audit_output, project_status_bar,
-    project_status_bar_audit_pill, read_local_audit_log_from_env, resolve_audit_log_path,
-    sanitize_audit_slug,
+    format_iso_ymd, is_valid_audit_slug, is_valid_civil_date, parse_daily_audit_log, parse_iso_ymd,
+    parse_remote_daily_audit_output, project_status_bar, project_status_bar_audit_pill,
+    read_local_audit_log_from_env, resolve_audit_log_path, sanitize_audit_slug,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -188,10 +187,7 @@ fn parse_daily_audit_log_covers_urgency_thresholds_malformed_dates_and_strategy_
     );
     assert_eq!(audited_today.urgency, AuditUrgency::UpToDate);
     assert_eq!(audited_today.days_since_last_audit, Some(0));
-    assert_eq!(
-        audited_today.last_audit_date.as_deref(),
-        Some("2026-04-10")
-    );
+    assert_eq!(audited_today.last_audit_date.as_deref(), Some("2026-04-10"));
     assert_eq!(
         audited_today.recommended_audit,
         "improve-codebase-architecture"
@@ -205,17 +201,13 @@ fn parse_daily_audit_log_covers_urgency_thresholds_malformed_dates_and_strategy_
     assert_eq!(one_day.days_since_last_audit, Some(1));
     assert_eq!(one_day.recommended_audit, "improve-codebase-architecture");
 
-    let two_days_month_rollover = parse_daily_audit_log(
-        Some("- 2026-02-27 — clean-slate-audit\n"),
-        (2026, 3, 1),
-    );
+    let two_days_month_rollover =
+        parse_daily_audit_log(Some("- 2026-02-27 — clean-slate-audit\n"), (2026, 3, 1));
     assert_eq!(two_days_month_rollover.urgency, AuditUrgency::DueSoon);
     assert_eq!(two_days_month_rollover.days_since_last_audit, Some(2));
 
-    let three_days_leap_rollover = parse_daily_audit_log(
-        Some("- 2024-02-27 — clean-slate-audit\n"),
-        (2024, 3, 1),
-    );
+    let three_days_leap_rollover =
+        parse_daily_audit_log(Some("- 2024-02-27 — clean-slate-audit\n"), (2024, 3, 1));
     assert_eq!(three_days_leap_rollover.urgency, AuditUrgency::Overdue);
     assert_eq!(three_days_leap_rollover.days_since_last_audit, Some(3));
 
@@ -268,10 +260,8 @@ fn parse_daily_audit_log_covers_urgency_thresholds_malformed_dates_and_strategy_
         "improve-codebase-architecture"
     );
 
-    let future_date_clamps_to_zero = parse_daily_audit_log(
-        Some("- 2026-04-11 clean-slate-audit\n"),
-        (2026, 4, 10),
-    );
+    let future_date_clamps_to_zero =
+        parse_daily_audit_log(Some("- 2026-04-11 clean-slate-audit\n"), (2026, 4, 10));
     assert_eq!(future_date_clamps_to_zero.urgency, AuditUrgency::UpToDate);
     assert_eq!(future_date_clamps_to_zero.days_since_last_audit, Some(0));
 }
@@ -279,10 +269,7 @@ fn parse_daily_audit_log_covers_urgency_thresholds_malformed_dates_and_strategy_
 #[test]
 fn audit_pill_projection_and_prompt_builder_match_contract()
 -> Result<(), Box<dyn std::error::Error>> {
-    let up_to_date = parse_daily_audit_log(
-        Some("- 2026-04-10 clean-slate-audit\n"),
-        (2026, 4, 10),
-    );
+    let up_to_date = parse_daily_audit_log(Some("- 2026-04-10 clean-slate-audit\n"), (2026, 4, 10));
     assert_eq!(
         project_status_bar_audit_pill("acme/widget", &up_to_date),
         None
@@ -305,10 +292,7 @@ fn audit_pill_projection_and_prompt_builder_match_contract()
             .contains("Click to nudge active session to run daily audit")
     );
 
-    let overdue = parse_daily_audit_log(
-        Some("- 2026-04-06 clean-slate-audit\n"),
-        (2026, 4, 10),
-    );
+    let overdue = parse_daily_audit_log(Some("- 2026-04-06 clean-slate-audit\n"), (2026, 4, 10));
     let overdue_pill = project_status_bar_audit_pill("acme/widget", &overdue)
         .ok_or("expected pill for overdue repo")?;
     assert_eq!(overdue_pill.urgency, AuditUrgency::Overdue);
@@ -316,10 +300,13 @@ fn audit_pill_projection_and_prompt_builder_match_contract()
     assert_eq!(overdue_pill.label, "Audit 4d");
     assert_eq!(overdue_pill.last_audit_date.as_deref(), Some("2026-04-06"));
     assert!(overdue_pill.tooltip.contains("4d"));
-    assert!(overdue_pill.tooltip.contains("improve-codebase-architecture"));
+    assert!(
+        overdue_pill
+            .tooltip
+            .contains("improve-codebase-architecture")
+    );
 
-    let subagent_prompt =
-        build_daily_audit_nudge_prompt("acme/widget", "ponytail-audit", Some(4));
+    let subagent_prompt = build_daily_audit_nudge_prompt("acme/widget", "ponytail-audit", Some(4));
     assert!(subagent_prompt.contains("acme/widget"));
     assert!(subagent_prompt.contains("RULE-021"));
     assert!(subagent_prompt.contains("ponytail-audit"));
@@ -419,11 +406,9 @@ fn remote_daily_audit_script_and_parser_validate_slugs_and_sections()
         None
     );
 
-    let script = build_remote_daily_audit_script(&[
-        "acme-widget".to_string(),
-        "widget".to_string(),
-    ])
-    .ok_or("expected valid remote audit script")?;
+    let script =
+        build_remote_daily_audit_script(&["acme-widget".to_string(), "widget".to_string()])
+            .ok_or("expected valid remote audit script")?;
     assert!(script.contains("'acme-widget'"));
     assert!(script.contains("'widget'"));
     assert!(script.contains("===AUDIT_TODAY==="));

@@ -136,7 +136,9 @@ impl SpeakTabMode {
             "hidden" => Ok(Self::Hidden),
             _ => Err(CoreError::InvalidConfig {
                 key: "speak_tab_mode".to_string(),
-                message: format!("unknown speak_tab_mode `{raw}` (expected auto, always, or hidden)"),
+                message: format!(
+                    "unknown speak_tab_mode `{raw}` (expected auto, always, or hidden)"
+                ),
             }),
         }
     }
@@ -1963,9 +1965,9 @@ fn decode_speak_status(data: &JsonValue) -> Result<SpeakStatus, SpeakBridgeError
 
 /// Decodes a bounded list of `SpeakSnippet` entries from `{ "op": "list_snippets" }`.
 fn decode_speak_snippets(data: &JsonValue) -> Result<Vec<SpeakSnippet>, SpeakBridgeError> {
-    let obj = data.as_object().ok_or_else(|| {
-        SpeakBridgeError::Protocol("snippets data must be an object".to_string())
-    })?;
+    let obj = data
+        .as_object()
+        .ok_or_else(|| SpeakBridgeError::Protocol("snippets data must be an object".to_string()))?;
     let raw_items = obj
         .get("snippets")
         .and_then(JsonValue::as_array)

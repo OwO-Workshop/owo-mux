@@ -1,8 +1,8 @@
 use gpui::{Context, FontWeight, MouseButton, Window, div, prelude::*, px, rgb, rgba};
 use owo_mux_core::{
-    DEFAULT_TERMINAL_FONT_FAMILY, DebugBenchmarkMetric, DebugHudSnapshot,
-    FRAME_TIME_GOOD_MAX_MS, FRAME_TIME_GRAPH_CEILING_MS, FRAME_TIME_WARN_MAX_MS, FrameTimeTier,
-    ThemeColors, format_bytes, frame_time_tier,
+    DEFAULT_TERMINAL_FONT_FAMILY, DebugBenchmarkMetric, DebugHudSnapshot, FRAME_TIME_GOOD_MAX_MS,
+    FRAME_TIME_GRAPH_CEILING_MS, FRAME_TIME_WARN_MAX_MS, FrameTimeTier, ThemeColors, format_bytes,
+    frame_time_tier,
 };
 
 use crate::cockpit_shell::CockpitShell;
@@ -83,11 +83,16 @@ pub(crate) fn format_debug_hud_host_metrics_line(snapshot: &DebugHudSnapshot) ->
     }
     if let (Some(used), Some(total)) = (snapshot.host_ram_used_bytes, snapshot.host_ram_total_bytes)
     {
-        parts.push(format!("RAM {}/{}", format_bytes(used), format_bytes(total)));
+        parts.push(format!(
+            "RAM {}/{}",
+            format_bytes(used),
+            format_bytes(total)
+        ));
     }
-    if let (Some(used), Some(total)) =
-        (snapshot.host_disk_used_bytes, snapshot.host_disk_total_bytes)
-    {
+    if let (Some(used), Some(total)) = (
+        snapshot.host_disk_used_bytes,
+        snapshot.host_disk_total_bytes,
+    ) {
         parts.push(format!(
             "Disk {}/{}",
             format_bytes(used),
@@ -192,7 +197,8 @@ pub(crate) fn render_debug_hud_left_overlay(
         snapshot.last_vt_parse_us
     );
 
-    let session_title = compact_hud_label(&snapshot.active_session_title, DEBUG_HUD_MAX_TITLE_CHARS);
+    let session_title =
+        compact_hud_label(&snapshot.active_session_title, DEBUG_HUD_MAX_TITLE_CHARS);
     let session_line = match snapshot.remote_latency_ms {
         Some(rtt_ms) => format!(
             "Session: {session_title} · Host: {} · RTT: {rtt_ms}ms",
@@ -205,7 +211,10 @@ pub(crate) fn render_debug_hud_left_overlay(
     };
 
     let ambient_desc = if snapshot.ambient_hz > 0 {
-        format!("{} ({}Hz)", snapshot.ambient_preset_label, snapshot.ambient_hz)
+        format!(
+            "{} ({}Hz)",
+            snapshot.ambient_preset_label, snapshot.ambient_hz
+        )
     } else {
         "Off (0Hz)".to_string()
     };
@@ -463,10 +472,7 @@ pub(crate) fn render_debug_hud_right_overlay(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
                         .whitespace_nowrap()
-                        .child(format!(
-                            "Frame Graph ({}f)",
-                            snapshot.recent_bars.len()
-                        )),
+                        .child(format!("Frame Graph ({}f)", snapshot.recent_bars.len())),
                 )
                 .child(
                     div()
@@ -475,17 +481,9 @@ pub(crate) fn render_debug_hud_right_overlay(
                         .items_center()
                         .gap_1p5()
                         .whitespace_nowrap()
-                        .child(
-                            div()
-                                .text_color(rgb(colors.status_running))
-                                .child("8.3ms"),
-                        )
+                        .child(div().text_color(rgb(colors.status_running)).child("8.3ms"))
                         .child(div().text_color(rgb(colors.text_muted)).child("/"))
-                        .child(
-                            div()
-                                .text_color(rgb(colors.context_warn))
-                                .child("16.6ms"),
-                        ),
+                        .child(div().text_color(rgb(colors.context_warn)).child("16.6ms")),
                 ),
         )
         .child(graph_well)
@@ -520,11 +518,7 @@ pub(crate) fn render_debug_hud_right_overlay(
                                         .child("Benchmarks"),
                                 )
                                 .when_some(bench_summary_label, |el, label| {
-                                    el.child(
-                                        div()
-                                            .text_color(rgb(colors.text_muted))
-                                            .child(label),
-                                    )
+                                    el.child(div().text_color(rgb(colors.text_muted)).child(label))
                                 }),
                         )
                         .child(
@@ -626,8 +620,9 @@ mod tests {
             latest_benchmark: None,
         };
         let line = format_debug_hud_host_metrics_line(&snapshot);
-        assert!(line.as_deref().is_some_and(|text| {
-            text.contains("CPU 24.5%") && text.contains("RAM")
-        }));
+        assert!(
+            line.as_deref()
+                .is_some_and(|text| { text.contains("CPU 24.5%") && text.contains("RAM") })
+        );
     }
 }

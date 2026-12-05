@@ -10,15 +10,15 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-#[cfg(any(test, feature = "sim-harness"))]
-use owo_mux_core::{SimBellPlayer, SimPowerAssertion, SimSessionBackend, SimTerminalBackend};
 use owo_mux_core::{
     BellPlayer, CoreError, HostId, PowerAssertion, PowerAssertionHandle, PowerEnvironment,
-    SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent,
-    SessionProcessLiveness, SessionSpawnConfig, TerminalBackend, TerminalEvent, TerminalMouseEvent,
-    TerminalMouseSurface, TerminalScroll, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot,
-    TerminalVtConfig, ToastKind,
+    SessionBackend, SessionId, SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness,
+    SessionSpawnConfig, TerminalBackend, TerminalEvent, TerminalMouseEvent, TerminalMouseSurface,
+    TerminalScroll, TerminalScrollbackPoint, TerminalSize, TerminalSnapshot, TerminalVtConfig,
+    ToastKind,
 };
+#[cfg(any(test, feature = "sim-harness"))]
+use owo_mux_core::{SimBellPlayer, SimPowerAssertion, SimSessionBackend, SimTerminalBackend};
 
 use crate::control_socket::PtySessionPidProvider;
 use crate::ghostty_backend::GhosttyTerminalBackend;

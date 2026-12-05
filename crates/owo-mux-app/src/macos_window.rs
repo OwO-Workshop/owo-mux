@@ -119,8 +119,8 @@ pub fn cocoa_window_and_stage_to_top_left_screen_rect(
     primary_screen_height: f64,
     stage_local: StageLocalBounds,
 ) -> TopLeftScreenRect {
-    let content_top = primary_screen_height
-        - (window_content_cocoa_frame.y + window_content_cocoa_frame.height);
+    let content_top =
+        primary_screen_height - (window_content_cocoa_frame.y + window_content_cocoa_frame.height);
     let global_x = window_content_cocoa_frame.x + f64::from(stage_local.x);
     let global_y = content_top + f64::from(stage_local.y);
     TopLeftScreenRect {
@@ -250,10 +250,7 @@ impl StageRectHubState {
         while idx < self.subscribers.len() {
             let session_id = self.subscribers[idx].session_id;
             let released_external_app = self.subscribers[idx].watched_external_app
-                && self
-                    .sessions
-                    .get(&session_id)
-                    .is_some_and(Option::is_none);
+                && self.sessions.get(&session_id).is_some_and(Option::is_none);
             if released_external_app {
                 if let Some(mut next_snapshot) = self.compute_snapshot(session_id) {
                     next_snapshot.selected = false;
@@ -375,11 +372,7 @@ impl StageRectHub {
         let Some(wakeup) = &self.lifecycle_wakeup else {
             return;
         };
-        let has_external = self
-            .lock_state()
-            .sessions
-            .values()
-            .any(Option::is_some);
+        let has_external = self.lock_state().sessions.values().any(Option::is_some);
         if has_external {
             wakeup.signal();
         }
@@ -411,10 +404,7 @@ impl StageRectHub {
         if state.closed {
             return None;
         }
-        let watched_external_app = state
-            .sessions
-            .get(&session_id)
-            .is_some_and(Option::is_some);
+        let watched_external_app = state.sessions.get(&session_id).is_some_and(Option::is_some);
         let initial = state.compute_snapshot(session_id)?;
         let id = state.next_sub_id;
         state.next_sub_id = state.next_sub_id.saturating_add(1);
@@ -443,8 +433,7 @@ impl StageRectHub {
             let mut state = self.lock_state();
             if let Some(pos) = state.subscribers.iter().position(|sub| sub.id == id) {
                 let removed = state.subscribers.swap_remove(pos);
-                removed.watched_external_app
-                    && state.sessions.values().any(Option::is_some)
+                removed.watched_external_app && state.sessions.values().any(Option::is_some)
             } else {
                 false
             }
@@ -753,12 +742,13 @@ mod macos_ffi {
     use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationOptions, NSApplicationPresentationOptions,
-        NSRunningApplication, NSScreen, NSView, NSWindow, NSWindowButton, NSWindowDidChangeScreenNotification,
-        NSWindowDidDeminiaturizeNotification, NSWindowDidEnterFullScreenNotification,
-        NSWindowDidExitFullScreenNotification, NSWindowDidMiniaturizeNotification,
-        NSWindowDidMoveNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
-        NSWindowTitleVisibility, NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
-        NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
+        NSRunningApplication, NSScreen, NSView, NSWindow, NSWindowButton,
+        NSWindowDidChangeScreenNotification, NSWindowDidDeminiaturizeNotification,
+        NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
+        NSWindowDidMiniaturizeNotification, NSWindowDidMoveNotification,
+        NSWindowDidResizeNotification, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+        NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
+        NSWorkspaceDidTerminateApplicationNotification,
         NSWorkspaceDidUnhideApplicationNotification,
     };
     use objc2_foundation::{
@@ -899,8 +889,9 @@ mod macos_ffi {
     pub(super) fn enter_borderless_full_screen_from_ns_view(
         ns_view_ptr: *mut c_void,
     ) -> Result<Option<BorderlessFullScreenState>, String> {
-        let mtm = MainThreadMarker::new()
-            .ok_or_else(|| "borderless full screen must run on the macOS main thread".to_string())?;
+        let mtm = MainThreadMarker::new().ok_or_else(|| {
+            "borderless full screen must run on the macOS main thread".to_string()
+        })?;
         let Some(ns_window) = ns_window_from_view_ptr(ns_view_ptr) else {
             return Ok(None);
         };
@@ -937,8 +928,9 @@ mod macos_ffi {
         ns_view_ptr: *mut c_void,
         saved: BorderlessFullScreenState,
     ) -> Result<(), String> {
-        let mtm = MainThreadMarker::new()
-            .ok_or_else(|| "borderless full screen must run on the macOS main thread".to_string())?;
+        let mtm = MainThreadMarker::new().ok_or_else(|| {
+            "borderless full screen must run on the macOS main thread".to_string()
+        })?;
         let app = NSApplication::sharedApplication(mtm);
         app.setPresentationOptions(NSApplicationPresentationOptions::Default);
         let Some(ns_window) = ns_window_from_view_ptr(ns_view_ptr) else {
@@ -970,7 +962,8 @@ mod macos_ffi {
         let activation_opts = NSApplicationActivationOptions::ActivateAllWindows;
         if let Some(pid) = target.pid
             && let Ok(pid_i32) = i32::try_from(pid)
-            && let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid_i32)
+            && let Some(app) =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(pid_i32)
             && !app.isTerminated()
             && app.activateWithOptions(activation_opts)
         {
@@ -979,7 +972,8 @@ mod macos_ffi {
 
         if let Some(bundle_id) = target.bundle_id.as_deref() {
             let ns_bundle_id = NSString::from_str(bundle_id);
-            let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&ns_bundle_id);
+            let running =
+                NSRunningApplication::runningApplicationsWithBundleIdentifier(&ns_bundle_id);
             for app in running.iter() {
                 if !app.isTerminated() && app.activateWithOptions(activation_opts) {
                     return Ok(());
@@ -1143,7 +1137,8 @@ mod tests {
     }
 
     #[test]
-    fn cocoa_window_and_stage_to_top_left_screen_rect_handles_primary_menubar_and_secondary_displays() {
+    fn cocoa_window_and_stage_to_top_left_screen_rect_handles_primary_menubar_and_secondary_displays()
+     {
         let primary_borderless = cocoa_window_and_stage_to_top_left_screen_rect(
             CocoaRect {
                 x: 0.0,
@@ -1364,12 +1359,7 @@ mod tests {
         let hub = Arc::new(StageRectHub::new(1000));
         let s1 = SessionId::new(1);
         let s2 = SessionId::new(2);
-        let ext = ExternalAppTarget::new(
-            Some("com.example.tool".into()),
-            None,
-            Some(4242),
-            None,
-        )?;
+        let ext = ExternalAppTarget::new(Some("com.example.tool".into()), None, Some(4242), None)?;
 
         hub.update_window_metrics(WindowStageMetrics {
             content_cocoa_frame: CocoaRect {
@@ -1403,7 +1393,10 @@ mod tests {
         assert!(initial.mux_visible);
         assert!(initial.mux_frontmost);
         assert!(!initial.native_fullscreen);
-        assert_eq!((initial.x, initial.y, initial.width, initial.height), (240, 28, 1200, 848));
+        assert_eq!(
+            (initial.x, initial.y, initial.width, initial.height),
+            (240, 28, 1200, 848)
+        );
 
         hub.update_frontmost(FrontmostAppInfo {
             pid: Some(4242),
@@ -1463,9 +1456,9 @@ mod tests {
         assert_eq!(hub.subscriber_count(), 1);
 
         hub.update_sessions(Some(s1), [(s1, None)]);
-        let release_frame = sub
-            .recv()
-            .ok_or_else(|| CoreError::backend("test", "expected selected=false snapshot on release"))?;
+        let release_frame = sub.recv().ok_or_else(|| {
+            CoreError::backend("test", "expected selected=false snapshot on release")
+        })?;
         assert!(!release_frame.selected);
         assert_eq!(sub.recv(), None);
         assert_eq!(hub.subscriber_count(), 0);

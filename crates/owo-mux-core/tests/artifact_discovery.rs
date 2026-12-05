@@ -1279,11 +1279,15 @@ fn remove_prune_restore_re_emit_and_missing_archive_bounds_and_cleanup() -> Resu
     assert_eq!(pruned.dedup_key, second_key);
     assert_eq!(runtime.session_artifacts(s1).len(), 2);
     assert_eq!(runtime.missing_session_artifacts(s1).len(), 1);
-    assert_eq!(runtime.missing_session_artifacts(s1)[0].dedup_key, second_key);
+    assert_eq!(
+        runtime.missing_session_artifacts(s1)[0].dedup_key,
+        second_key
+    );
 
-    runtime
-        .session_backend_mut()
-        .push_output(s1, b"plain log line while second.html stays on screen\n".to_vec())?;
+    runtime.session_backend_mut().push_output(
+        s1,
+        b"plain log line while second.html stays on screen\n".to_vec(),
+    )?;
     runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
     assert_eq!(
         runtime.session_artifacts(s1).len(),
@@ -1303,7 +1307,11 @@ fn remove_prune_restore_re_emit_and_missing_archive_bounds_and_cleanup() -> Resu
     );
 
     let third_key = runtime.session_artifacts(s1)[1].dedup_key.clone();
-    assert!(runtime.prune_missing_session_artifact(s1, &third_key).is_some());
+    assert!(
+        runtime
+            .prune_missing_session_artifact(s1, &third_key)
+            .is_some()
+    );
     assert_eq!(runtime.missing_session_artifacts(s1).len(), 1);
     assert!(runtime.clear_session_artifacts(s1));
     assert!(runtime.session_artifacts(s1).is_empty());
@@ -1342,8 +1350,7 @@ fn remove_prune_restore_re_emit_and_missing_archive_bounds_and_cleanup() -> Resu
 /// Scrubbed `mcp__claude-artifacts__publish_version` tool result as Claude Code renders it (`#372`).
 const CLAUDE_PUBLISH_RESULT_LINE: &str = "  \u{23BF}  {\"contract\":\"0.0.0\",\"favicon\":\"\",\"folder_audience\":\"owner\",\"history\":[\"0000000000-0000\"],\"icon\":\"Chart\",\"read\":\"owner\",\"seq\":1,\"slug\":\"00000000-0000-4000-8000-000000000001\",\"title\":\"Status Page\",\"url\":\"https://claude.ai/artifact/AaaaBbbbCccc1111Dddd22\",\"version\":\"0000000000-0000\"}\n";
 /// Scrubbed agent reply echoing the published claude.ai artifact URL (`#372`).
-const CLAUDE_REPLY_LINE: &str =
-    "\u{23FA} I made a status page, private to you: https://claude.ai/artifact/DdddEeeeFfff2222Gggg33\n";
+const CLAUDE_REPLY_LINE: &str = "\u{23FA} I made a status page, private to you: https://claude.ai/artifact/DdddEeeeFfff2222Gggg33\n";
 /// Scrubbed harness `artifact.sh open "<title>" <url>` output for a claude.ai artifact (`#372`).
 const ARTIFACT_SH_URL_BLOCK: &str =
     "\u{1F4C4} Artifact - Parked Items\n   https://claude.ai/artifact/DdddEeeeFfff2222Gggg33\n";
@@ -1384,25 +1391,33 @@ fn stream_scanner_discovers_claude_ai_artifact_urls_from_publish_result_reply_an
                 DiscoveredArtifactKind::Url,
                 DiscoveredArtifactSource::Text,
                 None,
-                DiscoveredArtifactTarget::Url("https://claude.ai/artifact/AaaaBbbbCccc1111Dddd22".into())
+                DiscoveredArtifactTarget::Url(
+                    "https://claude.ai/artifact/AaaaBbbbCccc1111Dddd22".into()
+                )
             ),
             (
                 DiscoveredArtifactKind::Url,
                 DiscoveredArtifactSource::Text,
                 None,
-                DiscoveredArtifactTarget::Url("https://claude.ai/artifact/DdddEeeeFfff2222Gggg33".into())
+                DiscoveredArtifactTarget::Url(
+                    "https://claude.ai/artifact/DdddEeeeFfff2222Gggg33".into()
+                )
             ),
             (
                 DiscoveredArtifactKind::Url,
                 DiscoveredArtifactSource::ArtifactBlock,
                 Some("Parked Items"),
-                DiscoveredArtifactTarget::Url("https://claude.ai/artifact/DdddEeeeFfff2222Gggg33".into())
+                DiscoveredArtifactTarget::Url(
+                    "https://claude.ai/artifact/DdddEeeeFfff2222Gggg33".into()
+                )
             ),
             (
                 DiscoveredArtifactKind::Url,
                 DiscoveredArtifactSource::Text,
                 None,
-                DiscoveredArtifactTarget::Url("https://claude.ai/artifact/GgggHhhh3333JjjjKkkk44".into())
+                DiscoveredArtifactTarget::Url(
+                    "https://claude.ai/artifact/GgggHhhh3333JjjjKkkk44".into()
+                )
             ),
         ]
     );

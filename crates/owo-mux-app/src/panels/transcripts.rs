@@ -29,12 +29,7 @@ pub(crate) enum SpeakFilterTab {
 
 impl SpeakFilterTab {
     /// Canonical ordered list of segmented filter tabs inside the `Dictation` drawer.
-    pub(crate) const ALL: [Self; 4] = [
-        Self::All,
-        Self::Dictations,
-        Self::Meetings,
-        Self::Snippets,
-    ];
+    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Dictations, Self::Meetings, Self::Snippets];
 
     /// Short segmented button label rendered in the filter bar.
     pub(crate) const fn label(self) -> &'static str {

@@ -1634,15 +1634,19 @@ impl TerminalBackend for GhosttyTerminalBackend {
         if let Err(err) = self.terminal.set_default_color_palette(Some(palette)) {
             eprintln!("owo-mux failed to set ghostty default color palette: {err}");
         }
-        if let Err(err) = self
-            .terminal
-            .set_default_fg_color(Some(to_ghostty_rgb(TerminalRgb::from_u32(config.default_fg))))
+        if let Err(err) =
+            self.terminal
+                .set_default_fg_color(Some(to_ghostty_rgb(TerminalRgb::from_u32(
+                    config.default_fg,
+                ))))
         {
             eprintln!("owo-mux failed to set ghostty default fg color: {err}");
         }
-        if let Err(err) = self
-            .terminal
-            .set_default_bg_color(Some(to_ghostty_rgb(TerminalRgb::from_u32(config.default_bg))))
+        if let Err(err) =
+            self.terminal
+                .set_default_bg_color(Some(to_ghostty_rgb(TerminalRgb::from_u32(
+                    config.default_bg,
+                ))))
         {
             eprintln!("owo-mux failed to set ghostty default bg color: {err}");
         }
@@ -3361,9 +3365,7 @@ mod tests {
         let size = TerminalSize::new(32, 6, 8, 16)?;
         let mut backend = GhosttyTerminalBackend::new(size)?;
 
-        backend.feed_bytes(
-            b"\x1b[1;31mB\x1b[0m\x1b[31mN\x1b[0m\x1b[1;38;2;12;34;56mR\x1b[0m",
-        )?;
+        backend.feed_bytes(b"\x1b[1;31mB\x1b[0m\x1b[31mN\x1b[0m\x1b[1;38;2;12;34;56mR\x1b[0m")?;
         let before = backend.snapshot_shared()?;
         let default_bold_fg = before.cell(0, 0).and_then(|cell| cell.style.fg);
         let default_normal_fg = before.cell(0, 1).and_then(|cell| cell.style.fg);
@@ -3394,8 +3396,14 @@ mod tests {
         backend.apply_terminal_config(&mocha_vt);
 
         let after = backend.snapshot_shared()?;
-        assert_eq!(after.palette.default_bg, TerminalRgb::from_u32(mocha_vt.default_bg));
-        assert_eq!(after.palette.default_fg, TerminalRgb::from_u32(mocha_vt.default_fg));
+        assert_eq!(
+            after.palette.default_bg,
+            TerminalRgb::from_u32(mocha_vt.default_bg)
+        );
+        assert_eq!(
+            after.palette.default_fg,
+            TerminalRgb::from_u32(mocha_vt.default_fg)
+        );
         assert_eq!(
             after.palette.cursor,
             mocha_vt.cursor_color.map(TerminalRgb::from_u32)
@@ -3485,15 +3493,15 @@ mod tests {
         backend.feed_bytes(b"\x1b[?996n\x1b]52;c;aGVsbG8=\x07")?;
         let light_events = backend.drain_events();
         assert!(
-            light_events
-                .iter()
-                .any(|event| matches!(event, TerminalEvent::PtyWrite(bytes) if bytes == b"\x1b[?997;2n")),
+            light_events.iter().any(
+                |event| matches!(event, TerminalEvent::PtyWrite(bytes) if bytes == b"\x1b[?997;2n")
+            ),
             "light color scheme must answer CSI ? 996 n with light report: {light_events:?}"
         );
         assert!(
-            light_events
-                .iter()
-                .any(|event| matches!(event, TerminalEvent::ClipboardWrite(text) if text == "hello")),
+            light_events.iter().any(
+                |event| matches!(event, TerminalEvent::ClipboardWrite(text) if text == "hello")
+            ),
             "ClipboardWritePolicy::Allow must emit OSC 52 clipboard text: {light_events:?}"
         );
 
@@ -3508,9 +3516,9 @@ mod tests {
         backend.feed_bytes(b"\x1b[?996n")?;
         let dark_events = backend.drain_events();
         assert!(
-            dark_events
-                .iter()
-                .any(|event| matches!(event, TerminalEvent::PtyWrite(bytes) if bytes == b"\x1b[?997;1n")),
+            dark_events.iter().any(
+                |event| matches!(event, TerminalEvent::PtyWrite(bytes) if bytes == b"\x1b[?997;1n")
+            ),
             "dark color scheme must answer CSI ? 996 n with dark report: {dark_events:?}"
         );
 

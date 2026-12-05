@@ -10,11 +10,10 @@ use owo_mux_core::{
     MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX, SETTINGS_SCHEMA_VERSION,
     SettingsPersistenceError, TERMINAL_FONT_SIZE_STEP_PX, ThemeColors, ThemePreset,
     clamp_terminal_font_size_px, debug_overlay_next_deadline_ms, default_config_path,
-    default_settings_path, load_app_settings,
-    load_app_settings_or_default, load_app_settings_or_default_with_config_dir,
-    load_embedded_shared_themes, parse_app_settings, parse_shared_themes_json,
-    save_app_settings_atomic, serialize_app_settings, step_terminal_font_size_px,
-    terminal_line_height_for_font_size,
+    default_settings_path, load_app_settings, load_app_settings_or_default,
+    load_app_settings_or_default_with_config_dir, load_embedded_shared_themes, parse_app_settings,
+    parse_shared_themes_json, save_app_settings_atomic, serialize_app_settings,
+    step_terminal_font_size_px, terminal_line_height_for_font_size,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

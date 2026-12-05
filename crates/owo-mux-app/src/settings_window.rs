@@ -2681,11 +2681,7 @@ impl SettingsWindow {
                 OwOAddonId::Hardware | OwOAddonId::Harness => None,
             };
 
-            let mut controls = div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap_1p5();
+            let mut controls = div().flex_shrink_0().flex().items_center().gap_1p5();
 
             if let Some(action) = busy {
                 controls = controls.child(
@@ -2726,7 +2722,10 @@ impl SettingsWindow {
                                 .border_color(rgb(colors.accent_primary_hover))
                         })
                         .tooltip(simple_tooltip_builder(
-                            format!("Install {} automatically in the background", addon.display_name()),
+                            format!(
+                                "Install {} automatically in the background",
+                                addon.display_name()
+                            ),
                             colors,
                         ))
                         .on_mouse_down(
@@ -2779,7 +2778,10 @@ impl SettingsWindow {
                         })
                         .tooltip(simple_tooltip_builder(
                             if currently_visible {
-                                format!("Hide {} tile from the Context Drawer", addon.display_name())
+                                format!(
+                                    "Hide {} tile from the Context Drawer",
+                                    addon.display_name()
+                                )
                             } else {
                                 format!("Show {} tile in the Context Drawer", addon.display_name())
                             },
@@ -2824,7 +2826,10 @@ impl SettingsWindow {
                         .text_color(rgb(colors.status_error))
                         .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
                         .tooltip(simple_tooltip_builder(
-                            format!("Uninstall {} automatically in the background", addon.display_name()),
+                            format!(
+                                "Uninstall {} automatically in the background",
+                                addon.display_name()
+                            ),
                             colors,
                         ))
                         .on_mouse_down(

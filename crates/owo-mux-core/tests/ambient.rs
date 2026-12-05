@@ -775,14 +775,8 @@ fn torchlit_dungeon_renders_deterministic_firelight_archway_and_flickering_torch
                 render_ambient_frame(AmbientPreset::TorchlitDungeon, w, h, phase_ms, &mut buf),
                 Some(bytes)
             );
-            let center_px = render_ambient_pixel(
-                AmbientPreset::TorchlitDungeon,
-                w / 2,
-                h / 2,
-                w,
-                h,
-                phase_ms,
-            );
+            let center_px =
+                render_ambient_pixel(AmbientPreset::TorchlitDungeon, w / 2, h / 2, w, h, phase_ms);
             let off = ((h / 2) * w + (w / 2)) * 4;
             assert_eq!(&buf[off..off + 4], &center_px);
             assert_eq!(center_px[3], 255);

@@ -1716,10 +1716,14 @@ impl TerminalSelectionState {
             height_px: clamp_surface_pixel_u32(height_f32),
             cell_width_px: clamp_surface_pixel_u32(self.cell_width_px),
             cell_height_px: clamp_surface_pixel_u32(self.line_height_px),
-            padding_x_px: self.padding_x_px.round().clamp(0.0, f32::from(MAX_TERMINAL_PADDING_PX))
-                as u32,
-            padding_y_px: self.padding_y_px.round().clamp(0.0, f32::from(MAX_TERMINAL_PADDING_PX))
-                as u32,
+            padding_x_px: self
+                .padding_x_px
+                .round()
+                .clamp(0.0, f32::from(MAX_TERMINAL_PADDING_PX)) as u32,
+            padding_y_px: self
+                .padding_y_px
+                .round()
+                .clamp(0.0, f32::from(MAX_TERMINAL_PADDING_PX)) as u32,
         };
         Some((surface, surface_x_px, surface_y_px, cell))
     }
@@ -2354,7 +2358,11 @@ fn paint_hovered_link_underlines<S: TerminalPaintSurface>(
             frame.metrics.origin_x + frame.metrics.cell_width * f32::from(segment.start_col),
             underline_y,
         );
-        surface.paint_underline(origin, frame.metrics.cell_width * (span_cols as f32), &style);
+        surface.paint_underline(
+            origin,
+            frame.metrics.cell_width * (span_cols as f32),
+            &style,
+        );
     }
 }
 
@@ -2378,27 +2386,25 @@ fn paint_terminal_cursor<S: TerminalPaintSurface>(
         return;
     }
 
-    let (cursor_col, cursor_span_cols) =
-        if snapshot.cursor.at_wide_tail && snapshot.cursor.col > 0 {
-            let lead_col = snapshot.cursor.col - 1;
-            let span = 2u16
-                .min(snapshot.cols.saturating_sub(lead_col))
-                .max(1);
-            (lead_col, span)
-        } else if snapshot
-            .cell(
-                usize::from(snapshot.cursor.row),
-                usize::from(snapshot.cursor.col),
-            )
-            .is_some_and(|cell| cell.display_width == 2)
-        {
-            let span = 2u16
-                .min(snapshot.cols.saturating_sub(snapshot.cursor.col))
-                .max(1);
-            (snapshot.cursor.col, span)
-        } else {
-            (snapshot.cursor.col, 1)
-        };
+    let (cursor_col, cursor_span_cols) = if snapshot.cursor.at_wide_tail && snapshot.cursor.col > 0
+    {
+        let lead_col = snapshot.cursor.col - 1;
+        let span = 2u16.min(snapshot.cols.saturating_sub(lead_col)).max(1);
+        (lead_col, span)
+    } else if snapshot
+        .cell(
+            usize::from(snapshot.cursor.row),
+            usize::from(snapshot.cursor.col),
+        )
+        .is_some_and(|cell| cell.display_width == 2)
+    {
+        let span = 2u16
+            .min(snapshot.cols.saturating_sub(snapshot.cursor.col))
+            .max(1);
+        (snapshot.cursor.col, span)
+    } else {
+        (snapshot.cursor.col, 1)
+    };
 
     let row_y = origin_y + frame.metrics.line_height * f32::from(snapshot.cursor.row);
     let cursor_origin = Point::new(
@@ -2411,11 +2417,7 @@ fn paint_terminal_cursor<S: TerminalPaintSurface>(
     let cursor_hsla = to_hsla(cursor_rgb);
 
     if !is_focused {
-        surface.paint_quad(outline(
-            full_bounds,
-            cursor_hsla,
-            gpui::BorderStyle::Solid,
-        ));
+        surface.paint_quad(outline(full_bounds, cursor_hsla, gpui::BorderStyle::Solid));
         return;
     }
 
@@ -2430,10 +2432,9 @@ fn paint_terminal_cursor<S: TerminalPaintSurface>(
             if frame.config.cursor_text_color.is_some()
                 || opacity >= OPAQUE_CURSOR_OPACITY_THRESHOLD
             {
-                let text_rgb = frame
-                    .config
-                    .cursor_text_color
-                    .unwrap_or_else(|| rgb_from_u32(contrasting_foreground_for_bg(cursor_rgb.to_u32())));
+                let text_rgb = frame.config.cursor_text_color.unwrap_or_else(|| {
+                    rgb_from_u32(contrasting_foreground_for_bg(cursor_rgb.to_u32()))
+                });
                 repaint_cursor_covered_cell(
                     frame,
                     snapshot,
@@ -2462,7 +2463,10 @@ fn paint_terminal_cursor<S: TerminalPaintSurface>(
             fill_color.a = opacity;
             surface.paint_quad(fill(
                 Bounds::new(
-                    Point::new(cursor_origin.x, cursor_origin.y + cursor_height - bar_height),
+                    Point::new(
+                        cursor_origin.x,
+                        cursor_origin.y + cursor_height - bar_height,
+                    ),
                     Size::new(cursor_width, bar_height),
                 ),
                 fill_color,
@@ -2471,11 +2475,7 @@ fn paint_terminal_cursor<S: TerminalPaintSurface>(
         TerminalCursorStyle::BlockHollow => {
             let mut stroke_color = cursor_hsla;
             stroke_color.a = opacity;
-            surface.paint_quad(outline(
-                full_bounds,
-                stroke_color,
-                gpui::BorderStyle::Solid,
-            ));
+            surface.paint_quad(outline(full_bounds, stroke_color, gpui::BorderStyle::Solid));
         }
     }
 }
@@ -2533,9 +2533,10 @@ fn repaint_cursor_covered_cell<S: TerminalPaintSurface>(
         underline: None,
         strikethrough: None,
     };
-    let force_width =
-        (cell.display_width == 1 && !cell.glyph.is_grapheme_cluster() && !frame.uses_custom_shaping)
-            .then_some(frame.metrics.cell_width);
+    let force_width = (cell.display_width == 1
+        && !cell.glyph.is_grapheme_cluster()
+        && !frame.uses_custom_shaping)
+        .then_some(frame.metrics.cell_width);
     let shaped = surface.shape_line(
         SharedString::new(text),
         frame.metrics.font_size,
@@ -4790,7 +4791,13 @@ mod tests {
         );
 
         let mut bg_spans = Vec::new();
-        collect_row_bg_spans(&cells, palette, 1.0, Some(((3, 5), sel_colors)), &mut bg_spans);
+        collect_row_bg_spans(
+            &cells,
+            palette,
+            1.0,
+            Some(((3, 5), sel_colors)),
+            &mut bg_spans,
+        );
         assert_eq!(
             bg_spans,
             vec![
@@ -5918,9 +5925,8 @@ mod tests {
 
     #[test]
     fn independent_xy_padding_drives_layout_hit_testing_and_mouse_surface() {
-        let size = compute_terminal_size_from_pixels_with_padding(
-            848.0, 512.0, 8.0, 16.0, 24.0, 16.0,
-        );
+        let size =
+            compute_terminal_size_from_pixels_with_padding(848.0, 512.0, 8.0, 16.0, 24.0, 16.0);
         assert_eq!(size.cols(), 100);
         assert_eq!(size.rows(), 30);
 
@@ -6080,10 +6086,7 @@ mod tests {
             palette: TerminalPalette::default(),
             scrollback: Default::default(),
         };
-        let bounds = Bounds::new(
-            Point::new(px(0.0), px(0.0)),
-            Size::new(px(200.0), px(80.0)),
-        );
+        let bounds = Bounds::new(Point::new(px(0.0), px(0.0)), Size::new(px(200.0), px(80.0)));
         let theme = ThemeColors::from_preset(ThemePreset::MonochromeDark);
         let cfg = TerminalRenderConfig {
             font_family: SharedString::from("JetBrains Mono"),
@@ -6180,7 +6183,11 @@ mod tests {
                 }
             }
 
-            fn paint_layer<R>(&mut self, _bounds: Bounds<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R {
+            fn paint_layer<R>(
+                &mut self,
+                _bounds: Bounds<Pixels>,
+                f: impl FnOnce(&mut Self) -> R,
+            ) -> R {
                 self.layer_count += 1;
                 f(self)
             }
@@ -6219,10 +6226,7 @@ mod tests {
         }
 
         let snapshot = TerminalSnapshot::blank(20, 2);
-        let bounds = Bounds::new(
-            Point::new(px(0.0), px(0.0)),
-            Size::new(px(240.0), px(80.0)),
-        );
+        let bounds = Bounds::new(Point::new(px(0.0), px(0.0)), Size::new(px(240.0), px(80.0)));
         let theme = ThemeColors::from_preset(ThemePreset::MonochromeDark);
         let render_config = TerminalRenderConfig::default();
         let cell_width = px(8.0);

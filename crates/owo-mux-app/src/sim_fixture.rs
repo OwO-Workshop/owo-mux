@@ -235,7 +235,10 @@ impl SimTempArtifactDir {
         fs::create_dir_all(&root).map_err(|err| {
             CoreError::backend(
                 "sim fixture",
-                format!("failed to create temp artifact dir {}: {err}", root.display()),
+                format!(
+                    "failed to create temp artifact dir {}: {err}",
+                    root.display()
+                ),
             )
         })?;
 
@@ -396,9 +399,8 @@ impl SimFixture {
 
         let local_id = HostId::new(DEFAULT_LOCAL_HOST_ID);
         let remote_id = HostId::new("devbox");
-        let tickets_repo = RepoSlug::parse(&format!(
-            "{SIM_TICKET_REPO_OWNER}/{SIM_TICKET_REPO_NAME}"
-        ))?;
+        let tickets_repo =
+            RepoSlug::parse(&format!("{SIM_TICKET_REPO_OWNER}/{SIM_TICKET_REPO_NAME}"))?;
         let ticket_101_id = TicketId::new(format!("{tickets_repo}#101"));
         let ticket_102_id = TicketId::new(format!("{tickets_repo}#102"));
 
@@ -1101,7 +1103,9 @@ mod tests {
             let runbook_ticket = fixture
                 .tickets
                 .iter()
-                .find(|ticket| ticket.has_label("runbook:08-sign-off") && ticket.has_label("deploy"))
+                .find(|ticket| {
+                    ticket.has_label("runbook:08-sign-off") && ticket.has_label("deploy")
+                })
                 .ok_or_else(|| {
                     CoreError::backend(
                         "test",
@@ -1243,7 +1247,8 @@ mod tests {
 
     #[test]
     fn ambient_sliver_fixed_phase_locks_deterministic_non_blank_frame() {
-        let mut host = AmbientSliverHost::new(AmbientSliverState::new(true, Default::default()), true);
+        let mut host =
+            AmbientSliverHost::new(AmbientSliverState::new(true, Default::default()), true);
         host.set_fixed_phase_ms(DEFAULT_SIM_AMBIENT_PHASE_MS);
         assert_eq!(host.phase_ms(), DEFAULT_SIM_AMBIENT_PHASE_MS);
         assert!(host.is_paused());
@@ -1255,7 +1260,8 @@ mod tests {
     }
 
     #[test]
-    fn showcase_fixture_uses_strictly_generic_paths_hosts_and_repo_slugs() -> Result<(), CoreError> {
+    fn showcase_fixture_uses_strictly_generic_paths_hosts_and_repo_slugs() -> Result<(), CoreError>
+    {
         let fixture = SimFixture::showcase()?;
         let allowed_hosts = ["local", "devbox"];
 

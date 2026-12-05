@@ -5,23 +5,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use owo_mux_core::{
-    ArtifactError, BuddySpecies, CapabilityTier, ControlCommand, ControlError, ControlPeerOrigin, ControlServer,
-    CoreError, CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
+    ArtifactError, BuddySpecies, CapabilityTier, ControlCommand, ControlError, ControlPeerOrigin,
+    ControlServer, CoreError, CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
     DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, FocusTarget, HealthReport, HealthStatus, Host,
     HostConnectionStatus, HostId, JSONRPC_CAPABILITY_DENIED, JSONRPC_INVALID_PARAMS,
-    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue, MAX_GHOSTTY_CONFIG_BYTES, MAX_PROCESS_ANCESTRY_DEPTH, MAX_SEND_KEYS_BYTES,
-    MAX_UNIX_SOCKET_PATH_BYTES, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy,
-    McpServer, NotificationSettingsUpdate, PanelSlot, PopoverAction, PowerEnvironment, PowerSource,
-    RepoSlug, SessionId, SessionStatus, SettingsTab, SimControlServer, StatusBarSettingsUpdate,
-    TerminalPalettePreset, ThemeColors, ThemeOverrides, ThemePreset,
-    TicketFilter, TicketId, TicketRecord, TicketState, TicketSyncPhase, UiHeartbeat,
-    UiNavigationTarget, classify_peer_origin,
-    classify_peer_origin_with_tty, decode_base64, decode_control_health_response,
-    decode_control_socket_response, default_app_control_socket_path, encode_control_ctl_request,
-    encode_control_health_request, encode_control_socket_request, encode_key_input,
-    evaluate_ui_heartbeat, handle_control_socket_line_with_health,
-    handle_control_socket_line_with_health_and_origin, parse_json, parse_mcp_config,
-    parse_terminal_key_name, tool_tier_by_name, validate_unix_socket_path,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue, MAX_GHOSTTY_CONFIG_BYTES,
+    MAX_PROCESS_ANCESTRY_DEPTH, MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES,
+    MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer,
+    NotificationSettingsUpdate, PanelSlot, PopoverAction, PowerEnvironment, PowerSource, RepoSlug,
+    SessionId, SessionStatus, SettingsTab, SimControlServer, StatusBarSettingsUpdate,
+    TerminalPalettePreset, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId,
+    TicketRecord, TicketState, TicketSyncPhase, UiHeartbeat, UiNavigationTarget,
+    classify_peer_origin, classify_peer_origin_with_tty, decode_base64,
+    decode_control_health_response, decode_control_socket_response,
+    default_app_control_socket_path, encode_control_ctl_request, encode_control_health_request,
+    encode_control_socket_request, encode_key_input, evaluate_ui_heartbeat,
+    handle_control_socket_line_with_health, handle_control_socket_line_with_health_and_origin,
+    parse_json, parse_mcp_config, parse_terminal_key_name, tool_tier_by_name,
+    validate_unix_socket_path,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -3184,7 +3185,9 @@ fn tier4_edge_cases_enforce_sidebar_popover_terminal_toggle_wasm_reload_closed_t
             target: "javascript:alert(1)".into(),
             title: None,
         }),
-        Err(ControlError::Artifact(ArtifactError::UnsupportedUrlScheme { .. }))
+        Err(ControlError::Artifact(
+            ArtifactError::UnsupportedUrlScheme { .. }
+        ))
     ));
 
     let reg = sim.execute(ControlCommand::RegisterWasmPanel {
@@ -5502,7 +5505,9 @@ fn mcp_terminal_settings_get_update_reset_and_mirroring() -> TestResult {
     )?;
     let initial = extract_tool_payload(&initial_resp)?;
     assert_eq!(
-        initial.get("terminal_font_size_px").and_then(JsonValue::as_i64),
+        initial
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_i64),
         Some(13)
     );
     let initial_term = initial
@@ -5543,7 +5548,10 @@ fn mcp_terminal_settings_get_update_reset_and_mirroring() -> TestResult {
         term.get("font_family").and_then(JsonValue::as_str),
         Some("JetBrains Mono")
     );
-    assert_eq!(term.get("font_size_px").and_then(JsonValue::as_i64), Some(16));
+    assert_eq!(
+        term.get("font_size_px").and_then(JsonValue::as_i64),
+        Some(16)
+    );
     assert_eq!(
         term.get("line_height_percent").and_then(JsonValue::as_i64),
         Some(160)
@@ -5614,8 +5622,14 @@ fn mcp_terminal_settings_get_update_reset_and_mirroring() -> TestResult {
         term.get("cursor_text_color").and_then(JsonValue::as_str),
         Some("#11121D")
     );
-    assert_eq!(term.get("padding_x_px").and_then(JsonValue::as_i64), Some(14));
-    assert_eq!(term.get("padding_y_px").and_then(JsonValue::as_i64), Some(12));
+    assert_eq!(
+        term.get("padding_x_px").and_then(JsonValue::as_i64),
+        Some(14)
+    );
+    assert_eq!(
+        term.get("padding_y_px").and_then(JsonValue::as_i64),
+        Some(12)
+    );
     assert_eq!(
         term.get("scrollback_limit_bytes")
             .and_then(JsonValue::as_i64),
@@ -5721,7 +5735,8 @@ fn mcp_terminal_settings_get_update_reset_and_mirroring() -> TestResult {
         r##"{"reset_terminal_defaults":true,"terminal":{"font_family":"Iosevka","ansi_palette_overrides":{"2":"#00FF00","3":null},"cursor_blink":null}}"##,
     )?;
     let parsed_cmd = ControlCommand::from_tool_call("update_settings", &wire_args)?;
-    let round_tripped = ControlCommand::from_tool_call("update_settings", &parsed_cmd.to_wire_params())?;
+    let round_tripped =
+        ControlCommand::from_tool_call("update_settings", &parsed_cmd.to_wire_params())?;
     assert_eq!(parsed_cmd, round_tripped);
 
     Ok(())
@@ -5790,7 +5805,9 @@ fn mcp_terminal_settings_fail_closed_validation_and_conflict_rejection() -> Test
         Some("Menlo")
     );
     assert_eq!(
-        after.get("terminal_font_size_px").and_then(JsonValue::as_i64),
+        after
+            .get("terminal_font_size_px")
+            .and_then(JsonValue::as_i64),
         Some(13)
     );
 
@@ -5834,7 +5851,10 @@ fn mcp_list_terminal_themes_returns_all_eleven_schemes_and_active_preset() -> Te
         first.get("label").and_then(JsonValue::as_str),
         Some("Theme Default")
     );
-    assert_eq!(first.get("is_light").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(
+        first.get("is_light").and_then(JsonValue::as_bool),
+        Some(false)
+    );
     for color_key in ["background", "foreground", "cursor", "selection_background"] {
         let hex = first
             .get(color_key)
@@ -5892,13 +5912,23 @@ fn mcp_import_ghostty_config_content_path_dry_run_and_symlink_rejection() -> Tes
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"import_ghostty_config","arguments":{"content":"font-family = JetBrains Mono\nfont-size = 16\ntheme = Tokyo Night\ncursor-style = bar\nunknown-ghostty-key = 42\n","dry_run":true}}}"#,
     )?;
     let dry_run = extract_tool_payload(&dry_run_resp)?;
-    assert_eq!(dry_run.get("applied").and_then(JsonValue::as_bool), Some(false));
-    assert_eq!(dry_run.get("source").and_then(JsonValue::as_str), Some("inline"));
+    assert_eq!(
+        dry_run.get("applied").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        dry_run.get("source").and_then(JsonValue::as_str),
+        Some("inline")
+    );
     let applied_keys = dry_run
         .get("applied_keys")
         .and_then(JsonValue::as_array)
         .ok_or("missing applied_keys")?;
-    assert!(applied_keys.iter().any(|v| v.as_str() == Some("font-family")));
+    assert!(
+        applied_keys
+            .iter()
+            .any(|v| v.as_str() == Some("font-family"))
+    );
     assert!(applied_keys.iter().any(|v| v.as_str() == Some("theme")));
     let ignored_keys = dry_run
         .get("ignored_keys")
@@ -5942,7 +5972,10 @@ fn mcp_import_ghostty_config_content_path_dry_run_and_symlink_rejection() -> Tes
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"import_ghostty_config","arguments":{"content":"font-family = JetBrains Mono\nfont-size = 17\ntheme = Dracula\n"}}}"#,
     )?;
     let applied = extract_tool_payload(&applied_resp)?;
-    assert_eq!(applied.get("applied").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        applied.get("applied").and_then(JsonValue::as_bool),
+        Some(true)
+    );
     assert_eq!(
         applied
             .get("settings")
@@ -6039,7 +6072,10 @@ fn mcp_import_ghostty_config_content_path_dry_run_and_symlink_rejection() -> Tes
     oversized_args.insert("content".into(), JsonValue::String(oversized));
     let oversized_res =
         ControlCommand::from_tool_call("import_ghostty_config", &JsonValue::Object(oversized_args));
-    assert!(matches!(oversized_res, Err(ControlError::InvalidParams { .. })));
+    assert!(matches!(
+        oversized_res,
+        Err(ControlError::InvalidParams { .. })
+    ));
 
     Ok(())
 }
@@ -6158,12 +6194,18 @@ fn open_ui_surface_opens_webview_sessions_refocuses_existing_and_rejects_bad_inp
         )
     };
 
-    assert_eq!(center_kind(&get_state(&mut server, 1)?).as_deref(), Some("terminal"));
+    assert_eq!(
+        center_kind(&get_state(&mut server, 1)?).as_deref(),
+        Some("terminal")
+    );
 
     let mux = extract_tool_payload(&open(&mut server, r#"{"surface":"mux"}"#)?)?;
     assert_eq!(mux.get("opened").and_then(JsonValue::as_bool), Some(true));
     assert_eq!(mux.get("created").and_then(JsonValue::as_bool), Some(true));
-    assert_eq!(mux.get("uri").and_then(JsonValue::as_str), Some("owo-ui://mux/"));
+    assert_eq!(
+        mux.get("uri").and_then(JsonValue::as_str),
+        Some("owo-ui://mux/")
+    );
     assert_eq!(center_kind(&mux).as_deref(), Some("webview_session"));
     let mux_id = mux.get("session_id").and_then(JsonValue::as_i64);
     assert!(mux_id.is_some());
@@ -6171,7 +6213,10 @@ fn open_ui_surface_opens_webview_sessions_refocuses_existing_and_rejects_bad_inp
     let jobs = extract_tool_payload(&open(&mut server, r#"{"surface":"print","path":"jobs"}"#)?)?;
     assert_eq!(jobs.get("created").and_then(JsonValue::as_bool), Some(true));
     assert_eq!(jobs.get("path").and_then(JsonValue::as_str), Some("jobs"));
-    assert_eq!(jobs.get("uri").and_then(JsonValue::as_str), Some("owo-ui://print/#/jobs"));
+    assert_eq!(
+        jobs.get("uri").and_then(JsonValue::as_str),
+        Some("owo-ui://print/#/jobs")
+    );
     assert_ne!(jobs.get("session_id").and_then(JsonValue::as_i64), mux_id);
 
     let state = get_state(&mut server, 2)?;
@@ -6182,7 +6227,10 @@ fn open_ui_surface_opens_webview_sessions_refocuses_existing_and_rejects_bad_inp
     assert_eq!(sessions.len(), 3);
     let webview_count = sessions
         .iter()
-        .filter(|s| s.get("webview").is_some_and(|w| !matches!(w, JsonValue::Null)))
+        .filter(|s| {
+            s.get("webview")
+                .is_some_and(|w| !matches!(w, JsonValue::Null))
+        })
         .count();
     assert_eq!(webview_count, 2);
     assert_eq!(
@@ -6194,7 +6242,10 @@ fn open_ui_surface_opens_webview_sessions_refocuses_existing_and_rejects_bad_inp
     );
 
     let again = extract_tool_payload(&open(&mut server, r#"{"surface":"mux"}"#)?)?;
-    assert_eq!(again.get("created").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(
+        again.get("created").and_then(JsonValue::as_bool),
+        Some(false)
+    );
     assert_eq!(again.get("session_id").and_then(JsonValue::as_i64), mux_id);
     assert_eq!(
         again
@@ -6293,10 +6344,8 @@ fn mcp_debug_mode_defaults_off_toggles_in_customize_tier_and_exposes_in_get_stat
 
     let mut enable_args = BTreeMap::new();
     enable_args.insert("debug_mode".into(), JsonValue::Bool(true));
-    let enable_cmd = ControlCommand::from_tool_call(
-        "update_settings",
-        &JsonValue::Object(enable_args.clone()),
-    )?;
+    let enable_cmd =
+        ControlCommand::from_tool_call("update_settings", &JsonValue::Object(enable_args.clone()))?;
     assert_eq!(enable_cmd.tier(), CapabilityTier::Customize);
     let round_tripped =
         ControlCommand::from_tool_call("update_settings", &enable_cmd.to_wire_params())?;
@@ -6356,7 +6405,10 @@ fn mcp_debug_mode_defaults_off_toggles_in_customize_tier_and_exposes_in_get_stat
         Some(JSONRPC_INVALID_PARAMS)
     );
 
-    let tools_resp = call_mcp(&mut server, r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#)?;
+    let tools_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#,
+    )?;
     let tools = tools_resp
         .get("result")
         .and_then(|r| r.get("tools"))
@@ -6459,7 +6511,9 @@ fn mcp_debug_hud_and_benchmark_gate_fail_closed_and_track_state() -> TestResult 
         JsonValue::Object(BTreeMap::new()),
     )?)?;
     assert_eq!(
-        toggled_on.get("debug_hud_open").and_then(JsonValue::as_bool),
+        toggled_on
+            .get("debug_hud_open")
+            .and_then(JsonValue::as_bool),
         Some(true)
     );
 
@@ -6470,7 +6524,9 @@ fn mcp_debug_hud_and_benchmark_gate_fail_closed_and_track_state() -> TestResult 
         JsonValue::Object(BTreeMap::new()),
     )?)?;
     assert_eq!(
-        state_open.get("debug_hud_open").and_then(JsonValue::as_bool),
+        state_open
+            .get("debug_hud_open")
+            .and_then(JsonValue::as_bool),
         Some(true)
     );
     assert_eq!(
@@ -6502,7 +6558,9 @@ fn mcp_debug_hud_and_benchmark_gate_fail_closed_and_track_state() -> TestResult 
         JsonValue::Object(close_args),
     )?)?;
     assert_eq!(
-        closed_hud.get("debug_hud_open").and_then(JsonValue::as_bool),
+        closed_hud
+            .get("debug_hud_open")
+            .and_then(JsonValue::as_bool),
         Some(false)
     );
 
@@ -6544,7 +6602,10 @@ fn mcp_debug_hud_and_benchmark_gate_fail_closed_and_track_state() -> TestResult 
         Some(false)
     );
 
-    let tools_resp = call_mcp(&mut server, r#"{"jsonrpc":"2.0","id":112,"method":"tools/list"}"#)?;
+    let tools_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":112,"method":"tools/list"}"#,
+    )?;
     let tools = tools_resp
         .get("result")
         .and_then(|r| r.get("tools"))
@@ -6599,7 +6660,9 @@ fn external_app_session_mcp_round_trip_status_transitions_and_stage_rect_contrac
         Some("needs_attention")
     );
     assert_eq!(
-        attention.get("unread_attention").and_then(JsonValue::as_bool),
+        attention
+            .get("unread_attention")
+            .and_then(JsonValue::as_bool),
         Some(true)
     );
     assert_eq!(
@@ -6651,11 +6714,26 @@ fn external_app_session_mcp_round_trip_status_transitions_and_stage_rect_contrac
             r#"{{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{{"name":"get_session_stage_rect","arguments":{{"session_id":{ext_id}}}}}}}"#
         ),
     )?)?;
-    assert_eq!(rect.get("session_id").and_then(JsonValue::as_u64), Some(ext_id));
-    assert_eq!(rect.get("selected").and_then(JsonValue::as_bool), Some(false));
-    assert_eq!(rect.get("mux_visible").and_then(JsonValue::as_bool), Some(true));
-    assert_eq!(rect.get("mux_frontmost").and_then(JsonValue::as_bool), Some(true));
-    assert_eq!(rect.get("native_fullscreen").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(
+        rect.get("session_id").and_then(JsonValue::as_u64),
+        Some(ext_id)
+    );
+    assert_eq!(
+        rect.get("selected").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        rect.get("mux_visible").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        rect.get("mux_frontmost").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        rect.get("native_fullscreen").and_then(JsonValue::as_bool),
+        Some(false)
+    );
     assert!(rect.get("x").and_then(JsonValue::as_i64).is_some());
     assert!(rect.get("y").and_then(JsonValue::as_i64).is_some());
     assert!(rect.get("width").and_then(JsonValue::as_u64).is_some());
@@ -6696,8 +6774,8 @@ fn external_app_session_mcp_round_trip_status_transitions_and_stage_rect_contrac
 }
 
 #[test]
-fn configured_mux_apps_mcp_list_and_launch_enforce_tiers_and_focus_without_duplicate()
--> TestResult {
+fn configured_mux_apps_mcp_list_and_launch_enforce_tiers_and_focus_without_duplicate() -> TestResult
+{
     let apps = owo_mux_core::parse_mux_apps_toml(
         r#"
 [mux.apps.demo_viewer]
@@ -6855,11 +6933,11 @@ dock = true
 
 #[test]
 fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> TestResult {
-    use std::collections::{HashMap, HashSet};
     use owo_mux_core::{
         ActivePtyPidSnapshot, classify_peer_origin_with_session,
         handle_control_socket_line_with_health_origin_and_session,
     };
+    use std::collections::{HashMap, HashSet};
 
     let mut sim = SimControlServer::new_with_local_session()?;
     let second_created = sim.execute(ControlCommand::CreateSession {
@@ -6882,18 +6960,13 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
         session_by_root_pid: HashMap::from([(1001, s1), (1002, s2)]),
     };
     let tdev_map = HashMap::from([(0x1000_0001_u32, 1001_u32), (0x1000_0002_u32, 1002_u32)]);
-    let (origin_s1, owner_s1) = classify_peer_origin_with_session(
-        2001,
-        None,
-        &snapshot,
-        &tdev_map,
-        |pid| match pid {
+    let (origin_s1, owner_s1) =
+        classify_peer_origin_with_session(2001, None, &snapshot, &tdev_map, |pid| match pid {
             2001 => Some(1001),
             1001 => Some(1000),
             1000 => Some(1),
             _ => None,
-        },
-    );
+        });
     assert_eq!(
         origin_s1,
         ControlPeerOrigin::InsidePty {
@@ -6903,13 +6976,10 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
     );
     assert_eq!(owner_s1, Some(s1));
 
-    let (origin_tty_s2, owner_tty_s2) = classify_peer_origin_with_session(
-        9999,
-        Some(0x1000_0002),
-        &snapshot,
-        &tdev_map,
-        |_| Some(1),
-    );
+    let (origin_tty_s2, owner_tty_s2) =
+        classify_peer_origin_with_session(9999, Some(0x1000_0002), &snapshot, &tdev_map, |_| {
+            Some(1)
+        });
     assert_eq!(
         origin_tty_s2,
         ControlPeerOrigin::InsidePty {
@@ -6940,7 +7010,10 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
             sim.execute(cmd)
         },
     );
-    assert!(!dispatched, "cross-session PTY adoption must fail before dispatch");
+    assert!(
+        !dispatched,
+        "cross-session PTY adoption must fail before dispatch"
+    );
     let hijack_err = parse_json(&hijack_resp)?;
     assert_eq!(
         hijack_err
@@ -7042,7 +7115,9 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
         &adopt_own_resp,
     )?;
     assert_eq!(
-        adopted_payload.get("session_id").and_then(JsonValue::as_u64),
+        adopted_payload
+            .get("session_id")
+            .and_then(JsonValue::as_u64),
         Some(1)
     );
     assert_eq!(

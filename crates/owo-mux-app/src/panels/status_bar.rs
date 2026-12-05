@@ -568,7 +568,10 @@ mod tests {
             .iter()
             .find(|seg| seg.kind == StatusBarSegmentKind::SessionCost)
             .ok_or("expected cost segment")?;
-        assert_eq!(status_bar_tone_color(cost.tone, colors), colors.text_secondary);
+        assert_eq!(
+            status_bar_tone_color(cost.tone, colors),
+            colors.text_secondary
+        );
 
         let agy_view = project_status_bar_for_agent(
             &StatusBarInput {
@@ -599,7 +602,10 @@ mod tests {
             .iter()
             .find(|seg| seg.kind == StatusBarSegmentKind::QuotaPool)
             .ok_or("expected pool segment")?;
-        assert_eq!(status_bar_tone_color(pool_seg.tone, colors), colors.text_muted);
+        assert_eq!(
+            status_bar_tone_color(pool_seg.tone, colors),
+            colors.text_muted
+        );
         Ok(())
     }
 

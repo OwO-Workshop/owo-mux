@@ -143,7 +143,11 @@ impl std::fmt::Debug for ArtifactPreviewStatus {
             Self::Ready(image) => {
                 let size = image.size(0);
                 f.debug_tuple("Ready")
-                    .field(&format!("{}x{}", u32::from(size.width), u32::from(size.height)))
+                    .field(&format!(
+                        "{}x{}",
+                        u32::from(size.width),
+                        u32::from(size.height)
+                    ))
                     .finish()
             }
             Self::Error(message) => f.debug_tuple("Error").field(message).finish(),
@@ -272,7 +276,10 @@ impl ArtifactHoverPreviewState {
     /// Consumes a fired hover debounce timer for `generation`, returning the hovered artifact only when still current.
     ///
     /// Saturates `fetch_generation` on purpose because `u64` headroom exceeds any app lifetime (`PROG-072`).
-    pub(crate) fn activate_debounced_hover(&mut self, generation: u64) -> Option<DiscoveredArtifact> {
+    pub(crate) fn activate_debounced_hover(
+        &mut self,
+        generation: u64,
+    ) -> Option<DiscoveredArtifact> {
         if self.hover_generation != generation || self.leave_grace_pending {
             return None;
         }
@@ -821,10 +828,7 @@ pub(crate) fn render_artifact_tab_content(
                                                 MouseButton::Left,
                                                 cx.listener(move |shell, _, window, cx| {
                                                     cx.stop_propagation();
-                                                    shell.open_mux_settings(
-                                                        Some(window),
-                                                        cx,
-                                                    );
+                                                    shell.open_mux_settings(Some(window), cx);
                                                 }),
                                             )
                                             .child("Configure"),
@@ -1207,15 +1211,18 @@ mod tests {
     }
 
     #[test]
-    fn host_refuses_web_urls_and_keeps_its_current_artifact() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn host_refuses_web_urls_and_keeps_its_current_artifact()
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = TestFixtureDir::new("refuse-url")?;
         let mut host = ArtifactPanelHost::new();
         host.open_sample_wasm_in_directory(&fixture.path)?;
         let expected_url = host.active_url().map(str::to_owned);
 
         for url in ["https://example.com/live", "http://localhost:3000/preview"] {
-            assert!(host.open_user_input(url).is_err(), "{url} must not load in-app");
+            assert!(
+                host.open_user_input(url).is_err(),
+                "{url} must not load in-app"
+            );
         }
         assert!(host.is_server_running());
         assert_eq!(host.active_url(), expected_url.as_deref());
@@ -1547,16 +1554,10 @@ mod tests {
         let key_a = ArtifactPreviewKey::from_artifact(&item_a);
         let key_b = ArtifactPreviewKey::from_artifact(&item_b);
 
-        let test_image_a = crate::artifact_snapshot::rgba_to_bgra_render_image(
-            &[0xE1, 0x2A, 0x4C, 0xFF],
-            1,
-            1,
-        )?;
-        let test_image_b = crate::artifact_snapshot::rgba_to_bgra_render_image(
-            &[0x2B, 0x6E, 0xF2, 0xFF],
-            1,
-            1,
-        )?;
+        let test_image_a =
+            crate::artifact_snapshot::rgba_to_bgra_render_image(&[0xE1, 0x2A, 0x4C, 0xFF], 1, 1)?;
+        let test_image_b =
+            crate::artifact_snapshot::rgba_to_bgra_render_image(&[0x2B, 0x6E, 0xF2, 0xFF], 1, 1)?;
 
         let mut state = ArtifactHoverPreviewState::new();
         assert!(!state.is_active());
@@ -1680,12 +1681,14 @@ mod tests {
             "https://claude.ai/artifact/AbCdEfGhIjKlMnOpQrStUv".into(),
         );
         assert!(uses_link_card_preview(&claude_link));
-        assert!(!uses_link_card_preview(&DiscoveredArtifactTarget::FilePath(
-            "/workspace/report.html".into()
-        )));
-        assert!(!uses_link_card_preview(&DiscoveredArtifactTarget::RemotePull {
-            host: "devbox".into()
-        }));
+        assert!(!uses_link_card_preview(
+            &DiscoveredArtifactTarget::FilePath("/workspace/report.html".into())
+        ));
+        assert!(!uses_link_card_preview(
+            &DiscoveredArtifactTarget::RemotePull {
+                host: "devbox".into()
+            }
+        ));
 
         let item = DiscoveredArtifact {
             dedup_key: "claude-link".into(),

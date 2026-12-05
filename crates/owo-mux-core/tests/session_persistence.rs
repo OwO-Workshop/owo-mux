@@ -1567,13 +1567,18 @@ fn webview_sessions_persist_round_trip_and_drop_invalid_targets()
     let mut runtime = build_sim_runtime()?;
     let buddies = BuddyStateController::new();
     runtime.spawn_local_session("zsh".into(), None)?;
-    let jobs = owo_mux_core::OwOUiWebViewTarget::new(owo_mux_core::OwOUiSurface::Print, Some("jobs"))?;
+    let jobs =
+        owo_mux_core::OwOUiWebViewTarget::new(owo_mux_core::OwOUiSurface::Print, Some("jobs"))?;
     let mux = owo_mux_core::OwOUiWebViewTarget::new(owo_mux_core::OwOUiSurface::Mux, None)?;
     runtime.open_webview_session(jobs.clone())?;
     runtime.open_webview_session(mux.clone())?;
 
     let captured = capture_persisted_sessions(runtime.controller(), &buddies, &[], |_| None);
-    let webviews: Vec<_> = captured.sessions.iter().map(|s| s.webview.clone()).collect();
+    let webviews: Vec<_> = captured
+        .sessions
+        .iter()
+        .map(|s| s.webview.clone())
+        .collect();
     assert_eq!(webviews, vec![None, Some(jobs), Some(mux)]);
     assert!(captured.sessions[2].active);
 
@@ -1592,9 +1597,8 @@ fn webview_sessions_persist_round_trip_and_drop_invalid_targets()
         let titles: Vec<&str> = parsed.sessions.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, vec!["keep"], "kept invalid webview {bad}");
     }
-    let legacy = parse_sessions_state(
-        r#"{"version":1,"sessions":[{"host_id":"local","title":"x"}]}"#,
-    )?;
+    let legacy =
+        parse_sessions_state(r#"{"version":1,"sessions":[{"host_id":"local","title":"x"}]}"#)?;
     assert_eq!(legacy.sessions[0].webview, None);
     Ok(())
 }

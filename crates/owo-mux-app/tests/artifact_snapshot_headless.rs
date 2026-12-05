@@ -29,10 +29,7 @@ fn main() {
     const PUMP_TIMEOUT: Duration = Duration::from_millis(CAPTURE_TIMEOUT_MS + 10_000);
 
     /// Pumps the macOS main `NSRunLoop` until `slot` is populated or `timeout` elapses.
-    fn pump_until_ready<T>(
-        slot: &Rc<RefCell<Option<T>>>,
-        timeout: Duration,
-    ) -> Result<T, String> {
+    fn pump_until_ready<T>(slot: &Rc<RefCell<Option<T>>>, timeout: Duration) -> Result<T, String> {
         let deadline = Instant::now() + timeout;
         let run_loop = NSRunLoop::mainRunLoop();
         loop {
@@ -117,17 +114,18 @@ fn main() {
 
             let server = ArtifactServer::start()
                 .map_err(|err| format!("ArtifactServer::start failed: {err}"))?;
-            let resolved_dir = ArtifactResolver::resolve_user_input(
-                &probe_path.to_string_lossy(),
-            )
-            .map_err(|err| format!("resolve probe.html failed: {err}"))?;
+            let resolved_dir = ArtifactResolver::resolve_user_input(&probe_path.to_string_lossy())
+                .map_err(|err| format!("resolve probe.html failed: {err}"))?;
             let probe_url = server
                 .mount(resolved_dir)
                 .map_err(|err| format!("mount probe.html failed: {err}"))?;
 
             // The app's 5 s timeout fails a cold WebKit start on a loaded machine; here it only guards a hang.
             let mut snapshotter = OffscreenArtifactSnapshotter::with_timeout_ms(CAPTURE_TIMEOUT_MS);
-            if snapshotter.capture_url("javascript:alert(1)", |_| {}).is_ok() {
+            if snapshotter
+                .capture_url("javascript:alert(1)", |_| {})
+                .is_ok()
+            {
                 return Err("expected javascript: URL to be blocked by policy".into());
             }
 
@@ -204,10 +202,9 @@ fn main() {
             );
 
             // Verify generational superseding: start probe_url then immediately supersede with second.html.
-            let resolved_second = ArtifactResolver::resolve_user_input(
-                &second_path.to_string_lossy(),
-            )
-            .map_err(|err| format!("resolve second.html failed: {err}"))?;
+            let resolved_second =
+                ArtifactResolver::resolve_user_input(&second_path.to_string_lossy())
+                    .map_err(|err| format!("resolve second.html failed: {err}"))?;
             let second_url = server
                 .mount(resolved_second)
                 .map_err(|err| format!("mount second.html failed: {err}"))?;
@@ -242,7 +239,11 @@ fn main() {
                 * (second_captured.width as usize)
                 + (second_captured.width as usize / 2))
                 * 4;
-            let second_rgb = [bgra2[center_idx + 2], bgra2[center_idx + 1], bgra2[center_idx]];
+            let second_rgb = [
+                bgra2[center_idx + 2],
+                bgra2[center_idx + 1],
+                bgra2[center_idx],
+            ];
             if !within_tolerance(second_rgb, [0x18, 0xA9, 0x6E], 6) {
                 return Err(format!(
                     "superseded winner RGB {second_rgb:?} != expected emerald [24, 169, 110]"

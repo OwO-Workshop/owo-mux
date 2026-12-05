@@ -4324,12 +4324,21 @@ mod tests {
                 }
             }
             if received.len() < burst.len() {
-                assert!(hit_cap, "a capped poll must report hit_cap so the wakeup re-arms");
+                assert!(
+                    hit_cap,
+                    "a capped poll must report hit_cap so the wakeup re-arms"
+                );
             }
         }
 
-        assert!(received == burst, "burst bytes must arrive complete and in order");
-        assert_eq!(polls, burst.len().div_ceil(MAX_REMOTE_OUTPUT_BYTES_PER_POLL));
+        assert!(
+            received == burst,
+            "burst bytes must arrive complete and in order"
+        );
+        assert_eq!(
+            polls,
+            burst.len().div_ceil(MAX_REMOTE_OUTPUT_BYTES_PER_POLL)
+        );
         Ok(())
     }
 

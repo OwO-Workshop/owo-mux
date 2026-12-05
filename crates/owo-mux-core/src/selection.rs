@@ -1090,7 +1090,9 @@ fn find_next_url_candidate(
 fn normalize_bare_www_url(candidate: &str) -> Option<String> {
     let after_www = strip_ascii_prefix_ignore_case(candidate, "www.")?;
     let authority = after_www.split(['/', '?', '#']).next().unwrap_or("");
-    let host_part = authority.split_once(':').map_or(authority, |(host, _)| host);
+    let host_part = authority
+        .split_once(':')
+        .map_or(authority, |(host, _)| host);
     if !host_part.contains('.') {
         return None;
     }

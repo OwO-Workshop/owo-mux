@@ -21,10 +21,10 @@ use crate::artifacts::{encode_url_path_segments, mime_type_for_path};
 use crate::control::MAX_UNIX_SOCKET_PATH_BYTES;
 use crate::domain::{Session, SessionId};
 use crate::error::CoreError;
-use crate::mux_apps::{ConfiguredMuxApp, find_matching_session_for_configured_app};
 #[cfg(unix)]
 use crate::host_config::current_euid;
 use crate::json::JsonValue;
+use crate::mux_apps::{ConfiguredMuxApp, find_matching_session_for_configured_app};
 use crate::theme::{ThemeColors, format_hex_rgb_color};
 
 /// Custom URI scheme handled by OwO Mux's Center Stage `WKURLSchemeHandler` for `owo ui`.
@@ -405,8 +405,7 @@ fn contains_forbidden_percent_encoding(raw: &str) -> bool {
 
 /// Returns `true` when `raw` contains ASCII control bytes (including NUL, CR, LF) or backslashes.
 fn contains_control_or_backslash(raw: &str) -> bool {
-    raw.bytes()
-        .any(|b| b < 0x20 || b == 0x7f || b == b'\\')
+    raw.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
 }
 
 /// Rejects any path component containing `.` or `..` traversal segments.
@@ -440,9 +439,7 @@ pub fn parse_owo_ui_request_target(uri: &str) -> Result<(OwOUiSurface, String), 
     }
     let after_scheme = &without_fragment[prefix.len()..];
 
-    let authority_end = after_scheme
-        .find(['/', '?'])
-        .unwrap_or(after_scheme.len());
+    let authority_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
     if authority.is_empty() || authority.contains('@') || authority.contains(':') {
         return Err(CoreError::backend(
@@ -534,9 +531,8 @@ fn percent_decode_utf8(input: &str) -> Result<String, CoreError> {
             i += 1;
         }
     }
-    String::from_utf8(decoded).map_err(|_| {
-        CoreError::backend("owo-artifact URI", "artifact URI path is not valid UTF-8")
-    })
+    String::from_utf8(decoded)
+        .map_err(|_| CoreError::backend("owo-artifact URI", "artifact URI path is not valid UTF-8"))
 }
 
 /// Parses and validates an `owo-artifact://local/<relative-path>` URI, rejecting traversal and foreign hosts.
@@ -548,7 +544,10 @@ pub fn parse_owo_artifact_request_path(uri: &str) -> Result<String, CoreError> {
         ));
     }
     let without_fragment = uri.split('#').next().unwrap_or(uri);
-    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
     let prefix = format!("{OWO_ARTIFACT_SCHEME}://local/");
     let head = without_query.get(..prefix.len()).ok_or_else(|| {
         CoreError::backend(
@@ -662,7 +661,10 @@ pub fn default_owo_ui_socket_path_from(
 /// Resolves the `owo` CLI binary strictly from explicit trusted local paths (NEVER `$PATH`).
 pub fn resolve_owo_cli_binary() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    resolve_owo_cli_binary_in(home.as_deref(), Some(Path::new(TRUSTED_HOMEBREW_OWO_CLI_PATH)))
+    resolve_owo_cli_binary_in(
+        home.as_deref(),
+        Some(Path::new(TRUSTED_HOMEBREW_OWO_CLI_PATH)),
+    )
 }
 
 /// Pure injectable helper resolving `owo` strictly from trusted home and Homebrew locations (never `$PATH`).
@@ -763,7 +765,10 @@ pub fn validate_owo_ui_socket_path_before_connect(socket_path: &Path) -> Result<
     if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
         return Err(CoreError::backend(
             OWO_UI_SOCKET_SECURITY_CONTEXT,
-            format!("socket parent `{}` must be a real directory", parent.display()),
+            format!(
+                "socket parent `{}` must be a real directory",
+                parent.display()
+            ),
         ));
     }
     if parent_meta.uid() != expected_uid {
@@ -821,7 +826,10 @@ pub fn validate_owo_ui_socket_path_before_connect(socket_path: &Path) -> Result<
     if !sock_meta.file_type().is_socket() {
         return Err(CoreError::backend(
             OWO_UI_SOCKET_SECURITY_CONTEXT,
-            format!("path `{}` is not a Unix domain socket", socket_path.display()),
+            format!(
+                "path `{}` is not a Unix domain socket",
+                socket_path.display()
+            ),
         ));
     }
     if sock_meta.uid() != expected_uid {
@@ -947,18 +955,24 @@ pub fn parse_owo_ui_http_response(raw: &[u8]) -> Result<OwOUiHttpResponse, CoreE
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
         .ok_or_else(|| {
-            CoreError::backend("owo-ui response", "malformed HTTP response (missing CRLFCRLF)")
+            CoreError::backend(
+                "owo-ui response",
+                "malformed HTTP response (missing CRLFCRLF)",
+            )
         })?;
     let header_bytes = &raw[..header_end];
     let body_bytes = &raw[header_end + 4..];
 
     let header_str = std::str::from_utf8(header_bytes).map_err(|_| {
-        CoreError::backend("owo-ui response", "HTTP response headers are not valid UTF-8")
+        CoreError::backend(
+            "owo-ui response",
+            "HTTP response headers are not valid UTF-8",
+        )
     })?;
     let mut lines = header_str.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| {
-        CoreError::backend("owo-ui response", "missing HTTP status line")
-    })?;
+    let status_line = lines
+        .next()
+        .ok_or_else(|| CoreError::backend("owo-ui response", "missing HTTP status line"))?;
     let mut status_parts = status_line.split_whitespace();
     let version = status_parts.next().unwrap_or_default();
     if !version.starts_with("HTTP/1.") {
@@ -967,9 +981,9 @@ pub fn parse_owo_ui_http_response(raw: &[u8]) -> Result<OwOUiHttpResponse, CoreE
             format!("unsupported HTTP version `{version}`"),
         ));
     }
-    let status_token = status_parts.next().ok_or_else(|| {
-        CoreError::backend("owo-ui response", "missing HTTP status code")
-    })?;
+    let status_token = status_parts
+        .next()
+        .ok_or_else(|| CoreError::backend("owo-ui response", "missing HTTP status code"))?;
     let status: u16 = status_token.parse().map_err(|_| {
         CoreError::backend(
             "owo-ui response",
@@ -1068,7 +1082,10 @@ pub fn fetch_owo_ui_unix_socket(
             {
                 return Err(CoreError::backend(
                     OWO_UI_SOCKET_UNAVAILABLE_CONTEXT,
-                    format!("owo ui serve-socket not listening at {}", socket_path.display()),
+                    format!(
+                        "owo ui serve-socket not listening at {}",
+                        socket_path.display()
+                    ),
                 ));
             }
             Err(err) => {
@@ -1081,21 +1098,21 @@ pub fn fetch_owo_ui_unix_socket(
 
         let timeout = Duration::from_millis(OWO_UI_SOCKET_IO_TIMEOUT_MS);
         let deadline = Instant::now() + timeout;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|err| CoreError::backend("owo-ui socket io", format!("set read timeout: {err}")))?;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|err| CoreError::backend("owo-ui socket io", format!("set write timeout: {err}")))?;
+        stream.set_read_timeout(Some(timeout)).map_err(|err| {
+            CoreError::backend("owo-ui socket io", format!("set read timeout: {err}"))
+        })?;
+        stream.set_write_timeout(Some(timeout)).map_err(|err| {
+            CoreError::backend("owo-ui socket io", format!("set write timeout: {err}"))
+        })?;
 
         verify_owo_ui_peer_euid(&stream)?;
 
-        stream
-            .write_all(&request_bytes)
-            .map_err(|err| CoreError::backend("owo-ui socket io", format!("write request: {err}")))?;
-        stream
-            .flush()
-            .map_err(|err| CoreError::backend("owo-ui socket io", format!("flush request: {err}")))?;
+        stream.write_all(&request_bytes).map_err(|err| {
+            CoreError::backend("owo-ui socket io", format!("write request: {err}"))
+        })?;
+        stream.flush().map_err(|err| {
+            CoreError::backend("owo-ui socket io", format!("flush request: {err}"))
+        })?;
         let _ = stream.shutdown(Shutdown::Write);
 
         let mut raw_response = Vec::new();
@@ -1126,7 +1143,9 @@ pub fn fetch_owo_ui_unix_socket(
                     if next_len > OWO_UI_MAX_RESPONSE_BYTES {
                         return Err(CoreError::backend(
                             "owo-ui response",
-                            format!("response exceeded {OWO_UI_MAX_RESPONSE_BYTES} byte safety cap"),
+                            format!(
+                                "response exceeded {OWO_UI_MAX_RESPONSE_BYTES} byte safety cap"
+                            ),
                         ));
                     }
                     raw_response.extend_from_slice(&chunk[..n]);
@@ -1243,10 +1262,9 @@ impl SidebarMenuTarget {
     /// Returns `true` when this target refers to the same Center Stage view as `view`.
     pub fn matches_center_view(&self, view: &CenterStageView) -> bool {
         match (self, view) {
-            (
-                Self::ActiveArtifact { path: a, .. },
-                CenterStageView::Artifact { path: b, .. },
-            ) => a == b,
+            (Self::ActiveArtifact { path: a, .. }, CenterStageView::Artifact { path: b, .. }) => {
+                a == b
+            }
             _ => false,
         }
     }
@@ -1272,10 +1290,9 @@ pub struct SidebarMenuItem {
 /// Returns `true` when two `CenterStageView` entries represent the same deduplicated Center Stage tab.
 fn same_center_tab(left: &CenterStageView, right: &CenterStageView) -> bool {
     match (left, right) {
-        (
-            CenterStageView::Artifact { path: a, .. },
-            CenterStageView::Artifact { path: b, .. },
-        ) => a == b,
+        (CenterStageView::Artifact { path: a, .. }, CenterStageView::Artifact { path: b, .. }) => {
+            a == b
+        }
         _ => false,
     }
 }

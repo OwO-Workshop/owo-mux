@@ -135,7 +135,10 @@ fn bridges_config_defaults_auto_mode_and_parses_valid_toml() -> TestResult {
         speak_tab_mode = "hidden"
         "#,
     )?;
-    assert_eq!(explicit_wins_over_legacy.speak_tab_mode, SpeakTabMode::Hidden);
+    assert_eq!(
+        explicit_wins_over_legacy.speak_tab_mode,
+        SpeakTabMode::Hidden
+    );
     assert!(!explicit_wins_over_legacy.speak_transcripts_tab);
 
     let alias_parsed = BridgesConfig::parse_toml(
@@ -293,7 +296,8 @@ fn resolve_speak_tab_enabled_and_probe_guard_show_tile_in_auto_without_probing_w
 #[test]
 fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_brew() {
     for addon in OwOAddonId::ALL {
-        let cli_install = resolve_addon_lifecycle_command(addon, AddonLifecycleAction::Install, true);
+        let cli_install =
+            resolve_addon_lifecycle_command(addon, AddonLifecycleAction::Install, true);
         assert_eq!(cli_install.program, "owo");
         assert_eq!(cli_install.args, ["install", addon.slug()]);
 
@@ -325,7 +329,11 @@ fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_bre
         }
     );
     assert_eq!(
-        resolve_addon_lifecycle_command(OwOAddonId::Control, AddonLifecycleAction::Uninstall, false),
+        resolve_addon_lifecycle_command(
+            OwOAddonId::Control,
+            AddonLifecycleAction::Uninstall,
+            false
+        ),
         AddonLifecycleCommand {
             program: "brew",
             args: &["uninstall", "--cask", "owo-workshop/tap/owo-control"],
@@ -357,7 +365,11 @@ fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_bre
         }
     );
     assert_eq!(
-        resolve_addon_lifecycle_command(OwOAddonId::Harness, AddonLifecycleAction::Uninstall, false),
+        resolve_addon_lifecycle_command(
+            OwOAddonId::Harness,
+            AddonLifecycleAction::Uninstall,
+            false
+        ),
         AddonLifecycleCommand {
             program: "brew",
             args: &["uninstall", "owo-workshop/tap/owo-harness"],
@@ -365,9 +377,15 @@ fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_bre
     );
 
     assert_eq!(AddonLifecycleAction::Install.busy_label(), "Installing…");
-    assert_eq!(AddonLifecycleAction::Uninstall.busy_label(), "Uninstalling…");
+    assert_eq!(
+        AddonLifecycleAction::Uninstall.busy_label(),
+        "Uninstalling…"
+    );
     assert_eq!(AddonLifecycleAction::Install.completed_verb(), "Installed");
-    assert_eq!(AddonLifecycleAction::Uninstall.completed_verb(), "Uninstalled");
+    assert_eq!(
+        AddonLifecycleAction::Uninstall.completed_verb(),
+        "Uninstalled"
+    );
 }
 
 #[test]
@@ -417,7 +435,8 @@ fn detect_owo_control_installed_checks_system_user_and_portable_sibling_bundles(
 }
 
 #[test]
-fn detect_owo_speak_installed_checks_sockets_configs_and_portable_bundles_passively() -> TestResult {
+fn detect_owo_speak_installed_checks_sockets_configs_and_portable_bundles_passively() -> TestResult
+{
     let dir = ShortSocketDir::new("det")?;
     let sys_apps = dir.path().join("Applications");
     let home = dir.path().join("home");
@@ -1016,7 +1035,15 @@ fn speak_refresh_cadence_schedule_respects_active_background_and_in_flight_bound
         SpeakRefreshDecision::FullRefresh
     );
     assert_eq!(
-        speak_next_deadline_ms(true, true, false, Some(1_000), Some(1_000), Some(1_000), 1_500),
+        speak_next_deadline_ms(
+            true,
+            true,
+            false,
+            Some(1_000),
+            Some(1_000),
+            Some(1_000),
+            1_500
+        ),
         Some(1_000 + SPEAK_ACTIVE_FINGERPRINT_POLL_MS)
     );
     assert_eq!(

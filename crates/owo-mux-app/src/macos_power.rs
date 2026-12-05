@@ -460,7 +460,8 @@ mod macos_ffi {
 
     /// Acquires the global power-observer registry lock, recovering cleanly if a prior holder panicked (`RULE-025`).
     fn lock_registry() -> MutexGuard<'static, PowerObserverRegistry> {
-        let mutex = POWER_OBSERVER_REGISTRY.get_or_init(|| Mutex::new(PowerObserverRegistry::new()));
+        let mutex =
+            POWER_OBSERVER_REGISTRY.get_or_init(|| Mutex::new(PowerObserverRegistry::new()));
         match mutex.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -555,12 +556,7 @@ mod macos_ffi {
 
         let mut token: c_int = 0;
         let notify_status = unsafe {
-            notify_register_dispatch(
-                c_name.as_ptr(),
-                &mut token,
-                queue,
-                power_notify_block_ptr(),
-            )
+            notify_register_dispatch(c_name.as_ptr(), &mut token, queue, power_notify_block_ptr())
         };
         if notify_status != NOTIFY_STATUS_OK {
             let mut guard = lock_registry();
@@ -670,7 +666,10 @@ mod macos_ffi {
     pub(super) fn is_observer_registered(observer_id: usize) -> bool {
         let guard = lock_registry();
         guard.signals_by_id.contains_key(&observer_id)
-            || guard.id_by_notify_token.values().any(|&id| id == observer_id)
+            || guard
+                .id_by_notify_token
+                .values()
+                .any(|&id| id == observer_id)
     }
 
     /// RAII wrapper around an owned `CFTypeRef` ensuring `CFRelease` always runs on scope exit.
@@ -893,15 +892,16 @@ mod tests {
 
     use crate::wakeup::wakeup_channel;
 
-    use super::{
-        CG_DISPLAY_BEGIN_CONFIGURATION_FLAG, MacOsPowerEnvironmentObserver, macos_ffi,
-    };
+    use super::{CG_DISPLAY_BEGIN_CONFIGURATION_FLAG, MacOsPowerEnvironmentObserver, macos_ffi};
 
     static TEST_NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
 
     fn unique_test_notification_name() -> String {
         let seq = TEST_NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
-        format!("com.owo-mux.test.power-observer.{}.{seq}", std::process::id())
+        format!(
+            "com.owo-mux.test.power-observer.{}.{seq}",
+            std::process::id()
+        )
     }
 
     #[test]
@@ -925,7 +925,10 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
 
-        macos_ffi::simulate_display_reconfiguration(observer_id, CG_DISPLAY_BEGIN_CONFIGURATION_FLAG);
+        macos_ffi::simulate_display_reconfiguration(
+            observer_id,
+            CG_DISPLAY_BEGIN_CONFIGURATION_FLAG,
+        );
         assert!(
             !signal.is_pending(),
             "BeginConfiguration pre-change callback must not trigger premature probe"
@@ -962,7 +965,11 @@ mod tests {
             assert!(!macos_ffi::is_observer_registered(id));
             seen_ids.push(id);
         }
-        assert!(seen_ids.iter().all(|&id| !macos_ffi::is_observer_registered(id)));
+        assert!(
+            seen_ids
+                .iter()
+                .all(|&id| !macos_ffi::is_observer_registered(id))
+        );
 
         let (signal, _receiver) = wakeup_channel();
         let invalid = macos_ffi::register_power_environment_observer("bad\0name", signal);

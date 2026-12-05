@@ -340,7 +340,8 @@ fn read_bounded_utf8_file(
     max_bytes: usize,
 ) -> Result<String, AssetError> {
     reject_if_symlink(path)?;
-    let meta = fs::metadata(path).map_err(|err| AssetError::io(format!("stat {}", path.display()), &err))?;
+    let meta = fs::metadata(path)
+        .map_err(|err| AssetError::io(format!("stat {}", path.display()), &err))?;
     let actual_bytes = usize::try_from(meta.len()).unwrap_or(usize::MAX);
     if actual_bytes > max_bytes {
         return Err(AssetError::PayloadTooLarge {
@@ -368,7 +369,8 @@ fn read_bounded_bytes_file(
     max_bytes: usize,
 ) -> Result<Vec<u8>, AssetError> {
     reject_if_symlink(path)?;
-    let meta = fs::metadata(path).map_err(|err| AssetError::io(format!("stat {}", path.display()), &err))?;
+    let meta = fs::metadata(path)
+        .map_err(|err| AssetError::io(format!("stat {}", path.display()), &err))?;
     let actual_bytes = usize::try_from(meta.len()).unwrap_or(usize::MAX);
     if actual_bytes > max_bytes {
         return Err(AssetError::PayloadTooLarge {
@@ -377,7 +379,8 @@ fn read_bounded_bytes_file(
             actual_bytes,
         });
     }
-    let raw = fs::read(path).map_err(|err| AssetError::io(format!("read {}", path.display()), &err))?;
+    let raw =
+        fs::read(path).map_err(|err| AssetError::io(format!("read {}", path.display()), &err))?;
     if raw.len() > max_bytes {
         return Err(AssetError::PayloadTooLarge {
             category,
@@ -408,13 +411,13 @@ impl CustomPaletteAsset {
                 message: "palette specification must be a JSON object".into(),
             });
         };
-        let raw_id = root
-            .get("id")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| AssetError::Validation {
-                category: AssetCategory::Palette,
-                message: "missing required string `id`".into(),
-            })?;
+        let raw_id =
+            root.get("id")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| AssetError::Validation {
+                    category: AssetCategory::Palette,
+                    message: "missing required string `id`".into(),
+                })?;
         let id = validate_custom_palette_id(raw_id)?;
         let label = resolve_asset_label(
             AssetCategory::Palette,
@@ -459,7 +462,9 @@ impl CustomPaletteAsset {
             };
             let rgb = parse_hex_rgb_color(hex_str).ok_or_else(|| AssetError::Validation {
                 category: AssetCategory::Palette,
-                message: format!("invalid color `{hex_str}` for token `{token}` (expected #RRGGBB)"),
+                message: format!(
+                    "invalid color `{hex_str}` for token `{token}` (expected #RRGGBB)"
+                ),
             })?;
             if !colors.set_token(token, rgb) {
                 return Err(AssetError::Validation {
@@ -536,8 +541,16 @@ impl CustomPaletteAsset {
 /// Compares two `f32` values by normalized IEEE-754 bits (`-0.0 == +0.0`) so validated finite ambient specs satisfy `Eq`.
 #[inline]
 fn f32_canonical_eq(a: f32, b: f32) -> bool {
-    let ab = if a == 0.0 { 0.0f32.to_bits() } else { a.to_bits() };
-    let bb = if b == 0.0 { 0.0f32.to_bits() } else { b.to_bits() };
+    let ab = if a == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        a.to_bits()
+    };
+    let bb = if b == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        b.to_bits()
+    };
     ab == bb
 }
 
@@ -810,28 +823,31 @@ impl CustomAmbientSpec {
         if !self.speed.is_finite() || !(0.1..=4.0).contains(&self.speed) {
             return Err(AssetError::Validation {
                 category: AssetCategory::Ambient,
-                message: format!("`speed` must be finite within 0.1..=4.0, got {}", self.speed),
+                message: format!(
+                    "`speed` must be finite within 0.1..=4.0, got {}",
+                    self.speed
+                ),
             });
         }
         if self.gradient.is_empty() || self.gradient.len() > MAX_AMBIENT_GRADIENT_STOPS {
             return Err(AssetError::Validation {
                 category: AssetCategory::Ambient,
-                message: format!(
-                    "`gradient` must contain 1..={MAX_AMBIENT_GRADIENT_STOPS} stops"
-                ),
+                message: format!("`gradient` must contain 1..={MAX_AMBIENT_GRADIENT_STOPS} stops"),
             });
         }
         for stop in &mut self.gradient {
             if !stop.pos.is_finite() || !(0.0..=1.0).contains(&stop.pos) {
                 return Err(AssetError::Validation {
                     category: AssetCategory::Ambient,
-                    message: format!("gradient stop `pos` must be within 0.0..=1.0, got {}", stop.pos),
+                    message: format!(
+                        "gradient stop `pos` must be within 0.0..=1.0, got {}",
+                        stop.pos
+                    ),
                 });
             }
             stop.color &= 0x00FF_FFFF;
         }
-        self.gradient
-            .sort_by(|a, b| a.pos.total_cmp(&b.pos));
+        self.gradient.sort_by(|a, b| a.pos.total_cmp(&b.pos));
 
         if self.layers.len() > MAX_AMBIENT_WAVE_LAYERS {
             return Err(AssetError::Validation {
@@ -933,13 +949,13 @@ impl CustomAmbientSpec {
                 message: "ambient specification must be a JSON object".into(),
             });
         };
-        let raw_id = root
-            .get("id")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| AssetError::Validation {
-                category: AssetCategory::Ambient,
-                message: "missing required string `id`".into(),
-            })?;
+        let raw_id =
+            root.get("id")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| AssetError::Validation {
+                    category: AssetCategory::Ambient,
+                    message: "missing required string `id`".into(),
+                })?;
         let id = validate_custom_ambient_id(raw_id)?;
         let label = resolve_asset_label(
             AssetCategory::Ambient,
@@ -1310,10 +1326,7 @@ fn validate_finite_range(name: &str, value: f32, min: f32, max: f32) -> Result<(
 }
 
 /// Parses a required finite `f32` field from a JSON object.
-fn parse_required_f32(
-    obj: &BTreeMap<String, JsonValue>,
-    key: &str,
-) -> Result<f32, AssetError> {
+fn parse_required_f32(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<f32, AssetError> {
     let raw = obj
         .get(key)
         .and_then(JsonValue::as_f64)
@@ -1566,7 +1579,9 @@ impl CustomBuddyFrameInput {
             }
             other => Err(AssetError::Validation {
                 category: AssetCategory::Buddy,
-                message: format!("unsupported frame format `{other}` (expected pixel_grid, rgba, or png)"),
+                message: format!(
+                    "unsupported frame format `{other}` (expected pixel_grid, rgba, or png)"
+                ),
             }),
         }
     }
@@ -1840,7 +1855,9 @@ impl CustomBuddyAsset {
         if obj.is_empty() {
             return Err(AssetError::Validation {
                 category: AssetCategory::Buddy,
-                message: "`frames` must define at least one state (for example `idle` or `working`)".into(),
+                message:
+                    "`frames` must define at least one state (for example `idle` or `working`)"
+                        .into(),
             });
         }
         let mut out = BTreeMap::new();
@@ -1912,19 +1929,17 @@ impl CustomBuddyAsset {
                 version,
             });
         }
-        let manifest_id = root
-            .get("id")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| AssetError::Validation {
-                category: AssetCategory::Buddy,
-                message: "missing required string `id` in manifest".into(),
-            })?;
+        let manifest_id =
+            root.get("id")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| AssetError::Validation {
+                    category: AssetCategory::Buddy,
+                    message: "missing required string `id` in manifest".into(),
+                })?;
         if manifest_id != id {
             return Err(AssetError::Validation {
                 category: AssetCategory::Buddy,
-                message: format!(
-                    "manifest id `{manifest_id}` does not match directory `{id}`"
-                ),
+                message: format!("manifest id `{manifest_id}` does not match directory `{id}`"),
             });
         }
         let label = resolve_asset_label(
@@ -2211,10 +2226,7 @@ fn decode_pixel_grid(
 
 /// Validates RGBA frame dimensions (`1..=MAX_CUSTOM_SPRITE_DIM`) and exact byte length (`PROG-064`).
 fn validate_rgba_frame(width: u32, height: u32, rgba: &[u8]) -> Result<(), AssetError> {
-    if width == 0
-        || height == 0
-        || width > MAX_CUSTOM_SPRITE_DIM
-        || height > MAX_CUSTOM_SPRITE_DIM
+    if width == 0 || height == 0 || width > MAX_CUSTOM_SPRITE_DIM || height > MAX_CUSTOM_SPRITE_DIM
     {
         return Err(AssetError::Validation {
             category: AssetCategory::Buddy,
@@ -2267,10 +2279,7 @@ fn validate_png_header(bytes: &[u8]) -> Result<(u32, u32), AssetError> {
     }
     let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
     let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    if width == 0
-        || height == 0
-        || width > MAX_CUSTOM_SPRITE_DIM
-        || height > MAX_CUSTOM_SPRITE_DIM
+    if width == 0 || height == 0 || width > MAX_CUSTOM_SPRITE_DIM || height > MAX_CUSTOM_SPRITE_DIM
     {
         return Err(AssetError::Validation {
             category: AssetCategory::Buddy,
@@ -2384,7 +2393,11 @@ pub fn slice_strip_pose_frames(
     }
     let expected_sheet_bytes = usize::try_from(sheet_width)
         .ok()
-        .and_then(|w| usize::try_from(sheet_height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|w| {
+            usize::try_from(sheet_height)
+                .ok()
+                .and_then(|h| w.checked_mul(h))
+        })
         .and_then(|pixels| pixels.checked_mul(RGBA_BYTES_PER_PIXEL))
         .ok_or_else(|| AssetError::Validation {
             category: AssetCategory::BuddyPack,
@@ -2416,12 +2429,13 @@ pub fn slice_strip_pose_frames(
     }
 
     let slice_row = |row_index: u32| -> Result<Vec<CustomSpriteGrid>, AssetError> {
-        let src_y_base = row_index
-            .checked_mul(frame_height)
-            .ok_or_else(|| AssetError::Validation {
-                category: AssetCategory::BuddyPack,
-                message: "pack strip row offset overflow".into(),
-            })? as usize;
+        let src_y_base =
+            row_index
+                .checked_mul(frame_height)
+                .ok_or_else(|| AssetError::Validation {
+                    category: AssetCategory::BuddyPack,
+                    message: "pack strip row offset overflow".into(),
+                })? as usize;
         let fw = frame_width as usize;
         let fh = frame_height as usize;
         let sw = sheet_width as usize;
@@ -2439,12 +2453,13 @@ pub fn slice_strip_pose_frames(
                 })?;
                 frame_rgba.extend_from_slice(slice);
             }
-            let grid = CustomSpriteGrid::new(frame_width, frame_height, frame_rgba).map_err(
-                |err| AssetError::Validation {
-                    category: AssetCategory::BuddyPack,
-                    message: err.to_string(),
-                },
-            )?;
+            let grid =
+                CustomSpriteGrid::new(frame_width, frame_height, frame_rgba).map_err(|err| {
+                    AssetError::Validation {
+                        category: AssetCategory::BuddyPack,
+                        message: err.to_string(),
+                    }
+                })?;
             frames.push(grid);
         }
         Ok(frames)
@@ -2542,13 +2557,13 @@ impl LocalBuddyPackAsset {
                 version,
             });
         }
-        let manifest_id = root
-            .get("id")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| AssetError::Validation {
-                category: AssetCategory::BuddyPack,
-                message: "pack.json missing required string `id`".into(),
-            })?;
+        let manifest_id =
+            root.get("id")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| AssetError::Validation {
+                    category: AssetCategory::BuddyPack,
+                    message: "pack.json missing required string `id`".into(),
+                })?;
         if manifest_id != id {
             return Err(AssetError::Validation {
                 category: AssetCategory::BuddyPack,
@@ -2601,13 +2616,12 @@ impl LocalBuddyPackAsset {
                     message: "each pack character entry must be a JSON object".into(),
                 });
             };
-            let raw_char_id =
-                obj.get("id")
-                    .and_then(JsonValue::as_str)
-                    .ok_or_else(|| AssetError::Validation {
-                        category: AssetCategory::BuddyPack,
-                        message: "pack character missing required string `id`".into(),
-                    })?;
+            let raw_char_id = obj.get("id").and_then(JsonValue::as_str).ok_or_else(|| {
+                AssetError::Validation {
+                    category: AssetCategory::BuddyPack,
+                    message: "pack character missing required string `id`".into(),
+                }
+            })?;
             let char_id = validate_asset_id(raw_char_id)?;
             if !seen_ids.insert(char_id.clone()) {
                 return Err(AssetError::Validation {
@@ -2633,9 +2647,7 @@ impl LocalBuddyPackAsset {
             let frame_height = parse_pack_frame_dim(obj.get("frame_height"), "frame_height")?;
             let frames_per_pose = match obj.get("frames_per_pose") {
                 None | Some(JsonValue::Null) => 1usize,
-                Some(JsonValue::Integer(n))
-                    if *n >= 1 && *n <= MAX_PACK_FRAMES_PER_POSE as i64 =>
-                {
+                Some(JsonValue::Integer(n)) if *n >= 1 && *n <= MAX_PACK_FRAMES_PER_POSE as i64 => {
                     *n as usize
                 }
                 Some(_) => {
@@ -2875,11 +2887,7 @@ fn validate_pack_strip_png_header(
     }
     let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
     let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    if width == 0
-        || height == 0
-        || width > MAX_PACK_STRIP_DIM
-        || height > MAX_PACK_STRIP_DIM
-    {
+    if width == 0 || height == 0 || width > MAX_PACK_STRIP_DIM || height > MAX_PACK_STRIP_DIM {
         return Err(AssetError::Validation {
             category: AssetCategory::BuddyPack,
             message: format!(
@@ -3159,7 +3167,10 @@ impl AssetRegistry {
     }
 
     /// Validates and atomically persists a custom palette into `assets/palettes/<id>.json`.
-    pub fn save_palette(&mut self, palette: CustomPaletteAsset) -> Result<CustomPaletteAsset, AssetError> {
+    pub fn save_palette(
+        &mut self,
+        palette: CustomPaletteAsset,
+    ) -> Result<CustomPaletteAsset, AssetError> {
         let id = validate_custom_palette_id(&palette.id)?;
         let label = resolve_asset_label(AssetCategory::Palette, &id, Some(&palette.label))?;
         if !self.palettes.contains_key(&id) && self.palettes.len() >= MAX_ASSETS_PER_CATEGORY {
@@ -3194,10 +3205,14 @@ impl AssetRegistry {
     /// Deletes a saved custom palette from memory and `assets/palettes/<id>.json`.
     pub fn delete_palette(&mut self, raw_id: &str) -> Result<CustomPaletteAsset, AssetError> {
         let id = validate_custom_palette_id(raw_id)?;
-        let existing = self.palettes.get(&id).cloned().ok_or_else(|| AssetError::NotFound {
-            category: AssetCategory::Palette,
-            id: id.clone(),
-        })?;
+        let existing = self
+            .palettes
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| AssetError::NotFound {
+                category: AssetCategory::Palette,
+                id: id.clone(),
+            })?;
         if let Some(root_dir) = &self.root_dir {
             let path = root_dir.join(PALETTES_SUBDIR).join(format!("{id}.json"));
             reject_if_symlink(&path)?;
@@ -3214,7 +3229,10 @@ impl AssetRegistry {
     }
 
     /// Validates and atomically persists a custom procedural ambient into `assets/ambients/<id>.json`.
-    pub fn save_ambient(&mut self, mut spec: CustomAmbientSpec) -> Result<CustomAmbientSpec, AssetError> {
+    pub fn save_ambient(
+        &mut self,
+        mut spec: CustomAmbientSpec,
+    ) -> Result<CustomAmbientSpec, AssetError> {
         spec.validate()?;
         if !self.ambients.contains_key(&spec.id) && self.ambients.len() >= MAX_ASSETS_PER_CATEGORY {
             return Err(AssetError::LimitExceeded {
@@ -3231,7 +3249,9 @@ impl AssetRegistry {
             });
         }
         if let Some(root_dir) = &self.root_dir {
-            let path = root_dir.join(AMBIENTS_SUBDIR).join(format!("{}.json", spec.id));
+            let path = root_dir
+                .join(AMBIENTS_SUBDIR)
+                .join(format!("{}.json", spec.id));
             reject_if_symlink(&path)?;
             write_text_file_atomic(&path, &payload)
                 .map_err(|(context, err)| AssetError::io(context, &err))?;
@@ -3243,10 +3263,14 @@ impl AssetRegistry {
     /// Deletes a saved custom ambient from memory and `assets/ambients/<id>.json`.
     pub fn delete_ambient(&mut self, raw_id: &str) -> Result<CustomAmbientSpec, AssetError> {
         let id = validate_custom_ambient_id(raw_id)?;
-        let existing = self.ambients.get(&id).cloned().ok_or_else(|| AssetError::NotFound {
-            category: AssetCategory::Ambient,
-            id: id.clone(),
-        })?;
+        let existing = self
+            .ambients
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| AssetError::NotFound {
+                category: AssetCategory::Ambient,
+                id: id.clone(),
+            })?;
         if let Some(root_dir) = &self.root_dir {
             let path = root_dir.join(AMBIENTS_SUBDIR).join(format!("{id}.json"));
             reject_if_symlink(&path)?;
@@ -3372,10 +3396,14 @@ impl AssetRegistry {
     /// Deletes a saved custom Buddy character from memory and `assets/buddies/<id>/`.
     pub fn delete_buddy_sprite(&mut self, raw_id: &str) -> Result<CustomBuddyAsset, AssetError> {
         let id = validate_asset_id(raw_id)?;
-        let existing = self.buddies.get(&id).cloned().ok_or_else(|| AssetError::NotFound {
-            category: AssetCategory::Buddy,
-            id: id.clone(),
-        })?;
+        let existing = self
+            .buddies
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| AssetError::NotFound {
+                category: AssetCategory::Buddy,
+                id: id.clone(),
+            })?;
         if let Some(root_dir) = &self.root_dir {
             let buddy_dir = root_dir.join(BUDDIES_SUBDIR).join(&id);
             reject_if_symlink(&buddy_dir)?;
@@ -3402,7 +3430,8 @@ impl AssetRegistry {
             Err(err) => return Err(AssetError::io(format!("read {}", dir.display()), &err)),
         };
         for entry in entries {
-            let entry = entry.map_err(|err| AssetError::io(format!("read {}", dir.display()), &err))?;
+            let entry =
+                entry.map_err(|err| AssetError::io(format!("read {}", dir.display()), &err))?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
@@ -3434,7 +3463,8 @@ impl AssetRegistry {
             Err(err) => return Err(AssetError::io(format!("read {}", dir.display()), &err)),
         };
         for entry in entries {
-            let entry = entry.map_err(|err| AssetError::io(format!("read {}", dir.display()), &err))?;
+            let entry =
+                entry.map_err(|err| AssetError::io(format!("read {}", dir.display()), &err))?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
@@ -3466,7 +3496,8 @@ impl AssetRegistry {
             Err(err) => return Err(AssetError::io(format!("read {}", dir.display()), &err)),
         };
         for entry in entries {
-            let entry = entry.map_err(|err| AssetError::io(format!("read {}", dir.display()), &err))?;
+            let entry =
+                entry.map_err(|err| AssetError::io(format!("read {}", dir.display()), &err))?;
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;

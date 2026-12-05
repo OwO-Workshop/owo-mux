@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::domain::{
@@ -109,12 +109,12 @@ impl ConfiguredMuxApp {
     /// Falls back to a validated bundle stem, `title`, or `id` for `app_name` when neither
     /// `bundle_id`, `app_name`, nor `pid` is present so `.app` launches stay focusable.
     pub fn to_external_app_target(&self, pid: Option<u32>) -> Result<ExternalAppTarget, CoreError> {
-        let fallback_app_name = if self.bundle_id.is_none() && self.app_name.is_none() && pid.is_none()
-        {
-            derive_fallback_app_name(self)
-        } else {
-            None
-        };
+        let fallback_app_name =
+            if self.bundle_id.is_none() && self.app_name.is_none() && pid.is_none() {
+                derive_fallback_app_name(self)
+            } else {
+                None
+            };
         let app_name = self.app_name.clone().or(fallback_app_name);
         ExternalAppTarget::new(self.bundle_id.clone(), app_name, pid, None)
     }
@@ -198,7 +198,11 @@ pub fn resolve_launch_invocation(
     home_dir: Option<&Path>,
 ) -> Result<(PathBuf, Vec<String>), CoreError> {
     app.validate()?;
-    let expanded = expand_command_path(&app.command, home_dir, &format!("mux.apps.{}.command", app.id))?;
+    let expanded = expand_command_path(
+        &app.command,
+        home_dir,
+        &format!("mux.apps.{}.command", app.id),
+    )?;
     if is_app_bundle_path(&expanded) {
         let expanded_str = expanded.to_str().ok_or_else(|| CoreError::InvalidConfig {
             key: format!("mux.apps.{}.command", app.id),
@@ -422,7 +426,22 @@ pub fn parse_mux_apps_toml(toml_source: &str) -> Result<Vec<ConfiguredMuxApp>, C
 const fn is_forbidden_command_metachar(ch: char) -> bool {
     matches!(
         ch,
-        ';' | '|' | '&' | '$' | '`' | '>' | '<' | '(' | ')' | '{' | '}' | '\\' | '"' | '\'' | '*' | '?' | '!'
+        ';' | '|'
+            | '&'
+            | '$'
+            | '`'
+            | '>'
+            | '<'
+            | '('
+            | ')'
+            | '{'
+            | '}'
+            | '\\'
+            | '"'
+            | '\''
+            | '*'
+            | '?'
+            | '!'
     )
 }
 
@@ -444,7 +463,9 @@ fn validate_mux_app_title(raw: &str, key: &str) -> Result<String, CoreError> {
     if trimmed.chars().count() > MAX_MUX_APP_TITLE_CHARS {
         return Err(CoreError::InvalidConfig {
             key: key.into(),
-            message: format!("title exceeds maximum length of {MAX_MUX_APP_TITLE_CHARS} characters"),
+            message: format!(
+                "title exceeds maximum length of {MAX_MUX_APP_TITLE_CHARS} characters"
+            ),
         });
     }
     Ok(trimmed.to_string())
@@ -565,7 +586,9 @@ fn validate_mux_app_args(args: &[String], key: &str) -> Result<(), CoreError> {
         if arg.len() > MAX_MUX_APP_ARG_BYTES {
             return Err(CoreError::InvalidConfig {
                 key: key.into(),
-                message: format!("args entry exceeds maximum length of {MAX_MUX_APP_ARG_BYTES} bytes"),
+                message: format!(
+                    "args entry exceeds maximum length of {MAX_MUX_APP_ARG_BYTES} bytes"
+                ),
             });
         }
     }
@@ -697,8 +720,9 @@ fn expand_command_path(
         {
             return Err(CoreError::InvalidConfig {
                 key: key.into(),
-                message: "home directory path must be an absolute path without `..` or control bytes"
-                    .into(),
+                message:
+                    "home directory path must be an absolute path without `..` or control bytes"
+                        .into(),
             });
         }
         return Ok(home.join(rest));

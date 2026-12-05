@@ -198,7 +198,13 @@ pub(crate) fn render_speak_install_card(
     let expanded = lifecycle.is_learn_more_expanded(OwOAddonId::Speak);
     let error = lifecycle.last_error(OwOAddonId::Speak).map(str::to_string);
 
-    let mut actions = div().w_full().min_w_0().flex().flex_wrap().items_center().gap_1p5();
+    let mut actions = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1p5();
     actions = actions.child(
         div()
             .id("context-speak-install-button")
@@ -298,9 +304,17 @@ pub(crate) fn render_control_context_panel(
     let installed = lifecycle.is_installed(OwOAddonId::Control);
     let busy = lifecycle.busy_action(OwOAddonId::Control);
     let expanded = lifecycle.is_learn_more_expanded(OwOAddonId::Control);
-    let error = lifecycle.last_error(OwOAddonId::Control).map(str::to_string);
+    let error = lifecycle
+        .last_error(OwOAddonId::Control)
+        .map(str::to_string);
 
-    let mut actions = div().w_full().min_w_0().flex().flex_wrap().items_center().gap_1p5();
+    let mut actions = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1p5();
 
     if installed {
         actions = actions.child(
@@ -523,7 +537,11 @@ fn render_learn_more_toggle(
                 shell.toggle_addon_learn_more(addon, cx);
             }),
         )
-        .child(if expanded { "Hide details" } else { "Learn more" })
+        .child(if expanded {
+            "Hide details"
+        } else {
+            "Learn more"
+        })
 }
 
 /// Shared layout container for inline Context Drawer sibling-app install/manage cards (`RULE-027`).

@@ -16,8 +16,8 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::icon_packs::BuddyIconId;
-use crate::owo_ui::OwOUiWebViewTarget;
 use crate::json::{JsonValue, parse_json};
+use crate::owo_ui::OwOUiWebViewTarget;
 use crate::runtime::CockpitRuntime;
 use crate::session_backend::SessionBackend;
 use crate::terminal::TerminalBackend;
