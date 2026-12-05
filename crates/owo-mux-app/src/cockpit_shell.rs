@@ -166,7 +166,7 @@ use crate::panels::{
     render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
     sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
     select_buddy_picker_local_pack, select_buddy_picker_pack,
-    toggle_buddy_character_picker_with_local_pack,
+    toggle_buddy_character_picker_with_local_pack, uses_link_card_preview,
 };
 use crate::persistence_worker::PersistenceWorker;
 use crate::remote_artifact::{
@@ -776,6 +776,8 @@ pub enum SimArtifactPreviewState {
     Ready,
     /// Preview resolution, SSH pull, or offscreen snapshot failed with a diagnostic message.
     Error(String),
+    /// claude.ai link card shown without any webview load (`#383`).
+    LinkCard,
 }
 
 /// Battery lid-close sleep override owned by `CockpitShell` (`#351`); `marker == None` keeps it inert (sim, no `$HOME`).
@@ -2581,6 +2583,7 @@ impl CockpitShell {
             Some(ArtifactPreviewStatus::Error(message)) => {
                 SimArtifactPreviewState::Error(message.clone())
             }
+            Some(ArtifactPreviewStatus::LinkCard) => SimArtifactPreviewState::LinkCard,
         }
     }
 
@@ -13038,7 +13041,7 @@ impl CockpitShell {
         }));
     }
 
-    /// Loads a local file, URL, or remote SSH artifact into the isolated bottom hover preview host after debounce fires (`#236`).
+    /// Loads a local file or remote SSH artifact into the isolated bottom hover preview host after debounce fires (`#236`); claude.ai URLs get a link card with no webview load (`#383`).
     fn activate_debounced_artifact_preview(
         &mut self,
         item: DiscoveredArtifact,
@@ -13046,6 +13049,15 @@ impl CockpitShell {
     ) {
         let key = ArtifactPreviewKey::from_artifact(&item);
         let title = item.title.clone();
+
+        if uses_link_card_preview(&item.target) {
+            self.artifact_preview_snapshot_task = None;
+            self.artifact_snapshotter.cancel();
+            self.artifact_preview_host.close();
+            self.artifact_hover_preview.set_preview_link_card(key, title);
+            self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+            return;
+        }
 
         if let Some((request, fallback_host)) = self.remote_request_for_discovered_artifact(&item) {
             self.start_remote_artifact_preview_fetch(
@@ -13060,7 +13072,10 @@ impl CockpitShell {
         }
 
         let resolved_result: Result<ResolvedArtifact, ArtifactError> = match &item.target {
-            DiscoveredArtifactTarget::Url(url) => ArtifactResolver::resolve_user_input(url),
+            DiscoveredArtifactTarget::Url(_) => Err(ArtifactError::Io {
+                context: "preview claude.ai artifact".into(),
+                message: "URL previews show a link card, never a webview".into(),
+            }),
             DiscoveredArtifactTarget::FilePath(path) => {
                 let cwd = self
                     .runtime

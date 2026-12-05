@@ -132,6 +132,8 @@ pub(crate) enum ArtifactPreviewStatus {
     Ready(Arc<RenderImage>),
     /// Preview resolution, SSH pull, or offscreen snapshot failed; display the concise error fallback inside the slot.
     Error(String),
+    /// claude.ai artifact link shown as a text card; the app webview never loads it, so no claude.ai session is needed or exposed (`#383`).
+    LinkCard,
 }
 
 impl std::fmt::Debug for ArtifactPreviewStatus {
@@ -145,6 +147,7 @@ impl std::fmt::Debug for ArtifactPreviewStatus {
                     .finish()
             }
             Self::Error(message) => f.debug_tuple("Error").field(message).finish(),
+            Self::LinkCard => f.write_str("LinkCard"),
         }
     }
 }
@@ -305,6 +308,15 @@ impl ArtifactHoverPreviewState {
         });
     }
 
+    /// Shows `key` as a link card that opens in the default browser on row click, with no webview load.
+    pub(crate) fn set_preview_link_card(&mut self, key: ArtifactPreviewKey, title: String) {
+        self.active_preview = Some(ActiveArtifactPreview {
+            key,
+            title,
+            status: ArtifactPreviewStatus::LinkCard,
+        });
+    }
+
     /// Marks `key` failed with a concise user-facing fallback error rendered inside the preview box.
     pub(crate) fn set_preview_error(
         &mut self,
@@ -403,6 +415,13 @@ impl ArtifactHoverPreviewState {
         self.fetch_generation = self.fetch_generation.saturating_add(1);
         had_state
     }
+}
+
+/// Returns `true` when hovering `target` shows a link card instead of a webview snapshot.
+///
+/// `http(s)` targets are claude.ai artifact links (the only URLs discovery keeps, `#372`) that need the user's claude.ai session, which the app webview must never hold (`#383`).
+pub(crate) fn uses_link_card_preview(target: &DiscoveredArtifactTarget) -> bool {
+    matches!(target, DiscoveredArtifactTarget::Url(_))
 }
 
 /// Filters out degenerate discovered artifacts whose title is empty, whitespace-only, or dot/ellipsis-only (`RULE-027`).
@@ -876,6 +895,29 @@ fn render_artifact_hover_preview_container(
                     .text_xs()
                     .text_color(rgb(colors.status_error))
                     .child(message.clone()),
+            )
+            .into_any_element(),
+        ArtifactPreviewStatus::LinkCard => div()
+            .id("artifact-hover-preview-link-card")
+            .size_full()
+            .px_2()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.text_primary))
+                    .child("claude.ai artifact"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(colors.text_muted))
+                    .child("Click to open in browser"),
             )
             .into_any_element(),
     };
@@ -1663,5 +1705,42 @@ mod tests {
         fs::remove_file(&cached_html)?;
         assert_eq!(lookup_cached_remote_artifact(&cache, &request), None);
         Ok(())
+    }
+
+    #[test]
+    fn claude_ai_links_get_a_link_card_while_html_targets_get_a_webview_snapshot() {
+        let claude_link = DiscoveredArtifactTarget::Url(
+            "https://claude.ai/artifact/AbCdEfGhIjKlMnOpQrStUv".into(),
+        );
+        assert!(uses_link_card_preview(&claude_link));
+        assert!(!uses_link_card_preview(&DiscoveredArtifactTarget::FilePath(
+            "/workspace/report.html".into()
+        )));
+        assert!(!uses_link_card_preview(&DiscoveredArtifactTarget::RemotePull {
+            host: "devbox".into()
+        }));
+
+        let item = DiscoveredArtifact {
+            dedup_key: "claude-link".into(),
+            session_id: SessionId::new(1),
+            host_id: HostId::new("local"),
+            is_remote_file: false,
+            kind: DiscoveredArtifactKind::Url,
+            source: DiscoveredArtifactSource::Text,
+            title: "Plan".into(),
+            target: claude_link,
+            last_seen_seq: 1,
+        };
+        let key = ArtifactPreviewKey::from_artifact(&item);
+        let mut state = ArtifactHoverPreviewState::new();
+        state.set_preview_link_card(key.clone(), item.title.clone());
+        assert!(matches!(
+            state.active_preview(),
+            Some(ActiveArtifactPreview {
+                key: active_key,
+                status: ArtifactPreviewStatus::LinkCard,
+                ..
+            }) if active_key == &key
+        ));
     }
 }

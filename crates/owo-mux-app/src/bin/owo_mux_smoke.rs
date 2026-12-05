@@ -729,6 +729,12 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                                     })?;
                                 match preview_state {
                                     SimArtifactPreviewState::Ready => break,
+                                    SimArtifactPreviewState::LinkCard => {
+                                        return Err(format!(
+                                            "{}: local HTML fixture shown as a link card",
+                                            spec.name
+                                        ));
+                                    }
                                     SimArtifactPreviewState::Error(msg) => {
                                         return Err(format!(
                                             "{}: artifact hover preview failed: {msg}",
