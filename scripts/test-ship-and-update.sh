@@ -1146,6 +1146,7 @@ EOF
     local gui_pid=$!
     sleep 30 &
     local mcp_pid=$!
+    # shellcheck disable=SC2064 # expand the pids now; they are locals
     trap "kill ${gui_pid} ${mcp_pid} 2>/dev/null || true" EXIT
 
     cat > "${fake_bin_dir}/ps" <<EOF

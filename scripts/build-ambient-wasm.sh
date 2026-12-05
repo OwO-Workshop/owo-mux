@@ -6,7 +6,7 @@ ASSET_DIR="${REPO_ROOT}/crates/owo-mux-app/assets/ambient-wasm"
 SOURCE_RS="${ASSET_DIR}/lib.rs"
 OUTPUT_WASM="${ASSET_DIR}/module.wasm"
 
-if ! rustup target list --installed | grep -qx "wasm32-unknown-unknown"; then
+if ! rustup target list --installed | grep -x "wasm32-unknown-unknown" >/dev/null; then
     echo "error: rustup target wasm32-unknown-unknown is not installed." >&2
     echo "Install it with: rustup target add wasm32-unknown-unknown" >&2
     exit 1

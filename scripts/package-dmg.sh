@@ -263,8 +263,7 @@ MOUNTED_DEV=""
 
 detach_volume() {
     local target="$1"
-    local attempt
-    for attempt in 1 2 3 4 5; do
+    for _ in 1 2 3 4 5; do
         if hdiutil detach -quiet "${target}" >/dev/null 2>&1; then
             return 0
         fi
@@ -276,7 +275,7 @@ detach_volume() {
 cleanup() {
     if [[ -n "${MOUNTED_DEV}" ]]; then
         detach_volume "${MOUNTED_DEV}"
-    elif [[ -n "${MOUNTED_VOLUME}" ]] && mount | grep -Fq "on ${MOUNTED_VOLUME} ("; then
+    elif [[ -n "${MOUNTED_VOLUME}" ]] && mount | grep -F "on ${MOUNTED_VOLUME} (" >/dev/null; then
         detach_volume "${MOUNTED_VOLUME}"
     fi
     rm -rf "${WORK_DIR}"
@@ -419,7 +418,7 @@ if ! is_headless && [[ ! -e "/Volumes/${APP_NAME}" ]] && command -v "${CREATE_DM
         BUILT_WITH_CREATE_DMG=1
     else
         echo "warning: create-dmg failed ($(tail -n 3 "${CREATE_DMG_LOG}" | tr '\n' ' ')); falling back to hdiutil packager" >&2
-        if mount | grep -Fq "on /Volumes/${APP_NAME} ("; then
+        if mount | grep -F "on /Volumes/${APP_NAME} (" >/dev/null; then
             detach_volume "/Volumes/${APP_NAME}"
         fi
         rm -f "${DMG_STAGE}"
