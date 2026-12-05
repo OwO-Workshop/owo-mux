@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use crate::agent_detect::INTERACTIVE_SHELL_COMMANDS;
+use crate::agent_shim::{insert_status_line_into_settings, status_line_settings_value};
 use crate::error::CoreError;
-use crate::input::shell_single_quote;
 use crate::json::{JsonValue, parse_json};
 use crate::tickets::{
     array_brackets_balanced, parse_toml_key, parse_toml_string, parse_toml_string_array,
@@ -86,6 +86,8 @@ pub struct StatusLineHook {
     pub user_settings_files: Vec<String>,
     /// Settings files relative to the session working directory that may declare a `statusLine`.
     pub project_settings_files: Vec<String>,
+    /// Leading subcommands (e.g. `mcp`) that take no settings flag, so wrapped launches pass them through untouched.
+    pub passthrough_subcommands: Vec<String>,
 }
 
 /// Returns whether a settings JSON document declares a non-empty `statusLine.command`; `None` when it is not a JSON object.
@@ -348,9 +350,10 @@ impl AgentRegistry {
     }
 
     /// Prepends `<settings_flag> {"statusLine":…}` pointing at `script` when `agent_id_or_cmd` resolves to a
-    /// built-in profile with a `StatusLineHook`, `args` lack that flag, and no user or project settings file
-    /// declares a `statusLine`. `NotFound` files count as empty; any other read or parse failure skips the
-    /// injection so a user's own statusline is never overridden (the flag's settings win over theirs).
+    /// built-in profile with a `StatusLineHook`, `args` lack that flag and start with no passthrough subcommand
+    /// (`mcp`, `config`, …), and no user or project settings file declares a `statusLine`. `NotFound` files count
+    /// as empty; any other read or parse failure skips the injection so a user's own statusline is never
+    /// overridden (the flag's settings win over theirs).
     pub fn apply_status_line_settings(
         &self,
         agent_id_or_cmd: &str,
@@ -360,19 +363,20 @@ impl AgentRegistry {
         cwd: Option<&Path>,
         read_settings: impl Fn(&Path) -> io::Result<String>,
     ) -> Vec<String> {
-        let Some(script) = script.to_str() else {
+        let Some(status_line) = status_line_settings_value(script) else {
             return args;
         };
-        let Some(hook) = self
-            .resolve_profile(agent_id_or_cmd)
-            .and_then(|profile| profile.status_line.as_ref())
-        else {
+        let Some(hook) = self.status_line_hook(agent_id_or_cmd) else {
             return args;
         };
         let flag_with_value = format!("{}=", hook.settings_flag);
-        if args
-            .iter()
-            .any(|arg| arg == &hook.settings_flag || arg.starts_with(&flag_with_value))
+        let passthrough = args
+            .first()
+            .is_some_and(|first| hook.passthrough_subcommands.contains(first));
+        if passthrough
+            || args
+                .iter()
+                .any(|arg| arg == &hook.settings_flag || arg.starts_with(&flag_with_value))
         {
             return args;
         }
@@ -393,19 +397,41 @@ impl AgentRegistry {
         if declared_or_unknown {
             return args;
         }
-        let status_line = JsonValue::Object(BTreeMap::from([
-            ("type".to_string(), JsonValue::String("command".to_string())),
-            (
-                "command".to_string(),
-                JsonValue::String(shell_single_quote(script)),
-            ),
-        ]));
         let settings = JsonValue::Object(BTreeMap::from([("statusLine".to_string(), status_line)]));
         args.splice(
             0..0,
             [hook.settings_flag.clone(), settings.to_json_string()],
         );
         args
+    }
+
+    /// Returns the user settings file a one-click "Enable OwO status line" would edit for `agent_id_or_cmd`, or
+    /// `None` when it already holds a `statusLine` key or can't take one (unreadable, not a JSON object) (`#371`).
+    pub fn status_line_enable_target(
+        &self,
+        agent_id_or_cmd: &str,
+        home: &Path,
+        read_settings: impl Fn(&Path) -> io::Result<String>,
+    ) -> Option<PathBuf> {
+        let path = home.join(
+            self.status_line_hook(agent_id_or_cmd)?
+                .user_settings_files
+                .first()?,
+        );
+        let raw = match read_settings(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(_) => return None,
+        };
+        matches!(
+            insert_status_line_into_settings(&raw, Path::new("statusline.py")),
+            Ok(Some(_))
+        )
+        .then_some(path)
+    }
+
+    fn status_line_hook(&self, agent_id_or_cmd: &str) -> Option<&StatusLineHook> {
+        self.resolve_profile(agent_id_or_cmd)?.status_line.as_ref()
     }
 
     /// Prepends `<session_id_flag> <session_id>` when `agent_id_or_cmd` resolves to a built-in profile with a
@@ -890,6 +916,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
                 settings_flag: "--settings".to_string(),
                 user_settings_files: vec![".gemini/antigravity-cli/settings.json".to_string()],
                 project_settings_files: Vec::new(),
+                passthrough_subcommands: Vec::new(),
             }),
             session_id_flag: None,
         },
@@ -912,6 +939,7 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
                     ".claude/settings.json".to_string(),
                     ".claude/settings.local.json".to_string(),
                 ],
+                passthrough_subcommands: CLAUDE_SUBCOMMANDS.map(str::to_string).to_vec(),
             }),
             session_id_flag: Some("--session-id".to_string()),
         },

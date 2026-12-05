@@ -1,5 +1,6 @@
 //! GPUI desktop shell and real macOS adapters for OwO Mux (`owo-mux`).
 
+pub mod agent_shim;
 pub mod agent_sprites;
 pub(crate) mod app_adapters;
 pub mod artifact_server;
@@ -145,6 +146,7 @@ pub fn launch_app() {
 /// `sessions.json` persistence, `tmux -C` client detach, remote artifact cache cleanup, and
 /// `control.sock` cleanup on app quit, and exits if window creation fails.
 pub fn launch_app_with_options(options: LaunchOptions) {
+    agent_shim::install_local_agent_shims();
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("cmd-,", OpenSettings, None),

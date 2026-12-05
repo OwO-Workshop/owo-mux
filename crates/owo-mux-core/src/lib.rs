@@ -1,6 +1,7 @@
 //! Pure-Rust domain model, state machine, and port traits for OwO Mux.
 
 mod agent_detect;
+mod agent_shim;
 mod agents;
 mod ambient;
 mod artifact_discovery;
@@ -46,6 +47,10 @@ mod tmux_control;
 pub use agent_detect::{
     AGENT_BUDDY_FRAME_COUNT, CommandClassification, DetectedAgentKind, INTERACTIVE_SHELL_COMMANDS,
     SessionAgentDetector, classify_foreground_command, classify_title, is_idle_shell_command,
+};
+pub use agent_shim::{
+    enable_status_line_in_settings_file, find_real_agent_binary, insert_status_line_into_settings,
+    resolve_harness_status_line_script,
 };
 pub use agents::{
     AgentProfile, AgentRegistry, BASE_SCRUBBED_PARENT_ENV_VARS, BUILTIN_AGENT_IDS,

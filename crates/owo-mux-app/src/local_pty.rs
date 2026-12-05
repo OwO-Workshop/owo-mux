@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{ErrorKind, Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,6 +15,7 @@ use owo_mux_core::{
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use crate::agent_shim::zsh_shim_env;
 use crate::control_socket::{PtyPidProvider, PtySessionPidProvider};
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos, sync_thread_qos_for_active};
 use crate::wakeup::WakeupSignal;
@@ -325,6 +327,7 @@ impl SessionBackend for LocalPtySessionBackend {
         }
 
         // Resolve program, args, and working directory before opening a PTY (PROG-064).
+        let mut shim_env = Vec::new();
         let (program, args, is_interactive_shell) = match config.program {
             Some(explicit_program) => {
                 let trimmed = explicit_program.trim();
@@ -345,6 +348,9 @@ impl SessionBackend for LocalPtySessionBackend {
                     shell_args.push("-l".to_string());
                 }
                 let interactive = is_interactive_shell_invocation(&shell, &shell_args);
+                if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+                    shim_env = zsh_shim_env(&shell, Path::new(&home), std::env::var_os("ZDOTDIR"));
+                }
                 (shell, shell_args, interactive)
             }
         };
@@ -396,6 +402,9 @@ impl SessionBackend for LocalPtySessionBackend {
         command.env("COLORTERM", DEFAULT_COLORTERM);
         command.env("TERM_PROGRAM", DEFAULT_TERM_PROGRAM);
         command.env(OWO_MUX_SESSION_ID_ENV, config.session_id.raw().to_string());
+        for (key, value) in shim_env {
+            command.env(key, value);
+        }
 
         let mut child = pty_pair
             .slave
