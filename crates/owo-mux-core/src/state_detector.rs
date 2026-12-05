@@ -1762,8 +1762,10 @@ fn is_tui_input_prompt_line(lines: &[String], index: usize) -> bool {
             .strip_prefix(glyph)
             .is_some_and(|rest| rest.starts_with(char::is_whitespace))
     });
-    let is_rule =
-        |line: Option<&String>| line.is_some_and(|line| is_divider_or_border_line(line.trim()));
+    // Only the heavy box rules Claude draws, so ASCII `---` around a `> quote` never reads as an input box.
+    let is_rule = |line: Option<&String>| {
+        line.is_some_and(|line| line.trim().chars().all(|ch| matches!(ch, '─' | '━' | '═')))
+    };
     let has_content = |line: &&String| !line.trim().is_empty();
     holds_text
         && is_rule(lines[..index].iter().rev().find(has_content))

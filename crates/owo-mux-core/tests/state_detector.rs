@@ -1626,45 +1626,70 @@ fn detector_error_prompt_transitions_survive_redraws_and_clear_on_retry_or_work(
     );
 }
 
-/// Bottom 14 rows of a real Claude Code 2.1.337 screen (`tmux capture-pane -p`, ANSI stripped, path scrubbed).
-fn claude_code_fixture(name: &str) -> Vec<String> {
-    let text = match name {
-        "idle_placeholder_statusline" => {
-            include_str!("fixtures/claude_code/idle_placeholder_statusline.txt")
-        }
-        "idle_draft_statusline" => include_str!("fixtures/claude_code/idle_draft_statusline.txt"),
-        "idle_done_statusline" => include_str!("fixtures/claude_code/idle_done_statusline.txt"),
-        "idle_done_plain" => include_str!("fixtures/claude_code/idle_done_plain.txt"),
-        "working_thinking_statusline" => {
-            include_str!("fixtures/claude_code/working_thinking_statusline.txt")
-        }
-        "working_thinking_plain" => include_str!("fixtures/claude_code/working_thinking_plain.txt"),
-        "working_wide_statusline" => {
-            include_str!("fixtures/claude_code/working_wide_statusline.txt")
-        }
-        _ => "",
-    };
-    text.lines().map(str::to_string).collect()
-}
-
 #[test]
 fn detector_classifies_real_claude_code_screens_with_and_without_harness_statusline() {
+    // Bottom 14 rows of real Claude Code 2.1.337 screens (`tmux capture-pane -p`, ANSI stripped, path scrubbed).
     let cases = [
-        ("idle_placeholder_statusline", ViewportActivity::IdlePrompt),
-        ("idle_draft_statusline", ViewportActivity::IdlePrompt),
-        ("idle_done_statusline", ViewportActivity::IdlePrompt),
-        ("idle_done_plain", ViewportActivity::IdlePrompt),
-        ("working_thinking_statusline", ViewportActivity::ActiveWork),
-        ("working_thinking_plain", ViewportActivity::ActiveWork),
-        ("working_wide_statusline", ViewportActivity::ActiveWork),
+        (
+            "idle_placeholder_statusline",
+            include_str!("fixtures/claude_code/idle_placeholder_statusline.txt"),
+            ViewportActivity::IdlePrompt,
+        ),
+        (
+            "idle_draft_statusline",
+            include_str!("fixtures/claude_code/idle_draft_statusline.txt"),
+            ViewportActivity::IdlePrompt,
+        ),
+        (
+            "idle_done_statusline",
+            include_str!("fixtures/claude_code/idle_done_statusline.txt"),
+            ViewportActivity::IdlePrompt,
+        ),
+        (
+            "idle_done_plain",
+            include_str!("fixtures/claude_code/idle_done_plain.txt"),
+            ViewportActivity::IdlePrompt,
+        ),
+        (
+            "error_api_statusline",
+            include_str!("fixtures/claude_code/error_api_statusline.txt"),
+            ViewportActivity::ErrorPrompt,
+        ),
+        (
+            "working_thinking_statusline",
+            include_str!("fixtures/claude_code/working_thinking_statusline.txt"),
+            ViewportActivity::ActiveWork,
+        ),
+        (
+            "working_thinking_plain",
+            include_str!("fixtures/claude_code/working_thinking_plain.txt"),
+            ViewportActivity::ActiveWork,
+        ),
+        (
+            "working_wide_statusline",
+            include_str!("fixtures/claude_code/working_wide_statusline.txt"),
+            ViewportActivity::ActiveWork,
+        ),
     ];
-    for (name, expected) in cases {
-        let lines = claude_code_fixture(name);
-        assert!(!lines.is_empty(), "missing fixture {name}");
+    for (name, text, expected) in cases {
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
         assert_eq!(
             SessionStateDetector::classify_viewport_activity(&lines),
             expected,
             "fixture {name}"
+        );
+    }
+
+    let to_lines = |slice: &[&str]| -> Vec<String> { slice.iter().map(|s| (*s).into()).collect() };
+    let not_input_box_cases: [&[&str]; 2] = [
+        &["---", "> Note: this rewrites history", "---"],
+        &["› Explain this codebase", "", "  ⏎ send   ⌃J newline"],
+    ];
+    for lines in not_input_box_cases {
+        assert_eq!(
+            SessionStateDetector::classify_viewport_activity(&to_lines(lines)),
+            ViewportActivity::Unknown,
+            "{lines:?}"
         );
     }
 }
@@ -1680,7 +1705,10 @@ fn runtime_settles_fresh_claude_code_session_at_placeholder_prompt_to_stopped()
             foreground_job_active: true,
         }),
     )?;
-    let screen = claude_code_fixture("idle_placeholder_statusline").join("\r\n");
+    let screen = include_str!("fixtures/claude_code/idle_placeholder_statusline.txt")
+        .lines()
+        .collect::<Vec<_>>()
+        .join("\r\n");
     runtime
         .session_backend_mut()
         .push_output(session_id, format!("\x1b[2J\x1b[H{screen}").into_bytes())?;
