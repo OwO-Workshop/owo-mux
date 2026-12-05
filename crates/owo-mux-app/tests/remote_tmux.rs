@@ -1531,6 +1531,11 @@ fn sim_local_tmux_adopts_dead_panes_on_startup_and_avoids_phantom_resurrection_a
     responder
         .join()
         .map_err(|_| CoreError::backend("responder", "panicked"))??;
+    // Spawn is async and the responder can finish before the worker binds `%1`.
+    let bind_deadline = Instant::now() + Duration::from_secs(5);
+    while multi.session_tmux_pane_id(session1).is_none() && Instant::now() < bind_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(multi.session_tmux_pane_id(session1).as_deref(), Some("%1"));
     assert!(multi.drain_discovered_panes().is_empty());
     Ok(())

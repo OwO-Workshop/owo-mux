@@ -149,8 +149,6 @@ fn run_writer_loop(state: &(Mutex<WriterState>, Condvar), writer: &ClipboardWrit
         lock_state(lock).writing = false;
         cvar.notify_all();
     }
-    lock_state(lock).writing = false;
-    cvar.notify_all();
 }
 
 /// Replaces the general pasteboard contents with `text` as `NSPasteboardTypeString`.
