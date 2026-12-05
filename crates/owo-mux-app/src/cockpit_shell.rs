@@ -227,7 +227,8 @@ const INITIAL_CELL_HEIGHT_PX: u32 = 19;
 const CURSOR_BLINK_HALF_PERIOD_MS: u64 = 530;
 /// Maximum logical width in pixels for the floating bottom-left `Cmd`-hovered URL preview chip.
 const TERMINAL_LINK_PREVIEW_MAX_WIDTH_PX: f32 = 520.0;
-/// Maximum mouse wheel button reports (`64`/`65`) sent per wheel event to prevent PTY flooding during fast trackpad flicks.
+/// Maximum mouse wheel button reports (`64`/`65`) taken from one wheel event to prevent PTY flooding during fast
+/// trackpad flicks; `mouse_reports` may sum several events' notches into one write.
 const MAX_MOUSE_WHEEL_STEPS_PER_EVENT: usize = 20;
 /// Starting counter for numbered Session labels spawned after the initial Session.
 const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
@@ -15172,12 +15173,14 @@ impl CockpitShell {
         let reports = if due_only {
             self.mouse_reports.take_due(now_ms)
         } else {
-            self.mouse_reports.take_all(now_ms)
+            self.mouse_reports.take_all()
         };
-        let sent = reports.into_iter().flatten().fold(false, |sent, report| {
-            self.send_mouse_report(report, cx) | sent
-        });
-        if sent {
+        let [motion, wheel] = reports;
+        if let Some(report) = motion {
+            self.send_mouse_report(report, cx);
+        }
+        // Only a wheel write repaints, as when sent at once; motion just marks the snapshot dirty.
+        if wheel.is_some_and(|report| self.send_mouse_report(report, cx)) {
             self.notify_panels(scroll_dirty_mask(false), cx);
         }
         self.arm_mouse_flush(cx);
@@ -15205,10 +15208,17 @@ impl CockpitShell {
         }));
     }
 
-    /// Writes `report` when its pane is still active; a report for a pane switched away from is dropped.
+    /// Writes `report` and starts its lane's frame. Drops it when its pane is no longer active or the app stopped
+    /// capturing the mouse, since a send cancels pending prompt edits a click may have started meanwhile.
     fn send_mouse_report(&mut self, report: MouseReport, cx: &mut Context<Self>) -> bool {
-        self.runtime.controller().active_session_id() == Some(report.session_id)
-            && self.send_mouse_report_bytes(&report.event, report.surface, report.steps, cx)
+        let sent = self.runtime.controller().active_session_id() == Some(report.session_id)
+            && self.query_active_mouse_tracking(cx)
+            && self.send_mouse_report_bytes(&report.event, report.surface, report.steps, cx);
+        if sent {
+            let now_ms = self.elapsed_ms();
+            self.mouse_reports.mark_sent(&report, now_ms);
+        }
+        sent
     }
 
     /// Encodes `event` `steps` times into one write to the active Session's PTY, recording any backend error.
