@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{
@@ -22,6 +23,7 @@ use owo_mux_core::{
     parse_pane_row, prepare_ssh_control_socket_dir, validate_pane_id, validate_window_id,
 };
 
+use crate::agent_shim::zsh_shim_env;
 use crate::control_socket::{PtyPidProvider, PtySessionPidProvider};
 use crate::local_pty::{
     DEFAULT_COLORTERM, DEFAULT_TERM_PROGRAM, DEFAULT_UTF8_LANG, LocalPtySessionBackend,
@@ -2510,12 +2512,35 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     .or(self.host_config.default_working_directory.as_deref());
                 let session_id_env = config.session_id.raw().to_string();
                 let cmd_result = if self.options.configure_isolated_server {
+                    // Local default shells get the typed-agent statusline shim (`#371`), like the PTY fallback.
+                    let shim_env = match (&config.program, std::env::var_os("HOME")) {
+                        (None, Some(home)) if !home.is_empty() => zsh_shim_env(
+                            &LocalPtySessionBackend::default_login_shell(),
+                            Path::new(&home),
+                            std::env::var_os("ZDOTDIR"),
+                        ),
+                        _ => Vec::new(),
+                    };
+                    let shim_env: Vec<(String, String)> = shim_env
+                        .into_iter()
+                        .filter_map(|(key, value)| {
+                            Some((key.into_string().ok()?, value.into_string().ok()?))
+                        })
+                        .collect();
+                    let env_vars: Vec<(&str, &str)> =
+                        std::iter::once((OWO_MUX_SESSION_ID_ENV, session_id_env.as_str()))
+                            .chain(
+                                shim_env
+                                    .iter()
+                                    .map(|(key, value)| (key.as_str(), value.as_str())),
+                            )
+                            .collect();
                     encode_new_window_with_env(
                         config.title.as_deref(),
                         working_dir,
                         config.program.as_deref(),
                         &config.args,
-                        &[(OWO_MUX_SESSION_ID_ENV, session_id_env.as_str())],
+                        &env_vars,
                     )
                 } else {
                     encode_new_window(
