@@ -5030,43 +5030,41 @@ impl CockpitShell {
                     .assets
                     .stage_buddy_sprite(&id, label, description, states)
                 {
-                    Ok((saved, change)) => match saved.to_character(decode_custom_buddy_png) {
-                        Ok(character) => {
-                            self.enqueue_asset_change(change);
-                            self.custom_buddy_characters
-                                .insert(saved.id.clone(), Arc::clone(&character));
-                            self.buddies
-                                .controller
-                                .refresh_custom_buddy(Arc::clone(&character));
-                            if apply_to_all {
-                                self.buddies.controller.clear_all_sprite_overrides();
+                    Ok((saved, change)) => {
+                        self.enqueue_asset_change(change);
+                        match saved.to_character(decode_custom_buddy_png) {
+                            Ok(character) => {
+                                self.custom_buddy_characters
+                                    .insert(saved.id.clone(), Arc::clone(&character));
                                 self.buddies
                                     .controller
-                                    .set_active_custom_buddy(Some(Arc::clone(&character)));
-                                self.persist_asset_selections_now();
-                                self.persist_sessions_now();
-                            } else if let Some(sid) = session_id {
-                                self.buddies
-                                    .controller
-                                    .set_custom_character_override(sid, character);
-                                self.persist_sessions_now();
+                                    .refresh_custom_buddy(Arc::clone(&character));
+                                if apply_to_all {
+                                    self.buddies.controller.clear_all_sprite_overrides();
+                                    self.buddies
+                                        .controller
+                                        .set_active_custom_buddy(Some(Arc::clone(&character)));
+                                    self.persist_asset_selections_now();
+                                    self.persist_sessions_now();
+                                } else if let Some(sid) = session_id {
+                                    self.buddies
+                                        .controller
+                                        .set_custom_character_override(sid, character);
+                                    self.persist_sessions_now();
+                                }
+                                self.reschedule_deadline_timer_if_sooner(cx);
+                                cx.notify();
+                                let mut out = BTreeMap::new();
+                                out.insert("buddy".into(), saved.summary_to_json());
+                                out.insert("applied_to_all".into(), JsonValue::Bool(apply_to_all));
+                                if let Some(sid) = session_id {
+                                    out.insert("session_id".into(), session_id_to_json(sid));
+                                }
+                                (Ok(JsonValue::Object(out)), true)
                             }
-                            self.reschedule_deadline_timer_if_sooner(cx);
-                            cx.notify();
-                            let mut out = BTreeMap::new();
-                            out.insert("buddy".into(), saved.summary_to_json());
-                            out.insert("applied_to_all".into(), JsonValue::Bool(apply_to_all));
-                            if let Some(sid) = session_id {
-                                out.insert("session_id".into(), session_id_to_json(sid));
-                            }
-                            (Ok(JsonValue::Object(out)), true)
+                            Err(err) => (Err(ControlError::Asset(err)), false),
                         }
-                        Err(err) => {
-                            // the Buddy is registered either way, so its files still go to disk
-                            self.enqueue_asset_change(change);
-                            (Err(ControlError::Asset(err)), false)
-                        }
-                    },
+                    }
                     Err(err) => (Err(ControlError::Asset(err)), false),
                 }
             }
