@@ -1059,7 +1059,7 @@ pub struct CockpitShell {
     ticket_detail_modal: TicketDetailModalState,
     /// Pending interactive Session close confirmation dialog, present only while awaiting user Cancel/Confirm.
     close_confirm_modal: Option<CloseSessionConfirmModal>,
-    /// `true` while the native multi-line paste confirmation prompt is open (GPUI prompts are not re-entrant).
+    /// `true` while the multi-line paste prompt is open; the macOS sheet opens a tick later, so without it a quick double Cmd+V pastes twice.
     paste_confirm_pending: bool,
     /// Active Cmd+S multi-Host System Monitor modal state, present only while open.
     system_monitor: Option<SystemMonitorState>,
@@ -13938,6 +13938,9 @@ impl CockpitShell {
             return;
         };
         let Some(active_id) = self.runtime.controller().active_session_id() else {
+            if closed_menu {
+                cx.notify();
+            }
             return;
         };
         let bracketed = match self.runtime.session_terminal_modes(active_id) {
@@ -13959,7 +13962,7 @@ impl CockpitShell {
         let answer = window.prompt(
             PromptLevel::Warning,
             "Paste multiple lines?",
-            Some("This app has not enabled bracketed paste, so each line will run as its own command."),
+            Some("The program in this terminal has not enabled bracketed paste, so each line will run as its own command."),
             &["Paste", "Cancel"],
             cx,
         );
@@ -13968,8 +13971,14 @@ impl CockpitShell {
             // The shell entity is gone only when its window closed, so there is nothing left to paste into.
             let _ = this.update(cx, |shell, cx| {
                 shell.paste_confirm_pending = false;
-                if confirmed && shell.runtime.controller().active_session_id() == Some(active_id) {
+                if !confirmed {
+                    return;
+                }
+                if shell.runtime.controller().active_session_id() == Some(active_id) {
                     shell.paste_text_to_active(&text, cx);
+                } else {
+                    shell.last_error = Some("Paste cancelled: the active Session changed".into());
+                    cx.notify();
                 }
             });
         })
