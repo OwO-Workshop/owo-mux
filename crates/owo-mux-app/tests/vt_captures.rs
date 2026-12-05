@@ -1,6 +1,5 @@
 //! Checks the scrubbed Claude Code / agy `.vt` byte captures the benches replay (#373).
 
-#[allow(dead_code)]
 #[path = "../benches/common/mod.rs"]
 mod common;
 
