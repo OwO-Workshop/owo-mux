@@ -3035,9 +3035,24 @@ pub enum AssetFileChange {
     Write { path: PathBuf, payload: String },
     /// Remove `path`; a missing file counts as done.
     Remove { path: PathBuf },
+    /// Create `dir`, atomically write each `(file name, bytes)` into it in order, then remove its other files.
+    WriteDir {
+        dir: PathBuf,
+        files: Vec<(String, Vec<u8>)>,
+    },
+    /// Remove `dir` and everything in it; a missing directory counts as done.
+    RemoveDir { dir: PathBuf },
 }
 
 impl AssetFileChange {
+    /// Returns the file or directory this change targets, so a writer can keep one pending change per target.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Write { path, .. } | Self::Remove { path } => path,
+            Self::WriteDir { dir, .. } | Self::RemoveDir { dir } => dir,
+        }
+    }
+
     /// Applies this change synchronously on the calling thread.
     pub fn apply(&self) -> Result<(), AssetError> {
         match self {
@@ -3049,8 +3064,52 @@ impl AssetFileChange {
                 }
                 _ => Ok(()),
             },
+            Self::WriteDir { dir, files } => write_dir_files(dir, files),
+            Self::RemoveDir { dir } => {
+                reject_if_symlink(dir)?;
+                match fs::remove_dir_all(dir) {
+                    Err(err) if err.kind() != ErrorKind::NotFound => {
+                        Err(AssetError::io(format!("remove {}", dir.display()), &err))
+                    }
+                    _ => Ok(()),
+                }
+            }
         }
     }
+}
+
+/// Creates `dir`, atomically writes `files` into it in order, then removes any other regular file left in it.
+fn write_dir_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), AssetError> {
+    reject_if_symlink(dir)?;
+    fs::create_dir_all(dir)
+        .map_err(|err| AssetError::io(format!("create {}", dir.display()), &err))?;
+    for (name, bytes) in files {
+        let path = dir.join(name);
+        reject_if_symlink(&path)?;
+        write_bytes_file_atomic(&path, bytes)
+            .map_err(|(context, err)| AssetError::io(context, &err))?;
+    }
+    let entries =
+        fs::read_dir(dir).map_err(|err| AssetError::io(format!("read {}", dir.display()), &err))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if files.iter().any(|(kept, _)| kept == name_str) {
+            continue;
+        }
+        let path = entry.path();
+        if reject_if_symlink(&path).is_ok() {
+            match fs::remove_file(&path) {
+                Err(err) if err.kind() != ErrorKind::NotFound => {
+                    return Err(AssetError::io(format!("remove {}", path.display()), &err));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Applies `change` when present.
@@ -3103,17 +3162,20 @@ impl AssetRegistry {
         registry.load_palettes_dir(&root_dir.join(PALETTES_SUBDIR))?;
         registry.load_ambients_dir(&root_dir.join(AMBIENTS_SUBDIR))?;
         registry.load_buddies_dir(&root_dir.join(BUDDIES_SUBDIR))?;
-        registry.load_packs_dir(&root_dir.join(PACKS_SUBDIR))?;
+        registry.packs = Self::scan_packs(root_dir)?;
         Ok(registry)
     }
 
-    /// Reloads local Buddy sprite packs from `<root_dir>/packs/` in place without disturbing palettes, ambients, or standalone buddies.
-    pub fn reload_packs(&mut self) -> Result<(), AssetError> {
-        let Some(root_dir) = self.root_dir.clone() else {
-            return Ok(());
-        };
-        self.packs.clear();
-        self.load_packs_dir(&root_dir.join(PACKS_SUBDIR))
+    /// Reads every valid local Buddy sprite pack under `<root_dir>/packs/` without a registry, so a background thread can do the scan.
+    pub fn scan_packs(
+        root_dir: &Path,
+    ) -> Result<BTreeMap<String, LocalBuddyPackAsset>, AssetError> {
+        load_packs_dir(&root_dir.join(PACKS_SUBDIR))
+    }
+
+    /// Swaps in local Buddy sprite packs read by `scan_packs`.
+    pub fn replace_packs(&mut self, packs: BTreeMap<String, LocalBuddyPackAsset>) {
+        self.packs = packs;
     }
 
     /// Loads `assets/selections.json` from `root_dir`, returning defaults if missing (`PROG-074`).
@@ -3413,6 +3475,35 @@ impl AssetRegistry {
         raw_description: Option<String>,
         raw_states: BTreeMap<CustomBuddyState, Vec<CustomBuddyFrameInput>>,
     ) -> Result<CustomBuddyAsset, AssetError> {
+        let (asset, change) =
+            self.prepare_buddy_sprite(raw_id, raw_label, raw_description, raw_states)?;
+        apply_change(change.as_ref())?;
+        self.buddies.insert(asset.id.clone(), asset.clone());
+        Ok(asset)
+    }
+
+    /// Validates and registers a custom Buddy character now, returning its directory write for the caller to apply.
+    pub fn stage_buddy_sprite(
+        &mut self,
+        raw_id: &str,
+        raw_label: Option<String>,
+        raw_description: Option<String>,
+        raw_states: BTreeMap<CustomBuddyState, Vec<CustomBuddyFrameInput>>,
+    ) -> Result<(CustomBuddyAsset, Option<AssetFileChange>), AssetError> {
+        let (asset, change) =
+            self.prepare_buddy_sprite(raw_id, raw_label, raw_description, raw_states)?;
+        self.buddies.insert(asset.id.clone(), asset.clone());
+        Ok((asset, change))
+    }
+
+    /// Validates a custom Buddy character and builds its `assets/buddies/<id>/` write without changing anything.
+    fn prepare_buddy_sprite(
+        &self,
+        raw_id: &str,
+        raw_label: Option<String>,
+        raw_description: Option<String>,
+        raw_states: BTreeMap<CustomBuddyState, Vec<CustomBuddyFrameInput>>,
+    ) -> Result<(CustomBuddyAsset, Option<AssetFileChange>), AssetError> {
         let id = validate_asset_id(raw_id)?;
         let label = resolve_asset_label(AssetCategory::Buddy, &id, raw_label.as_deref())?;
         let description = match raw_description {
@@ -3467,53 +3558,56 @@ impl AssetRegistry {
             });
         }
 
-        if let Some(root_dir) = &self.root_dir {
-            let buddy_dir = root_dir.join(BUDDIES_SUBDIR).join(&id);
-            reject_if_symlink(&buddy_dir)?;
-            fs::create_dir_all(&buddy_dir)
-                .map_err(|err| AssetError::io(format!("create {}", buddy_dir.display()), &err))?;
-
-            let mut written_files: Vec<String> = Vec::new();
-            for (&state, frames) in &asset.states {
-                for (idx, frame) in frames.iter().enumerate() {
-                    let filename = format!("{}_{idx}.{}", state.as_str(), frame.extension());
-                    let frame_path = buddy_dir.join(&filename);
-                    reject_if_symlink(&frame_path)?;
-                    write_bytes_file_atomic(&frame_path, frame.file_bytes())
-                        .map_err(|(context, err)| AssetError::io(context, &err))?;
-                    written_files.push(filename);
-                }
+        let change = match &self.root_dir {
+            Some(root_dir) => {
+                let dir = root_dir.join(BUDDIES_SUBDIR).join(&id);
+                reject_if_symlink(&dir)?;
+                let mut files: Vec<(String, Vec<u8>)> = asset
+                    .states
+                    .iter()
+                    .flat_map(|(state, frames)| {
+                        frames.iter().enumerate().map(move |(idx, frame)| {
+                            (
+                                format!("{}_{idx}.{}", state.as_str(), frame.extension()),
+                                frame.file_bytes().to_vec(),
+                            )
+                        })
+                    })
+                    .collect();
+                files.push((
+                    BUDDY_MANIFEST_FILENAME.to_string(),
+                    manifest_payload.into_bytes(),
+                ));
+                Some(AssetFileChange::WriteDir { dir, files })
             }
-            let manifest_path = buddy_dir.join(BUDDY_MANIFEST_FILENAME);
-            reject_if_symlink(&manifest_path)?;
-            write_text_file_atomic(&manifest_path, &manifest_payload)
-                .map_err(|(context, err)| AssetError::io(context, &err))?;
-
-            if let Ok(entries) = fs::read_dir(&buddy_dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let Some(name_str) = name.to_str() else {
-                        continue;
-                    };
-                    if name_str == BUDDY_MANIFEST_FILENAME
-                        || written_files.iter().any(|kept| kept == name_str)
-                    {
-                        continue;
-                    }
-                    let path = entry.path();
-                    if reject_if_symlink(&path).is_ok() {
-                        let _ = fs::remove_file(&path);
-                    }
-                }
-            }
-        }
-
-        self.buddies.insert(id, asset.clone());
-        Ok(asset)
+            None => None,
+        };
+        Ok((asset, change))
     }
 
     /// Deletes a saved custom Buddy character from memory and `assets/buddies/<id>/`.
     pub fn delete_buddy_sprite(&mut self, raw_id: &str) -> Result<CustomBuddyAsset, AssetError> {
+        let (existing, change) = self.prepare_buddy_sprite_removal(raw_id)?;
+        apply_change(change.as_ref())?;
+        self.buddies.remove(&existing.id);
+        Ok(existing)
+    }
+
+    /// Unregisters a saved custom Buddy character now, returning its directory removal for the caller to apply.
+    pub fn stage_buddy_sprite_removal(
+        &mut self,
+        raw_id: &str,
+    ) -> Result<(CustomBuddyAsset, Option<AssetFileChange>), AssetError> {
+        let (existing, change) = self.prepare_buddy_sprite_removal(raw_id)?;
+        self.buddies.remove(&existing.id);
+        Ok((existing, change))
+    }
+
+    /// Looks up a saved custom Buddy character and builds its directory removal without changing anything.
+    fn prepare_buddy_sprite_removal(
+        &self,
+        raw_id: &str,
+    ) -> Result<(CustomBuddyAsset, Option<AssetFileChange>), AssetError> {
         let id = validate_asset_id(raw_id)?;
         let existing = self
             .buddies
@@ -3523,22 +3617,15 @@ impl AssetRegistry {
                 category: AssetCategory::Buddy,
                 id: id.clone(),
             })?;
-        if let Some(root_dir) = &self.root_dir {
-            let buddy_dir = root_dir.join(BUDDIES_SUBDIR).join(&id);
-            reject_if_symlink(&buddy_dir)?;
-            match fs::remove_dir_all(&buddy_dir) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(AssetError::io(
-                        format!("remove {}", buddy_dir.display()),
-                        &err,
-                    ));
-                }
+        let change = match &self.root_dir {
+            Some(root_dir) => {
+                let dir = root_dir.join(BUDDIES_SUBDIR).join(&id);
+                reject_if_symlink(&dir)?;
+                Some(AssetFileChange::RemoveDir { dir })
             }
-        }
-        self.buddies.remove(&id);
-        Ok(existing)
+            None => None,
+        };
+        Ok((existing, change))
     }
 
     /// Scans `assets/palettes/` and loads valid `<id>.json` files while skipping corrupt files gracefully.
@@ -3639,47 +3726,47 @@ impl AssetRegistry {
         }
         Ok(())
     }
+}
 
-    /// Scans `assets/packs/` and loads valid `<id>/pack.json` directories while skipping corrupt or unsafe entries gracefully.
-    fn load_packs_dir(&mut self, dir: &Path) -> Result<(), AssetError> {
-        if reject_if_symlink(dir).is_err() {
-            return Ok(());
-        }
-        let entries = match fs::read_dir(dir) {
-            Ok(iter) => iter,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(AssetError::io(format!("read {}", dir.display()), &err)),
-        };
-        let mut candidate_dirs: Vec<(String, PathBuf)> = Vec::new();
-        for entry in entries {
-            let entry =
-                entry.map_err(|err| AssetError::io(format!("read {}", dir.display()), &err))?;
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.file_type().is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if validate_asset_id(name).is_err() {
-                continue;
-            }
-            candidate_dirs.push((name.to_string(), path));
-        }
-        candidate_dirs.sort_by(|(a, _), (b, _)| a.cmp(b));
-        for (name, path) in candidate_dirs {
-            if self.packs.len() >= MAX_LOCAL_BUDDY_PACKS {
-                break;
-            }
-            if let Ok(pack) = LocalBuddyPackAsset::load_from_dir(&path, &name) {
-                self.packs.insert(pack.id.clone(), pack);
-            }
-        }
-        Ok(())
+/// Scans `assets/packs/` and loads valid `<id>/pack.json` directories while skipping corrupt or unsafe entries gracefully.
+fn load_packs_dir(dir: &Path) -> Result<BTreeMap<String, LocalBuddyPackAsset>, AssetError> {
+    let mut packs = BTreeMap::new();
+    if reject_if_symlink(dir).is_err() {
+        return Ok(packs);
     }
+    let entries = match fs::read_dir(dir) {
+        Ok(iter) => iter,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(packs),
+        Err(err) => return Err(AssetError::io(format!("read {}", dir.display()), &err)),
+    };
+    let mut candidate_dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| AssetError::io(format!("read {}", dir.display()), &err))?;
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if validate_asset_id(name).is_err() {
+            continue;
+        }
+        candidate_dirs.push((name.to_string(), path));
+    }
+    candidate_dirs.sort_by(|(a, _), (b, _)| a.cmp(b));
+    for (name, path) in candidate_dirs {
+        if packs.len() >= MAX_LOCAL_BUDDY_PACKS {
+            break;
+        }
+        if let Ok(pack) = LocalBuddyPackAsset::load_from_dir(&path, &name) {
+            packs.insert(pack.id.clone(), pack);
+        }
+    }
+    Ok(packs)
 }
 
 /// Serializes `asset` into its on-disk `manifest.json` representation with trailing newline.

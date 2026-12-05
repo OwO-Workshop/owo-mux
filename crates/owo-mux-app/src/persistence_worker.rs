@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
-use owo_mux_core::write_text_file_atomic;
+use owo_mux_core::{AssetFileChange, write_text_file_atomic};
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
 
@@ -20,11 +20,19 @@ const PERSISTENCE_WORKER_THREAD_NAME: &str = "owo-mux-persist";
 pub(crate) type AtomicWriterFn =
     dyn Fn(&Path, &str) -> Result<(), (String, std::io::Error)> + Send + Sync + 'static;
 
+/// One pending disk operation for a path.
+enum PendingOp {
+    /// Atomic UTF-8 write through the worker's writer.
+    Write(String),
+    /// Asset file or directory change applied with `AssetFileChange::apply`.
+    Change(AssetFileChange),
+}
+
 /// Shared queue state synchronized between UI producers and the single E-core writer thread.
 #[derive(Default)]
 struct WorkerState {
-    /// Latest-wins pending payloads keyed by destination file path; `None` removes the file.
-    pending: BTreeMap<PathBuf, Option<String>>,
+    /// Latest-wins pending operations keyed by destination file or directory path.
+    pending: BTreeMap<PathBuf, PendingOp>,
     /// Signals the background worker to drain remaining entries and exit cleanly.
     shutdown: bool,
 }
@@ -103,21 +111,21 @@ impl PersistenceWorker {
     /// If the worker has already been shut down (or failed to spawn), performs the atomic write
     /// synchronously so shutdown persistence never loses data (`RULE-025`).
     pub(crate) fn enqueue(&self, path: PathBuf, payload: String) {
-        self.enqueue_op(path, Some(payload));
+        self.enqueue_op(path, PendingOp::Write(payload));
     }
 
-    /// Enqueues a latest-wins removal of `path`, ordered after any write still pending for it; a missing file is fine.
-    pub(crate) fn enqueue_remove(&self, path: PathBuf) {
-        self.enqueue_op(path, None);
+    /// Enqueues a latest-wins asset file or directory change, replacing any change still pending for the same path.
+    pub(crate) fn enqueue_change(&self, change: AssetFileChange) {
+        self.enqueue_op(change.path().to_path_buf(), PendingOp::Change(change));
     }
 
     /// Queues `op` for `path`, or applies it synchronously once the worker is shut down (`RULE-025`).
-    fn enqueue_op(&self, path: PathBuf, op: Option<String>) {
+    fn enqueue_op(&self, path: PathBuf, op: PendingOp) {
         let (lock, cvar) = &*self.state;
         let mut guard = lock_state(lock);
         if guard.shutdown {
             drop(guard);
-            apply_and_log(&*self.writer, &path, op.as_deref());
+            apply_and_log(&*self.writer, &path, &op);
             return;
         }
         guard.pending.insert(path, op);
@@ -141,7 +149,7 @@ impl PersistenceWorker {
         }
         let remaining = std::mem::take(&mut lock_state(&self.state.0).pending);
         for (path, op) in remaining {
-            apply_and_log(&*self.writer, &path, op.as_deref());
+            apply_and_log(&*self.writer, &path, &op);
         }
     }
 }
@@ -160,23 +168,16 @@ fn lock_state(lock: &Mutex<WorkerState>) -> MutexGuard<'_, WorkerState> {
     }
 }
 
-/// Writes `payload` to `path` with `writer`, or removes `path` when `payload` is `None`, logging any I/O failure to
-/// stderr without aborting (`RULE-025`).
-fn apply_and_log(writer: &AtomicWriterFn, path: &Path, payload: Option<&str>) {
-    let result = match payload {
-        Some(payload) => writer(path, payload),
-        None => match std::fs::remove_file(path) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                Err((format!("remove {}", path.display()), err))
-            }
-            _ => Ok(()),
-        },
+/// Applies `op` for `path`, logging any I/O failure to stderr without aborting (`RULE-025`).
+fn apply_and_log(writer: &AtomicWriterFn, path: &Path, op: &PendingOp) {
+    let result = match op {
+        PendingOp::Write(payload) => {
+            writer(path, payload).map_err(|(context, err)| format!("{context}: {err}"))
+        }
+        PendingOp::Change(change) => change.apply().map_err(|err| err.to_string()),
     };
-    if let Err((context, err)) = result {
-        eprintln!(
-            "owo-mux failed to persist {} ({context}): {err}",
-            path.display()
-        );
+    if let Err(err) = result {
+        eprintln!("owo-mux failed to persist {} ({err})", path.display());
     }
 }
 
@@ -206,7 +207,7 @@ fn run_worker_loop(state: Arc<(Mutex<WorkerState>, Condvar)>, writer: Arc<Atomic
         };
         for (path, op) in batch {
             if catch_unwind(AssertUnwindSafe(|| {
-                apply_and_log(&*writer, &path, op.as_deref());
+                apply_and_log(&*writer, &path, &op);
             }))
             .is_err()
             {
@@ -221,14 +222,18 @@ fn run_worker_loop(state: Arc<(Mutex<WorkerState>, Condvar)>, writer: Arc<Atomic
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::time::Duration;
 
-    use owo_mux_core::CoreError;
+    use owo_mux_core::{
+        AssetFileChange, AssetRegistry, CoreError, CustomBuddyFrameInput, CustomBuddyState,
+    };
 
     use super::PersistenceWorker;
     #[cfg(target_os = "macos")]
@@ -467,9 +472,15 @@ mod tests {
 
         let mut worker = PersistenceWorker::new();
         worker.enqueue(palette_path.clone(), "{\"id\":\"dusk\"}\n".into());
-        worker.enqueue_remove(palette_path.clone());
-        worker.enqueue_remove(dir.path().join("never-written.json"));
-        worker.enqueue_remove(kept_path.clone());
+        worker.enqueue_change(AssetFileChange::Remove {
+            path: palette_path.clone(),
+        });
+        worker.enqueue_change(AssetFileChange::Remove {
+            path: dir.path().join("never-written.json"),
+        });
+        worker.enqueue_change(AssetFileChange::Remove {
+            path: kept_path.clone(),
+        });
         worker.enqueue(kept_path.clone(), "{\"new\":true}\n".into());
         worker.flush_and_join();
 
@@ -478,6 +489,80 @@ mod tests {
             fs::read_to_string(&kept_path)
                 .map_err(|err| CoreError::backend("read kept file", err.to_string()))?,
             "{\"new\":true}\n"
+        );
+        Ok(())
+    }
+
+    /// One-frame idle Buddy, enough for `stage_buddy_sprite`.
+    fn one_frame_states() -> BTreeMap<CustomBuddyState, Vec<CustomBuddyFrameInput>> {
+        BTreeMap::from([(
+            CustomBuddyState::Idle,
+            vec![CustomBuddyFrameInput::Rgba {
+                width: 1,
+                height: 1,
+                rgba: vec![10, 20, 30, 255],
+            }],
+        )])
+    }
+
+    #[test]
+    fn buddy_dir_changes_leave_disk_to_a_busy_worker_and_keep_save_then_delete_order()
+    -> Result<(), CoreError> {
+        let dir = TempTestDir::new("buddy-dir")?;
+        let asset_err =
+            |err: owo_mux_core::AssetError| CoreError::backend("stage buddy", err.to_string());
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let started_tx = Mutex::new(started_tx);
+        let release_rx = Mutex::new(release_rx);
+        let mut worker = PersistenceWorker::with_writer(Box::new(move |_path, _payload| {
+            let gate_err =
+                |context: &str, err: String| (context.to_string(), std::io::Error::other(err));
+            started_tx
+                .lock()
+                .map_err(|err| gate_err("lock started", err.to_string()))?
+                .send(())
+                .map_err(|err| gate_err("signal started", err.to_string()))?;
+            release_rx
+                .lock()
+                .map_err(|err| gate_err("lock release", err.to_string()))?
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|err| gate_err("wait for release", err.to_string()))
+        }));
+        worker.enqueue(dir.path().join("sessions.json"), "busy".into());
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|err| CoreError::backend("wait for busy writer", err.to_string()))?;
+
+        let mut registry = AssetRegistry::load_from_dir(dir.path()).map_err(asset_err)?;
+        let (_, kept) = registry
+            .stage_buddy_sprite("kept", None, None, one_frame_states())
+            .map_err(asset_err)?;
+        let (_, gone) = registry
+            .stage_buddy_sprite("gone", None, None, one_frame_states())
+            .map_err(asset_err)?;
+        let (_, removal) = registry
+            .stage_buddy_sprite_removal("gone")
+            .map_err(asset_err)?;
+        for change in [kept, gone, removal] {
+            worker.enqueue_change(
+                change.ok_or_else(|| CoreError::backend("stage buddy", "no change"))?,
+            );
+        }
+        assert!(
+            !dir.path().join("buddies").exists(),
+            "staging and enqueueing must leave every directory write to the worker"
+        );
+
+        release_tx
+            .send(())
+            .map_err(|err| CoreError::backend("release busy writer", err.to_string()))?;
+        worker.flush_and_join();
+        assert!(dir.path().join("buddies/kept/manifest.json").is_file());
+        assert!(dir.path().join("buddies/kept/idle_0.rgba").is_file());
+        assert!(
+            !dir.path().join("buddies/gone").exists(),
+            "a delete queued after a save of the same Buddy must win"
         );
         Ok(())
     }
