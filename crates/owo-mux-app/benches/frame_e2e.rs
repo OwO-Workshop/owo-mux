@@ -448,18 +448,22 @@ fn bench_drag(pane: &mut Pane, grid: &str, rows: u16) -> Result<(), Box<dyn Erro
     }
     report("drag_select", grid, &sweep, "")?;
 
-    let above_top = Point::new(px(width / 3.0), px(-line_height / 2.0));
+    // Half a line past the autoscroll edge zone, which #401 moved inside the top padding.
+    let top_edge = Point::new(px(width / 3.0), px(TERMINAL_PADDING_PX - line_height / 2.0));
+    let step_lines = selection.drag_autoscroll_lines(top_edge);
+    if step_lines != -1 {
+        return Err(format!("drag_autoscroll expects 1 line per step, got {step_lines}").into());
+    }
     let mut autoscroll = Vec::with_capacity(INPUT_EVENTS);
     for _ in 0..INPUT_EVENTS {
         let start = Instant::now();
-        let lines = selection.drag_autoscroll_lines(above_top);
+        let lines = selection.drag_autoscroll_lines(top_edge);
         if lines != 0 {
             pane.terminal
                 .scroll_viewport(TerminalScroll::Delta(lines))?;
             snapshot = pane.terminal.snapshot_shared()?;
         }
-        if selection.handle_mouse_drag(Some(SESSION), above_top, true, Some(&snapshot))
-            || lines != 0
+        if selection.handle_mouse_drag(Some(SESSION), top_edge, true, Some(&snapshot)) || lines != 0
         {
             pane.paint(&snapshot, &selection);
         }
