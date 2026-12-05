@@ -85,7 +85,7 @@ To clamp your own `cargo` runs on the build box, add this to its `~/.zshrc` (opt
 
 ```zsh
 # Run interactive cargo below terminal priority; `command cargo` bypasses it (use it for `cargo bench`).
-cargo() { CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" taskpolicy -c utility command cargo "$@"; }
+cargo() { CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" taskpolicy -c utility cargo "$@"; }
 ```
 
-Check a running build: `ps -o pid,pri,command -p "$(pgrep -n rustc)"` shows `PRI` 20 when clamped and 31 at default QoS.
+While a build is running, `pgrep -n rustc | xargs ps -o pid,pri,command -p` shows `PRI` 20 when clamped and 31 at default QoS.
