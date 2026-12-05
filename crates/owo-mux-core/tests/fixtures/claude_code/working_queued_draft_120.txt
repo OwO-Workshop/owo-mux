@@ -1,0 +1,14 @@
+
+
+
+
+
+
+
+✢ Generating… (2s · ↓ 36 tokens · thinking with medium effort)
+                  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ second line of the draft
+  third line with a much longer tail so that it wraps past the right edge of the narrow seventy two column pane
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

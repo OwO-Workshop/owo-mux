@@ -60,6 +60,8 @@ const BASE64_PLUS_VALUE: u8 = 62;
 const BASE64_SLASH_VALUE: u8 = 63;
 /// Unicode braille spinner frames rendered by coding-agent TUIs while actively working.
 const BRAILLE_SPINNER_CHARS: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+/// Claude Code spinner frames leading its live `Verb… (Ns · …)` status row.
+const CLAUDE_SPINNER_GLYPHS: [char; 6] = ['·', '✢', '✳', '✶', '✻', '✽'];
 /// Delimiters separating TUI statusline segments inside bottom viewport rows (`PROG-051`).
 const STATUS_SEGMENT_DELIMITERS: [char; 3] = ['│', '·', '•'];
 /// Leading active-status symbols stripped before matching `thinking…` / `working…` prefixes (`PROG-051`).
@@ -872,6 +874,7 @@ impl SessionStateDetector {
                     .iter()
                     .any(|hint| lower.contains(hint))
                 || line_has_braille_spinner(trimmed)
+                || line_is_claude_spinner_row(trimmed)
                 || line_has_active_work_status(&lower)
             {
                 return ViewportActivity::ActiveWork;
@@ -1748,8 +1751,8 @@ fn is_bare_tui_prompt_line(trimmed: &str) -> bool {
 }
 
 /// Returns `true` when `lines[index]` is a coding-agent input box: a bare prompt glyph, or one holding a
-/// placeholder or unsent draft (`❯ Try "…"`) between horizontal rules, as Claude Code draws it.
-/// shortcut: a multi-line draft has no rule directly below its first row and stays unrecognized; scan past continuation rows if that matters.
+/// placeholder or unsent draft (`❯ Try "…"`) between horizontal rules, as Claude Code draws it. A multi-line or
+/// wrapped draft's indented continuation rows sit between the prompt row and the closing rule.
 fn is_tui_input_prompt_line(lines: &[String], index: usize) -> bool {
     let Some(trimmed) = lines.get(index).map(|line| line.trim()) else {
         return false;
@@ -1767,9 +1770,10 @@ fn is_tui_input_prompt_line(lines: &[String], index: usize) -> bool {
         line.is_some_and(|line| line.trim().chars().all(|ch| matches!(ch, '─' | '━' | '═')))
     };
     let has_content = |line: &&String| !line.trim().is_empty();
+    let ends_draft = |line: &&String| has_content(line) && !line.starts_with(char::is_whitespace);
     holds_text
         && is_rule(lines[..index].iter().rev().find(has_content))
-        && is_rule(lines[index + 1..].iter().find(has_content))
+        && is_rule(lines[index + 1..].iter().find(ends_draft))
 }
 
 /// Returns `true` when `trimmed` is an idle POSIX shell prompt ending with `%` or `$`.
@@ -1940,6 +1944,20 @@ fn line_has_braille_spinner(trimmed: &str) -> bool {
             .next()
             .is_some_and(|ch| BRAILLE_SPINNER_CHARS.contains(&ch))
     })
+}
+
+/// Returns `true` for Claude Code's live spinner row (`✢ Embellishing… (2s · …)`), the only work cue left once a
+/// queued draft in the input box hides the footer's `esc to interrupt`.
+fn line_is_claude_spinner_row(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix(CLAUDE_SPINNER_GLYPHS) else {
+        return false;
+    };
+    let Some((verb, timer)) = rest.trim_start().split_once("\u{2026} (") else {
+        return false;
+    };
+    !verb.is_empty()
+        && verb.chars().all(char::is_alphabetic)
+        && timer.starts_with(|ch: char| ch.is_ascii_digit())
 }
 
 /// Returns `true` when `lower` contains an active coding-agent `thinking…` / `working…` / timed `working (` / active verb indicator.

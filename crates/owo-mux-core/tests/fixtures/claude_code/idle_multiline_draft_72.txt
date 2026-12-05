@@ -1,0 +1,14 @@
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────
+❯ first line of a draft that is not sent
+
+  third line after a blank one, long enough to wrap past the right
+  edge of the narrow pane
+────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

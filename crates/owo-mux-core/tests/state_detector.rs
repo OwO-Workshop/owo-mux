@@ -1651,6 +1651,31 @@ fn detector_classifies_real_claude_code_screens_with_and_without_harness_statusl
             ViewportActivity::IdlePrompt,
         ),
         (
+            "idle_multiline_draft_72",
+            include_str!("fixtures/claude_code/idle_multiline_draft_72.txt"),
+            ViewportActivity::IdlePrompt,
+        ),
+        (
+            "idle_multiline_draft_120",
+            include_str!("fixtures/claude_code/idle_multiline_draft_120.txt"),
+            ViewportActivity::IdlePrompt,
+        ),
+        (
+            "idle_wrapped_draft_72",
+            include_str!("fixtures/claude_code/idle_wrapped_draft_72.txt"),
+            ViewportActivity::IdlePrompt,
+        ),
+        (
+            "working_queued_draft_72",
+            include_str!("fixtures/claude_code/working_queued_draft_72.txt"),
+            ViewportActivity::ActiveWork,
+        ),
+        (
+            "working_queued_draft_120",
+            include_str!("fixtures/claude_code/working_queued_draft_120.txt"),
+            ViewportActivity::ActiveWork,
+        ),
+        (
             "error_api_statusline",
             include_str!("fixtures/claude_code/error_api_statusline.txt"),
             ViewportActivity::ErrorPrompt,
@@ -1681,9 +1706,10 @@ fn detector_classifies_real_claude_code_screens_with_and_without_harness_statusl
     }
 
     let to_lines = |slice: &[&str]| -> Vec<String> { slice.iter().map(|s| (*s).into()).collect() };
-    let not_input_box_cases: [&[&str]; 2] = [
+    let not_input_box_cases: [&[&str]; 3] = [
         &["---", "> Note: this rewrites history", "---"],
         &["› Explain this codebase", "", "  ⏎ send   ⌃J newline"],
+        &["────", "❯ quoted", "  indented", "prose"],
     ];
     for lines in not_input_box_cases {
         assert_eq!(
