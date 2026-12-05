@@ -77,7 +77,7 @@ pub use artifact_discovery::{
     normalize_renderable_artifact_path, resolve_relative_artifact_path, safe_artifact_filename,
 };
 pub use artifacts::{
-    ArtifactError, ArtifactKind, ArtifactResolver, DEFAULT_ENTRY_FILENAME, DirectoryFingerprint,
+    ArtifactError, ArtifactKind, ArtifactOpenRoute, ArtifactResolver, DEFAULT_ENTRY_FILENAME, DirectoryFingerprint,
     RENDERABLE_FILE_EXTENSIONS, RenderableFileCategory, ResolvedArtifact, ResolvedAsset,
     WebViewBounds, classify_renderable_extension, compute_artifact_fingerprint,
     encode_url_path_segments, expand_tilde_path, expand_tilde_path_with_home,
@@ -164,7 +164,7 @@ pub use control::{
     encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
     encode_control_watch_stage_request, evaluate_ui_heartbeat, execute_get_session_status,
     execute_list_sessions, execute_read_terminal, execute_send_keys, execute_set_theme,
-    open_ui_surface_response,
+    open_artifact_in_browser_response, open_ui_surface_response,
     handle_control_socket_line, handle_control_socket_line_with_health,
     handle_control_socket_line_with_health_and_origin,
     handle_control_socket_line_with_health_origin_and_session, handle_removed_keep_alive_popover,

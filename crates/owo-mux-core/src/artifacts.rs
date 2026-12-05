@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::domain::ArtifactTarget;
+use crate::selection::is_safe_openable_url;
 
 /// Default entry HTML filename required for local HTML folders and Rust → WASM directories.
 pub const DEFAULT_ENTRY_FILENAME: &str = "index.html";
@@ -219,6 +220,15 @@ impl ResolvedArtifact {
     }
 }
 
+/// Where an `open_artifact` target is shown: local artifacts in the app, web URLs only in the default browser (`#388`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactOpenRoute {
+    /// Local file, directory, or WASM bundle served to the in-app webview from its canonical root.
+    InApp(ResolvedArtifact),
+    /// Validated `http(s)` URL; never loaded in an app webview, so remote pages get no OwO chrome or app cookies.
+    DefaultBrowser(String),
+}
+
 /// A validated local file resolved beneath an Artifact's canonical root directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedAsset {
@@ -328,6 +338,19 @@ impl ArtifactResolver {
         Err(ArtifactError::UnsupportedFileType {
             path: canonical_path,
         })
+    }
+
+    /// Resolves raw `open_artifact` input and decides where it may open; the trust-boundary check for control/MCP callers (`#388`).
+    pub fn route_open_target(raw: &str) -> Result<ArtifactOpenRoute, ArtifactError> {
+        match Self::resolve_user_input(raw)? {
+            ResolvedArtifact::Url { url } if is_safe_openable_url(&url) => {
+                Ok(ArtifactOpenRoute::DefaultBrowser(url))
+            }
+            ResolvedArtifact::Url { .. } => Err(ArtifactError::InvalidUrl {
+                reason: "URL contains characters unsafe to hand to the default browser".into(),
+            }),
+            local => Ok(ArtifactOpenRoute::InApp(local)),
+        }
     }
 
     /// Validates an `ArtifactTarget` and maps it to a canonical `ResolvedArtifact`.

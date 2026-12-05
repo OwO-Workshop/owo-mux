@@ -14,4 +14,4 @@ OwO Mux ships a built-in, strictly opt-in MCP server (`owo-mux mcp`) speaking MC
 ## Consequences
 
 - Agents only see OwO Mux MCP tools if the user explicitly adds `owo-mux mcp` to their MCP config.
-- `open_artifact` gives both Claude Code (URLs) and Gemini/Antigravity (local HTML files/folders) a first-class way to push reviewable Artifacts straight into a docked `wry` Artifact Panel.
+- `open_artifact` gives agents a first-class way to push reviewable local HTML files/folders and WASM bundles straight into a docked `wry` Artifact Panel; http(s) URLs open in the default browser instead, so no remote page renders inside OwO's chrome or webview stores (`#388`).

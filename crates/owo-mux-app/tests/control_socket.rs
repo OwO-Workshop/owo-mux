@@ -2514,6 +2514,15 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
         art_open_json.get("kind").and_then(JsonValue::as_str),
         Some("live_url")
     );
+    assert_eq!(
+        art_open_json.get("opened_in").and_then(JsonValue::as_str),
+        Some("default_browser")
+    );
+
+    let (art_path_code, _) = run_ctl_cli_command(&[
+        "ctl", "artifact", "open", "--path", &wasm_str, "--socket", &sock_str,
+    ])?;
+    assert_eq!(art_path_code, Some(0));
 
     let (art_rel_code, art_rel_json) =
         run_ctl_cli_command(&["ctl", "artifact", "reload", "--socket", &sock_str])?;

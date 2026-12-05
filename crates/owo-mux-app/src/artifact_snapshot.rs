@@ -394,10 +394,23 @@ pub fn rgba_to_bgra_render_image(
     bgra_rows_to_render_image(&bgra, width, height, row_bytes)
 }
 
+/// Returns `true` only for `about:blank` and the `127.0.0.1:<port>` loopback artifact server, so no remote page renders in the preview webview (`#388`).
+pub(crate) fn is_allowed_snapshot_navigation(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    let Some(rest) = trimmed.strip_prefix("http://127.0.0.1:") else {
+        return false;
+    };
+    let port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && is_allowed_navigation_url(trimmed)
+}
+
 /// Validates a snapshot navigation target URL before dispatching to WebKit (`PROG-064`).
 pub fn validate_snapshot_url(url: &str) -> Result<&str, CoreError> {
     let trimmed = url.trim();
-    if trimmed.is_empty() || !is_allowed_navigation_url(trimmed) {
+    if trimmed.is_empty() || !is_allowed_snapshot_navigation(trimmed) {
         return Err(CoreError::backend(
             "artifact_snapshot",
             format!("blocked disallowed preview URL: {url}"),
@@ -517,7 +530,7 @@ mod macos_impl {
         WKNavigationDelegate, WKSnapshotConfiguration, WKUIDelegate, WKWebView,
         WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
     };
-    use owo_mux_core::{CoreError, is_allowed_navigation_url};
+    use owo_mux_core::CoreError;
 
     use super::{
         BYTES_PER_PIXEL, CapturedArtifactSnapshot, SNAPSHOT_PAINT_SETTLE_MS,
@@ -659,7 +672,7 @@ mod macos_impl {
                         .request()
                         .URL()
                         .and_then(|url| url.absoluteString())
-                        .is_some_and(|raw| is_allowed_navigation_url(&raw.to_string()))
+                        .is_some_and(|raw| super::is_allowed_snapshot_navigation(&raw.to_string()))
                 };
                 let policy = if allowed {
                     WKNavigationActionPolicy::Allow
@@ -1393,7 +1406,12 @@ mod tests {
     #[test]
     fn validate_snapshot_url_enforces_navigation_policy_and_snapshotter_starts_lazy() {
         assert!(validate_snapshot_url("http://127.0.0.1:41234/index.html").is_ok());
-        assert!(validate_snapshot_url("https://example.com/report").is_ok());
+        // Remote pages, including redirects out of a local artifact, never render in the preview webview (`#388`).
+        assert!(validate_snapshot_url("https://example.com/report").is_err());
+        assert!(validate_snapshot_url("http://127.0.0.1:80@example.com/").is_err());
+        assert!(validate_snapshot_url("http://127.0.0.1/index.html").is_err());
+        assert!(is_allowed_snapshot_navigation("about:blank"));
+        assert!(is_allowed_snapshot_navigation("http://127.0.0.1:41234/?q=1"));
         assert!(validate_snapshot_url("javascript:alert(1)").is_err());
         assert!(validate_snapshot_url("file:///etc/passwd").is_err());
         assert!(validate_snapshot_url("   ").is_err());

@@ -21,7 +21,8 @@ use owo_mux_core::{
     ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction, AgentContextSnapshot,
     AgentRegistry, AgyQuotaSnapshot, AMBIENT_TARGET_FPS, AmbientPreset, AmbientSliverState,
     AppSettings, ArtifactError,
-    ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate,
+    ArtifactOpenRoute, ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry,
+    AttentionColorUpdate,
     BridgesConfig,
     BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
     CockpitStateSnapshot, ConfiguredMuxApp, ContextDrawerWasmPluginSummary, ContextPluginId,
@@ -41,7 +42,8 @@ use owo_mux_core::{
     LocalBuddyPack, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig,
     McpPolicy, NotificationSettingsUpdate, OwOAddonId, OwOUiSurface, OwOUiWebViewTarget,
-    OwoMuxConfig, center_view_for_session, open_ui_surface_response,
+    OwoMuxConfig, center_view_for_session, open_artifact_in_browser_response,
+    open_ui_surface_response,
     PaletteActionKind,
     PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
     PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion, PowerSource,
@@ -4655,8 +4657,15 @@ impl CockpitShell {
                 (Ok(JsonValue::Object(out)), ui_changed)
             }
             ControlCommand::OpenArtifact { target, title } => {
-                let resolved = match ArtifactResolver::resolve_user_input(&target) {
-                    Ok(resolved) => resolved,
+                let resolved = match ArtifactResolver::route_open_target(&target) {
+                    Ok(ArtifactOpenRoute::InApp(resolved)) => resolved,
+                    Ok(ArtifactOpenRoute::DefaultBrowser(url)) => {
+                        cx.open_url(&url);
+                        return (
+                            Ok(open_artifact_in_browser_response(target, title, url)),
+                            false,
+                        );
+                    }
                     Err(err) => return (Err(ControlError::Artifact(err)), false),
                 };
                 let kind = resolved.kind();

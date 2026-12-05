@@ -631,25 +631,26 @@ impl ArtifactPanelHost {
         self.open_artifact(resolved)
     }
 
-    /// Activates a validated `ResolvedArtifact` and navigates the mounted `WKWebView` if present.
+    /// Activates a validated local `ResolvedArtifact` and navigates the mounted `WKWebView` if present.
+    ///
+    /// Refuses `ResolvedArtifact::Url`: web pages open in the default browser, never in an app webview (`#388`).
     pub fn open_artifact(&mut self, artifact: ResolvedArtifact) -> Result<(), CoreError> {
-        let (target_url, next_revision, newly_started_server, drop_existing_server) =
-            match &artifact {
-                ResolvedArtifact::Url { url } => (url.clone(), None, None, true),
-                ResolvedArtifact::LocalFile { .. }
-                | ResolvedArtifact::LocalDirectory { .. }
-                | ResolvedArtifact::WasmModule { .. } => {
-                    if let Some(existing_server) = &self.server {
-                        let mounted_url = existing_server.mount(artifact.clone())?;
-                        let revision = existing_server.revision()?;
-                        (mounted_url, revision, None, false)
-                    } else {
-                        let fresh_server = ArtifactServer::start()?;
-                        let mounted_url = fresh_server.mount(artifact.clone())?;
-                        let revision = fresh_server.revision()?;
-                        (mounted_url, revision, Some(fresh_server), false)
-                    }
-                }
+        if let ResolvedArtifact::Url { url } = &artifact {
+            return Err(CoreError::backend(
+                "open artifact",
+                format!("{url} is a web URL; it opens in the default browser, never in the app"),
+            ));
+        }
+        let (target_url, next_revision, newly_started_server) =
+            if let Some(existing_server) = &self.server {
+                let mounted_url = existing_server.mount(artifact.clone())?;
+                let revision = existing_server.revision()?;
+                (mounted_url, revision, None)
+            } else {
+                let fresh_server = ArtifactServer::start()?;
+                let mounted_url = fresh_server.mount(artifact.clone())?;
+                let revision = fresh_server.revision()?;
+                (mounted_url, revision, Some(fresh_server))
             };
 
         if let Some(webview) = &self.webview
@@ -660,9 +661,7 @@ impl ArtifactPanelHost {
             return Err(CoreError::backend("load artifact URL", message));
         }
 
-        if drop_existing_server {
-            self.server = None;
-        } else if let Some(fresh_server) = newly_started_server {
+        if let Some(fresh_server) = newly_started_server {
             self.server = Some(fresh_server);
         }
 
@@ -1208,56 +1207,22 @@ mod tests {
     }
 
     #[test]
-    fn opening_url_artifact_does_not_spawn_local_server_and_close_resets_state()
-    -> Result<(), ArtifactError> {
-        let mut host = ArtifactPanelHost::new();
-        host.open_user_input("https://localhost:3000/preview")?;
-
-        assert!(!host.is_webview_mounted());
-        assert!(!host.is_server_running());
-        assert_eq!(host.active_url(), Some("https://localhost:3000/preview"));
-        assert_eq!(
-            host.active_artifact().map(ResolvedArtifact::kind),
-            Some(ArtifactKind::LiveUrl)
-        );
-        assert_eq!(host.revision(), None);
-
-        host.close();
-        assert!(!host.is_webview_mounted());
-        assert!(!host.is_server_running());
-        assert_eq!(host.active_url(), None);
-        assert_eq!(host.active_artifact(), None);
-        assert_eq!(host.revision(), None);
-        Ok(())
-    }
-
-    #[test]
-    fn switching_from_sample_wasm_to_url_tears_down_loopback_server()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let fixture = TestFixtureDir::new("sample-wasm-switch")?;
+    fn host_refuses_web_urls_and_keeps_its_current_artifact() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = TestFixtureDir::new("refuse-url")?;
         let mut host = ArtifactPanelHost::new();
         host.open_sample_wasm_in_directory(&fixture.path)?;
+        let expected_url = host.active_url().map(str::to_owned);
 
+        for url in ["https://example.com/live", "http://localhost:3000/preview"] {
+            assert!(host.open_user_input(url).is_err(), "{url} must not load in-app");
+        }
         assert!(host.is_server_running());
-        assert!(!host.is_webview_mounted());
-        assert!(host.active_url().is_some_and(
-            |url| url.starts_with("http://127.0.0.1:") && url.ends_with("/index.html")
-        ));
+        assert_eq!(host.active_url(), expected_url.as_deref());
         assert_eq!(
             host.active_artifact().map(ResolvedArtifact::kind),
             Some(ArtifactKind::WasmModuleDirectory)
         );
-        assert_eq!(host.revision(), Some(1));
-
-        host.open_user_input("https://example.com/live")?;
-        assert!(!host.is_server_running());
-        assert_eq!(host.active_url(), Some("https://example.com/live"));
-        assert_eq!(host.revision(), None);
-
-        host.close();
-        assert!(!host.is_server_running());
-        assert!(!host.is_webview_mounted());
-        assert_eq!(host.revision(), None);
         Ok(())
     }
 
@@ -1314,15 +1279,17 @@ mod tests {
 
     #[test]
     fn invalidate_bounds_clears_cached_webview_bounds_without_dropping_active_artifact()
-    -> Result<(), ArtifactError> {
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = TestFixtureDir::new("invalidate-bounds")?;
         let mut host = ArtifactPanelHost::new();
-        host.open_user_input("https://localhost:3000/preview")?;
+        host.open_sample_wasm_in_directory(&fixture.path)?;
+        let expected_url = host.active_url().map(str::to_owned);
         host.synced_bounds = WebViewBounds::from_logical(680.0, 56.0, 680.0, 804.0);
         assert!(host.synced_bounds.is_some());
 
         host.invalidate_bounds();
         assert_eq!(host.synced_bounds, None);
-        assert_eq!(host.active_url(), Some("https://localhost:3000/preview"));
+        assert_eq!(host.active_url(), expected_url.as_deref());
         assert!(host.is_visible());
         Ok(())
     }
