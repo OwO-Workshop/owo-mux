@@ -445,3 +445,18 @@ fn rank_session_tracker_items_orders_unattached_before_history_and_fuzzy_matches
     ));
     assert!(!by_title[0].title_matched_indices.is_empty());
 }
+
+#[test]
+fn closing_a_webview_session_records_no_history_entry() -> Result<(), Box<dyn std::error::Error>> {
+    let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+    let (session_id, _) = controller.open_webview_session(
+        &HostId::new("local"),
+        owo_mux_core::OwOUiWebViewTarget::new(owo_mux_core::OwOUiSurface::Mux, None)?,
+    )?;
+    let buddies = BuddyStateController::new();
+    assert_eq!(
+        capture_closed_session_history_entry(&controller, &buddies, session_id, 1, |_| None),
+        None
+    );
+    Ok(())
+}

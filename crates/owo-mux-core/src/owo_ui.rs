@@ -78,11 +78,13 @@ pub enum OwOUiSurface {
     Install,
     /// OwO pending action approvals surface (`owo-ui://approve/`).
     Approve,
+    /// OwO Print queue and printer settings surface (`owo-ui://print/`).
+    Print,
 }
 
 impl OwOUiSurface {
     /// Canonical ordered list of every allowed `owo ui` surface.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Config,
         Self::Mux,
         Self::Speak,
@@ -90,9 +92,10 @@ impl OwOUiSurface {
         Self::Harness,
         Self::Install,
         Self::Approve,
+        Self::Print,
     ];
 
-    /// Parses a canonical surface slug (`config|mux|speak|hardware|harness|install|approve`), rejecting arbitrary values.
+    /// Parses a canonical surface slug (`config|mux|speak|hardware|harness|install|approve|print`), rejecting arbitrary values.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "config" => Some(Self::Config),
@@ -102,6 +105,7 @@ impl OwOUiSurface {
             "harness" => Some(Self::Harness),
             "install" => Some(Self::Install),
             "approve" => Some(Self::Approve),
+            "print" => Some(Self::Print),
             _ => None,
         }
     }
@@ -116,6 +120,7 @@ impl OwOUiSurface {
             Self::Harness => "harness",
             Self::Install => "install",
             Self::Approve => "approve",
+            Self::Print => "print",
         }
     }
 
@@ -129,19 +134,7 @@ impl OwOUiSurface {
             Self::Harness => "OwO Harness",
             Self::Install => "Install Products",
             Self::Approve => "Approvals",
-        }
-    }
-
-    /// Compact single-glyph icon rendered beside each `MENUS` entry in Expanded and Condensed sidebar modes.
-    pub const fn glyph(self) -> &'static str {
-        match self {
-            Self::Config => "◈",
-            Self::Mux => "⚙",
-            Self::Speak => "◎",
-            Self::Hardware => "◫",
-            Self::Harness => "⌘",
-            Self::Install => "↓",
-            Self::Approve => "✓",
+            Self::Print => "OwO Print",
         }
     }
 
@@ -167,16 +160,105 @@ impl fmt::Display for OwOUiSurface {
     }
 }
 
+/// Maximum byte length of an `owo ui <surface>/<path>` deep-link route path.
+pub const OWO_UI_MAX_ROUTE_PATH_BYTES: usize = 128;
+
+/// Validates an `owo ui <surface>/<path>` deep-link route: `/`-joined non-empty segments of ASCII
+/// alphanumerics, `-` and `_`, at most `OWO_UI_MAX_ROUTE_PATH_BYTES` bytes, so `..`, schemes,
+/// percent-encoding and leading/trailing slashes are all rejected.
+pub fn validate_owo_ui_route_path(raw: &str) -> Result<String, CoreError> {
+    let valid = !raw.is_empty()
+        && raw.len() <= OWO_UI_MAX_ROUTE_PATH_BYTES
+        && raw.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+    if valid {
+        Ok(raw.to_string())
+    } else {
+        Err(CoreError::InvalidConfig {
+            key: "path".into(),
+            message: format!(
+                "invalid owo ui path `{}` (expected `/`-separated segments of [A-Za-z0-9_-], at most {OWO_UI_MAX_ROUTE_PATH_BYTES} bytes)",
+                raw.escape_default()
+            ),
+        })
+    }
+}
+
+/// What an `owo ui` webview Session shows: an allowlisted surface plus an optional deep-link route.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OwOUiWebViewTarget {
+    /// Allowlisted product surface.
+    pub surface: OwOUiSurface,
+    /// Optional validated client-side route (for example `jobs` or `setup/keys`).
+    pub path: Option<String>,
+}
+
+impl OwOUiWebViewTarget {
+    /// Builds a target, treating a blank `path` as none and validating the rest with `validate_owo_ui_route_path`.
+    pub fn new(surface: OwOUiSurface, path: Option<&str>) -> Result<Self, CoreError> {
+        let path = match path.map(str::trim).filter(|raw| !raw.is_empty()) {
+            Some(raw) => Some(validate_owo_ui_route_path(raw)?),
+            None => None,
+        };
+        Ok(Self { surface, path })
+    }
+
+    /// Entry URI loaded into the `WKWebView`; the route rides in the fragment so `ui.sock` still serves `/<surface>`.
+    pub fn uri(&self) -> String {
+        match &self.path {
+            Some(path) => format!("{}#/{path}", self.surface.uri()),
+            None => self.surface.uri(),
+        }
+    }
+
+    /// Sidebar and header title: the surface label, plus ` · <path>` for deep links.
+    pub fn title(&self) -> String {
+        match &self.path {
+            Some(path) => format!("{} · {path}", self.surface.label()),
+            None => self.surface.label().to_string(),
+        }
+    }
+
+    /// Serializes as `{"surface": "...", "path": "..." | null}`.
+    pub fn to_json(&self) -> JsonValue {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("surface".into(), self.surface.to_json());
+        map.insert(
+            "path".into(),
+            self.path
+                .as_ref()
+                .map_or(JsonValue::Null, |path| JsonValue::String(path.clone())),
+        );
+        JsonValue::Object(map)
+    }
+
+    /// Parses `to_json` output, re-validating both fields; `None` on anything invalid.
+    pub fn from_json(value: &JsonValue) -> Option<Self> {
+        let surface = OwOUiSurface::from_json(value.get("surface")?)?;
+        let path = match value.get("path") {
+            None | Some(JsonValue::Null) => None,
+            Some(raw) => Some(raw.as_str()?),
+        };
+        Self::new(surface, path).ok()
+    }
+}
+
 /// Active view occupying the Center Stage main pane (either the live Terminal or a pooled `WKWebView`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum CenterStageView {
     /// Active Session PTY/tmux terminal canvas (default).
     #[default]
     Terminal,
-    /// Generic `owo-ui://<surface>/` local WebView served strictly over `0600` `AF_UNIX`.
-    OwOUi {
-        /// Validated OwO product surface currently rendered in Center Stage.
-        surface: OwOUiSurface,
+    /// The active Session is an `owo ui` webview Session; its `owo-ui://` page is served over `0600` `AF_UNIX`.
+    WebViewSession {
+        /// The webview Session this view belongs to.
+        session_id: SessionId,
+        /// Surface and route the Session shows.
+        target: OwOUiWebViewTarget,
     },
     /// Validated local HTML artifact rendered inside Center Stage via scoped `owo-artifact://`.
     Artifact {
@@ -196,7 +278,7 @@ impl CenterStageView {
     /// Returns the active `OwOUiSurface`, or `None` when Terminal or Artifact is active.
     pub const fn surface(&self) -> Option<OwOUiSurface> {
         match self {
-            Self::OwOUi { surface } => Some(*surface),
+            Self::WebViewSession { target, .. } => Some(target.surface),
             Self::Terminal | Self::Artifact { .. } => None,
         }
     }
@@ -205,7 +287,7 @@ impl CenterStageView {
     pub fn artifact_path(&self) -> Option<&Path> {
         match self {
             Self::Artifact { path, .. } => Some(path.as_path()),
-            Self::Terminal | Self::OwOUi { .. } => None,
+            Self::Terminal | Self::WebViewSession { .. } => None,
         }
     }
 
@@ -213,7 +295,7 @@ impl CenterStageView {
     pub fn title(&self) -> String {
         match self {
             Self::Terminal => "Terminal".to_string(),
-            Self::OwOUi { surface } => surface.label().to_string(),
+            Self::WebViewSession { target, .. } => target.title(),
             Self::Artifact { title, path } => {
                 let trimmed = title.trim();
                 if !trimmed.is_empty() {
@@ -228,11 +310,11 @@ impl CenterStageView {
         }
     }
 
-    /// Stable lowercase wire kind string (`terminal`, `owo_ui`, or `artifact`) for `get_state`.
+    /// Stable lowercase wire kind string (`terminal`, `webview_session`, or `artifact`) for `get_state`.
     pub const fn kind_str(&self) -> &'static str {
         match self {
             Self::Terminal => "terminal",
-            Self::OwOUi { .. } => "owo_ui",
+            Self::WebViewSession { .. } => "webview_session",
             Self::Artifact { .. } => "artifact",
         }
     }
@@ -248,6 +330,18 @@ impl CenterStageView {
                 None => JsonValue::Null,
             },
         );
+        let (session_id, path) = match self {
+            Self::WebViewSession { session_id, target } => (
+                crate::control::session_id_to_json(*session_id),
+                target
+                    .path
+                    .as_ref()
+                    .map_or(JsonValue::Null, |path| JsonValue::String(path.clone())),
+            ),
+            Self::Terminal | Self::Artifact { .. } => (JsonValue::Null, JsonValue::Null),
+        };
+        map.insert("session_id".into(), session_id);
+        map.insert("path".into(), path);
         map.insert(
             "artifact_path".into(),
             match self.artifact_path() {
@@ -257,6 +351,14 @@ impl CenterStageView {
         );
         map.insert("title".into(), JsonValue::String(self.title()));
         JsonValue::Object(map)
+    }
+}
+
+/// Center Stage view a Session owns: `WebViewSession` for an `owo ui` webview Session, else `Terminal`.
+pub fn center_view_for_session(session: Option<&Session>) -> CenterStageView {
+    match session.and_then(|session| Some((session.id, session.webview.clone()?))) {
+        Some((session_id, target)) => CenterStageView::WebViewSession { session_id, target },
+        None => CenterStageView::Terminal,
     }
 }
 
@@ -1118,8 +1220,6 @@ code {{ font-family: ui-monospace, \"SF Mono\", Menlo, monospace; font-size: 12p
 /// Target opened when clicking an entry in the Left Sidebar `MENUS` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarMenuTarget {
-    /// Opens an `owo-ui://<surface>/` surface inside Center Stage.
-    OwOUi(OwOUiSurface),
     /// Focuses an open local HTML artifact inside Center Stage.
     ActiveArtifact {
         /// Canonical path to the open local HTML artifact.
@@ -1135,15 +1235,14 @@ pub enum SidebarMenuTarget {
 }
 
 impl SidebarMenuTarget {
-    /// Returns `true` for ephemeral Center Stage menu/product/artifact tabs that render a close `×` button.
+    /// Returns `true` for ephemeral Center Stage artifact tabs that render a close `×` button.
     pub const fn is_closable_tab(&self) -> bool {
-        matches!(self, Self::OwOUi(_) | Self::ActiveArtifact { .. })
+        matches!(self, Self::ActiveArtifact { .. })
     }
 
     /// Returns `true` when this target refers to the same Center Stage view as `view`.
     pub fn matches_center_view(&self, view: &CenterStageView) -> bool {
         match (self, view) {
-            (Self::OwOUi(a), CenterStageView::OwOUi { surface: b }) => a == b,
             (
                 Self::ActiveArtifact { path: a, .. },
                 CenterStageView::Artifact { path: b, .. },
@@ -1173,7 +1272,6 @@ pub struct SidebarMenuItem {
 /// Returns `true` when two `CenterStageView` entries represent the same deduplicated Center Stage tab.
 fn same_center_tab(left: &CenterStageView, right: &CenterStageView) -> bool {
     match (left, right) {
-        (CenterStageView::OwOUi { surface: a }, CenterStageView::OwOUi { surface: b }) => a == b,
         (
             CenterStageView::Artifact { path: a, .. },
             CenterStageView::Artifact { path: b, .. },
@@ -1194,7 +1292,7 @@ fn artifact_tab_id_hash(path: &Path) -> u64 {
     hash
 }
 
-/// Ordered deduplicated list of ephemeral open Center Stage tabs (menu surfaces & local HTML artifacts) (`RULE-024`, `RULE-027`).
+/// Ordered deduplicated list of ephemeral open Center Stage local HTML artifact tabs (`RULE-024`, `RULE-027`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenCenterTabList {
     tabs: Vec<CenterStageView>,
@@ -1206,7 +1304,7 @@ impl OpenCenterTabList {
         Self { tabs: Vec::new() }
     }
 
-    /// Returns `true` when no ephemeral menu/product/artifact tabs are open.
+    /// Returns `true` when no ephemeral artifact tabs are open.
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty()
     }
@@ -1221,11 +1319,12 @@ impl OpenCenterTabList {
         &self.tabs
     }
 
-    /// Adds `view` to the open tabs list idempotently (deduplicated by `OwOUiSurface` or artifact `path`).
+    /// Adds an artifact `view` to the open tabs list idempotently (deduplicated by artifact `path`).
     ///
-    /// Ignores `CenterStageView::Terminal` and returns `true` only when a new tab was inserted.
+    /// Ignores every non-artifact view (webview Sessions are Sessions, not tabs) and returns `true`
+    /// only when a new tab was inserted.
     pub fn open(&mut self, view: CenterStageView) -> bool {
-        if view.is_terminal() {
+        if view.artifact_path().is_none() {
             return false;
         }
         if let Some(existing) = self.tabs.iter_mut().find(|tab| same_center_tab(tab, &view)) {
@@ -1288,15 +1387,7 @@ fn center_tab_to_sidebar_menu_item(
     active_center_view: &CenterStageView,
 ) -> Option<SidebarMenuItem> {
     match tab {
-        CenterStageView::Terminal => None,
-        CenterStageView::OwOUi { surface } => Some(SidebarMenuItem {
-            id: format!("sidebar-menu-{}", surface.as_str()),
-            label: surface.label().to_string(),
-            glyph: surface.glyph(),
-            tooltip: format!("{} ({})", surface.label(), surface.uri()),
-            target: SidebarMenuTarget::OwOUi(*surface),
-            active: active_center_view.surface() == Some(*surface),
-        }),
+        CenterStageView::Terminal | CenterStageView::WebViewSession { .. } => None,
         CenterStageView::Artifact { path, title } => {
             let display_title = tab.title();
             Some(SidebarMenuItem {
@@ -1314,9 +1405,9 @@ fn center_tab_to_sidebar_menu_item(
     }
 }
 
-/// Builds the ordered ephemeral Left Sidebar menu/product/artifact tabs rendered below `SESSIONS` (`RULE-024`, `RULE-027`).
+/// Builds the ordered ephemeral Left Sidebar artifact tabs rendered below `SESSIONS` (`RULE-024`, `RULE-027`).
 ///
-/// Returns an empty `Vec` when no menu/product/artifact tabs are open and `active_center_view` is
+/// Returns an empty `Vec` when no artifact tabs are open and `active_center_view` is
 /// `CenterStageView::Terminal`, so the Left Sidebar shows strictly Sessions with zero divider.
 pub fn build_sidebar_menu_items(
     open_tabs: &[CenterStageView],

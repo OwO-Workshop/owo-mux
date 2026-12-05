@@ -7,7 +7,7 @@ use gpui::{
     SharedString, Window, canvas, div, img, prelude::*, pulsating_between, px, rgb, rgba,
 };
 use owo_mux_core::{
-    CockpitController, ContextUsageLevel, Host, HostId, HostKind, OwOUiSurface, PanelSlot, Session,
+    CockpitController, ContextUsageLevel, Host, HostId, HostKind, PanelSlot, Session,
     SessionId, SessionStatus, SidebarMenuItem, SidebarMenuTarget, SidebarMode, ThemeColors,
 };
 
@@ -1621,20 +1621,6 @@ fn render_shortcut_strip(
 /// Pure geometric icon variant rendered inside Sidebar menu and app cards (`RULE-027`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarMenuIconKind {
-    /// Two horizontal settings sliders (`OwOUiSurface::Mux`).
-    Sliders,
-    /// 2×2 module grid (`OwOUiSurface::Config`).
-    ModuleGrid,
-    /// 4-bar audio waveform (`OwOUiSurface::Speak`).
-    Waveform,
-    /// Framed chip/board icon (`OwOUiSurface::Hardware`).
-    HardwareChip,
-    /// 3-row checklist icon (`OwOUiSurface::Harness`).
-    Checklist,
-    /// Crisp downward install glyph (`OwOUiSurface::Install`).
-    InstallArrow,
-    /// Crisp approval checkmark glyph (`OwOUiSurface::Approve`).
-    Checkmark,
     /// Folded-page document icon (`SidebarMenuTarget::ActiveArtifact`).
     DocumentPage,
     /// Minimal app launcher window frame (`SidebarMenuTarget::ConfiguredApp`).
@@ -1644,13 +1630,6 @@ enum SidebarMenuIconKind {
 /// Maps a `SidebarMenuTarget` to its crisp 14×14 px geometric icon variant (`RULE-024`, `RULE-027`).
 const fn sidebar_menu_icon_kind(target: &SidebarMenuTarget) -> SidebarMenuIconKind {
     match target {
-        SidebarMenuTarget::OwOUi(OwOUiSurface::Mux) => SidebarMenuIconKind::Sliders,
-        SidebarMenuTarget::OwOUi(OwOUiSurface::Config) => SidebarMenuIconKind::ModuleGrid,
-        SidebarMenuTarget::OwOUi(OwOUiSurface::Speak) => SidebarMenuIconKind::Waveform,
-        SidebarMenuTarget::OwOUi(OwOUiSurface::Hardware) => SidebarMenuIconKind::HardwareChip,
-        SidebarMenuTarget::OwOUi(OwOUiSurface::Harness) => SidebarMenuIconKind::Checklist,
-        SidebarMenuTarget::OwOUi(OwOUiSurface::Install) => SidebarMenuIconKind::InstallArrow,
-        SidebarMenuTarget::OwOUi(OwOUiSurface::Approve) => SidebarMenuIconKind::Checkmark,
         SidebarMenuTarget::ActiveArtifact { .. } => SidebarMenuIconKind::DocumentPage,
         SidebarMenuTarget::ConfiguredApp { .. } => SidebarMenuIconKind::AppWindow,
     }
@@ -1659,12 +1638,6 @@ const fn sidebar_menu_icon_kind(target: &SidebarMenuTarget) -> SidebarMenuIconKi
 /// Returns the subtle muted kind subtitle rendered on line 2 of an Expanded Sidebar menu or app card (`RULE-024`, `RULE-027`).
 fn sidebar_menu_item_subtitle(target: &SidebarMenuTarget) -> String {
     match target {
-        SidebarMenuTarget::OwOUi(OwOUiSurface::Mux) => {
-            format!("menu {SIDEBAR_META_SEPARATOR} settings")
-        }
-        SidebarMenuTarget::OwOUi(surface) => {
-            format!("menu {SIDEBAR_META_SEPARATOR} {}", surface.as_str())
-        }
         SidebarMenuTarget::ActiveArtifact { .. } => {
             format!("menu {SIDEBAR_META_SEPARATOR} artifact")
         }
@@ -1677,104 +1650,6 @@ fn sidebar_menu_item_subtitle(target: &SidebarMenuTarget) -> String {
 /// Renders one crisp 14×14 px pure-GPUI geometric icon for a Sidebar menu or app entry (`RULE-027`).
 fn render_sidebar_menu_icon(target: &SidebarMenuTarget, color: u32) -> AnyElement {
     match sidebar_menu_icon_kind(target) {
-        SidebarMenuIconKind::Sliders => div()
-            .flex_shrink_0()
-            .size(px(SIDEBAR_MENU_ICON_SIZE_PX))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(3.0))
-            .child(
-                div()
-                    .relative()
-                    .w(px(12.0))
-                    .h(px(4.0))
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(1.5))
-                            .rounded(px(1.0))
-                            .bg(rgb(color)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(2.0))
-                            .size(px(4.0))
-                            .rounded(px(1.0))
-                            .bg(rgb(color)),
-                    ),
-            )
-            .child(
-                div()
-                    .relative()
-                    .w(px(12.0))
-                    .h(px(4.0))
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(1.5))
-                            .rounded(px(1.0))
-                            .bg(rgb(color)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(2.0))
-                            .size(px(4.0))
-                            .rounded(px(1.0))
-                            .bg(rgb(color)),
-                    ),
-            )
-            .into_any_element(),
-        SidebarMenuIconKind::ModuleGrid => super::render_module_grid_icon(color).into_any_element(),
-        SidebarMenuIconKind::Waveform => super::render_waveform_icon(color).into_any_element(),
-        SidebarMenuIconKind::HardwareChip => div()
-            .flex_shrink_0()
-            .size(px(SIDEBAR_MENU_ICON_SIZE_PX))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .size(px(10.0))
-                    .rounded(px(2.0))
-                    .border_1()
-                    .border_color(rgb(color))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().size(px(4.0)).rounded(px(1.0)).bg(rgb(color))),
-            )
-            .into_any_element(),
-        SidebarMenuIconKind::Checklist => super::render_checklist_icon(color).into_any_element(),
-        SidebarMenuIconKind::InstallArrow => div()
-            .flex_shrink_0()
-            .size(px(SIDEBAR_MENU_ICON_SIZE_PX))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_xs()
-            .font_weight(FontWeight::BOLD)
-            .text_color(rgb(color))
-            .child("↓")
-            .into_any_element(),
-        SidebarMenuIconKind::Checkmark => div()
-            .flex_shrink_0()
-            .size(px(SIDEBAR_MENU_ICON_SIZE_PX))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_xs()
-            .font_weight(FontWeight::BOLD)
-            .text_color(rgb(color))
-            .child("✓")
-            .into_any_element(),
         SidebarMenuIconKind::DocumentPage => {
             super::render_document_page_icon(color).into_any_element()
         }
@@ -4989,36 +4864,8 @@ mod tests {
     -> Result<(), owo_mux_core::CoreError> {
         use std::path::PathBuf;
 
-        use owo_mux_core::{OwOUiSurface, SidebarMenuTarget};
+        use owo_mux_core::SidebarMenuTarget;
 
-        assert_eq!(
-            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Mux)),
-            "menu · settings"
-        );
-        assert_eq!(
-            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Config)),
-            "menu · config"
-        );
-        assert_eq!(
-            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Speak)),
-            "menu · speak"
-        );
-        assert_eq!(
-            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Hardware)),
-            "menu · hardware"
-        );
-        assert_eq!(
-            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Harness)),
-            "menu · harness"
-        );
-        assert_eq!(
-            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Install)),
-            "menu · install"
-        );
-        assert_eq!(
-            super::sidebar_menu_item_subtitle(&SidebarMenuTarget::OwOUi(OwOUiSurface::Approve)),
-            "menu · approve"
-        );
         assert_eq!(
             super::sidebar_menu_item_subtitle(&SidebarMenuTarget::ActiveArtifact {
                 path: PathBuf::from("/workspace/report.html"),
@@ -5033,34 +4880,6 @@ mod tests {
             "app · launcher"
         );
 
-        assert_eq!(
-            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Mux)),
-            super::SidebarMenuIconKind::Sliders
-        );
-        assert_eq!(
-            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Config)),
-            super::SidebarMenuIconKind::ModuleGrid
-        );
-        assert_eq!(
-            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Speak)),
-            super::SidebarMenuIconKind::Waveform
-        );
-        assert_eq!(
-            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Hardware)),
-            super::SidebarMenuIconKind::HardwareChip
-        );
-        assert_eq!(
-            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Harness)),
-            super::SidebarMenuIconKind::Checklist
-        );
-        assert_eq!(
-            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Install)),
-            super::SidebarMenuIconKind::InstallArrow
-        );
-        assert_eq!(
-            super::sidebar_menu_icon_kind(&SidebarMenuTarget::OwOUi(OwOUiSurface::Approve)),
-            super::SidebarMenuIconKind::Checkmark
-        );
         assert_eq!(
             super::sidebar_menu_icon_kind(&SidebarMenuTarget::ActiveArtifact {
                 path: PathBuf::from("/workspace/report.html"),

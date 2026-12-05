@@ -16,6 +16,7 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::icon_packs::BuddyIconId;
+use crate::owo_ui::OwOUiWebViewTarget;
 use crate::json::{JsonValue, parse_json};
 use crate::runtime::CockpitRuntime;
 use crate::session_backend::SessionBackend;
@@ -80,6 +81,8 @@ pub struct PersistedSession {
     pub folder_id: Option<String>,
     /// Optional validated `[agents.<id>]` profile identifier persisted across restarts.
     pub agent_profile: Option<String>,
+    /// `owo ui` target for a webview Session, restored without a PTY (`None` for terminal Sessions).
+    pub webview: Option<OwOUiWebViewTarget>,
 }
 
 /// Display mode of the Left Sessions Sidebar (`Expanded` 264 px or `Condensed` 60 px icon rail).
@@ -377,6 +380,15 @@ pub fn parse_sessions_state(
     let mut sessions = Vec::with_capacity(raw_sessions.len());
     let mut seen_active = false;
     for (index, item) in raw_sessions.iter().enumerate() {
+        // Drop just this entry (unknown surface after a downgrade, stricter path rules) so one bad
+        // webview Session never costs every saved Session.
+        if let Some(raw) = item.get("webview")
+            && !matches!(raw, JsonValue::Null)
+            && OwOUiWebViewTarget::from_json(raw).is_none()
+        {
+            eprintln!("owo-mux dropping persisted session {index}: invalid webview target");
+            continue;
+        }
         let mut session = parse_persisted_session(item, index)?;
         if let Some(folder_id) = session.folder_id.as_deref()
             && !valid_folder_ids.contains(folder_id)
@@ -749,6 +761,7 @@ where
                 tmux_pane_id,
                 folder_id,
                 agent_profile: session.agent_profile.clone(),
+                webview: session.webview.clone(),
             },
         ));
     }
@@ -945,6 +958,9 @@ fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
             JsonValue::String(agent_profile.to_string()),
         );
     }
+    if let Some(webview) = &session.webview {
+        map.insert("webview".into(), webview.to_json());
+    }
     JsonValue::Object(map)
 }
 
@@ -1134,6 +1150,15 @@ fn parse_persisted_session(
         }
     };
 
+    let webview = match map.get("webview") {
+        None | Some(JsonValue::Null) => None,
+        Some(raw) => Some(OwOUiWebViewTarget::from_json(raw).ok_or_else(|| {
+            SessionPersistenceError::Parse(format!(
+                "sessions[{index}].webview must be {{\"surface\": <allowlisted surface>, \"path\": <route or null>}}"
+            ))
+        })?),
+    };
+
     let user_named = match map.get("user_named") {
         None => false,
         Some(JsonValue::Bool(flag)) => *flag,
@@ -1158,6 +1183,7 @@ fn parse_persisted_session(
         tmux_pane_id,
         folder_id,
         agent_profile,
+        webview,
     })
 }
 

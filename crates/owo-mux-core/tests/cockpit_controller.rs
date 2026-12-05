@@ -1,6 +1,7 @@
 use owo_mux_core::{
     Artifact, ArtifactId, ArtifactTarget, BuddySpecies, CockpitController, CoreError,
-    ExternalAppTarget, Host, HostId, HostKind, KeepAliveState, PanelSlot, RightDrawerTab,
+    ExternalAppTarget, Host, HostId, HostKind, KeepAliveState, OwOUiSurface, OwOUiWebViewTarget,
+    PanelSlot, RightDrawerTab,
     SessionId, SessionStatus, Ticket, TicketId, TicketState,
 };
 
@@ -1103,5 +1104,42 @@ fn user_named_session_title_is_immune_to_auto_title_paths_until_cleared() -> Res
         controller.session(shell).map(|s| s.title.as_str()),
         Some("codex")
     );
+    Ok(())
+}
+
+#[test]
+fn open_webview_session_creates_one_session_per_target_and_refocuses_existing()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let local = HostId::new("local");
+    let shell = controller.create_session(&local, "zsh".into(), None)?;
+
+    let mux = OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?;
+    let jobs = OwOUiWebViewTarget::new(OwOUiSurface::Print, Some("jobs"))?;
+    let (mux_id, created) = controller.open_webview_session(&local, mux.clone())?;
+    assert!(created);
+    let (jobs_id, created) = controller.open_webview_session(&local, jobs.clone())?;
+    assert!(created);
+    assert_ne!(mux_id, jobs_id);
+    assert_eq!(controller.sessions().len(), 3);
+    assert_eq!(controller.active_session_id(), Some(jobs_id));
+
+    let jobs_session = controller.session(jobs_id).ok_or(CoreError::UnknownSession(jobs_id))?;
+    assert!(jobs_session.is_webview());
+    assert_eq!(jobs_session.webview.as_ref(), Some(&jobs));
+    assert_eq!(jobs_session.title, "OwO Print · jobs");
+    assert!(!controller.session(shell).is_some_and(|s| s.is_webview()));
+
+    controller.focus_session(shell)?;
+    assert_eq!(controller.open_webview_session(&local, mux)?, (mux_id, false));
+    assert_eq!(controller.active_session_id(), Some(mux_id));
+    assert_eq!(controller.sessions().len(), 3);
+
+    assert!(controller
+        .open_webview_session(
+            &HostId::new("devbox"),
+            OwOUiWebViewTarget::new(OwOUiSurface::Speak, None)?
+        )
+        .is_err_and(|err| err == CoreError::UnknownHost(HostId::new("devbox"))));
     Ok(())
 }

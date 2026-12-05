@@ -8,6 +8,7 @@ use crate::artifact_discovery::{
     SessionArtifacts, parse_osc8_artifact_candidate, scan_snapshot_wrapped_artifacts,
 };
 use crate::controller::{CockpitController, ExternalAppReleaseOutcome};
+use crate::owo_ui::OwOUiWebViewTarget;
 use crate::domain::{
     ExternalAppTarget, Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionStatus,
     SessionTelemetry, Ticket, TicketId,
@@ -428,6 +429,19 @@ where
         self.spawn_session(&host_id, title, None, Vec::new(), working_directory)
     }
 
+    /// Focuses or creates the local `owo ui` webview Session for `target` without spawning a PTY;
+    /// returns the Session and whether it was created.
+    pub fn open_webview_session(
+        &mut self,
+        target: OwOUiWebViewTarget,
+    ) -> Result<(SessionId, bool), CoreError> {
+        let host_id = self.local_host_id.clone();
+        let opened = self.controller.open_webview_session(&host_id, target)?;
+        self.cancel_pending_prompt_edits();
+        self.reconcile_all_focus_deferred();
+        Ok(opened)
+    }
+
     /// Registers or idempotently updates a generic external desktop app Session on the local Host
     /// without spawning a PTY, `tmux` pane, or VT terminal instance.
     pub fn register_external_app_session(
@@ -821,8 +835,11 @@ where
         session_id: SessionId,
         input: &TerminalKeyInput,
     ) -> Result<usize, CoreError> {
-        if self.controller.session(session_id).is_none() {
-            return Err(CoreError::UnknownSession(session_id));
+        match self.controller.session(session_id) {
+            None => return Err(CoreError::UnknownSession(session_id)),
+            // The WKWebView takes its own keystrokes; a webview Session has no PTY to write to.
+            Some(session) if session.is_webview() => return Ok(0),
+            Some(_) => {}
         }
         self.cancel_pending_prompt_edits();
         let (app_cursor, active_screen_is_alternate) = match self.terminals.get(&session_id) {
@@ -856,8 +873,11 @@ where
         session_id: SessionId,
         text: &str,
     ) -> Result<usize, CoreError> {
-        if self.controller.session(session_id).is_none() {
-            return Err(CoreError::UnknownSession(session_id));
+        match self.controller.session(session_id) {
+            None => return Err(CoreError::UnknownSession(session_id)),
+            // The WKWebView takes its own keystrokes; a webview Session has no PTY to write to.
+            Some(session) if session.is_webview() => return Ok(0),
+            Some(_) => {}
         }
         let bracketed = match self.terminals.get(&session_id) {
             Some(terminal) => terminal.bracketed_paste_enabled()?,

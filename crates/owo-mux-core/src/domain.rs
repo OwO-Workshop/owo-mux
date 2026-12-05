@@ -2,6 +2,7 @@ use std::fmt;
 
 use crate::agent_detect::DetectedAgentKind;
 use crate::error::CoreError;
+use crate::owo_ui::OwOUiWebViewTarget;
 
 /// Unique identifier for a Host (`local`, `devbox`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -449,9 +450,16 @@ pub struct Session {
     pub adopted_prior_title: Option<String>,
     /// True once the user explicitly renamed this Session; every auto-title path leaves `title` alone until cleared.
     pub user_named: bool,
+    /// `owo ui` surface this Session shows in a `WKWebView` instead of a PTY (`None` for terminal and app Sessions).
+    pub webview: Option<OwOUiWebViewTarget>,
 }
 
 impl Session {
+    /// Returns `true` when this Session is an `owo ui` webview Session with no PTY behind it.
+    pub const fn is_webview(&self) -> bool {
+        self.webview.is_some()
+    }
+
     /// Returns `true` when this Session tracks an external local desktop application (standalone or adopted).
     pub const fn is_external_app(&self) -> bool {
         self.external_app.is_some()

@@ -53,7 +53,7 @@ use crate::notifications::{
     ToastActionButton, ToastId, ToastKind, ToastPushOutcome, resolve_toast_accent_color,
     serialize_toast_payload,
 };
-use crate::owo_ui::{CenterStageView, OwOUiSurface};
+use crate::owo_ui::{CenterStageView, OwOUiSurface, OwOUiWebViewTarget, center_view_for_session};
 use crate::power::KeepAliveSummary;
 #[cfg(any(test, feature = "sim"))]
 use crate::power::{KeepAliveController, PowerEnvironment, SimPowerAssertion};
@@ -1801,12 +1801,12 @@ pub enum ControlCommand {
     },
     /// Tears down the active Artifact `WKWebView` and loopback asset server cleanly.
     CloseArtifact,
-    /// Opens a validated `owo-ui://<surface>/` product surface inside the Center Stage `WKWebView`.
+    /// Focuses the `owo ui` webview Session for `target`, creating it when none is open.
     OpenUiSurface {
-        /// Compile-time allowlisted OwO product surface (`config|mux|speak|hardware|harness|install|approve`).
-        surface: OwOUiSurface,
+        /// Allowlisted surface plus optional validated deep-link route.
+        target: OwOUiWebViewTarget,
     },
-    /// Closes any active Center Stage `WKWebView` (`owo-ui` or local HTML artifact) and returns to the active Terminal.
+    /// Closes the active Center Stage artifact tab, or else the active webview Session (like `Cmd+W`).
     CloseCenterView,
     /// Registers a local Rust -> WASM Panel bundle and optionally opens it immediately.
     RegisterWasmPanel {
@@ -2956,17 +2956,24 @@ impl ControlCommand {
                 Ok(Self::CloseArtifact)
             }
             "open_ui_surface" => {
-                reject_unknown_keys(name, args, &["surface"])?;
+                reject_unknown_keys(name, args, &["surface", "path"])?;
                 let raw_surface = require_non_empty_string(name, args, "surface")?;
                 let surface = OwOUiSurface::parse(&raw_surface).ok_or_else(|| {
                     ControlError::InvalidParams {
                         tool: name.into(),
                         message: format!(
-                            "unknown surface `{raw_surface}` (expected config, mux, speak, hardware, harness, install, or approve)"
+                            "unknown surface `{raw_surface}` (expected config, mux, speak, hardware, harness, install, approve, or print)"
                         ),
                     }
                 })?;
-                Ok(Self::OpenUiSurface { surface })
+                let path = optional_non_empty_string(name, args, "path")?;
+                let target = OwOUiWebViewTarget::new(surface, path.as_deref()).map_err(|err| {
+                    ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: err.to_string(),
+                    }
+                })?;
+                Ok(Self::OpenUiSurface { target })
             }
             "close_center_view" => {
                 reject_unknown_keys(name, args, &[])?;
@@ -4014,8 +4021,11 @@ impl ControlCommand {
                     map.insert("title".into(), JsonValue::String(title.clone()));
                 }
             }
-            Self::OpenUiSurface { surface } => {
-                map.insert("surface".into(), surface.to_json());
+            Self::OpenUiSurface { target } => {
+                map.insert("surface".into(), target.surface.to_json());
+                if let Some(path) = &target.path {
+                    map.insert("path".into(), JsonValue::String(path.clone()));
+                }
             }
             Self::RegisterWasmPanel {
                 id,
@@ -6587,6 +6597,13 @@ pub fn serialize_session_payload(
         JsonValue::String(session.detected_agent.slug().into()),
     );
     obj.insert(
+        "webview".into(),
+        session
+            .webview
+            .as_ref()
+            .map_or(JsonValue::Null, OwOUiWebViewTarget::to_json),
+    );
+    obj.insert(
         "external_app".into(),
         match &session.external_app {
             Some(target) => {
@@ -8699,21 +8716,29 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "open_ui_surface",
-            "Open a validated owo-ui://<surface>/ surface over the local 0600 Unix socket inside the Center Stage WKWebView.",
+            "Focus the owo ui webview Session for <surface>[/<path>], creating a sidebar Session (served over the local 0600 Unix socket) when none is open.",
             json_object_schema(
-                &[(
-                    "surface",
-                    SchemaType::StringEnum(&[
-                        "config", "mux", "speak", "hardware", "harness", "install", "approve",
-                    ]),
-                    "Allowlisted OwO UI surface slug (config|mux|speak|hardware|harness|install|approve)",
-                )],
+                &[
+                    (
+                        "surface",
+                        SchemaType::StringEnum(&[
+                            "config", "mux", "speak", "hardware", "harness", "install", "approve",
+                            "print",
+                        ]),
+                        "Allowlisted OwO UI surface slug (config|mux|speak|hardware|harness|install|approve|print)",
+                    ),
+                    (
+                        "path",
+                        SchemaType::Scalar("string"),
+                        "Optional deep-link route: /-separated segments of [A-Za-z0-9_-], at most 128 bytes (for example jobs or setup/keys)",
+                    ),
+                ],
                 &["surface"],
             ),
         ),
         tool_descriptor(
             "close_center_view",
-            "Close any active Center Stage WKWebView (owo-ui or local HTML artifact) and return to the active Terminal.",
+            "Close the active Center Stage artifact tab, or else the active owo ui webview Session (like Cmd+W).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
@@ -9561,6 +9586,25 @@ fn tool_descriptor(name: &str, description: &str, input_schema: JsonValue) -> Js
     JsonValue::Object(tool)
 }
 
+/// Builds the shared `open_ui_surface` result: the webview Session, whether it was created, and the Center Stage view.
+pub fn open_ui_surface_response(
+    session_id: SessionId,
+    created: bool,
+    target: &OwOUiWebViewTarget,
+    center_view: &CenterStageView,
+) -> JsonValue {
+    let mut out = match target.to_json() {
+        JsonValue::Object(map) => map,
+        _ => BTreeMap::new(),
+    };
+    out.insert("opened".into(), JsonValue::Bool(true));
+    out.insert("created".into(), JsonValue::Bool(created));
+    out.insert("session_id".into(), session_id_to_json(session_id));
+    out.insert("uri".into(), JsonValue::String(target.uri()));
+    out.insert("center_view".into(), center_view.to_json());
+    JsonValue::Object(out)
+}
+
 /// Builds a strict (`additionalProperties: false`) JSON Schema `object` definition from property tuples and required keys.
 fn json_object_schema(properties: &[(&str, SchemaType, &str)], required: &[&str]) -> JsonValue {
     let mut props_map = BTreeMap::new();
@@ -9792,7 +9836,7 @@ pub struct SimControlServer {
     active_wasm_id: Option<String>,
     /// Currently loaded simulated Artifact metadata, or `None` when closed.
     active_artifact: Option<SimActiveArtifact>,
-    /// Active simulated Center Stage view (`Terminal`, `OwOUi`, or `Artifact`).
+    /// Active simulated Center Stage view (`Terminal`, `WebViewSession`, or `Artifact`).
     center_view: CenterStageView,
     /// Latest simulated Artifact error banner message, if any.
     artifact_error: Option<String>,
@@ -9832,6 +9876,20 @@ pub struct SimControlServer {
 
 #[cfg(any(test, feature = "sim"))]
 impl SimControlServer {
+    /// Center Stage as `get_state` reports it: an open artifact tab, else the active Session's webview, else Terminal.
+    fn effective_center_view(&self) -> CenterStageView {
+        if self.center_view.is_terminal() {
+            let controller = self.runtime.controller();
+            center_view_for_session(
+                controller
+                    .active_session_id()
+                    .and_then(|id| controller.session(id)),
+            )
+        } else {
+            self.center_view.clone()
+        }
+    }
+
     /// Creates a `SimControlServer` initialized with local Host `local` and one active shell Session.
     pub fn new_with_local_session() -> Result<Self, CoreError> {
         let size = TerminalSize::new(
@@ -10346,7 +10404,7 @@ impl ControlServer for SimControlServer {
                     keep_alive_popover_open: false,
                     keep_alive_error: self.keep_alive_error.as_deref(),
                     artifact: &artifact,
-                    center_view: &self.center_view,
+                    center_view: &self.effective_center_view(),
                     tickets: &tickets,
                     last_error: self.last_error.as_deref(),
                 };
@@ -10946,22 +11004,30 @@ impl ControlServer for SimControlServer {
                 );
                 Ok(JsonValue::Object(out))
             }
-            ControlCommand::OpenUiSurface { surface } => {
-                self.center_view = CenterStageView::OwOUi { surface };
-                let mut out = BTreeMap::new();
-                out.insert("opened".into(), JsonValue::Bool(true));
-                out.insert("surface".into(), surface.to_json());
-                out.insert("uri".into(), JsonValue::String(surface.uri()));
-                out.insert("center_view".into(), self.center_view.to_json());
-                Ok(JsonValue::Object(out))
+            ControlCommand::OpenUiSurface { target } => {
+                let (session_id, created) = self.runtime.open_webview_session(target.clone())?;
+                self.center_view = CenterStageView::Terminal;
+                Ok(open_ui_surface_response(
+                    session_id,
+                    created,
+                    &target,
+                    &self.effective_center_view(),
+                ))
             }
             ControlCommand::CloseCenterView => {
-                let had_active_view = !self.center_view.is_terminal();
+                let had_active_view = match self.effective_center_view() {
+                    CenterStageView::Terminal => false,
+                    CenterStageView::Artifact { .. } => true,
+                    CenterStageView::WebViewSession { session_id, .. } => {
+                        self.runtime.close_session(session_id)?;
+                        true
+                    }
+                };
                 self.center_view = CenterStageView::Terminal;
                 let mut out = BTreeMap::new();
                 out.insert("closed".into(), JsonValue::Bool(true));
                 out.insert("had_active_view".into(), JsonValue::Bool(had_active_view));
-                out.insert("center_view".into(), self.center_view.to_json());
+                out.insert("center_view".into(), self.effective_center_view().to_json());
                 Ok(JsonValue::Object(out))
             }
             ControlCommand::RegisterWasmPanel {
