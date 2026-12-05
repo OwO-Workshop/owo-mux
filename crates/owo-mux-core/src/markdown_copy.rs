@@ -13,8 +13,8 @@ const MESSAGE_MARKER: char = '⏺';
 const MAX_TITLE_WORDS: usize = 8;
 /// Words matched at each end of a selection when locating it in a transcript message.
 const ANCHOR_TOKENS: usize = 4;
-/// Fewest words a selection needs before a transcript match means anything.
-const MIN_SELECTION_TOKENS: usize = 2;
+/// Fewest words a selection needs before a transcript match means anything; shorter ones get the converter.
+const MIN_SELECTION_TOKENS: usize = ANCHOR_TOKENS;
 
 /// One converted chunk of a rendered selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +73,11 @@ pub fn claude_transcript_markdown_for_selection(jsonl: &str, selection: &str) ->
             .collect();
         let words: Vec<&str> = stream.iter().map(|(token, _)| token.as_str()).collect();
         let start = find_run(&words, head, 0)?;
-        let end = find_run(&words, tail, start)? + anchor - 1;
+        // Prefer the tail run where the selection would end, so an earlier repeat of its last words is skipped.
+        let end = find_run(&words, tail, start + wanted.len() - anchor)
+            .or_else(|| find_run(&words, tail, start))?
+            + anchor
+            - 1;
         let (first, last) = (&blocks[stream[start].1], &blocks[stream[end].1]);
         Some(text[first.start..last.end].to_string())
     })
@@ -181,7 +185,7 @@ fn render_blocks(rendered: &str) -> (String, bool) {
     let blocks: Vec<Block> = blocks
         .into_iter()
         .map(|block| match block {
-            Block::Text(group) if !is_fence(&group[0]) => {
+            Block::Text(group) if !group.first().is_some_and(|line| is_fence(line)) => {
                 let (converted, found) = classify_group(group, group_count);
                 structured |= found;
                 converted
@@ -264,10 +268,24 @@ fn table_to_gfm(lines: &[String]) -> Option<String> {
         .map(|segment| segment.iter().map(|line| split_cells(line)).collect())
         .collect();
     let (header, body) = segments.split_first()?;
-    // shortcut: a lone wrapped body row under a header-only border splits into one row per line; upgrade if a
-    // harness that draws only the header border shows up wrapping cells.
+    // A lone body segment is either one wrapped row (Claude rules every row) or every row under a header-only
+    // border: a line whose first cell is empty continues the row above.
+    // shortcut: a lone wrapped row whose first cell also wraps still splits into rows; upgrade if that shows up.
     let rows: Vec<Vec<String>> = match body {
-        [only] => only.clone(),
+        [only] => only
+            .iter()
+            .fold(Vec::<Vec<Vec<String>>>::new(), |mut rows, line| {
+                match rows.last_mut() {
+                    Some(row) if line.first().is_none_or(String::is_empty) => {
+                        row.push(line.clone())
+                    }
+                    _ => rows.push(vec![line.clone()]),
+                }
+                rows
+            })
+            .iter()
+            .map(|row| merge_wrapped(row))
+            .collect(),
         _ => body.iter().map(|segment| merge_wrapped(segment)).collect(),
     };
     let header = merge_wrapped(header);
@@ -310,11 +328,17 @@ fn merge_wrapped(lines: &[Vec<String>]) -> Vec<String> {
 /// Classifies a blank-line separated group of plain lines as list, code, heading or prose, returning the
 /// converted block and whether it holds markdown structure.
 fn classify_group(group: Vec<String>, group_count: usize) -> (Block, bool) {
-    if group.iter().any(|line| list_marker_len(line).is_some()) {
-        return (Block::Text(group.iter().map(|l| replace_glyph_bullet(l)).collect()), true);
+    if group.iter().any(|line| is_list_item(line)) {
+        return (
+            Block::Text(group.iter().map(|l| replace_glyph_bullet(l)).collect()),
+            true,
+        );
     }
     if group.iter().all(|line| indent_of(line) >= 4) {
-        let code = group.iter().map(|line| line.chars().skip(4).collect()).collect();
+        let code = group
+            .iter()
+            .map(|line| line.chars().skip(4).collect())
+            .collect();
         return (Block::Code(code), true);
     }
     if looks_like_code(&group) {
@@ -324,24 +348,25 @@ fn classify_group(group: Vec<String>, group_count: usize) -> (Block, bool) {
         && let [line] = group.as_slice()
         && is_title(line)
     {
-        return (Block::Markdown(format!("## {line}")), true);
+        // A guessed heading alone is too weak a signal to offer the menu row for.
+        return (Block::Markdown(format!("## {line}")), false);
     }
     let structured = group.iter().any(|line| line.starts_with('#'));
     (Block::Text(group), structured)
 }
 
-/// Byte length of the list marker (`•`, `-`, `*`, `+`, `1.`) opening `line`, if any.
-fn list_marker_len(line: &str) -> Option<usize> {
+/// `true` when a list marker (`•`, `-`, `*`, `+`, `1.`) opens `line`.
+fn is_list_item(line: &str) -> bool {
     let body = line.trim_start();
     let mut chars = body.chars();
-    let first = chars.next()?;
-    if (GLYPH_BULLETS.contains(&first) || matches!(first, '-' | '*' | '+'))
-        && chars.next() == Some(' ')
-    {
-        return Some(first.len_utf8());
+    let bullet = chars
+        .next()
+        .is_some_and(|first| GLYPH_BULLETS.contains(&first) || matches!(first, '-' | '*' | '+'));
+    if bullet && chars.next() == Some(' ') {
+        return true;
     }
     let digits = body.chars().take_while(char::is_ascii_digit).count();
-    (digits > 0 && body[digits..].starts_with(". ")).then_some(digits + 1)
+    digits > 0 && body[digits..].starts_with(". ")
 }
 
 /// Rewrites a glyph bullet (`•`, `◦`, …) opening `line` to `-`, keeping its indent.
@@ -349,7 +374,7 @@ fn replace_glyph_bullet(line: &str) -> String {
     let indent = indent_of(line);
     let body = &line[indent..];
     match body.chars().next() {
-        Some(ch) if GLYPH_BULLETS.contains(&ch) && list_marker_len(line).is_some() => {
+        Some(ch) if GLYPH_BULLETS.contains(&ch) && is_list_item(line) => {
             format!("{}-{}", " ".repeat(indent), &body[ch.len_utf8()..])
         }
         _ => line.to_string(),
@@ -361,9 +386,7 @@ fn replace_glyph_bullet(line: &str) -> String {
 // shortcut: plain text loses the syntax colors that mark code, so prose without a final period can read as code;
 // upgrade by passing cell colors through the selection when misfires show up.
 fn looks_like_code(group: &[String]) -> bool {
-    group
-        .iter()
-        .all(|line| !line.ends_with(['.', '!', '?']))
+    group.iter().all(|line| !line.ends_with(['.', '!', '?']))
         && group
             .iter()
             .any(|line| line.ends_with(['{', '}', ';', ')', ']', ',']) || line.contains(" = "))

@@ -1485,7 +1485,8 @@ pub struct TerminalContextMenuState {
     pub line: Option<String>,
     /// OSC 133 semantic command output block resolved for the right-click (or latest viewport output), or `None` when OSC 133 marks are absent.
     pub output_block: Option<String>,
-    /// Whether to offer Copy as Markdown: a selection with markdown structure, or one in a local Claude Code pane.
+    /// Whether to offer Copy as Markdown: a selection with markdown structure, or one in a local Claude Code pane
+    /// (bound or not: checking the `--session-id` binding needs `ps`, which stays off the main thread).
     pub markdown_copy: bool,
 }
 

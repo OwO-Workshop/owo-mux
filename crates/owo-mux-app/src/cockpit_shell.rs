@@ -14333,7 +14333,7 @@ impl CockpitShell {
         };
         let probe = self.active_local_claude_probe_target();
         cx.spawn(async move |this, cx| {
-            let markdown = spawn_future_on_qos_queue(ThreadQosClass::Utility, async move {
+            let markdown = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
                 let transcript = probe.as_ref().and_then(read_local_claude_transcript_tail);
                 selection_to_markdown(&selected, transcript.as_deref())
             })
@@ -14734,10 +14734,13 @@ impl CockpitShell {
             };
             let markdown_copy = self.terminal_selection.has_selection_for(Some(active_id))
                 && (self.active_local_claude_probe_target().is_some()
-                    || matches!(
-                        self.selected_terminal_text(),
-                        Ok(Some(text)) if has_markdown_structure(&text)
-                    ));
+                    || match self.selected_terminal_text() {
+                        Ok(text) => text.is_some_and(|text| has_markdown_structure(&text)),
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            false
+                        }
+                    });
             self.terminal_selection.open_context_menu(
                 active_id,
                 TerminalContextMenuState {

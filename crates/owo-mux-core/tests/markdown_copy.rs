@@ -75,10 +75,20 @@ fn converts_real_narrow_render_with_cells_wrapped_in_every_column() {
 
 #[test]
 fn converts_table_with_only_a_header_separator_one_row_per_line() {
-    let render = "┌─────┬─────┐\n│ a   │ b   │\n├─────┼─────┤\n│ 1   │ 2   │\n│ 3   │ x|y │\n└─────┴─────┘";
+    let render =
+        "┌─────┬─────┐\n│ a   │ b   │\n├─────┼─────┤\n│ 1   │ 2   │\n│ 3   │ x|y │\n└─────┴─────┘";
     assert_eq!(
         render_to_markdown(render),
         "| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | x\\|y |"
+    );
+}
+
+#[test]
+fn folds_a_lone_wrapped_body_row_under_claude_row_rules() {
+    let render = "┌──────┬───────────┐\n│ Key  │ Meaning   │\n├──────┼───────────┤\n│ a    │ first     │\n│      │ second    │\n└──────┴───────────┘";
+    assert_eq!(
+        render_to_markdown(render),
+        "| Key | Meaning |\n| --- | --- |\n| a | first second |"
     );
 }
 
@@ -122,6 +132,7 @@ fn detects_markdown_structure_only_where_present() {
     assert!(has_markdown_structure("• one\n• two"));
     assert!(!has_markdown_structure("just some plain output text."));
     assert!(!has_markdown_structure("$ ls\nCargo.toml  crates"));
+    assert!(!has_markdown_structure("Done\n\nAll tests passed."));
 }
 
 #[test]
