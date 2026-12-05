@@ -14,8 +14,8 @@ use gpui::{
     AnyElement, AnyView, AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle,
     DispatchPhase, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, PromptLevel, ScrollDelta, ScrollWheelEvent, Size, StyleRefinement, Subscription, Task,
-    WeakEntity, Window, WindowHandle, canvas, div, prelude::*, px, rgb, rgba,
+    Point, PromptLevel, ScrollWheelEvent, Size, StyleRefinement, Subscription, Task, WeakEntity,
+    Window, WindowHandle, canvas, div, prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
     AMBIENT_TARGET_FPS, ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction,
@@ -27,13 +27,12 @@ use owo_mux_core::{
     ControlCommand, ControlError, CoreError, CustomAmbientSpec, CustomBuddyCharacter,
     CycleDirection, DAILY_AUDIT_REFRESH_INTERVAL_MS, DEBUG_HUD_BAR_COUNT,
     DEBUG_HUD_REFRESH_INTERVAL_MS, DEBUG_MODE_REQUIRED_ERROR, DEFAULT_AGENT_FALLBACK,
-    DEFAULT_MOUSE_SCROLL_MULTIPLIER, DEFAULT_SPEAK_LIST_LIMIT, DEFAULT_TERMINAL_FONT_SIZE_PX,
-    DEFAULT_TOAST_AUTO_DISMISS_SECS, DebugBenchmarkSuiteReport, DebugHudSnapshot,
-    DefaultSidebarMode, DetectedAgentKind, DiscoveredArtifact, DiscoveredArtifactTarget,
-    DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, EasterEggClickOutcome,
-    EasterEggClickTracker, ExternalAppTarget, FocusTarget, FrameTimingRingBuffer,
-    GhosttyImportReport, Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue,
-    KeepAliveController, KeyModifiers, LayoutPreset, LocalBuddyPack,
+    DEFAULT_SPEAK_LIST_LIMIT, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS,
+    DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode, DetectedAgentKind,
+    DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan,
+    DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, ExternalAppTarget, FocusTarget,
+    FrameTimingRingBuffer, GhosttyImportReport, Host, HostConnectionStatus, HostId, HostKind,
+    IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset, LocalBuddyPack,
     MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION,
     MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig, McpPolicy, NotificationSettingsUpdate,
     OwOAddonId, OwOUiSurface, OwOUiWebViewTarget, OwoMuxConfig, PaletteActionKind,
@@ -180,9 +179,9 @@ use crate::system_metrics::{
 use crate::terminal_bridge::TerminalBridgeController;
 use crate::terminal_canvas::{
     ShapedRowCache, TerminalContextMenuState, TerminalRenderConfig, TerminalSelectionState,
-    accumulate_scroll_lines, clamp_menu_origin, compute_terminal_size_from_pixels_with_padding,
+    clamp_menu_origin, compute_terminal_size_from_pixels_with_padding,
     estimate_terminal_context_menu_height, measure_cell_width_with_config, paint_terminal_snapshot,
-    resolve_anchored_copy_text, resolve_cmd_shift_c_copy_text,
+    resolve_anchored_copy_text, resolve_cmd_shift_c_copy_text, wheel_scroll_lines,
 };
 use crate::theme::{
     ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_WIDTH_PX,
@@ -16164,18 +16163,12 @@ impl CockpitShell {
         let scroll_multiplier = f32::from(clamp_mouse_scroll_multiplier(
             self.app_settings.terminal.mouse_scroll_multiplier,
         ));
-        let line_height_px = self.active_terminal_line_height_px();
-        let delta_y_px = match event.delta {
-            ScrollDelta::Lines(point) => point.y * scroll_multiplier * line_height_px,
-            ScrollDelta::Pixels(point) => {
-                f32::from(point.y) * scroll_multiplier / f32::from(DEFAULT_MOUSE_SCROLL_MULTIPLIER)
-            }
-        };
-        if !delta_y_px.is_finite() {
-            return;
-        }
-        let (delta_lines, remainder) =
-            accumulate_scroll_lines(self.scroll_pixel_remainder, delta_y_px, line_height_px);
+        let (delta_lines, remainder) = wheel_scroll_lines(
+            event,
+            self.scroll_pixel_remainder,
+            scroll_multiplier,
+            self.active_terminal_line_height_px(),
+        );
         self.scroll_pixel_remainder = remainder;
 
         let Some(inverted_delta) = delta_lines.checked_neg() else {

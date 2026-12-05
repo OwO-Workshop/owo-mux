@@ -4,18 +4,18 @@ use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ContentMask, Font, FontFeatures, FontId, FontStyle, FontWeight, GlyphId, Hsla,
-    PaintQuad, Pixels, Point, ShapedLine, SharedString, Size, TextRun, UnderlineStyle, Window,
-    fill, outline, px, rgb,
+    PaintQuad, Pixels, Point, ScrollDelta, ScrollWheelEvent, ShapedLine, SharedString, Size,
+    TextRun, TouchPhase, UnderlineStyle, Window, fill, outline, px, rgb,
 };
 use owo_mux_core::{
-    ABSENT_ROW_ID, AnchoredSelection, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR,
-    DEFAULT_TERMINAL_FG, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TERMINAL_LINE_HEIGHT_PX,
-    MAX_TERMINAL_PADDING_PX, SessionId, SmartCopyTarget, TerminalCell, TerminalCellPoint,
-    TerminalCellStyle, TerminalCursorStyle, TerminalGridGeometry, TerminalLinkSpan,
-    TerminalMouseButton, TerminalMouseSurface, TerminalPalette, TerminalPalettePreset, TerminalRgb,
-    TerminalRowMeta, TerminalScrollback, TerminalScrollbackPoint, TerminalSelection,
-    TerminalSelectionMode, TerminalSettings, TerminalSize, TerminalSnapshot, ThemeColors,
-    extract_selected_text, hit_test_terminal_cell,
+    ABSENT_ROW_ID, AnchoredSelection, DEFAULT_MOUSE_SCROLL_MULTIPLIER, DEFAULT_TERMINAL_BG,
+    DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, DEFAULT_TERMINAL_FONT_SIZE_PX,
+    DEFAULT_TERMINAL_LINE_HEIGHT_PX, MAX_TERMINAL_PADDING_PX, SessionId, SmartCopyTarget,
+    TerminalCell, TerminalCellPoint, TerminalCellStyle, TerminalCursorStyle, TerminalGridGeometry,
+    TerminalLinkSpan, TerminalMouseButton, TerminalMouseSurface, TerminalPalette,
+    TerminalPalettePreset, TerminalRgb, TerminalRowMeta, TerminalScrollback,
+    TerminalScrollbackPoint, TerminalSelection, TerminalSelectionMode, TerminalSettings,
+    TerminalSize, TerminalSnapshot, ThemeColors, extract_selected_text, hit_test_terminal_cell,
 };
 #[cfg(test)]
 use owo_mux_core::{is_safe_openable_url, resolve_smart_copy_target};
@@ -3488,6 +3488,35 @@ pub fn accumulate_scroll_lines(
     (clamped, accumulated - whole_lines * line_height_px)
 }
 
+/// Turns one wheel event into whole lines to scroll plus the new pixel remainder: a trackpad gesture start drops
+/// the old remainder, and a wheel click scrolls at least one line before `scroll_multiplier` since macOS reports
+/// slow clicks as ~0.1 line. A non-finite delta scrolls nothing and keeps the remainder.
+pub fn wheel_scroll_lines(
+    event: &ScrollWheelEvent,
+    remainder_px: f32,
+    scroll_multiplier: f32,
+    line_height_px: f32,
+) -> (isize, f32) {
+    let delta_px = match event.delta {
+        ScrollDelta::Lines(point) if point.y == 0.0 => 0.0,
+        ScrollDelta::Lines(point) => {
+            point.y.signum() * point.y.abs().max(1.0) * scroll_multiplier * line_height_px
+        }
+        ScrollDelta::Pixels(point) => {
+            f32::from(point.y) * scroll_multiplier / f32::from(DEFAULT_MOUSE_SCROLL_MULTIPLIER)
+        }
+    };
+    if !delta_px.is_finite() {
+        return (0, remainder_px);
+    }
+    let carried_px = if matches!(event.touch_phase, TouchPhase::Started) {
+        0.0
+    } else {
+        remainder_px
+    };
+    accumulate_scroll_lines(carried_px, delta_px, line_height_px)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6332,6 +6361,55 @@ mod tests {
             resolve(90.0, 40.0),
             Some((0.0, 0.0, TerminalCellPoint { col: 0, row: 0 }))
         );
+    }
+
+    fn wheel_event(delta: ScrollDelta, touch_phase: TouchPhase) -> ScrollWheelEvent {
+        ScrollWheelEvent {
+            delta,
+            touch_phase,
+            ..ScrollWheelEvent::default()
+        }
+    }
+
+    #[test]
+    fn slow_wheel_click_scrolls_at_least_one_line_times_multiplier() {
+        let multiplier = f32::from(DEFAULT_MOUSE_SCROLL_MULTIPLIER);
+        let click = |y: f32| {
+            wheel_scroll_lines(
+                &wheel_event(ScrollDelta::Lines(Point::new(0.0, y)), TouchPhase::Moved),
+                0.0,
+                multiplier,
+                16.0,
+            )
+        };
+        assert_eq!(click(0.1), (3, 0.0));
+        assert_eq!(click(-0.1), (-3, 0.0));
+        assert_eq!(click(0.0), (0, 0.0));
+        assert_eq!(click(2.0), (6, 0.0));
+    }
+
+    #[test]
+    fn trackpad_gesture_start_drops_the_carried_remainder() {
+        let multiplier = f32::from(DEFAULT_MOUSE_SCROLL_MULTIPLIER);
+        let swipe = |phase: TouchPhase| {
+            wheel_scroll_lines(
+                &wheel_event(ScrollDelta::Pixels(Point::new(px(0.0), px(4.0))), phase),
+                10.0,
+                multiplier,
+                16.0,
+            )
+        };
+        assert_eq!(swipe(TouchPhase::Started), (0, 4.0));
+        assert_eq!(swipe(TouchPhase::Moved), (0, 14.0));
+    }
+
+    #[test]
+    fn non_finite_wheel_delta_scrolls_nothing_and_keeps_remainder() {
+        let event = wheel_event(
+            ScrollDelta::Lines(Point::new(0.0, f32::NAN)),
+            TouchPhase::Started,
+        );
+        assert_eq!(wheel_scroll_lines(&event, 5.0, 3.0, 16.0), (0, 5.0));
     }
 
     #[test]
