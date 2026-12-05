@@ -20,6 +20,7 @@ pub mod macos_capture;
 mod macos_power;
 pub mod macos_qos;
 pub mod macos_window;
+mod mouse_coalesce;
 mod panels;
 mod persistence_worker;
 pub mod remote_artifact;

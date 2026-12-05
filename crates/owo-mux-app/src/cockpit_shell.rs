@@ -48,7 +48,7 @@ use owo_mux_core::{
     StatusBarInput, StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalCursor,
     TerminalKeyInput, TerminalLinkSpan, TerminalMouseAction, TerminalMouseButton,
-    TerminalMouseEvent, TerminalScroll, TerminalScrollback, TerminalSettings,
+    TerminalMouseEvent, TerminalMouseSurface, TerminalScroll, TerminalScrollback, TerminalSettings,
     TerminalSettingsUpdate, TerminalSize, TerminalSnapshot, ThemeColors, ThemeOverrides,
     ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase, TicketsConfig,
     TicketsStateSnapshot, TmuxPaneInfo, ToastAction, ToastActionButton, ToastCenter,
@@ -131,6 +131,7 @@ use crate::macos_capture;
 use crate::macos_power::{MacOsPowerEnvironmentObserver, probe_macos_power_environment};
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
+use crate::mouse_coalesce::{MouseReport, MouseReportCoalescer};
 #[cfg(any(test, feature = "sim-harness"))]
 use crate::panels::ArtifactPreviewStatus;
 use crate::panels::{
@@ -881,6 +882,10 @@ pub struct CockpitShell {
     last_terminal_pointer_position: Option<Point<Pixels>>,
     /// Display-link selection-drag autoscroll, `Some` while its `on_next_frame` loop is armed.
     drag_autoscroll: Option<DragAutoscroll>,
+    /// Motion and wheel reports to mouse-capturing apps held back to one write of each per frame (`#404`).
+    mouse_reports: MouseReportCoalescer,
+    /// Frame-boundary timer flushing `mouse_reports`, `Some` while a report waits.
+    mouse_flush_task: Option<Task<()>>,
     /// Currently `Cmd`-hovered safe terminal URL and its viewport cell underline spans, if any.
     hovered_terminal_link: Option<TerminalLinkSpan>,
     /// Active inline rename editor state for a Sidebar Session row or Folder header, if any.
@@ -1799,6 +1804,8 @@ impl CockpitShell {
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             last_terminal_pointer_position: None,
             drag_autoscroll: None,
+            mouse_reports: MouseReportCoalescer::default(),
+            mouse_flush_task: None,
             hovered_terminal_link: None,
             sidebar_rename: None,
             sidebar_mode,
@@ -2270,6 +2277,8 @@ impl CockpitShell {
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             last_terminal_pointer_position: None,
             drag_autoscroll: None,
+            mouse_reports: MouseReportCoalescer::default(),
+            mouse_flush_task: None,
             hovered_terminal_link: None,
             sidebar_rename: None,
             sidebar_mode,
@@ -15115,16 +15124,108 @@ impl CockpitShell {
             cell,
             any_button_pressed,
         };
+        if action == TerminalMouseAction::Motion {
+            return self.forward_coalesced_mouse_report(mouse_event, surface, 1, cx);
+        }
+        // Held-back drag motion and wheel notches go out first so the app sees them before the button.
+        self.flush_mouse_reports(false, cx);
+        let sent = self.send_mouse_report_bytes(&mouse_event, surface, 1, cx);
+        if sent && notify_on_send {
+            cx.notify();
+        }
+        sent
+    }
+
+    /// Hands a motion or wheel report (by `event.action`) to `mouse_reports`, sending it now when its lane had a quiet
+    /// frame and otherwise arming the frame-boundary flush. Returns `true` when bytes were written now.
+    fn forward_coalesced_mouse_report(
+        &mut self,
+        event: TerminalMouseEvent,
+        surface: TerminalMouseSurface,
+        steps: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session_id) = self.runtime.controller().active_session_id() else {
+            return false;
+        };
+        let report = MouseReport {
+            session_id,
+            event,
+            surface,
+            steps,
+        };
+        let now_ms = self.elapsed_ms();
+        let ready = if event.action == TerminalMouseAction::Motion {
+            self.mouse_reports.offer_motion(report, now_ms)
+        } else {
+            self.mouse_reports.offer_wheel(report, now_ms)
+        };
+        let sent = ready.is_some_and(|report| self.send_mouse_report(report, cx));
+        self.arm_mouse_flush(cx);
+        sent
+    }
+
+    /// Sends the reports `mouse_reports` holds (only those whose frame has passed when `due_only`), repainting once
+    /// when any went out.
+    fn flush_mouse_reports(&mut self, due_only: bool, cx: &mut Context<Self>) {
+        let now_ms = self.elapsed_ms();
+        let reports = if due_only {
+            self.mouse_reports.take_due(now_ms)
+        } else {
+            self.mouse_reports.take_all(now_ms)
+        };
+        let sent = reports.into_iter().flatten().fold(false, |sent, report| {
+            self.send_mouse_report(report, cx) | sent
+        });
+        if sent {
+            self.notify_panels(scroll_dirty_mask(false), cx);
+        }
+        self.arm_mouse_flush(cx);
+    }
+
+    /// Arms one timer for the next pending report's frame boundary, if a report waits and none is armed.
+    fn arm_mouse_flush(&mut self, cx: &mut Context<Self>) {
+        if self.mouse_flush_task.is_some() {
+            return;
+        }
+        let Some(flush_at_ms) = self.mouse_reports.next_flush_ms() else {
+            return;
+        };
+        let sleep_ms = flush_at_ms.saturating_sub(self.elapsed_ms());
+        self.mouse_flush_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(sleep_ms))
+                .await;
+            if let Err(err) = this.update(cx, |shell, cx| {
+                shell.mouse_flush_task = None;
+                shell.flush_mouse_reports(true, cx);
+            }) {
+                eprintln!("owo-mux dropped held-back mouse reports after the shell closed: {err}");
+            }
+        }));
+    }
+
+    /// Writes `report` when its pane is still active; a report for a pane switched away from is dropped.
+    fn send_mouse_report(&mut self, report: MouseReport, cx: &mut Context<Self>) -> bool {
+        self.runtime.controller().active_session_id() == Some(report.session_id)
+            && self.send_mouse_report_bytes(&report.event, report.surface, report.steps, cx)
+    }
+
+    /// Encodes `event` `steps` times into one write to the active Session's PTY, recording any backend error.
+    fn send_mouse_report_bytes(
+        &mut self,
+        event: &TerminalMouseEvent,
+        surface: TerminalMouseSurface,
+        steps: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match self
             .runtime
-            .send_mouse_event_to_active(&mouse_event, surface)
+            .send_mouse_wheel_to_active(event, surface, steps)
         {
             Ok(true) => {
                 self.last_error = None;
                 self.snapshot_dirty = true;
-                if notify_on_send {
-                    cx.notify();
-                }
                 true
             }
             Ok(false) => false,
@@ -15908,20 +16009,8 @@ impl CockpitShell {
                     cell,
                     any_button_pressed: false,
                 };
-                match self
-                    .runtime
-                    .send_mouse_wheel_to_active(&mouse_event, surface, steps)
-                {
-                    Ok(true) => {
-                        self.last_error = None;
-                        self.snapshot_dirty = true;
-                        self.notify_panels(scroll_dirty_mask(false), cx);
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
-                        cx.notify();
-                    }
+                if self.forward_coalesced_mouse_report(mouse_event, surface, steps, cx) {
+                    self.notify_panels(scroll_dirty_mask(false), cx);
                 }
             }
             return;
