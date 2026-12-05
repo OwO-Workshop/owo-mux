@@ -570,10 +570,13 @@ mod imp {
 
         extern "C" fn no_op(_timer: *mut c_void, _info: *mut c_void) {}
 
+        /// Work in the short pass.
+        const SHORT_PASS: Duration = Duration::from_millis(10);
+
         /// Spins rather than sleeps: utility-QoS timer leeway stretches a 10 ms sleep to about 80 ms.
         extern "C" fn spin_10ms(_timer: *mut c_void, _info: *mut c_void) {
             let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(10) {
+            while start.elapsed() < SHORT_PASS {
                 std::hint::spin_loop();
             }
         }
@@ -651,8 +654,7 @@ mod imp {
 
         /// Short-pass attempts before the test gives up on finding one that load left short.
         const SHORT_PASS_ATTEMPTS: usize = 5;
-        /// Margin for the few observer callouts that can run between the detector's stamps and the
-        /// test's own.
+        /// Margin for the detector's `observe` call, which runs before the test's own start stamp.
         const STRETCH_SLACK: Duration = Duration::from_millis(10);
 
         thread_local! {
@@ -699,7 +701,8 @@ mod imp {
         }
 
         /// Runs the 10 ms pass and returns the longest stretch the run loop actually ran, measured
-        /// from the first activity that starts one (so it covers the detector's own stamps).
+        /// from the first activity that starts one, so it covers the detector's stretch within
+        /// `STRETCH_SLACK`.
         fn measured_short_pass() -> Result<Duration, String> {
             add_test_observer(START_ACTIVITIES, isize::MIN, stretch_starts)?;
             add_test_observer(END_ACTIVITIES, isize::MAX, stretch_ends)?;
@@ -714,6 +717,10 @@ mod imp {
             let mut too_long = Vec::new();
             for _ in 0..SHORT_PASS_ATTEMPTS {
                 let (reports, longest) = reports_from(measured_short_pass)?;
+                assert!(
+                    longest >= SHORT_PASS,
+                    "observers missed the pass: {longest:?}"
+                );
                 if longest + STRETCH_SLACK < DEFAULT_HANG_THRESHOLD {
                     assert_eq!(reports, Vec::new(), "longest measured stretch {longest:?}");
                     return Ok(());
