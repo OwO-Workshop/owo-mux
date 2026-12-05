@@ -341,7 +341,7 @@ owo-mux ctl theme set <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|mo
 
 ### 4b. Modular Local Custom Assets (`customize` tier)
 
-Custom palettes, declarative procedural ambients, and multi-state Buddy sprites are persisted atomically under `~/Library/Application Support/owo-mux/assets/`:
+Custom palettes, declarative procedural ambients, and multi-state Buddy sprites are persisted atomically under `~/Library/Application Support/owo-mux/assets/`. Palette and ambient create/delete reply as soon as the live registry changes; a background writer then does the disk write, so a disk failure is logged rather than returned:
 
 - `assets/palettes/<id>.json` — Saved 20-token custom color palettes
 - `assets/ambients/<id>.json` — Declarative procedural ambient specs (gradient stops, `wave`/`nebula`/`caustic` layers, `drift`/`swim`/`float` particle groups, periodic `streak`/`burst` events)

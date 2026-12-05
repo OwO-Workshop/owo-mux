@@ -23,8 +23,8 @@ pub(crate) type AtomicWriterFn =
 /// Shared queue state synchronized between UI producers and the single E-core writer thread.
 #[derive(Default)]
 struct WorkerState {
-    /// Latest-wins pending payloads keyed by destination file path.
-    pending: BTreeMap<PathBuf, String>,
+    /// Latest-wins pending payloads keyed by destination file path; `None` removes the file.
+    pending: BTreeMap<PathBuf, Option<String>>,
     /// Signals the background worker to drain remaining entries and exit cleanly.
     shutdown: bool,
 }
@@ -103,14 +103,24 @@ impl PersistenceWorker {
     /// If the worker has already been shut down (or failed to spawn), performs the atomic write
     /// synchronously so shutdown persistence never loses data (`RULE-025`).
     pub(crate) fn enqueue(&self, path: PathBuf, payload: String) {
+        self.enqueue_op(path, Some(payload));
+    }
+
+    /// Enqueues a latest-wins removal of `path`, ordered after any write still pending for it; a missing file is fine.
+    pub(crate) fn enqueue_remove(&self, path: PathBuf) {
+        self.enqueue_op(path, None);
+    }
+
+    /// Queues `op` for `path`, or applies it synchronously once the worker is shut down (`RULE-025`).
+    fn enqueue_op(&self, path: PathBuf, op: Option<String>) {
         let (lock, cvar) = &*self.state;
         let mut guard = lock_state(lock);
         if guard.shutdown {
             drop(guard);
-            write_and_log(&*self.writer, &path, &payload);
+            apply_and_log(&*self.writer, &path, op.as_deref());
             return;
         }
-        guard.pending.insert(path, payload);
+        guard.pending.insert(path, op);
         cvar.notify_one();
     }
 
@@ -129,12 +139,9 @@ impl PersistenceWorker {
         {
             eprintln!("owo-mux persistence worker thread panicked during shutdown");
         }
-        let remaining: Vec<(PathBuf, String)> = {
-            let mut guard = lock_state(&self.state.0);
-            std::mem::take(&mut guard.pending).into_iter().collect()
-        };
-        for (path, payload) in remaining {
-            write_and_log(&*self.writer, &path, &payload);
+        let remaining = std::mem::take(&mut lock_state(&self.state.0).pending);
+        for (path, op) in remaining {
+            apply_and_log(&*self.writer, &path, op.as_deref());
         }
     }
 }
@@ -153,9 +160,19 @@ fn lock_state(lock: &Mutex<WorkerState>) -> MutexGuard<'_, WorkerState> {
     }
 }
 
-/// Invokes `writer` for `(path, payload)`, logging any I/O failure to stderr without aborting (`RULE-025`).
-fn write_and_log(writer: &AtomicWriterFn, path: &Path, payload: &str) {
-    if let Err((context, err)) = writer(path, payload) {
+/// Writes `payload` to `path` with `writer`, or removes `path` when `payload` is `None`, logging any I/O failure to
+/// stderr without aborting (`RULE-025`).
+fn apply_and_log(writer: &AtomicWriterFn, path: &Path, payload: Option<&str>) {
+    let result = match payload {
+        Some(payload) => writer(path, payload),
+        None => match std::fs::remove_file(path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                Err((format!("remove {}", path.display()), err))
+            }
+            _ => Ok(()),
+        },
+    };
+    if let Err((context, err)) = result {
         eprintln!(
             "owo-mux failed to persist {} ({context}): {err}",
             path.display()
@@ -163,7 +180,7 @@ fn write_and_log(writer: &AtomicWriterFn, path: &Path, payload: &str) {
     }
 }
 
-/// Background E-core loop draining full dirty batches of latest-wins `(PathBuf, String)` slots until shutdown and queue empty.
+/// Background E-core loop draining full dirty batches of latest-wins write or remove slots until shutdown and queue empty.
 fn run_worker_loop(state: Arc<(Mutex<WorkerState>, Condvar)>, writer: Arc<AtomicWriterFn>) {
     let _exit_guard = WorkerExitGuard {
         state: Arc::clone(&state),
@@ -187,9 +204,9 @@ fn run_worker_loop(state: Arc<(Mutex<WorkerState>, Condvar)>, writer: Arc<Atomic
                 continue;
             }
         };
-        for (path, payload) in batch {
+        for (path, op) in batch {
             if catch_unwind(AssertUnwindSafe(|| {
-                write_and_log(&*writer, &path, &payload);
+                apply_and_log(&*writer, &path, op.as_deref());
             }))
             .is_err()
             {
@@ -435,6 +452,32 @@ mod tests {
             fs::read_to_string(&path)
                 .map_err(|err| CoreError::backend("read after", err.to_string()))?,
             "{\"phase\":\"after\"}\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn remove_after_queued_write_leaves_no_file_and_missing_remove_is_quiet()
+    -> Result<(), CoreError> {
+        let dir = TempTestDir::new("remove")?;
+        let palette_path = dir.path().join("palette.json");
+        let kept_path = dir.path().join("kept.json");
+        fs::write(&kept_path, "{\"old\":true}\n")
+            .map_err(|err| CoreError::backend("seed kept file", err.to_string()))?;
+
+        let mut worker = PersistenceWorker::new();
+        worker.enqueue(palette_path.clone(), "{\"id\":\"dusk\"}\n".into());
+        worker.enqueue_remove(palette_path.clone());
+        worker.enqueue_remove(dir.path().join("never-written.json"));
+        worker.enqueue_remove(kept_path.clone());
+        worker.enqueue(kept_path.clone(), "{\"new\":true}\n".into());
+        worker.flush_and_join();
+
+        assert!(!palette_path.exists());
+        assert_eq!(
+            fs::read_to_string(&kept_path)
+                .map_err(|err| CoreError::backend("read kept file", err.to_string()))?,
+            "{\"new\":true}\n"
         );
         Ok(())
     }

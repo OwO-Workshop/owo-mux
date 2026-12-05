@@ -11,18 +11,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AnyView, AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle,
-    DispatchPhase, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, PromptLevel, ScrollDelta, ScrollWheelEvent, Size, StyleRefinement, Subscription, Task,
-    WeakEntity, Window, canvas, div, prelude::*, px, rgb, rgba,
+    AnyElement, AnyView, AnyWindowHandle, App, Bounds, Context, CursorStyle, DispatchPhase, Entity,
+    ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptLevel, ScrollDelta,
+    ScrollWheelEvent, Size, StyleRefinement, Subscription, Task, WeakEntity, Window, canvas, div,
+    prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
     AMBIENT_TARGET_FPS, ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction,
     AgentContextSnapshot, AgentRegistry, AgyQuotaSnapshot, AmbientPreset, AmbientSliverState,
     AppSettings, ArtifactError, ArtifactOpenRoute, ArtifactResolver, ArtifactStateSnapshot,
-    ArtifactTarget, AssetRegistry, AttentionColorUpdate, BridgesConfig, BuddyIconId,
-    BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
+    ArtifactTarget, AssetFileChange, AssetRegistry, AttentionColorUpdate, BridgesConfig,
+    BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
     CockpitStateSnapshot, ConfiguredMuxApp, ContextDrawerWasmPluginSummary, ContextPluginId,
     ControlCommand, ControlError, CoreError, CustomBuddyCharacter, CycleDirection,
     DAILY_AUDIT_REFRESH_INTERVAL_MS, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
@@ -111,6 +111,7 @@ use crate::artifact_snapshot::{
     OffscreenArtifactSnapshotter,
 };
 use crate::buddy_sprites::{decode_pack_strip_png, decode_rgba_png};
+use crate::clipboard_writer::ClipboardWriter;
 use crate::control_socket::{self, PtySessionPidProvider, UnixControlListener};
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::file_index::join_workspace_path;
@@ -925,6 +926,8 @@ pub struct CockpitShell {
     persisted_on_shutdown: bool,
     /// Coalescing `QOS_CLASS_UTILITY` background writer offloading atomic persistence off the GPUI main thread.
     persistence_worker: PersistenceWorker,
+    /// Background pasteboard writer for copy-on-select and OSC 52, flushed before every in-cockpit paste read.
+    clipboard_writer: ClipboardWriter,
     /// Optional fail-closed OwO Terminal S1-Audio hardware state bridge (`None` when `[terminal_bridge].enabled = false`).
     terminal_bridge: Option<TerminalBridgeController>,
     /// Fingerprint of all live Session titles and working directories for debounced `sessions.json` saves.
@@ -1491,7 +1494,9 @@ impl CockpitShell {
                     .set_custom_character_override(session_id, character);
             }
         }
-        let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller());
+        let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller(), |id| {
+            runtime.session_backend().session_tmux_pane_id(id).is_some()
+        });
         let window_is_active = window.is_window_active();
         if let Err(err) = runtime.set_window_focused(window_is_active)
             && last_error.is_none()
@@ -1812,6 +1817,7 @@ impl CockpitShell {
             user_switched_session: false,
             persisted_on_shutdown: false,
             persistence_worker: PersistenceWorker::new(),
+            clipboard_writer: ClipboardWriter::new(),
             terminal_bridge,
             last_sessions_cwd_hash,
             sessions_cwd_dirty_since_ms: None,
@@ -2093,7 +2099,9 @@ impl CockpitShell {
         );
         ambient_sliver.set_fixed_phase_ms(fixture.ambient_phase_ms);
 
-        let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller());
+        let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller(), |id| {
+            runtime.session_backend().session_tmux_pane_id(id).is_some()
+        });
         let next_session_label_number = (session_ids.len() as u64).saturating_add(1);
         let session_history = SessionHistory::from_entries(fixture.session_history.clone());
         let artifact_temp_dir = fixture.artifact_temp_dir();
@@ -2279,6 +2287,7 @@ impl CockpitShell {
             user_switched_session: false,
             persisted_on_shutdown: true,
             persistence_worker: PersistenceWorker::new(),
+            clipboard_writer: ClipboardWriter::new(),
             terminal_bridge: None,
             last_sessions_cwd_hash,
             sessions_cwd_dirty_since_ms: None,
@@ -2764,7 +2773,7 @@ impl CockpitShell {
         self.flush_debounced_sessions_if_due(now_ms);
 
         if let Some(clipboard_text) = self.runtime.take_pending_clipboard_write() {
-            cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text));
+            self.clipboard_writer.write(clipboard_text);
         }
 
         if self.sync_active_session_repo_if_cwd_changed(cx) {
@@ -3470,7 +3479,7 @@ impl CockpitShell {
 
     /// Serializes and enqueues the current open Sessions (plus still-unadopted remote metadata) to `sessions.json` on the coalescing E-core writer.
     fn persist_sessions_now(&mut self) {
-        self.last_sessions_cwd_hash = compute_sessions_cwd_hash(self.runtime.controller());
+        self.last_sessions_cwd_hash = self.sessions_cwd_hash();
         self.sessions_cwd_dirty_since_ms = None;
         let Some(path) = self.sessions_state_path.as_deref() else {
             return;
@@ -3510,8 +3519,16 @@ impl CockpitShell {
     }
 
     /// Marks persisted session state dirty when any live Session's working directory or title changes.
+    /// Fingerprints the persisted Session fields, including whether each tmux pane has bound yet.
+    fn sessions_cwd_hash(&self) -> u64 {
+        let backend = self.runtime.session_backend();
+        compute_sessions_cwd_hash(self.runtime.controller(), |id| {
+            backend.session_tmux_pane_id(id).is_some()
+        })
+    }
+
     fn check_sessions_cwd_dirty(&mut self, now_ms: u64) {
-        let next_hash = compute_sessions_cwd_hash(self.runtime.controller());
+        let next_hash = self.sessions_cwd_hash();
         if next_hash != self.last_sessions_cwd_hash {
             self.last_sessions_cwd_hash = next_hash;
             if self.sessions_cwd_dirty_since_ms.is_none() {
@@ -4879,8 +4896,9 @@ impl CockpitShell {
                 }
             }
             ControlCommand::CreatePalette { palette, activate } => {
-                match self.assets.save_palette(palette) {
-                    Ok(saved) => {
+                match self.assets.stage_palette(palette) {
+                    Ok((saved, change)) => {
+                        self.enqueue_asset_change(change);
                         if activate || self.custom_palette_id.as_deref() == Some(saved.id.as_str())
                         {
                             self.set_custom_palette(&saved.id, cx);
@@ -4903,8 +4921,9 @@ impl CockpitShell {
                 )),
                 false,
             ),
-            ControlCommand::DeletePalette { id } => match self.assets.delete_palette(&id) {
-                Ok(removed) => {
+            ControlCommand::DeletePalette { id } => match self.assets.stage_palette_removal(&id) {
+                Ok((removed, change)) => {
+                    self.enqueue_asset_change(change);
                     let mut reset_to_builtin = false;
                     if self.custom_palette_id.as_deref() == Some(id.as_str()) {
                         self.custom_palette_id = None;
@@ -4925,8 +4944,9 @@ impl CockpitShell {
                 Err(err) => (Err(ControlError::Asset(err)), false),
             },
             ControlCommand::CreateAmbient { spec, activate } => {
-                match self.assets.save_ambient(spec) {
-                    Ok(saved) => {
+                match self.assets.stage_ambient(spec) {
+                    Ok((saved, change)) => {
+                        self.enqueue_asset_change(change);
                         if activate {
                             let _ = self.set_ambient_visible(true, cx);
                             self.set_custom_ambient(&saved.id, cx);
@@ -4954,8 +4974,9 @@ impl CockpitShell {
                 )),
                 false,
             ),
-            ControlCommand::DeleteAmbient { id } => match self.assets.delete_ambient(&id) {
-                Ok(removed) => {
+            ControlCommand::DeleteAmbient { id } => match self.assets.stage_ambient_removal(&id) {
+                Ok((removed, change)) => {
+                    self.enqueue_asset_change(change);
                     let mut reset_to_builtin = false;
                     let _ = self.ambient_sliver.clear_preview_if_custom(&id);
                     if self.ambient_sliver.custom_ambient_id() == Some(id.as_str()) {
@@ -8810,8 +8831,20 @@ impl CockpitShell {
                 .active_local_pack_id()
                 .map(str::to_string),
         };
-        if let Err(err) = self.assets.save_selections(&selections) {
-            eprintln!("owo-mux failed to persist asset selections: {err}");
+        match self.assets.selections_change(&selections) {
+            Ok(change) => self.enqueue_asset_change(change),
+            Err(err) => eprintln!("owo-mux failed to persist asset selections: {err}"),
+        }
+    }
+
+    /// Hands an asset file write or removal to the coalescing E-core writer, keeping fsync off the UI thread.
+    fn enqueue_asset_change(&self, change: Option<AssetFileChange>) {
+        match change {
+            Some(AssetFileChange::Write { path, payload }) => {
+                self.persistence_worker.enqueue(path, payload);
+            }
+            Some(AssetFileChange::Remove { path }) => self.persistence_worker.enqueue_remove(path),
+            None => {}
         }
     }
 
@@ -10949,7 +10982,7 @@ impl CockpitShell {
         toast_title: &'static str,
         cx: &mut Context<Self>,
     ) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.clipboard_writer.write(text);
         self.push_toast(ToastRequest::new(ToastKind::Success, toast_title), cx);
         cx.notify();
     }
@@ -14017,7 +14050,7 @@ impl CockpitShell {
     /// Writes `text` to the system clipboard when non-empty and clears any visible error banner.
     fn copy_text_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
         if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.clipboard_writer.write(text);
             if self.last_error.take().is_some() {
                 cx.notify();
             }
@@ -14201,6 +14234,7 @@ impl CockpitShell {
     /// Pastes nothing when the window closes while the confirm is open.
     fn paste_clipboard_to_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let closed_menu = self.terminal_selection.dismiss_context_menu();
+        self.clipboard_writer.flush();
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             if closed_menu {
                 cx.notify();
@@ -14918,7 +14952,7 @@ impl CockpitShell {
     /// Copies the active terminal text selection to the macOS clipboard when non-empty.
     fn copy_active_terminal_selection_to_clipboard(&mut self, cx: &mut Context<Self>) {
         match self.selected_terminal_text() {
-            Ok(Some(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Ok(Some(text)) => self.clipboard_writer.write(text),
             Ok(None) => {}
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -15302,21 +15336,18 @@ impl CockpitShell {
                                 cx.notify();
                             }
                             "c" => {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    rename.draft().to_string(),
-                                ));
+                                self.clipboard_writer.write(rename.draft().to_string());
                                 cx.stop_propagation();
                             }
                             "x" => {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    rename.draft().to_string(),
-                                ));
+                                self.clipboard_writer.write(rename.draft().to_string());
                                 rename.select_all();
                                 rename.backspace();
                                 cx.stop_propagation();
                                 cx.notify();
                             }
                             "v" => {
+                                self.clipboard_writer.flush();
                                 if let Some(text) =
                                     cx.read_from_clipboard().and_then(|item| item.text())
                                 {
@@ -18028,6 +18059,7 @@ impl CockpitShell {
                 cx.notify();
             }
             PaletteKeyAction::PasteClipboard => {
+                self.clipboard_writer.flush();
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                     && palette.input.paste(&text)
                 {
@@ -18043,11 +18075,11 @@ impl CockpitShell {
                 let query_copy = palette.input.query().to_string();
                 let selected_item = palette.selected_item().map(|entry| entry.item.clone());
                 if copy_query && !query_copy.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(query_copy));
+                    self.clipboard_writer.write(query_copy);
                 } else if let Some(item) = selected_item
                     && let Some(text) = self.resolve_palette_copy_text(&item)
                 {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.clipboard_writer.write(text);
                     if matches!(item.kind, PaletteItemKind::File { .. }) {
                         self.close_command_palette(window, cx);
                     }
@@ -18415,6 +18447,7 @@ impl CockpitShell {
                 cx.notify();
             }
             PaletteKeyAction::PasteClipboard => {
+                self.clipboard_writer.flush();
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                     && tracker.input.paste(&text)
                 {
@@ -18432,9 +18465,9 @@ impl CockpitShell {
                     copy_text_for_history_target(entry.item.working_directory(), entry.item.title())
                 });
                 if copy_query && !query_copy.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(query_copy));
+                    self.clipboard_writer.write(query_copy);
                 } else if let Some(text) = selected_copy {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.clipboard_writer.write(text);
                 }
             }
             PaletteKeyAction::ExecutePrimary | PaletteKeyAction::ExecuteSecondary => {
@@ -20948,11 +20981,16 @@ fn parse_trailing_session_number(title: &str) -> Option<u64> {
     trimmed.parse::<u64>().ok()
 }
 
-/// Computes a deterministic hash fingerprint over every live Session's `(id, title, working_directory)`.
-fn compute_sessions_cwd_hash(controller: &CockpitController) -> u64 {
+/// Computes a deterministic hash fingerprint over every live Session's `(id, title, working_directory)` and whether
+/// its tmux pane id is known, so a pane that binds after an async spawn re-saves `sessions.json`.
+fn compute_sessions_cwd_hash(
+    controller: &CockpitController,
+    has_pane_id: impl Fn(SessionId) -> bool,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
     for session in controller.sessions() {
         session.id.raw().hash(&mut hasher);
+        has_pane_id(session.id).hash(&mut hasher);
         session.title.as_str().hash(&mut hasher);
         session.working_directory.as_deref().hash(&mut hasher);
     }
@@ -26744,13 +26782,22 @@ command = "true"
         let mut controller = CockpitController::new(Host::local(local_id.clone(), "Local"));
         let session_id = controller.create_session(&local_id, "zsh".into(), None)?;
 
-        let initial_hash = compute_sessions_cwd_hash(&controller);
+        let initial_hash = compute_sessions_cwd_hash(&controller, |_| false);
         controller.set_session_title(session_id, "zsh".into())?;
-        assert_eq!(compute_sessions_cwd_hash(&controller), initial_hash);
+        assert_eq!(
+            compute_sessions_cwd_hash(&controller, |_| false),
+            initial_hash
+        );
 
         controller.set_session_title(session_id, "Auth Refactor".into())?;
-        let renamed_hash = compute_sessions_cwd_hash(&controller);
+        let renamed_hash = compute_sessions_cwd_hash(&controller, |_| false);
         assert_ne!(renamed_hash, initial_hash);
+
+        let bound_hash = compute_sessions_cwd_hash(&controller, |id| id == session_id);
+        assert_ne!(
+            bound_hash, renamed_hash,
+            "a pane binding after spawn must re-save"
+        );
         Ok(())
     }
 

@@ -3028,6 +3028,36 @@ impl ActiveAssetSelections {
     }
 }
 
+/// One asset file change a `stage_*` call leaves to the caller, so the UI thread can hand the fsync to a background writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetFileChange {
+    /// Atomically write `payload` to `path` (`write_text_file_atomic`).
+    Write { path: PathBuf, payload: String },
+    /// Remove `path`; a missing file counts as done.
+    Remove { path: PathBuf },
+}
+
+impl AssetFileChange {
+    /// Applies this change synchronously on the calling thread.
+    pub fn apply(&self) -> Result<(), AssetError> {
+        match self {
+            Self::Write { path, payload } => write_text_file_atomic(path, payload)
+                .map_err(|(context, err)| AssetError::io(context, &err)),
+            Self::Remove { path } => match fs::remove_file(path) {
+                Err(err) if err.kind() != ErrorKind::NotFound => {
+                    Err(AssetError::io(format!("remove {}", path.display()), &err))
+                }
+                _ => Ok(()),
+            },
+        }
+    }
+}
+
+/// Applies `change` when present.
+fn apply_change(change: Option<&AssetFileChange>) -> Result<(), AssetError> {
+    change.map_or(Ok(()), AssetFileChange::apply)
+}
+
 /// In-memory and atomic on-disk registry for modular local custom palettes, ambients, Buddy sprites, and local sprite packs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetRegistry {
@@ -3098,14 +3128,23 @@ impl AssetRegistry {
 
     /// Atomically persists active custom palette and workspace Buddy selections to `assets/selections.json`.
     pub fn save_selections(&self, selections: &ActiveAssetSelections) -> Result<(), AssetError> {
+        apply_change(self.selections_change(selections)?.as_ref())
+    }
+
+    /// Returns the `assets/selections.json` write for `selections` without touching disk (`None` when in-memory).
+    pub fn selections_change(
+        &self,
+        selections: &ActiveAssetSelections,
+    ) -> Result<Option<AssetFileChange>, AssetError> {
         let Some(root_dir) = &self.root_dir else {
-            return Ok(());
+            return Ok(None);
         };
         let path = root_dir.join(SELECTIONS_FILENAME);
         reject_if_symlink(&path)?;
-        let payload = selections.to_json_string();
-        write_text_file_atomic(&path, &payload)
-            .map_err(|(context, err)| AssetError::io(context, &err))
+        Ok(Some(AssetFileChange::Write {
+            path,
+            payload: selections.to_json_string(),
+        }))
     }
 
     /// Returns the root directory backing this registry, if disk-backed.
@@ -3171,6 +3210,29 @@ impl AssetRegistry {
         &mut self,
         palette: CustomPaletteAsset,
     ) -> Result<CustomPaletteAsset, AssetError> {
+        let (normalized, change) = self.prepare_palette(palette)?;
+        apply_change(change.as_ref())?;
+        self.palettes
+            .insert(normalized.id.clone(), normalized.clone());
+        Ok(normalized)
+    }
+
+    /// Validates and registers a custom palette now, returning its file write for the caller to apply.
+    pub fn stage_palette(
+        &mut self,
+        palette: CustomPaletteAsset,
+    ) -> Result<(CustomPaletteAsset, Option<AssetFileChange>), AssetError> {
+        let (normalized, change) = self.prepare_palette(palette)?;
+        self.palettes
+            .insert(normalized.id.clone(), normalized.clone());
+        Ok((normalized, change))
+    }
+
+    /// Validates `palette` and builds its `assets/palettes/<id>.json` write without changing anything.
+    fn prepare_palette(
+        &self,
+        palette: CustomPaletteAsset,
+    ) -> Result<(CustomPaletteAsset, Option<AssetFileChange>), AssetError> {
         let id = validate_custom_palette_id(&palette.id)?;
         let label = resolve_asset_label(AssetCategory::Palette, &id, Some(&palette.label))?;
         if !self.palettes.contains_key(&id) && self.palettes.len() >= MAX_ASSETS_PER_CATEGORY {
@@ -3192,18 +3254,40 @@ impl AssetRegistry {
                 actual_bytes: payload.len(),
             });
         }
-        if let Some(root_dir) = &self.root_dir {
-            let path = root_dir.join(PALETTES_SUBDIR).join(format!("{id}.json"));
-            reject_if_symlink(&path)?;
-            write_text_file_atomic(&path, &payload)
-                .map_err(|(context, err)| AssetError::io(context, &err))?;
-        }
-        self.palettes.insert(id, normalized.clone());
-        Ok(normalized)
+        let change = match &self.root_dir {
+            Some(root_dir) => {
+                let path = root_dir.join(PALETTES_SUBDIR).join(format!("{id}.json"));
+                reject_if_symlink(&path)?;
+                Some(AssetFileChange::Write { path, payload })
+            }
+            None => None,
+        };
+        Ok((normalized, change))
     }
 
     /// Deletes a saved custom palette from memory and `assets/palettes/<id>.json`.
     pub fn delete_palette(&mut self, raw_id: &str) -> Result<CustomPaletteAsset, AssetError> {
+        let (existing, change) = self.prepare_palette_removal(raw_id)?;
+        apply_change(change.as_ref())?;
+        self.palettes.remove(&existing.id);
+        Ok(existing)
+    }
+
+    /// Unregisters a saved custom palette now, returning its file removal for the caller to apply.
+    pub fn stage_palette_removal(
+        &mut self,
+        raw_id: &str,
+    ) -> Result<(CustomPaletteAsset, Option<AssetFileChange>), AssetError> {
+        let (existing, change) = self.prepare_palette_removal(raw_id)?;
+        self.palettes.remove(&existing.id);
+        Ok((existing, change))
+    }
+
+    /// Looks up a saved custom palette and builds its file removal without changing anything.
+    fn prepare_palette_removal(
+        &self,
+        raw_id: &str,
+    ) -> Result<(CustomPaletteAsset, Option<AssetFileChange>), AssetError> {
         let id = validate_custom_palette_id(raw_id)?;
         let existing = self
             .palettes
@@ -3213,26 +3297,43 @@ impl AssetRegistry {
                 category: AssetCategory::Palette,
                 id: id.clone(),
             })?;
-        if let Some(root_dir) = &self.root_dir {
-            let path = root_dir.join(PALETTES_SUBDIR).join(format!("{id}.json"));
-            reject_if_symlink(&path)?;
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(AssetError::io(format!("remove {}", path.display()), &err));
-                }
+        let change = match &self.root_dir {
+            Some(root_dir) => {
+                let path = root_dir.join(PALETTES_SUBDIR).join(format!("{id}.json"));
+                reject_if_symlink(&path)?;
+                Some(AssetFileChange::Remove { path })
             }
-        }
-        self.palettes.remove(&id);
-        Ok(existing)
+            None => None,
+        };
+        Ok((existing, change))
     }
 
     /// Validates and atomically persists a custom procedural ambient into `assets/ambients/<id>.json`.
     pub fn save_ambient(
         &mut self,
-        mut spec: CustomAmbientSpec,
+        spec: CustomAmbientSpec,
     ) -> Result<CustomAmbientSpec, AssetError> {
+        let (spec, change) = self.prepare_ambient(spec)?;
+        apply_change(change.as_ref())?;
+        self.ambients.insert(spec.id.clone(), spec.clone());
+        Ok(spec)
+    }
+
+    /// Validates and registers a custom procedural ambient now, returning its file write for the caller to apply.
+    pub fn stage_ambient(
+        &mut self,
+        spec: CustomAmbientSpec,
+    ) -> Result<(CustomAmbientSpec, Option<AssetFileChange>), AssetError> {
+        let (spec, change) = self.prepare_ambient(spec)?;
+        self.ambients.insert(spec.id.clone(), spec.clone());
+        Ok((spec, change))
+    }
+
+    /// Validates `spec` and builds its `assets/ambients/<id>.json` write without changing anything.
+    fn prepare_ambient(
+        &self,
+        mut spec: CustomAmbientSpec,
+    ) -> Result<(CustomAmbientSpec, Option<AssetFileChange>), AssetError> {
         spec.validate()?;
         if !self.ambients.contains_key(&spec.id) && self.ambients.len() >= MAX_ASSETS_PER_CATEGORY {
             return Err(AssetError::LimitExceeded {
@@ -3248,20 +3349,42 @@ impl AssetRegistry {
                 actual_bytes: payload.len(),
             });
         }
-        if let Some(root_dir) = &self.root_dir {
-            let path = root_dir
-                .join(AMBIENTS_SUBDIR)
-                .join(format!("{}.json", spec.id));
-            reject_if_symlink(&path)?;
-            write_text_file_atomic(&path, &payload)
-                .map_err(|(context, err)| AssetError::io(context, &err))?;
-        }
-        self.ambients.insert(spec.id.clone(), spec.clone());
-        Ok(spec)
+        let change = match &self.root_dir {
+            Some(root_dir) => {
+                let path = root_dir
+                    .join(AMBIENTS_SUBDIR)
+                    .join(format!("{}.json", spec.id));
+                reject_if_symlink(&path)?;
+                Some(AssetFileChange::Write { path, payload })
+            }
+            None => None,
+        };
+        Ok((spec, change))
     }
 
     /// Deletes a saved custom ambient from memory and `assets/ambients/<id>.json`.
     pub fn delete_ambient(&mut self, raw_id: &str) -> Result<CustomAmbientSpec, AssetError> {
+        let (existing, change) = self.prepare_ambient_removal(raw_id)?;
+        apply_change(change.as_ref())?;
+        self.ambients.remove(&existing.id);
+        Ok(existing)
+    }
+
+    /// Unregisters a saved custom ambient now, returning its file removal for the caller to apply.
+    pub fn stage_ambient_removal(
+        &mut self,
+        raw_id: &str,
+    ) -> Result<(CustomAmbientSpec, Option<AssetFileChange>), AssetError> {
+        let (existing, change) = self.prepare_ambient_removal(raw_id)?;
+        self.ambients.remove(&existing.id);
+        Ok((existing, change))
+    }
+
+    /// Looks up a saved custom ambient and builds its file removal without changing anything.
+    fn prepare_ambient_removal(
+        &self,
+        raw_id: &str,
+    ) -> Result<(CustomAmbientSpec, Option<AssetFileChange>), AssetError> {
         let id = validate_custom_ambient_id(raw_id)?;
         let existing = self
             .ambients
@@ -3271,19 +3394,15 @@ impl AssetRegistry {
                 category: AssetCategory::Ambient,
                 id: id.clone(),
             })?;
-        if let Some(root_dir) = &self.root_dir {
-            let path = root_dir.join(AMBIENTS_SUBDIR).join(format!("{id}.json"));
-            reject_if_symlink(&path)?;
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(AssetError::io(format!("remove {}", path.display()), &err));
-                }
+        let change = match &self.root_dir {
+            Some(root_dir) => {
+                let path = root_dir.join(AMBIENTS_SUBDIR).join(format!("{id}.json"));
+                reject_if_symlink(&path)?;
+                Some(AssetFileChange::Remove { path })
             }
-        }
-        self.ambients.remove(&id);
-        Ok(existing)
+            None => None,
+        };
+        Ok((existing, change))
     }
 
     /// Validates and atomically persists a custom Buddy character into `assets/buddies/<id>/`.

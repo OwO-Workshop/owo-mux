@@ -67,8 +67,8 @@ const DEFAULT_PANE_LIVENESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_PANE_POLL_BACKOFF_MULTIPLIER: u32 = 2;
 /// Maximum idle backoff factor relative to the base poll interval (`1 s -> 2 s -> 4 s -> 8 s`, `PROG-051`).
 const IDLE_PANE_POLL_MAX_MULTIPLIER: u32 = 8;
-/// Maximum wait time for a synchronous `new-window` response when connected.
-const SPAWN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest a `new-window` reply may take before the control stream counts as stalled and reconnects.
+const SPAWN_REPLY_DEADLINE: Duration = Duration::from_secs(5);
 /// Slice sleep used while backing off so `Drop` wakes and joins cleanly without blocking.
 const BACKOFF_SLEEP_SLICE: Duration = Duration::from_millis(25);
 /// Grace period waiting for `ssh` to exit cleanly after `detach-client` before sending `SIGKILL`.
@@ -841,11 +841,10 @@ fn terminate_child_gracefully(mut child: Child) {
 
 /// External commands forwarded from `RemoteTmuxSessionBackend` into the background `RemoteWorker` loop.
 enum WorkerCommand {
-    /// Spawns a new remote `tmux` window and reports completion over `reply_tx`.
+    /// Spawns a new remote `tmux` window; failure is reported as `SessionOutputEvent::Error`.
     SpawnSession {
         config: SessionSpawnConfig,
         output_tx: SyncSender<Vec<u8>>,
-        reply_tx: Sender<Result<(), CoreError>>,
     },
     /// Binds a local `SessionId` to a discovered pre-existing remote `tmux` pane and replays its buffer.
     AdoptPane {
@@ -873,6 +872,19 @@ enum WorkerCommand {
     RefreshMetadata,
     /// Detaches an adopted pane or kills a OwO Mux-spawned pane and cleans up local tracking.
     CloseSession { session_id: SessionId },
+}
+
+impl WorkerCommand {
+    /// Returns the Session a pane-bound command targets, so it can wait while that Session's spawn is in flight.
+    fn pane_session_id(&self) -> Option<SessionId> {
+        match self {
+            Self::WriteInput { session_id, .. }
+            | Self::ResizeSession { session_id, .. }
+            | Self::ForceRedrawSession { session_id, .. }
+            | Self::CloseSession { session_id } => Some(*session_id),
+            Self::SpawnSession { .. } | Self::AdoptPane { .. } | Self::RefreshMetadata => None,
+        }
+    }
 }
 
 /// Unified event channel consumed by `RemoteWorker::run`.
@@ -906,12 +918,11 @@ enum PendingCommand {
     /// `display-message` reply (`1`/`0`) restoring `session_id`'s bracketed paste mode after a `capture-pane` replay.
     /// An empty or error reply (tmux without `bracket_paste_flag`) leaves the replayed state alone.
     BracketPasteMode { session_id: SessionId },
-    /// `new-window` response binding the returned pane id to `session_id` and notifying `reply_tx`.
+    /// `new-window` response binding the returned pane id to `session_id`, then replaying its deferred commands.
     SpawnWindow {
         session_id: SessionId,
         size: TerminalSize,
         output_tx: SyncSender<Vec<u8>>,
-        reply_tx: Sender<Result<(), CoreError>>,
     },
 }
 
@@ -922,6 +933,15 @@ enum PendingRedrawStage {
     RestoreSize { at: Instant },
     /// Waiting for the TUI to finish repainting at the restored size before issuing `capture-pane`.
     CapturePane { at: Instant },
+}
+
+/// A Session waiting on its `new-window` reply.
+struct PendingSpawn {
+    /// When the reply counts as stalled (`SPAWN_REPLY_DEADLINE`).
+    deadline: Instant,
+    /// Commands sent meanwhile, replayed in order once the pane binds. A close always queues past the cap, or the
+    /// pane would outlive its tab.
+    deferred: Vec<WorkerCommand>,
 }
 
 /// Per-Session remote `tmux` pane state owned by `RemoteWorker`.
@@ -1319,6 +1339,7 @@ impl RemoteTmuxSessionBackend {
             current_backoff: clamped_backoff,
             flow: TmuxFlowController::new(),
             sessions_by_id: HashMap::new(),
+            spawning: HashMap::new(),
             session_by_pane: HashMap::new(),
             announced_panes: HashSet::new(),
             closed_panes: HashSet::new(),
@@ -1703,32 +1724,43 @@ impl RemoteTmuxSessionBackend {
 }
 
 impl SessionBackend for RemoteTmuxSessionBackend {
+    /// Registers the Session and returns without waiting for `new-window`; a failed spawn arrives later as
+    /// `SessionOutputEvent::Error`, and input sent before the pane binds is replayed once it does.
+    ///
+    /// A reconnecting Host is refused up front so the caller still rolls the Session back. `Connecting` goes to the
+    /// worker, which orders it after handshake replies already queued; `Disconnected` is idle and the worker reconnects.
     fn spawn_session(&mut self, config: SessionSpawnConfig) -> Result<(), CoreError> {
+        let session_id = config.session_id;
+        if matches!(
+            self.connection_status(),
+            RemoteConnectionStatus::Reconnecting { .. }
+        ) {
+            return Err(CoreError::backend(
+                "spawn remote tmux session",
+                format!("remote host {} is not connected", self.host_id),
+            ));
+        }
         {
-            let sessions = self.known_sessions.lock().map_err(|_| {
+            let mut sessions = self.known_sessions.lock().map_err(|_| {
                 CoreError::backend("spawn remote tmux session", "session registry poisoned")
             })?;
-            if sessions.contains(&config.session_id) {
-                return Err(CoreError::DuplicateSession(config.session_id));
+            if !sessions.insert(session_id) {
+                return Err(CoreError::DuplicateSession(session_id));
             }
         }
 
-        let session_id = config.session_id;
         self.host_is_active.store(true, Ordering::Relaxed);
         let (output_tx, output_rx) =
             mpsc::sync_channel::<Vec<u8>>(MAX_QUEUED_REMOTE_CHUNKS_PER_SESSION);
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.enqueue_command(
+        if let Err(err) = self.enqueue_command(
             "spawn remote tmux session",
-            WorkerCommand::SpawnSession {
-                config,
-                output_tx,
-                reply_tx,
-            },
-        )?;
-        reply_rx
-            .recv_timeout(SPAWN_RESPONSE_TIMEOUT)
-            .map_err(|err| CoreError::backend("spawn remote tmux session", err.to_string()))??;
+            WorkerCommand::SpawnSession { config, output_tx },
+        ) {
+            if let Ok(mut sessions) = self.known_sessions.lock() {
+                sessions.remove(&session_id);
+            }
+            return Err(err);
+        }
         self.output_rxs.insert(session_id, output_rx);
         Ok(())
     }
@@ -1789,14 +1821,16 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         }
     }
 
+    /// Drops the output receiver and echo estimator first, since a failed spawn already forgot the Session, then closes
+    /// it on the worker.
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
+        self.output_rxs.remove(&session_id);
+        self.echo_latency.remove(&session_id);
         self.require_known_session(session_id)?;
         self.enqueue_command(
             "close remote tmux session",
             WorkerCommand::CloseSession { session_id },
         )?;
-        self.output_rxs.remove(&session_id);
-        self.echo_latency.remove(&session_id);
         if let Ok(mut sessions) = self.known_sessions.lock() {
             sessions.remove(&session_id);
         }
@@ -2005,6 +2039,8 @@ struct RemoteWorker<T: TmuxTransport> {
     current_backoff: Duration,
     flow: TmuxFlowController,
     sessions_by_id: HashMap<SessionId, BoundPane>,
+    /// Sessions whose `new-window` reply is still in flight.
+    spawning: HashMap<SessionId, PendingSpawn>,
     session_by_pane: HashMap<String, SessionId>,
     announced_panes: HashSet<String>,
     closed_panes: HashSet<String>,
@@ -2171,6 +2207,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         break;
                     }
                     self.advance_pending_redraws();
+                    self.expire_stalled_spawns();
                     if self.connection.is_some()
                         && !self.has_in_flight_list_panes()
                         && self.time_until_next_liveness_poll().is_zero()
@@ -2180,6 +2217,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     self.advance_pending_redraws();
+                    self.expire_stalled_spawns();
                     if self.connection.is_some()
                         && !self.has_in_flight_list_panes()
                         && self.time_until_next_liveness_poll().is_zero()
@@ -2197,11 +2235,14 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     WorkerCommand::CloseSession { session_id } => {
                         self.handle_command(WorkerCommand::CloseSession { session_id });
                     }
-                    WorkerCommand::SpawnSession { reply_tx, .. } => {
-                        let _ = reply_tx.send(Err(CoreError::backend(
-                            "spawn tmux session",
-                            format!("host {} is shutting down", self.host_config.id),
-                        )));
+                    WorkerCommand::SpawnSession { config, .. } => {
+                        self.fail_spawn(
+                            config.session_id,
+                            &CoreError::backend(
+                                "spawn tmux session",
+                                format!("host {} is shutting down", self.host_config.id),
+                            ),
+                        );
                     }
                     _ => {}
                 },
@@ -2407,11 +2448,14 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         }
         if let Some(mut conn) = self.connection.take() {
             while let Some(pending) = conn.pending_commands.pop_front() {
-                if let PendingCommand::SpawnWindow { reply_tx, .. } = pending {
-                    let _ = reply_tx.send(Err(CoreError::backend(
-                        "remote tmux disconnected before spawn completed",
-                        reason.clone(),
-                    )));
+                if let PendingCommand::SpawnWindow { session_id, .. } = pending {
+                    self.fail_spawn(
+                        session_id,
+                        &CoreError::backend(
+                            "remote tmux disconnected before spawn completed",
+                            reason.clone(),
+                        ),
+                    );
                 }
             }
             drop(conn);
@@ -2528,14 +2572,30 @@ impl<T: TmuxTransport> RemoteWorker<T> {
 
     fn handle_command(&mut self, command: WorkerCommand) {
         self.liveness_backoff.record_activity();
+        if let Some(pending) = command
+            .pane_session_id()
+            .and_then(|session_id| self.spawning.get_mut(&session_id))
+        {
+            if pending.deferred.len() < MAX_QUEUED_WORKER_COMMANDS
+                || matches!(command, WorkerCommand::CloseSession { .. })
+            {
+                pending.deferred.push(command);
+            } else {
+                eprintln!(
+                    "owo-mux remote tmux ({}) dropped a command for a Session still spawning",
+                    self.host_config.id
+                );
+            }
+            return;
+        }
         match command {
-            WorkerCommand::SpawnSession {
-                config,
-                output_tx,
-                reply_tx,
-            } => {
-                if self.sessions_by_id.contains_key(&config.session_id) {
-                    let _ = reply_tx.send(Err(CoreError::DuplicateSession(config.session_id)));
+            WorkerCommand::SpawnSession { config, output_tx } => {
+                let session_id = config.session_id;
+                if self.sessions_by_id.contains_key(&session_id) {
+                    eprintln!(
+                        "owo-mux remote tmux ({}) ignored a duplicate spawn of a bound Session",
+                        self.host_config.id
+                    );
                     return;
                 }
                 let working_dir = config
@@ -2584,7 +2644,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 let cmd_str = match cmd_result {
                     Ok(cmd) => cmd,
                     Err(err) => {
-                        let _ = reply_tx.send(Err(CoreError::from(err)));
+                        self.fail_spawn(session_id, &CoreError::from(err));
                         return;
                     }
                 };
@@ -2596,38 +2656,50 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     if let Err(err) = self.establish_connection() {
                         self.idle_empty = true;
                         self.kill_bootstrap_pane_on_next_list = false;
-                        let _ = reply_tx.send(Err(err));
+                        self.fail_spawn(session_id, &err);
                         return;
                     }
                     freshly_reconnected_from_idle = true;
                 }
                 let Some(conn) = self.connection.as_mut() else {
-                    let _ = reply_tx.send(Err(CoreError::backend(
-                        "spawn remote session",
-                        format!("remote host {} is not connected", self.host_config.id),
-                    )));
+                    self.fail_spawn(
+                        session_id,
+                        &CoreError::backend(
+                            "spawn remote session",
+                            format!("remote host {} is not connected", self.host_config.id),
+                        ),
+                    );
                     return;
                 };
                 if !freshly_reconnected_from_idle && !conn.handshake_confirmed {
-                    let _ = reply_tx.send(Err(CoreError::backend(
-                        "spawn remote session",
-                        format!("remote host {} is still connecting", self.host_config.id),
-                    )));
+                    self.fail_spawn(
+                        session_id,
+                        &CoreError::backend(
+                            "spawn remote session",
+                            format!("remote host {} is still connecting", self.host_config.id),
+                        ),
+                    );
                     return;
                 }
                 if let Err(err) = conn.write_raw(&cmd_str) {
                     let msg = err.to_string();
-                    let _ = reply_tx.send(Err(err));
+                    self.fail_spawn(session_id, &err);
                     self.mark_disconnected(msg);
                     return;
                 }
                 conn.pending_commands
                     .push_back(PendingCommand::SpawnWindow {
-                        session_id: config.session_id,
+                        session_id,
                         size: config.initial_size,
                         output_tx,
-                        reply_tx,
                     });
+                self.spawning.insert(
+                    session_id,
+                    PendingSpawn {
+                        deadline: Instant::now() + SPAWN_REPLY_DEADLINE,
+                        deferred: Vec::new(),
+                    },
+                );
             }
             WorkerCommand::AdoptPane {
                 session_id,
@@ -2817,7 +2889,11 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         self.signal_wakeup();
                     }
                 }
-                if self.options.kill_adopted_on_close && self.sessions_by_id.is_empty() {
+                // A spawn still in flight keeps the connection: going idle would drop its `new-window` reply.
+                if self.options.kill_adopted_on_close
+                    && self.sessions_by_id.is_empty()
+                    && self.spawning.is_empty()
+                {
                     self.idle_empty = true;
                     self.closed_panes.clear();
                     self.announced_panes.clear();
@@ -3104,13 +3180,17 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 session_id,
                 size,
                 output_tx,
-                reply_tx,
             }) => {
+                let deferred = self
+                    .spawning
+                    .remove(&session_id)
+                    .map(|pending| pending.deferred)
+                    .unwrap_or_default();
                 if block.is_error {
-                    let _ = reply_tx.send(Err(CoreError::backend(
-                        "tmux new-window",
-                        block.lines.join("\n"),
-                    )));
+                    self.fail_spawn(
+                        session_id,
+                        &CoreError::backend("tmux new-window", block.lines.join("\n")),
+                    );
                     return;
                 }
                 match parse_pane_list(&block.lines) {
@@ -3136,17 +3216,15 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         if let Some(err) = write_err {
                             self.mark_disconnected(err.to_string());
                         }
-                        let _ = reply_tx.send(Ok(()));
+                        for command in deferred {
+                            self.handle_command(command);
+                        }
                     }
-                    Ok(_) => {
-                        let _ = reply_tx.send(Err(CoreError::backend(
-                            "tmux new-window",
-                            "tmux returned empty pane metadata",
-                        )));
-                    }
-                    Err(err) => {
-                        let _ = reply_tx.send(Err(CoreError::from(err)));
-                    }
+                    Ok(_) => self.fail_spawn(
+                        session_id,
+                        &CoreError::backend("tmux new-window", "tmux returned empty pane metadata"),
+                    ),
+                    Err(err) => self.fail_spawn(session_id, &CoreError::from(err)),
                 }
             }
             Some(PendingCommand::BracketPasteMode { session_id }) => {
@@ -3497,7 +3575,12 @@ impl<T: TmuxTransport> RemoteWorker<T> {
 
     /// Returns the shortest remaining wait across the liveness poll interval, any staged pane redraw timers, and the backlog retry.
     fn time_until_next_timer(&self) -> Duration {
-        let mut timeout = self.time_until_next_liveness_poll();
+        let now = Instant::now();
+        let mut timeout = self
+            .spawning
+            .values()
+            .map(|pending| pending.deadline.saturating_duration_since(now))
+            .fold(self.time_until_next_liveness_poll(), Duration::min);
         if self
             .sessions_by_id
             .values()
@@ -3512,7 +3595,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         {
             return timeout;
         }
-        let now = Instant::now();
         for bound in self.sessions_by_id.values() {
             if let Some(stage) = bound.pending_redraw {
                 let at = match stage {
@@ -3570,6 +3652,36 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     fn emit_lifecycle(&self, event: SessionOutputEvent) {
         let _ = self.lifecycle_tx.send(event);
         self.signal_wakeup();
+    }
+
+    /// Forgets a Session whose spawn failed and reports `err` as its `SessionOutputEvent::Error`, unless the user
+    /// already closed it (the backend dropped it from `known_sessions` on close).
+    fn fail_spawn(&mut self, session_id: SessionId, err: &CoreError) {
+        self.spawning.remove(&session_id);
+        let was_open = match self.known_sessions.lock() {
+            Ok(mut sessions) => sessions.remove(&session_id),
+            Err(poisoned) => poisoned.into_inner().remove(&session_id),
+        };
+        if was_open {
+            self.emit_lifecycle(SessionOutputEvent::Error {
+                session_id,
+                message: err.to_string(),
+            });
+        }
+    }
+
+    /// Treats a `new-window` reply past `SPAWN_REPLY_DEADLINE` as a stalled stream: reconnect, failing pending spawns.
+    fn expire_stalled_spawns(&mut self) {
+        let now = Instant::now();
+        if self
+            .spawning
+            .values()
+            .any(|pending| now >= pending.deadline)
+        {
+            self.mark_disconnected(format!(
+                "tmux did not answer new-window within {SPAWN_REPLY_DEADLINE:?}"
+            ));
+        }
     }
 
     fn set_status(&self, new_status: RemoteConnectionStatus) {
@@ -4318,7 +4430,7 @@ mod tests {
 
     use owo_mux_core::{
         CoreError, HostId, RemoteHostConfig, SessionBackend, SessionId, SessionOutputEvent,
-        TerminalSize, TmuxPaneInfo,
+        SessionSpawnConfig, TerminalSize, TmuxPaneInfo,
     };
 
     use super::{
@@ -4596,6 +4708,183 @@ mod tests {
             flush_calls,
             gate,
         })
+    }
+
+    /// Builds the spawn config for a new remote Session `session_id` on the unit harness Host.
+    fn unit_spawn_config(session_id: SessionId) -> Result<SessionSpawnConfig, CoreError> {
+        Ok(SessionSpawnConfig {
+            session_id,
+            host_id: HostId::new("devbox"),
+            title: Some("new".into()),
+            program: None,
+            args: Vec::new(),
+            working_directory: None,
+            initial_size: TerminalSize::new(80, 24, 8, 16)?,
+        })
+    }
+
+    /// Answers every client command with an empty OK block until one starts with `prefix`, returning it.
+    fn answer_until(
+        harness: &UnitBackendHarness,
+        prefix: &str,
+        seq: &mut u64,
+    ) -> Result<String, CoreError> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let cmd = harness
+                .client_in_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+            send_unit_wire(
+                &harness.server_out_tx,
+                format!("%begin 1 {seq} 1\n%end 1 {seq} 1\n").as_bytes(),
+            )?;
+            *seq += 1;
+            if cmd.starts_with(prefix) {
+                return Ok(cmd);
+            }
+        }
+        Err(CoreError::backend(
+            "unit test",
+            format!("no {prefix:?} command"),
+        ))
+    }
+
+    /// Reads the `new-window` command and answers it with pane `%9` in window `@9`.
+    fn answer_new_window(harness: &UnitBackendHarness, seq: &mut u64) -> Result<(), CoreError> {
+        let cmd = harness
+            .client_in_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        assert!(cmd.starts_with("new-window "), "got {cmd:?}");
+        send_unit_wire(
+            &harness.server_out_tx,
+            format!("%begin 1 {seq} 1\n$0\twork\t@9\tzsh\t%9\t/workspace\t0\t\t\t909\tzsh\n%end 1 {seq} 1\n")
+                .as_bytes(),
+        )?;
+        *seq += 1;
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_returns_before_new_window_reply_and_replays_early_input_after_bind()
+    -> Result<(), CoreError> {
+        let mut harness = setup_unit_backend_with_panes(1)?;
+        let session_id = SessionId::new(2);
+        let mut seq = 20_u64;
+
+        harness
+            .backend
+            .spawn_session(unit_spawn_config(session_id)?)?;
+        harness.backend.write_input(session_id, b"x")?;
+        assert_eq!(harness.backend.session_tmux_pane_id(session_id), None);
+
+        answer_new_window(&harness, &mut seq)?;
+        let keys = answer_until(&harness, "send-keys ", &mut seq)?;
+        assert!(keys.starts_with("send-keys -t %9 -H 78"), "got {keys:?}");
+        assert_eq!(
+            harness.backend.session_tmux_pane_id(session_id).as_deref(),
+            Some("%9")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn close_before_new_window_reply_kills_the_pane_once_it_binds() -> Result<(), CoreError> {
+        let mut harness = setup_unit_backend_with_panes(1)?;
+        let session_id = SessionId::new(2);
+        let mut seq = 20_u64;
+
+        harness
+            .backend
+            .spawn_session(unit_spawn_config(session_id)?)?;
+        harness.backend.close_session(session_id)?;
+
+        answer_new_window(&harness, &mut seq)?;
+        let kill = answer_until(&harness, "kill-pane ", &mut seq)?;
+        assert!(kill.contains("%9"), "got {kill:?}");
+        assert_eq!(harness.backend.session_tmux_pane_id(session_id), None);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_new_window_reply_surfaces_as_session_error_and_forgets_the_session()
+    -> Result<(), CoreError> {
+        let mut harness = setup_unit_backend_with_panes(1)?;
+        let session_id = SessionId::new(2);
+
+        harness
+            .backend
+            .spawn_session(unit_spawn_config(session_id)?)?;
+        let cmd = harness
+            .client_in_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        assert!(cmd.starts_with("new-window "), "got {cmd:?}");
+        send_unit_wire(
+            &harness.server_out_tx,
+            b"%begin 1 20 1\ncreate window failed\n%error 1 20 1\n",
+        )?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut message = None;
+        while message.is_none() && Instant::now() < deadline {
+            message = harness
+                .backend
+                .poll_events()
+                .into_iter()
+                .find_map(|event| match event {
+                    SessionOutputEvent::Error {
+                        session_id: id,
+                        message,
+                    } if id == session_id => Some(message),
+                    _ => None,
+                });
+            if message.is_none() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let message = message.ok_or_else(|| CoreError::backend("unit test", "no Error event"))?;
+        assert!(message.contains("create window failed"), "got {message:?}");
+        assert!(matches!(
+            harness.backend.write_input(session_id, b"x"),
+            Err(CoreError::UnknownSession(id)) if id == session_id
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unanswered_new_window_fails_the_spawn_after_the_reply_deadline() -> Result<(), CoreError> {
+        let mut harness = setup_unit_backend_with_panes(1)?;
+        let session_id = SessionId::new(2);
+        harness
+            .backend
+            .spawn_session(unit_spawn_config(session_id)?)?;
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut message = None;
+        while message.is_none() && Instant::now() < deadline {
+            message = harness
+                .backend
+                .poll_events()
+                .into_iter()
+                .find_map(|event| match event {
+                    SessionOutputEvent::Error {
+                        session_id: id,
+                        message,
+                    } if id == session_id => Some(message),
+                    _ => None,
+                });
+            if message.is_none() {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let message = message.ok_or_else(|| CoreError::backend("unit test", "no Error event"))?;
+        assert!(
+            message.contains("did not answer new-window"),
+            "got {message:?}"
+        );
+        Ok(())
     }
 
     #[test]

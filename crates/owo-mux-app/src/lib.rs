@@ -6,6 +6,7 @@ pub(crate) mod app_adapters;
 pub mod artifact_server;
 pub mod artifact_snapshot;
 pub mod buddy_sprites;
+mod clipboard_writer;
 mod cockpit_shell;
 pub mod control_socket;
 pub mod file_drop;

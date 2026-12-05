@@ -7,15 +7,16 @@ use owo_mux_core::{
     AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_WIDTH, ActiveAssetSelections, AmbientEventKind,
     AmbientGradientStop, AmbientLayerKind, AmbientLayerSpec, AmbientParticleGroupSpec,
     AmbientParticleMotion, AmbientPeriodicEventSpec, AmbientPreset, AmbientSliverState,
-    AssetCategory, AssetError, AssetRegistry, BuddyPose, BuddyStateController, CockpitController,
-    CustomAmbientSpec, CustomBuddyAsset, CustomBuddyFrameData, CustomBuddyFrameInput,
-    CustomBuddyState, CustomPaletteAsset, Host, HostId, JsonValue, MAX_AMBIENT_JSON_BYTES,
-    MAX_ASSET_ID_LEN, MAX_PALETTE_JSON_BYTES, SessionStatus, ThemeColors, ThemePreset,
-    apply_chroma_key_rgba, default_assets_dir, local_pack_character_id, parse_ambient_state,
-    parse_local_pack_character_id, render_custom_ambient_frame, render_custom_ambient_frame_bgra,
-    render_custom_ambient_nv12_planes, render_custom_ambient_pixel, serialize_ambient_state,
-    slice_strip_pose_frames, validate_asset_id, validate_buddy_selection_id,
-    validate_custom_ambient_id, validate_custom_palette_id,
+    AssetCategory, AssetError, AssetFileChange, AssetRegistry, BuddyPose, BuddyStateController,
+    CockpitController, CustomAmbientSpec, CustomBuddyAsset, CustomBuddyFrameData,
+    CustomBuddyFrameInput, CustomBuddyState, CustomPaletteAsset, Host, HostId, JsonValue,
+    MAX_AMBIENT_JSON_BYTES, MAX_ASSET_ID_LEN, MAX_PALETTE_JSON_BYTES, SessionStatus, ThemeColors,
+    ThemePreset, apply_chroma_key_rgba, default_assets_dir, local_pack_character_id,
+    parse_ambient_state, parse_local_pack_character_id, render_custom_ambient_frame,
+    render_custom_ambient_frame_bgra, render_custom_ambient_nv12_planes,
+    render_custom_ambient_pixel, serialize_ambient_state, slice_strip_pose_frames,
+    validate_asset_id, validate_buddy_selection_id, validate_custom_ambient_id,
+    validate_custom_palette_id,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -244,6 +245,78 @@ fn slug_validation_accepts_boundaries_and_rejects_traversal_and_reserved_names()
         default_assets_dir(&PathBuf::from("/workspace/home")),
         expected
     );
+    Ok(())
+}
+
+#[test]
+fn staged_asset_saves_update_memory_now_and_leave_disk_to_the_returned_change() -> TestResult {
+    let dir = fresh_temp_assets_dir("staged")?;
+    let mut registry = AssetRegistry::load_from_dir(&dir)?;
+    let palette = CustomPaletteAsset {
+        id: "cyber_dusk".into(),
+        label: "Cyber Dusk".into(),
+        colors: ThemeColors::from_preset(ThemePreset::Midnight),
+    };
+    let palette_path = dir.join("palettes").join("cyber_dusk.json");
+
+    let (saved, change) = registry.stage_palette(palette.clone())?;
+    assert_eq!(saved, palette);
+    assert_eq!(registry.palette("cyber_dusk"), Some(&palette));
+    assert!(!palette_path.exists(), "staging must not touch disk");
+    let Some(AssetFileChange::Write { path, payload }) = change else {
+        return Err("expected a palette write".into());
+    };
+    assert_eq!(path, palette_path);
+    AssetFileChange::Write { path, payload }.apply()?;
+    assert_eq!(
+        AssetRegistry::load_from_dir(&dir)?.palette("cyber_dusk"),
+        Some(&palette)
+    );
+
+    let (removed, change) = registry.stage_palette_removal("cyber_dusk")?;
+    assert_eq!(removed, palette);
+    assert!(registry.palette("cyber_dusk").is_none());
+    assert!(
+        palette_path.exists(),
+        "staging a removal must not touch disk"
+    );
+    assert_eq!(
+        change,
+        Some(AssetFileChange::Remove {
+            path: palette_path.clone()
+        })
+    );
+    change.ok_or("expected a palette removal")?.apply()?;
+    assert!(!palette_path.exists());
+
+    let spec = sample_custom_ambient("sunset_tide");
+    let ambient_path = dir.join("ambients").join("sunset_tide.json");
+    let (_, change) = registry.stage_ambient(spec.clone())?;
+    assert!(registry.ambient("sunset_tide").is_some());
+    assert!(!ambient_path.exists());
+    change.ok_or("expected an ambient write")?.apply()?;
+    assert!(ambient_path.is_file());
+    let (_, change) = registry.stage_ambient_removal("sunset_tide")?;
+    assert!(registry.ambient("sunset_tide").is_none());
+    change.ok_or("expected an ambient removal")?.apply()?;
+    assert!(!ambient_path.exists());
+
+    let selections = ActiveAssetSelections {
+        palette_id: Some("cyber_dusk".into()),
+        workspace_buddy_id: None,
+        workspace_pack_id: None,
+    };
+    let change = registry.selections_change(&selections)?;
+    assert!(!dir.join("selections.json").exists());
+    change.ok_or("expected a selections write")?.apply()?;
+    assert_eq!(AssetRegistry::load_selections(&dir)?, selections);
+
+    assert_eq!(
+        AssetRegistry::default().selections_change(&selections)?,
+        None,
+        "an in-memory registry has no file to change"
+    );
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 
