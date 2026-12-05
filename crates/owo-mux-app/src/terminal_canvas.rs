@@ -41,8 +41,10 @@ pub const TERMINAL_PADDING_PX: f32 = 10.0;
 pub const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 /// Fallback monospace advance width when CoreText reports zero width.
 const FALLBACK_CELL_WIDTH_PX: f32 = 7.8;
-/// Most lines one pointer move past the canvas edge auto-scrolls a selection drag.
+/// Most lines one autoscroll tick scrolls a selection drag.
 const MAX_DRAG_AUTOSCROLL_LINES: usize = 5;
+/// Smallest edge zone inside the canvas that starts drag autoscroll when the vertical padding is thinner (Alacritty uses 5 px).
+const MIN_DRAG_AUTOSCROLL_EDGE_PX: f32 = 5.0;
 /// Minimum terminal grid width in columns.
 const MIN_TERMINAL_COLS: u16 = 1;
 /// Minimum terminal grid height in rows.
@@ -1613,14 +1615,20 @@ impl TerminalSelectionState {
         false
     }
 
-    /// Lines to auto-scroll while a selection drag sits `position` past the canvas top (negative) or bottom (positive) edge.
+    /// Lines to auto-scroll while a selection drag sits `position` in or past the top (negative) or bottom (positive)
+    /// edge zone, the vertical padding inside the canvas; one more line per line height of distance.
     pub fn drag_autoscroll_lines(&self, position: Point<Pixels>) -> isize {
         let Some(bounds) = self.canvas_bounds else {
             return 0;
         };
+        // Capped at a third of the height so a short canvas keeps a middle band that does not scroll.
+        let zone = self
+            .padding_y_px
+            .max(MIN_DRAG_AUTOSCROLL_EDGE_PX)
+            .min(f32::from(bounds.size.height) / 3.0);
         let y = f32::from(position.y);
-        let top = f32::from(bounds.origin.y);
-        let bottom = top + f32::from(bounds.size.height);
+        let top = f32::from(bounds.origin.y) + zone;
+        let bottom = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - zone;
         let overshoot = if y < top {
             y - top
         } else if y > bottom {
@@ -1683,6 +1691,13 @@ impl TerminalSelectionState {
     /// Returns `true` while a local text-selection drag is in progress.
     pub const fn is_dragging(&self) -> bool {
         self.drag_anchor.is_some()
+    }
+
+    /// Returns `true` while a local text-selection drag is in progress for `session_id`.
+    pub fn is_dragging_session(&self, session_id: Option<SessionId>) -> bool {
+        self.drag_anchor
+            .as_ref()
+            .is_some_and(|(drag_session_id, _)| session_id.as_ref() == Some(drag_session_id))
     }
 
     /// Returns `true` when `position` lies within the latest painted terminal canvas bounds.
@@ -3903,7 +3918,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_autoscroll_lines_scrolls_only_past_the_canvas_edges() {
+    fn drag_autoscroll_lines_scrolls_in_the_edge_zone_and_grows_with_distance() {
         let mut state = TerminalSelectionState::new(8.0);
         let bounds = Bounds::new(
             Point::new(px(100.0), px(50.0)),
@@ -3923,6 +3938,18 @@ mod tests {
             -1
         );
         assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(55.0))),
+            -1
+        );
+        assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(125.0))),
+            1
+        );
+        assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(145.0))),
+            2
+        );
+        assert_eq!(
             state.drag_autoscroll_lines(Point::new(px(120.0), px(171.0))),
             3
         );
@@ -3933,6 +3960,20 @@ mod tests {
         assert_eq!(
             state.drag_autoscroll_lines(Point::new(px(120.0), px(f32::NAN))),
             0
+        );
+
+        let short = Bounds::new(
+            Point::new(px(100.0), px(50.0)),
+            Size::new(px(120.0), px(60.0)),
+        );
+        state.update_geometry_with_padding(short, 8.0, 20.0, 10.0, 48.0);
+        assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(80.0))),
+            0
+        );
+        assert_eq!(
+            state.drag_autoscroll_lines(Point::new(px(120.0), px(65.0))),
+            -1
         );
     }
 

@@ -877,6 +877,8 @@ pub struct CockpitShell {
     terminal_selection: TerminalSelectionState,
     /// Latest window-coordinate pointer position recorded while hovering inside the terminal surface.
     last_terminal_pointer_position: Option<Point<Pixels>>,
+    /// Display-link selection-drag autoscroll, `Some` while its `on_next_frame` loop is armed.
+    drag_autoscroll: Option<DragAutoscroll>,
     /// Currently `Cmd`-hovered safe terminal URL and its viewport cell underline spans, if any.
     hovered_terminal_link: Option<TerminalLinkSpan>,
     /// Active inline rename editor state for a Sidebar Session row or Folder header, if any.
@@ -1792,6 +1794,7 @@ impl CockpitShell {
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             last_terminal_pointer_position: None,
+            drag_autoscroll: None,
             hovered_terminal_link: None,
             sidebar_rename: None,
             sidebar_mode,
@@ -2258,6 +2261,7 @@ impl CockpitShell {
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             last_terminal_pointer_position: None,
+            drag_autoscroll: None,
             hovered_terminal_link: None,
             sidebar_rename: None,
             sidebar_mode,
@@ -15158,7 +15162,6 @@ impl CockpitShell {
         let active_id = self.runtime.controller().active_session_id();
         if self.terminal_selection.is_dragging() {
             self.clear_hovered_terminal_link(false, cx);
-            self.autoscroll_selection_drag(event, cx);
             if self.terminal_selection.handle_mouse_drag(
                 active_id,
                 event.position,
@@ -15167,6 +15170,7 @@ impl CockpitShell {
             ) {
                 self.notify_panels(scroll_dirty_mask(false), cx);
             }
+            self.arm_drag_autoscroll(event.position, window, cx);
             return;
         }
         if !self.terminal_selection.contains_point(event.position) {
@@ -15220,31 +15224,92 @@ impl CockpitShell {
         }
     }
 
-    /// Scrolls the viewport while a selection drag is past the canvas top or bottom edge, so the drag keeps extending.
-    ///
-    /// shortcut: scrolls only on pointer moves (no repeat timer while the pointer holds still past the edge), add one if users ask.
-    fn autoscroll_selection_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let lines = self
-            .terminal_selection
-            .drag_autoscroll_lines(event.position);
-        if lines == 0 || !event.dragging() {
+    /// Points drag autoscroll at `position`, arming its display-link loop once the drag enters an edge zone.
+    fn arm_drag_autoscroll(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(autoscroll) = self.drag_autoscroll.as_mut() {
+            autoscroll.pointer = position;
             return;
         }
-        match self
+        if !self.terminal_selection.is_dragging()
+            || self.terminal_selection.drag_autoscroll_lines(position) == 0
+        {
+            return;
+        }
+        self.drag_autoscroll = Some(DragAutoscroll {
+            pointer: position,
+            last_scroll: None,
+        });
+        arm_drag_autoscroll_frame(window, cx.entity().downgrade());
+    }
+
+    /// Runs one display-link autoscroll frame at the held pointer, returning `true` to keep the loop armed.
+    fn drag_autoscroll_frame(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(autoscroll) = self.drag_autoscroll else {
+            return false;
+        };
+        let active_id = self.runtime.controller().active_session_id();
+        let lines = if self.terminal_selection.is_dragging_session(active_id) {
+            self.terminal_selection
+                .drag_autoscroll_lines(autoscroll.pointer)
+        } else {
+            0
+        };
+        let now = Instant::now();
+        let since_last = autoscroll.last_scroll.map(|last| now.duration_since(last));
+        let (lines, dirty) = match drag_autoscroll_tick(lines, since_last) {
+            DragAutoscrollTick::Stop => {
+                self.drag_autoscroll = None;
+                return false;
+            }
+            DragAutoscrollTick::Wait => return true,
+            DragAutoscrollTick::Scroll { lines, dirty } => (lines, dirty),
+        };
+        let before = self
+            .cached_snapshot
+            .as_deref()
+            .map(|snapshot| snapshot.scrollback);
+        if let Err(err) = self
             .runtime
             .scroll_active_viewport(TerminalScroll::Delta(lines))
         {
-            Ok(()) => {
-                self.snapshot_dirty = true;
-                if !self.ensure_fresh_snapshot() {
-                    cx.notify();
-                }
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                cx.notify();
-            }
+            self.last_error = Some(err.to_string());
+            self.drag_autoscroll = None;
+            cx.notify();
+            return false;
         }
+        self.snapshot_dirty = true;
+        if !self.ensure_fresh_snapshot() {
+            self.drag_autoscroll = None;
+            cx.notify();
+            return false;
+        }
+        // Disarm at the scrollback top or live bottom instead of rebuilding a snapshot every 15 ms; the next move re-arms.
+        if self
+            .cached_snapshot
+            .as_deref()
+            .map(|snapshot| snapshot.scrollback)
+            == before
+        {
+            self.drag_autoscroll = None;
+            return false;
+        }
+        self.terminal_selection.handle_mouse_drag(
+            active_id,
+            autoscroll.pointer,
+            true,
+            self.cached_snapshot.as_deref(),
+        );
+        self.drag_autoscroll = Some(DragAutoscroll {
+            last_scroll: Some(now),
+            ..autoscroll
+        });
+        self.notify_panels(dirty, cx);
+        true
     }
 
     /// Finalizes any active right-drawer resize drag, TUI mouse release reporting, local text-selection drag, or plain zero-drag single click-to-position cursor.
@@ -22372,6 +22437,56 @@ fn handle_buddy_picker_key(
     outcome
 }
 
+/// Steady selection-drag autoscroll cadence, matching Ghostty and Alacritty's ~15 ms selection-scroll timer.
+const DRAG_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// Selection-drag autoscroll state carried across display-link frames.
+#[derive(Debug, Clone, Copy)]
+struct DragAutoscroll {
+    /// Latest window-coordinate pointer position of the drag, held still between mouse moves.
+    pointer: Point<Pixels>,
+    /// When the last autoscroll step ran, `None` before the first.
+    last_scroll: Option<Instant>,
+}
+
+/// What one display-link frame of selection-drag autoscroll does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragAutoscrollTick {
+    /// The pointer left the edge zone or the drag ended: disarm the loop.
+    Stop,
+    /// Inside the edge zone, but the last step was under `DRAG_AUTOSCROLL_INTERVAL` ago.
+    Wait,
+    /// Scroll `lines` and repaint the `dirty` panels.
+    Scroll { lines: isize, dirty: PanelDirtyMask },
+}
+
+/// Decides one autoscroll frame from the edge-zone `lines` and the time `since_last` step, so the cadence holds at 60 and 120 Hz.
+fn drag_autoscroll_tick(lines: isize, since_last: Option<Duration>) -> DragAutoscrollTick {
+    if lines == 0 {
+        DragAutoscrollTick::Stop
+    } else if since_last.is_some_and(|elapsed| elapsed < DRAG_AUTOSCROLL_INTERVAL) {
+        DragAutoscrollTick::Wait
+    } else {
+        DragAutoscrollTick::Scroll {
+            lines,
+            dirty: scroll_dirty_mask(false),
+        }
+    }
+}
+
+/// Arms one `CVDisplayLink`-aligned frame of selection-drag autoscroll, re-arming while the shell asks for more.
+fn arm_drag_autoscroll_frame(window: &mut Window, entity: gpui::WeakEntity<CockpitShell>) {
+    window.on_next_frame(move |window, cx| {
+        // A dropped shell (`Err`) ends the loop on purpose; there is nothing left to scroll.
+        if matches!(
+            entity.update(cx, |shell, cx| shell.drag_autoscroll_frame(cx)),
+            Ok(true)
+        ) {
+            arm_drag_autoscroll_frame(window, entity);
+        }
+    });
+}
+
 /// Panels to repaint after a scroll or selection-drag tick: only the terminal, plus shell chrome when a
 /// shell-drawn context menu was dismissed.
 const fn scroll_dirty_mask(dismissed_context_menu: bool) -> PanelDirtyMask {
@@ -27604,6 +27719,34 @@ command = "true"
             Some((host_id, slug, None, expected_key))
         );
         Ok(())
+    }
+
+    #[test]
+    fn drag_autoscroll_tick_scrolls_every_interval_and_repaints_terminal_only() {
+        let first = drag_autoscroll_tick(3, None);
+        assert_eq!(
+            first,
+            DragAutoscrollTick::Scroll {
+                lines: 3,
+                dirty: PanelDirtyMask::TERMINAL
+            }
+        );
+        assert_eq!(
+            drag_autoscroll_tick(-1, Some(Duration::from_millis(8))),
+            DragAutoscrollTick::Wait
+        );
+        assert_eq!(
+            drag_autoscroll_tick(-1, Some(DRAG_AUTOSCROLL_INTERVAL)),
+            DragAutoscrollTick::Scroll {
+                lines: -1,
+                dirty: PanelDirtyMask::TERMINAL
+            }
+        );
+        assert_eq!(
+            drag_autoscroll_tick(0, Some(Duration::from_secs(1))),
+            DragAutoscrollTick::Stop
+        );
+        assert_eq!(drag_autoscroll_tick(0, None), DragAutoscrollTick::Stop);
     }
 
     #[test]
