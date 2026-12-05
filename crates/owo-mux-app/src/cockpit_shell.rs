@@ -47,12 +47,13 @@ use owo_mux_core::{
     StatusBarAuditPill, StatusBarInput, StatusBarSettingsUpdate, TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalBridgeConfig, TerminalCursor,
     TerminalKeyInput, TerminalLinkSpan, TerminalMouseAction, TerminalMouseButton,
-    TerminalMouseEvent, TerminalScroll, TerminalSettings, TerminalSettingsUpdate, TerminalSize,
-    TerminalSnapshot, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId,
-    TicketRecord, TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, ToastAction,
-    ToastActionButton, ToastCenter, ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome,
-    ToastRequest, UiHeartbeat, UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem,
-    UnixSpeakBridgeClient, UsageCacheState, WebViewBounds, WindowsStateSnapshot,
+    TerminalMouseEvent, TerminalScroll, TerminalScrollback, TerminalSettings,
+    TerminalSettingsUpdate, TerminalSize, TerminalSnapshot, ThemeColors, ThemeOverrides,
+    ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase, TicketsConfig,
+    TicketsStateSnapshot, TmuxPaneInfo, ToastAction, ToastActionButton, ToastCenter,
+    ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest, UiHeartbeat,
+    UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UnixSpeakBridgeClient,
+    UsageCacheState, WebViewBounds, WindowsStateSnapshot,
     add_remote_host_to_config_path_with_legacy, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
     artifact_kind_wire_name, build_attach_pane_palette_item, build_daily_audit_nudge_prompt,
@@ -935,10 +936,11 @@ pub struct CockpitShell {
     /// `true` while the remainder is painted as a pixel offset: set by trackpad (pixel) deltas, cleared by wheel clicks
     /// and by viewport moves the wheel did not make.
     scroll_remainder_is_precise: bool,
-    /// Row past the viewport edge revealed by the painted offset, keyed by edge (`true`: above); cleared on snapshot refetch.
-    smooth_scroll_edge: Option<(bool, Option<Arc<TerminalSnapshot>>)>,
-    /// Viewport top the remainder was last painted against; `None` right after a wheel event moves it on purpose.
-    smooth_scroll_viewport_top: Option<u64>,
+    /// Row past the viewport edge revealed by the painted offset, keyed by edge (`true`: above) and viewport position.
+    /// A row below can sit in the active area, so a snapshot refetch drops it; rows above are settled scrollback.
+    smooth_scroll_edge: Option<((bool, TerminalScrollback), Option<Arc<TerminalSnapshot>>)>,
+    /// Viewport top and live-bottom state the remainder was last painted against; `None` after a wheel event.
+    smooth_scroll_anchor: Option<(u64, bool)>,
     /// Monotonic counter appended to default labels of newly spawned Sessions (`#2`, `#3`, ...).
     next_session_label_number: u64,
     /// Docked WKWebView Artifact Panel host managing local HTML/WASM serving and hot-reload.
@@ -1817,7 +1819,7 @@ impl CockpitShell {
             scroll_pixel_remainder: 0.0,
             scroll_remainder_is_precise: false,
             smooth_scroll_edge: None,
-            smooth_scroll_viewport_top: None,
+            smooth_scroll_anchor: None,
             next_session_label_number,
             artifact_panel,
             center_webview: CenterStageWebViewHost::new(theme_colors, false),
@@ -2284,7 +2286,7 @@ impl CockpitShell {
             scroll_pixel_remainder: 0.0,
             scroll_remainder_is_precise: false,
             smooth_scroll_edge: None,
-            smooth_scroll_viewport_top: None,
+            smooth_scroll_anchor: None,
             next_session_label_number,
             artifact_panel,
             center_webview: CenterStageWebViewHost::new(theme_colors, true),
@@ -13951,7 +13953,10 @@ impl CockpitShell {
 
         if self.snapshot_dirty || self.cached_snapshot.is_none() {
             self.cached_snapshot = None;
-            self.smooth_scroll_edge = None;
+            self.smooth_scroll_edge = self
+                .smooth_scroll_edge
+                .take()
+                .filter(|((above, _), _)| *above);
             match self.runtime.active_snapshot_shared() {
                 Ok(snapshot) => {
                     self.cached_snapshot = snapshot;
@@ -14602,6 +14607,12 @@ impl CockpitShell {
             return None;
         }
         let snapshot = Arc::clone(self.cached_snapshot.as_ref()?);
+        if !self
+            .terminal_selection
+            .is_on_grid_row(position, snapshot.rows)
+        {
+            return None;
+        }
         let cell = self.terminal_selection.hit_test(position, &snapshot)?;
         resolve_cmd_hover_link(&snapshot, cell, |col, row| {
             match self.runtime.active_hyperlink_at(col, row) {
@@ -14936,7 +14947,10 @@ impl CockpitShell {
             return true;
         }
         self.cached_snapshot = None;
-        self.smooth_scroll_edge = None;
+        self.smooth_scroll_edge = self
+            .smooth_scroll_edge
+            .take()
+            .filter(|((above, _), _)| *above);
         match self.runtime.active_snapshot_shared() {
             Ok(snapshot) => {
                 self.cached_snapshot = snapshot;
@@ -15782,8 +15796,10 @@ impl CockpitShell {
             self.active_terminal_line_height_px(),
         );
         self.scroll_pixel_remainder = remainder;
-        self.scroll_remainder_is_precise = matches!(event.delta, ScrollDelta::Pixels(_));
-        self.smooth_scroll_viewport_top = None;
+        let mouse_tracking = self.query_active_mouse_tracking(cx);
+        self.scroll_remainder_is_precise = matches!(event.delta, ScrollDelta::Pixels(_))
+            && !(mouse_tracking && !event.modifiers.shift);
+        self.smooth_scroll_anchor = None;
 
         let Some(inverted_delta) = delta_lines.checked_neg() else {
             return;
@@ -15796,7 +15812,6 @@ impl CockpitShell {
         }
         self.clear_hovered_terminal_link(false, cx);
 
-        let mouse_tracking = self.query_active_mouse_tracking(cx);
         if mouse_tracking && !event.modifiers.shift {
             if let Some((surface, surface_x_px, surface_y_px, cell)) =
                 self.cached_snapshot.as_deref().and_then(|snapshot| {
@@ -15883,61 +15898,57 @@ impl CockpitShell {
         &mut self,
         session_id: Option<SessionId>,
         snapshot: Option<&TerminalSnapshot>,
-        cx: &mut Context<Self>,
-    ) -> Option<(
-        f32,
-        Arc<TerminalSnapshot>,
-        Option<owo_mux_core::TerminalSelection>,
-    )> {
-        let frame = self.resolve_smooth_scroll_frame(session_id, snapshot, cx);
+    ) -> Option<PreparedSmoothScroll> {
+        let frame = self.resolve_smooth_scroll_frame(session_id, snapshot);
         self.terminal_selection
-            .set_scroll_offset_px(frame.as_ref().map_or(0.0, |(offset_px, ..)| *offset_px));
+            .set_scroll_offset_px(frame.as_ref().map_or(0.0, |frame| frame.offset_px));
         frame
     }
 
-    /// `smooth_scroll_frame` without recording the offset. When typing, output at the live bottom, or a jump moves the
-    /// viewport without the wheel, it lands on whole rows until the next trackpad event, keeping the remainder so slow
-    /// scrolling still adds up to lines.
+    /// `smooth_scroll_frame` without recording the offset. A viewport move the wheel did not make (typing while
+    /// scrolled up, a jump, drag autoscroll) drops the remainder so the view lands on whole rows; output arriving
+    /// while the viewport follows the live bottom keeps it.
     fn resolve_smooth_scroll_frame(
         &mut self,
         session_id: Option<SessionId>,
         snapshot: Option<&TerminalSnapshot>,
-        cx: &mut Context<Self>,
-    ) -> Option<(
-        f32,
-        Arc<TerminalSnapshot>,
-        Option<owo_mux_core::TerminalSelection>,
-    )> {
+    ) -> Option<PreparedSmoothScroll> {
         let offset_px = self.scroll_pixel_remainder;
-        if offset_px == 0.0 || !offset_px.is_finite() {
+        if !self.scroll_remainder_is_precise || offset_px == 0.0 || !offset_px.is_finite() {
             return None;
         }
         let (session_id, snapshot) = (session_id?, snapshot?);
-        let viewport_top = snapshot.scrollback.viewport_top;
-        if self
-            .smooth_scroll_viewport_top
-            .replace(viewport_top)
-            .is_some_and(|previous| previous != viewport_top)
-        {
-            self.scroll_remainder_is_precise = false;
+        let at_bottom = match self.runtime.terminal(session_id)?.is_viewport_at_bottom() {
+            Ok(at_bottom) => at_bottom,
+            Err(err) => {
+                eprintln!(
+                    "owo-mux failed to read the viewport position for smooth scrolling: {err}"
+                );
+                return None;
+            }
+        };
+        let anchor = (snapshot.scrollback.viewport_top, at_bottom);
+        if viewport_moved_without_wheel(self.smooth_scroll_anchor.replace(anchor), anchor) {
+            self.scroll_pixel_remainder = 0.0;
             return None;
         }
-        if !self.scroll_remainder_is_precise || self.query_active_mouse_tracking(cx) {
-            return None;
-        }
-        let above = offset_px > 0.0;
+        let key = (offset_px > 0.0, snapshot.scrollback);
         let edge_row = match &self.smooth_scroll_edge {
-            Some((cached_above, row)) if *cached_above == above => row.clone(),
+            Some((cached_key, row)) if *cached_key == key => row.clone(),
             _ => {
-                let row = self.read_viewport_edge_row(session_id, above, snapshot);
-                self.smooth_scroll_edge = Some((above, row.clone()));
+                let row = self.read_viewport_edge_row(session_id, key.0, snapshot);
+                self.smooth_scroll_edge = Some((key, row.clone()));
                 row
             }
         }?;
         let edge_selection = self
             .terminal_selection
             .selection_for(Some(session_id), &edge_row);
-        Some((offset_px, edge_row, edge_selection))
+        Some(PreparedSmoothScroll {
+            offset_px,
+            edge_row,
+            edge_selection,
+        })
     }
 
     /// Reads the row just past `snapshot`'s top (`above`) or bottom edge in its palette; a read error only logs,
@@ -16014,8 +16025,7 @@ impl CockpitShell {
                     let cell_width = shell.cached_or_measure_cell_width(window);
                     let (session_id, snapshot, selection) =
                         shell.resize_and_snapshot(bounds, f32::from(cell_width), cx);
-                    let smooth_scroll =
-                        shell.smooth_scroll_frame(session_id, snapshot.as_deref(), cx);
+                    let smooth_scroll = shell.smooth_scroll_frame(session_id, snapshot.as_deref());
                     (cell_width, session_id, snapshot, selection, smooth_scroll)
                 })
             },
@@ -16024,15 +16034,13 @@ impl CockpitShell {
                   window,
                   cx| {
                 if let Some(snapshot) = snapshot {
-                    let smooth_scroll =
-                        smooth_scroll
-                            .as_ref()
-                            .map(|(offset_px, edge_row, edge_selection)| SmoothScrollFrame {
-                                offset_px: *offset_px,
-                                edge_row,
-                                edge_selection: edge_selection
-                                    .map(|active| (active, selection_colors)),
-                            });
+                    let smooth_scroll = smooth_scroll.as_ref().map(|prepared| SmoothScrollFrame {
+                        offset_px: prepared.offset_px,
+                        edge_row: &prepared.edge_row,
+                        edge_selection: prepared
+                            .edge_selection
+                            .map(|active| (active, selection_colors)),
+                    });
                     let mut fallback_cache = ShapedRowCache::new();
                     let mut borrowed_cache = shaped_row_cache.try_borrow_mut().ok();
                     let active_cache = borrowed_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
@@ -22142,6 +22150,22 @@ fn arm_drag_autoscroll_frame(window: &mut Window, entity: gpui::WeakEntity<Cockp
 
 /// Panels to repaint after a scroll or selection-drag tick: only the terminal, plus shell chrome when a
 /// shell-drawn context menu was dismissed.
+/// Prepaint's smooth-scroll result: the pixel offset, the edge row it reveals, and the selection projected onto it.
+struct PreparedSmoothScroll {
+    /// Remainder painted as the grid's pixel offset (see `SmoothScrollFrame::offset_px`).
+    offset_px: f32,
+    /// One-row snapshot of the row just past the viewport edge.
+    edge_row: Arc<TerminalSnapshot>,
+    /// The active selection projected onto `edge_row`.
+    edge_selection: Option<owo_mux_core::TerminalSelection>,
+}
+
+/// `true` when the viewport moved between frames without a wheel event, unless it only followed output at the
+/// live bottom; `previous` is `None` right after a wheel event. Anchors are `(viewport_top, at_live_bottom)`.
+fn viewport_moved_without_wheel(previous: Option<(u64, bool)>, current: (u64, bool)) -> bool {
+    previous.is_some_and(|(top, at_bottom)| top != current.0 && !(at_bottom && current.1))
+}
+
 const fn scroll_dirty_mask(dismissed_context_menu: bool) -> PanelDirtyMask {
     if dismissed_context_menu {
         PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME)
@@ -27366,6 +27390,30 @@ command = "true"
             DragAutoscrollTick::Stop
         );
         assert_eq!(drag_autoscroll_tick(0, None), DragAutoscrollTick::Stop);
+    }
+
+    #[test]
+    fn smooth_scroll_drops_the_offset_only_when_the_viewport_jumps_without_the_wheel() {
+        assert!(
+            !viewport_moved_without_wheel(None, (40, false)),
+            "first frame after a wheel event"
+        );
+        assert!(!viewport_moved_without_wheel(
+            Some((40, false)),
+            (40, false)
+        ));
+        assert!(
+            !viewport_moved_without_wheel(Some((40, true)), (42, true)),
+            "followed output at the live bottom"
+        );
+        assert!(
+            viewport_moved_without_wheel(Some((10, false)), (40, true)),
+            "typing snapped to the bottom"
+        );
+        assert!(
+            viewport_moved_without_wheel(Some((40, true)), (30, false)),
+            "jumped up without the wheel"
+        );
     }
 
     #[test]

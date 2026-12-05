@@ -745,14 +745,9 @@ impl GhosttyTerminalBackend {
             meta.has_bg_or_inverse = has_bg_or_inverse;
             meta.has_graphemes = has_graphemes;
         }
-        let viewport_top = self.current_scrollback()?.viewport_top;
         row.scrollback = TerminalScrollback {
             first_row: self.scrollback_origin,
-            viewport_top: if above {
-                viewport_top.saturating_sub(1)
-            } else {
-                viewport_top.saturating_add(scrollbar.len)
-            },
+            viewport_top: self.scrollback_origin.saturating_add(u64::from(screen_y)),
         };
         Ok(Some(row))
     }
@@ -3306,7 +3301,8 @@ mod tests {
         let mut backend =
             crate::app_adapters::AppTerminalBackend::new_live(TerminalSize::new(20, 4, 8, 16)?)?;
         for idx in 0..12 {
-            backend.feed_bytes(format!("\x1b[31mline-{idx}\x1b[0m\r\n").as_bytes())?;
+            let line = format!("\x1b[31mline-{idx}\x1b[0m \x1b[48;5;4m日\x1b[0m e\u{301}\r\n");
+            backend.feed_bytes(line.as_bytes())?;
         }
         assert_eq!(
             backend.viewport_edge_row(false)?,
@@ -3321,9 +3317,10 @@ mod tests {
                 .map(|row| (row.row_text_trimmed(0), row.scrollback.viewport_top)))
         };
         let top = viewport.scrollback.viewport_top;
-        assert_eq!(viewport.row_text_trimmed(0), "line-6");
-        assert_eq!(edge_text(true)?, Some(("line-5".to_string(), top - 1)));
-        assert_eq!(edge_text(false)?, Some(("line-10".to_string(), top + 4)));
+        let text = |idx: u8| format!("line-{idx} 日 e\u{301}");
+        assert_eq!(viewport.row_text_trimmed(0), text(6));
+        assert_eq!(edge_text(true)?, Some((text(5), top - 1)));
+        assert_eq!(edge_text(false)?, Some((text(10), top + 4)));
 
         let above = backend
             .viewport_edge_row(true)?
@@ -3332,10 +3329,27 @@ mod tests {
         assert_eq!(above.cols, viewport.cols);
         backend.scroll_viewport(TerminalScroll::Delta(-1))?;
         let scrolled = backend.snapshot_shared()?;
+        let rendered = |snapshot: &TerminalSnapshot| -> Vec<(String, TerminalCellStyle, u8)> {
+            snapshot
+                .row_cells(0)
+                .unwrap_or_default()
+                .iter()
+                .map(|cell| {
+                    let mut buf = [0u8; 4];
+                    let text = snapshot.cell_text(cell, &mut buf).to_string();
+                    (text, cell.style, cell.display_width)
+                })
+                .collect()
+        };
         assert_eq!(
-            above.row_cells(0),
-            scrolled.row_cells(0),
-            "cells and styles match the real row"
+            rendered(&above),
+            rendered(&scrolled),
+            "text, styles and widths match the real row"
+        );
+        assert!(
+            above
+                .row_meta(0)
+                .is_some_and(|meta| meta.has_bg_or_inverse && meta.has_graphemes)
         );
 
         backend.scroll_viewport(TerminalScroll::Top)?;

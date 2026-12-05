@@ -1580,6 +1580,17 @@ impl TerminalSelectionState {
         self.scroll_offset_px = offset_px;
     }
 
+    /// `true` when `position` lies on one of the snapshot's `rows` as painted, not on the padding or the partial edge
+    /// row a smooth-scroll offset reveals, which `hit_test` would clamp onto another row.
+    pub fn is_on_grid_row(&self, position: Point<Pixels>, rows: u16) -> bool {
+        let Some(bounds) = self.canvas_bounds else {
+            return false;
+        };
+        let y = f32::from(position.y)
+            - (f32::from(bounds.origin.y) + self.padding_y_px + self.scroll_offset_px);
+        (0.0..self.line_height_px * f32::from(rows)).contains(&y)
+    }
+
     /// The smooth-scroll offset the grid was last painted at (`0.0` at whole rows).
     pub const fn scroll_offset_px(&self) -> f32 {
         self.scroll_offset_px
@@ -2150,6 +2161,12 @@ pub fn paint_terminal_snapshot(
             render_config.sanitized_padding_y_px(),
             smooth.offset_px,
         );
+        let palette = resolve_terminal_surface_palette_with_config(
+            snapshot.palette,
+            theme_colors,
+            render_config,
+        );
+        window.paint_quad(fill(bounds, to_hsla(palette.default_bg)));
         window.with_content_mask(
             Some(ContentMask {
                 bounds: layout.grid_clip,
@@ -2203,17 +2220,17 @@ pub struct SmoothScrollFrame<'a> {
 
 /// Where a smooth-scrolled frame paints: clipped to `grid_clip`, the grid at `grid`, and the revealed row at `edge_row`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct SmoothScrollLayout {
+pub(crate) struct SmoothScrollLayout {
     /// The rows' text area (inside vertical padding), so partial rows never draw into the padding.
-    grid_clip: Bounds<Pixels>,
+    pub(crate) grid_clip: Bounds<Pixels>,
     /// Canvas bounds moved by the offset; painting the grid here puts every row `offset_px` off its whole-row spot.
-    grid: Bounds<Pixels>,
+    pub(crate) grid: Bounds<Pixels>,
     /// Exactly one row tall, just above or below the moved grid.
-    edge_row: Bounds<Pixels>,
+    pub(crate) edge_row: Bounds<Pixels>,
 }
 
 /// Lays out a smooth-scrolled frame of `rows` rows in `bounds`, moved by `offset_px` (see `SmoothScrollFrame`).
-fn smooth_scroll_layout(
+pub(crate) fn smooth_scroll_layout(
     bounds: Bounds<Pixels>,
     rows: u16,
     line_height_px: f32,
@@ -6168,6 +6185,17 @@ mod tests {
             state.hit_test(pos, &snapshot),
             Some(TerminalCellPoint { col: 2, row: 2 })
         );
+        let rows = snapshot.rows;
+        let above_row_0 = Point::new(pos.x, px(50.0 + 6.0 - 15.0 - 1.0));
+        assert_eq!(
+            state.hit_test(above_row_0, &snapshot),
+            Some(TerminalCellPoint { col: 2, row: 0 })
+        );
+        assert!(
+            !state.is_on_grid_row(above_row_0, rows),
+            "edge row must not resolve links on row 0"
+        );
+        assert!(state.is_on_grid_row(pos, rows));
         state.set_scroll_offset_px(0.0);
         assert_eq!(
             state.hit_test(pos, &snapshot),
