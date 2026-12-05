@@ -558,8 +558,12 @@ mod imp {
             fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after: u8) -> i32;
         }
 
-        extern "C" fn sleep_120ms(_timer: *mut c_void, _info: *mut c_void) {
-            std::thread::sleep(Duration::from_millis(120));
+        /// A deliberate hang that outlasts utility-QoS timer leeway: under `taskpolicy -c utility`
+        /// the watchdog's 50 ms sleep stretches to about 200 ms, past the end of a 120 ms hang.
+        const TEST_HANG: Duration = Duration::from_millis(600);
+
+        extern "C" fn sleep_test_hang(_timer: *mut c_void, _info: *mut c_void) {
+            std::thread::sleep(TEST_HANG);
         }
 
         extern "C" fn no_op(_timer: *mut c_void, _info: *mut c_void) {}
@@ -609,11 +613,11 @@ mod imp {
             Ok(())
         }
 
-        /// Fires `callout` once after 20 ms, then runs the loop for 400 ms.
+        /// Fires `callout` once after 20 ms, then runs the loop for 1 s.
         fn run_timer(callout: TimerCallback) -> Result<(), String> {
             add_timer(0.02, 0.0, callout)?;
             // SAFETY: CF call on this thread's own run loop.
-            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.4, 0) };
+            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0) };
             Ok(())
         }
 
@@ -621,7 +625,7 @@ mod imp {
             assert_eq!(reports.len(), 1, "{reports:?}");
             let report = &reports[0];
             eprintln!("{report}");
-            assert!(report.wall >= Duration::from_millis(110), "{report}");
+            assert!(report.wall >= TEST_HANG, "{report}");
             assert!(report.observed <= report.wall, "{report}");
             assert!(report.stack.len() >= 2, "{report}");
             let line = report.to_string();
@@ -630,8 +634,8 @@ mod imp {
         }
 
         #[test]
-        fn deliberate_120ms_sleep_reports_one_off_cpu_hang_with_stack() -> Result<(), String> {
-            assert_one_off_cpu_hang(&reports_from(|| run_timer(sleep_120ms))?);
+        fn deliberate_600ms_sleep_reports_one_off_cpu_hang_with_stack() -> Result<(), String> {
+            assert_one_off_cpu_hang(&reports_from(|| run_timer(sleep_test_hang))?);
             Ok(())
         }
 
@@ -646,9 +650,9 @@ mod imp {
             assert_one_off_cpu_hang(&reports_from(|| {
                 // SAFETY: CF calls on this thread's own run loop.
                 unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0) };
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(TEST_HANG);
                 // SAFETY: as above.
-                unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0) };
+                unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0) };
                 Ok(())
             })?);
             Ok(())
@@ -657,9 +661,13 @@ mod imp {
         /// Set once the late observer has slept, so it stalls only the first `BeforeWaiting`.
         static LATE_OBSERVER_SLEPT: AtomicBool = AtomicBool::new(false);
 
-        extern "C" fn sleep_120ms_once(_obs: *mut c_void, _act: CfRunLoopActivity, _: *mut c_void) {
+        extern "C" fn sleep_test_hang_once(
+            _obs: *mut c_void,
+            _act: CfRunLoopActivity,
+            _: *mut c_void,
+        ) {
             if !LATE_OBSERVER_SLEPT.swap(true, Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(TEST_HANG);
             }
         }
 
@@ -673,14 +681,14 @@ mod imp {
                         ACTIVITY_BEFORE_WAITING,
                         1,
                         2_000_000,
-                        sleep_120ms_once,
+                        sleep_test_hang_once,
                         std::ptr::null_mut(),
                     );
                     if observer.is_null() {
                         return Err("CFRunLoopObserverCreate returned null".into());
                     }
                     CFRunLoopAddObserver(CFRunLoopGetCurrent(), observer, kCFRunLoopDefaultMode);
-                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.3, 0);
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0);
                 }
                 Ok(())
             })?);
