@@ -351,6 +351,7 @@ fn terminal_settings_json_round_trip_and_v1_backward_compat() -> TestResult {
         macos_option_as_alt: false,
         mouse_hide_while_typing: true,
         clipboard_write_policy: TerminalClipboardWritePolicy::Deny,
+        clipboard_paste_protection: false,
         ..TerminalSettings::default()
     };
     custom_terminal.ansi_palette_overrides[0] = Some(0x010203);

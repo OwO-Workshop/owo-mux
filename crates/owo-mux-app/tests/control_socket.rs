@@ -5210,6 +5210,7 @@ fn ctl_settings_terminal_flags_and_json_parse_and_validate() -> TestResult {
         macos_option_as_alt: Some(false),
         mouse_hide_while_typing: Some(true),
         clipboard_write_policy: Some(TerminalClipboardWritePolicy::Deny),
+        clipboard_paste_protection: None,
     };
 
     assert_eq!(

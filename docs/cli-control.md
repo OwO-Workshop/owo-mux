@@ -532,6 +532,7 @@ owo-mux ctl settings terminal-themes
     "ansi_palette_preset": "theme_default",
     "background_color": null,
     "bold_is_bright": false,
+    "clipboard_paste_protection": true,
     "clipboard_write_policy": "allow",
     "copy_on_select": false,
     "cursor_blink": null,
@@ -564,7 +565,7 @@ owo-mux ctl settings terminal-themes
 - `--apply-to-all` clears all per-Session Buddy sprite overrides immediately so every open Session uses the active Icon Pack (preserving custom Buddy notes).
 - Pass `--attention-color default` (or JSON `"default"` / `null` in MCP) to clear the custom Needs-Attention override back to the active theme preset's default. The same `#RRGGBB`, named swatch, or `"default"` / `null` syntax works for `--toast-info-color`, `--toast-attention-color`, `--toast-error-color`, and `--toast-success-color`.
 - MCP `update_settings` (`customize` tier) accepts both flat `status_bar_*` booleans (`status_bar_visible`, `status_bar_show_context_window`, `status_bar_show_5h_quota`, `status_bar_show_7d_quota`, `status_bar_show_pace`, `status_bar_show_subagents`, `status_bar_show_system_summary`) and an optional nested `status_bar` object with the corresponding unprefixed keys (`visible`, `show_context_window`, etc.).
-- MCP `update_settings` also accepts a nested `terminal` object covering all 26 Ghostty-compatible terminal preferences plus optional `reset_terminal_defaults: true` (resets terminal preferences to defaults before applying sibling `terminal` / `terminal_font_size_px` fields). Specifying both top-level `terminal_font_size_px` and `terminal.font_size_px` in the same call is rejected fail-closed, as are unknown keys and out-of-range numeric values.
+- MCP `update_settings` also accepts a nested `terminal` object covering all 27 Ghostty-compatible terminal preferences plus optional `reset_terminal_defaults: true` (resets terminal preferences to defaults before applying sibling `terminal` / `terminal_font_size_px` fields). Specifying both top-level `terminal_font_size_px` and `terminal.font_size_px` in the same call is rejected fail-closed, as are unknown keys and out-of-range numeric values.
 - `settings terminal-themes` (`list_terminal_themes`, `CapabilityTier::Read`) returns `{"active_preset": "<slug>", "presets": [{"id", "label", "is_light", "background", "foreground", "cursor", "selection_background", "selection_foreground", "palette_16": ["#RRGGBB"; 16]}]}` for all 11 built-in 16-color terminal schemes.
 - `settings import-ghostty [--path <file>] [--dry-run]` (`import_ghostty_config`, `CapabilityTier::Customize`; MCP also supports inline `content` mutually exclusive with `path`) probes `~/.config/ghostty/config` then `~/Library/Application Support/com.mitchellh.ghostty/config` when omitted, rejects symlinks / non-regular files / files > 256 KiB fail-closed, and returns `{"applied": true|false, "source": "...", "applied_keys": [...], "ignored_keys": [...], "warnings": [...], "settings": {...}}`.
 - Updating `dangerously_skip_permissions` via MCP `update_settings` requires the opt-in `orchestrate` tier (`--allow-orchestrate` or `[mcp] allow_orchestrate = true`), while local `owo-mux ctl settings set --dangerously-skip-permissions <true|false>` is always permitted.

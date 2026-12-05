@@ -15,11 +15,11 @@ use owo_mux_core::{
     SessionProcessLiveness, SessionSpawnConfig, TerminalSize, TmuxCommandBlock, TmuxControlEvent,
     TmuxControlParser, TmuxFlowController, TmuxPaneInfo, TmuxPassthroughUnwrapper,
     build_remote_tmux_command, build_ssh_control_args, compute_redraw_bounce_size,
-    default_control_socket_path_checked, encode_capture_pane, encode_detach_client,
-    encode_kill_pane, encode_list_panes, encode_new_window, encode_new_window_with_env,
-    encode_refresh_client_pause_after, encode_refresh_client_size, encode_send_keys_hex,
-    encode_set_remain_on_exit, is_idle_shell_command, parse_pane_list, parse_pane_row,
-    prepare_ssh_control_socket_dir, validate_pane_id, validate_window_id,
+    default_control_socket_path_checked, encode_bracket_paste_query, encode_capture_pane,
+    encode_detach_client, encode_kill_pane, encode_list_panes, encode_new_window,
+    encode_new_window_with_env, encode_refresh_client_pause_after, encode_refresh_client_size,
+    encode_send_keys_hex, encode_set_remain_on_exit, is_idle_shell_command, parse_pane_list,
+    parse_pane_row, prepare_ssh_control_socket_dir, validate_pane_id, validate_window_id,
 };
 
 use crate::control_socket::{PtyPidProvider, PtySessionPidProvider};
@@ -894,6 +894,8 @@ enum PendingCommand {
         session_id: SessionId,
         clear_first: bool,
     },
+    /// `display-message` reply (`1`/`0`) restoring `session_id`'s bracketed paste mode after a `capture-pane` replay.
+    BracketPasteMode { session_id: SessionId },
     /// `new-window` response binding the returned pane id to `session_id` and notifying `reply_tx`.
     SpawnWindow {
         session_id: SessionId,
@@ -2959,6 +2961,28 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 if !replay.is_empty() {
                     self.emit_output(session_id, replay);
                 }
+                // `capture-pane` carries no DECSET 2004 and output is dropped while it is pending, so re-read the mode.
+                let Some(pane_id) = self
+                    .sessions_by_id
+                    .get(&session_id)
+                    .map(|b| b.pane_id.clone())
+                else {
+                    return;
+                };
+                let write_err = self.connection.as_mut().and_then(|conn| {
+                    encode_bracket_paste_query(&pane_id)
+                        .map_err(CoreError::from)
+                        .and_then(|cmd| {
+                            conn.write_command(
+                                &cmd,
+                                PendingCommand::BracketPasteMode { session_id },
+                            )
+                        })
+                        .err()
+                });
+                if let Some(err) = write_err {
+                    self.mark_disconnected(err.to_string());
+                }
             }
             Some(PendingCommand::SpawnWindow {
                 session_id,
@@ -3008,6 +3032,15 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         let _ = reply_tx.send(Err(CoreError::from(err)));
                     }
                 }
+            }
+            Some(PendingCommand::BracketPasteMode { session_id }) => {
+                // An empty or error reply (tmux without `bracket_paste_flag`) leaves the replayed state alone.
+                let mode: &[u8] = match block.lines.first().map(String::as_str) {
+                    Some("1") if !block.is_error => b"\x1b[?2004h",
+                    Some("0") if !block.is_error => b"\x1b[?2004l",
+                    _ => return,
+                };
+                self.emit_output(session_id, mode.to_vec());
             }
             Some(PendingCommand::Ignore) | None => {}
         }
@@ -4324,7 +4357,8 @@ mod tests {
         for (idx, pane) in discovered.iter().enumerate() {
             let sid = SessionId::new((idx + 1) as u64);
             backend.adopt_pane(sid, pane, size)?;
-            for _ in 0..2 {
+            // Resize, `capture-pane`, then the `bracket_paste_flag` query.
+            for _ in 0..3 {
                 let _ = client_in_rx
                     .recv_timeout(Duration::from_secs(2))
                     .map_err(|err| CoreError::backend("unit test", err.to_string()))?;

@@ -2889,6 +2889,11 @@ fn merge_terminal_json_update(
         json_update.clipboard_write_policy,
         "clipboard_write_policy",
     )?;
+    merge_opt(
+        &mut target.clipboard_paste_protection,
+        json_update.clipboard_paste_protection,
+        "clipboard_paste_protection",
+    )?;
     Ok(())
 }
 

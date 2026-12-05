@@ -1,10 +1,10 @@
 use owo_mux_core::{
     DEFAULT_PAUSE_AFTER_SECS, TerminalSize, TmuxCommandBlock, TmuxControlEvent, TmuxControlParser,
     TmuxFlowController, TmuxLayoutChange, TmuxPaneInfo, TmuxPassthroughUnwrapper,
-    TmuxPauseRecovery, TmuxProtocolError, decode_tmux_octal_bytes, encode_capture_pane,
-    encode_continue_pane, encode_detach_client, encode_kill_pane, encode_list_panes,
-    encode_new_window, encode_refresh_client_pause_after, encode_refresh_client_size,
-    encode_send_keys_hex, encode_set_remain_on_exit, parse_pane_list,
+    TmuxPauseRecovery, TmuxProtocolError, decode_tmux_octal_bytes, encode_bracket_paste_query,
+    encode_capture_pane, encode_continue_pane, encode_detach_client, encode_kill_pane,
+    encode_list_panes, encode_new_window, encode_refresh_client_pause_after,
+    encode_refresh_client_size, encode_send_keys_hex, encode_set_remain_on_exit, parse_pane_list,
     unwrap_tmux_passthrough_sequences,
 };
 
@@ -411,6 +411,14 @@ fn encoders_produce_valid_tmux_control_commands_and_reject_unsafe_ids()
     assert_eq!(
         encode_capture_pane("%7")?,
         "capture-pane -t %7 -p -e -J -S -\n"
+    );
+    assert_eq!(
+        encode_bracket_paste_query("%7")?,
+        "display-message -p -t %7 '#{bracket_paste_flag}'\n"
+    );
+    assert_eq!(
+        encode_bracket_paste_query("%7;evil"),
+        Err(TmuxProtocolError::InvalidPaneId("%7;evil".into()))
     );
     assert_eq!(
         encode_set_remain_on_exit("%7", true)?,

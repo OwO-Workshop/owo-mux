@@ -157,6 +157,17 @@ impl TmuxTransport for ScriptedTransport {
     }
 }
 
+/// Receives the post-`capture-pane` `bracket_paste_flag` query for `pane_id` and answers it with an empty block.
+fn ack_bracket_paste_query(conn: &FakeConnectionHandle, pane_id: &str) -> Result<(), CoreError> {
+    let cmd = conn.recv_command(Duration::from_secs(2))?;
+    assert_eq!(
+        cmd,
+        format!("display-message -p -t {pane_id} '#{{bracket_paste_flag}}'\n")
+    );
+    conn.send_wire("%begin 1 0 1\n%end 1 0 1\n");
+    Ok(())
+}
+
 fn make_test_host_config() -> Result<RemoteHostConfig, CoreError> {
     RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox").map_err(CoreError::from)
 }
@@ -213,6 +224,7 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     let cmd_capture = conn1.recv_command(Duration::from_secs(2))?;
     assert_eq!(cmd_capture, "capture-pane -t %0 -p -e -J -S -\n");
     conn1.send_wire("%begin 101 5 1\nprior history line\n%end 101 5 1\n");
+    ack_bracket_paste_query(&conn1, "%0")?;
 
     conn1.send_wire("%extended-output %0 0 : \\033]7501;needs_attention\\007prompt\n");
     conn1.send_wire("%pause %0\n");
@@ -224,6 +236,7 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     let cmd_continue = conn1.recv_command(Duration::from_secs(2))?;
     assert_eq!(cmd_continue, "refresh-client -A '%0:continue'\n");
     conn1.send_wire("%begin 102 7 1\n%end 102 7 1\n%continue %0\n");
+    ack_bracket_paste_query(&conn1, "%0")?;
 
     backend.write_input(session_id, b"hi\r")?;
     let cmd_keys = conn1.recv_command(Duration::from_secs(2))?;
@@ -258,6 +271,7 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     let recon_capture = conn2.recv_command(Duration::from_secs(2))?;
     assert_eq!(recon_capture, "capture-pane -t %0 -p -e -J -S -\n");
     conn2.send_wire("%begin 200 5 1\nresynced after reconnect\n%end 200 5 1\n");
+    ack_bracket_paste_query(&conn2, "%0")?;
 
     conn2.send_wire("%window-renamed @0 claude[dead]\n");
     let dead_list = conn2.recv_command(Duration::from_secs(2))?;
@@ -697,6 +711,7 @@ fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runt
     conn.send_wire("%begin 11 4 1\n%end 11 4 1\n");
     let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 11 5 1\nhello remote\n%end 11 5 1\n");
+    ack_bracket_paste_query(&conn, "%0")?;
 
     runtime.pump_events_at(100)?;
     assert_eq!(
@@ -1104,6 +1119,7 @@ fn remote_and_multi_host_backends_expose_session_tmux_pane_id_for_adopted_and_sp
     conn.send_wire("%begin 101 4 1\n%end 101 4 1\n");
     let _capture_cmd = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 101 5 1\n%end 101 5 1\n");
+    ack_bracket_paste_query(&conn, "%3")?;
 
     let spawned_id = SessionId::new(11);
     let spawn_conn_out = conn.server_out_tx.clone();
@@ -1331,6 +1347,7 @@ fn sim_local_tmux_configures_isolated_server_tracks_liveness_kills_adopted_on_cl
     let capture_cmd = conn.recv_command(Duration::from_secs(2))?;
     assert_eq!(capture_cmd, "capture-pane -t %0 -p -e -J -S -\n");
     conn.send_wire("%begin 101 12 1\n%end 101 12 1\n");
+    ack_bracket_paste_query(&conn, "%0")?;
 
     assert_eq!(
         multi.session_liveness(session_id),
@@ -1452,6 +1469,7 @@ fn sim_local_tmux_adopts_dead_panes_on_startup_and_avoids_phantom_resurrection_a
     conn1.send_wire("%begin 101 11 1\n%end 101 11 1\n");
     let _capture = conn1.recv_command(Duration::from_secs(2))?;
     conn1.send_wire("%begin 101 12 1\n%end 101 12 1\n");
+    ack_bracket_paste_query(&conn1, "%0")?;
 
     multi.close_session(session0)?;
     let kill_cmd = conn1.recv_command(Duration::from_secs(2))?;
@@ -2141,6 +2159,7 @@ fn remote_tmux_force_redraw_bounces_resize_resyncs_capture_and_refreshes_metadat
     let adopt_capture = conn.recv_command(Duration::from_secs(2))?;
     assert!(adopt_capture.starts_with("capture-pane -t %7 "));
     conn.send_wire("%begin 300 4 1\ninitial line\n%end 300 4 1\n");
+    ack_bracket_paste_query(&conn, "%7")?;
 
     let init_deadline = Instant::now() + Duration::from_secs(2);
     let mut initial_text = String::new();
@@ -2178,6 +2197,7 @@ fn remote_tmux_force_redraw_bounces_resize_resyncs_capture_and_refreshes_metadat
     let resync_capture = conn.recv_command(Duration::from_secs(2))?;
     assert!(resync_capture.starts_with("capture-pane -t %7 "));
     conn.send_wire("%begin 300 7 1\nclean repainted row\n%end 300 7 1\n");
+    ack_bracket_paste_query(&conn, "%7")?;
 
     let replay_deadline = Instant::now() + Duration::from_secs(2);
     let mut replayed = Vec::new();
@@ -2283,6 +2303,7 @@ fn remote_tmux_resize_cancels_pending_redraw_and_overlapping_captures_stay_suppr
     let adopt_capture = conn.recv_command(Duration::from_secs(2))?;
     assert!(adopt_capture.starts_with("capture-pane -t %9 "));
     conn.send_wire("%begin 310 4 1\ninitial\n%end 310 4 1\n");
+    ack_bracket_paste_query(&conn, "%9")?;
     let init_deadline = Instant::now() + Duration::from_secs(2);
     let mut init_text = String::new();
     while Instant::now() < init_deadline && !init_text.contains("initial") {
@@ -2423,6 +2444,7 @@ fn remote_tmux_tracks_unattached_live_panes_and_restores_adopted_pane_to_unattac
     conn.send_wire("%begin 401 4 1\n%end 401 4 1\n");
     let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 401 5 1\n%end 401 5 1\n");
+    ack_bracket_paste_query(&conn, "%1")?;
 
     backend.close_session(session_id)?;
     assert_eq!(backend.session_pane_info(session_id), None);
@@ -2540,6 +2562,7 @@ fn remote_tmux_coalesces_500_line_single_read_burst_without_dropping_or_capture_
     conn.send_wire("%begin 500 4 1\n%end 500 4 1\n");
     let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 500 5 1\n%end 500 5 1\n");
+    ack_bracket_paste_query(&conn, "%0")?;
 
     let mut burst_wire = String::with_capacity(500 * 32);
     let mut expected = String::with_capacity(500 * 18);
@@ -2583,5 +2606,126 @@ fn remote_tmux_coalesces_500_line_single_read_burst_without_dropping_or_capture_
             .into_iter()
             .all(|evt| !matches!(evt, SessionOutputEvent::Output { .. }))
     );
+    Ok(())
+}
+
+/// Drains backend output for `session_id` until `needle` appears or two seconds pass.
+fn collect_output_until(
+    backend: &mut RemoteTmuxSessionBackend,
+    session_id: SessionId,
+    needle: &str,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut bytes = Vec::new();
+    while Instant::now() < deadline {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Output {
+                session_id: id,
+                bytes: chunk,
+            } = event
+                && id == session_id
+            {
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        if String::from_utf8_lossy(&bytes).contains(needle) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[test]
+fn sim_transport_restores_bracketed_paste_mode_after_adopt_and_reconnect() -> Result<(), CoreError>
+{
+    // `capture-pane` carries no DECSET 2004 state, so reattach must re-read it or the paste prompt fires wrongly (#354).
+    let (transport, _) = ScriptedTransport::new();
+    let conn1 = transport.push_connection()?;
+    let conn2 = transport.push_connection()?;
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        make_test_host_config()?,
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+    let pane_row = "$0\texisting\t@0\tclaude\t%0\t/workspace\t0\t\t\t4242\tclaude\n";
+    let query = "display-message -p -t %0 '#{bracket_paste_flag}'\n";
+
+    conn1.send_wire("%begin 100 1 0\n%end 100 1 0\n");
+    assert_eq!(
+        conn1.recv_command(Duration::from_secs(2))?,
+        "refresh-client -f pause-after=5\n"
+    );
+    conn1.send_wire("%begin 100 2 1\n%end 100 2 1\n");
+    assert!(
+        conn1
+            .recv_command(Duration::from_secs(2))?
+            .starts_with("list-panes -s -F ")
+    );
+    conn1.send_wire(&format!("%begin 100 3 1\n{pane_row}%end 100 3 1\n"));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut discovered = Vec::new();
+    while discovered.is_empty() && Instant::now() < deadline {
+        discovered.extend(backend.drain_discovered_panes());
+        thread::sleep(Duration::from_millis(10));
+    }
+    let pane = discovered
+        .first()
+        .ok_or_else(|| CoreError::backend("test", "no pane discovered"))?;
+    let session_id = SessionId::new(1);
+    backend.adopt_pane(session_id, pane, TerminalSize::new(100, 30, 8, 16)?)?;
+
+    assert_eq!(
+        conn1.recv_command(Duration::from_secs(2))?,
+        "refresh-client -C @0:100x30\n"
+    );
+    conn1.send_wire("%begin 101 4 1\n%end 101 4 1\n");
+    assert_eq!(
+        conn1.recv_command(Duration::from_secs(2))?,
+        "capture-pane -t %0 -p -e -J -S -\n"
+    );
+    conn1.send_wire("%begin 101 5 1\nadopted screen\n%end 101 5 1\n");
+    assert_eq!(conn1.recv_command(Duration::from_secs(2))?, query);
+    conn1.send_wire("%begin 101 6 1\n1\n%end 101 6 1\n");
+    let adopted = collect_output_until(&mut backend, session_id, "\x1b[?2004h");
+    assert!(
+        adopted.contains("adopted screen\x1b[?2004h"),
+        "adopt replay must end by restoring bracketed paste: {adopted:?}"
+    );
+
+    conn1.send_wire("%exit\n");
+    drop(conn1);
+    conn2.send_wire("%begin 200 1 0\n%end 200 1 0\n");
+    assert_eq!(
+        conn2.recv_command(Duration::from_secs(2))?,
+        "refresh-client -f pause-after=5\n"
+    );
+    conn2.send_wire("%begin 200 2 1\n%end 200 2 1\n");
+    assert!(
+        conn2
+            .recv_command(Duration::from_secs(2))?
+            .starts_with("list-panes -s -F ")
+    );
+    conn2.send_wire(&format!("%begin 200 3 1\n{pane_row}%end 200 3 1\n"));
+    assert_eq!(
+        conn2.recv_command(Duration::from_secs(2))?,
+        "refresh-client -C @0:100x30\n"
+    );
+    conn2.send_wire("%begin 200 4 1\n%end 200 4 1\n");
+    assert_eq!(
+        conn2.recv_command(Duration::from_secs(2))?,
+        "capture-pane -t %0 -p -e -J -S -\n"
+    );
+    conn2.send_wire("%begin 200 5 1\nreconnected screen\n%end 200 5 1\n");
+    assert_eq!(conn2.recv_command(Duration::from_secs(2))?, query);
+    conn2.send_wire("%begin 200 6 1\n0\n%end 200 6 1\n");
+    let reconnected = collect_output_until(&mut backend, session_id, "\x1b[?2004l");
+    assert!(
+        reconnected.contains("reconnected screen\x1b[?2004l"),
+        "reconnect replay must end by re-reading bracketed paste: {reconnected:?}"
+    );
+    drop(backend);
     Ok(())
 }

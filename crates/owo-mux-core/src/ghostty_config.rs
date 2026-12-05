@@ -478,11 +478,30 @@ pub fn parse_ghostty_config(content: &str) -> (TerminalSettingsUpdate, GhosttyIm
                     update.copy_on_select = Some(true);
                     push_unique(&mut report.applied_keys, &key);
                 } else if let Some(flag) = parse_ghostty_bool(&value) {
-                    update.copy_on_select = Some(flag);
+                    // Ghostty `true` copies to its private selection pasteboard only; OwO Mux has none, so only `clipboard` maps on.
+                    update.copy_on_select = Some(false);
                     push_unique(&mut report.applied_keys, &key);
+                    if flag {
+                        report.warnings.push(format!(
+                            "line {line_no}: `copy-on-select = true` copies to Ghostty's selection clipboard, which OwO Mux lacks; left off (use `clipboard` to copy to the system clipboard)"
+                        ));
+                    }
                 } else {
                     report.warnings.push(format!(
                         "line {line_no}: invalid `copy-on-select` `{value}` (expected true, false, or clipboard)"
+                    ));
+                }
+            }
+            "clipboard-paste-protection" => {
+                if value.is_empty() {
+                    update.clipboard_paste_protection = Some(true);
+                    push_unique(&mut report.applied_keys, &key);
+                } else if let Some(flag) = parse_ghostty_bool(&value) {
+                    update.clipboard_paste_protection = Some(flag);
+                    push_unique(&mut report.applied_keys, &key);
+                } else {
+                    report.warnings.push(format!(
+                        "line {line_no}: invalid `clipboard-paste-protection` `{value}` (expected true or false)"
                     ));
                 }
             }

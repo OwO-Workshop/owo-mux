@@ -55,7 +55,7 @@ pub const MAX_MOUSE_SCROLL_MULTIPLIER: u8 = 10;
 const MIN_TERMINAL_LINE_LEAD_PX: f32 = 2.0;
 
 /// Known JSON field keys accepted inside a `terminal` settings object.
-const KNOWN_TERMINAL_SETTINGS_KEYS: [&str; 26] = [
+const KNOWN_TERMINAL_SETTINGS_KEYS: [&str; 27] = [
     "font_family",
     "font_size_px",
     "line_height_percent",
@@ -82,6 +82,7 @@ const KNOWN_TERMINAL_SETTINGS_KEYS: [&str; 26] = [
     "macos_option_as_alt",
     "mouse_hide_while_typing",
     "clipboard_write_policy",
+    "clipboard_paste_protection",
 ];
 
 /// Top-level navigation tabs rendered in the OwO Mux Settings window.
@@ -713,6 +714,8 @@ pub struct TerminalSettings {
     pub mouse_hide_while_typing: bool,
     /// Policy controlling whether OSC 52 clipboard writes from terminal programs are allowed.
     pub clipboard_write_policy: TerminalClipboardWritePolicy,
+    /// When `true`, asks before pasting multi-line text the program has not opted into bracketed paste for (Ghostty `clipboard-paste-protection`).
+    pub clipboard_paste_protection: bool,
 }
 
 impl Default for TerminalSettings {
@@ -744,6 +747,7 @@ impl Default for TerminalSettings {
             macos_option_as_alt: true,
             mouse_hide_while_typing: false,
             clipboard_write_policy: TerminalClipboardWritePolicy::Allow,
+            clipboard_paste_protection: true,
         }
     }
 }
@@ -780,6 +784,7 @@ pub struct TerminalSettingsUpdate {
     pub macos_option_as_alt: Option<bool>,
     pub mouse_hide_while_typing: Option<bool>,
     pub clipboard_write_policy: Option<TerminalClipboardWritePolicy>,
+    pub clipboard_paste_protection: Option<bool>,
 }
 
 impl TerminalSettingsUpdate {
@@ -812,6 +817,7 @@ impl TerminalSettingsUpdate {
             && self.macos_option_as_alt.is_none()
             && self.mouse_hide_while_typing.is_none()
             && self.clipboard_write_policy.is_none()
+            && self.clipboard_paste_protection.is_none()
     }
 }
 
@@ -889,6 +895,7 @@ impl TerminalSettings {
             macos_option_as_alt: self.macos_option_as_alt,
             mouse_hide_while_typing: self.mouse_hide_while_typing,
             clipboard_write_policy: self.clipboard_write_policy,
+            clipboard_paste_protection: self.clipboard_paste_protection,
         }
     }
 
@@ -989,6 +996,9 @@ impl TerminalSettings {
         }
         if let Some(policy) = update.clipboard_write_policy {
             self.clipboard_write_policy = policy;
+        }
+        if let Some(protect) = update.clipboard_paste_protection {
+            self.clipboard_paste_protection = protect;
         }
     }
 
@@ -1182,6 +1192,10 @@ pub fn terminal_settings_to_json_map(settings: &TerminalSettings) -> BTreeMap<St
     obj.insert(
         "clipboard_write_policy".into(),
         JsonValue::String(clean.clipboard_write_policy.slug().to_string()),
+    );
+    obj.insert(
+        "clipboard_paste_protection".into(),
+        JsonValue::Bool(clean.clipboard_paste_protection),
     );
     obj
 }
@@ -1496,6 +1510,13 @@ pub fn parse_terminal_settings_update_json_map(
                 ));
             }
         }
+    }
+    if let Some(val) = obj.get("clipboard_paste_protection") {
+        update.clipboard_paste_protection = Some(parse_bool_or_default(
+            val,
+            "terminal.clipboard_paste_protection",
+            true,
+        )?);
     }
 
     Ok(update)
