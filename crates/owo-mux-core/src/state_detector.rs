@@ -60,8 +60,8 @@ const BASE64_PLUS_VALUE: u8 = 62;
 const BASE64_SLASH_VALUE: u8 = 63;
 /// Unicode braille spinner frames rendered by coding-agent TUIs while actively working.
 const BRAILLE_SPINNER_CHARS: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-/// Claude Code spinner frames leading its live `Verb… (Ns · …)` status row.
-const CLAUDE_SPINNER_GLYPHS: [char; 6] = ['·', '✢', '✳', '✶', '✻', '✽'];
+/// Claude Code spinner frames leading its live `Verb… (Ns · …)` status row; `*` replaces `✳`/`✽` on Linux and Ghostty.
+const CLAUDE_SPINNER_GLYPHS: [char; 7] = ['·', '✢', '✳', '✶', '✻', '✽', '*'];
 /// Delimiters separating TUI statusline segments inside bottom viewport rows (`PROG-051`).
 const STATUS_SEGMENT_DELIMITERS: [char; 3] = ['│', '·', '•'];
 /// Leading active-status symbols stripped before matching `thinking…` / `working…` prefixes (`PROG-051`).
@@ -1753,6 +1753,7 @@ fn is_bare_tui_prompt_line(trimmed: &str) -> bool {
 /// Returns `true` when `lines[index]` is a coding-agent input box: a bare prompt glyph, or one holding a
 /// placeholder or unsent draft (`❯ Try "…"`) between horizontal rules, as Claude Code draws it. A multi-line or
 /// wrapped draft's indented continuation rows sit between the prompt row and the closing rule.
+/// shortcut: a draft taller than the 14-row footer tail pushes its `❯` row out of view and reads Unknown; key on the closing rule and footer if that matters.
 fn is_tui_input_prompt_line(lines: &[String], index: usize) -> bool {
     let Some(trimmed) = lines.get(index).map(|line| line.trim()) else {
         return false;
@@ -1958,6 +1959,9 @@ fn line_is_claude_spinner_row(trimmed: &str) -> bool {
     !verb.is_empty()
         && verb.chars().all(char::is_alphabetic)
         && timer.starts_with(|ch: char| ch.is_ascii_digit())
+        && timer
+            .trim_start_matches(|ch: char| ch.is_ascii_digit())
+            .starts_with(['s', 'm', 'h'])
 }
 
 /// Returns `true` when `lower` contains an active coding-agent `thinking…` / `working…` / timed `working (` / active verb indicator.

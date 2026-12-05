@@ -1711,6 +1711,23 @@ fn detector_classifies_real_claude_code_screens_with_and_without_harness_statusl
         &["› Explain this codebase", "", "  ⏎ send   ⌃J newline"],
         &["────", "❯ quoted", "  indented", "prose"],
     ];
+    let spinner_cases: [(&[&str], ViewportActivity); 2] = [
+        (
+            &["* Generating… (1m 2s · ↓ 3)", "────", "❯ draft", "────"],
+            ViewportActivity::ActiveWork,
+        ),
+        (
+            &["· Loading… (3 files)", "────", "❯ draft", "────"],
+            ViewportActivity::IdlePrompt,
+        ),
+    ];
+    for (lines, expected) in spinner_cases {
+        assert_eq!(
+            SessionStateDetector::classify_viewport_activity(&to_lines(lines)),
+            expected,
+            "{lines:?}"
+        );
+    }
     for lines in not_input_box_cases {
         assert_eq!(
             SessionStateDetector::classify_viewport_activity(&to_lines(lines)),
