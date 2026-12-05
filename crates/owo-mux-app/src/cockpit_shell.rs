@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -15,7 +15,7 @@ use gpui::{
     DispatchPhase, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, PromptLevel, ScrollWheelEvent, Size, StyleRefinement, Subscription, Task, WeakEntity,
-    Window, WindowHandle, canvas, div, prelude::*, px, rgb, rgba,
+    Window, canvas, div, prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
     AMBIENT_TARGET_FPS, ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction,
@@ -24,15 +24,14 @@ use owo_mux_core::{
     ArtifactTarget, AssetRegistry, AttentionColorUpdate, BridgesConfig, BuddyIconId,
     BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
     CockpitStateSnapshot, ConfiguredMuxApp, ContextDrawerWasmPluginSummary, ContextPluginId,
-    ControlCommand, ControlError, CoreError, CustomAmbientSpec, CustomBuddyCharacter,
-    CycleDirection, DAILY_AUDIT_REFRESH_INTERVAL_MS, DEBUG_HUD_BAR_COUNT,
-    DEBUG_HUD_REFRESH_INTERVAL_MS, DEBUG_MODE_REQUIRED_ERROR, DEFAULT_AGENT_FALLBACK,
-    DEFAULT_SPEAK_LIST_LIMIT, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS,
-    DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode, DetectedAgentKind,
-    DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan,
-    DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, ExternalAppTarget, FocusTarget,
-    FrameTimingRingBuffer, GhosttyImportReport, Host, HostConnectionStatus, HostId, HostKind,
-    IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset, LocalBuddyPack,
+    ControlCommand, ControlError, CoreError, CustomBuddyCharacter, CycleDirection,
+    DAILY_AUDIT_REFRESH_INTERVAL_MS, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
+    DEBUG_MODE_REQUIRED_ERROR, DEFAULT_AGENT_FALLBACK, DEFAULT_SPEAK_LIST_LIMIT,
+    DEFAULT_TERMINAL_FONT_SIZE_PX, DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode,
+    DetectedAgentKind, DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot,
+    DispatchPlan, DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, ExternalAppTarget,
+    FocusTarget, FrameTimingRingBuffer, Host, HostConnectionStatus, HostId, HostKind, IconPackId,
+    JsonValue, KeepAliveController, KeyModifiers, LayoutPreset, LocalBuddyPack,
     MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION,
     MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig, McpPolicy, NotificationSettingsUpdate,
     OwOAddonId, OwOUiSurface, OwOUiWebViewTarget, OwoMuxConfig, PaletteActionKind,
@@ -63,16 +62,16 @@ use owo_mux_core::{
     center_view_for_session, clamp_mouse_scroll_multiplier, clamp_terminal_font_size_px,
     clamp_terminal_padding_px, clear_dismissed_remote_pane, current_epoch_ms,
     debug_hud_next_deadline_ms, decode_working_directory_path, default_ambient_state_path,
-    default_assets_dir, default_ghostty_config_paths, default_session_history_path,
-    default_sessions_state_path, default_settings_path, detect_owo_control_installed,
-    detect_owo_speak_installed, encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick,
-    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
-    expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
+    default_assets_dir, default_session_history_path, default_sessions_state_path,
+    default_settings_path, detect_owo_control_installed, detect_owo_speak_installed,
+    encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick, execute_get_session_status,
+    execute_list_sessions, execute_read_terminal, execute_send_keys, expand_tilde_path,
+    extract_logical_line_at, extract_word_at, file_url_to_html_path,
     find_matching_session_for_configured_app, format_dropped_paths, format_shell_path,
     group_tickets, handle_removed_keep_alive_popover, is_safe_openable_url, is_ticket_sync_stale,
     is_unsafe_paste, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
-    load_default_configured_mux_apps, load_ghostty_config_file, load_session_history,
-    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
+    load_default_configured_mux_apps, load_session_history, load_sessions_state,
+    match_configured_repo_for_dir, merge_repo_ticket_records,
     merge_session_telemetry_with_structured, normalize_html_artifact_path,
     open_artifact_in_browser_response, open_ui_surface_response, parse_local_pack_character_id,
     persisted_adoption_target_index, plan_worktree_dispatch_with_registry,
@@ -96,13 +95,16 @@ use owo_mux_core::{
     serialize_settings_state_payload, serialize_terminal_themes_payload, serialize_tickets_payload,
     serialize_tickets_state_payload, session_id_to_json, should_auto_adopt_discovered_remote_pane,
     should_auto_refresh_visible_tickets, should_probe_speak_bridge, speak_next_deadline_ms,
-    step_toast_auto_dismiss_secs, tickets_next_deadline_ms, validate_font_family,
+    tickets_next_deadline_ms, validate_font_family,
 };
+
+use owo_mux_core::{mux_settings_session_ids, mux_settings_ui_state, plan_mux_settings_open};
 
 use crate::agent_shim::{apply_harness_status_line, status_line_launcher};
 use crate::app_adapters::{
     AppBellPlayer, AppPowerAssertion, AppSessionBackend, AppTerminalBackend,
 };
+use crate::apply_startup_app_settings;
 use crate::artifact_snapshot::{
     ArtifactSnapshotCache, ArtifactSnapshotCacheKey, CapturedArtifactSnapshot,
     OffscreenArtifactSnapshotter,
@@ -160,10 +162,6 @@ use crate::remote_artifact::{
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
     RemoteTmuxSessionBackend, upsert_discovered_pane,
-};
-use crate::settings_window::{
-    self, SettingsAddonSnapshot, SettingsHostRow, SettingsSnapshot, SettingsWindow,
-    apply_startup_app_settings,
 };
 use crate::sidebar_rename::{InlineSidebarRename, InlineSidebarRenameOutcome, SidebarRenameTarget};
 #[cfg(any(test, feature = "sim-harness"))]
@@ -1042,12 +1040,6 @@ pub struct CockpitShell {
     window_handle: AnyWindowHandle,
     /// CoreGraphics `CGWindowID` (`NSWindow.windowNumber`) for this main cockpit window on macOS.
     main_window_id: Option<u32>,
-    /// Shared single-instance handle slot for the native macOS Settings window.
-    settings_slot: Rc<Cell<Option<WindowHandle<SettingsWindow>>>>,
-    /// Shared live CoreGraphics `CGWindowID` published by the open `SettingsWindow`.
-    settings_window_id: Rc<Cell<Option<u32>>>,
-    /// Pending Settings window tab requested via `navigate_ui` (`settings open --tab <tab>`) for `SettingsWindow` to apply.
-    requested_settings_tab: Option<SettingsTab>,
     /// Shared lock-free UI loop heartbeat updated on wakeups and deadline ticks so `control.sock` health probes never block on GPUI.
     ui_heartbeat: Arc<UiHeartbeat>,
     /// Receiving end of control commands forwarded from `UnixControlListener`.
@@ -1217,23 +1209,6 @@ impl CockpitShell {
     /// starts the `0o600` control Unix domain socket listener, and arms event-driven PTY/control wakeups and deadline timers.
     pub fn new_with_options(
         options: LaunchOptions,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::new_with_options_and_settings_slot(
-            options,
-            Rc::new(Cell::new(None)),
-            Rc::new(Cell::new(None)),
-            window,
-            cx,
-        )
-    }
-
-    /// Initializes the desktop shell with shared single-instance `SettingsWindow` handle and `CGWindowID` cells.
-    pub fn new_with_options_and_settings_slot(
-        options: LaunchOptions,
-        settings_slot: Rc<Cell<Option<WindowHandle<SettingsWindow>>>>,
-        settings_window_id: Rc<Cell<Option<u32>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1885,9 +1860,6 @@ impl CockpitShell {
             pending_terminal_focus: false,
             window_handle,
             main_window_id,
-            settings_slot,
-            settings_window_id,
-            requested_settings_tab: None,
             ui_heartbeat,
             control_rx,
             _control_listener: control_listener,
@@ -2352,9 +2324,6 @@ impl CockpitShell {
             pending_terminal_focus: false,
             window_handle,
             main_window_id,
-            settings_slot: Rc::new(Cell::new(None)),
-            settings_window_id: Rc::new(Cell::new(None)),
-            requested_settings_tab: None,
             ui_heartbeat,
             control_rx: None,
             _control_listener: None,
@@ -4059,59 +4028,6 @@ impl CockpitShell {
                 output,
             } => {
                 self.execute_control_capture_screenshot(window, open, output, reply, timed_out, cx);
-                false
-            }
-            ControlCommand::NavigateUi {
-                target: UiNavigationTarget::Settings { open, tab },
-            } => {
-                if open {
-                    if let Some(next_tab) = tab {
-                        self.requested_settings_tab = Some(next_tab);
-                    }
-                } else {
-                    self.requested_settings_tab = None;
-                }
-                let slot = Rc::clone(&self.settings_slot);
-                let settings_window_id = Rc::clone(&self.settings_window_id);
-                let action = if open { "open" } else { "close" };
-                cx.spawn(async move |this, cx| {
-                    if timed_out.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let _ = cx.update(|cx| {
-                        if let Some(cockpit) = this.upgrade() {
-                            if open {
-                                settings_window::SettingsWindow::open_for_tab(
-                                    &cockpit,
-                                    &slot,
-                                    &settings_window_id,
-                                    tab,
-                                    cx,
-                                );
-                            } else {
-                                settings_window::close_settings_window_if_open(
-                                    &slot,
-                                    &settings_window_id,
-                                    cx,
-                                );
-                            }
-                        }
-                    });
-                    let result = this
-                        .update(cx, |shell, cx| {
-                            cx.notify();
-                            let ui = shell.ui_state_snapshot(cx);
-                            let windows = shell.windows_state_snapshot(cx);
-                            serialize_navigate_ui_payload("settings", action, &ui, &windows)
-                        })
-                        .map_err(|err| {
-                            ControlError::ExecutionFailed(format!(
-                                "failed to inspect cockpit after settings navigation: {err}"
-                            ))
-                        });
-                    let _ = reply.send(result);
-                })
-                .detach();
                 false
             }
             ControlCommand::NavigateUi {
@@ -7574,50 +7490,40 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Returns `true` when the single-instance native macOS Settings window is currently alive in `cx`,
-    /// pruning stale handle and `CGWindowID` cells if it closed out-of-band.
-    fn is_settings_window_open(&self, cx: &App) -> bool {
-        let Some(handle) = self.settings_slot.get() else {
-            self.settings_window_id.set(None);
-            return false;
-        };
-        if cx.windows().contains(&handle.into()) {
-            true
-        } else {
-            self.settings_slot.set(None);
-            self.settings_window_id.set(None);
-            false
-        }
-    }
-
     /// Projects current live cockpit settings and ambient bar state into a `SettingsStateSnapshot` (`RULE-027`).
     fn settings_state_snapshot(&self) -> SettingsStateSnapshot {
-        let snapshot = self.settings_snapshot();
+        let controller = self.runtime.controller();
         SettingsStateSnapshot {
-            theme_preset: snapshot.theme_preset,
-            custom_palette_id: snapshot.custom_palette_id,
-            attention_color: snapshot.attention_color,
-            effective_attention_color: snapshot.theme_colors.status_attention,
-            icon_pack: snapshot.icon_pack,
+            theme_preset: self.theme_preset,
+            custom_palette_id: self.custom_palette_id.clone(),
+            attention_color: self.app_settings.attention_color,
+            effective_attention_color: self.theme_colors.status_attention,
+            icon_pack: self.buddies.controller.active_pack(),
             active_custom_buddy_id: self
                 .buddies
                 .controller
                 .active_custom_buddy_id()
                 .map(str::to_string),
-            show_inline_buddies: snapshot.show_inline_buddies,
-            default_sidebar_mode: snapshot.default_sidebar_mode,
-            terminal_font_size_px: snapshot.terminal_font_size_px,
-            terminal: snapshot.terminal,
-            ambient_visible: snapshot.ambient_visible,
-            ambient_preset: snapshot.ambient_preset,
-            custom_ambient_id: snapshot.custom_ambient_id,
-            dangerously_skip_permissions: snapshot.dangerously_skip_permissions,
-            confirm_close_session: snapshot.confirm_close_session,
-            keep_alive_enabled: snapshot.keep_alive_enabled,
-            debug_mode: snapshot.debug_mode,
-            notifications: snapshot.notifications,
-            status_bar: snapshot.status_bar,
-            session_override_count: snapshot.session_override_count,
+            show_inline_buddies: controller.is_panel_visible(PanelSlot::BuddiesSliver),
+            default_sidebar_mode: self.app_settings.default_sidebar_mode,
+            terminal_font_size_px: clamp_terminal_font_size_px(
+                self.app_settings.terminal.font_size_px,
+            ),
+            terminal: self.app_settings.terminal.sanitized(),
+            ambient_visible: self.ambient_sliver.is_visible(),
+            ambient_preset: self.ambient_sliver.preset(),
+            custom_ambient_id: self.ambient_sliver.custom_ambient_id().map(str::to_string),
+            dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
+            confirm_close_session: self.app_settings.confirm_close_session,
+            keep_alive_enabled: self.keep_alive.is_enabled(),
+            debug_mode: self.app_settings.debug_mode,
+            notifications: self.app_settings.notifications,
+            status_bar: self.app_settings.status_bar,
+            session_override_count: controller
+                .sessions()
+                .iter()
+                .filter(|session| self.buddies.controller.has_sprite_override(session.id))
+                .count(),
             speak_tab_mode: self.app_settings.speak_tab_mode,
             control_tile_hidden: self.app_settings.control_tile_hidden,
             active_local_pack_id: self
@@ -7632,30 +7538,9 @@ impl CockpitShell {
         }
     }
 
-    /// Returns the most recently requested Settings window tab, if any.
-    #[allow(dead_code)]
-    pub(crate) fn requested_settings_tab(&self) -> Option<SettingsTab> {
-        self.requested_settings_tab
-    }
-
-    /// Consumes and returns any pending Settings window tab requested via control navigation.
-    #[allow(dead_code)]
-    pub(crate) fn take_requested_settings_tab(&mut self) -> Option<SettingsTab> {
-        self.requested_settings_tab.take()
-    }
-
     /// Projects current open overlays, modals, Sidebar mode, and right-drawer tab into a `UiStateSnapshot` (`RULE-027`).
-    fn ui_state_snapshot(&self, cx: &App) -> UiStateSnapshot {
-        let settings_open = self.is_settings_window_open(cx);
-        let settings_tab = if settings_open {
-            self.settings_slot
-                .get()
-                .and_then(|handle| handle.read_with(cx, |view, _| view.active_tab()).ok())
-                .or(self.requested_settings_tab)
-                .or(Some(SettingsTab::Appearance))
-        } else {
-            None
-        };
+    fn ui_state_snapshot(&self, _cx: &App) -> UiStateSnapshot {
+        let (settings_open, settings_tab) = mux_settings_ui_state(self.runtime.controller());
         UiStateSnapshot {
             settings_open,
             settings_tab,
@@ -7689,55 +7574,33 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let main_window_handle = self.window_handle;
-        let settings_slot = Rc::clone(&self.settings_slot);
-        let settings_window_id = Rc::clone(&self.settings_window_id);
-        cx.spawn(async move |this, cx| {
+        let opened_settings_now = window_target == ScreenshotWindow::Settings
+            && !mux_settings_ui_state(self.runtime.controller()).0;
+        if opened_settings_now {
+            if !open {
+                let _ = reply.send(Err(ControlError::ExecutionFailed(
+                    "Settings is not open; pass `--open` (or `open: true`) or run `owo-mux ctl ui settings open` first".into(),
+                )));
+                return;
+            }
+            if let Err(err) = self.open_mux_settings_session(None, None, cx) {
+                let _ = reply.send(Err(ControlError::Core(err)));
+                return;
+            }
+        }
+        cx.spawn(async move |_this, cx| {
             if timed_out.load(Ordering::SeqCst) {
                 return;
             }
-            let resolved_path = match control_socket::plan_screenshot_output_path(
-                window_target,
-                output.as_deref(),
-            ) {
-                Ok(path) => path,
-                Err(err) => {
-                    let _ = reply.send(Err(err));
-                    return;
-                }
-            };
-
-            let mut opened_settings_now = false;
-            if window_target == ScreenshotWindow::Settings {
-                let needs_open =
-                    match this.update(cx, |shell, cx| !shell.is_settings_window_open(cx)) {
-                        Ok(needs) => needs,
-                        Err(err) => {
-                            let _ = reply.send(Err(ControlError::ExecutionFailed(format!(
-                                "cockpit shell unavailable during screenshot capture: {err}"
-                            ))));
-                            return;
-                        }
-                    };
-                if needs_open {
-                    if !open {
-                        let _ = reply.send(Err(ControlError::ExecutionFailed(
-                            "Settings window is not open; pass `--open` (or `open: true`) or run `owo-mux ctl ui settings open` first".into(),
-                        )));
+            let resolved_path =
+                match control_socket::plan_screenshot_output_path(window_target, output.as_deref())
+                {
+                    Ok(path) => path,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
                         return;
                     }
-                    let _ = cx.update(|cx| {
-                        if let Some(cockpit) = this.upgrade() {
-                            settings_window::open_or_focus_settings_window(
-                                &cockpit,
-                                &settings_slot,
-                                &settings_window_id,
-                                cx,
-                            );
-                        }
-                    });
-                    opened_settings_now = true;
-                }
-            }
+                };
 
             if opened_settings_now {
                 cx.background_executor()
@@ -7750,17 +7613,7 @@ impl CockpitShell {
 
             let target_info: Result<(*mut std::ffi::c_void, Option<u32>), ControlError> = cx
                 .update(|cx| {
-                    let target_handle: AnyWindowHandle = match window_target {
-                        ScreenshotWindow::Main => main_window_handle,
-                        ScreenshotWindow::Settings => {
-                            settings_slot.get().map(Into::into).ok_or_else(|| {
-                                ControlError::ExecutionFailed(
-                                    "Settings window is unavailable for capture".into(),
-                                )
-                            })?
-                        }
-                    };
-                    let inner = target_handle
+                    let inner = main_window_handle
                         .update(cx, |_, window, _| {
                             window.refresh();
                             let ns_view = macos_capture::extract_ns_view_ptr(window)?;
@@ -7827,20 +7680,17 @@ impl CockpitShell {
         .detach();
     }
 
-    /// Projects realized macOS `CGWindowID`s for the main cockpit and open Settings windows (`RULE-027`).
-    fn windows_state_snapshot(&self, cx: &App) -> WindowsStateSnapshot {
-        let settings_open = self.is_settings_window_open(cx);
+    /// Projects the main window's `CGWindowID`, repeated as `settings_window_id` while the `mux` Settings Session is open (`RULE-027`).
+    fn windows_state_snapshot(&self, _cx: &App) -> WindowsStateSnapshot {
         WindowsStateSnapshot {
             main_window_id: self.main_window_id,
-            settings_window_id: if settings_open {
-                self.settings_window_id.get()
-            } else {
-                None
-            },
+            settings_window_id: self
+                .main_window_id
+                .filter(|_| mux_settings_ui_state(self.runtime.controller()).0),
         }
     }
 
-    /// Executes synchronous `ControlCommand::NavigateUi` targets (all targets except async `Settings` window open/close).
+    /// Executes synchronous `ControlCommand::NavigateUi` targets.
     fn execute_sync_navigate_ui(
         &mut self,
         target: UiNavigationTarget,
@@ -7849,12 +7699,30 @@ impl CockpitShell {
         let target_name = target.target_wire_name();
         let action_name = target.action_wire_name();
         match target {
-            UiNavigationTarget::Settings { .. } => (
-                Err(ControlError::ExecutionFailed(
-                    "settings navigation must run on the async control dispatcher".into(),
-                )),
-                false,
-            ),
+            UiNavigationTarget::Settings { open, tab } => {
+                let outcome = if open {
+                    self.open_mux_settings_session(tab, None, cx).map(|_| ())
+                } else {
+                    mux_settings_session_ids(self.runtime.controller())
+                        .into_iter()
+                        .try_for_each(|id| self.close_session_inner(id, cx))
+                };
+                if let Err(err) = outcome {
+                    return (Err(ControlError::Core(err)), true);
+                }
+                cx.notify();
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
+                (
+                    Ok(serialize_navigate_ui_payload(
+                        target_name,
+                        action_name,
+                        &ui,
+                        &windows,
+                    )),
+                    true,
+                )
+            }
             UiNavigationTarget::Kanban { open } => {
                 if open {
                     self.open_tickets_kanban_inner(cx);
@@ -8237,112 +8105,6 @@ impl CockpitShell {
         }
     }
 
-    /// Returns the loaded declarative `CustomAmbientSpec` for `ambient_id`, if present.
-    pub(crate) fn custom_ambient_spec(&self, ambient_id: &str) -> Option<&CustomAmbientSpec> {
-        self.assets.ambient(ambient_id)
-    }
-
-    /// Returns a live snapshot of cockpit preferences, Hosts, and Session override counts for `SettingsWindow`.
-    pub(crate) fn settings_snapshot(&self) -> SettingsSnapshot {
-        let controller = self.runtime.controller();
-        let session_override_count = controller
-            .sessions()
-            .iter()
-            .filter(|session| self.buddies.controller.has_sprite_override(session.id))
-            .count();
-        let connection_statuses = self.build_host_connection_statuses();
-        let hosts = controller
-            .hosts()
-            .iter()
-            .map(|host| {
-                let remote_cfg = self.remote_host_configs.get(&host.id);
-                let ssh_alias = match &host.kind {
-                    HostKind::Local => None,
-                    HostKind::RemoteSsh { alias } => Some(alias.clone()),
-                };
-                let connection_status = connection_statuses.get(&host.id).cloned().unwrap_or(
-                    if matches!(host.kind, HostKind::Local) {
-                        HostConnectionStatus::Local
-                    } else {
-                        HostConnectionStatus::Disconnected
-                    },
-                );
-                SettingsHostRow {
-                    id: host.id.clone(),
-                    label: host.label.clone(),
-                    is_local: matches!(host.kind, HostKind::Local),
-                    ssh_alias,
-                    tmux_session: remote_cfg.map(|cfg| cfg.tmux_session.clone()),
-                    default_working_directory: remote_cfg
-                        .and_then(|cfg| cfg.default_working_directory.clone()),
-                    connection_status,
-                }
-            })
-            .collect();
-        let keep_alive_summary = self
-            .keep_alive
-            .summary(controller.hosts(), controller.sessions());
-        let custom_palettes = self
-            .assets
-            .palettes()
-            .values()
-            .map(|p| (p.id.clone(), p.label.clone(), p.colors))
-            .collect();
-        let custom_ambients = self
-            .assets
-            .ambients()
-            .values()
-            .map(|a| (a.id.clone(), a.label.clone()))
-            .collect();
-        SettingsSnapshot {
-            icon_pack: self.buddies.controller.active_pack(),
-            active_local_pack_id: self
-                .buddies
-                .controller
-                .active_local_pack_id()
-                .map(str::to_string),
-            visible_local_packs: self.local_buddy_packs.clone(),
-            theme_preset: self.theme_preset,
-            custom_palette_id: self.custom_palette_id.clone(),
-            custom_palettes,
-            attention_color: self.app_settings.attention_color,
-            theme_colors: self.theme_colors,
-            show_inline_buddies: controller.is_panel_visible(PanelSlot::BuddiesSliver),
-            default_sidebar_mode: self.app_settings.default_sidebar_mode,
-            terminal_font_size_px: clamp_terminal_font_size_px(
-                self.app_settings.terminal.font_size_px,
-            ),
-            terminal: self.app_settings.terminal.sanitized(),
-            ambient_visible: self.ambient_sliver.is_visible(),
-            ambient_preset: self.ambient_sliver.preset(),
-            custom_ambient_id: self.ambient_sliver.custom_ambient_id().map(str::to_string),
-            custom_ambients,
-            dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
-            confirm_close_session: self.app_settings.confirm_close_session,
-            keep_alive_enabled: self.keep_alive.is_enabled(),
-            debug_mode: self.app_settings.debug_mode,
-            keep_alive_headline: if self.lid_sleep.state.lid_sleep_disabled() {
-                "Active — lid sleep off (closed lid stays awake on battery)"
-            } else {
-                keep_alive_summary.headline
-            },
-            notifications: self.app_settings.notifications,
-            status_bar: self.app_settings.status_bar,
-            control_tile_hidden: self.app_settings.control_tile_hidden,
-            speak_tab_mode: self.app_settings.speak_tab_mode,
-            speak_installed: self.speak_installed,
-            speak_transcripts_tab: self.effective_speak_transcripts_enabled(),
-            addons: std::array::from_fn(|idx| SettingsAddonSnapshot {
-                installed: self.addons_state.installed_flags[idx],
-                busy: self.addons_state.busy[idx],
-                last_error: self.addons_state.last_error[idx].clone(),
-                learn_more_expanded: self.addons_state.learn_more_expanded[idx],
-            }),
-            session_override_count,
-            hosts,
-        }
-    }
-
     /// Returns the active terminal row line height in logical pixels derived from `font_size_px` and `line_height_percent`.
     fn active_terminal_line_height_px(&self) -> f32 {
         self.app_settings.terminal.effective_line_height_px()
@@ -8425,7 +8187,6 @@ impl CockpitShell {
     }
 
     /// Resets every terminal typography, color, cursor, padding, scrollback, and input preference back to defaults live.
-    #[allow(dead_code)]
     pub(crate) fn reset_terminal_settings(&mut self, cx: &mut Context<Self>) {
         let before = self.app_settings.terminal.clone();
         self.app_settings.terminal = TerminalSettings::default();
@@ -8433,46 +8194,9 @@ impl CockpitShell {
         self.finish_terminal_settings_change(&before, cx);
     }
 
-    /// Applies a pre-parsed Ghostty `TerminalSettingsUpdate` live across the cockpit.
-    #[allow(dead_code)]
-    pub(crate) fn import_ghostty_config_from_update(
-        &mut self,
-        update: TerminalSettingsUpdate,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        self.apply_terminal_settings_update(update, cx)
-    }
-
-    /// Loads a Ghostty configuration file from `path` (or the first existing standard macOS path) and applies it live.
-    #[allow(dead_code)]
-    pub(crate) fn import_ghostty_config(
-        &mut self,
-        path: Option<&Path>,
-        cx: &mut Context<Self>,
-    ) -> Result<GhosttyImportReport, String> {
-        let resolved_path = match path {
-            Some(explicit) => explicit.to_path_buf(),
-            None => {
-                let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
-                    "HOME is not set; pass an explicit Ghostty config path".to_string()
-                })?;
-                default_ghostty_config_paths(&home)
-                    .into_iter()
-                    .find(|candidate| candidate.exists())
-                    .ok_or_else(|| {
-                        "no Ghostty config found in ~/.config/ghostty/config or ~/Library/Application Support/com.mitchellh.ghostty/config".to_string()
-                    })?
-            }
-        };
-        let (update, report) =
-            load_ghostty_config_file(&resolved_path).map_err(|err| err.to_string())?;
-        self.apply_terminal_settings_update(update, cx)?;
-        Ok(report)
-    }
-
     /// Sets the terminal monospace font size (clamped `9..=28 px`), mirrors `app_settings.terminal.font_size_px`,
     /// clears shaped-row caches, immediately resizes PTY/tmux viewports when window geometry is available,
-    /// persists `settings.json`, and notifies observers including `SettingsWindow`.
+    /// persists `settings.json`, and notifies observers.
     pub(crate) fn set_terminal_font_size_px(
         &mut self,
         next_px: u8,
@@ -8596,19 +8320,6 @@ impl CockpitShell {
             );
         }
         self.reschedule_deadline_timer_if_sooner(cx);
-        cx.notify();
-    }
-
-    /// Triggers a full `Cmd+R` mass refresh from Settings and emits a confirmation toast.
-    pub(crate) fn refresh_all_with_toast(&mut self, cx: &mut Context<Self>) {
-        self.refresh_all_and_redraw_terminal(cx);
-        self.push_toast(
-            ToastRequest::new(
-                ToastKind::Success,
-                "Refreshed all sessions, stats, tickets, and context",
-            ),
-            cx,
-        );
         cx.notify();
     }
 
@@ -8960,19 +8671,11 @@ impl CockpitShell {
         }));
     }
 
-    /// Clears every per-Session Buddy sprite override across all live Sessions while preserving custom notes.
-    pub(crate) fn reset_all_buddy_overrides(&mut self, cx: &mut Context<Self>) {
-        self.buddies.controller.clear_all_sprite_overrides();
-        self.persist_sessions_now();
-        self.reschedule_deadline_timer_if_sooner(cx);
-        cx.notify();
-    }
-
     /// Unified live theme mutation shared by Settings, Command Palette, and `ControlCommand::SetTheme` (`RULE-027`).
     ///
     /// Updates `theme_preset`, `theme_colors` (applying `attention_color` and optional MCP token `overrides`),
-    /// and `app_settings`, resets `shaped_row_cache`, persists `settings.json`, and notifies observers
-    /// (including any open `SettingsWindow`). Returns `true` when any theme state changed.
+    /// and `app_settings`, resets `shaped_row_cache`, persists `settings.json`, and notifies observers.
+    /// Returns `true` when any theme state changed.
     fn apply_theme_update(
         &mut self,
         next_preset: Option<ThemePreset>,
@@ -9103,24 +8806,6 @@ impl CockpitShell {
         self.apply_theme_update(Some(preset), None, None, cx);
     }
 
-    /// Sets or clears the custom Needs-Attention highlight color live across both windows and persists `settings.json`.
-    pub(crate) fn set_attention_color(
-        &mut self,
-        attention_color: Option<u32>,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_theme_update(None, Some(attention_color), None, cx);
-    }
-
-    /// Toggles inline Sidebar Buddy sprites live from current cockpit visibility and persists `settings.json`.
-    pub(crate) fn toggle_show_inline_buddies(&mut self, cx: &mut Context<Self>) {
-        let next_visible = !self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::BuddiesSliver);
-        self.set_show_inline_buddies(next_visible, cx);
-    }
-
     /// Sets inline Sidebar Buddy sprite visibility live and persists the preference to `settings.json`.
     pub(crate) fn set_show_inline_buddies(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self
@@ -9172,12 +8857,6 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Toggles the global `dangerously_skip_permissions` setting and persists `settings.json` atomically.
-    pub(crate) fn toggle_dangerously_skip_permissions(&mut self, cx: &mut Context<Self>) {
-        let next = !self.app_settings.dangerously_skip_permissions;
-        self.set_dangerously_skip_permissions(next, cx);
-    }
-
     /// Sets the global `dangerously_skip_permissions` preference and persists `settings.json` atomically.
     pub(crate) fn set_dangerously_skip_permissions(
         &mut self,
@@ -9190,12 +8869,6 @@ impl CockpitShell {
         self.app_settings.dangerously_skip_permissions = enabled;
         self.persist_settings_now();
         cx.notify();
-    }
-
-    /// Toggles the `confirm_close_session` setting and persists `settings.json` atomically.
-    pub(crate) fn toggle_confirm_close_session(&mut self, cx: &mut Context<Self>) {
-        let next = !self.app_settings.confirm_close_session;
-        self.set_confirm_close_session(next, cx);
     }
 
     /// Sets the `confirm_close_session` preference and persists `settings.json` atomically.
@@ -9468,7 +9141,7 @@ impl CockpitShell {
         }
     }
 
-    /// Applies a partial `StatusBarSettingsUpdate` (shared by `SettingsWindow` toggles and MCP/CLI `update_settings`), persists `settings.json`, and syncs the 0 Hz / 10 s background usage poller (`RULE-027`).
+    /// Applies a partial `StatusBarSettingsUpdate` (shared by MCP/CLI `update_settings`), persists `settings.json`, and syncs the 0 Hz / 10 s background usage poller (`RULE-027`).
     pub(crate) fn apply_status_bar_settings_update(
         &mut self,
         update: StatusBarSettingsUpdate,
@@ -9918,131 +9591,6 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Toggles `notifications.toast_enabled` and persists `settings.json`.
-    pub(crate) fn toggle_toast_enabled(&mut self, cx: &mut Context<Self>) {
-        let next = !self.app_settings.notifications.toast_enabled;
-        self.apply_notification_settings_update(
-            NotificationSettingsUpdate {
-                toast_enabled: Some(next),
-                ..Default::default()
-            },
-            cx,
-        );
-    }
-
-    /// Toggles `notifications.bell_enabled` and persists `settings.json`.
-    pub(crate) fn toggle_bell_enabled(&mut self, cx: &mut Context<Self>) {
-        let next = !self.app_settings.notifications.bell_enabled;
-        self.apply_notification_settings_update(
-            NotificationSettingsUpdate {
-                bell_enabled: Some(next),
-                ..Default::default()
-            },
-            cx,
-        );
-    }
-
-    /// Switches between auto-dismiss (`true`) and click-to-dismiss (`false`) modes and persists `settings.json`.
-    pub(crate) fn set_toast_auto_dismiss(&mut self, auto_dismiss: bool, cx: &mut Context<Self>) {
-        self.apply_notification_settings_update(
-            NotificationSettingsUpdate {
-                auto_dismiss: Some(auto_dismiss),
-                ..Default::default()
-            },
-            cx,
-        );
-    }
-
-    /// Steps `notifications.auto_dismiss_secs` by signed `delta` (clamped `2..=60`) and persists `settings.json`.
-    pub(crate) fn step_toast_auto_dismiss_secs(&mut self, delta: i64, cx: &mut Context<Self>) {
-        let next =
-            step_toast_auto_dismiss_secs(self.app_settings.notifications.auto_dismiss_secs, delta);
-        self.apply_notification_settings_update(
-            NotificationSettingsUpdate {
-                auto_dismiss_secs: Some(next),
-                ..Default::default()
-            },
-            cx,
-        );
-    }
-
-    /// Resets `notifications.auto_dismiss_secs` to `DEFAULT_TOAST_AUTO_DISMISS_SECS` (`6 s`) and persists `settings.json`.
-    pub(crate) fn reset_toast_auto_dismiss_secs(&mut self, cx: &mut Context<Self>) {
-        self.apply_notification_settings_update(
-            NotificationSettingsUpdate {
-                auto_dismiss_secs: Some(DEFAULT_TOAST_AUTO_DISMISS_SECS),
-                ..Default::default()
-            },
-            cx,
-        );
-    }
-
-    /// Toggles `notifications.notify_on_attention` and persists `settings.json`.
-    pub(crate) fn toggle_notify_on_attention(&mut self, cx: &mut Context<Self>) {
-        let next = !self.app_settings.notifications.notify_on_attention;
-        self.apply_notification_settings_update(
-            NotificationSettingsUpdate {
-                notify_on_attention: Some(next),
-                ..Default::default()
-            },
-            cx,
-        );
-    }
-
-    /// Toggles `notifications.notify_on_error` and persists `settings.json`.
-    pub(crate) fn toggle_notify_on_error(&mut self, cx: &mut Context<Self>) {
-        let next = !self.app_settings.notifications.notify_on_error;
-        self.apply_notification_settings_update(
-            NotificationSettingsUpdate {
-                notify_on_error: Some(next),
-                ..Default::default()
-            },
-            cx,
-        );
-    }
-
-    /// Toggles `notifications.notify_on_info` and persists `settings.json`.
-    pub(crate) fn toggle_notify_on_info(&mut self, cx: &mut Context<Self>) {
-        let next = !self.app_settings.notifications.notify_on_info;
-        self.apply_notification_settings_update(
-            NotificationSettingsUpdate {
-                notify_on_info: Some(next),
-                ..Default::default()
-            },
-            cx,
-        );
-    }
-
-    /// Sets or clears (`None`) a custom `#RRGGBB` accent override for `kind` and persists `settings.json`.
-    pub(crate) fn set_toast_kind_color(
-        &mut self,
-        kind: ToastKind,
-        color: Option<u32>,
-        cx: &mut Context<Self>,
-    ) {
-        let spec = match color {
-            Some(rgb) => AttentionColorUpdate::Color(rgb & 0x00FF_FFFF),
-            None => AttentionColorUpdate::Default,
-        };
-        let mut patch = NotificationSettingsUpdate::default();
-        match kind {
-            ToastKind::Info => patch.toast_info_color = Some(spec),
-            ToastKind::NeedsAttention => patch.toast_attention_color = Some(spec),
-            ToastKind::Error => patch.toast_error_color = Some(spec),
-            ToastKind::Success => patch.toast_success_color = Some(spec),
-        }
-        self.apply_notification_settings_update(patch, cx);
-    }
-
-    /// Enqueues a preview toast and optional Bell chime from the Settings window's `Test Toast` button.
-    pub(crate) fn send_test_notification_toast(&mut self, cx: &mut Context<Self>) {
-        let _ = self.push_toast(
-            ToastRequest::new(ToastKind::Success, "Test notification")
-                .with_body("Bottom-right toasts and Bell chime are active."),
-            cx,
-        );
-    }
-
     /// Pushes a toast request through `ToastCenter`, rescheduling the 0 Hz deadline timer when an auto-dismiss deadline becomes active.
     fn push_toast(&mut self, request: ToastRequest, cx: &mut Context<Self>) -> ToastPushOutcome {
         let now_ms = self.elapsed_ms();
@@ -10161,7 +9709,7 @@ impl CockpitShell {
         }
     }
 
-    /// Routes a `ToastClickOutcome` to Session focus, Settings window, or Ticket focus (`RULE-027`).
+    /// Routes a `ToastClickOutcome` to Session focus, Settings, or Ticket focus (`RULE-027`).
     fn apply_toast_click_outcome(
         &mut self,
         outcome: ToastClickOutcome,
@@ -13376,51 +12924,35 @@ impl CockpitShell {
         .detach();
     }
 
-    /// Opens OwO Mux Settings for every settings entry point (menu, Cmd+,, toasts, palette), routed by `ui_surface_route`.
-    /// The GPUI settings window opens from a spawned task, so it never opens while this shell is mutably borrowed.
+    /// Opens OwO Mux Settings in the `mux` webview Session for every settings entry point (menu, Cmd+,, toasts, palette).
     pub(crate) fn open_mux_settings(
         &mut self,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.refresh_local_addon_statuses(cx);
-        match ui_surface_route(OwOUiSurface::Mux) {
-            UiSurfaceRoute::GpuiSettingsWindow => {
-                let slot = Rc::clone(&self.settings_slot);
-                let settings_window_id = Rc::clone(&self.settings_window_id);
-                cx.spawn(async move |this, cx| {
-                    if let Err(err) = cx.update(|cx| {
-                        if let Some(cockpit) = this.upgrade() {
-                            settings_window::open_or_focus_settings_window(
-                                &cockpit,
-                                &slot,
-                                &settings_window_id,
-                                cx,
-                            );
-                        }
-                    }) {
-                        eprintln!("owo-mux failed to open the Settings window: {err}");
-                    }
-                })
-                .detach();
-            }
-            UiSurfaceRoute::WebviewSession(surface) => {
-                if let Err(err) = self.open_ui_webview_session(
-                    OwOUiWebViewTarget {
-                        surface,
-                        path: None,
-                    },
-                    window.as_deref_mut(),
-                    cx,
-                ) {
-                    self.last_error = Some(err.to_string());
-                }
-            }
+        if let Err(err) = self.open_mux_settings_session(None, window.as_deref_mut(), cx) {
+            self.last_error = Some(err.to_string());
         }
         if let Some(window) = window {
             self.focus_handle.focus(window);
         }
         cx.notify();
+    }
+
+    /// Focuses or opens the `mux` Settings webview Session on route `#/<tab>`, closing `mux` Sessions on other routes.
+    fn open_mux_settings_session(
+        &mut self,
+        tab: Option<SettingsTab>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<SessionId, CoreError> {
+        self.refresh_local_addon_statuses(cx);
+        let (target, stale) = plan_mux_settings_open(self.runtime.controller(), tab);
+        for id in stale {
+            self.close_session_inner(id, cx)?;
+        }
+        self.open_ui_webview_session(target, window, cx)
+            .map(|(session_id, _)| session_id)
     }
 
     /// Focuses the `owo ui` webview Session for `target`, creating it when none is open; returns the
@@ -14155,15 +13687,6 @@ impl CockpitShell {
         Ok(())
     }
 
-    /// Toggles ambient bar visibility from `SettingsWindow` without shifting focus away from Settings (`RULE-027`).
-    pub(crate) fn toggle_ambient_visible(&mut self, cx: &mut Context<Self>) {
-        let next_visible = !self.ambient_sliver.is_visible();
-        if let Err(err) = self.set_ambient_visible(next_visible, cx) {
-            self.last_error = Some(err.to_string());
-            cx.notify();
-        }
-    }
-
     /// Applies a non-persisted hover preview of built-in `preset` to the top Ambient bar without writing `ambient.json`.
     pub(crate) fn preview_ambient_preset(&mut self, preset: AmbientPreset, cx: &mut Context<Self>) {
         if self.ambient_sliver.set_preview_preset(preset) {
@@ -14202,13 +13725,6 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         if self.ambient_sliver.clear_preview_if_custom(ambient_id) {
-            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
-        }
-    }
-
-    /// Clears any active hover preview on the top Ambient bar and repaints it if the rendered style changed.
-    pub(crate) fn clear_ambient_preview(&mut self, cx: &mut Context<Self>) {
-        if self.ambient_sliver.clear_preview() {
             self.notify_panels(PanelDirtyMask::AMBIENT, cx);
         }
     }
@@ -18011,7 +17527,7 @@ impl CockpitShell {
             QuickActionSpec {
                 id: "action:open-settings",
                 title: "Open Settings",
-                subtitle: "Open the OwO Mux Settings window".into(),
+                subtitle: "Open OwO Mux Settings".into(),
                 keywords: "settings preferences config mux options owo ui",
                 shortcut: Some("⌘,"),
                 kind: PaletteActionKind::OpenSettings,
@@ -23151,23 +22667,6 @@ fn build_addon_lifecycle_process(
     command
 }
 
-/// Where an `owo ui` surface opens: the native GPUI Settings window or a webview Session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UiSurfaceRoute {
-    GpuiSettingsWindow,
-    WebviewSession(OwOUiSurface),
-}
-
-/// Picks the UI that opens `surface` from a settings entry point.
-///
-/// shortcut: `owo ui mux` only shows socket status, so Mux settings stay in the GPUI window; route `Mux` to `WebviewSession` once owo-control#18 lands (#365).
-pub(crate) fn ui_surface_route(surface: OwOUiSurface) -> UiSurfaceRoute {
-    match surface {
-        OwOUiSurface::Mux => UiSurfaceRoute::GpuiSettingsWindow,
-        other => UiSurfaceRoute::WebviewSession(other),
-    }
-}
-
 /// Searches `PATH` and standard macOS Homebrew binary prefixes for an executable named `program` (zero shell interpolation).
 fn resolve_executable_path(program: &str, fallback_dirs: &[&str]) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -23293,23 +22792,6 @@ mod tests {
     use super::*;
 
     type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
-
-    #[test]
-    fn mux_settings_route_opens_gpui_window_for_mux_and_webview_for_other_surfaces() {
-        assert_eq!(
-            ui_surface_route(OwOUiSurface::Mux),
-            UiSurfaceRoute::GpuiSettingsWindow
-        );
-        for surface in OwOUiSurface::ALL
-            .into_iter()
-            .filter(|surface| *surface != OwOUiSurface::Mux)
-        {
-            assert_eq!(
-                ui_surface_route(surface),
-                UiSurfaceRoute::WebviewSession(surface)
-            );
-        }
-    }
 
     /// Builds an in-memory `CockpitRuntime` backed by simulated Session and Terminal ports.
     fn build_sim_runtime() -> Result<SimRuntime, CoreError> {

@@ -23,8 +23,6 @@ mod panels;
 mod persistence_worker;
 pub mod remote_artifact;
 mod remote_tmux;
-pub mod settings_terminal_tab;
-pub mod settings_window;
 mod sidebar_rename;
 #[cfg(any(test, feature = "sim-harness"))]
 pub mod sim_fixture;
@@ -44,8 +42,11 @@ use std::rc::Rc;
 
 use gpui::{
     AnyWindowHandle, App, Application, Bounds, Entity, KeyBinding, Menu, MenuItem, SystemMenuType,
-    TitlebarOptions, WeakEntity, WindowBounds, WindowHandle, WindowOptions, actions, prelude::*,
-    px, size,
+    TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, actions, prelude::*, px, size,
+};
+use owo_mux_core::{
+    AppSettings, BuddyStateController, CockpitRuntime, CoreError, PanelSlot, SessionBackend,
+    TerminalBackend, ThemeColors, ThemePreset,
 };
 
 pub use cockpit_shell::CockpitShell;
@@ -70,7 +71,6 @@ pub use remote_tmux::{
     MultiHostSessionBackend, RemoteConnectionStatus, RemoteTmuxOptions, RemoteTmuxSessionBackend,
     TmuxTransport, TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
 };
-pub use settings_window::SettingsWindow;
 pub use sidebar_rename::{
     InlineRenameOutcome, InlineSessionRename, InlineSidebarRename, InlineSidebarRenameOutcome,
     MAX_FOLDER_NAME_CHARS, MAX_SESSION_TITLE_CHARS, SidebarRenameTarget,
@@ -104,8 +104,26 @@ actions!(
 
 /// UI-visible display name shown in window titles, macOS app menus, and the Left Sidebar header (`PROG-051`).
 pub const APP_DISPLAY_NAME: &str = "OwO Mux";
-/// UI-visible window title shown in the native macOS Settings titlebar (`PROG-051`).
-pub const SETTINGS_WINDOW_TITLE: &str = "OwO Mux Settings";
+
+/// Applies loaded `AppSettings` to `runtime` and `buddies` on startup, returning the resolved `(ThemePreset, ThemeColors)`.
+pub fn apply_startup_app_settings<S, T>(
+    runtime: &mut CockpitRuntime<S, T>,
+    buddies: &mut BuddyStateController,
+    settings: &AppSettings,
+) -> Result<(ThemePreset, ThemeColors), CoreError>
+where
+    S: SessionBackend,
+    T: TerminalBackend,
+{
+    buddies.set_active_pack(settings.icon_pack);
+    runtime.set_panel_visible(PanelSlot::BuddiesSliver, settings.show_inline_buddies)?;
+    runtime.set_panel_visible(PanelSlot::Sidebar, true)?;
+    let theme_colors = ThemeColors::resolve(settings.theme_preset, settings.attention_color);
+    runtime.apply_terminal_config(settings.terminal.to_vt_config(&theme_colors));
+    runtime.set_option_as_alt(settings.terminal.macos_option_as_alt);
+    runtime.set_debug_mode(settings.debug_mode);
+    Ok((settings.theme_preset, theme_colors))
+}
 
 /// Builds the canonical macOS application menu bar for OwO Mux.
 pub fn build_app_menus() -> Vec<Menu> {
@@ -143,7 +161,7 @@ pub fn launch_app() {
 /// Launches the native macOS GPUI OwO Mux desktop window with explicit `LaunchOptions`.
 ///
 /// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+K`, `Cmd+M` / `Cmd+Shift+K`, `Cmd+S`, `Cmd+Shift+0`), opens a centered
-/// `CockpitShell` window, wires the single-instance native Settings window lifecycle, hooks
+/// `CockpitShell` window, hooks
 /// `sessions.json` persistence, `tmux -C` client detach, remote artifact cache cleanup, and
 /// `control.sock` cleanup on app quit, and exits if window creation fails.
 pub fn launch_app_with_options(options: LaunchOptions) {
@@ -170,9 +188,6 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             cx,
         );
 
-        let settings_slot: Rc<Cell<Option<WindowHandle<SettingsWindow>>>> =
-            Rc::new(Cell::new(None));
-        let settings_window_id: Rc<Cell<Option<u32>>> = Rc::new(Cell::new(None));
         let mut cockpit_entity: Option<Entity<CockpitShell>> = None;
         let open_result = cx.open_window(
             WindowOptions {
@@ -185,15 +200,8 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             },
             |window, cx| {
                 cx.activate(true);
-                let entity = cx.new(|cx| {
-                    CockpitShell::new_with_options_and_settings_slot(
-                        options.clone(),
-                        Rc::clone(&settings_slot),
-                        Rc::clone(&settings_window_id),
-                        window,
-                        cx,
-                    )
-                });
+                let entity =
+                    cx.new(|cx| CockpitShell::new_with_options(options.clone(), window, cx));
                 cockpit_entity = Some(entity.clone());
                 entity
             },
@@ -208,24 +216,10 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                         shell.open_mux_settings(Some(window), cx);
                     });
                 });
-                let slot_for_close = Rc::clone(&settings_slot);
-                let win_id_for_close = Rc::clone(&settings_window_id);
                 let quitting = Rc::new(Cell::new(false));
                 cx.on_window_closed(move |cx| {
-                    let windows = cx.windows();
-                    if let Some(settings_handle) = slot_for_close.get()
-                        && !windows.contains(&settings_handle.into())
-                    {
-                        slot_for_close.set(None);
-                        win_id_for_close.set(None);
-                    }
                     let main_handle: AnyWindowHandle = window_handle.into();
-                    if !windows.contains(&main_handle) && !quitting.replace(true) {
-                        settings_window::close_settings_window_if_open(
-                            &slot_for_close,
-                            &win_id_for_close,
-                            cx,
-                        );
+                    if !cx.windows().contains(&main_handle) && !quitting.replace(true) {
                         cx.quit();
                     }
                 })

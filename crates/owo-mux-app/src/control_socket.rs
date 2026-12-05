@@ -88,7 +88,7 @@ const SCREENSHOT_FILE_MODE: u32 = 0o600;
 static SCREENSHOT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Standard 8-byte PNG file signature validated on every captured screenshot.
 const PNG_MAGIC_HEADER: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-/// Maximum number of `get_state` polls waiting for a newly opened Settings window's macOS `CGWindowID`.
+/// Maximum number of `get_state` polls waiting for `windows.settings_window_id` after `--open` opens Settings.
 const SETTINGS_WINDOW_ID_POLL_ATTEMPTS: usize = 10;
 /// Delay between `get_state` polls when `--open` opens Settings before capturing a screenshot.
 const SETTINGS_WINDOW_ID_POLL_DELAY: Duration = Duration::from_millis(50);
@@ -5744,7 +5744,7 @@ impl UnixControlClient {
         if window_id.is_none() && window == ScreenshotWindow::Settings {
             if !open {
                 return Err(ControlError::ExecutionFailed(
-                    "Settings window is not open; pass `--open` (or `open: true`) or run `owo-mux ctl ui settings open` first".into(),
+                    "Settings is not open; pass `--open` (or `open: true`) or run `owo-mux ctl ui settings open` first".into(),
                 ));
             }
             let nav_payload = self.send_command_with(
@@ -6741,9 +6741,7 @@ mod screenshot_tests {
             }
         ));
         assert!(!should_fallback_to_screencapture(
-            &ControlError::ExecutionFailed(
-                "Settings window is not open; pass `--open` first".into()
-            )
+            &ControlError::ExecutionFailed("Settings is not open; pass `--open` first".into())
         ));
     }
 

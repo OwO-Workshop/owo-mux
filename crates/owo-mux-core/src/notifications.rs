@@ -141,7 +141,7 @@ pub const fn resolve_toast_accent_color(
 pub enum ToastAction {
     /// Focus the referenced Session immediately.
     FocusSession(SessionId),
-    /// Open the native Settings window (for example `"Configure"` on Host errors).
+    /// Open Settings in the `mux` webview Session (for example `"Configure"` on Host errors).
     OpenSettings,
     /// Micro-Approval to disable lid-close sleep on battery via the macOS admin prompt (`#351`).
     ApproveLidSleepOverride,
@@ -179,7 +179,7 @@ impl ToastActionButton {
         }
     }
 
-    /// Standard `"Configure"` button for Host errors that opens the Settings window (`RULE-027`).
+    /// Standard `"Configure"` button for Host errors that opens Settings (`RULE-027`).
     pub fn configure_settings() -> Self {
         Self::new("Configure", ToastAction::OpenSettings)
     }
@@ -314,7 +314,7 @@ pub enum ToastClickOutcome {
     DismissedOnly,
     /// Focus the referenced Session immediately.
     FocusSession(SessionId),
-    /// Open the native Settings window.
+    /// Open Settings in the `mux` webview Session.
     OpenSettings,
     /// Run the admin-authorized lid-close sleep override the user just approved.
     ApproveLidSleepOverride,

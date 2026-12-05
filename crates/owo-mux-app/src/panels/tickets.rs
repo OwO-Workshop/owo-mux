@@ -5798,7 +5798,7 @@ prompt_args = ["--work", "{prompt}"]
             "SETTINGS_THEME_SWATCH_DOT_PX",
             "SETTINGS_TOGGLE_KNOB_PX",
         ];
-        let sources: [(&str, &str); 13] = [
+        let sources: [(&str, &str); 12] = [
             (
                 "panels/ambient_sliver.rs",
                 include_str!("ambient_sliver.rs"),
@@ -5828,7 +5828,6 @@ prompt_args = ["--work", "{prompt}"]
             ),
             ("panels/tickets.rs", include_str!("tickets.rs")),
             ("panels/toast_overlay.rs", include_str!("toast_overlay.rs")),
-            ("settings_window.rs", include_str!("../settings_window.rs")),
             ("cockpit_shell.rs", include_str!("../cockpit_shell.rs")),
         ];
 

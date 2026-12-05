@@ -41,7 +41,6 @@ enum SmokeShotId {
     AmbientPopover,
     ArtifactHoverPreview,
     TerminalStyled,
-    SettingsTerminalTab,
     SpeakDictationTab,
     CenterStageOwOUi,
     DebugF3Hud,
@@ -52,10 +51,8 @@ enum SmokeShotId {
 enum SmokeShotVerification {
     /// Baseline full-window capture (`01-default-expanded.png`).
     Baseline,
-    /// Delta invariant compared against `01-default-expanded` or `04-artifacts-tab` (`02`–`13`).
+    /// Delta invariant compared against `01-default-expanded` or `04-artifacts-tab` (`02`–`16`).
     Delta(ShotDeltaKind),
-    /// Offscreen `SettingsWindow` capture on `SettingsTab::Terminal` (`14`).
-    SettingsWindow,
 }
 
 /// Static metadata defining one screenshot in the deterministic smoke verification sequence.
@@ -71,7 +68,7 @@ struct SmokeShotSpec {
     verification: SmokeShotVerification,
 }
 
-/// Canonical 15-shot visual coverage plan spanning layout modes, drawers, modals, popovers, desktop Artifact hover preview, live terminal styling + Assembly Line ambient bar, offscreen Settings Terminal tab, and auto-detected OwO Speak Dictation tab.
+/// Canonical visual coverage plan spanning layout modes, drawers, modals, popovers, desktop Artifact hover preview, live terminal styling + Assembly Line ambient bar, and auto-detected OwO Speak Dictation tab.
 const SMOKE_SHOT_PLAN: &[SmokeShotSpec] = &[
     SmokeShotSpec {
         id: SmokeShotId::DefaultExpanded,
@@ -152,27 +149,21 @@ const SMOKE_SHOT_PLAN: &[SmokeShotSpec] = &[
         verification: SmokeShotVerification::Delta(ShotDeltaKind::TerminalStyling),
     },
     SmokeShotSpec {
-        id: SmokeShotId::SettingsTerminalTab,
-        name: "14-settings-terminal-tab",
-        file: "14-settings-terminal-tab.png",
-        verification: SmokeShotVerification::SettingsWindow,
-    },
-    SmokeShotSpec {
         id: SmokeShotId::SpeakDictationTab,
-        name: "15-speak-dictation-tab",
-        file: "15-speak-dictation-tab.png",
+        name: "14-speak-dictation-tab",
+        file: "14-speak-dictation-tab.png",
         verification: SmokeShotVerification::Delta(ShotDeltaKind::SpeakDictationTab),
     },
     SmokeShotSpec {
         id: SmokeShotId::CenterStageOwOUi,
-        name: "16-center-stage-owo-ui",
-        file: "16-center-stage-owo-ui.png",
+        name: "15-center-stage-owo-ui",
+        file: "15-center-stage-owo-ui.png",
         verification: SmokeShotVerification::Delta(ShotDeltaKind::CenterStageOwOUi),
     },
     SmokeShotSpec {
         id: SmokeShotId::DebugF3Hud,
-        name: "17-debug-f3-hud",
-        file: "17-debug-f3-hud.png",
+        name: "16-debug-f3-hud",
+        file: "16-debug-f3-hud.png",
         verification: SmokeShotVerification::Delta(ShotDeltaKind::DebugF3Hud),
     },
 ];
@@ -213,20 +204,19 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
     use owo_mux_app::macos_capture::{
         capture_ns_view_png, extract_ns_view_ptr, set_headless_activation_policy,
     };
-    use owo_mux_app::settings_window::{SETTINGS_WINDOW_HEIGHT_PX, SETTINGS_WINDOW_WIDTH_PX};
     use owo_mux_app::smoke_checks::{
         DecodedRgbaImage, SmokeLayoutRegions, SmokeManifest, SmokeShotReport, decode_rgba_png,
-        evaluate_baseline_shot_checks, evaluate_delta_shot_checks, evaluate_settings_window_checks,
-        infer_backing_scale, write_file_atomically,
+        evaluate_baseline_shot_checks, evaluate_delta_shot_checks, infer_backing_scale,
+        write_file_atomically,
     };
     use owo_mux_app::{
-        CockpitShell, OpenSettings, QuitApp, ResetLayout, SettingsWindow, SimArtifactPreviewState,
-        SimFixture, ToggleCommandPalette, ToggleSystemMonitor, ToggleTicketsKanban,
+        CockpitShell, OpenSettings, QuitApp, ResetLayout, SimArtifactPreviewState, SimFixture,
+        ToggleCommandPalette, ToggleSystemMonitor, ToggleTicketsKanban,
     };
     use owo_mux_core::{
-        AmbientPreset, OwOUiSurface, PanelSlot, RightDrawerTab, SettingsTab, SidebarMode,
-        SpeakSnippet, SpeakStatus, SpeakTranscriptMode, SpeakTranscriptSummary,
-        TerminalCursorStyle, TerminalPalettePreset, TerminalSettingsUpdate, UiNavigationTarget,
+        AmbientPreset, PanelSlot, RightDrawerTab, SidebarMode, SpeakSnippet, SpeakStatus,
+        SpeakTranscriptMode, SpeakTranscriptSummary, TerminalCursorStyle, TerminalPalettePreset,
+        TerminalSettingsUpdate, UiNavigationTarget,
     };
 
     /// Thin root view wrapping `Result<Entity<CockpitShell>, String>` so startup errors propagate cleanly without panicking (`RULE-025`).
@@ -407,7 +397,6 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                 shell.sim_set_ambient_preset(AmbientPreset::AssemblyLine, cx);
                 Ok(())
             }
-            SmokeShotId::SettingsTerminalTab => Ok(()),
             SmokeShotId::SpeakDictationTab => {
                 let status = SpeakStatus {
                     version: "0.2.0".into(),
@@ -485,9 +474,18 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                 shell
                     .sim_navigate_ui(UiNavigationTarget::RightTab(RightDrawerTab::Tickets), cx)
                     .map_err(|err| format!("failed to restore tickets tab: {err}"))?;
-                shell
-                    .sim_open_ui_surface(OwOUiSurface::Mux, cx)
-                    .map_err(|err| format!("failed to open center-stage owo-ui://mux/: {err}"))?;
+                let ui = shell
+                    .sim_navigate_ui(
+                        UiNavigationTarget::Settings {
+                            open: true,
+                            tab: None,
+                        },
+                        cx,
+                    )
+                    .map_err(|err| format!("failed to open Settings (owo-ui://mux/): {err}"))?;
+                if !ui.settings_open {
+                    return Err("Settings did not land on the `mux` webview Session".into());
+                }
                 Ok(())
             }
             SmokeShotId::DebugF3Hud => {
@@ -632,90 +630,7 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
 
                 for spec in SMOKE_SHOT_PLAN {
                     let shot_start = Instant::now();
-                    let captured = if spec.verification == SmokeShotVerification::SettingsWindow {
-                        let settings_bounds = Bounds {
-                            origin: point(px(0.0), px(0.0)),
-                            size: size(
-                                px(SETTINGS_WINDOW_WIDTH_PX),
-                                px(SETTINGS_WINDOW_HEIGHT_PX),
-                            ),
-                        };
-                        let settings_window_id = Rc::new(Cell::new(None));
-                        let shell_for_settings = shell_entity.clone();
-                        let settings_handle = cx
-                            .update(|cx| {
-                                cx.open_window(
-                                    WindowOptions {
-                                        window_bounds: Some(WindowBounds::Windowed(
-                                            settings_bounds,
-                                        )),
-                                        show: false,
-                                        focus: false,
-                                        ..Default::default()
-                                    },
-                                    move |window, cx| {
-                                        cx.new(|cx| {
-                                            SettingsWindow::new_on_tab(
-                                                shell_for_settings,
-                                                settings_window_id,
-                                                SettingsTab::Terminal,
-                                                window,
-                                                cx,
-                                            )
-                                        })
-                                    },
-                                )
-                            })
-                            .map_err(|err| {
-                                format!("{}: app context update failed: {err}", spec.name)
-                            })?
-                            .map_err(|err| {
-                                format!("{}: open settings window failed: {err}", spec.name)
-                            })?;
-
-                        let capture_result = (|| {
-                            let warmup_view = settings_handle
-                                .update(cx, |_, window, cx| {
-                                    cx.notify();
-                                    window.refresh();
-                                    extract_ns_view_ptr(window)
-                                })
-                                .map_err(|err| {
-                                    format!("{}: settings warmup refresh failed: {err}", spec.name)
-                                })?
-                                .map_err(|err| {
-                                    format!(
-                                        "{}: settings warmup extract_ns_view_ptr failed: {err}",
-                                        spec.name
-                                    )
-                                })?;
-                            let _ = capture_ns_view_png(warmup_view).map_err(|err| {
-                                format!("{}: settings warmup capture failed: {err}", spec.name)
-                            })?;
-                            let final_view = settings_handle
-                                .update(cx, |_, window, _| {
-                                    window.refresh();
-                                    extract_ns_view_ptr(window)
-                                })
-                                .map_err(|err| {
-                                    format!("{}: settings refresh failed: {err}", spec.name)
-                                })?
-                                .map_err(|err| {
-                                    format!(
-                                        "{}: settings extract_ns_view_ptr failed: {err}",
-                                        spec.name
-                                    )
-                                })?;
-                            capture_ns_view_png(final_view).map_err(|err| {
-                                format!("{}: capture_ns_view_png failed: {err}", spec.name)
-                            })
-                        })();
-
-                        let _ = settings_handle.update(cx, |_, window, _| {
-                            window.remove_window();
-                        });
-                        capture_result?
-                    } else {
+                    let captured = {
                         shell_entity
                             .update(cx, |shell, cx| apply_shot_transition(shell, spec.id, cx))
                             .map_err(|err| format!("{}: shell update failed: {err}", spec.name))??;
@@ -876,23 +791,6 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                             }
                             results
                         }
-                        SmokeShotVerification::SettingsWindow => {
-                            let scale = detected_scale.ok_or_else(|| {
-                                format!(
-                                    "{}: backing_scale missing before settings window check",
-                                    spec.name
-                                )
-                            })?;
-                            let settings_logical_w = SETTINGS_WINDOW_WIDTH_PX.round() as u32;
-                            let settings_logical_h = SETTINGS_WINDOW_HEIGHT_PX.round() as u32;
-                            evaluate_settings_window_checks(
-                                &decoded,
-                                settings_logical_w,
-                                settings_logical_h,
-                                scale,
-                            )
-                            .map_err(|err| format!("{}: {err}", spec.name))?
-                        }
                     };
 
                     let checks_passed = checks.iter().all(|check| check.passed);
@@ -1001,8 +899,8 @@ mod tests {
     use super::{COMMAND_PALETTE_LIVE_QUERY, SMOKE_SHOT_PLAN, SmokeShotId, SmokeShotVerification};
 
     #[test]
-    fn smoke_shot_plan_covers_all_seventeen_unique_ui_states_in_order() {
-        assert_eq!(SMOKE_SHOT_PLAN.len(), 17);
+    fn smoke_shot_plan_covers_all_sixteen_unique_ui_states_in_order() {
+        assert_eq!(SMOKE_SHOT_PLAN.len(), 16);
         assert_eq!(SMOKE_SHOT_PLAN[0].id, SmokeShotId::DefaultExpanded);
         assert_eq!(
             SMOKE_SHOT_PLAN[0].verification,
@@ -1040,7 +938,7 @@ mod tests {
                 assert_ne!(
                     spec.verification,
                     SmokeShotVerification::Baseline,
-                    "non-baseline shot {} must verify a delta or settings window invariant",
+                    "non-baseline shot {} must verify a delta invariant",
                     spec.name
                 );
             }
@@ -1080,18 +978,14 @@ mod tests {
         );
         assert_eq!(
             SMOKE_SHOT_PLAN[13].verification,
-            SmokeShotVerification::SettingsWindow
-        );
-        assert_eq!(
-            SMOKE_SHOT_PLAN[14].verification,
             SmokeShotVerification::Delta(ShotDeltaKind::SpeakDictationTab)
         );
         assert_eq!(
-            SMOKE_SHOT_PLAN[15].verification,
+            SMOKE_SHOT_PLAN[14].verification,
             SmokeShotVerification::Delta(ShotDeltaKind::CenterStageOwOUi)
         );
         assert_eq!(
-            SMOKE_SHOT_PLAN[16].verification,
+            SMOKE_SHOT_PLAN[15].verification,
             SmokeShotVerification::Delta(ShotDeltaKind::DebugF3Hud)
         );
         assert!(!COMMAND_PALETTE_LIVE_QUERY.trim().is_empty());

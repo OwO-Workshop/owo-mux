@@ -40,10 +40,6 @@ pub const MIN_AMBIENT_DISTINCT_COLORS: usize = 16;
 pub const MIN_ARTIFACT_PREVIEW_DISTINCT_COLORS: usize = 16;
 /// Minimum distinct 24-bit RGB colors required in each major panel crop (Sidebar, Terminal, Right Drawer) (`PROG-051`).
 pub const MIN_PANEL_DISTINCT_COLORS: usize = 8;
-/// Minimum distinct 24-bit RGB colors required across an offscreen `SettingsWindow` capture (`PROG-051`).
-pub const MIN_SETTINGS_WINDOW_DISTINCT_COLORS: usize = 24;
-/// Logical height in pixels of the top tab bar and pinned mini terminal preview band inside `SettingsWindow` (`PROG-051`).
-const SETTINGS_WINDOW_HEADER_BAND_HEIGHT_PX: u32 = 200;
 /// Per-channel delta threshold (`0..=255`) above which two pixels count as meaningfully changed (`PROG-051`).
 const PIXEL_DIFF_CHANNEL_THRESHOLD: u8 = 4;
 /// Minimum changed-pixel ratio required between distinct layout panels (`PROG-051`).
@@ -1243,101 +1239,6 @@ pub fn evaluate_delta_shot_checks(
     Ok(checks)
 }
 
-/// Evaluates exact scaled dimensions, color richness, and multi-region pixel contrast for an offscreen `SettingsWindow` capture (`14`).
-pub fn evaluate_settings_window_checks(
-    image: &DecodedRgbaImage,
-    logical_width: u32,
-    logical_height: u32,
-    backing_scale: u32,
-) -> Result<Vec<InvariantCheckResult>, CoreError> {
-    let expected_w = logical_width.saturating_mul(backing_scale);
-    let expected_h = logical_height.saturating_mul(backing_scale);
-    let dims_ok = image.width == expected_w && image.height == expected_h;
-
-    let mut checks = vec![InvariantCheckResult {
-        name: "dimensions".into(),
-        passed: dims_ok,
-        detail: format!(
-            "{}x{} (expected {expected_w}x{expected_h}, backing_scale={backing_scale})",
-            image.width, image.height
-        ),
-    }];
-
-    if !dims_ok {
-        checks.push(InvariantCheckResult {
-            name: "settings_checks_skipped_due_to_dimension_mismatch".into(),
-            passed: false,
-            detail: format!(
-                "captured settings window {}x{} did not match expected {expected_w}x{expected_h}",
-                image.width, image.height
-            ),
-        });
-        return Ok(checks);
-    }
-
-    let full_rect = PixelRect::from_logical_clamped(
-        0,
-        0,
-        logical_width,
-        logical_height,
-        backing_scale,
-        image.width,
-        image.height,
-    )?;
-    let full_stats = compute_region_stats(image, full_rect)?;
-    let rich_ok = full_stats.distinct_rgb_colors >= MIN_SETTINGS_WINDOW_DISTINCT_COLORS
-        && full_stats.luminance_variance > 0.0;
-    checks.push(InvariantCheckResult {
-        name: "settings_window_rich_color_variance".into(),
-        passed: rich_ok,
-        detail: format!(
-            "distinct_colors={} (min={MIN_SETTINGS_WINDOW_DISTINCT_COLORS}), luma_variance={:.2} (>0)",
-            full_stats.distinct_rgb_colors, full_stats.luminance_variance
-        ),
-    });
-
-    let header_h = SETTINGS_WINDOW_HEADER_BAND_HEIGHT_PX
-        .min(logical_height / 2)
-        .max(1);
-    let body_h = logical_height.saturating_sub(header_h).max(1);
-    let header_rect = PixelRect::from_logical_clamped(
-        0,
-        0,
-        logical_width,
-        header_h,
-        backing_scale,
-        image.width,
-        image.height,
-    )?;
-    let body_rect = PixelRect::from_logical_clamped(
-        0,
-        header_h,
-        logical_width,
-        body_h,
-        backing_scale,
-        image.width,
-        image.height,
-    )?;
-
-    checks.push(check_panel_non_blank(
-        "settings_header_and_preview_not_blank",
-        image,
-        header_rect,
-    )?);
-    checks.push(check_panel_non_blank(
-        "settings_controls_body_not_blank",
-        image,
-        body_rect,
-    )?);
-    checks.push(check_panels_distinct(
-        "settings_regions_distinct",
-        image,
-        header_rect,
-        body_rect,
-    )?);
-    Ok(checks)
-}
-
 /// Writes `bytes` atomically to `path` via a sibling temp file and rename, removing the temp file on error (`RULE-025`, `RULE-044`).
 pub fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     let parent = path.parent().ok_or_else(|| {
@@ -1480,8 +1381,8 @@ mod tests {
         PixelRect, ShotDeltaKind, SmokeCliAction, SmokeCliConfig, SmokeLayoutRegions,
         SmokeManifest, SmokeShotReport, check_ambient_bar_non_blank, check_panel_non_blank,
         check_panels_distinct, decode_rgba_png, evaluate_baseline_shot_checks,
-        evaluate_delta_shot_checks, evaluate_settings_window_checks, infer_backing_scale,
-        parse_smoke_cli_args, smoke_cli_usage_text, write_file_atomically,
+        evaluate_delta_shot_checks, infer_backing_scale, parse_smoke_cli_args,
+        smoke_cli_usage_text, write_file_atomically,
     };
     use crate::macos_capture::encode_rgba_png;
 
@@ -1719,47 +1620,6 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "ambient_bar_non_blank" && !c.passed),
             "solid blank ambient bar must fail ambient_bar_non_blank: {blank_styling_checks:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn settings_window_checks_fail_blank_or_wrong_dimensions_and_pass_multicolor()
-    -> Result<(), CoreError> {
-        let blank = solid_image(580, 600, [0x14, 0x18, 0x22, 0xFF]);
-        let blank_checks = evaluate_settings_window_checks(&blank, 580, 600, 1)?;
-        assert!(
-            blank_checks
-                .iter()
-                .any(|c| c.name == "settings_window_rich_color_variance" && !c.passed),
-            "solid blank settings window must fail rich color check: {blank_checks:?}"
-        );
-        assert!(
-            blank_checks
-                .iter()
-                .any(|c| c.name == "settings_regions_distinct" && !c.passed),
-            "solid blank settings window must fail multi-region contrast check: {blank_checks:?}"
-        );
-
-        let multicolor_1x = gradient_image(580, 600, 13);
-        let pass_1x = evaluate_settings_window_checks(&multicolor_1x, 580, 600, 1)?;
-        assert!(
-            pass_1x.iter().all(|c| c.passed),
-            "multicolor 580x600 @1x settings window must pass all checks: {pass_1x:?}"
-        );
-
-        let multicolor_2x = gradient_image(1160, 1200, 29);
-        let pass_2x = evaluate_settings_window_checks(&multicolor_2x, 580, 600, 2)?;
-        assert!(
-            pass_2x.iter().all(|c| c.passed),
-            "multicolor 1160x1200 @2x settings window must pass all checks: {pass_2x:?}"
-        );
-
-        let wrong_dims = gradient_image(400, 500, 19);
-        let dim_fail = evaluate_settings_window_checks(&wrong_dims, 580, 600, 1)?;
-        assert!(
-            dim_fail.iter().any(|c| c.name == "dimensions" && !c.passed),
-            "mismatched dimensions must fail dimensions check: {dim_fail:?}"
         );
         Ok(())
     }
