@@ -939,7 +939,8 @@ enum PendingRedrawStage {
 struct PendingSpawn {
     /// When the reply counts as stalled (`SPAWN_REPLY_DEADLINE`).
     deadline: Instant,
-    /// Commands sent meanwhile, replayed in order once the pane binds.
+    /// Commands sent meanwhile, replayed in order once the pane binds. A close always queues past the cap, or the
+    /// pane would outlive its tab.
     deferred: Vec<WorkerCommand>,
 }
 
@@ -1820,19 +1821,16 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         }
     }
 
-    /// Drops the output receiver first, since a failed spawn already forgot the Session, then closes it on the worker.
+    /// Drops the output receiver and echo estimator first, since a failed spawn already forgot the Session, then closes
+    /// it on the worker.
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
         self.output_rxs.remove(&session_id);
+        self.echo_latency.remove(&session_id);
         self.require_known_session(session_id)?;
         self.enqueue_command(
             "close remote tmux session",
             WorkerCommand::CloseSession { session_id },
         )?;
-<<<<<<< HEAD
-        self.output_rxs.remove(&session_id);
-        self.echo_latency.remove(&session_id);
-=======
->>>>>>> b313835 (fix(ui): address #403 review findings)
         if let Ok(mut sessions) = self.known_sessions.lock() {
             sessions.remove(&session_id);
         }
@@ -2578,7 +2576,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             .pane_session_id()
             .and_then(|session_id| self.spawning.get_mut(&session_id))
         {
-            // A close always queues, or the pane would outlive its tab.
             if pending.deferred.len() < MAX_QUEUED_WORKER_COMMANDS
                 || matches!(command, WorkerCommand::CloseSession { .. })
             {
