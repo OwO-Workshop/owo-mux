@@ -1150,3 +1150,243 @@ fn build_ambient_webview_snapshot_projects_categories_presets_and_custom_ambient
     assert!(!html.contains("innerHTML"));
     Ok(())
 }
+
+#[test]
+fn session_tracker_webview_action_parses_all_supported_actions_and_rejects_invalid_payloads()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+
+    use owo_mux_core::{HostId, JsonValue, SessionTrackerWebViewAction};
+
+    let mut attach_payload = BTreeMap::new();
+    attach_payload.insert("host_id".into(), JsonValue::String("devbox".into()));
+    attach_payload.insert("tmux_pane_id".into(), JsonValue::String("%5".into()));
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "attach_unattached_pane",
+            &JsonValue::Object(attach_payload),
+        )?,
+        SessionTrackerWebViewAction::AttachUnattachedPane {
+            host_id: HostId::new("devbox"),
+            tmux_pane_id: "%5".into(),
+        }
+    );
+
+    let mut history_key = BTreeMap::new();
+    history_key.insert("host_id".into(), JsonValue::String("local".into()));
+    history_key.insert("title".into(), JsonValue::String("Docs site".into()));
+    history_key.insert("closed_at_ms".into(), JsonValue::Integer(4_000));
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "reopen_history",
+            &JsonValue::Object(history_key.clone()),
+        )?,
+        SessionTrackerWebViewAction::ReopenHistory {
+            host_id: HostId::new("local"),
+            title: "Docs site".into(),
+            closed_at_ms: 4_000,
+        }
+    );
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "delete_history",
+            &JsonValue::Object(history_key),
+        )?,
+        SessionTrackerWebViewAction::DeleteHistory {
+            host_id: HostId::new("local"),
+            title: "Docs site".into(),
+            closed_at_ms: 4_000,
+        }
+    );
+
+    assert_eq!(
+        SessionTrackerWebViewAction::from_built_in_action("clear_history", &JsonValue::Null)?,
+        SessionTrackerWebViewAction::ClearHistory
+    );
+
+    // Invalid payloads fail closed.
+    let mut bad_attach = BTreeMap::new();
+    bad_attach.insert("host_id".into(), JsonValue::String("devbox".into()));
+    bad_attach.insert("tmux_pane_id".into(), JsonValue::String("   ".into()));
+    assert!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "attach_unattached_pane",
+            &JsonValue::Object(bad_attach),
+        )
+        .is_err()
+    );
+    let mut neg_ts = BTreeMap::new();
+    neg_ts.insert("host_id".into(), JsonValue::String("local".into()));
+    neg_ts.insert("title".into(), JsonValue::String("Docs site".into()));
+    neg_ts.insert("closed_at_ms".into(), JsonValue::Integer(-1));
+    assert!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "reopen_history",
+            &JsonValue::Object(neg_ts.clone()),
+        )
+        .is_err()
+    );
+    assert!(
+        SessionTrackerWebViewAction::from_built_in_action(
+            "delete_history",
+            &JsonValue::Object(neg_ts),
+        )
+        .is_err()
+    );
+    assert!(
+        SessionTrackerWebViewAction::from_built_in_action("unknown_action", &JsonValue::Null)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history_records()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::HashMap;
+
+    use owo_mux_core::{
+        BuddySpecies, CockpitController, DetectedAgentKind, Host, HostId, MuxBuiltInSurface,
+        SessionHistoryEntry, SessionTrackerSnapshotInput, ThemeColors, ThemePreset, TicketId,
+        UnattachedPaneItem, build_session_tracker_webview_snapshot, render_built_in_surface_html,
+    };
+
+    let local = HostId::new("local");
+    let remote = HostId::new("devbox");
+    let mut controller = CockpitController::new(Host::local(local.clone(), "Local"));
+    let live_id =
+        controller.create_session(&local, "API Server".into(), Some("/work/api".into()))?;
+    controller.set_session_detected_agent(live_id, DetectedAgentKind::ClaudeCode)?;
+    let _tracker_id =
+        controller.open_built_in_webview_session(&local, MuxBuiltInSurface::SessionTracker)?;
+
+    let mut folder_names = HashMap::new();
+    folder_names.insert("backend".into(), "Backend".into());
+
+    let unattached = vec![UnattachedPaneItem {
+        host_id: remote.clone(),
+        tmux_pane_id: "%5".into(),
+        tmux_window_id: "@2".into(),
+        title: "Remote worker".into(),
+        working_directory: Some("/srv/worker".into()),
+        current_command: Some("cargo".into()),
+    }];
+
+    let history = vec![
+        // Deduplicated against unattached pane %5 on devbox.
+        SessionHistoryEntry {
+            title: "Remote worker old".into(),
+            host_id: remote.clone(),
+            working_directory: Some("/srv/worker".into()),
+            tmux_pane_id: Some("%5".into()),
+            buddy_species: Some(BuddySpecies::from_sequence(0)),
+            buddy_icon: None,
+            linked_ticket_id: None,
+            closed_at_ms: 9_000,
+        },
+        // Closed history entry that should appear with original history_index = 1.
+        SessionHistoryEntry {
+            title: "Docs site".into(),
+            host_id: local.clone(),
+            working_directory: Some("/work/docs".into()),
+            tmux_pane_id: None,
+            buddy_species: Some(BuddySpecies::from_sequence(0)),
+            buddy_icon: None,
+            linked_ticket_id: Some(TicketId::new("owo-workshop/owo-mux#436")),
+            closed_at_ms: 4_000,
+        },
+    ];
+
+    let live_sessions_by_pane = HashMap::new();
+    let snapshot = build_session_tracker_webview_snapshot(&SessionTrackerSnapshotInput {
+        theme: "midnight",
+        sessions: controller.sessions(),
+        active_session_id: Some(live_id),
+        folder_names: &folder_names,
+        unattached_panes: &unattached,
+        history_entries: &history,
+        live_sessions_by_pane: &live_sessions_by_pane,
+        now_epoch_ms: 124_000,
+    });
+
+    assert_eq!(
+        snapshot.get("surface").and_then(|v| v.as_str()),
+        Some("session-tracker")
+    );
+    assert_eq!(
+        snapshot.get("theme").and_then(|v| v.as_str()),
+        Some("midnight")
+    );
+
+    // Active sessions excludes the SessionTracker built-in WebView itself.
+    let active = snapshot
+        .get("active_sessions")
+        .and_then(|v| v.as_array())
+        .ok_or("missing active_sessions")?;
+    assert_eq!(active.len(), 1);
+    assert_eq!(
+        active[0].get("title").and_then(|v| v.as_str()),
+        Some("API Server")
+    );
+    assert_eq!(
+        active[0].get("agent").and_then(|v| v.as_str()),
+        Some("Claude")
+    );
+    assert_eq!(
+        active[0].get("is_active").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    let unattached_out = snapshot
+        .get("unattached_panes")
+        .and_then(|v| v.as_array())
+        .ok_or("missing unattached_panes")?;
+    assert_eq!(unattached_out.len(), 1);
+    assert_eq!(
+        unattached_out[0].get("action").and_then(|v| v.as_str()),
+        Some("attach")
+    );
+    assert_eq!(
+        unattached_out[0]
+            .get("tmux_pane_id")
+            .and_then(|v| v.as_str()),
+        Some("%5")
+    );
+
+    let history_out = snapshot
+        .get("history_entries")
+        .and_then(|v| v.as_array())
+        .ok_or("missing history_entries")?;
+    assert_eq!(history_out.len(), 1);
+    assert_eq!(
+        history_out[0].get("closed_at_ms").and_then(|v| v.as_i64()),
+        Some(4_000)
+    );
+    assert_eq!(
+        history_out[0].get("title").and_then(|v| v.as_str()),
+        Some("Docs site")
+    );
+    assert_eq!(
+        history_out[0].get("action").and_then(|v| v.as_str()),
+        Some("reopen")
+    );
+    assert_eq!(
+        history_out[0].get("closed_age").and_then(|v| v.as_str()),
+        Some("2m ago")
+    );
+
+    let html = render_built_in_surface_html(
+        MuxBuiltInSurface::SessionTracker,
+        ThemeColors::from_preset(ThemePreset::Midnight),
+    );
+    assert!(html.contains("data-owo-surface=\"session-tracker\""));
+    assert!(html.contains("focus_session"));
+    assert!(html.contains("attach_unattached_pane"));
+    assert!(html.contains("reopen_history"));
+    assert!(html.contains("delete_history"));
+    assert!(html.contains("clear_history"));
+    assert!(html.contains("window.__owoMuxUpdate"));
+    assert!(html.contains("window.ipc.postMessage"));
+    assert!(!html.contains("innerHTML"));
+    Ok(())
+}

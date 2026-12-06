@@ -1543,9 +1543,9 @@ pub enum UiNavigationTarget {
         /// `true` to open the System Monitor modal, `false` to close it.
         open: bool,
     },
-    /// Open or close the Cmd+Shift+S Session Tracker & History modal overlay.
+    /// Open or close the Cmd+Shift+S Session Tracker built-in WebView Session.
     SessionTracker {
-        /// `true` to open the Session Tracker modal, `false` to close it.
+        /// `true` to open or focus the Session Tracker WebView Session, `false` to close it.
         open: bool,
     },
     /// Open (targeting `ticket_id`) or close the clickable runbook step-progress popover.
@@ -5713,7 +5713,7 @@ pub struct UiStateSnapshot {
     pub ambient_picker_open: bool,
     /// Whether the Cmd+S System Monitor modal is currently open.
     pub system_monitor_open: bool,
-    /// Whether the Cmd+Shift+S Session Tracker & History modal is currently open.
+    /// Whether the Cmd+Shift+S Session Tracker built-in WebView Session is currently active.
     pub session_tracker_open: bool,
     /// Canonical Ticket ID displayed inside the open runbook step-progress popover, if any.
     pub runbook_popover_ticket_id: Option<TicketId>,
@@ -10382,8 +10382,6 @@ pub struct SimControlServer {
     icon_picker_open: bool,
     /// Whether the simulated System Monitor modal is currently open.
     system_monitor_open: bool,
-    /// Whether the simulated Session Tracker & History modal is currently open.
-    session_tracker_open: bool,
     /// Canonical Ticket ID open inside the simulated runbook step-progress popover, if any.
     runbook_popover_ticket_id: Option<TicketId>,
     /// Whether the simulated Minecraft F3-style Debug HUD overlay is currently open.
@@ -10494,7 +10492,6 @@ impl SimControlServer {
             command_palette_query: None,
             icon_picker_open: false,
             system_monitor_open: false,
-            session_tracker_open: false,
             runbook_popover_ticket_id: None,
             debug_hud_open: false,
             main_window_id: Some(1001),
@@ -10664,6 +10661,8 @@ impl SimControlServer {
             is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban);
         let ambient_picker_open =
             is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient);
+        let session_tracker_open =
+            is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::SessionTracker);
         UiStateSnapshot {
             settings_open,
             settings_tab,
@@ -10673,7 +10672,7 @@ impl SimControlServer {
             icon_picker_open: self.icon_picker_open,
             ambient_picker_open,
             system_monitor_open: self.system_monitor_open,
-            session_tracker_open: self.session_tracker_open,
+            session_tracker_open,
             runbook_popover_ticket_id: self.runbook_popover_ticket_id.clone(),
             debug_hud_open: self.debug_hud_open,
             sidebar_mode: self.sidebar_mode,
@@ -11310,7 +11309,6 @@ impl ControlServer for SimControlServer {
                             self.ticket_detail_id = None;
                             self.icon_picker_open = false;
                             self.system_monitor_open = false;
-                            self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
                             self.runtime
                                 .open_built_in_webview_session(MuxBuiltInSurface::Kanban)?;
@@ -11340,7 +11338,6 @@ impl ControlServer for SimControlServer {
                             self.command_palette_query = None;
                             self.icon_picker_open = false;
                             self.system_monitor_open = false;
-                            self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
                             self.runtime
                                 .open_built_in_webview_session(MuxBuiltInSurface::Kanban)?;
@@ -11355,7 +11352,6 @@ impl ControlServer for SimControlServer {
                         if open {
                             self.icon_picker_open = false;
                             self.system_monitor_open = false;
-                            self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
                             self.command_palette_open = true;
                             self.command_palette_query = query;
@@ -11374,7 +11370,6 @@ impl ControlServer for SimControlServer {
                             self.command_palette_open = false;
                             self.command_palette_query = None;
                             self.system_monitor_open = false;
-                            self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
                             self.icon_picker_open = true;
                         } else {
@@ -11387,7 +11382,6 @@ impl ControlServer for SimControlServer {
                             self.command_palette_query = None;
                             self.icon_picker_open = false;
                             self.system_monitor_open = false;
-                            self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
                             self.runtime
                                 .open_built_in_webview_session(MuxBuiltInSurface::Ambient)?;
@@ -11406,7 +11400,6 @@ impl ControlServer for SimControlServer {
                             self.command_palette_open = false;
                             self.command_palette_query = None;
                             self.icon_picker_open = false;
-                            self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
                             self.system_monitor_open = true;
                         } else {
@@ -11420,9 +11413,16 @@ impl ControlServer for SimControlServer {
                             self.icon_picker_open = false;
                             self.system_monitor_open = false;
                             self.runbook_popover_ticket_id = None;
-                            self.session_tracker_open = true;
+                            self.runtime
+                                .open_built_in_webview_session(MuxBuiltInSurface::SessionTracker)?;
+                            self.center_view = CenterStageView::Terminal;
                         } else {
-                            self.session_tracker_open = false;
+                            for id in built_in_surface_session_ids(
+                                self.runtime.controller(),
+                                MuxBuiltInSurface::SessionTracker,
+                            ) {
+                                self.runtime.close_session(id)?;
+                            }
                         }
                     }
                     UiNavigationTarget::RunbookPopover { open, ticket_id } => {
