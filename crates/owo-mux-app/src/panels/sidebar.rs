@@ -3,8 +3,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Div, FontWeight, ImageSource, MouseButton,
-    SharedString, Window, canvas, div, img, prelude::*, pulsating_between, px, rgb, rgba,
+    Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, FontWeight, ImageSource,
+    MouseButton, SharedString, Window, canvas, div, img, point, prelude::*, pulsating_between, px,
+    rgb, rgba,
 };
 use owo_mux_core::{
     CockpitController, ContextUsageLevel, Host, HostId, HostKind, PanelSlot, Session, SessionId,
@@ -46,12 +47,24 @@ const TRANSPARENT_RGBA: u32 = 0x0000_0000;
 const BUDDY_SPRITE_TOOLTIP: &str = "Click to change icon";
 /// Minimum vertical pointer travel in logical pixels before a Sidebar Session or Folder press promotes into a reorder drag (`PROG-051`).
 pub(crate) const SESSION_DRAG_THRESHOLD_PX: f32 = 5.0;
-/// Logical height in pixels of the horizontal accent drop-insertion indicator rendered between Sidebar items while dragging.
-const DROP_INDICATOR_HEIGHT_PX: f32 = 2.0;
-/// Vertical outset in logical pixels centering the `2 px` drop bar inside inter-item gaps without shifting row layout.
-const DROP_INDICATOR_OUTSET_PX: f32 = 3.0;
+/// Logical height in pixels of the horizontal accent drop-insertion bar rendered between Sidebar items while dragging.
+const DROP_INDICATOR_HEIGHT_PX: f32 = 4.0;
+/// Vertical outset in logical pixels centering the `4 px` drop bar inside inter-item gaps without shifting row layout.
+const DROP_INDICATOR_OUTSET_PX: f32 = 4.0;
+/// Diameter in logical pixels of the circular end-cap dots flanking the drop-insertion bar.
+const DROP_INDICATOR_CAP_SIZE_PX: f32 = 8.0;
+/// Alpha channel byte (~45%) for the soft accent glow around the drop-insertion bar.
+const DROP_INDICATOR_HALO_ALPHA: u8 = 0x73;
+/// Blur radius in logical pixels of the soft accent glow around the drop-insertion bar.
+const DROP_INDICATOR_HALO_BLUR_PX: f32 = 8.0;
+/// Spread radius in logical pixels of the soft accent glow around the drop-insertion bar.
+const DROP_INDICATOR_HALO_SPREAD_PX: f32 = 1.0;
+/// Border width in logical pixels applied to active `GroupWithSession` and `IntoFolder` drop targets.
+const DROP_TARGET_BORDER_PX: f32 = 3.0;
+/// Blend factor (22%) of `colors.accent_primary` over `colors.bg_surface_active` for active drop-target backgrounds.
+const DROP_TARGET_BG_TINT_ALPHA: f32 = 0.22;
 /// Dimmed opacity applied to the dragged Session row, Folder header, or Condensed tile while drag-reordering is active.
-const DRAGGED_SESSION_OPACITY: f32 = 0.55;
+const DRAGGED_SESSION_OPACITY: f32 = 0.40;
 /// Default display name pre-populated when creating a new Sidebar Session folder via drag-grouping or context menu (`PROG-051`).
 pub(crate) const DEFAULT_NEW_FOLDER_NAME: &str = "New Folder";
 /// Fraction of a root Session row's height at the top and bottom edges that resolves to insertion reordering; the center 50% groups into a new folder (`PROG-051`).
@@ -70,6 +83,8 @@ const CONDENSED_MENU_DIVIDER_WIDTH_PX: f32 = 22.0;
 const CONDENSED_MENU_BUTTON_SIZE_PX: f32 = 30.0;
 /// Compact overlay badge copy shown on a root Session row while hovering its center drop zone to create a folder.
 const GROUP_INTO_FOLDER_BADGE_LABEL: &str = "Group into folder";
+/// Compact overlay badge copy shown on an Expanded Folder header while hovering it as an `IntoFolder` drop target.
+const MOVE_INTO_FOLDER_BADGE_LABEL: &str = "Move into folder";
 
 /// Entity clicked to open the floating Left Sessions Sidebar context menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +139,7 @@ pub(crate) enum SidebarDragSource {
 /// Resolved drag-and-drop intent computed purely from pointer Y against rendered `SidebarItemSpan`s (`RULE-024`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SidebarDropTarget {
-    /// Insert the dragged Session before `display_slot` (rendered as a `2 px` accent bar), updating folder membership to `target_folder_id`.
+    /// Insert the dragged Session before `display_slot` (rendered as a `4 px` accent bar), updating folder membership to `target_folder_id`.
     InsertBefore {
         /// Zero-based visual display boundary (`0..=display_item_count`) where the horizontal accent bar renders.
         display_slot: usize,
@@ -137,7 +152,7 @@ pub(crate) enum SidebarDropTarget {
     GroupWithSession(SessionId),
     /// Move the dragged Session directly into an existing folder and expand that folder.
     IntoFolder(String),
-    /// Insert the dragged folder before `display_slot` (rendered as a `2 px` accent bar), targeting folder boundary `folder_slot_index` (`0..=folder_count`).
+    /// Insert the dragged folder before `display_slot` (rendered as a `4 px` accent bar), targeting folder boundary `folder_slot_index` (`0..=folder_count`).
     InsertFolderBefore {
         /// Zero-based visual display boundary (`0..=display_item_count`) where the horizontal accent bar renders.
         display_slot: usize,
@@ -717,7 +732,7 @@ fn group_sidebar_display_items(
     groups
 }
 
-/// Edge of a Sidebar item where the `2 px` horizontal drop-insertion bar attaches without shifting layout.
+/// Edge of a Sidebar item where the `4 px` horizontal drop-insertion bar attaches without shifting layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropBarEdge {
     /// Horizontal bar anchored just above the top edge of the item.
@@ -726,21 +741,79 @@ enum DropBarEdge {
     Bottom,
 }
 
-/// Renders a non-layout-shifting `2 px` accent drop-insertion bar anchored to `edge` (`RULE-027`).
+/// Blends `colors.accent_primary` over `colors.bg_surface_active` so drop targets stand out from normal active rows.
+fn drop_target_bg_color(colors: ThemeColors) -> u32 {
+    theme::blend_rgb(
+        colors.bg_surface_active,
+        colors.accent_primary,
+        DROP_TARGET_BG_TINT_ALPHA,
+    )
+}
+
+/// Builds the soft accent halo shadow behind the drop-insertion bar and its end-cap dots.
+fn drop_insertion_bar_halo(accent_primary: u32) -> Vec<BoxShadow> {
+    let halo_rgba = (accent_primary << 8) | u32::from(DROP_INDICATOR_HALO_ALPHA);
+    vec![BoxShadow {
+        color: rgba(halo_rgba).into(),
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(DROP_INDICATOR_HALO_BLUR_PX),
+        spread_radius: px(DROP_INDICATOR_HALO_SPREAD_PX),
+    }]
+}
+
+/// Renders one `8×8 px` circular accent end-cap dot for the drop-insertion bar.
+fn render_drop_insertion_cap(accent_primary: u32) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .size(px(DROP_INDICATOR_CAP_SIZE_PX))
+        .rounded_full()
+        .bg(rgb(accent_primary))
+        .shadow(drop_insertion_bar_halo(accent_primary))
+        .into_any_element()
+}
+
+/// Renders a non-layout-shifting `4 px` accent drop-insertion bar with end-cap markers anchored to `edge` (`RULE-027`).
 fn render_drop_insertion_bar(edge: DropBarEdge, colors: ThemeColors) -> AnyElement {
     let base = div()
         .absolute()
         .left_0()
         .right_0()
         .h(px(DROP_INDICATOR_HEIGHT_PX))
-        .rounded_sm()
-        .bg(rgb(colors.border_accent));
+        .rounded_full()
+        .bg(rgb(colors.accent_primary))
+        .shadow(drop_insertion_bar_halo(colors.accent_primary))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(render_drop_insertion_cap(colors.accent_primary))
+        .child(render_drop_insertion_cap(colors.accent_primary));
     match edge {
         DropBarEdge::Top => base.top(px(-DROP_INDICATOR_OUTSET_PX)).into_any_element(),
         DropBarEdge::Bottom => base
             .bottom(px(-DROP_INDICATOR_OUTSET_PX))
             .into_any_element(),
     }
+}
+
+/// Renders a high-contrast accent pill badge in the top-right corner of an Expanded drop target.
+fn render_drop_target_badge(
+    label: &'static str,
+    colors: ThemeColors,
+    accent_foreground: u32,
+) -> AnyElement {
+    div()
+        .absolute()
+        .right_1p5()
+        .top_0p5()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(rgb(colors.accent_primary))
+        .text_size(px(theme::SIDEBAR_META_FONT_PX))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(accent_foreground))
+        .child(label)
+        .into_any_element()
 }
 
 /// Records the exact window-coordinate vertical span of rendered Sidebar item `display_index` during GPUI `prepaint`
@@ -2001,12 +2074,12 @@ fn render_condensed_sidebar_panel(
             colors,
         );
         let effective_border = if is_group_target {
-            Some(colors.border_accent)
+            Some(colors.accent_primary)
         } else {
             palette.border_color
         };
         let effective_bg = if is_group_target {
-            colors.bg_surface_active
+            drop_target_bg_color(colors)
         } else {
             palette.bg_color
         };
@@ -2063,10 +2136,15 @@ fn render_condensed_sidebar_panel(
             .flex()
             .items_center()
             .justify_center()
-            .border_2()
+            .when(is_group_target, |el| {
+                el.border(px(DROP_TARGET_BORDER_PX))
+            })
+            .when(!is_group_target, |el| el.border_2())
             .bg(rgb(effective_bg))
             .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
-            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+            .when(!is_group_target, |el| {
+                el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+            })
             .tooltip(simple_tooltip_builder(tooltip, colors))
             .on_mouse_down(
                 MouseButton::Left,
@@ -2142,14 +2220,14 @@ fn render_condensed_sidebar_panel(
                 let is_dragged_folder =
                     active_visual_drag.is_some_and(|drag| drag.is_dragging_folder(folder_id));
                 let border_color = if is_drop_into_folder {
-                    colors.border_accent
+                    colors.accent_primary
                 } else if *collapsed && *has_unread_attention {
                     colors.status_attention
                 } else {
                     colors.border_subtle
                 };
                 let bg_color = if is_drop_into_folder {
-                    colors.bg_surface_active
+                    drop_target_bg_color(colors)
                 } else {
                     colors.bg_surface
                 };
@@ -2172,11 +2250,16 @@ fn render_condensed_sidebar_panel(
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .border_2()
+                    .when(is_drop_into_folder, |el| {
+                        el.border(px(DROP_TARGET_BORDER_PX))
+                    })
+                    .when(!is_drop_into_folder, |el| el.border_2())
                     .border_color(rgb(border_color))
                     .bg(rgb(bg_color))
                     .when(is_dragged_folder, |el| el.opacity(DRAGGED_SESSION_OPACITY))
-                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .when(!is_drop_into_folder, |el| {
+                        el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    })
                     .tooltip(simple_tooltip_builder(tooltip, colors))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2580,12 +2663,12 @@ pub(crate) fn render_sidebar_panel(
             colors,
         );
         let row_border_color = if is_group_target {
-            colors.border_accent
+            colors.accent_primary
         } else {
             palette.border_color.unwrap_or(colors.bg_panel)
         };
         let row_bg_hex = if is_group_target {
-            colors.bg_surface_active
+            drop_target_bg_color(colors)
         } else {
             palette.bg_color
         };
@@ -2676,11 +2759,16 @@ pub(crate) fn render_sidebar_panel(
             .py_1()
             .rounded_md()
             .cursor_pointer()
-            .border_2()
+            .when(is_group_target, |el| {
+                el.border(px(DROP_TARGET_BORDER_PX))
+            })
+            .when(!is_group_target, |el| el.border_2())
             .border_color(rgb(row_border_color))
             .bg(rgb(row_bg_hex))
             .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
-            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+            .when(!is_group_target, |el| {
+                el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
@@ -2773,20 +2861,11 @@ pub(crate) fn render_sidebar_panel(
                     ),
             )
             .when(is_group_target, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .right_1p5()
-                        .top_0p5()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(rgb(colors.accent_primary))
-                        .text_size(px(theme::SIDEBAR_META_FONT_PX))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(accent_foreground))
-                        .child(GROUP_INTO_FOLDER_BADGE_LABEL),
-                )
+                el.child(render_drop_target_badge(
+                    GROUP_INTO_FOLDER_BADGE_LABEL,
+                    colors,
+                    accent_foreground,
+                ))
             })
             .when(show_drop_before, |el| {
                 el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
@@ -2831,14 +2910,14 @@ pub(crate) fn render_sidebar_panel(
                 let is_renaming_folder = folder_rename.is_some();
                 let chevron = if *collapsed { "▸" } else { "▾" };
                 let header_border_color = if is_drop_into_folder {
-                    colors.border_accent
+                    colors.accent_primary
                 } else if *collapsed && *has_unread_attention {
                     colors.status_attention
                 } else {
                     colors.bg_panel
                 };
                 let header_bg_color = if is_drop_into_folder {
-                    colors.bg_surface_active
+                    drop_target_bg_color(colors)
                 } else {
                     colors.bg_surface
                 };
@@ -2879,11 +2958,16 @@ pub(crate) fn render_sidebar_panel(
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .border_2()
+                    .when(is_drop_into_folder, |el| {
+                        el.border(px(DROP_TARGET_BORDER_PX))
+                    })
+                    .when(!is_drop_into_folder, |el| el.border_2())
                     .border_color(rgb(header_border_color))
                     .bg(rgb(header_bg_color))
                     .when(is_dragged_folder, |el| el.opacity(DRAGGED_SESSION_OPACITY))
-                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .when(!is_drop_into_folder, |el| {
+                        el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
@@ -2991,6 +3075,13 @@ pub(crate) fn render_sidebar_panel(
                                     .child("×"),
                             ),
                     )
+                    .when(is_drop_into_folder, |el| {
+                        el.child(render_drop_target_badge(
+                            MOVE_INTO_FOLDER_BADGE_LABEL,
+                            colors,
+                            accent_foreground,
+                        ))
+                    })
                     .when(show_drop_before, |el| {
                         el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
                     })
@@ -4935,6 +5026,55 @@ mod tests {
         assert!(
             !sidebar_prod.contains(".truncate("),
             "GPUI 0.2.2 forbids .truncate() in sidebar.rs"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_reorder_visual_feedback_uses_chunky_insertion_bar_and_accent_drop_highlights()
+    -> Result<(), owo_mux_core::CoreError> {
+        const {
+            assert!(super::DROP_INDICATOR_HEIGHT_PX == 4.0);
+            assert!(super::DROP_INDICATOR_OUTSET_PX == 4.0);
+            assert!(super::DROP_INDICATOR_CAP_SIZE_PX == 8.0);
+            assert!(super::DROP_TARGET_BORDER_PX == 3.0);
+            assert!(super::DROP_TARGET_BG_TINT_ALPHA >= 0.20);
+            assert!(super::DROP_TARGET_BG_TINT_ALPHA <= 0.25);
+            assert!(super::DRAGGED_SESSION_OPACITY == 0.40);
+        }
+        assert_eq!(super::GROUP_INTO_FOLDER_BADGE_LABEL, "Group into folder");
+        assert_eq!(super::MOVE_INTO_FOLDER_BADGE_LABEL, "Move into folder");
+
+        let colors = ThemeColors::from_preset(ThemePreset::Midnight);
+        let target_bg = super::drop_target_bg_color(colors);
+        assert_eq!(
+            target_bg,
+            theme::blend_rgb(
+                colors.bg_surface_active,
+                colors.accent_primary,
+                super::DROP_TARGET_BG_TINT_ALPHA,
+            )
+        );
+        assert_ne!(
+            target_bg, colors.bg_surface_active,
+            "drop-target background must be visibly accent-tinted over bg_surface_active"
+        );
+
+        let halo = super::drop_insertion_bar_halo(colors.accent_primary);
+        assert_eq!(halo.len(), 1);
+        assert!(f32::from(halo[0].blur_radius) > 0.0);
+
+        let sidebar_prod = include_str!("sidebar.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing sidebar source"))?;
+        assert!(
+            sidebar_prod.contains("MOVE_INTO_FOLDER_BADGE_LABEL"),
+            "Expanded folder header must render Move into folder badge on IntoFolder drop target"
+        );
+        assert!(
+            sidebar_prod.contains("border(px(DROP_TARGET_BORDER_PX))"),
+            "Drop targets must use a 3 px accent_primary border"
         );
         Ok(())
     }
