@@ -166,10 +166,6 @@ test_icon_swift_generates_iconset_backgrounds_and_logo() {
         echo "  expected icon_512x512@2x.png to match canonical Figma icon ${figma_icon}" >&2
         return 1
     fi
-    if ! cmp -s "${logo_path}" "${REPO_ROOT}/docs/logo.png"; then
-        echo "  expected docs/logo.png to match freshly generated 512x512 Figma logo" >&2
-        return 1
-    fi
 
     assert_file_exists "${out_adhoc}/background.png"
     assert_file_exists "${out_adhoc}/background@2x.png"

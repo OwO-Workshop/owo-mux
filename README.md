@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/logo.png" width="160" alt="OwO Mux logo: a matte-black Apple squircle with an OwO terminal face and satin-brass accent"></p>
+<p align="center"><img src="docs/logo.png" width="160" alt="OwO Mux logo: a violet gradient squircle with an OwO face and 2x2 terminal grid"></p>
 
 # OwO Mux
 
