@@ -58,6 +58,19 @@ pub(crate) const fn debug_hud_top_offset_px(ambient_visible: bool) -> f32 {
     }
 }
 
+/// Computes the vertical top offset in logical pixels for `#debug-hud-right`, clearing both the
+/// Ambient bar and the floating top-right product logo when the Right Context Drawer is closed.
+pub(crate) const fn debug_hud_right_top_offset_px(
+    ambient_visible: bool,
+    right_drawer_open: bool,
+) -> f32 {
+    if ambient_visible || !right_drawer_open {
+        AMBIENT_SLIVER_HEIGHT_PX + DEBUG_HUD_EDGE_INSET_PX
+    } else {
+        DEBUG_HUD_EDGE_INSET_PX
+    }
+}
+
 /// Computes the bottom-relative pixel offset for a horizontal frame-budget guide line inside the bar chart.
 pub(crate) fn debug_hud_guide_bottom_px(threshold_ms: f32) -> f32 {
     let ratio = (threshold_ms / FRAME_TIME_GRAPH_CEILING_MS).clamp(0.0, 1.0);
@@ -352,11 +365,12 @@ pub(crate) fn render_debug_hud_left_overlay(
 pub(crate) fn render_debug_hud_right_overlay(
     snapshot: &DebugHudSnapshot,
     ambient_visible: bool,
+    right_drawer_open: bool,
     colors: ThemeColors,
     _window: &mut Window,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
-    let top_px = debug_hud_top_offset_px(ambient_visible);
+    let top_px = debug_hud_right_top_offset_px(ambient_visible, right_drawer_open);
     let good_guide_bottom = debug_hud_guide_bottom_px(FRAME_TIME_GOOD_MAX_MS);
     let warn_guide_bottom = debug_hud_guide_bottom_px(FRAME_TIME_WARN_MAX_MS);
 
@@ -576,8 +590,9 @@ mod tests {
     };
 
     use super::{
-        DEBUG_HUD_EDGE_INSET_PX, debug_hud_guide_bottom_px, debug_hud_tier_color,
-        debug_hud_top_offset_px, format_debug_hud_host_metrics_line, format_debug_hud_session_line,
+        DEBUG_HUD_EDGE_INSET_PX, debug_hud_guide_bottom_px, debug_hud_right_top_offset_px,
+        debug_hud_tier_color, debug_hud_top_offset_px, format_debug_hud_host_metrics_line,
+        format_debug_hud_session_line,
     };
     use crate::theme::AMBIENT_SLIVER_HEIGHT_PX;
 
@@ -586,6 +601,22 @@ mod tests {
         assert_eq!(debug_hud_top_offset_px(false), DEBUG_HUD_EDGE_INSET_PX);
         assert_eq!(
             debug_hud_top_offset_px(true),
+            AMBIENT_SLIVER_HEIGHT_PX + DEBUG_HUD_EDGE_INSET_PX
+        );
+        assert_eq!(
+            debug_hud_right_top_offset_px(false, true),
+            DEBUG_HUD_EDGE_INSET_PX
+        );
+        assert_eq!(
+            debug_hud_right_top_offset_px(false, false),
+            AMBIENT_SLIVER_HEIGHT_PX + DEBUG_HUD_EDGE_INSET_PX
+        );
+        assert_eq!(
+            debug_hud_right_top_offset_px(true, true),
+            AMBIENT_SLIVER_HEIGHT_PX + DEBUG_HUD_EDGE_INSET_PX
+        );
+        assert_eq!(
+            debug_hud_right_top_offset_px(true, false),
             AMBIENT_SLIVER_HEIGHT_PX + DEBUG_HUD_EDGE_INSET_PX
         );
 
