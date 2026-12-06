@@ -14377,7 +14377,7 @@ impl CockpitShell {
         for id in
             built_in_surface_session_ids(self.runtime.controller(), MuxBuiltInSurface::Ambient)
         {
-            self.close_session_inner(id, cx)?;
+            self.close_session_inner(id, None, false, cx)?;
         }
         self.sync_modal_webview_occlusion();
         self.reschedule_deadline_timer(cx);
@@ -18956,7 +18956,7 @@ impl CockpitShell {
             self.runtime.controller(),
             MuxBuiltInSurface::SessionTracker,
         ) {
-            self.close_session_inner(id, cx)?;
+            self.close_session_inner(id, None, false, cx)?;
         }
         self.sync_modal_webview_occlusion();
         self.reschedule_deadline_timer(cx);
