@@ -885,7 +885,7 @@ enum ShortcutStripAction {
     NewSession,
     /// Toggles the Cmd+K fuzzy search & command palette (`Cmd+K`).
     ToggleCommandPalette,
-    /// Toggles the multi-Host System Monitor modal (`Cmd+S`).
+    /// Toggles the built-in multi-Host System Monitor WebView Session (`Cmd+S`).
     ToggleSystemMonitor,
     /// Cycles Left Sidebar and Right Drawer across all 4 panel layout states (`Cmd+B`).
     CyclePanelLayout,

@@ -1407,7 +1407,7 @@ pub(crate) fn render_buddy_character_picker(
 /// Action triggered by clicking one of the Condensed Left Sessions Sidebar footer icon buttons (`RULE-027`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarFooterAction {
-    /// Toggles the multi-Host System Monitor modal (`⌘S`).
+    /// Toggles the built-in multi-Host System Monitor WebView Session (`⌘S`).
     ToggleSystemMonitor,
     /// Cycles Left Sidebar and Right Drawer across all 4 panel layout states (`⌘B`).
     CyclePanelLayout,

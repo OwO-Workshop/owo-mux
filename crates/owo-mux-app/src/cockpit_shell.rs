@@ -106,8 +106,10 @@ use owo_mux_core::{
 
 use owo_mux_core::{
     KanbanSnapshotInput, KanbanWebViewAction, SessionTrackerSnapshotInput,
-    SessionTrackerWebViewAction, build_kanban_webview_snapshot,
-    build_session_tracker_webview_snapshot, built_in_surface_session_ids,
+    SessionTrackerWebViewAction, SystemMonitorHostSummary, SystemMonitorSnapshotInput,
+    SystemMonitorWebViewAction, build_kanban_webview_snapshot,
+    build_session_tracker_webview_snapshot, build_system_monitor_webview_snapshot,
+    built_in_surface_session_ids,
     is_built_in_surface_active, mux_settings_session_ids, mux_settings_ui_state,
     plan_mux_settings_open,
 };
@@ -148,11 +150,11 @@ use crate::panels::{
     AddonLifecycleState, AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps,
     ArtifactPanelHost, ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState,
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CenterStageWebViewHost,
-    CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome, MonitorHostPill,
+    CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome,
     PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
     RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
     SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget, SidebarItemSpan,
-    SpeakFilterTab, SystemMonitorRenderProps, SystemMonitorState, TicketsPanelState,
+    SpeakFilterTab, SystemMonitorState, TicketsPanelState,
     TranscriptsPanelState, active_builtin_icon_for_session, apply_buddy_picker_sprite,
     artifact_row_subtitle, compute_artifact_preview_layout, detect_completed_tickets,
     detect_installed_agents, drop_slot_to_target_index, error_should_offer_configure_hosts,
@@ -160,7 +162,7 @@ use crate::panels::{
     render_buddy_character_picker, render_center_column_product_logo_overlay,
     render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
     render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
-    render_sidebar_panel, render_status_bar, render_system_monitor_modal,
+    render_sidebar_panel, render_status_bar,
     render_toast_overlay, sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
     select_buddy_picker_local_pack, select_buddy_picker_pack,
     toggle_buddy_character_picker_with_local_pack, uses_link_card_preview,
@@ -597,8 +599,6 @@ struct FrameDirtyInputs {
     tickets_modal_visible: bool,
     /// Bottom Status Bar usage cache or Keep Alive environment changed.
     status_bar_changed: bool,
-    /// Cmd+S System Monitor modal overlay is currently visible.
-    system_monitor_visible: bool,
     /// Local Artifact hot-reload revision or error updated.
     artifact_reload_changed: bool,
 }
@@ -655,9 +655,6 @@ const fn route_panel_dirty_mask(inputs: FrameDirtyInputs) -> PanelDirtyMask {
     }
     if inputs.status_bar_changed {
         mask = mask.union(PanelDirtyMask::STATUS_BAR);
-        if inputs.system_monitor_visible {
-            mask = mask.union(PanelDirtyMask::SHELL_CHROME);
-        }
     }
     if inputs.artifact_reload_changed {
         mask = mask.union(PanelDirtyMask::RIGHT_DRAWER);
@@ -1125,11 +1122,11 @@ pub struct CockpitShell {
     close_confirm_modal: Option<CloseSessionConfirmModal>,
     /// `true` while the multi-line paste prompt is open; the macOS sheet opens a tick later, so without it a quick double Cmd+V pastes twice.
     paste_confirm_pending: bool,
-    /// Active Cmd+S multi-Host System Monitor modal state, present only while open.
+    /// Live per-Host telemetry state for the built-in `owo-mux://system-monitor` WebView Session.
     system_monitor: Option<SystemMonitorState>,
-    /// Background 1 Hz Utility-QoS polling task active strictly while `system_monitor` is open (0 Hz when closed).
+    /// Background 1 Hz Utility-QoS polling task active strictly while `owo-mux://system-monitor` is visible and focused (0 Hz otherwise).
     system_monitor_poll_task: Option<Task<()>>,
-    /// Monotonic generation counter invalidating in-flight System Monitor samples on Host switch or modal close.
+    /// Monotonic generation counter invalidating in-flight System Monitor samples on Host switch, unfocus, or Session close.
     system_monitor_generation: u64,
     /// Per-`(HostId, QuotaProvider)` cached plan usage state powering the Bottom Status Bar without cross-provider bleed.
     status_bar_usage_by_host: BTreeMap<(HostId, QuotaProvider), CachedHostUsage>,
@@ -1601,6 +1598,7 @@ impl CockpitShell {
             shell.sync_stage_rect_from_window(window);
             shell.stage_rect_hub.update_window_active(is_active);
             shell.sync_status_bar_usage_poll_task(cx);
+            shell.sync_system_monitor_poll_lifecycle(cx);
             shell.reschedule_deadline_timer(cx);
             cx.notify();
         });
@@ -2021,6 +2019,8 @@ impl CockpitShell {
         shell.sync_last_error_toast(startup_ms);
         shell.sync_terminal_bridge(startup_ms);
         shell.sync_status_bar_usage_poll_task(cx);
+        shell.sync_center_stage_to_active_session();
+        shell.sync_system_monitor_poll_lifecycle(cx);
         if shell.should_probe_speak_bridge() {
             shell.refresh_speak_transcripts_inner(false, false, cx);
         }
@@ -6510,6 +6510,7 @@ impl CockpitShell {
                 self.persist_sessions_now();
                 self.sync_stage_rect_sessions();
                 self.sync_active_session_repo(cx);
+                self.sync_system_monitor_poll_lifecycle(cx);
                 self.sync_terminal_bridge(self.elapsed_ms());
                 self.sync_center_stage_to_active_session();
                 if let Some(window) = window {
@@ -6584,6 +6585,13 @@ impl CockpitShell {
         {
             self.notify_panels(PanelDirtyMask::AMBIENT, cx);
         }
+        let was_system_monitor = self
+            .runtime
+            .controller()
+            .session(session_id)
+            .is_some_and(|session| {
+                session.built_in_webview == Some(MuxBuiltInSurface::SystemMonitor)
+            });
         let local_host_id = self.runtime.local_host_id().clone();
         let closed_history_entry = capture_closed_session_history_entry(
             self.runtime.controller(),
@@ -6610,6 +6618,9 @@ impl CockpitShell {
         if removed_from_controller {
             if was_kanban {
                 self.selected_kanban_ticket_id = None;
+            }
+            if was_system_monitor {
+                self.clear_system_monitor_state();
             }
             if self.in_flight_artifact_probe_session == Some(session_id) {
                 self.artifact_probe_generation = self.artifact_probe_generation.saturating_add(1);
@@ -6640,6 +6651,7 @@ impl CockpitShell {
             self.persist_sessions_now();
             self.sync_stage_rect_sessions();
             self.sync_active_session_repo(cx);
+            self.sync_system_monitor_poll_lifecycle(cx);
             self.sync_tickets_to_controller();
             if was_active
                 && self
@@ -6736,7 +6748,6 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.runtime.cancel_pending_prompt_edits();
-        self.clear_system_monitor_state();
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
@@ -6827,6 +6838,7 @@ impl CockpitShell {
         }
         self.sync_stage_rect_sessions();
         self.sync_active_session_repo(cx);
+        self.sync_system_monitor_poll_lifecycle(cx);
         self.sync_terminal_bridge(self.elapsed_ms());
         if self.terminal_bridge.is_some() {
             self.reschedule_deadline_timer_if_sooner(cx);
@@ -7707,7 +7719,10 @@ impl CockpitShell {
             command_palette_open: self.command_palette.is_some(),
             icon_picker_open: self.buddy_picker.is_some(),
             ambient_picker_open,
-            system_monitor_open: self.system_monitor.is_some(),
+            system_monitor_open: is_built_in_surface_active(
+                self.runtime.controller(),
+                MuxBuiltInSurface::SystemMonitor,
+            ),
             session_tracker_open,
             runbook_popover_ticket_id: self.tickets.active_runbook_popover_ticket_id().cloned(),
             debug_hud_open: self.debug_hud_open,
@@ -8041,10 +8056,13 @@ impl CockpitShell {
                 )
             }
             UiNavigationTarget::SystemMonitor { open } => {
-                if open {
-                    self.open_system_monitor_headless(cx);
+                let result = if open {
+                    self.open_system_monitor_inner(None, cx)
                 } else {
-                    self.close_system_monitor_state(cx);
+                    self.close_system_monitor_inner(cx)
+                };
+                if let Err(err) = result {
+                    return (Err(ControlError::Core(err)), true);
                 }
                 self.pending_terminal_focus = true;
                 cx.notify();
@@ -8226,13 +8244,12 @@ impl CockpitShell {
         }
     }
 
-    /// Immediately closes any open full-window modal overlays (`command_palette`, `system_monitor`, `close_confirm_modal`)
+    /// Immediately closes any open full-window modal overlays (`command_palette`, `close_confirm_modal`)
     /// and restores native `WKWebView`/ambient occlusion state (`RULE-027`).
     fn close_full_window_modals_immediately(&mut self, cx: &mut Context<Self>) {
         let had_modal = self.has_open_modal_overlay();
         self.command_palette = None;
         self.close_confirm_modal = None;
-        self.clear_system_monitor_state();
         self.tickets.dismiss_runbook_popover();
         self.sync_modal_webview_occlusion();
         if had_modal {
@@ -8430,6 +8447,7 @@ impl CockpitShell {
                 let selected_host_id = monitor.selected_host_id().clone();
                 if let Some(snapshot) = self.sim_system_metrics.get(&selected_host_id).cloned() {
                     monitor.apply_snapshot(snapshot);
+                    let _ = self.push_built_in_webview_snapshot_if_active(true);
                 }
             }
         } else {
@@ -8448,11 +8466,11 @@ impl CockpitShell {
                 route_panel_dirty_mask(FrameDirtyInputs {
                     chrome_dirty: true,
                     status_bar_changed: true,
-                    system_monitor_visible: self.system_monitor.is_some(),
                     ..Default::default()
                 }),
                 cx,
             );
+            let _ = self.push_built_in_webview_snapshot_if_active(false);
         }
         self.reschedule_deadline_timer_if_sooner(cx);
         cx.notify();
@@ -8562,10 +8580,11 @@ impl CockpitShell {
         self.maybe_refresh_active_daily_audit(true, cx);
 
         let active_host_id = self.active_status_bar_host_id();
-        if self
-            .system_monitor
-            .as_ref()
-            .is_some_and(|monitor| monitor.selected_host_id() != &active_host_id)
+        if self.is_system_monitor_actively_visible()
+            && self
+                .system_monitor
+                .as_ref()
+                .is_some_and(|monitor| monitor.selected_host_id() != &active_host_id)
         {
             self.restart_system_monitor_poll_task(cx);
         }
@@ -8672,12 +8691,12 @@ impl CockpitShell {
                         shell
                             .last_system_metrics_by_host
                             .insert(active_host_id.clone(), snapshot.clone());
-                        let mut modal_updated = false;
+                        let mut monitor_updated = false;
                         if let Some(monitor) = shell.system_monitor.as_mut()
                             && monitor.selected_host_id() == &active_host_id
                         {
                             monitor.apply_snapshot(snapshot);
-                            modal_updated = true;
+                            monitor_updated = true;
                         }
                         let mut usage_changed = false;
                         if shell.bridges_config.usage_pill_enabled {
@@ -8734,7 +8753,7 @@ impl CockpitShell {
                             || usage_changed
                             || context_changed
                             || telemetry_changed
-                            || modal_updated
+                            || monitor_updated
                         {
                             shell.notify_panels(
                                 route_panel_dirty_mask(FrameDirtyInputs {
@@ -8743,13 +8762,12 @@ impl CockpitShell {
                                         || usage_changed
                                         || context_changed
                                         || telemetry_changed,
-                                    system_monitor_visible: modal_updated,
                                     ..Default::default()
                                 }),
                                 cx,
                             );
-                            if modal_updated {
-                                cx.notify();
+                            if monitor_updated {
+                                let _ = shell.push_built_in_webview_snapshot_if_active(true);
                             }
                         }
                     }
@@ -8780,24 +8798,23 @@ impl CockpitShell {
                             );
                             false
                         };
-                        let mut modal_updated = false;
+                        let mut monitor_updated = false;
                         if let Some(monitor) = shell.system_monitor.as_mut()
                             && monitor.selected_host_id() == &active_host_id
                         {
                             monitor.apply_error(active_host_id.clone(), err.to_string());
-                            modal_updated = true;
+                            monitor_updated = true;
                         }
-                        if changed || modal_updated {
+                        if changed || monitor_updated {
                             shell.notify_panels(
                                 route_panel_dirty_mask(FrameDirtyInputs {
                                     status_bar_changed: changed,
-                                    system_monitor_visible: modal_updated,
                                     ..Default::default()
                                 }),
                                 cx,
                             );
-                            if modal_updated {
-                                cx.notify();
+                            if monitor_updated {
+                                let _ = shell.push_built_in_webview_snapshot_if_active(true);
                             }
                         }
                     }
@@ -9284,6 +9301,7 @@ impl CockpitShell {
                 }
                 self.persist_settings_now();
                 self.reconcile_lid_sleep_override(cx);
+                let _ = self.push_built_in_webview_snapshot_if_active(true);
                 cx.notify();
                 Ok(())
             }
@@ -9359,7 +9377,7 @@ impl CockpitShell {
         }
     }
 
-    /// Returns `true` while the `⌘S` System Monitor modal is actively polling `host_id` at 1 Hz.
+    /// Returns `true` while the `⌘S` System Monitor WebView Session is actively polling `host_id` at 1 Hz.
     fn is_system_monitor_polling_host(&self, host_id: &HostId) -> bool {
         self.system_monitor_poll_task.is_some()
             && self
@@ -10075,16 +10093,19 @@ impl CockpitShell {
             }
         }
 
-        if self
-            .system_monitor
-            .as_ref()
-            .is_some_and(|monitor| monitor.selected_host_id() == host_id)
-        {
-            let local_host_id = self.runtime.local_host_id().clone();
-            if let Some(monitor) = self.system_monitor.as_mut() {
-                monitor.select_host(local_host_id);
+        if let Some(monitor) = self.system_monitor.as_mut() {
+            monitor.remove_host(host_id);
+            if monitor.selected_host_id() == host_id {
+                let local_host_id = self.runtime.local_host_id().clone();
+                monitor.select_host(local_host_id.clone());
+                if let Some(cached) = self.last_system_metrics_by_host.get(&local_host_id) {
+                    monitor.apply_snapshot(cached.clone());
+                }
+                if self.is_system_monitor_actively_visible() {
+                    self.restart_system_monitor_poll_task(cx);
+                    let _ = self.push_built_in_webview_snapshot_if_active(true);
+                }
             }
-            self.restart_system_monitor_poll_task(cx);
         }
 
         self.cached_snapshot = None;
@@ -12286,10 +12307,10 @@ impl CockpitShell {
                 if changed {
                     let mask = route_panel_dirty_mask(FrameDirtyInputs {
                         status_bar_changed: true,
-                        system_monitor_visible: shell.system_monitor.is_some(),
                         ..Default::default()
                     });
                     shell.notify_panels(mask, cx);
+                    let _ = shell.push_built_in_webview_snapshot_if_active(false);
                 }
                 shell.reconcile_lid_sleep_override(cx);
                 if std::mem::replace(&mut shell.power_probe_requeue, false)
@@ -13251,6 +13272,63 @@ impl CockpitShell {
                 now_epoch_ms,
             });
         }
+        if surface == MuxBuiltInSurface::SystemMonitor {
+            let controller = self.runtime.controller();
+            let connection_statuses = self.build_host_connection_statuses();
+            let hosts: Vec<SystemMonitorHostSummary> = controller
+                .hosts()
+                .iter()
+                .map(|host| {
+                    let status = connection_statuses.get(&host.id).cloned().unwrap_or(
+                        if matches!(host.kind, HostKind::Local) {
+                            HostConnectionStatus::Local
+                        } else {
+                            HostConnectionStatus::Disconnected
+                        },
+                    );
+                    SystemMonitorHostSummary {
+                        id: host.id.clone(),
+                        label: host.label.clone(),
+                        connection_status: status,
+                    }
+                })
+                .collect();
+            let selected_host_id = self
+                .system_monitor
+                .as_ref()
+                .map(|m| m.selected_host_id().clone())
+                .unwrap_or_else(|| self.runtime.local_host_id().clone());
+            let snapshot = self
+                .system_monitor
+                .as_ref()
+                .and_then(|m| m.selected_snapshot())
+                .or_else(|| self.last_system_metrics_by_host.get(&selected_host_id));
+            let error = self
+                .system_monitor
+                .as_ref()
+                .and_then(|m| m.selected_error());
+            let loading = self
+                .system_monitor
+                .as_ref()
+                .is_some_and(SystemMonitorState::is_loading);
+            let keep_alive_summary = self
+                .keep_alive
+                .summary(controller.hosts(), controller.sessions());
+            let keep_alive_awake_secs = self
+                .keep_alive_enabled_since
+                .map(|since| since.elapsed().as_secs());
+            return build_system_monitor_webview_snapshot(&SystemMonitorSnapshotInput {
+                theme: self.theme_preset.as_str(),
+                selected_host_id: &selected_host_id,
+                hosts: &hosts,
+                snapshot,
+                error,
+                loading,
+                keep_alive_summary: &keep_alive_summary,
+                keep_alive_awake_secs,
+                sessions: controller.sessions(),
+            });
+        }
         let controller = self.runtime.controller();
         let mut root = BTreeMap::new();
         root.insert("surface".into(), surface.to_json());
@@ -13391,6 +13469,21 @@ impl CockpitShell {
                         }
                     }
                 }
+                BuiltInWebViewMessage::Action {
+                    surface: MuxBuiltInSurface::SystemMonitor,
+                    name,
+                    payload,
+                } if active_surface == MuxBuiltInSurface::SystemMonitor => {
+                    match SystemMonitorWebViewAction::from_built_in_action(&name, &payload) {
+                        Ok(action) => {
+                            changed |= self.handle_system_monitor_webview_action(action, cx);
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            changed = true;
+                        }
+                    }
+                }
                 BuiltInWebViewMessage::Action { .. } => {}
             }
         }
@@ -13504,6 +13597,41 @@ impl CockpitShell {
             KanbanWebViewAction::OpenExternalUrl { url } => {
                 self.open_safe_ticket_url(&url, cx);
                 false
+            }
+        }
+    }
+
+    /// Executes one validated [`SystemMonitorWebViewAction`] received over the `owo-mux://system-monitor` JS bridge.
+    fn handle_system_monitor_webview_action(
+        &mut self,
+        action: SystemMonitorWebViewAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match action {
+            SystemMonitorWebViewAction::SelectHost { host_id } => {
+                let host_registered = self
+                    .runtime
+                    .controller()
+                    .hosts()
+                    .iter()
+                    .any(|host| host.id == host_id);
+                if !host_registered {
+                    return false;
+                }
+                self.select_system_monitor_host(host_id, cx);
+                true
+            }
+            SystemMonitorWebViewAction::Refresh => {
+                if let Some(monitor) = self.system_monitor.as_mut() {
+                    monitor.mark_loading();
+                }
+                self.restart_system_monitor_poll_task(cx);
+                let _ = self.push_built_in_webview_snapshot_if_active(true);
+                true
+            }
+            SystemMonitorWebViewAction::ToggleKeepAlive => {
+                self.toggle_keep_alive_setting(cx);
+                true
             }
         }
     }
@@ -15999,10 +16127,6 @@ impl CockpitShell {
             self.handle_close_session_confirm_key_down(event, window, cx);
             return;
         }
-        if self.system_monitor.is_some() {
-            self.handle_system_monitor_key_down(event, window, cx);
-            return;
-        }
         if self.command_palette.is_some() {
             self.handle_command_palette_key_down(event, window, cx);
             return;
@@ -17531,7 +17655,6 @@ impl CockpitShell {
     /// Returns `true` while any full-window modal overlay is open and native `WKWebView`s must stay occluded.
     pub(crate) fn has_open_modal_overlay(&self) -> bool {
         self.command_palette.is_some()
-            || self.system_monitor.is_some()
             || self.close_confirm_modal.is_some()
     }
 
@@ -17581,7 +17704,7 @@ impl CockpitShell {
         self.toggle_tickets_kanban(window, cx);
     }
 
-    /// GPUI action handler toggling the multi-Host System Monitor modal (`Cmd+S` / menu).
+    /// GPUI action handler toggling the built-in multi-Host System Monitor WebView Session (`Cmd+S` / menu).
     fn handle_toggle_system_monitor(
         &mut self,
         _: &ToggleSystemMonitor,
@@ -17591,22 +17714,27 @@ impl CockpitShell {
         self.toggle_system_monitor(window, cx);
     }
 
-    /// Toggles the multi-Host System Monitor modal open or closed (`Cmd+S`).
+    /// Toggles the built-in `owo-mux://system-monitor` WebView Session open/focused or closed (`Cmd+S`).
     pub(crate) fn toggle_system_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_confirm_modal.is_some() {
             return;
         }
-        if self.system_monitor.is_some() {
+        if is_built_in_surface_active(
+            self.runtime.controller(),
+            MuxBuiltInSurface::SystemMonitor,
+        ) {
             self.close_system_monitor(window, cx);
         } else {
-            self.open_system_monitor_headless(cx);
-            self.focus_handle.focus(window);
-            cx.notify();
+            self.open_system_monitor(window, cx);
         }
     }
 
-    /// Opens the System Monitor modal targeting the active Session's Host (or local Host) and starts background E-core polling.
-    pub(crate) fn open_system_monitor_headless(&mut self, cx: &mut Context<Self>) {
+    /// Shared state transition opening/focusing the built-in `owo-mux://system-monitor` WebView Session (`RULE-027`).
+    fn open_system_monitor_inner(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
         self.runtime.cancel_pending_prompt_edits();
         self.close_full_window_modals_immediately(cx);
         self.dismiss_transient_overlays();
@@ -17620,49 +17748,104 @@ impl CockpitShell {
             .and_then(|id| controller.session(id))
             .map(|session| session.host_id.clone())
             .unwrap_or_else(|| self.runtime.local_host_id().clone());
-        let mut monitor = SystemMonitorState::new(initial_host_id.clone());
-        if let Some(cached) = self.last_system_metrics_by_host.get(&initial_host_id) {
-            monitor.apply_snapshot(cached.clone());
-        }
-        self.system_monitor = Some(monitor);
-        self.sync_modal_webview_occlusion();
+        self.ensure_system_monitor_state(initial_host_id);
+        self.open_built_in_webview_session(MuxBuiltInSurface::SystemMonitor, window, cx)?;
         self.reschedule_deadline_timer(cx);
-        self.restart_system_monitor_poll_task(cx);
+        Ok(())
+    }
+
+    /// Opens or focuses the built-in `owo-mux://system-monitor` WebView Session.
+    pub(crate) fn open_system_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = self.open_system_monitor_inner(Some(window), cx) {
+            self.last_error = Some(err.to_string());
+        }
         cx.notify();
     }
 
-    /// Closes the System Monitor modal, stops background polling immediately (0 Hz), and restores terminal focus.
+    /// Shared state transition closing any open `owo-mux://system-monitor` built-in WebView Session (`RULE-027`).
+    fn close_system_monitor_inner(&mut self, cx: &mut Context<Self>) -> Result<(), CoreError> {
+        for id in built_in_surface_session_ids(
+            self.runtime.controller(),
+            MuxBuiltInSurface::SystemMonitor,
+        ) {
+            self.close_session_inner(id, None, false, cx)?;
+        }
+        self.clear_system_monitor_state();
+        self.sync_modal_webview_occlusion();
+        self.reschedule_deadline_timer(cx);
+        Ok(())
+    }
+
+    /// Closes any open `owo-mux://system-monitor` built-in WebView Session and restores terminal focus.
     pub(crate) fn close_system_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_system_monitor_state(cx);
+        if let Err(err) = self.close_system_monitor_inner(cx) {
+            self.last_error = Some(err.to_string());
+        }
         self.focus_handle.focus(window);
         cx.notify();
     }
 
-    /// Clears `system_monitor` and stops its background polling loop immediately (0 Hz), returning `true` if open (`RULE-027`).
-    fn clear_system_monitor_state(&mut self) -> bool {
-        let was_open = self.system_monitor.take().is_some();
+    /// Ensures `self.system_monitor` is initialized (hydrating from `last_system_metrics_by_host` when cached).
+    fn ensure_system_monitor_state(&mut self, initial_host_id: HostId) {
+        if self.system_monitor.is_none() {
+            let mut monitor = SystemMonitorState::new(initial_host_id.clone());
+            if let Some(cached) = self.last_system_metrics_by_host.get(&initial_host_id) {
+                monitor.apply_snapshot(cached.clone());
+            }
+            self.system_monitor = Some(monitor);
+        }
+    }
+
+    /// Clears `system_monitor` and stops its background polling loop immediately (0 Hz) (`RULE-027`).
+    fn clear_system_monitor_state(&mut self) {
+        self.system_monitor = None;
         self.system_monitor_poll_task = None;
         self.system_monitor_generation = self.system_monitor_generation.wrapping_add(1);
-        was_open
     }
 
-    /// Clears `system_monitor` state and cancels its background polling task without requiring a `Window`.
-    fn close_system_monitor_state(&mut self, cx: &mut Context<Self>) {
-        if self.clear_system_monitor_state() {
-            self.sync_modal_webview_occlusion();
-            self.reschedule_deadline_timer(cx);
+    /// Returns `true` strictly while the main window is focused and `owo-mux://system-monitor` is the active visible Center Stage view.
+    fn is_system_monitor_actively_visible(&self) -> bool {
+        self.window_is_active
+            && is_built_in_surface_active(
+                self.runtime.controller(),
+                MuxBuiltInSurface::SystemMonitor,
+            )
+            && self.center_webview.active_view().built_in_surface()
+                == Some(MuxBuiltInSurface::SystemMonitor)
+    }
+
+    /// Keeps 1 Hz background metrics polling running strictly while `owo-mux://system-monitor` is visible and focused (0 Hz otherwise).
+    fn sync_system_monitor_poll_lifecycle(&mut self, cx: &mut Context<Self>) {
+        if self.is_system_monitor_actively_visible() {
+            let local_host_id = self.runtime.local_host_id().clone();
+            self.ensure_system_monitor_state(local_host_id);
+            if self.system_monitor_poll_task.is_none() {
+                self.restart_system_monitor_poll_task(cx);
+            }
+            let _ = self.push_built_in_webview_snapshot_if_active(true);
+        } else if self.system_monitor_poll_task.is_some() {
+            self.system_monitor_poll_task = None;
+            self.system_monitor_generation = self.system_monitor_generation.wrapping_add(1);
         }
     }
 
-    /// Switches the open System Monitor modal to `host_id` and immediately polls that Host's live metrics.
+    /// Switches the System Monitor WebView Session to `host_id` and immediately polls that Host's live metrics.
     pub(crate) fn select_system_monitor_host(&mut self, host_id: HostId, cx: &mut Context<Self>) {
-        let Some(monitor) = self.system_monitor.as_mut() else {
-            return;
-        };
-        if !monitor.select_host(host_id) {
-            return;
+        if self.system_monitor.is_none() {
+            self.ensure_system_monitor_state(host_id);
+        } else if let Some(monitor) = self.system_monitor.as_mut() {
+            if !monitor.select_host(host_id.clone()) {
+                return;
+            }
+            if monitor.selected_snapshot().is_none()
+                && monitor.selected_error().is_none()
+                && let Some(cached) = self.last_system_metrics_by_host.get(&host_id)
+            {
+                monitor.apply_snapshot(cached.clone());
+            }
         }
         self.restart_system_monitor_poll_task(cx);
+        let _ = self.push_built_in_webview_snapshot_if_active(true);
         cx.notify();
     }
 
@@ -17690,7 +17873,7 @@ impl CockpitShell {
         }
     }
 
-    /// Starts (or replaces) the 1 Hz background `Utility`-QoS metrics polling loop strictly while the modal is open.
+    /// Starts (or replaces) the 1 Hz background `Utility`-QoS metrics polling loop strictly while `owo-mux://system-monitor` is visible and focused.
     fn restart_system_monitor_poll_task(&mut self, cx: &mut Context<Self>) {
         self.system_monitor_generation = self.system_monitor_generation.wrapping_add(1);
         self.system_monitor_poll_task = None;
@@ -17700,8 +17883,13 @@ impl CockpitShell {
                 let selected_host_id = monitor.selected_host_id().clone();
                 if let Some(snapshot) = self.sim_system_metrics.get(&selected_host_id).cloned() {
                     monitor.apply_snapshot(snapshot);
+                } else {
+                    monitor.clear_loading();
                 }
             }
+            return;
+        }
+        if !self.is_system_monitor_actively_visible() {
             return;
         }
         let Some(monitor) = self.system_monitor.as_ref() else {
@@ -17710,6 +17898,9 @@ impl CockpitShell {
         let generation = self.system_monitor_generation;
         let selected_host_id = monitor.selected_host_id().clone();
         let Some(target) = self.build_metrics_host_target(&selected_host_id) else {
+            if let Some(monitor) = self.system_monitor.as_mut() {
+                monitor.clear_loading();
+            }
             return;
         };
         let initial_prev_ticks = monitor.last_cpu_ticks(target.host_id()).or_else(|| {
@@ -17737,7 +17928,13 @@ impl CockpitShell {
                     if shell.system_monitor_generation != generation {
                         return false;
                     }
+                    if !shell.is_system_monitor_actively_visible() || shell.system_monitor.is_none()
+                    {
+                        shell.system_monitor_poll_task = None;
+                        return false;
+                    }
                     let Some(monitor) = shell.system_monitor.as_mut() else {
+                        shell.system_monitor_poll_task = None;
                         return false;
                     };
                     match result {
@@ -17762,7 +17959,13 @@ impl CockpitShell {
                             monitor.apply_error(target.host_id().clone(), err.to_string());
                         }
                     }
-                    cx.notify();
+                    let push_failed = shell.push_built_in_webview_snapshot_if_active(true);
+                    let mask = if push_failed {
+                        PanelDirtyMask::STATUS_BAR.union(PanelDirtyMask::SHELL_CHROME)
+                    } else {
+                        PanelDirtyMask::STATUS_BAR
+                    };
+                    shell.notify_panels(mask, cx);
                     true
                 });
                 if !matches!(keep_polling, Ok(true)) {
@@ -17773,49 +17976,6 @@ impl CockpitShell {
                     .await;
             }
         }));
-    }
-
-    /// Handles keyboard capture while the System Monitor modal is open (`Esc`/`⌘S` close, `Tab`/`←→` switch Host).
-    fn handle_system_monitor_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = event.keystroke.key.as_str();
-        let modifiers = to_key_modifiers(event.keystroke.modifiers);
-        let action = resolve_system_monitor_key_action(key, modifiers);
-        match action {
-            SystemMonitorKeyAction::PassThroughQuit => {}
-            SystemMonitorKeyAction::Close => {
-                cx.stop_propagation();
-                self.close_system_monitor(window, cx);
-            }
-            SystemMonitorKeyAction::RefreshAll => {
-                cx.stop_propagation();
-                self.refresh_all_and_redraw_terminal(cx);
-            }
-            SystemMonitorKeyAction::NextHost | SystemMonitorKeyAction::PrevHost => {
-                cx.stop_propagation();
-                let forward = matches!(action, SystemMonitorKeyAction::NextHost);
-                let host_ids: Vec<HostId> = self
-                    .runtime
-                    .controller()
-                    .hosts()
-                    .iter()
-                    .map(|host| host.id.clone())
-                    .collect();
-                if let Some(monitor) = self.system_monitor.as_mut()
-                    && monitor.cycle_host(&host_ids, forward)
-                {
-                    self.restart_system_monitor_poll_task(cx);
-                    cx.notify();
-                }
-            }
-            SystemMonitorKeyAction::Consume => {
-                cx.stop_propagation();
-            }
-        }
     }
 
     /// Toggles the built-in `owo-mux://kanban` WebView Session open/focused or closed.
@@ -17837,7 +17997,6 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> Result<(), CoreError> {
         self.runtime.cancel_pending_prompt_edits();
-        self.clear_system_monitor_state();
         self.command_palette = None;
         self.close_confirm_modal = None;
         self.dismiss_transient_overlays();
@@ -17959,7 +18118,6 @@ impl CockpitShell {
     /// before opening `Cmd+K` or `Cmd+Shift+S` (`RULE-027`).
     fn prepare_for_full_window_modal(&mut self) {
         self.runtime.cancel_pending_prompt_edits();
-        self.clear_system_monitor_state();
         self.close_confirm_modal = None;
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
@@ -20518,45 +20676,6 @@ impl Render for CockpitShell {
                     cx,
                 ))
             })
-            .when_some(self.system_monitor.as_ref(), |el, monitor| {
-                let connection_statuses = self.build_host_connection_statuses();
-                let monitor_hosts: Vec<MonitorHostPill> = controller
-                    .hosts()
-                    .iter()
-                    .map(|host| {
-                        let status = connection_statuses.get(&host.id).cloned().unwrap_or(
-                            if matches!(host.kind, HostKind::Local) {
-                                HostConnectionStatus::Local
-                            } else {
-                                HostConnectionStatus::Disconnected
-                            },
-                        );
-                        MonitorHostPill {
-                            id: host.id.clone(),
-                            label: host.label.clone(),
-                            connection_status: status,
-                        }
-                    })
-                    .collect();
-                let keep_alive_summary = self
-                    .keep_alive
-                    .summary(controller.hosts(), controller.sessions());
-                let keep_alive_awake_secs = self
-                    .keep_alive_enabled_since
-                    .map(|since| since.elapsed().as_secs());
-                el.child(render_system_monitor_modal(
-                    SystemMonitorRenderProps {
-                        state: monitor,
-                        hosts: &monitor_hosts,
-                        keep_alive_summary: &keep_alive_summary,
-                        keep_alive_awake_secs,
-                        viewport_width_px,
-                        viewport_height_px: f32::from(viewport_size.height),
-                    },
-                    colors,
-                    cx,
-                ))
-            })
             .when_some(toast_overlay, |el, overlay| el.child(overlay))
             .when_some(resize_drag_capture, |el, capture| el.child(capture))
             .when_some(sidebar_drag_capture, |el, capture| el.child(capture))
@@ -21743,59 +21862,6 @@ fn is_toggle_borderless_fullscreen_shortcut(key: &str, modifiers: KeyModifiers) 
         && !modifiers.control
         && !modifiers.alt
         && key.eq_ignore_ascii_case("f")
-}
-
-/// Keyboard routing outcome while the multi-Host System Monitor modal is open (`RULE-024`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SystemMonitorKeyAction {
-    /// Allow plain `Cmd+Q` to propagate to GPUI app quit.
-    PassThroughQuit,
-    /// Close the System Monitor modal (`Esc` or `Cmd+S`).
-    Close,
-    /// Trigger a full live refresh (`Cmd+R` / `Cmd+Shift+R`) while keeping the modal open.
-    RefreshAll,
-    /// Advance to the next Host tab (`Right` or `Tab`).
-    NextHost,
-    /// Move to the previous Host tab (`Left` or `Shift+Tab`).
-    PrevHost,
-    /// Swallow all other keys so nothing leaks to the terminal behind the modal.
-    Consume,
-}
-
-/// Resolves keyboard capture while the System Monitor modal is open (`Esc`/`Cmd+S` close, `Tab`/`←→` switch Host, `Cmd+Q` pass-through).
-fn resolve_system_monitor_key_action(key: &str, modifiers: KeyModifiers) -> SystemMonitorKeyAction {
-    if should_pass_through_kanban_platform_key(key, modifiers) {
-        return SystemMonitorKeyAction::PassThroughQuit;
-    }
-    let is_plain_escape = !modifiers.platform
-        && !modifiers.control
-        && !modifiers.alt
-        && !modifiers.shift
-        && key == "escape";
-    if is_plain_escape
-        || resolve_plain_command_shortcut(key, modifiers)
-            == Some(PlainCommandShortcut::ToggleSystemMonitor)
-    {
-        return SystemMonitorKeyAction::Close;
-    }
-    if is_refresh_all_shortcut(key, modifiers) {
-        return SystemMonitorKeyAction::RefreshAll;
-    }
-    if !modifiers.platform && !modifiers.control && !modifiers.alt {
-        match key {
-            "right" => return SystemMonitorKeyAction::NextHost,
-            "left" => return SystemMonitorKeyAction::PrevHost,
-            "tab" => {
-                return if modifiers.shift {
-                    SystemMonitorKeyAction::PrevHost
-                } else {
-                    SystemMonitorKeyAction::NextHost
-                };
-            }
-            _ => {}
-        }
-    }
-    SystemMonitorKeyAction::Consume
 }
 
 /// Computes bottom-right toast clearance above the terminal-scoped status bar when no open Right Drawer covers the bottom-right corner.
@@ -25067,57 +25133,6 @@ mod tests {
             key_modifiers(true, false, true, true)
         ));
 
-        let plain = key_modifiers(false, false, false, false);
-        let shift_only = key_modifiers(false, false, false, true);
-        assert_eq!(
-            resolve_system_monitor_key_action("s", cmd_only),
-            SystemMonitorKeyAction::Close
-        );
-        assert_eq!(
-            resolve_system_monitor_key_action("S", cmd_only),
-            SystemMonitorKeyAction::Close
-        );
-        assert_eq!(
-            resolve_system_monitor_key_action("escape", plain),
-            SystemMonitorKeyAction::Close
-        );
-        assert_eq!(
-            resolve_system_monitor_key_action("r", cmd_only),
-            SystemMonitorKeyAction::RefreshAll
-        );
-        assert_eq!(
-            resolve_system_monitor_key_action("R", cmd_shift),
-            SystemMonitorKeyAction::RefreshAll
-        );
-        assert_eq!(
-            resolve_system_monitor_key_action("m", cmd_shift),
-            SystemMonitorKeyAction::Consume
-        );
-        assert_eq!(
-            resolve_system_monitor_key_action("s", cmd_shift),
-            SystemMonitorKeyAction::Consume
-        );
-        assert_eq!(
-            resolve_system_monitor_key_action("q", cmd_only),
-            SystemMonitorKeyAction::PassThroughQuit
-        );
-        assert_eq!(
-            resolve_system_monitor_key_action("right", plain),
-            SystemMonitorKeyAction::NextHost
-        );
-        assert_eq!(
-            resolve_system_monitor_key_action("tab", plain),
-            SystemMonitorKeyAction::NextHost
-        );
-        assert_eq!(
-            resolve_system_monitor_key_action("left", plain),
-            SystemMonitorKeyAction::PrevHost
-        );
-        assert_eq!(
-            resolve_system_monitor_key_action("tab", shift_only),
-            SystemMonitorKeyAction::PrevHost
-        );
-
         assert_eq!(
             resolve_toast_bottom_inset_px(true, false),
             STATUS_BAR_HEIGHT_PX
@@ -27520,22 +27535,10 @@ command = "true"
 
         let status_only = route_panel_dirty_mask(FrameDirtyInputs {
             status_bar_changed: true,
-            system_monitor_visible: false,
             ..Default::default()
         });
         assert_eq!(status_only, PanelDirtyMask::STATUS_BAR);
         assert!(!status_only.contains(PanelDirtyMask::TERMINAL));
-
-        let status_with_monitor = route_panel_dirty_mask(FrameDirtyInputs {
-            status_bar_changed: true,
-            system_monitor_visible: true,
-            ..Default::default()
-        });
-        assert_eq!(
-            status_with_monitor,
-            PanelDirtyMask::STATUS_BAR.union(PanelDirtyMask::SHELL_CHROME)
-        );
-        assert!(!status_with_monitor.contains(PanelDirtyMask::TERMINAL));
 
         let drawer_only = route_panel_dirty_mask(FrameDirtyInputs {
             artifact_reload_changed: true,

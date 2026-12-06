@@ -60,9 +60,7 @@ pub(crate) use sidebar::{
     resolve_default_spawn_host,
 };
 pub(crate) use status_bar::{STATUS_BAR_HEIGHT_PX, render_status_bar};
-pub(crate) use system_monitor::{
-    MonitorHostPill, SystemMonitorRenderProps, SystemMonitorState, render_system_monitor_modal,
-};
+pub(crate) use system_monitor::SystemMonitorState;
 pub(crate) use tickets::{
     RunbookPopoverViewport, TicketsPanelState, detect_installed_agents,
     project_panel_tickets_status_bar, render_runbook_step_popover, render_tickets_tab_content,
