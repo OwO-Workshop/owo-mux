@@ -310,7 +310,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             external_app: None,
             adopted_prior_title: None,
             webview: None,
-        built_in_webview: None,
+            built_in_webview: None,
             user_named: false,
         },
         Session {
@@ -329,7 +329,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             external_app: None,
             adopted_prior_title: None,
             webview: None,
-        built_in_webview: None,
+            built_in_webview: None,
             user_named: false,
         },
         Session {
@@ -348,7 +348,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             external_app: None,
             adopted_prior_title: None,
             webview: None,
-        built_in_webview: None,
+            built_in_webview: None,
             user_named: false,
         },
         Session {
@@ -367,7 +367,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             external_app: None,
             adopted_prior_title: None,
             webview: None,
-        built_in_webview: None,
+            built_in_webview: None,
             user_named: false,
         },
     ];

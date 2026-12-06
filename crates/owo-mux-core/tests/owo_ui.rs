@@ -626,10 +626,8 @@ fn mux_built_in_surface_round_trips_and_parses_uris() -> Result<(), Box<dyn std:
             Ok(surface)
         );
 
-        let html = render_built_in_surface_html(
-            surface,
-            ThemeColors::from_preset(ThemePreset::Midnight),
-        );
+        let html =
+            render_built_in_surface_html(surface, ThemeColors::from_preset(ThemePreset::Midnight));
         assert!(html.contains(&format!("data-owo-surface=\"{slug}\"")));
         assert!(html.contains("--owo-bg-window:"));
         assert!(html.contains("window.__owoMuxUpdate"));
@@ -646,6 +644,7 @@ fn mux_built_in_surface_round_trips_and_parses_uris() -> Result<(), Box<dyn std:
         "owo-mux://user@kanban/",
         "owo-mux://kanban:8080/",
         "owo-mux://kanban/%2e%2e",
+        "owo-mux:// kanban /",
         "owo-mux://kanban/\n",
     ] {
         assert!(
@@ -657,8 +656,7 @@ fn mux_built_in_surface_round_trips_and_parses_uris() -> Result<(), Box<dyn std:
     let local = owo_mux_core::HostId::new("local");
     let mut controller =
         owo_mux_core::CockpitController::new(owo_mux_core::Host::local(local.clone(), "Local"));
-    let (sid, _) =
-        controller.open_built_in_webview_session(&local, MuxBuiltInSurface::Kanban)?;
+    let (sid, _) = controller.open_built_in_webview_session(&local, MuxBuiltInSurface::Kanban)?;
     let view = center_view_for_session(controller.session(sid));
     assert_eq!(
         view,
@@ -680,7 +678,10 @@ fn mux_built_in_surface_round_trips_and_parses_uris() -> Result<(), Box<dyn std:
         json.get("built_in_surface").and_then(|v| v.as_str()),
         Some("kanban")
     );
-    assert_eq!(json.get("session_id").and_then(|v| v.as_u64()), Some(sid.raw()));
+    assert_eq!(
+        json.get("session_id").and_then(|v| v.as_u64()),
+        Some(sid.raw())
+    );
 
     let mut payload = std::collections::BTreeMap::new();
     payload.insert(

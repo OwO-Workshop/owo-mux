@@ -23,9 +23,8 @@ use owo_mux_core::{
     AppSettings, ArtifactError, ArtifactOpenRoute, ArtifactResolver, ArtifactStateSnapshot,
     ArtifactTarget, AssetFileChange, AssetRegistry, AttentionColorUpdate, BridgesConfig,
     BuddyIconId, BuddySpriteCommand, BuiltInWebViewMessage, ClickCursorTrigger, CockpitController,
-    CockpitRuntime,
-    CockpitStateSnapshot, ConfiguredMuxApp, ContextDrawerWasmPluginSummary, ContextPluginId,
-    ControlCommand, ControlError, CoreError, CustomBuddyCharacter, CycleDirection,
+    CockpitRuntime, CockpitStateSnapshot, ConfiguredMuxApp, ContextDrawerWasmPluginSummary,
+    ContextPluginId, ControlCommand, ControlError, CoreError, CustomBuddyCharacter, CycleDirection,
     DAILY_AUDIT_REFRESH_INTERVAL_MS, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
     DEBUG_MODE_REQUIRED_ERROR, DEFAULT_AGENT_FALLBACK, DEFAULT_SPEAK_LIST_LIMIT,
     DEFAULT_TERMINAL_FONT_SIZE_PX, DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode,
@@ -36,11 +35,10 @@ use owo_mux_core::{
     LocalBuddyPackAsset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig,
     McpPolicy, MuxBuiltInSurface, NotificationSettingsUpdate, OwOAddonId, OwOUiSurface,
-    OwOUiWebViewTarget,
-    OwoMuxConfig, PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem,
-    PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot, PersistedSession,
-    PersistedSessionsState, PowerAssertion, PowerSource, PtyThroughputTracker, PumpOutcome,
-    QuotaProvider, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact,
+    OwOUiWebViewTarget, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction, PaletteCategory,
+    PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot,
+    PersistedSession, PersistedSessionsState, PowerAssertion, PowerSource, PtyThroughputTracker,
+    PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact,
     RightDrawerTab, SPEAK_BG_PROBE_INTERVAL_MS, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
     SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow, SessionBackend, SessionHistory,
     SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
@@ -13176,9 +13174,10 @@ impl CockpitShell {
     }
 
     /// Pushes the current live state snapshot to the active built-in `owo-mux://` surface if one is open.
-    fn push_built_in_webview_snapshot_if_active(&mut self, force: bool) {
+    /// Returns `true` when an error occurred and updated `self.last_error`.
+    fn push_built_in_webview_snapshot_if_active(&mut self, force: bool) -> bool {
         let Some(surface) = self.center_webview.active_view().built_in_surface() else {
-            return;
+            return false;
         };
         let snapshot = self.built_in_webview_snapshot(surface);
         if let Err(err) = self
@@ -13186,7 +13185,9 @@ impl CockpitShell {
             .push_built_in_state_snapshot(&snapshot, force)
         {
             self.last_error = Some(err.to_string());
+            return true;
         }
+        false
     }
 
     /// Drains and dispatches validated JS -> Rust IPC messages from the active built-in `owo-mux://` surface.
@@ -13195,13 +13196,16 @@ impl CockpitShell {
         if messages.is_empty() {
             return false;
         }
+        let Some(active_surface) = self.center_webview.active_view().built_in_surface() else {
+            return false;
+        };
         let mut changed = false;
         for message in messages {
             match message {
                 BuiltInWebViewMessage::Ready { surface }
                 | BuiltInWebViewMessage::RequestRefresh { surface } => {
-                    if self.center_webview.active_view().built_in_surface() == Some(surface) {
-                        self.push_built_in_webview_snapshot_if_active(true);
+                    if active_surface == surface {
+                        changed |= self.push_built_in_webview_snapshot_if_active(true);
                     }
                 }
                 BuiltInWebViewMessage::FocusSession { session_id } => {
@@ -13226,13 +13230,10 @@ impl CockpitShell {
                     changed = true;
                 }
                 BuiltInWebViewMessage::CloseSurface { surface } => {
-                    if let owo_mux_core::CenterStageView::BuiltInWebViewSession {
-                        session_id,
-                        surface: active_surface,
-                    } = self.center_webview.active_view()
-                        && *active_surface == surface
+                    if active_surface == surface
+                        && let Some(session_id) =
+                            self.center_webview.active_view().webview_session_id()
                     {
-                        let session_id = *session_id;
                         if let Err(err) = self.close_session_inner(session_id, cx) {
                             self.last_error = Some(err.to_string());
                         }
@@ -21140,42 +21141,16 @@ fn restore_startup_sessions(
             if let Some(label_num) = parse_trailing_session_number(&entry.title) {
                 max_seen_label_number = max_seen_label_number.max(label_num);
             }
-            if let Some(surface) = entry.built_in_webview {
-                match runtime.open_built_in_webview_session(surface) {
-                    Ok((session_id, _)) => {
-                        live_saved_session_slots.insert(session_id, saved_slot);
-                        if entry.active {
-                            active_restored_local = Some(session_id);
-                            restored_active_webview = Some(session_id);
-                        }
-                        if let Err(err) = apply_restored_session_metadata(
-                            runtime,
-                            &mut buddies.controller,
-                            session_id,
-                            &entry,
-                        ) {
-                            eprintln!(
-                                "owo-mux failed to restore built-in webview session metadata: {err}"
-                            );
-                        }
-                        if let Some(custom_id) = entry.custom_buddy_id.clone() {
-                            restored_custom_buddies.push((session_id, custom_id));
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "owo-mux failed to restore built-in webview session `{}`: {err}",
-                            entry.title
-                        );
-                        if last_error.is_none() {
-                            *last_error = Some(err.to_string());
-                        }
-                    }
-                }
-                continue;
-            }
-            if let Some(target) = entry.webview.clone() {
-                match runtime.open_webview_session(target) {
+            let restored_webview = if let Some(surface) = entry.built_in_webview {
+                Some(runtime.open_built_in_webview_session(surface))
+            } else {
+                entry
+                    .webview
+                    .clone()
+                    .map(|target| runtime.open_webview_session(target))
+            };
+            if let Some(result) = restored_webview {
+                match result {
                     Ok((session_id, _)) => {
                         live_saved_session_slots.insert(session_id, saved_slot);
                         if entry.active {
@@ -23716,7 +23691,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
-                built_in_webview: None,
+                    built_in_webview: None,
                 },
             ),
             (
@@ -23736,7 +23711,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
-                built_in_webview: None,
+                    built_in_webview: None,
                 },
             ),
         ];
@@ -24049,7 +24024,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
-                built_in_webview: None,
+                    built_in_webview: None,
                 },
                 PersistedSession {
                     host_id: HostId::new("local"),
@@ -24066,7 +24041,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
-                built_in_webview: None,
+                    built_in_webview: None,
                 },
             ],
             folders: Vec::new(),
@@ -24297,7 +24272,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
-                built_in_webview: None,
+                    built_in_webview: None,
                 },
                 remote_only.sessions[0].clone(),
             ],
@@ -24366,7 +24341,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
-                built_in_webview: None,
+                    built_in_webview: None,
                 },
                 PersistedSession {
                     host_id: mini.clone(),
@@ -24383,7 +24358,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
-                built_in_webview: None,
+                    built_in_webview: None,
                 },
             ],
             folders: Vec::new(),
@@ -26711,7 +26686,7 @@ command = "true"
                     folder_id: Some("folder-1".into()),
                     agent_profile: Some("echo_agent".into()),
                     webview: None,
-                built_in_webview: None,
+                    built_in_webview: None,
                 },
                 PersistedSession {
                     host_id: local_id.clone(),
@@ -26728,7 +26703,7 @@ command = "true"
                     folder_id: None,
                     agent_profile: Some("removed_agent".into()),
                     webview: None,
-                built_in_webview: None,
+                    built_in_webview: None,
                 },
             ],
             folders: vec![
@@ -26935,7 +26910,7 @@ command = "true"
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
-                built_in_webview: None,
+                    built_in_webview: None,
                 },
             ),
             (
@@ -26955,7 +26930,7 @@ command = "true"
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
-                built_in_webview: None,
+                    built_in_webview: None,
                 },
             ),
         ];

@@ -393,6 +393,17 @@ fn validate_built_in_action_name(raw: &str) -> Result<String, CoreError> {
 }
 
 impl BuiltInWebViewMessage {
+    /// Returns the built-in surface carried by this message, or `None` for surface-agnostic messages (`FocusSession`).
+    pub const fn surface(&self) -> Option<MuxBuiltInSurface> {
+        match self {
+            Self::Ready { surface }
+            | Self::RequestRefresh { surface }
+            | Self::CloseSurface { surface }
+            | Self::Action { surface, .. } => Some(*surface),
+            Self::FocusSession { .. } => None,
+        }
+    }
+
     /// Parses and validates a raw UTF-8 JSON IPC payload from `window.ipc.postMessage`.
     pub fn from_json_str(raw: &str) -> Result<Self, CoreError> {
         if raw.len() > MAX_BUILTIN_WEBVIEW_IPC_BYTES {
@@ -416,13 +427,12 @@ impl BuiltInWebViewMessage {
             key: "ipc".into(),
             message: "built-in webview IPC message must be a JSON object".into(),
         })?;
-        let kind = obj
-            .get("type")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| CoreError::InvalidConfig {
+        let kind = obj.get("type").and_then(JsonValue::as_str).ok_or_else(|| {
+            CoreError::InvalidConfig {
                 key: "ipc.type".into(),
                 message: "built-in webview IPC message requires a string `type`".into(),
-            })?;
+            }
+        })?;
         let parse_surface = || {
             obj.get("surface")
                 .and_then(MuxBuiltInSurface::from_json)
@@ -456,13 +466,12 @@ impl BuiltInWebViewMessage {
             }),
             "action" => {
                 let surface = parse_surface()?;
-                let raw_name = obj
-                    .get("name")
-                    .and_then(JsonValue::as_str)
-                    .ok_or_else(|| CoreError::InvalidConfig {
+                let raw_name = obj.get("name").and_then(JsonValue::as_str).ok_or_else(|| {
+                    CoreError::InvalidConfig {
                         key: "ipc.name".into(),
                         message: "action requires a string `name`".into(),
-                    })?;
+                    }
+                })?;
                 let name = validate_built_in_action_name(raw_name)?;
                 let payload = obj.get("payload").cloned().unwrap_or(JsonValue::Null);
                 Ok(Self::Action {
@@ -593,9 +602,9 @@ impl CenterStageView {
     pub fn artifact_path(&self) -> Option<&Path> {
         match self {
             Self::Artifact { path, .. } => Some(path.as_path()),
-            Self::Terminal
-            | Self::WebViewSession { .. }
-            | Self::BuiltInWebViewSession { .. } => None,
+            Self::Terminal | Self::WebViewSession { .. } | Self::BuiltInWebViewSession { .. } => {
+                None
+            }
         }
     }
 
@@ -774,7 +783,11 @@ pub fn parse_owo_ui_request_target(uri: &str) -> Result<(OwOUiSurface, String), 
 
     let authority_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
-    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains(':')
+        || authority.bytes().any(|b| b.is_ascii_whitespace())
+    {
         return Err(CoreError::backend(
             "owo-ui URI",
             "URI authority must be a bare allowed owo-ui surface name",
@@ -849,7 +862,11 @@ pub fn parse_owo_mux_request_surface(uri: &str) -> Result<MuxBuiltInSurface, Cor
     let after_scheme = &without_fragment[prefix.len()..];
     let authority_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
-    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains(':')
+        || authority.bytes().any(|b| b.is_ascii_whitespace())
+    {
         return Err(CoreError::backend(
             "owo-mux URI",
             "URI authority must be a bare allowed owo-mux surface slug",

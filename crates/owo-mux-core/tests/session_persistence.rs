@@ -98,7 +98,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 folder_id: None,
                 agent_profile: None,
                 webview: None,
-        built_in_webview: None,
+                built_in_webview: None,
             },
             PersistedSession {
                 host_id: HostId::new("devbox"),
@@ -115,7 +115,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 folder_id: None,
                 agent_profile: None,
                 webview: None,
-        built_in_webview: None,
+                built_in_webview: None,
             },
         ],
         folders: Vec::new(),
@@ -156,7 +156,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             folder_id: None,
             agent_profile: None,
             webview: None,
-        built_in_webview: None,
+            built_in_webview: None,
         }],
         folders: Vec::new(),
         sidebar_mode: SidebarMode::Expanded,
@@ -181,7 +181,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             folder_id: None,
             agent_profile: None,
             webview: None,
-        built_in_webview: None,
+            built_in_webview: None,
         }],
         folders: Vec::new(),
         sidebar_mode: SidebarMode::Condensed,
@@ -308,7 +308,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             folder_id: None,
             agent_profile: None,
             webview: None,
-        built_in_webview: None,
+            built_in_webview: None,
         },
         PersistedSession {
             host_id: HostId::new("devbox"),
@@ -325,7 +325,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             folder_id: None,
             agent_profile: None,
             webview: None,
-        built_in_webview: None,
+            built_in_webview: None,
         },
     ];
 
@@ -841,7 +841,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
                 folder_id: None,
                 agent_profile: None,
                 webview: None,
-        built_in_webview: None,
+                built_in_webview: None,
             },
         )],
         &HashMap::new(),
@@ -1146,7 +1146,7 @@ fn reordered_folders_round_trip_through_sessions_json_and_remote_adoption()
             folder_id: Some(f_gamma.id.clone()),
             agent_profile: None,
             webview: None,
-        built_in_webview: None,
+            built_in_webview: None,
         },
     )];
     let live_saved_slots = HashMap::from([(s_local, 0usize)]);
@@ -1620,7 +1620,10 @@ fn webview_sessions_persist_round_trip_and_drop_invalid_targets()
     let captured_built_in =
         capture_persisted_sessions(runtime.controller(), &buddies, &[], |_| None);
     assert_eq!(
-        captured_built_in.sessions.last().and_then(|s| s.built_in_webview),
+        captured_built_in
+            .sessions
+            .last()
+            .and_then(|s| s.built_in_webview),
         Some(owo_mux_core::MuxBuiltInSurface::SessionTracker)
     );
     let reparsed_built_in = parse_sessions_state(&serialize_sessions_state(&captured_built_in))?;

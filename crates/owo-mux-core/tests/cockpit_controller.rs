@@ -1159,13 +1159,11 @@ fn open_built_in_webview_session_is_singleton_per_surface_and_refocuses_existing
     let local = HostId::new("local");
     let shell = controller.create_session(&local, "zsh".into(), None)?;
 
-    let (kanban_id, created) =
-        controller.open_built_in_webview_session(&local, owo_mux_core::MuxBuiltInSurface::Kanban)?;
+    let (kanban_id, created) = controller
+        .open_built_in_webview_session(&local, owo_mux_core::MuxBuiltInSurface::Kanban)?;
     assert!(created);
-    let (sysmon_id, created) = controller.open_built_in_webview_session(
-        &local,
-        owo_mux_core::MuxBuiltInSurface::SystemMonitor,
-    )?;
+    let (sysmon_id, created) = controller
+        .open_built_in_webview_session(&local, owo_mux_core::MuxBuiltInSurface::SystemMonitor)?;
     assert!(created);
     assert_ne!(kanban_id, sysmon_id);
     assert_eq!(controller.sessions().len(), 3);
