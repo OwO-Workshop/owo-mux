@@ -3254,7 +3254,7 @@ prompt_args = ["--work", "{prompt}"]
             "SETTINGS_THEME_SWATCH_DOT_PX",
             "SETTINGS_TOGGLE_KNOB_PX",
         ];
-        let sources: [(&str, &str); 12] = [
+        let sources: [(&str, &str); 11] = [
             (
                 "panels/ambient_sliver.rs",
                 include_str!("ambient_sliver.rs"),
@@ -3272,10 +3272,6 @@ prompt_args = ["--work", "{prompt}"]
                 include_str!("command_palette.rs"),
             ),
             ("panels/mod.rs", include_str!("mod.rs")),
-            (
-                "panels/session_tracker.rs",
-                include_str!("session_tracker.rs"),
-            ),
             ("panels/sidebar.rs", include_str!("sidebar.rs")),
             ("panels/status_bar.rs", include_str!("status_bar.rs")),
             (

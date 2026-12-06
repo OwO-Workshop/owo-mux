@@ -327,13 +327,13 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                     .map_err(|err| format!("failed to close command palette modal: {err}"))?;
                 shell
                     .sim_navigate_ui(UiNavigationTarget::SessionTracker { open: true }, cx)
-                    .map_err(|err| format!("failed to open session tracker modal: {err}"))?;
+                    .map_err(|err| format!("failed to open session tracker session: {err}"))?;
                 Ok(())
             }
             SmokeShotId::BuddyPicker => {
                 shell
                     .sim_navigate_ui(UiNavigationTarget::SessionTracker { open: false }, cx)
-                    .map_err(|err| format!("failed to close session tracker modal: {err}"))?;
+                    .map_err(|err| format!("failed to close session tracker session: {err}"))?;
                 shell
                     .sim_navigate_ui(
                         UiNavigationTarget::IconPicker {

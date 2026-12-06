@@ -5,7 +5,6 @@ mod buddies_sliver;
 mod center_webview;
 mod command_palette;
 mod debug_hud;
-mod session_tracker;
 mod sidebar;
 mod status_bar;
 mod system_monitor;
@@ -50,7 +49,6 @@ pub(crate) use buddies_sliver::{
 pub(crate) use center_webview::{CenterStageWebViewHost, render_center_stage_webview_panel};
 pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
 pub(crate) use debug_hud::{render_debug_hud_left_overlay, render_debug_hud_right_overlay};
-pub(crate) use session_tracker::{SessionTrackerState, render_session_tracker};
 #[cfg(test)]
 pub(crate) use sidebar::SidebarSpanKind;
 pub(crate) use sidebar::{

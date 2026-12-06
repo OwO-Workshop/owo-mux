@@ -105,9 +105,11 @@ use owo_mux_core::{
 };
 
 use owo_mux_core::{
-    KanbanSnapshotInput, KanbanWebViewAction, build_kanban_webview_snapshot,
-    built_in_surface_session_ids, is_built_in_surface_active, mux_settings_session_ids,
-    mux_settings_ui_state, plan_mux_settings_open,
+    KanbanSnapshotInput, KanbanWebViewAction, SessionTrackerSnapshotInput,
+    SessionTrackerWebViewAction, build_kanban_webview_snapshot,
+    build_session_tracker_webview_snapshot, built_in_surface_session_ids,
+    is_built_in_surface_active, mux_settings_session_ids, mux_settings_ui_state,
+    plan_mux_settings_open,
 };
 
 use crate::agent_shim::{apply_harness_status_line, status_line_launcher};
@@ -148,7 +150,7 @@ use crate::panels::{
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CenterStageWebViewHost,
     CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome, MonitorHostPill,
     PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
-    RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState, SessionTrackerState,
+    RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
     SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget, SidebarItemSpan,
     SpeakFilterTab, SystemMonitorRenderProps, SystemMonitorState, TicketsPanelState,
     TranscriptsPanelState, active_builtin_icon_for_session, apply_buddy_picker_sprite,
@@ -158,7 +160,7 @@ use crate::panels::{
     render_buddy_character_picker,
     render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
     render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
-    render_session_tracker, render_sidebar_panel, render_status_bar, render_system_monitor_modal,
+    render_sidebar_panel, render_status_bar, render_system_monitor_modal,
     render_toast_overlay, sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
     select_buddy_picker_local_pack, select_buddy_picker_pack,
     toggle_buddy_character_picker_with_local_pack, uses_link_card_preview,
@@ -1111,8 +1113,6 @@ pub struct CockpitShell {
     hot_reload_task: Option<Task<()>>,
     /// Active Cmd+K fuzzy search & command palette modal state, present only while open.
     command_palette: Option<CommandPaletteState>,
-    /// Active Cmd+Shift+S Session Tracker & History modal state, present only while open.
-    session_tracker: Option<SessionTrackerState>,
     /// Canonical Ticket ID selected inside the built-in `owo-mux://kanban` WebView Session, if any.
     selected_kanban_ticket_id: Option<TicketId>,
     /// Pending interactive Session close confirmation dialog, present only while awaiting user Cancel/Confirm.
@@ -1562,7 +1562,6 @@ impl CockpitShell {
                 shell.cursor_blink_visible = true;
                 shell.status_bar_breathing_next_ms = None;
                 shell.close_command_palette_on_blur();
-                shell.close_session_tracker_on_blur();
                 shell.terminal_selection.end_interaction();
                 shell.sidebar_drag = None;
                 shell.sidebar_context_menu = None;
@@ -1923,7 +1922,6 @@ impl CockpitShell {
             deadline_timer_task: None,
             hot_reload_task: None,
             command_palette: None,
-            session_tracker: None,
             selected_kanban_ticket_id: None,
             close_confirm_modal: None,
             paste_confirm_pending: false,
@@ -2396,7 +2394,6 @@ impl CockpitShell {
             deadline_timer_task: None,
             hot_reload_task: None,
             command_palette: None,
-            session_tracker: None,
             selected_kanban_ticket_id: None,
             close_confirm_modal: None,
             paste_confirm_pending: false,
@@ -6460,6 +6457,16 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_session_spawn_with_optional_window(result, Some(window), cx);
+    }
+
+    /// Completes UI bookkeeping after a Session spawn attempt, supporting both windowed GPUI callers and headless WebView IPC actions (`RULE-027`).
+    fn finish_session_spawn_with_optional_window(
+        &mut self,
+        result: Result<SessionId, CoreError>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
@@ -6485,7 +6492,11 @@ impl CockpitShell {
                 self.sync_stage_rect_sessions();
                 self.sync_active_session_repo(cx);
                 self.sync_terminal_bridge(self.elapsed_ms());
-                self.focus_handle.focus(window);
+                if let Some(window) = window {
+                    self.focus_handle.focus(window);
+                } else {
+                    self.pending_terminal_focus = true;
+                }
                 self.reschedule_deadline_timer_if_sooner(cx);
             }
             Err(err) => {
@@ -6675,7 +6686,6 @@ impl CockpitShell {
     ) {
         self.runtime.cancel_pending_prompt_edits();
         self.clear_system_monitor_state();
-        self.session_tracker = None;
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
@@ -7630,6 +7640,8 @@ impl CockpitShell {
             is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban);
         let ambient_picker_open =
             is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient);
+        let session_tracker_open =
+            is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::SessionTracker);
         UiStateSnapshot {
             settings_open,
             settings_tab,
@@ -7641,7 +7653,7 @@ impl CockpitShell {
             icon_picker_open: self.buddy_picker.is_some(),
             ambient_picker_open,
             system_monitor_open: self.system_monitor.is_some(),
-            session_tracker_open: self.session_tracker.is_some(),
+            session_tracker_open,
             runbook_popover_ticket_id: self.tickets.active_runbook_popover_ticket_id().cloned(),
             debug_hud_open: self.debug_hud_open,
             sidebar_mode: self.sidebar_mode,
@@ -7994,10 +8006,13 @@ impl CockpitShell {
                 )
             }
             UiNavigationTarget::SessionTracker { open } => {
-                if open {
-                    self.open_session_tracker_headless(cx);
-                } else if self.close_session_tracker_state() {
-                    self.reschedule_deadline_timer(cx);
+                let nav_result = if open {
+                    self.open_session_tracker_inner(None, cx)
+                } else {
+                    self.close_session_tracker_inner(cx)
+                };
+                if let Err(err) = nav_result {
+                    return (Err(ControlError::Core(err)), false);
                 }
                 self.pending_terminal_focus = true;
                 cx.notify();
@@ -8156,12 +8171,11 @@ impl CockpitShell {
         }
     }
 
-    /// Immediately closes any open full-window modal overlays (`command_palette`, `session_tracker`, `system_monitor`, `close_confirm_modal`)
+    /// Immediately closes any open full-window modal overlays (`command_palette`, `system_monitor`, `close_confirm_modal`)
     /// and restores native `WKWebView`/ambient occlusion state (`RULE-027`).
     fn close_full_window_modals_immediately(&mut self, cx: &mut Context<Self>) {
         let had_modal = self.has_open_modal_overlay();
         self.command_palette = None;
-        self.session_tracker = None;
         self.close_confirm_modal = None;
         self.clear_system_monitor_state();
         self.tickets.dismiss_runbook_popover();
@@ -13155,6 +13169,27 @@ impl CockpitShell {
                 custom_ambients: &custom_ambients,
             });
         }
+        if surface == MuxBuiltInSurface::SessionTracker {
+            let live_sessions = self.live_sessions_by_tmux_pane();
+            let unattached = self.unattached_live_panes_excluding(&live_sessions);
+            let now_epoch_ms = self.session_tracker_epoch_ms();
+            let controller = self.runtime.controller();
+            let folder_names: HashMap<String, String> = controller
+                .folders()
+                .iter()
+                .map(|folder| (folder.id.clone(), folder.name.clone()))
+                .collect();
+            return build_session_tracker_webview_snapshot(&SessionTrackerSnapshotInput {
+                theme: self.theme_preset.as_str(),
+                sessions: controller.sessions(),
+                active_session_id: controller.active_session_id(),
+                folder_names: &folder_names,
+                unattached_panes: &unattached,
+                history_entries: self.session_history.entries(),
+                live_sessions_by_pane: &live_sessions,
+                now_epoch_ms,
+            });
+        }
         let controller = self.runtime.controller();
         let mut root = BTreeMap::new();
         root.insert("surface".into(), surface.to_json());
@@ -13273,6 +13308,21 @@ impl CockpitShell {
                     match AmbientWebViewAction::from_built_in_action(&name, &payload) {
                         Ok(action) => {
                             changed |= self.handle_ambient_webview_action(action, cx);
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            changed = true;
+                        }
+                    }
+                }
+                BuiltInWebViewMessage::Action {
+                    surface: MuxBuiltInSurface::SessionTracker,
+                    name,
+                    payload,
+                } if active_surface == MuxBuiltInSurface::SessionTracker => {
+                    match SessionTrackerWebViewAction::from_built_in_action(&name, &payload) {
+                        Ok(action) => {
+                            changed |= self.handle_session_tracker_webview_action(action, cx);
                         }
                         Err(err) => {
                             self.last_error = Some(err.to_string());
@@ -14267,7 +14317,6 @@ impl CockpitShell {
         self.runtime.cancel_pending_prompt_edits();
         self.clear_system_monitor_state();
         self.command_palette = None;
-        self.session_tracker = None;
         self.close_confirm_modal = None;
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
@@ -15826,7 +15875,7 @@ impl CockpitShell {
         }
     }
 
-    /// Dispatches keyboard events to the Session close confirmation dialog, open Command Palette or Session Tracker modal, Tickets modals, inline Session rename, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
+    /// Dispatches keyboard events to the Session close confirmation dialog, open Command Palette modal, inline Session rename, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -15844,10 +15893,6 @@ impl CockpitShell {
         }
         if self.command_palette.is_some() {
             self.handle_command_palette_key_down(event, window, cx);
-            return;
-        }
-        if self.session_tracker.is_some() {
-            self.handle_session_tracker_key_down(event, window, cx);
             return;
         }
         let keystroke = &event.keystroke;
@@ -17362,7 +17407,6 @@ impl CockpitShell {
     /// Returns `true` while any full-window modal overlay is open and native `WKWebView`s must stay occluded.
     pub(crate) fn has_open_modal_overlay(&self) -> bool {
         self.command_palette.is_some()
-            || self.session_tracker.is_some()
             || self.system_monitor.is_some()
             || self.close_confirm_modal.is_some()
     }
@@ -17671,7 +17715,6 @@ impl CockpitShell {
         self.runtime.cancel_pending_prompt_edits();
         self.clear_system_monitor_state();
         self.command_palette = None;
-        self.session_tracker = None;
         self.close_confirm_modal = None;
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
@@ -17807,7 +17850,6 @@ impl CockpitShell {
         initial_query: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.session_tracker = None;
         self.prepare_for_full_window_modal();
 
         let items = self.build_command_palette_static_items();
@@ -18590,10 +18632,10 @@ impl CockpitShell {
                 self.focus_session_by_id(session_id, window, cx);
             }
             PaletteItemKind::AttachUnattachedPane(pane) => {
-                self.attach_unattached_pane(pane, None, window, cx);
+                self.attach_unattached_pane(pane, None, Some(window), cx);
             }
             PaletteItemKind::ReopenSession(entry) => {
-                self.reopen_session_from_history(entry, window, cx);
+                self.reopen_session_from_history(entry, Some(window), cx);
             }
             PaletteItemKind::File {
                 root_dir,
@@ -18766,13 +18808,121 @@ impl CockpitShell {
             .collect()
     }
 
-    /// Toggles the `Cmd+Shift+S` Session Tracker & History modal open or closed.
+    /// Executes one validated [`SessionTrackerWebViewAction`] received over the `owo-mux://session-tracker` JS bridge.
+    fn handle_session_tracker_webview_action(
+        &mut self,
+        action: SessionTrackerWebViewAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match action {
+            SessionTrackerWebViewAction::FocusSession { session_id } => {
+                self.focus_session_from_built_in_webview(session_id, cx);
+                true
+            }
+            SessionTrackerWebViewAction::AttachUnattachedPane {
+                host_id,
+                tmux_pane_id,
+            } => {
+                if let Some(existing_id) =
+                    self.find_live_session_for_tmux_pane(&host_id, &tmux_pane_id)
+                {
+                    self.focus_session_from_built_in_webview(existing_id, cx);
+                    return true;
+                }
+                let live_sessions = self.live_sessions_by_tmux_pane();
+                let unattached = self.unattached_live_panes_excluding(&live_sessions);
+                if let Some(pane) = unattached
+                    .into_iter()
+                    .find(|p| p.host_id == host_id && p.tmux_pane_id == tmux_pane_id)
+                {
+                    self.attach_unattached_pane(pane, None, None, cx);
+                    true
+                } else {
+                    self.last_error = Some(format!(
+                        "Unattached pane `{tmux_pane_id}` on `{host_id}` is no longer available"
+                    ));
+                    let _ = self.push_built_in_webview_snapshot_if_active(true);
+                    true
+                }
+            }
+            SessionTrackerWebViewAction::ReopenHistory { index } => {
+                if let Some(entry) = self.session_history.entries().get(index).cloned() {
+                    self.reopen_session_from_history(entry, None, cx);
+                    true
+                } else {
+                    self.last_error =
+                        Some(format!("Session history entry #{index} is no longer available"));
+                    let _ = self.push_built_in_webview_snapshot_if_active(true);
+                    true
+                }
+            }
+            SessionTrackerWebViewAction::DeleteHistory { index } => {
+                if let Some(entry) = self.session_history.entries().get(index).cloned() {
+                    self.delete_session_history_entry(entry, cx);
+                    true
+                } else {
+                    let _ = self.push_built_in_webview_snapshot_if_active(true);
+                    true
+                }
+            }
+            SessionTrackerWebViewAction::ClearHistory => {
+                self.clear_session_history(cx);
+                true
+            }
+            SessionTrackerWebViewAction::Refresh => {
+                let _ = self.push_built_in_webview_snapshot_if_active(true);
+                true
+            }
+        }
+    }
+
+    /// Shared state transition opening or focusing the built-in `owo-mux://session-tracker` WebView Session (`RULE-027`).
+    fn open_session_tracker_inner(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
+        self.runtime.cancel_pending_prompt_edits();
+        self.clear_system_monitor_state();
+        self.command_palette = None;
+        self.close_confirm_modal = None;
+        self.dismiss_transient_overlays();
+        self.terminal_selection.end_interaction();
+        if self.right_drawer_resize.end_drag() {
+            self.artifact_panel.invalidate_bounds();
+        }
+        self.open_built_in_webview_session(MuxBuiltInSurface::SessionTracker, window, cx)?;
+        self.sync_modal_webview_occlusion();
+        let _ = self.push_built_in_webview_snapshot_if_active(true);
+        self.reschedule_deadline_timer(cx);
+        Ok(())
+    }
+
+    /// Shared state transition closing any open `owo-mux://session-tracker` built-in WebView Session (`RULE-027`).
+    fn close_session_tracker_inner(&mut self, cx: &mut Context<Self>) -> Result<(), CoreError> {
+        for id in built_in_surface_session_ids(
+            self.runtime.controller(),
+            MuxBuiltInSurface::SessionTracker,
+        ) {
+            self.close_session_inner(id, cx)?;
+        }
+        self.sync_modal_webview_occlusion();
+        self.reschedule_deadline_timer(cx);
+        Ok(())
+    }
+
+    /// Toggles the built-in `owo-mux://session-tracker` WebView Session open/focused or closed.
     pub(crate) fn toggle_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_confirm_modal.is_some() {
             return;
         }
-        if self.session_tracker.is_some() {
-            self.close_session_tracker(window, cx);
+        if is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::SessionTracker)
+        {
+            if let Err(err) = self.close_session_tracker_inner(cx) {
+                self.last_error = Some(err.to_string());
+            }
+            self.focus_handle.focus(window);
+            cx.notify();
         } else {
             self.open_session_tracker(window, cx);
         }
@@ -18787,180 +18937,15 @@ impl CockpitShell {
         current_epoch_ms()
     }
 
-    /// Opens the searchable `Cmd+Shift+S` Session Tracker & History modal without requiring a `Window`, occluding native `WKWebView`s (`RULE-027`).
-    pub(crate) fn open_session_tracker_headless(&mut self, cx: &mut Context<Self>) {
-        self.command_palette = None;
-        self.prepare_for_full_window_modal();
-
-        let live_sessions = self.live_sessions_by_tmux_pane();
-        let unattached = self.unattached_live_panes_excluding(&live_sessions);
-        let now_epoch_ms = self.session_tracker_epoch_ms();
-        let tracker = SessionTrackerState::new_with_live_sessions(
-            &unattached,
-            self.session_history.entries(),
-            live_sessions,
-            now_epoch_ms,
-        );
-        self.session_tracker = Some(tracker);
-        self.sync_modal_webview_occlusion();
-        self.reschedule_deadline_timer(cx);
+    /// Opens or focuses the built-in `owo-mux://session-tracker` WebView Session.
+    pub(crate) fn open_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = self.open_session_tracker_inner(Some(window), cx) {
+            self.last_error = Some(err.to_string());
+        }
         cx.notify();
     }
 
-    /// Opens the searchable `Cmd+Shift+S` Session Tracker & History modal, occluding native `WKWebView`s.
-    pub(crate) fn open_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_session_tracker_headless(cx);
-        self.focus_handle.focus(window);
-    }
-
-    /// Closes the Session Tracker modal state and restores `WKWebView`/ambient occlusion, returning `true` if it was open.
-    fn close_session_tracker_state(&mut self) -> bool {
-        if self.session_tracker.take().is_some() {
-            self.sync_modal_webview_occlusion();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Closes the Session Tracker modal, restores terminal focus, and notifies GPUI.
-    pub(crate) fn close_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_session_tracker_state() {
-            self.reschedule_deadline_timer(cx);
-            self.focus_handle.focus(window);
-            cx.notify();
-        }
-    }
-
-    /// Silently dismisses the Session Tracker when the main window loses focus so macOS blur leaves clean occlusion state.
-    fn close_session_tracker_on_blur(&mut self) {
-        let _ = self.close_session_tracker_state();
-    }
-
-    /// Routes keyboard events while the Session Tracker modal is open, preventing keystroke leakage to the PTY.
-    fn handle_session_tracker_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let keystroke = &event.keystroke;
-        let mods = to_key_modifiers(keystroke.modifiers);
-
-        let Some(tracker) = self.session_tracker.as_mut() else {
-            return;
-        };
-        let result_count = tracker.ranked_items().len();
-        let action = tracker.input.handle_key_with_dismiss_chord(
-            keystroke.key.as_str(),
-            keystroke.key_char.as_deref(),
-            mods,
-            result_count,
-            "s",
-            true,
-        );
-
-        match action {
-            PaletteKeyAction::PassThroughQuit => {}
-            PaletteKeyAction::Dismiss => {
-                cx.stop_propagation();
-                self.close_session_tracker(window, cx);
-            }
-            PaletteKeyAction::SelectPrev | PaletteKeyAction::SelectNext => {
-                tracker.scroll_selected_into_view();
-                cx.stop_propagation();
-                cx.notify();
-            }
-            PaletteKeyAction::QueryChanged => {
-                tracker.refresh_ranking();
-                tracker.scroll_selected_into_view();
-                cx.stop_propagation();
-                cx.notify();
-            }
-            PaletteKeyAction::SelectionHighlightChanged => {
-                cx.stop_propagation();
-                cx.notify();
-            }
-            PaletteKeyAction::PasteClipboard => {
-                self.clipboard_writer.flush();
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                    && tracker.input.paste(&text)
-                {
-                    tracker.refresh_ranking();
-                    tracker.scroll_selected_into_view();
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }
-            PaletteKeyAction::CopySelected => {
-                cx.stop_propagation();
-                let copy_query = tracker.input.is_all_selected();
-                let query_copy = tracker.input.query().to_string();
-                let selected_copy = tracker.selected_item().map(|entry| {
-                    copy_text_for_history_target(entry.item.working_directory(), entry.item.title())
-                });
-                if copy_query && !query_copy.is_empty() {
-                    self.clipboard_writer.write(query_copy);
-                } else if let Some(text) = selected_copy {
-                    self.clipboard_writer.write(text);
-                }
-            }
-            PaletteKeyAction::ExecutePrimary | PaletteKeyAction::ExecuteSecondary => {
-                cx.stop_propagation();
-                let index = tracker.input.selected_index();
-                self.execute_session_tracker_index(index, window, cx);
-            }
-            PaletteKeyAction::Consumed => {
-                cx.stop_propagation();
-            }
-        }
-    }
-
-    /// Executes the ranked Session Tracker row at `index` after dismissing the modal cleanly.
-    pub(crate) fn execute_session_tracker_index(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(selected) = self
-            .session_tracker
-            .as_ref()
-            .and_then(|tracker| tracker.ranked_items().get(index))
-            .map(|entry| entry.item.clone())
-        else {
-            return;
-        };
-        self.close_session_tracker(window, cx);
-        self.execute_session_tracker_item(selected, window, cx);
-    }
-
-    /// Dispatches live-session focus, live pane re-attachment, or closed-session reopening for a Session Tracker row.
-    fn execute_session_tracker_item(
-        &mut self,
-        item: SessionTrackerItem,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let live_sessions = self.live_sessions_by_tmux_pane();
-        let unattached = self.unattached_live_panes_excluding(&live_sessions);
-        match resolve_session_tracker_action(&item, &live_sessions, &unattached) {
-            SessionTrackerAction::FocusLiveSession(existing_id) => {
-                self.focus_session_by_id(existing_id, window, cx);
-            }
-            SessionTrackerAction::AttachUnattachedPane {
-                pane,
-                restored_metadata,
-            } => {
-                self.attach_unattached_pane(pane, restored_metadata.as_ref(), window, cx);
-            }
-            SessionTrackerAction::ReopenClosedSession(entry) => {
-                self.reopen_session_from_history(entry, window, cx);
-            }
-        }
-    }
-
-    /// Removes one closed Session entry from `session-history.json` and refreshes any open Session Tracker modal.
+    /// Removes one closed Session entry from `session-history.json` and refreshes any active Session Tracker WebView Session.
     pub(crate) fn delete_session_history_entry(
         &mut self,
         entry: SessionHistoryEntry,
@@ -18973,7 +18958,7 @@ impl CockpitShell {
         }
     }
 
-    /// Clears all closed Session history entries from `session-history.json` and refreshes any open Session Tracker modal.
+    /// Clears all closed Session history entries from `session-history.json` and refreshes any active Session Tracker WebView Session.
     pub(crate) fn clear_session_history(&mut self, cx: &mut Context<Self>) {
         if self.session_history.clear() {
             self.persist_session_history_now();
@@ -18982,21 +18967,11 @@ impl CockpitShell {
         }
     }
 
-    /// Refreshes the open Session Tracker modal's backing slices without discarding the typed search query.
+    /// Pushes a fresh snapshot into the active `owo-mux://session-tracker` WebView Session, if open.
     fn refresh_open_session_tracker(&mut self) {
-        if self.session_tracker.is_none() {
-            return;
-        }
-        let live_sessions = self.live_sessions_by_tmux_pane();
-        let unattached = self.unattached_live_panes_excluding(&live_sessions);
-        let now_epoch_ms = self.session_tracker_epoch_ms();
-        if let Some(tracker) = self.session_tracker.as_mut() {
-            tracker.replace_data_with_live_sessions(
-                &unattached,
-                self.session_history.entries(),
-                live_sessions,
-                now_epoch_ms,
-            );
+        if is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::SessionTracker)
+        {
+            let _ = self.push_built_in_webview_snapshot_if_active(true);
         }
     }
 
@@ -19055,13 +19030,17 @@ impl CockpitShell {
         &mut self,
         pane: UnattachedPaneItem,
         restored_metadata: Option<&SessionHistoryEntry>,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         if let Some(existing_id) =
             self.find_live_session_for_tmux_pane(&pane.host_id, &pane.tmux_pane_id)
         {
-            self.focus_session_by_id(existing_id, window, cx);
+            if let Some(window) = window {
+                self.focus_session_by_id(existing_id, window, cx);
+            } else {
+                self.focus_session_from_built_in_webview(existing_id, cx);
+            }
             return;
         }
 
@@ -19110,7 +19089,7 @@ impl CockpitShell {
                             "owo-mux failed to roll back unattached pane {session_id}: {close_err}"
                         );
                     }
-                    self.finish_session_spawn(Err(err), window, cx);
+                    self.finish_session_spawn_with_optional_window(Err(err), window, cx);
                     return;
                 }
                 self.unadopted_remote_panes.retain(|entry| {
@@ -19128,9 +19107,9 @@ impl CockpitShell {
                 if let Err(err) = self.runtime.focus_session(session_id) {
                     eprintln!("owo-mux failed to focus newly attached session {session_id}: {err}");
                 }
-                self.finish_session_spawn(Ok(session_id), window, cx);
+                self.finish_session_spawn_with_optional_window(Ok(session_id), window, cx);
             }
-            Err(err) => self.finish_session_spawn(Err(err), window, cx),
+            Err(err) => self.finish_session_spawn_with_optional_window(Err(err), window, cx),
         }
     }
 
@@ -19139,7 +19118,7 @@ impl CockpitShell {
     fn reopen_session_from_history(
         &mut self,
         entry: SessionHistoryEntry,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let live_sessions = self.live_sessions_by_tmux_pane();
@@ -19150,7 +19129,11 @@ impl CockpitShell {
             &unattached,
         ) {
             SessionTrackerAction::FocusLiveSession(existing_id) => {
-                self.focus_session_by_id(existing_id, window, cx);
+                if let Some(window) = window {
+                    self.focus_session_by_id(existing_id, window, cx);
+                } else {
+                    self.focus_session_from_built_in_webview(existing_id, cx);
+                }
                 return;
             }
             SessionTrackerAction::AttachUnattachedPane {
@@ -19201,7 +19184,7 @@ impl CockpitShell {
         if let Ok(session_id) = result {
             self.restore_history_entry_metadata(session_id, &entry);
         }
-        self.finish_session_spawn(result, window, cx);
+        self.finish_session_spawn_with_optional_window(result, window, cx);
     }
 
     /// Pastes `text` into the active Session PTY via bracketed paste, updating snapshot dirtiness and surfacing errors cleanly.
@@ -20360,15 +20343,6 @@ impl Render for CockpitShell {
             .when_some(self.command_palette.as_ref(), |el, palette| {
                 el.child(render_command_palette(
                     palette,
-                    viewport_width_px,
-                    f32::from(viewport_size.height),
-                    colors,
-                    cx,
-                ))
-            })
-            .when_some(self.session_tracker.as_ref(), |el, tracker| {
-                el.child(render_session_tracker(
-                    tracker,
                     viewport_width_px,
                     f32::from(viewport_size.height),
                     colors,

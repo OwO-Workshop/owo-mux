@@ -7801,3 +7801,77 @@ fn ambient_picker_navigation_opens_and_closes_built_in_ambient_webview_session()
     assert_eq!(ambient_sessions_after_close, 0);
     Ok(())
 }
+
+#[test]
+fn navigate_ui_session_tracker_opens_and_closes_built_in_webview_session() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
+
+    let nav = |server: &mut McpServer<SimControlServer>, id: i64, action: &str| {
+        let mut args = BTreeMap::new();
+        args.insert("target".into(), JsonValue::String("session_tracker".into()));
+        args.insert("action".into(), JsonValue::String(action.into()));
+        extract_tool_payload(&call_tool(
+            server,
+            id,
+            "navigate_ui",
+            JsonValue::Object(args),
+        )?)
+    };
+
+    let open_first = nav(&mut server, 1, "open")?;
+    assert_eq!(
+        open_first
+            .get("ui")
+            .and_then(|u| u.get("session_tracker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let tracker_sessions_after_first = server
+        .backend()
+        .runtime()
+        .controller()
+        .sessions()
+        .iter()
+        .filter(|s| s.built_in_webview == Some(owo_mux_core::MuxBuiltInSurface::SessionTracker))
+        .count();
+    assert_eq!(tracker_sessions_after_first, 1);
+
+    // Second open focuses the existing singleton session without duplicating it.
+    let open_second = nav(&mut server, 2, "open")?;
+    assert_eq!(
+        open_second
+            .get("ui")
+            .and_then(|u| u.get("session_tracker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let tracker_sessions_after_second = server
+        .backend()
+        .runtime()
+        .controller()
+        .sessions()
+        .iter()
+        .filter(|s| s.built_in_webview == Some(owo_mux_core::MuxBuiltInSurface::SessionTracker))
+        .count();
+    assert_eq!(tracker_sessions_after_second, 1);
+
+    let close_res = nav(&mut server, 3, "close")?;
+    assert_eq!(
+        close_res
+            .get("ui")
+            .and_then(|u| u.get("session_tracker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let tracker_sessions_after_close = server
+        .backend()
+        .runtime()
+        .controller()
+        .sessions()
+        .iter()
+        .filter(|s| s.built_in_webview == Some(owo_mux_core::MuxBuiltInSurface::SessionTracker))
+        .count();
+    assert_eq!(tracker_sessions_after_close, 0);
+    Ok(())
+}

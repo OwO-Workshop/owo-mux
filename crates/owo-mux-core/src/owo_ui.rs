@@ -2,7 +2,7 @@
 //! HTTP/1.1 client for `owo ui serve-socket`, scoped `owo-artifact://` path validator,
 //! offline themed HTML fallback renderer, and Left Sidebar `MENUS` projection.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(target_os = "macos")]
 use std::ffi::c_int;
 use std::fmt;
@@ -18,16 +18,21 @@ use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::agent_detect::DetectedAgentKind;
 use crate::ambient::{AmbientCategory, AmbientPreset};
 use crate::artifacts::{encode_url_path_segments, mime_type_for_path};
 use crate::control::{MAX_UNIX_SOCKET_PATH_BYTES, session_id_to_json};
-use crate::domain::{Session, SessionId, TicketId};
+use crate::domain::{BuddySpecies, HostId, Session, SessionId, TicketId};
 use crate::error::CoreError;
 #[cfg(unix)]
 use crate::host_config::current_euid;
 use crate::json::{JsonValue, parse_json};
 use crate::mux_apps::{ConfiguredMuxApp, find_matching_session_for_configured_app};
 use crate::selection::is_safe_openable_url;
+use crate::session_history::{
+    SessionHistoryEntry, SessionTrackerItem, UnattachedPaneItem, format_history_entry_subtitle,
+    format_relative_closed_age, format_unattached_pane_subtitle, tracker_item_live_session_id,
+};
 use crate::theme::{ThemeColors, format_hex_rgb_color};
 use crate::tickets::{
     KanbanBoardColumns, KanbanTicket, RepoSlug, RunbookStepStatus, TicketFilter, TicketRecord,
@@ -2341,6 +2346,391 @@ pub fn build_ambient_webview_snapshot(input: &AmbientSnapshotInput<'_>) -> JsonV
     JsonValue::Object(root)
 }
 
+/// Typed JS -> Rust IPC action sent from the built-in `owo-mux://session-tracker` WebView Session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTrackerWebViewAction {
+    /// Focuses an active live Session by ID.
+    FocusSession {
+        /// Session ID to focus.
+        session_id: SessionId,
+    },
+    /// Attaches a live unattached `tmux` pane into OwO Mux (or focuses it if already live).
+    AttachUnattachedPane {
+        /// Owning Host identifier.
+        host_id: HostId,
+        /// Remote `tmux` pane identifier (for example `%5`).
+        tmux_pane_id: String,
+    },
+    /// Reopens a closed historical Session by its index in `session_history.entries()`.
+    ReopenHistory {
+        /// Zero-based index into `session_history.entries()`.
+        index: usize,
+    },
+    /// Deletes one closed historical Session entry by its index in `session_history.entries()`.
+    DeleteHistory {
+        /// Zero-based index into `session_history.entries()`.
+        index: usize,
+    },
+    /// Clears all closed Session history entries.
+    ClearHistory,
+    /// Requests a fresh snapshot push.
+    Refresh,
+}
+
+impl SessionTrackerWebViewAction {
+    /// Parses and validates a Session Tracker [`BuiltInWebViewMessage::Action`] `(name, payload)` pair.
+    pub fn from_built_in_action(name: &str, payload: &JsonValue) -> Result<Self, CoreError> {
+        let parse_index = || -> Result<usize, CoreError> {
+            let raw = payload
+                .as_object()
+                .and_then(|obj| obj.get("index"))
+                .and_then(JsonValue::as_i64)
+                .ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload.index".into(),
+                    message: format!(
+                        "session-tracker action `{name}` requires integer `payload.index`"
+                    ),
+                })?;
+            usize::try_from(raw).map_err(|_| CoreError::InvalidConfig {
+                key: "ipc.payload.index".into(),
+                message: format!(
+                    "session-tracker action `{name}` requires non-negative `payload.index`"
+                ),
+            })
+        };
+        match name {
+            "focus_session" => {
+                let raw = payload
+                    .as_object()
+                    .and_then(|obj| obj.get("session_id"))
+                    .and_then(JsonValue::as_i64)
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload.session_id".into(),
+                        message: "session-tracker action `focus_session` requires integer `payload.session_id`".into(),
+                    })?;
+                if raw <= 0 {
+                    return Err(CoreError::InvalidConfig {
+                        key: "ipc.payload.session_id".into(),
+                        message: "session-tracker `payload.session_id` must be > 0".into(),
+                    });
+                }
+                let id = u64::try_from(raw).map_err(|_| CoreError::InvalidConfig {
+                    key: "ipc.payload.session_id".into(),
+                    message: "session-tracker `payload.session_id` out of range".into(),
+                })?;
+                Ok(Self::FocusSession {
+                    session_id: SessionId::new(id),
+                })
+            }
+            "attach_unattached_pane" => {
+                let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload".into(),
+                    message: "session-tracker action `attach_unattached_pane` requires object payload".into(),
+                })?;
+                let host_raw = obj
+                    .get("host_id")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload.host_id".into(),
+                        message: "session-tracker action `attach_unattached_pane` requires non-empty `payload.host_id`".into(),
+                    })?;
+                let pane_raw = obj
+                    .get("tmux_pane_id")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload.tmux_pane_id".into(),
+                        message: "session-tracker action `attach_unattached_pane` requires non-empty `payload.tmux_pane_id`".into(),
+                    })?;
+                Ok(Self::AttachUnattachedPane {
+                    host_id: HostId::new(host_raw),
+                    tmux_pane_id: pane_raw.to_string(),
+                })
+            }
+            "reopen_history" => Ok(Self::ReopenHistory {
+                index: parse_index()?,
+            }),
+            "delete_history" => Ok(Self::DeleteHistory {
+                index: parse_index()?,
+            }),
+            "clear_history" => Ok(Self::ClearHistory),
+            "refresh" => Ok(Self::Refresh),
+            other => Err(CoreError::InvalidConfig {
+                key: "ipc.name".into(),
+                message: format!(
+                    "unknown session-tracker webview action `{}`",
+                    other.escape_default()
+                ),
+            }),
+        }
+    }
+}
+
+/// Pure inputs required to project live and historical Session records into JSON for `owo-mux://session-tracker`.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionTrackerSnapshotInput<'a> {
+    /// Active theme preset slug.
+    pub theme: &'a str,
+    /// Currently open live Sessions in sidebar order.
+    pub sessions: &'a [Session],
+    /// Currently active Session ID, if any.
+    pub active_session_id: Option<SessionId>,
+    /// Folder ID -> human-readable folder name lookup for active Sessions.
+    pub folder_names: &'a HashMap<String, String>,
+    /// Live unattached `tmux` panes discovered on remote Hosts.
+    pub unattached_panes: &'a [UnattachedPaneItem],
+    /// Closed historical Sessions from `session-history.json` (most-recent-first).
+    pub history_entries: &'a [SessionHistoryEntry],
+    /// Map of currently open live Sessions keyed by `(host_id, tmux_pane_id)`.
+    pub live_sessions_by_pane: &'a HashMap<(HostId, String), SessionId>,
+    /// Current Unix epoch timestamp in milliseconds for relative closed-age labels.
+    pub now_epoch_ms: u64,
+}
+
+/// Projects active Sessions, unattached live `tmux` panes, and deduplicated closed Session history into the JSON snapshot consumed by `owo-mux://session-tracker`.
+pub fn build_session_tracker_webview_snapshot(
+    input: &SessionTrackerSnapshotInput<'_>,
+) -> JsonValue {
+    let active_sessions: Vec<JsonValue> = input
+        .sessions
+        .iter()
+        .filter(|session| session.built_in_webview != Some(MuxBuiltInSurface::SessionTracker))
+        .map(|session| {
+            let agent_label: Option<&str> = session
+                .agent_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (session.detected_agent != DetectedAgentKind::Shell)
+                        .then_some(session.detected_agent.label())
+                })
+                .or_else(|| {
+                    session
+                        .external_app
+                        .as_ref()
+                        .and_then(|app| app.app_name.as_deref())
+                })
+                .or_else(|| session.built_in_webview.map(MuxBuiltInSurface::title));
+            let folder_label = session.folder_id.as_deref().map(|id| {
+                input
+                    .folder_names
+                    .get(id)
+                    .map(String::as_str)
+                    .unwrap_or(id)
+            });
+
+            let mut item = BTreeMap::new();
+            item.insert("id".into(), session_id_to_json(session.id));
+            item.insert("title".into(), JsonValue::String(session.title.clone()));
+            item.insert(
+                "host_id".into(),
+                JsonValue::String(session.host_id.as_str().to_string()),
+            );
+            item.insert(
+                "status".into(),
+                JsonValue::String(session.status.as_str().to_string()),
+            );
+            item.insert(
+                "agent".into(),
+                agent_label.map_or(JsonValue::Null, |a| JsonValue::String(a.to_string())),
+            );
+            item.insert(
+                "folder".into(),
+                folder_label.map_or(JsonValue::Null, |f| JsonValue::String(f.to_string())),
+            );
+            item.insert(
+                "working_directory".into(),
+                session
+                    .working_directory
+                    .as_ref()
+                    .map_or(JsonValue::Null, |cwd| JsonValue::String(cwd.clone())),
+            );
+            item.insert(
+                "linked_ticket_id".into(),
+                session
+                    .linked_ticket_id
+                    .as_ref()
+                    .map_or(JsonValue::Null, |t| JsonValue::String(t.as_str().to_string())),
+            );
+            item.insert(
+                "is_active".into(),
+                JsonValue::Bool(input.active_session_id == Some(session.id)),
+            );
+            item.insert("is_webview".into(), JsonValue::Bool(session.is_webview()));
+            item.insert(
+                "is_external_app".into(),
+                JsonValue::Bool(session.is_external_app()),
+            );
+            JsonValue::Object(item)
+        })
+        .collect();
+
+    let unattached_keys: HashSet<(&HostId, &str)> = input
+        .unattached_panes
+        .iter()
+        .map(|pane| (&pane.host_id, pane.tmux_pane_id.as_str()))
+        .collect();
+
+    let unattached_panes: Vec<JsonValue> = input
+        .unattached_panes
+        .iter()
+        .map(|pane| {
+            let live_id = tracker_item_live_session_id(
+                &SessionTrackerItem::UnattachedPane(pane.clone()),
+                input.live_sessions_by_pane,
+            );
+            let mut item = BTreeMap::new();
+            item.insert(
+                "host_id".into(),
+                JsonValue::String(pane.host_id.as_str().to_string()),
+            );
+            item.insert(
+                "tmux_pane_id".into(),
+                JsonValue::String(pane.tmux_pane_id.clone()),
+            );
+            item.insert(
+                "tmux_window_id".into(),
+                JsonValue::String(pane.tmux_window_id.clone()),
+            );
+            item.insert("title".into(), JsonValue::String(pane.title.clone()));
+            item.insert(
+                "current_command".into(),
+                pane.current_command
+                    .as_ref()
+                    .map_or(JsonValue::Null, |cmd| JsonValue::String(cmd.clone())),
+            );
+            item.insert(
+                "working_directory".into(),
+                pane.working_directory
+                    .as_ref()
+                    .map_or(JsonValue::Null, |cwd| JsonValue::String(cwd.clone())),
+            );
+            item.insert(
+                "subtitle".into(),
+                JsonValue::String(format_unattached_pane_subtitle(pane)),
+            );
+            item.insert(
+                "live_session_id".into(),
+                live_id.map_or(JsonValue::Null, session_id_to_json),
+            );
+            item.insert(
+                "action".into(),
+                JsonValue::String(if live_id.is_some() { "focus" } else { "attach" }.into()),
+            );
+            JsonValue::Object(item)
+        })
+        .collect();
+
+    let history_entries: Vec<JsonValue> = input
+        .history_entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            !entry
+                .tmux_pane_id
+                .as_deref()
+                .is_some_and(|pane_id| unattached_keys.contains(&(&entry.host_id, pane_id)))
+        })
+        .map(|(history_index, entry)| {
+            let live_id = tracker_item_live_session_id(
+                &SessionTrackerItem::PreviousSession(entry.clone()),
+                input.live_sessions_by_pane,
+            );
+            let badge = entry
+                .buddy_icon
+                .map(|icon| icon.label())
+                .or_else(|| entry.buddy_species.map(BuddySpecies::label))
+                .unwrap_or("History");
+            let mut item = BTreeMap::new();
+            item.insert(
+                "history_index".into(),
+                JsonValue::Integer(i64::try_from(history_index).unwrap_or(i64::MAX)),
+            );
+            item.insert("title".into(), JsonValue::String(entry.title.clone()));
+            item.insert(
+                "host_id".into(),
+                JsonValue::String(entry.host_id.as_str().to_string()),
+            );
+            item.insert(
+                "working_directory".into(),
+                entry
+                    .working_directory
+                    .as_ref()
+                    .map_or(JsonValue::Null, |cwd| JsonValue::String(cwd.clone())),
+            );
+            item.insert(
+                "tmux_pane_id".into(),
+                entry
+                    .tmux_pane_id
+                    .as_ref()
+                    .map_or(JsonValue::Null, |p| JsonValue::String(p.clone())),
+            );
+            item.insert(
+                "closed_at_ms".into(),
+                JsonValue::Integer(i64::try_from(entry.closed_at_ms).unwrap_or(i64::MAX)),
+            );
+            item.insert(
+                "closed_age".into(),
+                JsonValue::String(format_relative_closed_age(
+                    entry.closed_at_ms,
+                    input.now_epoch_ms,
+                )),
+            );
+            item.insert(
+                "linked_ticket_id".into(),
+                entry
+                    .linked_ticket_id
+                    .as_ref()
+                    .map_or(JsonValue::Null, |t| JsonValue::String(t.as_str().to_string())),
+            );
+            item.insert("badge".into(), JsonValue::String(badge.into()));
+            item.insert(
+                "subtitle".into(),
+                JsonValue::String(format_history_entry_subtitle(entry)),
+            );
+            item.insert(
+                "live_session_id".into(),
+                live_id.map_or(JsonValue::Null, session_id_to_json),
+            );
+            item.insert(
+                "action".into(),
+                JsonValue::String(if live_id.is_some() { "focus" } else { "reopen" }.into()),
+            );
+            JsonValue::Object(item)
+        })
+        .collect();
+
+    let mut counts = BTreeMap::new();
+    counts.insert(
+        "active".into(),
+        JsonValue::Integer(i64::try_from(active_sessions.len()).unwrap_or(i64::MAX)),
+    );
+    counts.insert(
+        "unattached".into(),
+        JsonValue::Integer(i64::try_from(unattached_panes.len()).unwrap_or(i64::MAX)),
+    );
+    counts.insert(
+        "history".into(),
+        JsonValue::Integer(i64::try_from(history_entries.len()).unwrap_or(i64::MAX)),
+    );
+
+    let mut root = BTreeMap::new();
+    root.insert("surface".into(), MuxBuiltInSurface::SessionTracker.to_json());
+    root.insert("theme".into(), JsonValue::String(input.theme.to_string()));
+    root.insert("counts".into(), JsonValue::Object(counts));
+    root.insert("active_sessions".into(), JsonValue::Array(active_sessions));
+    root.insert(
+        "unattached_panes".into(),
+        JsonValue::Array(unattached_panes),
+    );
+    root.insert("history_entries".into(), JsonValue::Array(history_entries));
+    JsonValue::Object(root)
+}
+
 /// Renders the in-app HTML/CSS/JS shell for a built-in `owo-mux://` surface with active theme CSS variables and live bridge hooks.
 pub fn render_built_in_surface_html(surface: MuxBuiltInSurface, theme: ThemeColors) -> String {
     if surface == MuxBuiltInSurface::Kanban {
@@ -2348,6 +2738,9 @@ pub fn render_built_in_surface_html(surface: MuxBuiltInSurface, theme: ThemeColo
     }
     if surface == MuxBuiltInSurface::Ambient {
         return render_ambient_surface_html(theme);
+    }
+    if surface == MuxBuiltInSurface::SessionTracker {
+        return render_session_tracker_surface_html(theme);
     }
     let css_vars = format_built_in_surface_css_vars(theme);
     let title = escape_html_text(surface.title());
@@ -3455,6 +3848,607 @@ button.danger:hover {
         clearPreview();
         postIpc({ type: "close_surface", surface: SURFACE });
       }
+    }
+  });
+
+  window.__owoMuxPost = postIpc;
+  window.__owoMuxUpdate = function(snapshot) {
+    state = snapshot;
+    render();
+  };
+
+  postIpc({ type: "ready", surface: SURFACE });
+})();
+</script>
+</body>
+</html>
+"##;
+
+    TEMPLATE.replace("__CSS_VARS__", &css_vars)
+}
+
+/// Renders the interactive built-in `owo-mux://session-tracker/` WebView surface with live search,
+/// section filters, keyboard navigation, and IPC actions for active, unattached, and historical Sessions.
+fn render_session_tracker_surface_html(theme: ThemeColors) -> String {
+    let css_vars = format_built_in_surface_css_vars(theme);
+    const TEMPLATE: &str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Session Tracker — OwO Mux</title>
+<style>
+__CSS_VARS__
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--owo-bg-window);
+  color: var(--owo-text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  font-size: 13px;
+  overflow: hidden;
+}
+.app { display: flex; flex-direction: column; height: 100%; }
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  background: var(--owo-bg-panel);
+  border-bottom: 1px solid var(--owo-border-subtle);
+  flex-shrink: 0;
+}
+.eyebrow {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--owo-accent-primary);
+  font-weight: 700;
+}
+.title-row { display: flex; align-items: baseline; gap: 10px; }
+h1 { margin: 2px 0 0; font-size: 17px; font-weight: 600; }
+.subtitle { color: var(--owo-text-muted); font-size: 12px; }
+.top-actions { display: flex; align-items: center; gap: 8px; }
+button {
+  appearance: none;
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-surface);
+  color: var(--owo-text-primary);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+button:hover { background: var(--owo-bg-surface-hover); border-color: var(--owo-border-accent); }
+button.primary {
+  background: var(--owo-accent-primary);
+  border-color: var(--owo-accent-primary);
+  color: var(--owo-bg-window);
+  font-weight: 600;
+}
+button.danger { color: var(--owo-status-error); }
+button.danger:hover { border-color: var(--owo-status-error); }
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  background: var(--owo-bg-window);
+  border-bottom: 1px solid var(--owo-border-subtle);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tab {
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  color: var(--owo-text-secondary);
+}
+.tab.active {
+  background: var(--owo-accent-primary);
+  border-color: var(--owo-accent-primary);
+  color: var(--owo-bg-window);
+  font-weight: 600;
+}
+.search-input {
+  flex: 1 1 240px;
+  max-width: 380px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-surface);
+  color: var(--owo-text-primary);
+  font-size: 12px;
+  outline: none;
+}
+.search-input:focus { border-color: var(--owo-accent-primary); }
+.content {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 18px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.section { display: flex; flex-direction: column; gap: 8px; }
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--owo-text-muted);
+}
+.rows { display: flex; flex-direction: column; gap: 6px; }
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--owo-bg-panel);
+  border: 1px solid var(--owo-border-subtle);
+  cursor: pointer;
+  transition: border-color 100ms ease, background 100ms ease;
+}
+.row:hover, .row.selected {
+  background: var(--owo-bg-surface);
+  border-color: var(--owo-border-accent);
+}
+.row-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.row-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.row-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--owo-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--owo-text-muted);
+}
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--owo-text-muted);
+}
+.dot.running { background: var(--owo-status-running); }
+.dot.attention { background: var(--owo-status-attention); }
+.dot.error { background: var(--owo-status-error); }
+.badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-surface);
+  color: var(--owo-text-secondary);
+}
+.badge.live {
+  color: var(--owo-status-running);
+  border-color: var(--owo-status-running);
+}
+.badge.ticket {
+  color: var(--owo-accent-primary);
+  border-color: var(--owo-border-accent);
+}
+.row-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--owo-text-muted);
+  border: 1px dashed var(--owo-border-subtle);
+  border-radius: 10px;
+  font-size: 12px;
+}
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 18px;
+  background: var(--owo-bg-panel);
+  border-top: 1px solid var(--owo-border-subtle);
+  font-size: 11px;
+  color: var(--owo-text-muted);
+  flex-shrink: 0;
+}
+</style>
+</head>
+<body data-owo-surface="session-tracker">
+<div class="app">
+  <header class="topbar">
+    <div>
+      <div class="eyebrow">Built-in Surface · owo-mux://session-tracker/</div>
+      <div class="title-row">
+        <h1>Session Tracker</h1>
+        <span id="tracker-subtitle" class="subtitle">Active sessions, unattached panes, and closed history</span>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="refresh-btn" type="button">Refresh</button>
+      <button id="clear-history-btn" class="danger" type="button">Clear History</button>
+      <button id="close-btn" type="button">Close</button>
+    </div>
+  </header>
+  <div class="toolbar">
+    <div id="filter-tabs" class="tabs" role="tablist"></div>
+    <input id="search-input" class="search-input" type="search" placeholder="Search sessions, hosts, folders, agents, tickets…" autocomplete="off">
+  </div>
+  <main id="content" class="content"></main>
+  <footer class="footer">
+    <span id="footer-counts">Loading…</span>
+    <span>↑↓ Navigate · ↵ Focus / Attach / Reopen · Esc Close</span>
+  </footer>
+</div>
+<script>
+(function() {
+  const SURFACE = "session-tracker";
+  const subtitleEl = document.getElementById("tracker-subtitle");
+  const refreshBtn = document.getElementById("refresh-btn");
+  const clearHistoryBtn = document.getElementById("clear-history-btn");
+  const closeBtn = document.getElementById("close-btn");
+  const tabsEl = document.getElementById("filter-tabs");
+  const searchInput = document.getElementById("search-input");
+  const contentEl = document.getElementById("content");
+  const footerCountsEl = document.getElementById("footer-counts");
+
+  let state = null;
+  let activeTab = "all";
+  let searchQuery = "";
+  let selectedIndex = 0;
+  let visibleActions = [];
+
+  function postIpc(msg) {
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(msg));
+    }
+  }
+
+  function postAction(name, payload) {
+    postIpc({ type: "action", surface: SURFACE, name: name, payload: payload === undefined ? null : payload });
+  }
+
+  function matchesQuery(fields) {
+    if (!searchQuery) return true;
+    const tokens = searchQuery.split(/\s+/).filter(Boolean);
+    const haystack = fields.filter(Boolean).join(" ").toLowerCase();
+    for (let i = 0; i < tokens.length; i++) {
+      if (haystack.indexOf(tokens[i]) === -1) return false;
+    }
+    return true;
+  }
+
+  function statusDotClass(status) {
+    if (status === "running" || status === "thinking" || status === "streaming") return "dot running";
+    if (status === "needs_attention" || status === "waiting") return "dot attention";
+    if (status === "error" || status === "exited") return "dot error";
+    return "dot";
+  }
+
+  function renderTabs(counts) {
+    const defs = [
+      { id: "all", label: "All (" + (counts.active + counts.unattached + counts.history) + ")" },
+      { id: "active", label: "Active (" + counts.active + ")" },
+      { id: "unattached", label: "Unattached (" + counts.unattached + ")" },
+      { id: "history", label: "History (" + counts.history + ")" }
+    ];
+    const nodes = defs.map(function(def) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = activeTab === def.id ? "tab active" : "tab";
+      btn.textContent = def.label;
+      btn.addEventListener("click", function() {
+        activeTab = def.id;
+        selectedIndex = 0;
+        render();
+      });
+      return btn;
+    });
+    tabsEl.replaceChildren.apply(tabsEl, nodes);
+  }
+
+  function buildRow(opts, flatIdx) {
+    const row = document.createElement("div");
+    row.className = flatIdx === selectedIndex ? "row selected" : "row";
+    row.setAttribute("role", "button");
+    row.tabIndex = 0;
+    row.dataset.flatIdx = String(flatIdx);
+
+    const main = document.createElement("div");
+    main.className = "row-main";
+
+    const top = document.createElement("div");
+    top.className = "row-top";
+
+    if (opts.dotClass) {
+      const dot = document.createElement("span");
+      dot.className = opts.dotClass;
+      top.appendChild(dot);
+    }
+
+    const title = document.createElement("span");
+    title.className = "row-title";
+    title.textContent = opts.title;
+    top.appendChild(title);
+
+    for (let i = 0; i < opts.badges.length; i++) {
+      const b = opts.badges[i];
+      const badge = document.createElement("span");
+      badge.className = b.cls ? "badge " + b.cls : "badge";
+      badge.textContent = b.text;
+      top.appendChild(badge);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "row-meta";
+    meta.textContent = opts.meta;
+
+    main.appendChild(top);
+    main.appendChild(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+
+    const primaryBtn = document.createElement("button");
+    primaryBtn.type = "button";
+    primaryBtn.className = "primary";
+    primaryBtn.textContent = opts.actionLabel;
+    primaryBtn.addEventListener("click", function(e) {
+      e.stopPropagation();
+      opts.onActivate();
+    });
+    actions.appendChild(primaryBtn);
+
+    if (opts.onDelete) {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "danger";
+      delBtn.textContent = "Remove";
+      delBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        opts.onDelete();
+      });
+      actions.appendChild(delBtn);
+    }
+
+    row.appendChild(main);
+    row.appendChild(actions);
+
+    row.addEventListener("mouseenter", function() {
+      selectedIndex = flatIdx;
+      updateSelectionHighlight();
+    });
+    row.addEventListener("click", function() {
+      opts.onActivate();
+    });
+    row.addEventListener("keydown", function(e) {
+      if (e.target !== row) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        opts.onActivate();
+      }
+    });
+    return row;
+  }
+
+  function updateSelectionHighlight() {
+    const rows = contentEl.querySelectorAll(".row");
+    for (let i = 0; i < rows.length; i++) {
+      const idx = Number(rows[i].dataset.flatIdx);
+      if (idx === selectedIndex) {
+        rows[i].classList.add("selected");
+      } else {
+        rows[i].classList.remove("selected");
+      }
+    }
+  }
+
+  function buildSection(heading, rows) {
+    const section = document.createElement("section");
+    section.className = "section";
+    const header = document.createElement("div");
+    header.className = "section-header";
+    header.textContent = heading + " (" + rows.length + ")";
+    const list = document.createElement("div");
+    list.className = "rows";
+    list.replaceChildren.apply(list, rows);
+    section.appendChild(header);
+    section.appendChild(list);
+    return section;
+  }
+
+  function render() {
+    if (!state) return;
+    const activeSessions = Array.isArray(state.active_sessions) ? state.active_sessions : [];
+    const unattachedPanes = Array.isArray(state.unattached_panes) ? state.unattached_panes : [];
+    const historyEntries = Array.isArray(state.history_entries) ? state.history_entries : [];
+    const counts = {
+      active: activeSessions.length,
+      unattached: unattachedPanes.length,
+      history: historyEntries.length
+    };
+
+    renderTabs(counts);
+    clearHistoryBtn.disabled = counts.history === 0;
+    footerCountsEl.textContent = counts.active + " active · " + counts.unattached + " unattached · " + counts.history + " history";
+    subtitleEl.textContent = counts.active + " active · " + counts.history + " saved";
+
+    const filteredActive = (activeTab === "all" || activeTab === "active")
+      ? activeSessions.filter(function(s) {
+          return matchesQuery([s.title, s.host_id, s.status, s.agent, s.folder, s.working_directory, s.linked_ticket_id]);
+        })
+      : [];
+    const filteredUnattached = (activeTab === "all" || activeTab === "unattached")
+      ? unattachedPanes.filter(function(p) {
+          return matchesQuery([p.title, p.host_id, p.tmux_pane_id, p.current_command, p.working_directory, p.subtitle]);
+        })
+      : [];
+    const filteredHistory = (activeTab === "all" || activeTab === "history")
+      ? historyEntries.filter(function(h) {
+          return matchesQuery([h.title, h.host_id, h.working_directory, h.tmux_pane_id, h.linked_ticket_id, h.badge, h.subtitle]);
+        })
+      : [];
+
+    visibleActions = [];
+    const total = filteredActive.length + filteredUnattached.length + filteredHistory.length;
+    if (total === 0) {
+      selectedIndex = 0;
+    } else if (selectedIndex >= total) {
+      selectedIndex = total - 1;
+    }
+
+    const sections = [];
+    let flatIdx = 0;
+
+    if (filteredActive.length > 0) {
+      const rows = filteredActive.map(function(s) {
+        const badges = [];
+        if (s.is_active) badges.push({ text: "Current", cls: "live" });
+        if (s.status) badges.push({ text: s.status, cls: "" });
+        if (s.agent) badges.push({ text: s.agent, cls: "" });
+        if (s.folder) badges.push({ text: s.folder, cls: "" });
+        if (s.linked_ticket_id) badges.push({ text: s.linked_ticket_id, cls: "ticket" });
+        const metaParts = [s.host_id];
+        if (s.working_directory) metaParts.push(s.working_directory);
+        const activate = function() { postAction("focus_session", { session_id: s.id }); };
+        visibleActions.push(activate);
+        return buildRow({
+          title: s.title,
+          dotClass: statusDotClass(s.status),
+          badges: badges,
+          meta: metaParts.join(" · "),
+          actionLabel: "Focus",
+          onActivate: activate
+        }, flatIdx++);
+      });
+      sections.push(buildSection("Active Sessions", rows));
+    }
+
+    if (filteredUnattached.length > 0) {
+      const rows = filteredUnattached.map(function(p) {
+        const badges = [{ text: "Live Pane", cls: "live" }];
+        if (p.current_command) badges.push({ text: p.current_command, cls: "" });
+        badges.push({ text: p.tmux_pane_id, cls: "" });
+        const isLive = p.action === "focus" && p.live_session_id;
+        const activate = isLive
+          ? function() { postAction("focus_session", { session_id: p.live_session_id }); }
+          : function() { postAction("attach_unattached_pane", { host_id: p.host_id, tmux_pane_id: p.tmux_pane_id }); };
+        visibleActions.push(activate);
+        return buildRow({
+          title: p.title,
+          dotClass: "dot running",
+          badges: badges,
+          meta: p.subtitle,
+          actionLabel: isLive ? "Focus" : "Attach",
+          onActivate: activate
+        }, flatIdx++);
+      });
+      sections.push(buildSection("Unattached Live Panes", rows));
+    }
+
+    if (filteredHistory.length > 0) {
+      const rows = filteredHistory.map(function(h) {
+        const badges = [];
+        const isLive = h.action === "focus" && h.live_session_id;
+        if (isLive) {
+          badges.push({ text: "Live", cls: "live" });
+        } else if (h.badge) {
+          badges.push({ text: h.badge, cls: "" });
+        }
+        if (h.linked_ticket_id) badges.push({ text: h.linked_ticket_id, cls: "ticket" });
+        if (h.closed_age) badges.push({ text: h.closed_age, cls: "" });
+        const activate = isLive
+          ? function() { postAction("focus_session", { session_id: h.live_session_id }); }
+          : function() { postAction("reopen_history", { index: h.history_index }); };
+        visibleActions.push(activate);
+        return buildRow({
+          title: h.title,
+          dotClass: isLive ? "dot running" : "dot",
+          badges: badges,
+          meta: h.subtitle,
+          actionLabel: isLive ? "Focus" : "Reopen",
+          onActivate: activate,
+          onDelete: function() { postAction("delete_history", { index: h.history_index }); }
+        }, flatIdx++);
+      });
+      sections.push(buildSection("Previous Sessions", rows));
+    }
+
+    if (sections.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = searchQuery
+        ? "No sessions match your search."
+        : "No sessions recorded in this view yet.";
+      contentEl.replaceChildren(empty);
+    } else {
+      contentEl.replaceChildren.apply(contentEl, sections);
+    }
+  }
+
+  refreshBtn.addEventListener("click", function() {
+    postAction("refresh", null);
+  });
+  clearHistoryBtn.addEventListener("click", function() {
+    postAction("clear_history", null);
+  });
+  closeBtn.addEventListener("click", function() {
+    postIpc({ type: "close_surface", surface: SURFACE });
+  });
+  searchInput.addEventListener("input", function() {
+    searchQuery = searchInput.value.trim().toLowerCase();
+    selectedIndex = 0;
+    render();
+  });
+  window.addEventListener("keydown", function(e) {
+    if (e.key === "Escape") {
+      if (searchInput.value) {
+        searchInput.value = "";
+        searchQuery = "";
+        selectedIndex = 0;
+        render();
+      } else {
+        postIpc({ type: "close_surface", surface: SURFACE });
+      }
+      return;
+    }
+    if (visibleActions.length === 0) return;
+    if (e.key === "ArrowDown" || (e.ctrlKey && e.key === "n")) {
+      e.preventDefault();
+      selectedIndex = (selectedIndex + 1) % visibleActions.length;
+      updateSelectionHighlight();
+      const activeRow = contentEl.querySelector('.row[data-flat-idx="' + selectedIndex + '"]');
+      if (activeRow) activeRow.scrollIntoView({ block: "nearest" });
+    } else if (e.key === "ArrowUp" || (e.ctrlKey && e.key === "p")) {
+      e.preventDefault();
+      selectedIndex = (selectedIndex - 1 + visibleActions.length) % visibleActions.length;
+      updateSelectionHighlight();
+      const activeRow = contentEl.querySelector('.row[data-flat-idx="' + selectedIndex + '"]');
+      if (activeRow) activeRow.scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter" && document.activeElement === searchInput) {
+      e.preventDefault();
+      const fn = visibleActions[selectedIndex];
+      if (fn) fn();
     }
   });
 
