@@ -78,6 +78,7 @@ impl SessionHistoryEntry {
             folder_id: None,
             agent_profile: None,
             webview: None,
+            built_in_webview: None,
         }
     }
 }

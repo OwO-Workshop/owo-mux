@@ -11573,7 +11573,8 @@ impl ControlServer for SimControlServer {
                 let had_active_view = match self.effective_center_view() {
                     CenterStageView::Terminal => false,
                     CenterStageView::Artifact { .. } => true,
-                    CenterStageView::WebViewSession { session_id, .. } => {
+                    CenterStageView::WebViewSession { session_id, .. }
+                    | CenterStageView::BuiltInWebViewSession { session_id, .. } => {
                         self.runtime.close_session(session_id)?;
                         true
                     }

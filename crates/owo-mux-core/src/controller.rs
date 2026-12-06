@@ -8,7 +8,7 @@ use crate::domain::{
     Ticket, TicketId, TicketState, sanitize_folder_name, validate_external_app_subtitle,
 };
 use crate::error::CoreError;
-use crate::owo_ui::OwOUiWebViewTarget;
+use crate::owo_ui::{MuxBuiltInSurface, OwOUiWebViewTarget};
 use crate::settings::debug_overlay_next_deadline_ms;
 
 /// Starting value for monotonically assigned Session and Buddy identifiers.
@@ -607,6 +607,7 @@ impl CockpitController {
             external_app: None,
             adopted_prior_title: None,
             webview: None,
+            built_in_webview: None,
             user_named: false,
         });
         self.buddies.push(Buddy {
@@ -643,6 +644,32 @@ impl CockpitController {
             .find(|s| s.id == session_id)
             .ok_or(CoreError::UnknownSession(session_id))?;
         session.webview = Some(target);
+        Ok((session_id, true))
+    }
+
+    /// Focuses the built-in `owo-mux://` webview Session already showing `surface`, or creates and
+    /// focuses a new one on `host_id`; returns the Session and whether it was created. No PTY is spawned.
+    pub fn open_built_in_webview_session(
+        &mut self,
+        host_id: &HostId,
+        surface: MuxBuiltInSurface,
+    ) -> Result<(SessionId, bool), CoreError> {
+        if let Some(existing) = self
+            .sessions
+            .iter()
+            .find(|session| session.built_in_webview == Some(surface))
+            .map(|session| session.id)
+        {
+            self.focus_session(existing)?;
+            return Ok((existing, false));
+        }
+        let session_id = self.create_session(host_id, surface.title().to_string(), None)?;
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        session.built_in_webview = Some(surface);
         Ok((session_id, true))
     }
 
@@ -739,6 +766,7 @@ impl CockpitController {
             external_app: Some(validated_target),
             adopted_prior_title: None,
             webview: None,
+            built_in_webview: None,
             user_named: false,
         });
         self.buddies.push(Buddy {

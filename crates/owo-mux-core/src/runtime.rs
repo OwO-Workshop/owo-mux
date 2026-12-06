@@ -18,7 +18,7 @@ use crate::input::{
     TerminalMouseSurface, encode_alt_scroll_bytes, encode_key_input_with_options,
     encode_paste_bytes, encode_primary_screen_cmd_shortcut,
 };
-use crate::owo_ui::OwOUiWebViewTarget;
+use crate::owo_ui::{MuxBuiltInSurface, OwOUiWebViewTarget};
 use crate::prompt_edit::{
     ClickCursorPlan, MultiRowDeleteJob, PendingCursorMove, PendingCursorResolution,
     PromptShellState, SelectionDeletePlan, SelectionDeleteStep, advance_selection_delete,
@@ -437,6 +437,21 @@ where
     ) -> Result<(SessionId, bool), CoreError> {
         let host_id = self.local_host_id.clone();
         let opened = self.controller.open_webview_session(&host_id, target)?;
+        self.cancel_pending_prompt_edits();
+        self.reconcile_all_focus_deferred();
+        Ok(opened)
+    }
+
+    /// Focuses or creates the local built-in `owo-mux://` webview Session for `surface` without
+    /// spawning a PTY; returns the Session and whether it was created.
+    pub fn open_built_in_webview_session(
+        &mut self,
+        surface: MuxBuiltInSurface,
+    ) -> Result<(SessionId, bool), CoreError> {
+        let host_id = self.local_host_id.clone();
+        let opened = self
+            .controller
+            .open_built_in_webview_session(&host_id, surface)?;
         self.cancel_pending_prompt_edits();
         self.reconcile_all_focus_deferred();
         Ok(opened)

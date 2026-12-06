@@ -585,3 +585,159 @@ bundle_id = "com.example.viewer"
     assert!(items_active[0].tooltip.contains("Focus App"));
     Ok(())
 }
+
+#[test]
+fn mux_built_in_surface_round_trips_and_parses_uris() -> Result<(), Box<dyn std::error::Error>> {
+    use owo_mux_core::{
+        CenterStageView, MuxBuiltInSurface, center_view_for_session,
+        encode_built_in_webview_update_script, parse_owo_mux_request_surface,
+        render_built_in_surface_html,
+    };
+
+    for (surface, slug, title, route) in [
+        (MuxBuiltInSurface::Kanban, "kanban", "Kanban", "/kanban"),
+        (
+            MuxBuiltInSurface::SystemMonitor,
+            "system-monitor",
+            "System Monitor",
+            "/system-monitor",
+        ),
+        (
+            MuxBuiltInSurface::SessionTracker,
+            "session-tracker",
+            "Session Tracker",
+            "/session-tracker",
+        ),
+    ] {
+        assert_eq!(surface.slug(), slug);
+        assert_eq!(surface.as_str(), slug);
+        assert_eq!(surface.title(), title);
+        assert_eq!(surface.label(), title);
+        assert_eq!(surface.route(), route);
+        assert_eq!(surface.uri(), format!("owo-mux://{slug}/"));
+        assert_eq!(MuxBuiltInSurface::parse(slug), Some(surface));
+        assert_eq!(
+            MuxBuiltInSurface::from_json(&surface.to_json()),
+            Some(surface)
+        );
+        assert_eq!(parse_owo_mux_request_surface(&surface.uri())?, surface);
+        assert_eq!(
+            parse_owo_mux_request_surface(&format!("owo-mux://{slug}")),
+            Ok(surface)
+        );
+
+        let html =
+            render_built_in_surface_html(surface, ThemeColors::from_preset(ThemePreset::Midnight));
+        assert!(html.contains(&format!("data-owo-surface=\"{slug}\"")));
+        assert!(html.contains("--owo-bg-window:"));
+        assert!(html.contains("window.__owoMuxUpdate"));
+        assert!(html.contains("window.ipc.postMessage"));
+    }
+
+    for bad_uri in [
+        "",
+        "https://example.com/",
+        "owo-ui://mux/",
+        "owo-mux://unknown/",
+        "owo-mux://kanban/../secret",
+        "owo-mux://kanban/subpath",
+        "owo-mux://user@kanban/",
+        "owo-mux://kanban:8080/",
+        "owo-mux://kanban/%2e%2e",
+        "owo-mux:// kanban /",
+        "owo-mux://kanban/\n",
+    ] {
+        assert!(
+            parse_owo_mux_request_surface(bad_uri).is_err(),
+            "expected failure for `{bad_uri}`"
+        );
+    }
+
+    let local = owo_mux_core::HostId::new("local");
+    let mut controller =
+        owo_mux_core::CockpitController::new(owo_mux_core::Host::local(local.clone(), "Local"));
+    let (sid, _) = controller.open_built_in_webview_session(&local, MuxBuiltInSurface::Kanban)?;
+    let view = center_view_for_session(controller.session(sid));
+    assert_eq!(
+        view,
+        CenterStageView::BuiltInWebViewSession {
+            session_id: sid,
+            surface: MuxBuiltInSurface::Kanban,
+        }
+    );
+    assert_eq!(view.built_in_surface(), Some(MuxBuiltInSurface::Kanban));
+    assert_eq!(view.webview_session_id(), Some(sid));
+    assert_eq!(view.kind_str(), "built_in_webview_session");
+    assert_eq!(view.title(), "Kanban");
+    let json = view.to_json();
+    assert_eq!(
+        json.get("kind").and_then(|v| v.as_str()),
+        Some("built_in_webview_session")
+    );
+    assert_eq!(
+        json.get("built_in_surface").and_then(|v| v.as_str()),
+        Some("kanban")
+    );
+    assert_eq!(
+        json.get("session_id").and_then(|v| v.as_u64()),
+        Some(sid.raw())
+    );
+
+    let mut payload = std::collections::BTreeMap::new();
+    payload.insert(
+        "text".into(),
+        owo_mux_core::JsonValue::String("a\u{2028}b</script>".into()),
+    );
+    let script = encode_built_in_webview_update_script(&owo_mux_core::JsonValue::Object(payload));
+    assert!(script.starts_with("window.__owoMuxUpdate && window.__owoMuxUpdate("));
+    assert!(!script.contains('\u{2028}'));
+    assert!(!script.contains("</script>"));
+    Ok(())
+}
+
+#[test]
+fn built_in_webview_ipc_message_parses_validates_and_round_trips()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_mux_core::{BuiltInWebViewMessage, JsonValue, MuxBuiltInSurface, SessionId};
+
+    let cases = [
+        BuiltInWebViewMessage::Ready {
+            surface: MuxBuiltInSurface::Kanban,
+        },
+        BuiltInWebViewMessage::RequestRefresh {
+            surface: MuxBuiltInSurface::SystemMonitor,
+        },
+        BuiltInWebViewMessage::FocusSession {
+            session_id: SessionId::new(42),
+        },
+        BuiltInWebViewMessage::CloseSurface {
+            surface: MuxBuiltInSurface::SessionTracker,
+        },
+        BuiltInWebViewMessage::Action {
+            surface: MuxBuiltInSurface::Kanban,
+            name: "filter_tickets".into(),
+            payload: JsonValue::String("frontier".into()),
+        },
+    ];
+    for msg in cases {
+        let raw = msg.to_json().to_json_string();
+        assert_eq!(BuiltInWebViewMessage::from_json_str(&raw)?, msg);
+    }
+
+    for invalid in [
+        "not json",
+        "[]",
+        "{}",
+        r#"{"type":"unknown","surface":"kanban"}"#,
+        r#"{"type":"ready","surface":"bogus"}"#,
+        r#"{"type":"focus_session","session_id":0}"#,
+        r#"{"type":"action","surface":"kanban","name":"Bad Name!"}"#,
+        r#"{"type":"action","surface":"kanban","name":""}"#,
+    ] {
+        assert!(
+            BuiltInWebViewMessage::from_json_str(invalid).is_err(),
+            "expected error for `{invalid}`"
+        );
+    }
+    Ok(())
+}

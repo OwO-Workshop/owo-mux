@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::agent_detect::DetectedAgentKind;
 use crate::error::CoreError;
-use crate::owo_ui::OwOUiWebViewTarget;
+use crate::owo_ui::{MuxBuiltInSurface, OwOUiWebViewTarget};
 
 /// Unique identifier for a Host (`local`, `devbox`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -466,12 +466,14 @@ pub struct Session {
     pub user_named: bool,
     /// `owo ui` surface this Session shows in a `WKWebView` instead of a PTY (`None` for terminal and app Sessions).
     pub webview: Option<OwOUiWebViewTarget>,
+    /// Built-in in-app `owo-mux://` surface this Session shows in a `WKWebView` instead of a PTY (`None` for other Sessions).
+    pub built_in_webview: Option<MuxBuiltInSurface>,
 }
 
 impl Session {
-    /// Returns `true` when this Session is an `owo ui` webview Session with no PTY behind it.
+    /// Returns `true` when this Session is a webview Session (`owo-ui://` or built-in `owo-mux://`) with no PTY behind it.
     pub const fn is_webview(&self) -> bool {
-        self.webview.is_some()
+        self.webview.is_some() || self.built_in_webview.is_some()
     }
 
     /// Returns `true` when this Session tracks an external local desktop application (standalone or adopted).

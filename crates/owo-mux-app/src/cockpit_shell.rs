@@ -22,9 +22,9 @@ use owo_mux_core::{
     AgentContextSnapshot, AgentRegistry, AgyQuotaSnapshot, AmbientPreset, AmbientSliverState,
     AppSettings, ArtifactError, ArtifactOpenRoute, ArtifactResolver, ArtifactStateSnapshot,
     ArtifactTarget, AssetFileChange, AssetRegistry, AttentionColorUpdate, BridgesConfig,
-    BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
-    CockpitStateSnapshot, ConfiguredMuxApp, ContextDrawerWasmPluginSummary, ContextPluginId,
-    ControlCommand, ControlError, CoreError, CustomBuddyCharacter, CycleDirection,
+    BuddyIconId, BuddySpriteCommand, BuiltInWebViewMessage, ClickCursorTrigger, CockpitController,
+    CockpitRuntime, CockpitStateSnapshot, ConfiguredMuxApp, ContextDrawerWasmPluginSummary,
+    ContextPluginId, ControlCommand, ControlError, CoreError, CustomBuddyCharacter, CycleDirection,
     DAILY_AUDIT_REFRESH_INTERVAL_MS, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
     DEBUG_MODE_REQUIRED_ERROR, DEFAULT_AGENT_FALLBACK, DEFAULT_SPEAK_LIST_LIMIT,
     DEFAULT_TERMINAL_FONT_SIZE_PX, DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode,
@@ -34,11 +34,11 @@ use owo_mux_core::{
     JsonValue, KeepAliveController, KeyModifiers, LayoutPreset, LocalBuddyPack,
     LocalBuddyPackAsset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
     MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig,
-    McpPolicy, NotificationSettingsUpdate, OwOAddonId, OwOUiSurface, OwOUiWebViewTarget,
-    OwoMuxConfig, PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem,
-    PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot, PersistedSession,
-    PersistedSessionsState, PowerAssertion, PowerSource, PtyThroughputTracker, PumpOutcome,
-    QuotaProvider, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact,
+    McpPolicy, MuxBuiltInSurface, NotificationSettingsUpdate, OwOAddonId, OwOUiSurface,
+    OwOUiWebViewTarget, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction, PaletteCategory,
+    PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot,
+    PersistedSession, PersistedSessionsState, PowerAssertion, PowerSource, PtyThroughputTracker,
+    PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact,
     RightDrawerTab, SPEAK_BG_PROBE_INTERVAL_MS, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
     SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow, SessionBackend, SessionHistory,
     SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
@@ -1660,6 +1660,7 @@ impl CockpitShell {
                 let keep_running = this.update(cx, |shell, cx| {
                     shell.ui_heartbeat.record_now();
                     let mut changed = shell.drain_control_commands(cx);
+                    changed |= shell.drain_built_in_webview_messages(cx);
                     changed |= shell.reconcile_dead_adopted_external_apps(cx);
                     if changed {
                         cx.notify();
@@ -1690,6 +1691,12 @@ impl CockpitShell {
         );
         let stage_workspace_observer =
             macos_window::StageWorkspaceObserver::attach(window, Arc::clone(&stage_rect_hub));
+
+        let mut center_webview = CenterStageWebViewHost::new(theme_colors, false);
+        let built_in_ipc_wakeup = control_wakeup_signal.clone();
+        center_webview.set_ipc_wakeup(Arc::new(move || {
+            built_in_ipc_wakeup.signal();
+        }));
 
         let (control_rx, control_listener, control_error) = start_control_socket_listener(
             &options,
@@ -1844,7 +1851,7 @@ impl CockpitShell {
             smooth_scroll_anchor: None,
             next_session_label_number,
             artifact_panel,
-            center_webview: CenterStageWebViewHost::new(theme_colors, false),
+            center_webview,
             owo_cli_installed: resolve_owo_cli_binary().is_some(),
             configured_apps,
             artifact_preview_host,
@@ -2492,10 +2499,7 @@ impl CockpitShell {
     /// Closes the active artifact tab or webview Session, returning to the Terminal in headless simulation mode (`PROG-045`).
     #[cfg(any(test, feature = "sim-harness"))]
     pub fn sim_close_center_view(&mut self, cx: &mut Context<Self>) {
-        if let owo_mux_core::CenterStageView::WebViewSession { session_id, .. } =
-            self.center_webview.active_view()
-        {
-            let session_id = *session_id;
+        if let Some(session_id) = self.center_webview.active_view().webview_session_id() {
             if let Err(err) = self.close_session_inner(session_id, cx) {
                 self.last_error = Some(err.to_string());
             }
@@ -2710,6 +2714,9 @@ impl CockpitShell {
         if mask.contains(PanelDirtyMask::SHELL_CHROME) {
             self.pending_scoped_shell_notify = true;
             cx.notify();
+        }
+        if mask.contains(PanelDirtyMask::SIDEBAR) || mask.contains(PanelDirtyMask::SHELL_CHROME) {
+            self.push_built_in_webview_snapshot_if_active(false);
         }
     }
 
@@ -4724,15 +4731,14 @@ impl CockpitShell {
                 }
             }
             ControlCommand::CloseCenterView => {
-                let had_active_view = match self.center_webview.active_view() {
-                    owo_mux_core::CenterStageView::WebViewSession { session_id, .. } => {
-                        let session_id = *session_id;
+                let had_active_view = match self.center_webview.active_view().webview_session_id() {
+                    Some(session_id) => {
                         if let Err(err) = self.close_session_inner(session_id, cx) {
                             return (Err(ControlError::Core(err)), true);
                         }
                         true
                     }
-                    _ => self.center_webview.close_active_tab(),
+                    None => self.center_webview.close_active_tab(),
                 };
                 self.pending_terminal_focus = true;
                 self.notify_panels(
@@ -8800,6 +8806,7 @@ impl CockpitShell {
             self.app_settings.attention_color = target_attention;
             self.theme_colors = next_colors;
             self.center_webview.set_theme(next_colors);
+            self.push_built_in_webview_snapshot_if_active(true);
             self.sync_terminal_vt_config();
             self.cached_snapshot = None;
             self.snapshot_dirty = true;
@@ -8843,6 +8850,7 @@ impl CockpitShell {
         self.theme_preset = transition.preset;
         self.theme_colors = transition.colors;
         self.center_webview.set_theme(transition.colors);
+        self.push_built_in_webview_snapshot_if_active(true);
         self.app_settings.theme_preset = transition.preset;
         self.app_settings.attention_color = transition.attention_color;
         self.sync_terminal_vt_config();
@@ -9142,6 +9150,9 @@ impl CockpitShell {
             owo_mux_core::CenterStageView::Terminal => "Terminal".into(),
             owo_mux_core::CenterStageView::WebViewSession { target, .. } => {
                 format!("OwO UI ({})", target.surface.as_str())
+            }
+            owo_mux_core::CenterStageView::BuiltInWebViewSession { surface, .. } => {
+                format!("Built-in ({})", surface.slug())
             }
             owo_mux_core::CenterStageView::Artifact { .. } => "Artifact".into(),
         };
@@ -13097,6 +13108,144 @@ impl CockpitShell {
         Ok((session_id, created))
     }
 
+    /// Focuses the built-in `owo-mux://` webview Session for `surface`, creating it when none is open;
+    /// returns the Session and whether it was created.
+    #[allow(dead_code)]
+    pub(crate) fn open_built_in_webview_session(
+        &mut self,
+        surface: MuxBuiltInSurface,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(SessionId, bool), CoreError> {
+        let previous_active = self.runtime.controller().active_session_id();
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
+        let (session_id, created) = self.runtime.open_built_in_webview_session(surface)?;
+        self.finish_session_focus_change(
+            created || previous_active != Some(session_id),
+            window,
+            cx,
+        );
+        self.sync_stage_rect_sessions();
+        self.notify_panels(
+            PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::TERMINAL)
+                .union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        Ok((session_id, created))
+    }
+
+    /// Builds the live JSON state snapshot pushed to an active built-in `owo-mux://` WebView surface.
+    fn built_in_webview_snapshot(&self, surface: MuxBuiltInSurface) -> JsonValue {
+        let controller = self.runtime.controller();
+        let mut root = BTreeMap::new();
+        root.insert("surface".into(), surface.to_json());
+        root.insert(
+            "theme".into(),
+            JsonValue::String(self.theme_preset.as_str().to_string()),
+        );
+        root.insert(
+            "active_session_id".into(),
+            controller
+                .active_session_id()
+                .map_or(JsonValue::Null, owo_mux_core::session_id_to_json),
+        );
+        let sessions: Vec<JsonValue> = controller
+            .sessions()
+            .iter()
+            .map(|session| {
+                let mut item = BTreeMap::new();
+                item.insert("id".into(), owo_mux_core::session_id_to_json(session.id));
+                item.insert("title".into(), JsonValue::String(session.title.clone()));
+                item.insert(
+                    "host_id".into(),
+                    JsonValue::String(session.host_id.as_str().to_string()),
+                );
+                item.insert(
+                    "status".into(),
+                    JsonValue::String(session.status.as_str().to_string()),
+                );
+                item.insert("is_webview".into(), JsonValue::Bool(session.is_webview()));
+                JsonValue::Object(item)
+            })
+            .collect();
+        root.insert("sessions".into(), JsonValue::Array(sessions));
+        JsonValue::Object(root)
+    }
+
+    /// Pushes the current live state snapshot to the active built-in `owo-mux://` surface if one is open.
+    /// Returns `true` when an error occurred and updated `self.last_error`.
+    fn push_built_in_webview_snapshot_if_active(&mut self, force: bool) -> bool {
+        let Some(surface) = self.center_webview.active_view().built_in_surface() else {
+            return false;
+        };
+        let snapshot = self.built_in_webview_snapshot(surface);
+        if let Err(err) = self
+            .center_webview
+            .push_built_in_state_snapshot(&snapshot, force)
+        {
+            self.last_error = Some(err.to_string());
+            return true;
+        }
+        false
+    }
+
+    /// Drains and dispatches validated JS -> Rust IPC messages from the active built-in `owo-mux://` surface.
+    fn drain_built_in_webview_messages(&mut self, cx: &mut Context<Self>) -> bool {
+        let messages = self.center_webview.drain_ipc_messages();
+        if messages.is_empty() {
+            return false;
+        }
+        let Some(active_surface) = self.center_webview.active_view().built_in_surface() else {
+            return false;
+        };
+        let mut changed = false;
+        for message in messages {
+            match message {
+                BuiltInWebViewMessage::Ready { surface }
+                | BuiltInWebViewMessage::RequestRefresh { surface } => {
+                    if active_surface == surface {
+                        changed |= self.push_built_in_webview_snapshot_if_active(true);
+                    }
+                }
+                BuiltInWebViewMessage::FocusSession { session_id } => {
+                    let previous_active = self.runtime.controller().active_session_id();
+                    self.runtime.set_timestamp_ms(self.elapsed_ms());
+                    if let Err(err) = self.runtime.focus_session(session_id) {
+                        self.last_error = Some(err.to_string());
+                    } else {
+                        self.finish_session_focus_change(
+                            previous_active != Some(session_id),
+                            None,
+                            cx,
+                        );
+                        self.sync_stage_rect_sessions();
+                        self.notify_panels(
+                            PanelDirtyMask::SIDEBAR
+                                .union(PanelDirtyMask::TERMINAL)
+                                .union(PanelDirtyMask::SHELL_CHROME),
+                            cx,
+                        );
+                    }
+                    changed = true;
+                }
+                BuiltInWebViewMessage::CloseSurface { surface } => {
+                    if active_surface == surface
+                        && let Some(session_id) =
+                            self.center_webview.active_view().webview_session_id()
+                    {
+                        if let Err(err) = self.close_session_inner(session_id, cx) {
+                            self.last_error = Some(err.to_string());
+                        }
+                        changed = true;
+                    }
+                }
+                BuiltInWebViewMessage::Action { .. } => {}
+            }
+        }
+        changed
+    }
+
     /// Points Center Stage at the active Session's webview (or the Terminal), leaving an open artifact tab alone.
     fn sync_center_stage_to_active_session(&mut self) {
         if self.center_webview.active_view().artifact_path().is_some() {
@@ -13109,12 +13258,26 @@ impl CockpitShell {
                 .and_then(|id| controller.session(id)),
         );
         if &desired == self.center_webview.active_view() {
+            self.push_built_in_webview_snapshot_if_active(false);
             return;
         }
         match desired {
             owo_mux_core::CenterStageView::WebViewSession { session_id, target } => {
                 if let Err(err) = self.center_webview.show_webview_session(session_id, target) {
                     self.last_error = Some(err.to_string());
+                }
+            }
+            owo_mux_core::CenterStageView::BuiltInWebViewSession {
+                session_id,
+                surface,
+            } => {
+                if let Err(err) = self
+                    .center_webview
+                    .show_built_in_webview_session(session_id, surface)
+                {
+                    self.last_error = Some(err.to_string());
+                } else {
+                    self.push_built_in_webview_snapshot_if_active(true);
                 }
             }
             owo_mux_core::CenterStageView::Terminal
@@ -13339,10 +13502,7 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let owo_mux_core::CenterStageView::WebViewSession { session_id, .. } =
-            self.center_webview.active_view()
-        {
-            let session_id = *session_id;
+        if let Some(session_id) = self.center_webview.active_view().webview_session_id() {
             self.close_session_by_id(session_id, cx);
         } else if self.center_webview.close_active_tab() {
             self.snapshot_dirty = true;
@@ -20981,8 +21141,16 @@ fn restore_startup_sessions(
             if let Some(label_num) = parse_trailing_session_number(&entry.title) {
                 max_seen_label_number = max_seen_label_number.max(label_num);
             }
-            if let Some(target) = entry.webview.clone() {
-                match runtime.open_webview_session(target) {
+            let restored_webview = if let Some(surface) = entry.built_in_webview {
+                Some(runtime.open_built_in_webview_session(surface))
+            } else {
+                entry
+                    .webview
+                    .clone()
+                    .map(|target| runtime.open_webview_session(target))
+            };
+            if let Some(result) = restored_webview {
+                match result {
                     Ok((session_id, _)) => {
                         live_saved_session_slots.insert(session_id, saved_slot);
                         if entry.active {
@@ -23523,6 +23691,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
+                    built_in_webview: None,
                 },
             ),
             (
@@ -23542,6 +23711,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
+                    built_in_webview: None,
                 },
             ),
         ];
@@ -23854,6 +24024,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
+                    built_in_webview: None,
                 },
                 PersistedSession {
                     host_id: HostId::new("local"),
@@ -23870,6 +24041,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
+                    built_in_webview: None,
                 },
             ],
             folders: Vec::new(),
@@ -24070,6 +24242,7 @@ mod tests {
                 folder_id: None,
                 agent_profile: None,
                 webview: None,
+                built_in_webview: None,
             }],
             folders: Vec::new(),
             sidebar_mode: SidebarMode::Expanded,
@@ -24099,6 +24272,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
+                    built_in_webview: None,
                 },
                 remote_only.sessions[0].clone(),
             ],
@@ -24167,6 +24341,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
+                    built_in_webview: None,
                 },
                 PersistedSession {
                     host_id: mini.clone(),
@@ -24183,6 +24358,7 @@ mod tests {
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
+                    built_in_webview: None,
                 },
             ],
             folders: Vec::new(),
@@ -25673,6 +25849,7 @@ mod tests {
                 folder_id: None,
                 agent_profile: None,
                 webview: None,
+                built_in_webview: None,
             },
         )];
 
@@ -26509,6 +26686,7 @@ command = "true"
                     folder_id: Some("folder-1".into()),
                     agent_profile: Some("echo_agent".into()),
                     webview: None,
+                    built_in_webview: None,
                 },
                 PersistedSession {
                     host_id: local_id.clone(),
@@ -26525,6 +26703,7 @@ command = "true"
                     folder_id: None,
                     agent_profile: Some("removed_agent".into()),
                     webview: None,
+                    built_in_webview: None,
                 },
             ],
             folders: vec![
@@ -26613,6 +26792,7 @@ command = "true"
                 folder_id: None,
                 agent_profile: None,
                 webview: Some(target),
+                built_in_webview: None,
             };
         let mux = OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?;
         let jobs = OwOUiWebViewTarget::new(OwOUiSurface::Print, Some("jobs"))?;
@@ -26730,6 +26910,7 @@ command = "true"
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
+                    built_in_webview: None,
                 },
             ),
             (
@@ -26749,6 +26930,7 @@ command = "true"
                     folder_id: None,
                     agent_profile: None,
                     webview: None,
+                    built_in_webview: None,
                 },
             ),
         ];

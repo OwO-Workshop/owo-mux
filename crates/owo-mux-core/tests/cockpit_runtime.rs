@@ -484,6 +484,17 @@ fn runtime_sends_keys_and_reads_visible_text_for_specific_sessions() -> Result<(
     assert_eq!(runtime.send_key_to_session(webview, &up_key), Ok(0));
     assert_eq!(runtime.send_paste_to_session(webview, "hi"), Ok(0));
     assert_eq!(runtime.session_backend().written_input(webview), None);
+
+    let (built_in, created) =
+        runtime.open_built_in_webview_session(owo_mux_core::MuxBuiltInSurface::Kanban)?;
+    assert!(created);
+    assert_eq!(
+        runtime.open_built_in_webview_session(owo_mux_core::MuxBuiltInSurface::Kanban)?,
+        (built_in, false)
+    );
+    assert_eq!(runtime.send_key_to_session(built_in, &up_key), Ok(0));
+    assert_eq!(runtime.send_paste_to_session(built_in, "hi"), Ok(0));
+    assert_eq!(runtime.session_backend().written_input(built_in), None);
     Ok(())
 }
 
