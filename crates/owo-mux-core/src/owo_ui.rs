@@ -2104,12 +2104,13 @@ pub fn build_kanban_webview_snapshot(input: &KanbanSnapshotInput<'_>) -> JsonVal
     );
     root.insert("sync".into(), JsonValue::Object(sync_map));
     root.insert("columns".into(), JsonValue::Object(columns_map));
-    root.insert(
-        "selected_ticket_id".into(),
-        input.selected_ticket_id.map_or(JsonValue::Null, |id| {
+    let selected_ticket_id = selected_ticket
+        .as_ref()
+        .and(input.selected_ticket_id)
+        .map_or(JsonValue::Null, |id| {
             JsonValue::String(id.as_str().to_string())
-        }),
-    );
+        });
+    root.insert("selected_ticket_id".into(), selected_ticket_id);
     root.insert(
         "selected_ticket".into(),
         selected_ticket.unwrap_or(JsonValue::Null),
@@ -2117,15 +2118,13 @@ pub fn build_kanban_webview_snapshot(input: &KanbanSnapshotInput<'_>) -> JsonVal
     JsonValue::Object(root)
 }
 
-/// Renders the in-app HTML/CSS/JS shell for a built-in `owo-mux://` surface with active theme CSS variables and live bridge hooks.
-pub fn render_built_in_surface_html(surface: MuxBuiltInSurface, theme: ThemeColors) -> String {
-    if surface == MuxBuiltInSurface::Kanban {
-        return render_kanban_surface_html(theme);
-    }
+/// Formats the `:root { --owo-*: ... }` CSS custom property block shared by all built-in `owo-mux://` surfaces.
+fn format_built_in_surface_css_vars(theme: ThemeColors) -> String {
     let bg_window = format_hex_rgb_color(theme.bg_window);
     let bg_panel = format_hex_rgb_color(theme.bg_panel);
     let bg_surface = format_hex_rgb_color(theme.bg_surface);
     let bg_surface_hover = format_hex_rgb_color(theme.bg_surface_hover);
+    let bg_surface_active = format_hex_rgb_color(theme.bg_surface_active);
     let border_subtle = format_hex_rgb_color(theme.border_subtle);
     let border_accent = format_hex_rgb_color(theme.border_accent);
     let accent = format_hex_rgb_color(theme.accent_primary);
@@ -2136,6 +2135,33 @@ pub fn render_built_in_surface_html(surface: MuxBuiltInSurface, theme: ThemeColo
     let status_attention = format_hex_rgb_color(theme.status_attention);
     let status_error = format_hex_rgb_color(theme.status_error);
 
+    format!(
+        ":root {{\n\
+  color-scheme: dark light;\n\
+  --owo-bg-window: {bg_window};\n\
+  --owo-bg-panel: {bg_panel};\n\
+  --owo-bg-surface: {bg_surface};\n\
+  --owo-bg-surface-hover: {bg_surface_hover};\n\
+  --owo-bg-surface-active: {bg_surface_active};\n\
+  --owo-border-subtle: {border_subtle};\n\
+  --owo-border-accent: {border_accent};\n\
+  --owo-accent-primary: {accent};\n\
+  --owo-text-primary: {text_primary};\n\
+  --owo-text-secondary: {text_secondary};\n\
+  --owo-text-muted: {text_muted};\n\
+  --owo-status-running: {status_running};\n\
+  --owo-status-attention: {status_attention};\n\
+  --owo-status-error: {status_error};\n\
+}}"
+    )
+}
+
+/// Renders the in-app HTML/CSS/JS shell for a built-in `owo-mux://` surface with active theme CSS variables and live bridge hooks.
+pub fn render_built_in_surface_html(surface: MuxBuiltInSurface, theme: ThemeColors) -> String {
+    if surface == MuxBuiltInSurface::Kanban {
+        return render_kanban_surface_html(theme);
+    }
+    let css_vars = format_built_in_surface_css_vars(theme);
     let title = escape_html_text(surface.title());
     let uri = escape_html_text(&surface.uri());
     let slug = surface.slug();
@@ -2148,22 +2174,7 @@ pub fn render_built_in_surface_html(surface: MuxBuiltInSurface, theme: ThemeColo
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <title>{title} — OwO Mux</title>\n\
 <style>\n\
-:root {{\n\
-  color-scheme: dark light;\n\
-  --owo-bg-window: {bg_window};\n\
-  --owo-bg-panel: {bg_panel};\n\
-  --owo-bg-surface: {bg_surface};\n\
-  --owo-bg-surface-hover: {bg_surface_hover};\n\
-  --owo-border-subtle: {border_subtle};\n\
-  --owo-border-accent: {border_accent};\n\
-  --owo-accent-primary: {accent};\n\
-  --owo-text-primary: {text_primary};\n\
-  --owo-text-secondary: {text_secondary};\n\
-  --owo-text-muted: {text_muted};\n\
-  --owo-status-running: {status_running};\n\
-  --owo-status-attention: {status_attention};\n\
-  --owo-status-error: {status_error};\n\
-}}\n\
+{css_vars}\n\
 * {{ box-sizing: border-box; }}\n\
 html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: var(--owo-bg-window); color: var(--owo-text-primary); font-family: -apple-system, BlinkMacSystemFont, \"SF Pro Text\", sans-serif; }}\n\
 main {{ max-width: 960px; margin: 0 auto; padding: 28px 32px; display: flex; flex-direction: column; gap: 16px; }}\n\
@@ -2229,40 +2240,7 @@ pre {{ margin: 0; padding: 12px; background: var(--owo-bg-panel); border: 1px so
 
 /// Renders the interactive 4-column Kanban Board + slide-over Ticket Detail HTML/CSS/JS surface for `owo-mux://kanban`.
 fn render_kanban_surface_html(theme: ThemeColors) -> String {
-    let bg_window = format_hex_rgb_color(theme.bg_window);
-    let bg_panel = format_hex_rgb_color(theme.bg_panel);
-    let bg_surface = format_hex_rgb_color(theme.bg_surface);
-    let bg_surface_hover = format_hex_rgb_color(theme.bg_surface_hover);
-    let bg_surface_active = format_hex_rgb_color(theme.bg_surface_active);
-    let border_subtle = format_hex_rgb_color(theme.border_subtle);
-    let border_accent = format_hex_rgb_color(theme.border_accent);
-    let accent = format_hex_rgb_color(theme.accent_primary);
-    let text_primary = format_hex_rgb_color(theme.text_primary);
-    let text_secondary = format_hex_rgb_color(theme.text_secondary);
-    let text_muted = format_hex_rgb_color(theme.text_muted);
-    let status_running = format_hex_rgb_color(theme.status_running);
-    let status_attention = format_hex_rgb_color(theme.status_attention);
-    let status_error = format_hex_rgb_color(theme.status_error);
-
-    let css_vars = format!(
-        ":root {{\n\
-  color-scheme: dark light;\n\
-  --owo-bg-window: {bg_window};\n\
-  --owo-bg-panel: {bg_panel};\n\
-  --owo-bg-surface: {bg_surface};\n\
-  --owo-bg-surface-hover: {bg_surface_hover};\n\
-  --owo-bg-surface-active: {bg_surface_active};\n\
-  --owo-border-subtle: {border_subtle};\n\
-  --owo-border-accent: {border_accent};\n\
-  --owo-accent-primary: {accent};\n\
-  --owo-text-primary: {text_primary};\n\
-  --owo-text-secondary: {text_secondary};\n\
-  --owo-text-muted: {text_muted};\n\
-  --owo-status-running: {status_running};\n\
-  --owo-status-attention: {status_attention};\n\
-  --owo-status-error: {status_error};\n\
-}}"
-    );
+    let css_vars = format_built_in_surface_css_vars(theme);
 
     const TEMPLATE: &str = r##"<!DOCTYPE html>
 <html lang="en">
@@ -2639,10 +2617,12 @@ button.subtle:hover { background: var(--owo-bg-surface-hover); color: var(--owo-
     }
     body.appendChild(meta);
 
-    if ((Array.isArray(ticket.labels) && ticket.labels.length > 0) || (ticket.open_blocker_numbers && ticket.open_blocker_numbers.length > 0)) {
+    if ((Array.isArray(ticket.labels) && ticket.labels.length > 0) || (ticket.open_blocker_numbers && ticket.open_blocker_numbers.length > 0) || ticket.active_blocker_count > 0) {
       const chips = el("div", "chips");
       if (ticket.open_blocker_numbers && ticket.open_blocker_numbers.length > 0) {
         chips.appendChild(el("span", "chip blocker", "Blocked by #" + ticket.open_blocker_numbers.join(", #")));
+      } else if (ticket.active_blocker_count > 0) {
+        chips.appendChild(el("span", "chip blocker", ticket.active_blocker_count + " blocker(s)"));
       }
       if (Array.isArray(ticket.labels)) {
         ticket.labels.forEach(function(label) {

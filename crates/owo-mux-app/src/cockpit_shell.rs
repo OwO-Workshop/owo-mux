@@ -2754,7 +2754,13 @@ impl CockpitShell {
         now_ms: u64,
         cx: &mut Context<Self>,
     ) -> PanelDirtyMask {
-        let mut inputs = FrameDirtyInputs::default();
+        let mut inputs = FrameDirtyInputs {
+            tickets_modal_visible: is_built_in_surface_active(
+                self.runtime.controller(),
+                MuxBuiltInSurface::Kanban,
+            ),
+            ..Default::default()
+        };
         if self.runtime.is_active_artifact_viewport_scan_due(now_ms) {
             self.cached_snapshot = None;
             self.snapshot_dirty = true;
@@ -3138,6 +3144,10 @@ impl CockpitShell {
 
         let mut tick_inputs = FrameDirtyInputs {
             buddy_overlay_visible: self.buddy_picker.is_some(),
+            tickets_modal_visible: is_built_in_surface_active(
+                self.runtime.controller(),
+                MuxBuiltInSurface::Kanban,
+            ),
             ..Default::default()
         };
 
@@ -6513,6 +6523,11 @@ impl CockpitShell {
         let cleared_confirm =
             clear_close_confirm_for_session(&mut self.close_confirm_modal, session_id);
         let was_active = self.runtime.controller().active_session_id() == Some(session_id);
+        let was_kanban = self
+            .runtime
+            .controller()
+            .session(session_id)
+            .is_some_and(|session| session.built_in_webview == Some(MuxBuiltInSurface::Kanban));
         let local_host_id = self.runtime.local_host_id().clone();
         let closed_history_entry = capture_closed_session_history_entry(
             self.runtime.controller(),
@@ -6537,6 +6552,9 @@ impl CockpitShell {
             .controller
             .prune_closed_sessions(self.runtime.controller().sessions());
         if removed_from_controller {
+            if was_kanban {
+                self.selected_kanban_ticket_id = None;
+            }
             if self.in_flight_artifact_probe_session == Some(session_id) {
                 self.artifact_probe_generation = self.artifact_probe_generation.saturating_add(1);
                 self.in_flight_artifact_probe_session = None;
@@ -7777,13 +7795,12 @@ impl CockpitShell {
             }
             UiNavigationTarget::Kanban { open } => {
                 if open {
+                    self.selected_kanban_ticket_id = None;
                     if let Err(err) = self.open_tickets_kanban_inner(None, cx) {
                         return (Err(ControlError::Core(err)), true);
                     }
-                } else {
-                    if let Err(err) = self.close_tickets_kanban_inner(cx) {
-                        return (Err(ControlError::Core(err)), true);
-                    }
+                } else if let Err(err) = self.close_tickets_kanban_inner(cx) {
+                    return (Err(ControlError::Core(err)), true);
                 }
                 self.pending_terminal_focus = true;
                 cx.notify();
@@ -11174,6 +11191,7 @@ impl CockpitShell {
     /// Dismisses any transient coordinated-Dispatch status notice banner inside the Tickets UI.
     pub(crate) fn dismiss_ticket_dispatch_notice(&mut self, cx: &mut Context<Self>) {
         if self.tickets.dispatch_notice.take().is_some() {
+            let _ = self.push_built_in_webview_snapshot_if_active(false);
             cx.notify();
         }
     }
@@ -11614,6 +11632,7 @@ impl CockpitShell {
                             current_repo: Some(upcoming_repo),
                         };
                     }
+                    let _ = shell.push_built_in_webview_snapshot_if_active(false);
                     cx.notify();
                     true
                 });
@@ -11640,11 +11659,13 @@ impl CockpitShell {
                 let active_key = shell.active_session_lookup_key();
                 shell.tickets.update_loading_flag(active_key.as_ref());
                 shell.reschedule_deadline_timer(cx);
+                let _ = shell.push_built_in_webview_snapshot_if_active(false);
                 cx.notify();
             });
         });
 
         self.tickets.refresh_task = Some(task);
+        let _ = self.push_built_in_webview_snapshot_if_active(false);
     }
 
     /// Starts background worktree creation for the open Dispatch launcher, then spawns, links, and claims the Session on completion.
@@ -12032,6 +12053,7 @@ impl CockpitShell {
         let active_key = self.active_session_lookup_key();
         self.tickets.update_loading_flag(active_key.as_ref());
         self.reschedule_deadline_timer_if_sooner(cx);
+        let _ = self.push_built_in_webview_snapshot_if_active(false);
         let source = self.tickets.source.clone();
 
         cx.spawn(async move |this, cx| {
@@ -12076,6 +12098,7 @@ impl CockpitShell {
                 let active_key = shell.active_session_lookup_key();
                 shell.tickets.update_loading_flag(active_key.as_ref());
                 shell.reschedule_deadline_timer(cx);
+                let _ = shell.push_built_in_webview_snapshot_if_active(false);
                 cx.notify();
             });
         })
@@ -12084,6 +12107,15 @@ impl CockpitShell {
 
     /// Projects all fetched `TicketRecord`s into `CockpitRuntime` domain tickets and rebuilds the panel's cached sections.
     fn sync_tickets_to_controller(&mut self) {
+        if let Some(selected_id) = self.selected_kanban_ticket_id.as_ref()
+            && !self
+                .tickets
+                .records
+                .iter()
+                .any(|record| &record.id == selected_id)
+        {
+            self.selected_kanban_ticket_id = None;
+        }
         let linked = self.runtime.controller().linked_sessions_by_ticket();
         let all_grouped = group_tickets(
             &self.tickets.records,
@@ -13169,24 +13201,7 @@ impl CockpitShell {
                     }
                 }
                 BuiltInWebViewMessage::FocusSession { session_id } => {
-                    let previous_active = self.runtime.controller().active_session_id();
-                    self.runtime.set_timestamp_ms(self.elapsed_ms());
-                    if let Err(err) = self.runtime.focus_session(session_id) {
-                        self.last_error = Some(err.to_string());
-                    } else {
-                        self.finish_session_focus_change(
-                            previous_active != Some(session_id),
-                            None,
-                            cx,
-                        );
-                        self.sync_stage_rect_sessions();
-                        self.notify_panels(
-                            PanelDirtyMask::SIDEBAR
-                                .union(PanelDirtyMask::TERMINAL)
-                                .union(PanelDirtyMask::SHELL_CHROME),
-                            cx,
-                        );
-                    }
+                    self.focus_session_from_built_in_webview(session_id, cx);
                     changed = true;
                 }
                 BuiltInWebViewMessage::CloseSurface { surface } => {
@@ -13200,6 +13215,7 @@ impl CockpitShell {
                         if let Err(err) = self.close_session_inner(session_id, cx) {
                             self.last_error = Some(err.to_string());
                         }
+                        self.pending_terminal_focus = true;
                         changed = true;
                     }
                 }
@@ -13222,6 +13238,29 @@ impl CockpitShell {
             }
         }
         changed
+    }
+
+    /// Focuses `session_id` in response to a built-in `owo-mux://` WebView IPC message and restores GPUI keyboard focus.
+    fn focus_session_from_built_in_webview(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_active = self.runtime.controller().active_session_id();
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
+        if let Err(err) = self.runtime.focus_session(session_id) {
+            self.last_error = Some(err.to_string());
+        } else {
+            self.finish_session_focus_change(previous_active != Some(session_id), None, cx);
+            self.pending_terminal_focus = true;
+            self.sync_stage_rect_sessions();
+            self.notify_panels(
+                PanelDirtyMask::SIDEBAR
+                    .union(PanelDirtyMask::TERMINAL)
+                    .union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
+        }
     }
 
     /// Executes one validated [`KanbanWebViewAction`] received over the `owo-mux://kanban` JS bridge.
@@ -13263,6 +13302,14 @@ impl CockpitShell {
                 false
             }
             KanbanWebViewAction::DispatchTicket { ticket_id } => {
+                if self
+                    .tickets
+                    .dispatch_launcher
+                    .as_ref()
+                    .is_some_and(|launcher| launcher.launching)
+                {
+                    return false;
+                }
                 let Some(record) = self
                     .tickets
                     .records
@@ -13278,24 +13325,7 @@ impl CockpitShell {
                     .linked_sessions_by_ticket()
                     .get(&ticket_id)
                 {
-                    let previous_active = self.runtime.controller().active_session_id();
-                    self.runtime.set_timestamp_ms(self.elapsed_ms());
-                    if let Err(err) = self.runtime.focus_session(session_id) {
-                        self.last_error = Some(err.to_string());
-                    } else {
-                        self.finish_session_focus_change(
-                            previous_active != Some(session_id),
-                            None,
-                            cx,
-                        );
-                        self.sync_stage_rect_sessions();
-                        self.notify_panels(
-                            PanelDirtyMask::SIDEBAR
-                                .union(PanelDirtyMask::TERMINAL)
-                                .union(PanelDirtyMask::SHELL_CHROME),
-                            cx,
-                        );
-                    }
+                    self.focus_session_from_built_in_webview(session_id, cx);
                     return true;
                 }
                 if !self
@@ -13303,11 +13333,15 @@ impl CockpitShell {
                     .controller()
                     .is_panel_visible(PanelSlot::Tickets)
                 {
-                    let _ = self.runtime.toggle_panel(PanelSlot::Tickets);
+                    if let Err(err) = self.runtime.toggle_panel(PanelSlot::Tickets) {
+                        self.last_error = Some(err.to_string());
+                        return true;
+                    }
                     self.sync_right_drawer_side_effects(cx);
                 }
                 self.tickets
                     .open_dispatch_launcher(record, self.runtime.controller());
+                self.pending_terminal_focus = true;
                 self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
                 true
             }
@@ -17636,7 +17670,7 @@ impl CockpitShell {
 
     /// Dismisses competing full-window modals, transient popovers, terminal selection drags, and right-drawer drags
     /// before opening `Cmd+K` or `Cmd+Shift+S` (`RULE-027`).
-    fn prepare_for_full_window_modal(&mut self) -> bool {
+    fn prepare_for_full_window_modal(&mut self) {
         self.runtime.cancel_pending_prompt_edits();
         self.clear_system_monitor_state();
         self.close_confirm_modal = None;
@@ -17645,7 +17679,6 @@ impl CockpitShell {
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
         }
-        false
     }
 
     /// Shared state transition opening the Cmd+K Command Palette with an optional prefilled query (`RULE-027`).
@@ -17655,7 +17688,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.session_tracker = None;
-        let closed_kanban = self.prepare_for_full_window_modal();
+        self.prepare_for_full_window_modal();
 
         let items = self.build_command_palette_static_items();
         let mut palette = CommandPaletteState::new(items);
@@ -17665,7 +17698,7 @@ impl CockpitShell {
         }
         self.command_palette = Some(palette);
         self.sync_modal_webview_occlusion();
-        if closed_kanban || self.ambient_sliver.is_visible() {
+        if self.ambient_sliver.is_visible() {
             self.reschedule_deadline_timer(cx);
         }
     }
@@ -18627,7 +18660,7 @@ impl CockpitShell {
     /// Opens the searchable `Cmd+Shift+S` Session Tracker & History modal without requiring a `Window`, occluding native `WKWebView`s (`RULE-027`).
     pub(crate) fn open_session_tracker_headless(&mut self, cx: &mut Context<Self>) {
         self.command_palette = None;
-        let _ = self.prepare_for_full_window_modal();
+        self.prepare_for_full_window_modal();
 
         let live_sessions = self.live_sessions_by_tmux_pane();
         let unattached = self.unattached_live_panes_excluding(&live_sessions);

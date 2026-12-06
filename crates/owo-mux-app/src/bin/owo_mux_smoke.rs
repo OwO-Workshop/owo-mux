@@ -293,14 +293,8 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
             }
             SmokeShotId::SystemMonitor => {
                 shell
-                    .sim_navigate_ui(
-                        UiNavigationTarget::TicketDetail {
-                            open: false,
-                            ticket_id: None,
-                        },
-                        cx,
-                    )
-                    .map_err(|err| format!("failed to close ticket detail modal: {err}"))?;
+                    .sim_navigate_ui(UiNavigationTarget::Kanban { open: false }, cx)
+                    .map_err(|err| format!("failed to close tickets kanban session: {err}"))?;
                 shell
                     .sim_navigate_ui(UiNavigationTarget::SystemMonitor { open: true }, cx)
                     .map_err(|err| format!("failed to open system monitor modal: {err}"))?;
