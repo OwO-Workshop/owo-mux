@@ -3253,6 +3253,8 @@ prompt_args = ["--work", "{prompt}"]
             "TOAST_DOT_SIZE_PX",
             "SETTINGS_THEME_SWATCH_DOT_PX",
             "SETTINGS_TOGGLE_KNOB_PX",
+            "DROP_INDICATOR_HEIGHT_PX",
+            "DROP_INDICATOR_CAP_SIZE_PX",
         ];
         let sources: [(&str, &str); 11] = [
             (
