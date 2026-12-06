@@ -4,6 +4,7 @@ pub mod agent_shim;
 pub mod agent_sprites;
 pub(crate) mod app_adapters;
 pub mod artifact_server;
+pub mod artifact_share;
 pub mod artifact_snapshot;
 pub mod buddy_sprites;
 mod clipboard_writer;

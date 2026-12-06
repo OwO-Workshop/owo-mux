@@ -904,6 +904,7 @@ impl CenterStageWebViewHost {
 pub(crate) fn render_center_stage_webview_panel(
     view: &CenterStageView,
     error_message: Option<&str>,
+    is_sharing_artifact: bool,
     sim_mode: bool,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
@@ -1033,7 +1034,56 @@ pub(crate) fn render_center_stage_webview_panel(
                         .child("Reload"),
                 )
                 .when_some(artifact_browser_path, |el, path| {
+                    let share_path = path.clone();
+                    let share_title = title.clone();
+                    let share_label = if is_sharing_artifact {
+                        "Sharing\u{2026}"
+                    } else {
+                        "Share"
+                    };
+                    let share_tooltip = if is_sharing_artifact {
+                        "Publishing secret Gist\u{2026}"
+                    } else {
+                        "Share link (publishes secret Gist)"
+                    };
                     el.child(
+                        div()
+                            .id("center-stage-share-artifact")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(colors.bg_surface))
+                            .border_1()
+                            .border_color(rgb(colors.border_subtle))
+                            .hover(|style| {
+                                style
+                                    .bg(rgb(colors.bg_surface_hover))
+                                    .border_color(rgb(colors.border_accent))
+                            })
+                            .tooltip(simple_tooltip_builder(share_tooltip, colors))
+                            .text_xs()
+                            .text_color(rgb(if is_sharing_artifact {
+                                colors.text_muted
+                            } else {
+                                colors.text_secondary
+                            }))
+                            .whitespace_nowrap()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    shell.share_center_stage_artifact(
+                                        share_path.clone(),
+                                        share_title.clone(),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(share_label),
+                    )
+                    .child(
                         div()
                             .id("center-stage-open-browser")
                             .flex_shrink_0()
