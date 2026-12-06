@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_mux_core::{
     AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AMBIENT_SCHEMA_VERSION,
-    AMBIENT_TARGET_FPS, AmbientPersistenceError, AmbientPreset, AmbientSliverState,
-    DEFAULT_AMBIENT_STATE_RELATIVE_PATH, MAX_AMBIENT_HEIGHT, MAX_AMBIENT_WIDTH,
+    AMBIENT_TARGET_FPS, AmbientCategory, AmbientPersistenceError, AmbientPreset,
+    AmbientSliverState, DEFAULT_AMBIENT_STATE_RELATIVE_PATH, MAX_AMBIENT_HEIGHT, MAX_AMBIENT_WIDTH,
     default_ambient_state_path, fast_sin, load_ambient_state, parse_ambient_state,
     render_ambient_frame, render_ambient_frame_bgra, render_ambient_nv12_planes,
     render_ambient_pixel, save_ambient_state_atomic, serialize_ambient_state,
@@ -60,6 +60,11 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
             AmbientPreset::AssemblyLine,
             AmbientPreset::CorridorCrawl,
             AmbientPreset::TorchlitDungeon,
+            AmbientPreset::RainOnGlass,
+            AmbientPreset::KoiPond,
+            AmbientPreset::SolarEclipse,
+            AmbientPreset::NeonSkyline,
+            AmbientPreset::CampfireNight,
         ]
     );
 
@@ -103,6 +108,31 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
             "torchlit_dungeon",
             "Torchlit Dungeon",
         ),
+        (
+            AmbientPreset::RainOnGlass,
+            9u32,
+            "rain_on_glass",
+            "Rain on Glass",
+        ),
+        (AmbientPreset::KoiPond, 10u32, "koi_pond", "Koi Pond"),
+        (
+            AmbientPreset::SolarEclipse,
+            11u32,
+            "solar_eclipse",
+            "Solar Eclipse",
+        ),
+        (
+            AmbientPreset::NeonSkyline,
+            12u32,
+            "neon_skyline",
+            "Neon Skyline",
+        ),
+        (
+            AmbientPreset::CampfireNight,
+            13u32,
+            "campfire_night",
+            "Campfire Night",
+        ),
     ];
 
     for (index, &(preset, id, slug, label)) in expected.iter().enumerate() {
@@ -118,7 +148,7 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
         assert_eq!(preset.prev(), prev_expected);
     }
 
-    assert_eq!(AmbientPreset::from_id(9), None);
+    assert_eq!(AmbientPreset::from_id(14), None);
     assert_eq!(AmbientPreset::from_id(u32::MAX), None);
     assert_eq!(AmbientPreset::from_slug("unknown"), None);
     assert_eq!(AmbientPreset::from_slug(""), None);
@@ -145,8 +175,18 @@ fn ambient_state_defaults_hidden_and_tracks_visibility_preset_and_animation_gati
     assert_eq!(state.next_preset(), AmbientPreset::AssemblyLine);
     assert_eq!(state.next_preset(), AmbientPreset::CorridorCrawl);
     assert_eq!(state.next_preset(), AmbientPreset::TorchlitDungeon);
+    assert_eq!(state.next_preset(), AmbientPreset::RainOnGlass);
+    assert_eq!(state.next_preset(), AmbientPreset::KoiPond);
+    assert_eq!(state.next_preset(), AmbientPreset::SolarEclipse);
+    assert_eq!(state.next_preset(), AmbientPreset::NeonSkyline);
+    assert_eq!(state.next_preset(), AmbientPreset::CampfireNight);
     assert_eq!(state.next_preset(), AmbientPreset::AuroraDrift);
 
+    assert_eq!(state.prev_preset(), AmbientPreset::CampfireNight);
+    assert_eq!(state.prev_preset(), AmbientPreset::NeonSkyline);
+    assert_eq!(state.prev_preset(), AmbientPreset::SolarEclipse);
+    assert_eq!(state.prev_preset(), AmbientPreset::KoiPond);
+    assert_eq!(state.prev_preset(), AmbientPreset::RainOnGlass);
     assert_eq!(state.prev_preset(), AmbientPreset::TorchlitDungeon);
     assert_eq!(state.prev_preset(), AmbientPreset::CorridorCrawl);
     assert_eq!(state.prev_preset(), AmbientPreset::AssemblyLine);
@@ -1111,4 +1151,161 @@ fn nv12_planes_validate_geometry_preserve_padding_and_invert_gpui_shader_matrix(
     }
 
     Ok(())
+}
+
+#[test]
+fn ambient_category_classifies_all_14_presets_and_round_trips_slugs() {
+    assert_eq!(
+        AmbientCategory::ALL,
+        [
+            AmbientCategory::Zen,
+            AmbientCategory::Animation,
+            AmbientCategory::Simulation,
+        ]
+    );
+    assert_eq!(AmbientCategory::Zen.slug(), "zen");
+    assert_eq!(AmbientCategory::Zen.label(), "Zen");
+    assert_eq!(
+        AmbientCategory::from_slug("zen"),
+        Some(AmbientCategory::Zen)
+    );
+    assert_eq!(AmbientCategory::Animation.slug(), "animation");
+    assert_eq!(AmbientCategory::Animation.label(), "Animation");
+    assert_eq!(
+        AmbientCategory::from_slug("animation"),
+        Some(AmbientCategory::Animation)
+    );
+    assert_eq!(AmbientCategory::Simulation.slug(), "simulation");
+    assert_eq!(AmbientCategory::Simulation.label(), "Simulation");
+    assert_eq!(
+        AmbientCategory::from_slug("simulation"),
+        Some(AmbientCategory::Simulation)
+    );
+    assert_eq!(AmbientCategory::from_slug("unknown"), None);
+    assert_eq!(AmbientCategory::from_slug(""), None);
+
+    let expected_categories = [
+        (AmbientPreset::AuroraDrift, AmbientCategory::Zen),
+        (AmbientPreset::LiquidPlasma, AmbientCategory::Zen),
+        (AmbientPreset::BreathingMoire, AmbientCategory::Zen),
+        (AmbientPreset::LavaFlow, AmbientCategory::Zen),
+        (AmbientPreset::Aquarium, AmbientCategory::Animation),
+        (AmbientPreset::Space, AmbientCategory::Animation),
+        (AmbientPreset::AssemblyLine, AmbientCategory::Animation),
+        (AmbientPreset::CorridorCrawl, AmbientCategory::Animation),
+        (AmbientPreset::TorchlitDungeon, AmbientCategory::Animation),
+        (AmbientPreset::RainOnGlass, AmbientCategory::Zen),
+        (AmbientPreset::KoiPond, AmbientCategory::Zen),
+        (AmbientPreset::SolarEclipse, AmbientCategory::Zen),
+        (AmbientPreset::NeonSkyline, AmbientCategory::Animation),
+        (AmbientPreset::CampfireNight, AmbientCategory::Animation),
+    ];
+
+    assert_eq!(AmbientPreset::ALL.len(), 14);
+    for (preset, expected_cat) in expected_categories {
+        assert_eq!(preset.category(), expected_cat);
+    }
+
+    let zen_count = AmbientPreset::ALL
+        .iter()
+        .filter(|p| p.category() == AmbientCategory::Zen)
+        .count();
+    let animation_count = AmbientPreset::ALL
+        .iter()
+        .filter(|p| p.category() == AmbientCategory::Animation)
+        .count();
+    let simulation_count = AmbientPreset::ALL
+        .iter()
+        .filter(|p| p.category() == AmbientCategory::Simulation)
+        .count();
+
+    assert_eq!(zen_count, 7);
+    assert_eq!(animation_count, 7);
+    assert_eq!(simulation_count, 0);
+}
+
+#[test]
+fn new_zen_and_animation_presets_render_animated_non_blank_frames_without_panics() {
+    let new_presets = [
+        AmbientPreset::RainOnGlass,
+        AmbientPreset::KoiPond,
+        AmbientPreset::SolarEclipse,
+        AmbientPreset::NeonSkyline,
+        AmbientPreset::CampfireNight,
+    ];
+    let width = AMBIENT_FRAME_WIDTH;
+    let height = AMBIENT_FRAME_HEIGHT;
+    let byte_len = width * height * 4;
+    let mut frame_t0 = vec![0u8; byte_len];
+    let mut frame_t0_repeat = vec![0u8; byte_len];
+    let mut frame_t1 = vec![0u8; byte_len];
+    let mut frame_t2 = vec![0u8; byte_len];
+
+    for preset in new_presets {
+        assert_eq!(
+            render_ambient_frame(preset, width, height, 0, &mut frame_t0),
+            Some(byte_len)
+        );
+        assert_eq!(
+            render_ambient_frame(preset, width, height, 0, &mut frame_t0_repeat),
+            Some(byte_len)
+        );
+        assert_eq!(
+            frame_t0, frame_t0_repeat,
+            "{preset:?} must render deterministically"
+        );
+
+        assert_eq!(
+            render_ambient_frame(preset, width, height, 1_500, &mut frame_t1),
+            Some(byte_len)
+        );
+        assert_eq!(
+            render_ambient_frame(preset, width, height, 6_000, &mut frame_t2),
+            Some(byte_len)
+        );
+
+        let changed_01 = frame_t0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(frame_t1.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        let changed_12 = frame_t1
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(frame_t2.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            changed_01 > 0 && changed_12 > 0,
+            "{preset:?} must animate across time (changed_01={changed_01}, changed_12={changed_12})"
+        );
+
+        let mut unique_rgb = std::collections::BTreeSet::new();
+        for px in frame_t1.as_chunks::<4>().0 {
+            assert_eq!(px[3], 255);
+            unique_rgb.insert((px[0], px[1], px[2]));
+        }
+        assert!(
+            unique_rgb.len() >= 32,
+            "{preset:?} should render rich non-blank imagery, got {} unique colors",
+            unique_rgb.len()
+        );
+
+        for (w, h, phase_ms) in [
+            (1usize, 1usize, 0u64),
+            (2, 2, 4_200),
+            (MAX_AMBIENT_WIDTH, MAX_AMBIENT_HEIGHT, u64::MAX),
+        ] {
+            let mut edge_buf = vec![0u8; w * h * 4];
+            assert_eq!(
+                render_ambient_frame(preset, w, h, phase_ms, &mut edge_buf),
+                Some(w * h * 4)
+            );
+            let px = render_ambient_pixel(preset, w / 2, h / 2, w, h, phase_ms);
+            assert_eq!(px[3], 255);
+        }
+    }
 }
