@@ -3217,6 +3217,7 @@ button.danger:hover {
   let state = null;
   let activeTab = "all";
   let searchQuery = "";
+  let previewActive = false;
 
   function postIpc(msg) {
     if (window.ipc && typeof window.ipc.postMessage === "function") {
@@ -3229,6 +3230,8 @@ button.danger:hover {
   }
 
   function clearPreview() {
+    if (!previewActive) return;
+    previewActive = false;
     postAction("clear_preview", null);
   }
 
@@ -3237,9 +3240,9 @@ button.danger:hover {
     return String(text || "").toLowerCase().indexOf(searchQuery) !== -1;
   }
 
-  function buildPresetCard(preset, isSelected) {
+  function buildCard(opts) {
     const card = document.createElement("div");
-    card.className = isSelected ? "card selected" : "card";
+    card.className = opts.isSelected ? "card selected" : "card";
     card.setAttribute("role", "button");
     card.tabIndex = 0;
 
@@ -3247,9 +3250,9 @@ button.danger:hover {
     top.className = "card-top";
     const title = document.createElement("div");
     title.className = "card-title";
-    title.textContent = preset.label;
+    title.textContent = opts.label;
     top.appendChild(title);
-    if (isSelected) {
+    if (opts.isSelected) {
       const badge = document.createElement("span");
       badge.className = "badge active-badge";
       badge.textContent = "✓ Active";
@@ -3260,80 +3263,63 @@ button.danger:hover {
     footer.className = "card-footer";
     const cat = document.createElement("span");
     cat.className = "badge";
-    cat.textContent = preset.category_label;
+    cat.textContent = opts.badge;
     footer.appendChild(cat);
+
+    if (opts.onDelete) {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "danger";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        opts.onDelete();
+      });
+      footer.appendChild(delBtn);
+    }
 
     card.appendChild(top);
     card.appendChild(footer);
 
     card.addEventListener("mouseenter", function() {
-      postAction("preview_preset", { preset: preset.slug });
+      previewActive = true;
+      opts.onPreview();
     });
     card.addEventListener("mouseleave", clearPreview);
     card.addEventListener("click", function() {
-      postAction("select_preset", { preset: preset.slug });
+      previewActive = false;
+      opts.onSelect();
     });
     card.addEventListener("keydown", function(e) {
+      if (e.target !== card) return;
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
-        postAction("select_preset", { preset: preset.slug });
+        previewActive = false;
+        opts.onSelect();
       }
     });
     return card;
   }
 
-  function buildCustomCard(custom, isSelected) {
-    const card = document.createElement("div");
-    card.className = isSelected ? "card selected" : "card";
-    card.setAttribute("role", "button");
-    card.tabIndex = 0;
-
-    const top = document.createElement("div");
-    top.className = "card-top";
-    const title = document.createElement("div");
-    title.className = "card-title";
-    title.textContent = custom.label;
-    top.appendChild(title);
-    if (isSelected) {
-      const badge = document.createElement("span");
-      badge.className = "badge active-badge";
-      badge.textContent = "✓ Active";
-      top.appendChild(badge);
+  function buildGroup(titleText, cards) {
+    const section = document.createElement("section");
+    section.className = "group";
+    const header = document.createElement("div");
+    header.className = "group-header";
+    const title = document.createElement("span");
+    title.textContent = titleText;
+    const count = document.createElement("span");
+    count.textContent = String(cards.length);
+    header.appendChild(title);
+    header.appendChild(count);
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    for (let i = 0; i < cards.length; i++) {
+      grid.appendChild(cards[i]);
     }
-
-    const footer = document.createElement("div");
-    footer.className = "card-footer";
-    const cat = document.createElement("span");
-    cat.className = "badge";
-    cat.textContent = "Custom";
-    const delBtn = document.createElement("button");
-    delBtn.type = "button";
-    delBtn.className = "danger";
-    delBtn.textContent = "Delete";
-    delBtn.addEventListener("click", function(e) {
-      e.stopPropagation();
-      postAction("delete_custom", { id: custom.id });
-    });
-    footer.appendChild(cat);
-    footer.appendChild(delBtn);
-
-    card.appendChild(top);
-    card.appendChild(footer);
-
-    card.addEventListener("mouseenter", function() {
-      postAction("preview_custom", { id: custom.id });
-    });
-    card.addEventListener("mouseleave", clearPreview);
-    card.addEventListener("click", function() {
-      postAction("select_custom", { id: custom.id });
-    });
-    card.addEventListener("keydown", function(e) {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        postAction("select_custom", { id: custom.id });
-      }
-    });
-    return card;
+    section.appendChild(header);
+    section.appendChild(grid);
+    return section;
   }
 
   function renderTabs() {
@@ -3374,6 +3360,7 @@ button.danger:hover {
 
   function render() {
     if (!state) return;
+    clearPreview();
     const visible = Boolean(state.visible);
     const activePreset = state.active_preset || "";
     const activeCustomId = state.active_custom_id || null;
@@ -3390,7 +3377,7 @@ button.danger:hover {
     renderTabs();
 
     const groups = [];
-    if (activeTab === "all" || activeTab !== "custom") {
+    if (activeTab !== "custom") {
       const catList = activeTab === "all"
         ? categories
         : categories.filter(function(c) { return c.slug === activeTab; });
@@ -3400,26 +3387,16 @@ button.danger:hover {
           return p.category === cat.slug && (matchesQuery(p.label) || matchesQuery(p.slug) || matchesQuery(cat.label));
         });
         if (items.length > 0) {
-          const section = document.createElement("section");
-          section.className = "group";
-          const header = document.createElement("div");
-          header.className = "group-header";
-          const title = document.createElement("span");
-          title.textContent = cat.label;
-          const count = document.createElement("span");
-          count.textContent = String(items.length);
-          header.appendChild(title);
-          header.appendChild(count);
-          const grid = document.createElement("div");
-          grid.className = "grid";
-          for (let j = 0; j < items.length; j++) {
-            const p = items[j];
-            const isSelected = !activeCustomId && p.slug === activePreset;
-            grid.appendChild(buildPresetCard(p, isSelected));
-          }
-          section.appendChild(header);
-          section.appendChild(grid);
-          groups.push(section);
+          const cards = items.map(function(p) {
+            return buildCard({
+              label: p.label,
+              badge: p.category_label,
+              isSelected: !activeCustomId && p.slug === activePreset,
+              onPreview: function() { postAction("preview_preset", { preset: p.slug }); },
+              onSelect: function() { postAction("select_preset", { preset: p.slug }); }
+            });
+          });
+          groups.push(buildGroup(cat.label, cards));
         }
       }
     }
@@ -3429,26 +3406,17 @@ button.danger:hover {
         return matchesQuery(c.label) || matchesQuery(c.id) || matchesQuery("custom");
       });
       if (matchedCustom.length > 0) {
-        const section = document.createElement("section");
-        section.className = "group";
-        const header = document.createElement("div");
-        header.className = "group-header";
-        const title = document.createElement("span");
-        title.textContent = "Custom";
-        const count = document.createElement("span");
-        count.textContent = String(matchedCustom.length);
-        header.appendChild(title);
-        header.appendChild(count);
-        const grid = document.createElement("div");
-        grid.className = "grid";
-        for (let i = 0; i < matchedCustom.length; i++) {
-          const c = matchedCustom[i];
-          const isSelected = activeCustomId === c.id;
-          grid.appendChild(buildCustomCard(c, isSelected));
-        }
-        section.appendChild(header);
-        section.appendChild(grid);
-        groups.push(section);
+        const cards = matchedCustom.map(function(c) {
+          return buildCard({
+            label: c.label,
+            badge: "Custom",
+            isSelected: activeCustomId === c.id,
+            onPreview: function() { postAction("preview_custom", { id: c.id }); },
+            onSelect: function() { postAction("select_custom", { id: c.id }); },
+            onDelete: function() { postAction("delete_custom", { id: c.id }); }
+          });
+        });
+        groups.push(buildGroup("Custom", cards));
       }
     }
 

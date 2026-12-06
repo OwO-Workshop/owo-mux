@@ -207,19 +207,6 @@ impl AmbientSliverHost {
         visual_changed
     }
 
-    /// Clears the active hover preview only if it still targets `preset`, guarding against hover-leave races when moving directly between pills.
-    #[cfg(test)]
-    pub fn clear_preview_if_preset(&mut self, preset: AmbientPreset) -> bool {
-        if matches!(
-            self.preview_target,
-            Some(AmbientPreviewTarget::Builtin(active)) if active == preset
-        ) {
-            self.clear_preview()
-        } else {
-            false
-        }
-    }
-
     /// Clears the active hover preview only if it still targets custom ambient `ambient_id`, guarding against hover-leave races.
     pub fn clear_preview_if_custom(&mut self, ambient_id: &str) -> bool {
         if matches!(
@@ -282,7 +269,7 @@ impl AmbientSliverHost {
 
     /// Explicitly shows or hides the ambient bar.
     ///
-    /// Hiding immediately closes the style popover and releases any `IOSurface` ring or cached
+    /// Hiding immediately clears any hover preview and releases any `IOSurface` ring or cached
     /// `RenderImage` so zero animation wakeups or GPU memory remain while the bar is off.
     pub fn set_visible(&mut self, visible: bool) -> Result<(), CoreError> {
         self.state.set_visible(visible);
@@ -1457,11 +1444,10 @@ mod tests {
         assert_eq!(host.state(), committed_state);
 
         assert!(host.set_preview_preset(AmbientPreset::Aquarium));
-        assert!(!host.clear_preview_if_preset(AmbientPreset::Space));
         assert!(host.is_previewing());
         assert_eq!(host.effective_preset(), AmbientPreset::Aquarium);
 
-        assert!(host.clear_preview_if_preset(AmbientPreset::Aquarium));
+        assert!(host.clear_preview());
         assert!(!host.is_previewing());
         assert_eq!(host.effective_preset(), AmbientPreset::AuroraDrift);
         assert_eq!(host.state(), committed_state);

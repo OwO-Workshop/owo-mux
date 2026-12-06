@@ -4930,11 +4930,6 @@ impl CockpitShell {
                         } else {
                             cx.notify();
                         }
-                        if self.center_webview.active_view().built_in_surface()
-                            == Some(MuxBuiltInSurface::Ambient)
-                        {
-                            let _ = self.push_built_in_webview_snapshot_if_active(true);
-                        }
                         let mut out = BTreeMap::new();
                         out.insert("palette".into(), saved.to_json());
                         out.insert("activated".into(), JsonValue::Bool(activate));
@@ -4984,14 +4979,11 @@ impl CockpitShell {
                         {
                             self.ambient_sliver
                                 .set_custom_ambient(Arc::new(saved.clone()));
+                            self.push_ambient_webview_snapshot_if_active();
                             cx.notify();
                         } else {
+                            self.push_ambient_webview_snapshot_if_active();
                             cx.notify();
-                        }
-                        if self.center_webview.active_view().built_in_surface()
-                            == Some(MuxBuiltInSurface::Ambient)
-                        {
-                            let _ = self.push_built_in_webview_snapshot_if_active(true);
                         }
                         let mut out = BTreeMap::new();
                         out.insert("ambient".into(), saved.to_json());
@@ -5009,29 +5001,17 @@ impl CockpitShell {
                 )),
                 false,
             ),
-            ControlCommand::DeleteAmbient { id } => match self.assets.stage_ambient_removal(&id) {
-                Ok((removed, change)) => {
-                    self.enqueue_asset_change(change);
-                    let mut reset_to_builtin = false;
-                    let _ = self.ambient_sliver.clear_preview_if_custom(&id);
-                    if self.ambient_sliver.custom_ambient_id() == Some(id.as_str()) {
-                        self.ambient_sliver.clear_custom_ambient();
-                        self.persist_ambient_state_now();
-                        reset_to_builtin = true;
+            ControlCommand::DeleteAmbient { id } => {
+                match self.delete_custom_ambient_inner(&id, cx) {
+                    Ok((removed, reset_to_builtin)) => {
+                        let mut out = BTreeMap::new();
+                        out.insert("deleted".into(), JsonValue::String(removed.id));
+                        out.insert("reset_to_builtin".into(), JsonValue::Bool(reset_to_builtin));
+                        (Ok(JsonValue::Object(out)), true)
                     }
-                    if self.center_webview.active_view().built_in_surface()
-                        == Some(MuxBuiltInSurface::Ambient)
-                    {
-                        let _ = self.push_built_in_webview_snapshot_if_active(true);
-                    }
-                    cx.notify();
-                    let mut out = BTreeMap::new();
-                    out.insert("deleted".into(), JsonValue::String(removed.id));
-                    out.insert("reset_to_builtin".into(), JsonValue::Bool(reset_to_builtin));
-                    (Ok(JsonValue::Object(out)), true)
+                    Err(err) => (Err(ControlError::Asset(err)), false),
                 }
-                Err(err) => (Err(ControlError::Asset(err)), false),
-            },
+            }
             ControlCommand::CreateBuddySprite {
                 id,
                 label,
@@ -7977,7 +7957,7 @@ impl CockpitShell {
                     self.close_ambient_picker_inner(cx)
                 };
                 if let Err(err) = result {
-                    return (Err(ControlError::Core(err)), false);
+                    return (Err(ControlError::Core(err)), true);
                 }
                 self.pending_terminal_focus = true;
                 cx.notify();
@@ -14131,12 +14111,38 @@ impl CockpitShell {
         self.persist_ambient_state_now();
         self.last_error = None;
         self.reschedule_deadline_timer(cx);
+        self.push_ambient_webview_snapshot_if_active();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Pushes a live snapshot to `owo-mux://ambient` if that built-in WebView Session is currently active.
+    fn push_ambient_webview_snapshot_if_active(&mut self) {
         if self.center_webview.active_view().built_in_surface() == Some(MuxBuiltInSurface::Ambient)
         {
             let _ = self.push_built_in_webview_snapshot_if_active(true);
         }
+    }
+
+    /// Stages deletion of custom ambient `ambient_id`, clearing any active preview/selection and refreshing `owo-mux://ambient`.
+    fn delete_custom_ambient_inner(
+        &mut self,
+        ambient_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(owo_mux_core::CustomAmbientSpec, bool), owo_mux_core::AssetError> {
+        let (removed, change) = self.assets.stage_ambient_removal(ambient_id)?;
+        self.enqueue_asset_change(change);
+        let mut reset_to_builtin = false;
+        let _ = self.ambient_sliver.clear_preview_if_custom(ambient_id);
+        if self.ambient_sliver.custom_ambient_id() == Some(ambient_id) {
+            self.ambient_sliver.clear_custom_ambient();
+            self.persist_ambient_state_now();
+            reset_to_builtin = true;
+        }
+        self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        self.push_ambient_webview_snapshot_if_active();
         cx.notify();
-        Ok(())
+        Ok((removed, reset_to_builtin))
     }
 
     /// Applies a non-persisted hover preview of built-in `preset` to the top Ambient bar without writing `ambient.json`.
@@ -14168,10 +14174,7 @@ impl CockpitShell {
         if changed {
             self.persist_ambient_state_now();
         }
-        if self.center_webview.active_view().built_in_surface() == Some(MuxBuiltInSurface::Ambient)
-        {
-            let _ = self.push_built_in_webview_snapshot_if_active(true);
-        }
+        self.push_ambient_webview_snapshot_if_active();
         if changed || had_preview {
             cx.notify();
         }
@@ -14184,10 +14187,7 @@ impl CockpitShell {
         };
         self.ambient_sliver.set_custom_ambient(Arc::new(spec));
         self.persist_ambient_state_now();
-        if self.center_webview.active_view().built_in_surface() == Some(MuxBuiltInSurface::Ambient)
-        {
-            let _ = self.push_built_in_webview_snapshot_if_active(true);
-        }
+        self.push_ambient_webview_snapshot_if_active();
         cx.notify();
     }
 
@@ -14217,7 +14217,12 @@ impl CockpitShell {
                 true
             }
             AmbientWebViewAction::SelectCustom { id } => {
-                self.set_custom_ambient(&id, cx);
+                if self.assets.ambient(&id).is_some() {
+                    self.set_custom_ambient(&id, cx);
+                } else {
+                    self.last_error = Some(format!("custom ambient `{id}` no longer exists"));
+                    self.push_ambient_webview_snapshot_if_active();
+                }
                 true
             }
             AmbientWebViewAction::ToggleVisible => {
@@ -14228,20 +14233,9 @@ impl CockpitShell {
                 true
             }
             AmbientWebViewAction::DeleteCustom { id } => {
-                match self.assets.stage_ambient_removal(&id) {
-                    Ok((_removed, change)) => {
-                        self.enqueue_asset_change(change);
-                        let _ = self.ambient_sliver.clear_preview_if_custom(&id);
-                        if self.ambient_sliver.custom_ambient_id() == Some(id.as_str()) {
-                            self.ambient_sliver.clear_custom_ambient();
-                            self.persist_ambient_state_now();
-                        }
-                        self.notify_panels(PanelDirtyMask::AMBIENT, cx);
-                        let _ = self.push_built_in_webview_snapshot_if_active(true);
-                    }
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
-                    }
+                if let Err(err) = self.delete_custom_ambient_inner(&id, cx) {
+                    self.last_error = Some(err.to_string());
+                    self.push_ambient_webview_snapshot_if_active();
                 }
                 true
             }
@@ -22446,7 +22440,7 @@ enum BuddyPickerKeyOutcome {
     PassThrough,
 }
 
-/// Routes keyboard input while a floating picker popover (`buddy_picker`, `#ambient-style-popover`, or `runbook_popover`) is open:
+/// Routes keyboard input while a floating picker popover (`buddy_picker` or `runbook_popover`) is open:
 /// dismisses on unmodified `Escape`, lets `Cmd` shortcuts pass through, and consumes other keys so they never leak to a PTY (`RULE-027`).
 fn route_floating_picker_key(
     is_open: bool,
@@ -25300,7 +25294,7 @@ mod tests {
     }
 
     #[test]
-    fn ambient_picker_key_handler_dismisses_on_escape_blocks_pty_typing_and_passes_cmd_shortcuts() {
+    fn floating_picker_key_handler_dismisses_on_escape_blocks_pty_typing_and_passes_cmd_shortcuts() {
         let plain = key_modifiers(false, false, false, false);
         let cmd_only = key_modifiers(true, false, false, false);
         let cmd_shift = key_modifiers(true, false, false, true);
