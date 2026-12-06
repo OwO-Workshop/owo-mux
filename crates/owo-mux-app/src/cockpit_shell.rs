@@ -2496,7 +2496,7 @@ impl CockpitShell {
     #[cfg(any(test, feature = "sim-harness"))]
     pub fn sim_close_center_view(&mut self, cx: &mut Context<Self>) {
         if let Some(session_id) = self.center_webview.active_view().webview_session_id() {
-            if let Err(err) = self.close_session_inner(session_id, cx) {
+            if let Err(err) = self.close_session_inner(session_id, None, false, cx) {
                 self.last_error = Some(err.to_string());
             }
             cx.notify();
@@ -4719,7 +4719,7 @@ impl CockpitShell {
             ControlCommand::CloseCenterView => {
                 let had_active_view = match self.center_webview.active_view().webview_session_id() {
                     Some(session_id) => {
-                        if let Err(err) = self.close_session_inner(session_id, cx) {
+                        if let Err(err) = self.close_session_inner(session_id, None, false, cx) {
                             return (Err(ControlError::Core(err)), true);
                         }
                         true
@@ -5433,12 +5433,9 @@ impl CockpitShell {
                 }
                 let transition = self.finish_control_focus_transition(
                     previous_active != Some(resolved_id),
-                    activate && !is_external_app,
+                    activate,
                     cx,
                 );
-                if activate && is_external_app {
-                    self.activate_external_app_for_session(resolved_id);
-                }
                 transition
                     .map(|()| {
                         let mut out = BTreeMap::new();
@@ -5838,7 +5835,7 @@ impl CockpitShell {
                     Ok(id) => id,
                     Err(err) => return (Err(err), false),
                 };
-                match self.close_session_inner(target_id, cx) {
+                match self.close_session_inner(target_id, None, false, cx) {
                     Ok(()) => (
                         Ok(serialize_close_result(self.runtime.controller(), target_id)),
                         true,
@@ -6513,7 +6510,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Resets transient view state via `finish_session_focus_change`, clears terminal selection, and activates the window if requested (`RULE-027`).
+    /// Resets transient view state via `finish_session_focus_change`, clears terminal selection, and activates the OwO Mux window or external app if requested (`RULE-027`).
     fn finish_control_focus_transition(
         &mut self,
         active_changed: bool,
@@ -6522,17 +6519,25 @@ impl CockpitShell {
     ) -> Result<(), ControlError> {
         self.pending_terminal_focus = true;
         self.terminal_selection.clear();
-        self.finish_session_focus_change(active_changed, None, cx);
-        if activate {
+        let action = resolve_focus_activation_action(self.runtime.controller(), activate);
+        self.finish_session_focus_change(
+            active_changed,
+            None,
+            matches!(action, FocusActivationAction::ActivateExternalApp(_)),
+            cx,
+        );
+        if matches!(action, FocusActivationAction::ActivateOwOMuxWindow) {
             self.activate_foreground_window(cx)?;
         }
         Ok(())
     }
 
-    /// Closes `session_id`, prunes orphaned Buddy overrides, persists sessions, and refreshes Tickets Panel links and active repo state (`RULE-027`).
+    /// Closes `session_id`, prunes orphaned Buddy overrides, persists sessions, refreshes Tickets Panel links and active repo state, and focuses a fallback external app when closing the active Session interactively (`RULE-027`).
     fn close_session_inner(
         &mut self,
         session_id: SessionId,
+        window: Option<&mut Window>,
+        activate_fallback: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), CoreError> {
         self.sidebar_rename = None;
@@ -6626,6 +6631,18 @@ impl CockpitShell {
             if self.terminal_bridge.is_some() {
                 self.reschedule_deadline_timer_if_sooner(cx);
             }
+            if was_active {
+                if let Some(win) = window {
+                    self.sync_stage_rect_from_window(win);
+                }
+                if let Some(active_id) = resolve_close_fallback_activation_action(
+                    self.runtime.controller(),
+                    was_active,
+                    activate_fallback,
+                ) {
+                    self.activate_external_app_for_session(active_id);
+                }
+            }
         }
         if cleared_confirm {
             self.sync_modal_webview_occlusion();
@@ -6660,7 +6677,12 @@ impl CockpitShell {
     /// Opens the centered confirmation modal when `app_settings.confirm_close_session` is enabled;
     /// otherwise closes `session_id` immediately. Programmatic `ControlCommand::CloseSession` calls
     /// `close_session_inner` directly and never blocks on this modal.
-    pub(crate) fn close_session_by_id(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+    pub(crate) fn close_session_by_id(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let decision = {
             let session_info = self
                 .runtime
@@ -6678,7 +6700,7 @@ impl CockpitShell {
                 self.open_close_session_confirm(modal, cx);
             }
             InteractiveCloseDecision::CloseImmediately(target_id) => {
-                let _ = self.close_session_inner(target_id, cx);
+                let _ = self.close_session_inner(target_id, Some(window), true, cx);
                 cx.notify();
             }
             InteractiveCloseDecision::IgnoreMissing => {}
@@ -6721,24 +6743,25 @@ impl CockpitShell {
             return;
         };
         self.sync_modal_webview_occlusion();
+        self.reschedule_deadline_timer(cx);
+        self.focus_handle.focus(window);
         if self
             .runtime
             .controller()
             .session(modal.session_id)
             .is_some()
         {
-            let _ = self.close_session_inner(modal.session_id, cx);
+            let _ = self.close_session_inner(modal.session_id, Some(window), true, cx);
         }
-        self.reschedule_deadline_timer(cx);
-        self.focus_handle.focus(window);
         cx.notify();
     }
 
-    /// Runs shared UI bookkeeping after focusing a Session, dismissing transient overlays and persisting only when active focus changed.
+    /// Runs shared UI bookkeeping after focusing a Session, syncing stage rect, activating external apps when requested, dismissing transient overlays, and persisting only when active focus changed.
     fn finish_session_focus_change(
         &mut self,
         active_changed: bool,
         window: Option<&mut Window>,
+        activate_external_app: bool,
         cx: &mut Context<Self>,
     ) {
         self.last_error = None;
@@ -6788,6 +6811,12 @@ impl CockpitShell {
         }
         if let Some(window) = window {
             self.focus_handle.focus(window);
+            self.sync_stage_rect_from_window(window);
+        }
+        if let FocusActivationAction::ActivateExternalApp(active_id) =
+            resolve_focus_activation_action(self.runtime.controller(), activate_external_app)
+        {
+            self.activate_external_app_for_session(active_id);
         }
     }
 
@@ -6806,16 +6835,12 @@ impl CockpitShell {
             self.buddy_picker = None;
             self.last_error = Some(err.to_string());
         } else {
-            self.finish_session_focus_change(previous_active != Some(session_id), Some(window), cx);
-            self.sync_stage_rect_from_window(window);
-            if self
-                .runtime
-                .controller()
-                .session(session_id)
-                .is_some_and(|session| session.is_external_app())
-            {
-                self.activate_external_app_for_session(session_id);
-            }
+            self.finish_session_focus_change(
+                previous_active != Some(session_id),
+                Some(window),
+                true,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -7811,7 +7836,7 @@ impl CockpitShell {
                 } else {
                     mux_settings_session_ids(self.runtime.controller())
                         .into_iter()
-                        .try_for_each(|id| self.close_session_inner(id, cx))
+                        .try_for_each(|id| self.close_session_inner(id, None, false, cx))
                 };
                 if let Err(err) = outcome {
                     return (Err(ControlError::Core(err)), true);
@@ -10178,7 +10203,12 @@ impl CockpitShell {
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Some(target_id) = self.runtime.focus_next_attention_session() {
-            self.finish_session_focus_change(previous_active != Some(target_id), Some(window), cx);
+            self.finish_session_focus_change(
+                previous_active != Some(target_id),
+                Some(window),
+                true,
+                cx,
+            );
             cx.notify();
         }
     }
@@ -11335,6 +11365,7 @@ impl CockpitShell {
                 self.finish_session_focus_change(
                     previous_active != Some(target_id),
                     Some(window),
+                    true,
                     cx,
                 );
             }
@@ -13073,7 +13104,7 @@ impl CockpitShell {
         self.refresh_local_addon_statuses(cx);
         let (target, stale) = plan_mux_settings_open(self.runtime.controller(), tab);
         for id in stale {
-            self.close_session_inner(id, cx)?;
+            self.close_session_inner(id, None, false, cx)?;
         }
         self.open_ui_webview_session(target, window, cx)
             .map(|(session_id, _)| session_id)
@@ -13090,9 +13121,11 @@ impl CockpitShell {
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         let (session_id, created) = self.runtime.open_webview_session(target)?;
+        let activate_external_app = window.is_some();
         self.finish_session_focus_change(
             created || previous_active != Some(session_id),
             window,
+            activate_external_app,
             cx,
         );
         self.sync_stage_rect_sessions();
@@ -13116,9 +13149,11 @@ impl CockpitShell {
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         let (session_id, created) = self.runtime.open_built_in_webview_session(surface)?;
+        let activate_external_app = window.is_some();
         self.finish_session_focus_change(
             created || previous_active != Some(session_id),
             window,
+            activate_external_app,
             cx,
         );
         self.sync_stage_rect_sessions();
@@ -13285,7 +13320,7 @@ impl CockpitShell {
                         {
                             self.notify_panels(PanelDirtyMask::AMBIENT, cx);
                         }
-                        if let Err(err) = self.close_session_inner(session_id, cx) {
+                        if let Err(err) = self.close_session_inner(session_id, None, true, cx) {
                             self.last_error = Some(err.to_string());
                         }
                         self.pending_terminal_focus = true;
@@ -13354,9 +13389,8 @@ impl CockpitShell {
         if let Err(err) = self.runtime.focus_session(session_id) {
             self.last_error = Some(err.to_string());
         } else {
-            self.finish_session_focus_change(previous_active != Some(session_id), None, cx);
+            self.finish_session_focus_change(previous_active != Some(session_id), None, true, cx);
             self.pending_terminal_focus = true;
-            self.sync_stage_rect_sessions();
             self.notify_panels(
                 PanelDirtyMask::SIDEBAR
                     .union(PanelDirtyMask::TERMINAL)
@@ -13604,12 +13638,9 @@ impl CockpitShell {
                 self.finish_session_focus_change(
                     previous_active != Some(existing_id),
                     window.as_deref_mut(),
+                    true,
                     cx,
                 );
-                if let Some(win) = window.as_deref() {
-                    self.sync_stage_rect_from_window(win);
-                }
-                self.activate_external_app_for_session(existing_id);
                 self.notify_panels(
                     PanelDirtyMask::SIDEBAR
                         .union(PanelDirtyMask::TERMINAL)
@@ -13670,12 +13701,9 @@ impl CockpitShell {
         self.finish_session_focus_change(
             previous_active != Some(session_id),
             window.as_deref_mut(),
+            false,
             cx,
         );
-        if let Some(win) = window.as_deref() {
-            self.sync_stage_rect_from_window(win);
-        }
-        self.sync_stage_rect_sessions();
         self.reschedule_deadline_timer(cx);
         self.notify_panels(
             PanelDirtyMask::SIDEBAR
@@ -13712,7 +13740,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         if let Some(session_id) = self.center_webview.active_view().webview_session_id() {
-            self.close_session_by_id(session_id, cx);
+            self.close_session_by_id(session_id, window, cx);
         } else if self.center_webview.close_active_tab() {
             self.snapshot_dirty = true;
             self.notify_panels(
@@ -16229,7 +16257,12 @@ impl CockpitShell {
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Some(target_id) = apply_session_switch_direction(&mut self.runtime, direction) {
-            self.finish_session_focus_change(previous_active != Some(target_id), Some(window), cx);
+            self.finish_session_focus_change(
+                previous_active != Some(target_id),
+                Some(window),
+                true,
+                cx,
+            );
             cx.notify();
         }
     }
@@ -16414,7 +16447,7 @@ impl CockpitShell {
                         self.close_active_center_stage_tab(window, cx);
                     }
                     CmdWTarget::CloseSession(active_id) => {
-                        self.close_session_by_id(active_id, cx);
+                        self.close_session_by_id(active_id, window, cx);
                     }
                     CmdWTarget::None => {}
                 },
@@ -17356,7 +17389,7 @@ impl CockpitShell {
                                             );
                                         }
                                         SidebarContextMenuAction::CloseSession(session_id) => {
-                                            shell.close_session_by_id(*session_id, cx);
+                                            shell.close_session_by_id(*session_id, window, cx);
                                         }
                                     }
                                 }),
@@ -21836,6 +21869,52 @@ enum InteractiveCloseDecision {
     CloseImmediately(SessionId),
     /// Target Session no longer exists; ignore cleanly.
     IgnoreMissing,
+}
+
+/// OS-level window activation outcome after focusing a Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusActivationAction {
+    /// Leave OS foreground focus unchanged (background/headless control call).
+    None,
+    /// Raise and activate OwO Mux's main window.
+    ActivateOwOMuxWindow,
+    /// Raise and activate the paired external macOS application for this Session.
+    ActivateExternalApp(SessionId),
+}
+
+/// Resolves whether a focus transition should leave OS focus alone, raise OwO Mux, or raise the active external app.
+fn resolve_focus_activation_action(
+    controller: &CockpitController,
+    activate: bool,
+) -> FocusActivationAction {
+    if !activate {
+        return FocusActivationAction::None;
+    }
+    match controller.active_session_id() {
+        Some(active_id)
+            if controller
+                .session(active_id)
+                .is_some_and(owo_mux_core::Session::is_external_app) =>
+        {
+            FocusActivationAction::ActivateExternalApp(active_id)
+        }
+        _ => FocusActivationAction::ActivateOwOMuxWindow,
+    }
+}
+
+/// Resolves whether closing a Session should raise the fallback external app Session.
+fn resolve_close_fallback_activation_action(
+    controller: &CockpitController,
+    was_active: bool,
+    activate_fallback: bool,
+) -> Option<SessionId> {
+    if !was_active {
+        return None;
+    }
+    match resolve_focus_activation_action(controller, activate_fallback) {
+        FocusActivationAction::ActivateExternalApp(id) => Some(id),
+        FocusActivationAction::None | FocusActivationAction::ActivateOwOMuxWindow => None,
+    }
 }
 
 /// Decides whether an interactive close request opens a confirmation dialog or closes immediately (`RULE-027`).
@@ -27742,5 +27821,93 @@ command = "true"
             assert!(siblings.iter().all(|panel| !mask.contains(*panel)));
             assert_eq!(mask.contains(PanelDirtyMask::SHELL_CHROME), dismissed);
         }
+    }
+
+    #[test]
+    fn focus_activation_action_covers_external_app_terminal_and_activate_flag()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let size = TerminalSize::new(120, 24, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(HostId::new("local"), "Local"),
+            SimSessionBackend::new(),
+            size,
+            |sz| Ok(SimTerminalBackend::new(sz)),
+        );
+
+        assert_eq!(
+            resolve_focus_activation_action(runtime.controller(), false),
+            FocusActivationAction::None
+        );
+        assert_eq!(
+            resolve_focus_activation_action(runtime.controller(), true),
+            FocusActivationAction::ActivateOwOMuxWindow
+        );
+
+        let term_id = runtime.spawn_local_session("shell".into(), None)?;
+        let ext_target = owo_mux_core::ExternalAppTarget {
+            bundle_id: Some("net.runelite.launcher".into()),
+            app_name: Some("RuneLite".into()),
+            pid: None,
+            subtitle: None,
+        };
+        let ext_id = runtime.register_external_app_session("OSRS".into(), ext_target, None)?;
+
+        // Focused terminal Session: activate=true raises OwO Mux, activate=false does nothing.
+        runtime.focus_session(term_id)?;
+        assert_eq!(
+            resolve_focus_activation_action(runtime.controller(), true),
+            FocusActivationAction::ActivateOwOMuxWindow
+        );
+        assert_eq!(
+            resolve_focus_activation_action(runtime.controller(), false),
+            FocusActivationAction::None
+        );
+
+        // Cycling (`Cmd+Down` / `CycleSession`) onto the external_app Session activates the external app when activate=true and stays silent when activate=false.
+        assert_eq!(runtime.focus_next_session(), Some(ext_id));
+        assert_eq!(
+            resolve_focus_activation_action(runtime.controller(), true),
+            FocusActivationAction::ActivateExternalApp(ext_id)
+        );
+        assert_eq!(
+            resolve_focus_activation_action(runtime.controller(), false),
+            FocusActivationAction::None
+        );
+
+        // Jump Next Attention onto an external_app Session activates the external app when activate=true.
+        runtime.focus_session(term_id)?;
+        runtime.set_session_status_with_subtitle(ext_id, SessionStatus::NeedsAttention, None)?;
+        assert_eq!(runtime.focus_next_attention_session(), Some(ext_id));
+        assert_eq!(
+            resolve_focus_activation_action(runtime.controller(), true),
+            FocusActivationAction::ActivateExternalApp(ext_id)
+        );
+        assert_eq!(
+            resolve_focus_activation_action(runtime.controller(), false),
+            FocusActivationAction::None
+        );
+
+        // Closing an active terminal Session that falls back to an external_app Session activates it interactively, but not for headless closes or inactive-session closes.
+        let extra_term = runtime.spawn_local_session("extra".into(), None)?;
+        runtime.focus_session(ext_id)?;
+        runtime.close_session(extra_term)?;
+        assert_eq!(
+            resolve_close_fallback_activation_action(runtime.controller(), false, true),
+            None
+        );
+
+        runtime.focus_session(term_id)?;
+        runtime.close_session(term_id)?;
+        assert_eq!(runtime.controller().active_session_id(), Some(ext_id));
+        assert_eq!(
+            resolve_close_fallback_activation_action(runtime.controller(), true, true),
+            Some(ext_id)
+        );
+        assert_eq!(
+            resolve_close_fallback_activation_action(runtime.controller(), true, false),
+            None
+        );
+
+        Ok(())
     }
 }
