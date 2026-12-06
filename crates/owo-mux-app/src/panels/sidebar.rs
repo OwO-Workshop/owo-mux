@@ -139,7 +139,7 @@ pub(crate) enum SidebarDragSource {
 /// Resolved drag-and-drop intent computed purely from pointer Y against rendered `SidebarItemSpan`s (`RULE-024`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SidebarDropTarget {
-    /// Insert the dragged Session before `display_slot` (rendered as a `2 px` accent bar), updating folder membership to `target_folder_id`.
+    /// Insert the dragged Session before `display_slot` (rendered as a `4 px` accent bar), updating folder membership to `target_folder_id`.
     InsertBefore {
         /// Zero-based visual display boundary (`0..=display_item_count`) where the horizontal accent bar renders.
         display_slot: usize,
@@ -152,7 +152,7 @@ pub(crate) enum SidebarDropTarget {
     GroupWithSession(SessionId),
     /// Move the dragged Session directly into an existing folder and expand that folder.
     IntoFolder(String),
-    /// Insert the dragged folder before `display_slot` (rendered as a `2 px` accent bar), targeting folder boundary `folder_slot_index` (`0..=folder_count`).
+    /// Insert the dragged folder before `display_slot` (rendered as a `4 px` accent bar), targeting folder boundary `folder_slot_index` (`0..=folder_count`).
     InsertFolderBefore {
         /// Zero-based visual display boundary (`0..=display_item_count`) where the horizontal accent bar renders.
         display_slot: usize,
