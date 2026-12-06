@@ -159,6 +159,14 @@ test_icon_swift_generates_iconset_backgrounds_and_logo() {
     assert_file_exists "${logo_path}"
     assert_eq "$(png_dimensions "${logo_path}")" "512x512" "logo.png dimensions"
 
+    local figma_icon="${REPO_ROOT}/.owo-spec/assets/product-icons/png/owo-mux.png"
+    assert_file_exists "${figma_icon}"
+    assert_eq "$(png_dimensions "${figma_icon}")" "1024x1024" "canonical Figma icon dimensions"
+    if ! cmp -s "${out_adhoc}/AppIcon.iconset/icon_512x512@2x.png" "${figma_icon}"; then
+        echo "  expected icon_512x512@2x.png to match canonical Figma icon ${figma_icon}" >&2
+        return 1
+    fi
+
     assert_file_exists "${out_adhoc}/background.png"
     assert_file_exists "${out_adhoc}/background@2x.png"
     assert_eq "$(png_dimensions "${out_adhoc}/background.png")" "640x400" "ad-hoc background.png"
