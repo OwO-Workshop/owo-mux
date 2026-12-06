@@ -65,6 +65,13 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
             AmbientPreset::SolarEclipse,
             AmbientPreset::NeonSkyline,
             AmbientPreset::CampfireNight,
+            AmbientPreset::GameOfLife,
+            AmbientPreset::BoidsFlock,
+            AmbientPreset::Sandpile,
+            AmbientPreset::WaveTank,
+            AmbientPreset::ReactionDiffusion,
+            AmbientPreset::AntColony,
+            AmbientPreset::GravityOrbits,
         ]
     );
 
@@ -133,6 +140,38 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
             "campfire_night",
             "Campfire Night",
         ),
+        (
+            AmbientPreset::GameOfLife,
+            14u32,
+            "game_of_life",
+            "Game of Life",
+        ),
+        (
+            AmbientPreset::BoidsFlock,
+            15u32,
+            "boids_flock",
+            "Boids Flock",
+        ),
+        (AmbientPreset::Sandpile, 16u32, "sandpile", "Falling Sand"),
+        (AmbientPreset::WaveTank, 17u32, "wave_tank", "Wave Tank"),
+        (
+            AmbientPreset::ReactionDiffusion,
+            18u32,
+            "reaction_diffusion",
+            "Reaction-Diffusion",
+        ),
+        (
+            AmbientPreset::AntColony,
+            19u32,
+            "ant_colony",
+            "Ant Colony",
+        ),
+        (
+            AmbientPreset::GravityOrbits,
+            20u32,
+            "gravity_orbits",
+            "Gravity Orbits",
+        ),
     ];
 
     for (index, &(preset, id, slug, label)) in expected.iter().enumerate() {
@@ -148,7 +187,7 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
         assert_eq!(preset.prev(), prev_expected);
     }
 
-    assert_eq!(AmbientPreset::from_id(14), None);
+    assert_eq!(AmbientPreset::from_id(21), None);
     assert_eq!(AmbientPreset::from_id(u32::MAX), None);
     assert_eq!(AmbientPreset::from_slug("unknown"), None);
     assert_eq!(AmbientPreset::from_slug(""), None);
@@ -180,8 +219,22 @@ fn ambient_state_defaults_hidden_and_tracks_visibility_preset_and_animation_gati
     assert_eq!(state.next_preset(), AmbientPreset::SolarEclipse);
     assert_eq!(state.next_preset(), AmbientPreset::NeonSkyline);
     assert_eq!(state.next_preset(), AmbientPreset::CampfireNight);
+    assert_eq!(state.next_preset(), AmbientPreset::GameOfLife);
+    assert_eq!(state.next_preset(), AmbientPreset::BoidsFlock);
+    assert_eq!(state.next_preset(), AmbientPreset::Sandpile);
+    assert_eq!(state.next_preset(), AmbientPreset::WaveTank);
+    assert_eq!(state.next_preset(), AmbientPreset::ReactionDiffusion);
+    assert_eq!(state.next_preset(), AmbientPreset::AntColony);
+    assert_eq!(state.next_preset(), AmbientPreset::GravityOrbits);
     assert_eq!(state.next_preset(), AmbientPreset::AuroraDrift);
 
+    assert_eq!(state.prev_preset(), AmbientPreset::GravityOrbits);
+    assert_eq!(state.prev_preset(), AmbientPreset::AntColony);
+    assert_eq!(state.prev_preset(), AmbientPreset::ReactionDiffusion);
+    assert_eq!(state.prev_preset(), AmbientPreset::WaveTank);
+    assert_eq!(state.prev_preset(), AmbientPreset::Sandpile);
+    assert_eq!(state.prev_preset(), AmbientPreset::BoidsFlock);
+    assert_eq!(state.prev_preset(), AmbientPreset::GameOfLife);
     assert_eq!(state.prev_preset(), AmbientPreset::CampfireNight);
     assert_eq!(state.prev_preset(), AmbientPreset::NeonSkyline);
     assert_eq!(state.prev_preset(), AmbientPreset::SolarEclipse);
@@ -1154,7 +1207,7 @@ fn nv12_planes_validate_geometry_preserve_padding_and_invert_gpui_shader_matrix(
 }
 
 #[test]
-fn ambient_category_classifies_all_14_presets_and_round_trips_slugs() {
+fn ambient_category_classifies_all_21_presets_and_round_trips_slugs() {
     assert_eq!(
         AmbientCategory::ALL,
         [
@@ -1199,9 +1252,19 @@ fn ambient_category_classifies_all_14_presets_and_round_trips_slugs() {
         (AmbientPreset::SolarEclipse, AmbientCategory::Zen),
         (AmbientPreset::NeonSkyline, AmbientCategory::Animation),
         (AmbientPreset::CampfireNight, AmbientCategory::Animation),
+        (AmbientPreset::GameOfLife, AmbientCategory::Simulation),
+        (AmbientPreset::BoidsFlock, AmbientCategory::Simulation),
+        (AmbientPreset::Sandpile, AmbientCategory::Simulation),
+        (AmbientPreset::WaveTank, AmbientCategory::Simulation),
+        (
+            AmbientPreset::ReactionDiffusion,
+            AmbientCategory::Simulation,
+        ),
+        (AmbientPreset::AntColony, AmbientCategory::Simulation),
+        (AmbientPreset::GravityOrbits, AmbientCategory::Simulation),
     ];
 
-    assert_eq!(AmbientPreset::ALL.len(), 14);
+    assert_eq!(AmbientPreset::ALL.len(), 21);
     for (preset, expected_cat) in expected_categories {
         assert_eq!(preset.category(), expected_cat);
     }
@@ -1221,7 +1284,7 @@ fn ambient_category_classifies_all_14_presets_and_round_trips_slugs() {
 
     assert_eq!(zen_count, 7);
     assert_eq!(animation_count, 7);
-    assert_eq!(simulation_count, 0);
+    assert_eq!(simulation_count, 7);
 }
 
 #[test]
@@ -1293,6 +1356,115 @@ fn new_zen_and_animation_presets_render_animated_non_blank_frames_without_panics
             "{preset:?} should render rich non-blank imagery, got {} unique colors",
             unique_rgb.len()
         );
+
+        for (w, h, phase_ms) in [
+            (1usize, 1usize, 0u64),
+            (2, 2, 4_200),
+            (MAX_AMBIENT_WIDTH, MAX_AMBIENT_HEIGHT, u64::MAX),
+        ] {
+            let mut edge_buf = vec![0u8; w * h * 4];
+            assert_eq!(
+                render_ambient_frame(preset, w, h, phase_ms, &mut edge_buf),
+                Some(w * h * 4)
+            );
+            let px = render_ambient_pixel(preset, w / 2, h / 2, w, h, phase_ms);
+            assert_eq!(px[3], 255);
+        }
+    }
+}
+
+#[test]
+fn simulation_presets_render_animated_non_blank_non_stalling_frames_in_bgra_and_nv12() {
+    let sim_presets = [
+        AmbientPreset::GameOfLife,
+        AmbientPreset::BoidsFlock,
+        AmbientPreset::Sandpile,
+        AmbientPreset::WaveTank,
+        AmbientPreset::ReactionDiffusion,
+        AmbientPreset::AntColony,
+        AmbientPreset::GravityOrbits,
+    ];
+    let width = AMBIENT_FRAME_WIDTH;
+    let height = AMBIENT_FRAME_HEIGHT;
+    let byte_len = width * height * 4;
+    let mut prev_frame = vec![0u8; byte_len];
+    let mut curr_frame = vec![0u8; byte_len];
+    let mut repeat_frame = vec![0u8; byte_len];
+    let mut bgra_frame = vec![0u8; byte_len];
+    let mut y_plane = vec![0u8; width * height];
+    let mut cbcr_plane = vec![0u8; width * (height / 2)];
+
+    let phases = [0u64, 500, 1_500, 6_000, 30_000, 120_000, 3_599_500];
+
+    for preset in sim_presets {
+        assert_eq!(preset.category(), AmbientCategory::Simulation);
+
+        for (step_idx, &phase_ms) in phases.iter().enumerate() {
+            assert_eq!(
+                render_ambient_frame(preset, width, height, phase_ms, &mut curr_frame),
+                Some(byte_len)
+            );
+            assert_eq!(
+                render_ambient_frame(preset, width, height, phase_ms, &mut repeat_frame),
+                Some(byte_len)
+            );
+            assert_eq!(
+                curr_frame, repeat_frame,
+                "{preset:?} must render deterministically at phase={phase_ms}"
+            );
+            assert_eq!(
+                render_ambient_frame_bgra(preset, width, height, phase_ms, &mut bgra_frame),
+                Some(byte_len)
+            );
+            for (rgba_px, bgra_px) in curr_frame
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(bgra_frame.as_chunks::<4>().0.iter())
+            {
+                assert_eq!(bgra_px, &[rgba_px[2], rgba_px[1], rgba_px[0], rgba_px[3]]);
+            }
+            assert_eq!(
+                render_ambient_nv12_planes(
+                    preset,
+                    width,
+                    height,
+                    phase_ms,
+                    &mut y_plane,
+                    width,
+                    &mut cbcr_plane,
+                    width,
+                ),
+                Some(())
+            );
+
+            let mut unique_rgb = std::collections::BTreeSet::new();
+            for px in curr_frame.as_chunks::<4>().0 {
+                assert_eq!(px[3], 255);
+                unique_rgb.insert((px[0], px[1], px[2]));
+            }
+            assert!(
+                unique_rgb.len() >= 12,
+                "{preset:?} stalled or went blank at phase={phase_ms}: only {} unique colors",
+                unique_rgb.len()
+            );
+
+            if step_idx > 0 {
+                let changed = prev_frame
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(curr_frame.as_chunks::<4>().0.iter())
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert!(
+                    changed > 0,
+                    "{preset:?} froze between phases {} and {phase_ms}",
+                    phases[step_idx - 1]
+                );
+            }
+            prev_frame.copy_from_slice(&curr_frame);
+        }
 
         for (w, h, phase_ms) in [
             (1usize, 1usize, 0u64),
