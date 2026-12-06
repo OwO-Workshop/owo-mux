@@ -119,6 +119,10 @@ use crate::app_adapters::{
     AppBellPlayer, AppPowerAssertion, AppSessionBackend, AppTerminalBackend,
 };
 use crate::apply_startup_app_settings;
+use crate::artifact_share::{
+    ArtifactShareDispatch, center_artifact_share_key, discovered_artifact_share_key,
+    plan_discovered_artifact_share, publish_html_artifact_gist,
+};
 use crate::artifact_snapshot::{
     ArtifactSnapshotCache, ArtifactSnapshotCacheKey, CapturedArtifactSnapshot,
     OffscreenArtifactSnapshotter,
@@ -128,7 +132,7 @@ use crate::clipboard_writer::ClipboardWriter;
 use crate::control_socket::{self, PtySessionPidProvider, UnixControlListener};
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::file_index::join_workspace_path;
-use crate::gh_tickets::{GhTicketSource, load_tickets_config};
+use crate::gh_tickets::{GhTicketSource, SystemGhRunner, load_tickets_config};
 use crate::ghostty_backend::run_ghostty_debug_benchmark_suite;
 use crate::hang_detector;
 use crate::lid_sleep::{
@@ -1008,6 +1012,8 @@ pub struct CockpitShell {
     cached_remote_artifacts: HashMap<RemoteArtifactRequest, FetchedRemoteArtifact>,
     /// Monotonic generation tracker suppressing stale async remote SSH Artifact pulls.
     remote_artifact_fetch: RemoteArtifactFetchTracker,
+    /// In-flight artifact share keys guarded against duplicate concurrent Gist uploads (`#459`).
+    in_flight_artifact_shares: HashSet<String>,
     /// Unified user-resized width override and active drag session for the right drawer.
     right_drawer_resize: RightPanelResizeState,
     /// Latest top-level runtime or startup error mirrored in `get_state` and surfaced via Error toasts.
@@ -1885,6 +1891,7 @@ impl CockpitShell {
             remote_artifact_cache: None,
             cached_remote_artifacts: HashMap::new(),
             remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
+            in_flight_artifact_shares: HashSet::new(),
             right_drawer_resize: RightPanelResizeState::new(),
             last_error,
             last_toasted_error: None,
@@ -2362,6 +2369,7 @@ impl CockpitShell {
             remote_artifact_cache: None,
             cached_remote_artifacts: HashMap::new(),
             remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
+            in_flight_artifact_shares: HashSet::new(),
             right_drawer_resize: RightPanelResizeState::new(),
             last_error: None,
             last_toasted_error: None,
@@ -13939,6 +13947,260 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Publishes the active Center Stage local HTML artifact as a secret GitHub Gist off the UI thread and copies its preview link (`#459`).
+    pub(crate) fn share_center_stage_artifact(
+        &mut self,
+        path: PathBuf,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let share_key = center_artifact_share_key(&path);
+        self.start_html_artifact_gist_share(share_key, path, title, cx);
+    }
+
+    /// Shares a discovered artifact from the Right Drawer: copies Claude artifact URLs directly or publishes HTML artifacts as a secret Gist (`#459`).
+    pub(crate) fn share_discovered_artifact(
+        &mut self,
+        item: DiscoveredArtifact,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dispatch) = plan_discovered_artifact_share(&item) else {
+            let _ = self.push_toast(
+                ToastRequest::new(ToastKind::Error, "Share failed")
+                    .with_body("Only HTML artifacts and Claude URLs can be shared"),
+                cx,
+            );
+            return;
+        };
+        match dispatch {
+            ArtifactShareDispatch::CopyUrl(url) => {
+                self.copy_text_to_clipboard(url.clone(), cx);
+                let _ = self.push_toast(
+                    ToastRequest::new(ToastKind::Success, "Copied artifact link").with_body(url),
+                    cx,
+                );
+            }
+            ArtifactShareDispatch::PublishLocalHtml { raw_path } => {
+                let cwd = self
+                    .runtime
+                    .controller()
+                    .session(item.session_id)
+                    .and_then(|session| session.working_directory.as_deref());
+                let resolved_path = resolve_relative_artifact_path(&raw_path, cwd);
+                match ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlFile(
+                    resolved_path.clone(),
+                )) {
+                    Ok(resolved) => {
+                        let open_path = match (resolved.root_dir(), resolved.entry_relative_path())
+                        {
+                            (Some(root), Some(entry)) => root.join(entry),
+                            _ => PathBuf::from(&resolved_path),
+                        };
+                        let share_key = discovered_artifact_share_key(&item);
+                        self.start_html_artifact_gist_share(share_key, open_path, item.title, cx);
+                    }
+                    Err(err) => {
+                        let _ = self.push_toast(
+                            ToastRequest::new(ToastKind::Error, "Share failed")
+                                .with_body(err.to_string()),
+                            cx,
+                        );
+                    }
+                }
+            }
+            ArtifactShareDispatch::PublishRemoteHtml => {
+                let Some((request, fallback_host)) =
+                    self.remote_request_for_discovered_artifact(&item)
+                else {
+                    let _ = self.push_toast(
+                        ToastRequest::new(ToastKind::Error, "Share failed")
+                            .with_body("Could not resolve remote artifact location"),
+                        cx,
+                    );
+                    return;
+                };
+                let (_host_config, resolved_request) = match resolve_remote_artifact_request(
+                    &request,
+                    fallback_host.as_deref(),
+                    &self.remote_host_configs,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(err) => {
+                        let mut req = ToastRequest::new(ToastKind::Error, "Share failed")
+                            .with_body(err.to_string());
+                        if matches!(err, RemoteArtifactError::UnconfiguredHost { .. }) {
+                            req = req.with_action(ToastActionButton::configure_settings());
+                        }
+                        let _ = self.push_toast(req, cx);
+                        return;
+                    }
+                };
+                let share_key = discovered_artifact_share_key(&item);
+                if let Some(cached) =
+                    lookup_cached_remote_artifact(&self.cached_remote_artifacts, &resolved_request)
+                {
+                    let local_path = cached.local_path.clone();
+                    self.start_html_artifact_gist_share(share_key, local_path, item.title, cx);
+                    return;
+                }
+                self.start_remote_html_artifact_gist_share(
+                    share_key,
+                    resolved_request,
+                    item.title,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Runs `gh gist create` on a Utility QoS background thread for a local HTML file, copying the preview link and clearing in-flight state on completion.
+    fn start_html_artifact_gist_share(
+        &mut self,
+        share_key: String,
+        path: PathBuf,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sim_mode {
+            let _ = self.push_toast(
+                ToastRequest::new(ToastKind::Error, "Share unavailable")
+                    .with_body("Secret Gist publishing is disabled in simulation mode"),
+                cx,
+            );
+            return;
+        }
+        if !self.in_flight_artifact_shares.insert(share_key.clone()) {
+            return;
+        }
+        self.notify_panels(
+            PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                publish_html_artifact_gist(&SystemGhRunner::new(), &path, &title)
+                    .map_err(|err| err.to_string())
+            })
+            .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.finish_artifact_gist_share(&share_key, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Pulls a remote SSH HTML artifact to the session cache and publishes it as a secret GitHub Gist off the UI thread.
+    fn start_remote_html_artifact_gist_share(
+        &mut self,
+        share_key: String,
+        resolved_request: RemoteArtifactRequest,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sim_mode {
+            let _ = self.push_toast(
+                ToastRequest::new(ToastKind::Error, "Share unavailable")
+                    .with_body("Secret Gist publishing is disabled in simulation mode"),
+                cx,
+            );
+            return;
+        }
+        if let Err(err) = build_remote_artifact_fetch_command(&resolved_request) {
+            let _ = self.push_toast(
+                ToastRequest::new(ToastKind::Error, "Share failed").with_body(err.to_string()),
+                cx,
+            );
+            return;
+        }
+        let cache = match self.ensure_remote_artifact_cache() {
+            Ok(cache) => cache,
+            Err(err) => {
+                let _ = self.push_toast(
+                    ToastRequest::new(ToastKind::Error, "Share failed").with_body(err.to_string()),
+                    cx,
+                );
+                return;
+            }
+        };
+        if !self.in_flight_artifact_shares.insert(share_key.clone()) {
+            return;
+        }
+        self.notify_panels(
+            PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+        let remote_host_configs = self.remote_host_configs.clone();
+        let request_for_cache = resolved_request.clone();
+        let cache_for_task = Arc::clone(&cache);
+        cx.spawn(async move |this, cx| {
+            let (fetched_artifact, publish_result) =
+                spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                    match fetch_remote_artifact(
+                        &resolved_request,
+                        &remote_host_configs,
+                        &cache_for_task,
+                    ) {
+                        Ok(fetched) => {
+                            let publish = publish_html_artifact_gist(
+                                &SystemGhRunner::new(),
+                                &fetched.local_path,
+                                &title,
+                            )
+                            .map_err(|err| err.to_string());
+                            (Some(fetched), publish)
+                        }
+                        Err(err) => (None, Err(err.to_string())),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                if let Some(fetched) = fetched_artifact {
+                    if shell.remote_artifact_cache.is_some() {
+                        shell
+                            .cached_remote_artifacts
+                            .insert(request_for_cache, fetched);
+                    } else {
+                        cache.remove_fetch_dir(&fetched.fetch_dir);
+                    }
+                }
+                shell.finish_artifact_gist_share(&share_key, publish_result, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Clears in-flight share state, copies the preview URL on success, and surfaces the result toast.
+    fn finish_artifact_gist_share(
+        &mut self,
+        share_key: &str,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_flight_artifact_shares.remove(share_key);
+        match result {
+            Ok(preview_url) => {
+                self.copy_text_to_clipboard(preview_url.clone(), cx);
+                let _ = self.push_toast(
+                    ToastRequest::new(ToastKind::Success, "Copied share link")
+                        .with_body(preview_url),
+                    cx,
+                );
+            }
+            Err(err_message) => {
+                let _ = self.push_toast(
+                    ToastRequest::new(ToastKind::Error, "Share failed").with_body(err_message),
+                    cx,
+                );
+            }
+        }
+        self.notify_panels(
+            PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
+    }
+
     /// Syncs GPUI Center Stage viewport slot bounds into the pooled native `WKWebView`.
     pub(crate) fn sync_center_stage_webview_bounds(
         &mut self,
@@ -19778,6 +20040,7 @@ impl CockpitShell {
                     error_message: self.artifact_panel.error_message(),
                     show_configure_hosts: self.artifact_panel.show_configure_hosts(),
                     preview,
+                    sharing_keys: &self.in_flight_artifact_shares,
                 },
                 transcripts: &self.transcripts_panel,
                 wasm_plugins: &wasm_plugins,
@@ -20421,9 +20684,18 @@ impl Render for CockpitShell {
         let center_stage_panel: AnyElement = if self.center_webview.is_terminal() {
             terminal_panel.into_any_element()
         } else {
+            let is_sharing_artifact = self
+                .center_webview
+                .active_view()
+                .artifact_path()
+                .is_some_and(|path| {
+                    self.in_flight_artifact_shares
+                        .contains(&center_artifact_share_key(path))
+                });
             render_center_stage_webview_panel(
                 self.center_webview.active_view(),
                 self.center_webview.last_error(),
+                is_sharing_artifact,
                 self.sim_mode,
                 colors,
                 cx,

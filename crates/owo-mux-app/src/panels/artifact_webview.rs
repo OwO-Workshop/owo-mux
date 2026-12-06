@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 #[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use wry::WebView;
 #[cfg(test)]
 use crate::artifact_server::materialize_sample_wasm_artifact;
 use crate::artifact_server::{ArtifactHotReloadHandle, ArtifactServer};
+use crate::artifact_share::{discovered_artifact_share_key, is_shareable_discovered_artifact};
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
 #[cfg(test)]
@@ -465,6 +467,8 @@ pub(crate) struct ArtifactListProps<'a> {
     pub(crate) show_configure_hosts: bool,
     /// Active debounced hover preview pinned to the bottom of the drawer, or `None` when idle.
     pub(crate) preview: Option<ArtifactPreviewProps<'a>>,
+    /// In-flight artifact share keys currently uploading a secret Gist (`#459`).
+    pub(crate) sharing_keys: &'a HashSet<String>,
 }
 
 /// Lazily-mounted `wry` (`WKWebView`) host and loopback asset server manager shared by MCP commands and hover previews.
@@ -841,6 +845,7 @@ pub(crate) fn render_artifact_tab_content(
         .child(render_discovered_items_scroll_region(
             list.items,
             list.local_host_id,
+            list.sharing_keys,
             colors,
             cx,
         ))
@@ -992,6 +997,7 @@ fn render_artifact_hover_preview_container(
 fn render_discovered_items_scroll_region(
     items: &[DiscoveredArtifact],
     local_host_id: &HostId,
+    sharing_keys: &HashSet<String>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -1026,7 +1032,8 @@ fn render_discovered_items_scroll_region(
         .into_iter()
         .enumerate()
         .map(|(idx, item)| {
-            render_discovered_artifact_row(idx, item, local_host_id, colors, cx).into_any_element()
+            render_discovered_artifact_row(idx, item, local_host_id, sharing_keys, colors, cx)
+                .into_any_element()
         })
         .collect();
 
@@ -1064,11 +1071,12 @@ pub(crate) fn artifact_row_subtitle(item: &DiscoveredArtifact, local_host_id: &H
     }
 }
 
-/// Renders one unified clickable Artifact row with title, subtle host/path metadata, and right-side Open in Browser (`↗`) button.
+/// Renders one unified clickable Artifact row with title, subtle host/path metadata, Share button, and Open in Browser (`↗`) button.
 fn render_discovered_artifact_row(
     index: usize,
     item: &DiscoveredArtifact,
     local_host_id: &HostId,
+    sharing_keys: &HashSet<String>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -1077,7 +1085,19 @@ fn render_discovered_artifact_row(
     let item_for_row = item.clone();
     let item_for_hover = item.clone();
     let key_for_hover = ArtifactPreviewKey::from_artifact(item);
+    let item_for_share = item.clone();
     let item_for_button = item.clone();
+    let is_shareable = is_shareable_discovered_artifact(item);
+    let is_url = matches!(item.target, DiscoveredArtifactTarget::Url(_));
+    let is_sharing = sharing_keys.contains(&discovered_artifact_share_key(item));
+    let share_tooltip = if is_url {
+        "Copy artifact link"
+    } else if is_sharing {
+        "Sharing\u{2026}"
+    } else {
+        "Share link (publishes secret Gist)"
+    };
+    let share_label = if is_sharing { "\u{2026}" } else { "⤴" };
 
     div()
         .id(("discovered-artifact-row", index))
@@ -1137,27 +1157,64 @@ fn render_discovered_artifact_row(
         )
         .child(
             div()
-                .id(("discovered-artifact-open-browser", index))
                 .flex_shrink_0()
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .cursor_pointer()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .hover(move |style| style.bg(rgb(colors.bg_surface_active)))
-                .tooltip(simple_tooltip_builder("Open in Browser", colors))
-                .text_xs()
-                .text_color(rgb(colors.text_primary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.open_discovered_artifact(item_for_button.clone(), window, cx);
-                    }),
-                )
-                .child("↗"),
+                .flex()
+                .items_center()
+                .gap_1()
+                .when(is_shareable, |actions| {
+                    actions.child(
+                        div()
+                            .id(("discovered-artifact-share", index))
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(colors.bg_surface))
+                            .border_1()
+                            .border_color(rgb(colors.border_subtle))
+                            .hover(move |style| style.bg(rgb(colors.bg_surface_active)))
+                            .tooltip(simple_tooltip_builder(share_tooltip, colors))
+                            .text_xs()
+                            .text_color(rgb(if is_sharing {
+                                colors.text_muted
+                            } else {
+                                colors.text_primary
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    shell.share_discovered_artifact(item_for_share.clone(), cx);
+                                }),
+                            )
+                            .child(share_label),
+                    )
+                })
+                .child(
+                    div()
+                        .id(("discovered-artifact-open-browser", index))
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .hover(move |style| style.bg(rgb(colors.bg_surface_active)))
+                        .tooltip(simple_tooltip_builder("Open in Browser", colors))
+                        .text_xs()
+                        .text_color(rgb(colors.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.open_discovered_artifact(item_for_button.clone(), window, cx);
+                            }),
+                        )
+                        .child("↗"),
+                ),
         )
 }
 
