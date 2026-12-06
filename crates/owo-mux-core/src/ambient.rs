@@ -57,6 +57,50 @@ const PHASE_WRAP_MS: u64 = 3_600_000;
 /// Fallback deep-indigo pixel returned when `render_ambient_pixel` receives degenerate zero dimensions.
 const FALLBACK_PIXEL_RGBA: [u8; 4] = [9, 13, 26, OPAQUE_ALPHA];
 
+/// High-level visual taxonomy grouping built-in ambient presets in pickers and menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmbientCategory {
+    /// Calm, meditative abstract fields and atmospheric moods.
+    Zen,
+    /// Looping illustrated scenes with characters, landmarks, and environmental motion.
+    Animation,
+    /// Interactive or emergent procedural simulations.
+    Simulation,
+}
+
+impl AmbientCategory {
+    /// Canonical ordered list of all built-in ambient categories.
+    pub const ALL: [Self; 3] = [Self::Zen, Self::Animation, Self::Simulation];
+
+    /// Stable snake_case identifier for persisted config and UI routing.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Zen => "zen",
+            Self::Animation => "animation",
+            Self::Simulation => "simulation",
+        }
+    }
+
+    /// Parses a snake_case category slug into an `AmbientCategory`.
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim() {
+            "zen" => Some(Self::Zen),
+            "animation" => Some(Self::Animation),
+            "simulation" => Some(Self::Simulation),
+            _ => None,
+        }
+    }
+
+    /// Human-readable display label shown in category headers and pickers.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Zen => "Zen",
+            Self::Animation => "Animation",
+            Self::Simulation => "Simulation",
+        }
+    }
+}
+
 /// Slow, methodical ambient visualization presets rendered in the top-middle native GPUI bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AmbientPreset {
@@ -79,11 +123,21 @@ pub enum AmbientPreset {
     CorridorCrawl,
     /// Weathered medieval stone dungeon archway flanked by iron-bracketed flickering wall torches, drifting embers, and dynamic warm firelight.
     TorchlitDungeon,
+    /// Soft twilight glass streaks and drifting warm/cool bokeh ripples.
+    RainOnGlass,
+    /// Calm ink-blue pond with slow concentric ripples, gliding koi, and drifting lily pads and lotus blossoms.
+    KoiPond,
+    /// Dark lunar disc with shimmering golden solar corona and drifting dust motes.
+    SolarEclipse,
+    /// Parallax cyberpunk skyline silhouettes with blinking windows, neon traffic streaks, and slanted rain.
+    NeonSkyline,
+    /// Silhouetted pines framing flickering campfire light, rising embers, and fireflies under a starry sky.
+    CampfireNight,
 }
 
 impl AmbientPreset {
     /// Canonical ordered list of all built-in ambient presets.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 14] = [
         Self::AuroraDrift,
         Self::LiquidPlasma,
         Self::BreathingMoire,
@@ -93,9 +147,14 @@ impl AmbientPreset {
         Self::AssemblyLine,
         Self::CorridorCrawl,
         Self::TorchlitDungeon,
+        Self::RainOnGlass,
+        Self::KoiPond,
+        Self::SolarEclipse,
+        Self::NeonSkyline,
+        Self::CampfireNight,
     ];
 
-    /// Stable numeric preset identifier (`0..=8`, with `0..=3` matching the legacy WASM bundle).
+    /// Stable numeric preset identifier (`0..=13`, with `0..=3` matching the legacy WASM bundle).
     pub const fn id(self) -> u32 {
         match self {
             Self::AuroraDrift => 0,
@@ -107,10 +166,15 @@ impl AmbientPreset {
             Self::AssemblyLine => 6,
             Self::CorridorCrawl => 7,
             Self::TorchlitDungeon => 8,
+            Self::RainOnGlass => 9,
+            Self::KoiPond => 10,
+            Self::SolarEclipse => 11,
+            Self::NeonSkyline => 12,
+            Self::CampfireNight => 13,
         }
     }
 
-    /// Resolves a numeric preset identifier (`0..=8`) back to an `AmbientPreset`.
+    /// Resolves a numeric preset identifier (`0..=13`) back to an `AmbientPreset`.
     pub const fn from_id(id: u32) -> Option<Self> {
         match id {
             0 => Some(Self::AuroraDrift),
@@ -122,6 +186,11 @@ impl AmbientPreset {
             6 => Some(Self::AssemblyLine),
             7 => Some(Self::CorridorCrawl),
             8 => Some(Self::TorchlitDungeon),
+            9 => Some(Self::RainOnGlass),
+            10 => Some(Self::KoiPond),
+            11 => Some(Self::SolarEclipse),
+            12 => Some(Self::NeonSkyline),
+            13 => Some(Self::CampfireNight),
             _ => None,
         }
     }
@@ -138,6 +207,11 @@ impl AmbientPreset {
             Self::AssemblyLine => "assembly_line",
             Self::CorridorCrawl => "corridor_crawl",
             Self::TorchlitDungeon => "torchlit_dungeon",
+            Self::RainOnGlass => "rain_on_glass",
+            Self::KoiPond => "koi_pond",
+            Self::SolarEclipse => "solar_eclipse",
+            Self::NeonSkyline => "neon_skyline",
+            Self::CampfireNight => "campfire_night",
         }
     }
 
@@ -153,6 +227,11 @@ impl AmbientPreset {
             "assembly_line" => Some(Self::AssemblyLine),
             "corridor_crawl" => Some(Self::CorridorCrawl),
             "torchlit_dungeon" => Some(Self::TorchlitDungeon),
+            "rain_on_glass" => Some(Self::RainOnGlass),
+            "koi_pond" => Some(Self::KoiPond),
+            "solar_eclipse" => Some(Self::SolarEclipse),
+            "neon_skyline" => Some(Self::NeonSkyline),
+            "campfire_night" => Some(Self::CampfireNight),
             _ => None,
         }
     }
@@ -169,10 +248,35 @@ impl AmbientPreset {
             Self::AssemblyLine => "Assembly Line",
             Self::CorridorCrawl => "Corridor Crawl",
             Self::TorchlitDungeon => "Torchlit Dungeon",
+            Self::RainOnGlass => "Rain on Glass",
+            Self::KoiPond => "Koi Pond",
+            Self::SolarEclipse => "Solar Eclipse",
+            Self::NeonSkyline => "Neon Skyline",
+            Self::CampfireNight => "Campfire Night",
         }
     }
 
-    /// Returns the next preset in canonical order, wrapping from `TorchlitDungeon` to `AuroraDrift`.
+    /// Classifies this preset into its `AmbientCategory` (`Zen`, `Animation`, or `Simulation`).
+    pub const fn category(self) -> AmbientCategory {
+        match self {
+            Self::AuroraDrift
+            | Self::LiquidPlasma
+            | Self::BreathingMoire
+            | Self::LavaFlow
+            | Self::RainOnGlass
+            | Self::KoiPond
+            | Self::SolarEclipse => AmbientCategory::Zen,
+            Self::Aquarium
+            | Self::Space
+            | Self::AssemblyLine
+            | Self::CorridorCrawl
+            | Self::TorchlitDungeon
+            | Self::NeonSkyline
+            | Self::CampfireNight => AmbientCategory::Animation,
+        }
+    }
+
+    /// Returns the next preset in canonical order, wrapping from `CampfireNight` to `AuroraDrift`.
     pub const fn next(self) -> Self {
         match self {
             Self::AuroraDrift => Self::LiquidPlasma,
@@ -183,14 +287,19 @@ impl AmbientPreset {
             Self::Space => Self::AssemblyLine,
             Self::AssemblyLine => Self::CorridorCrawl,
             Self::CorridorCrawl => Self::TorchlitDungeon,
-            Self::TorchlitDungeon => Self::AuroraDrift,
+            Self::TorchlitDungeon => Self::RainOnGlass,
+            Self::RainOnGlass => Self::KoiPond,
+            Self::KoiPond => Self::SolarEclipse,
+            Self::SolarEclipse => Self::NeonSkyline,
+            Self::NeonSkyline => Self::CampfireNight,
+            Self::CampfireNight => Self::AuroraDrift,
         }
     }
 
-    /// Returns the previous preset in canonical order, wrapping from `AuroraDrift` to `TorchlitDungeon`.
+    /// Returns the previous preset in canonical order, wrapping from `AuroraDrift` to `CampfireNight`.
     pub const fn prev(self) -> Self {
         match self {
-            Self::AuroraDrift => Self::TorchlitDungeon,
+            Self::AuroraDrift => Self::CampfireNight,
             Self::LiquidPlasma => Self::AuroraDrift,
             Self::BreathingMoire => Self::LiquidPlasma,
             Self::LavaFlow => Self::BreathingMoire,
@@ -199,6 +308,11 @@ impl AmbientPreset {
             Self::AssemblyLine => Self::Space,
             Self::CorridorCrawl => Self::AssemblyLine,
             Self::TorchlitDungeon => Self::CorridorCrawl,
+            Self::RainOnGlass => Self::TorchlitDungeon,
+            Self::KoiPond => Self::RainOnGlass,
+            Self::SolarEclipse => Self::KoiPond,
+            Self::NeonSkyline => Self::SolarEclipse,
+            Self::CampfireNight => Self::NeonSkyline,
         }
     }
 }
@@ -601,6 +715,16 @@ enum PreparedPresetFrame {
     CorridorCrawl(CorridorCrawlFrame),
     /// Precomputed Torchlit Dungeon twin wall torches, corridor sconces, and rising embers for this frame.
     TorchlitDungeon(TorchlitDungeonFrame),
+    /// Precomputed Rain on Glass bokeh orbs, raindrop streaks, and glass ripples for this frame.
+    RainOnGlass(RainOnGlassFrame),
+    /// Precomputed Koi Pond ripples, gliding koi, and drifting lily pads for this frame.
+    KoiPond(KoiPondFrame),
+    /// Precomputed Solar Eclipse corona pose, diamond ring angle, stars, and drifting dust motes for this frame.
+    SolarEclipse(SolarEclipseFrame),
+    /// Precomputed Neon Skyline parallax offsets, traffic streaks, and slanted rain for this frame.
+    NeonSkyline(NeonSkylineFrame),
+    /// Precomputed Campfire Night flicker intensity, stars, rising embers, and fireflies for this frame.
+    CampfireNight(CampfireNightFrame),
 }
 
 impl PreparedPresetFrame {
@@ -625,6 +749,19 @@ impl PreparedPresetFrame {
             AmbientPreset::TorchlitDungeon => {
                 Self::TorchlitDungeon(TorchlitDungeonFrame::new(phase_ms, aspect))
             }
+            AmbientPreset::RainOnGlass => {
+                Self::RainOnGlass(RainOnGlassFrame::new(phase_ms, aspect))
+            }
+            AmbientPreset::KoiPond => Self::KoiPond(KoiPondFrame::new(phase_ms, aspect)),
+            AmbientPreset::SolarEclipse => {
+                Self::SolarEclipse(SolarEclipseFrame::new(phase_ms, aspect))
+            }
+            AmbientPreset::NeonSkyline => {
+                Self::NeonSkyline(NeonSkylineFrame::new(phase_ms, aspect))
+            }
+            AmbientPreset::CampfireNight => {
+                Self::CampfireNight(CampfireNightFrame::new(phase_ms, aspect))
+            }
         }
     }
 
@@ -643,6 +780,11 @@ impl PreparedPresetFrame {
             Self::AssemblyLine(ref frame) => render_assembly_line_pixel(u * frame.aspect, v, frame),
             Self::CorridorCrawl(ref frame) => render_corridor_crawl_pixel(u, v, frame),
             Self::TorchlitDungeon(ref frame) => render_torchlit_dungeon_pixel(u, v, frame),
+            Self::RainOnGlass(ref frame) => render_rain_on_glass_pixel(u, v, frame),
+            Self::KoiPond(ref frame) => render_koi_pond_pixel(u, v, frame),
+            Self::SolarEclipse(ref frame) => render_solar_eclipse_pixel(u, v, frame),
+            Self::NeonSkyline(ref frame) => render_neon_skyline_pixel(u, v, frame),
+            Self::CampfireNight(ref frame) => render_campfire_night_pixel(u, v, frame),
         };
         [
             channel_to_u8(r),
@@ -656,8 +798,7 @@ impl PreparedPresetFrame {
 /// Renders one RGBA pixel for `preset` at `(x, y)` inside a `width x height` frame at `phase_ms`.
 ///
 /// Mirrors the exact `f32` shader math compiled into `assets/ambient-wasm/module.wasm` for presets `0..=3`,
-/// and shares the exact stack-only frame state used by `render_ambient_frame` for `Aquarium`, `Space`,
-/// `AssemblyLine`, `CorridorCrawl`, and `TorchlitDungeon`.
+/// and shares the exact stack-only frame state used by `render_ambient_frame` for all remaining built-in presets.
 pub fn render_ambient_pixel(
     preset: AmbientPreset,
     x: usize,
@@ -4537,6 +4678,1097 @@ fn render_torchlit_dungeon_pixel(u: f32, v: f32, frame: &TorchlitDungeonFrame) -
     shade_torchlit_dungeon_pixel(u, u * frame.aspect, v, frame)
 }
 
+/// Number of drifting out-of-focus twilight bokeh orbs in Rain on Glass.
+const RAIN_BOKEH_COUNT: usize = 8;
+/// Number of sliding glass raindrop streaks in Rain on Glass.
+const RAIN_STREAK_COUNT: usize = 12;
+/// Number of expanding surface bokeh ripples in Rain on Glass.
+const RAIN_RIPPLE_COUNT: usize = 6;
+
+/// Precomputed bokeh light disc for one Rain on Glass frame.
+#[derive(Clone, Copy)]
+struct RainBokehOrb {
+    /// Horizontal center in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical center in normalized `[0, 1]` coordinates.
+    v: f32,
+    /// Soft outer radius.
+    radius: f32,
+    /// Peak RGB tint of the orb.
+    rgb: (f32, f32, f32),
+    /// Current shimmer intensity.
+    alpha: f32,
+}
+
+/// Precomputed vertical raindrop streak sliding down twilight glass.
+#[derive(Clone, Copy)]
+struct RainGlassStreak {
+    /// Horizontal center in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical head position in normalized coordinates.
+    head_v: f32,
+    /// Visible trail length above the bead head.
+    trail_len: f32,
+    /// Horizontal half-width of the streak.
+    half_w: f32,
+    /// Bead brightness multiplier.
+    intensity: f32,
+}
+
+/// Precomputed expanding bokeh ripple on the Rain on Glass surface.
+#[derive(Clone, Copy)]
+struct RainGlassRipple {
+    /// Horizontal center in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical center in normalized coordinates.
+    v: f32,
+    /// Current ring radius.
+    radius: f32,
+    /// Fade weight (`0..=1`).
+    alpha: f32,
+}
+
+/// Stack-only precomputed frame state for `AmbientPreset::RainOnGlass`.
+#[derive(Clone, Copy)]
+struct RainOnGlassFrame {
+    /// Frame aspect ratio (`width / height`).
+    aspect: f32,
+    /// Wrapped frame time in seconds.
+    secs: f32,
+    /// Drifting out-of-focus city bokeh orbs.
+    bokeh: [RainBokehOrb; RAIN_BOKEH_COUNT],
+    /// Sliding raindrop streaks.
+    streaks: [RainGlassStreak; RAIN_STREAK_COUNT],
+    /// Expanding glass surface ripples.
+    ripples: [RainGlassRipple; RAIN_RIPPLE_COUNT],
+}
+
+impl RainOnGlassFrame {
+    /// Builds deterministic stack-only Rain on Glass state for `phase_ms` and `aspect`.
+    fn new(phase_ms: u64, aspect: f32) -> Self {
+        let secs = ((phase_ms % PHASE_WRAP_MS) as f32) * 0.001;
+        let span = aspect.max(1.0);
+        let bokeh_palette = [
+            (0.95, 0.62, 0.28),
+            (0.32, 0.72, 0.92),
+            (0.88, 0.40, 0.56),
+            (0.98, 0.80, 0.44),
+        ];
+
+        let mut bokeh = [RainBokehOrb {
+            sx: 0.0,
+            v: 0.0,
+            radius: 0.2,
+            rgb: (0.0, 0.0, 0.0),
+            alpha: 0.0,
+        }; RAIN_BOKEH_COUNT];
+        for (i, orb) in bokeh.iter_mut().enumerate() {
+            let idx = i as u64;
+            let base_u = deterministic_unit_f32(101, idx * 3 + 1);
+            let base_v = 0.16 + 0.72 * deterministic_unit_f32(101, idx * 3 + 2);
+            let speed = 0.015 + 0.018 * deterministic_unit_f32(101, idx * 3 + 3);
+            let sx = wrap_positive(base_u * span + secs * speed * span * 0.35, span);
+            let pulse = 0.65 + 0.35 * fast_sin(secs * (0.45 + 0.08 * (i as f32)) + (i as f32) * 1.4);
+            *orb = RainBokehOrb {
+                sx,
+                v: base_v + 0.04 * fast_sin(secs * 0.32 + (i as f32) * 0.9),
+                radius: 0.24 + 0.16 * deterministic_unit_f32(102, idx),
+                rgb: bokeh_palette[i % bokeh_palette.len()],
+                alpha: 0.28 * pulse,
+            };
+        }
+
+        let mut streaks = [RainGlassStreak {
+            sx: 0.0,
+            head_v: 0.0,
+            trail_len: 0.3,
+            half_w: 0.03,
+            intensity: 0.0,
+        }; RAIN_STREAK_COUNT];
+        for (i, streak) in streaks.iter_mut().enumerate() {
+            let idx = i as u64;
+            let u0 = deterministic_unit_f32(201, idx * 4 + 1);
+            let phase = deterministic_unit_f32(201, idx * 4 + 2);
+            let speed = 0.22 + 0.24 * deterministic_unit_f32(201, idx * 4 + 3);
+            let head_v = wrap_positive(phase + secs * speed, 1.55) - 0.15;
+            let sway = 0.04 * fast_sin(head_v * 5.0 + (i as f32) * 1.7);
+            *streak = RainGlassStreak {
+                sx: u0 * span + sway,
+                head_v,
+                trail_len: 0.28 + 0.28 * deterministic_unit_f32(201, idx * 4 + 4),
+                half_w: 0.028 + 0.018 * deterministic_unit_f32(202, idx),
+                intensity: 0.55 + 0.35 * deterministic_unit_f32(203, idx),
+            };
+        }
+
+        let mut ripples = [RainGlassRipple {
+            sx: 0.0,
+            v: 0.0,
+            radius: 0.05,
+            alpha: 0.0,
+        }; RAIN_RIPPLE_COUNT];
+        for (i, ripple) in ripples.iter_mut().enumerate() {
+            let idx = i as u64;
+            let period = 3.8 + 1.6 * deterministic_unit_f32(301, idx);
+            let cycle = wrap_positive(secs / period + deterministic_unit_f32(302, idx), 1.0);
+            *ripple = RainGlassRipple {
+                sx: (0.08 + 0.84 * deterministic_unit_f32(303, idx)) * span,
+                v: 0.18 + 0.64 * deterministic_unit_f32(304, idx),
+                radius: 0.04 + cycle * 0.34,
+                alpha: (1.0 - cycle) * smoothstep(0.0, 0.14, cycle) * 0.42,
+            };
+        }
+
+        Self {
+            aspect,
+            secs,
+            bokeh,
+            streaks,
+            ripples,
+        }
+    }
+}
+
+/// Shades one Rain on Glass pixel using precomputed bokeh, glass streaks, and ripples.
+#[inline]
+fn shade_rain_on_glass_pixel(u: f32, sx: f32, v: f32, frame: &RainOnGlassFrame) -> (f32, f32, f32) {
+    let dusk_wave = 0.5 + 0.5 * fast_sin(u * 3.8 + frame.secs * 0.22);
+    let top_rgb = (0.045, 0.075, 0.165);
+    let mid_rgb = (0.105 + 0.025 * dusk_wave, 0.120, 0.235);
+    let bot_rgb = (0.155, 0.135, 0.225);
+    let mut rgb = if v < 0.55 {
+        lerp_rgb(top_rgb, mid_rgb, v / 0.55)
+    } else {
+        lerp_rgb(mid_rgb, bot_rgb, (v - 0.55) / 0.45)
+    };
+
+    for orb in &frame.bokeh {
+        let dx = sx - orb.sx;
+        let dy = v - orb.v;
+        let r2 = orb.radius * orb.radius;
+        let d2 = dx * dx + dy * dy;
+        if d2 < r2 {
+            let norm = (d2 / r2).sqrt();
+            let soft = smoothstep(1.0, 0.15, norm);
+            let rim = smoothstep(0.55, 0.82, norm) * smoothstep(1.0, 0.82, norm);
+            rgb = add_rgb(rgb, orb.rgb, (soft * 0.85 + rim * 0.35) * orb.alpha);
+        }
+    }
+
+    for ripple in &frame.ripples {
+        let dx = sx - ripple.sx;
+        let dy = v - ripple.v;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let ring = smoothstep(0.055, 0.0, (dist - ripple.radius).abs());
+        if ring > 0.0 {
+            rgb = add_rgb(rgb, (0.58, 0.78, 0.96), ring * ripple.alpha);
+        }
+    }
+
+    for streak in &frame.streaks {
+        let dx = (sx - streak.sx).abs();
+        if dx < streak.half_w * 2.2 {
+            let dv = streak.head_v - v;
+            if dv >= -0.06 && dv <= streak.trail_len {
+                let x_mask = smoothstep(streak.half_w * 2.0, 0.0, dx);
+                let bead = smoothstep(0.065, 0.0, dv.abs()) * x_mask;
+                let trail = if dv > 0.0 {
+                    (1.0 - dv / streak.trail_len) * smoothstep(streak.half_w * 1.1, 0.0, dx)
+                } else {
+                    0.0
+                };
+                rgb = add_rgb(
+                    rgb,
+                    (0.72, 0.86, 0.98),
+                    (bead * 0.65 + trail * 0.32) * streak.intensity,
+                );
+            }
+        }
+    }
+
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
+/// Rain on Glass: soft twilight glass streaks and drifting bokeh ripples.
+fn render_rain_on_glass_pixel(u: f32, v: f32, frame: &RainOnGlassFrame) -> (f32, f32, f32) {
+    shade_rain_on_glass_pixel(u, u * frame.aspect, v, frame)
+}
+
+/// Number of slow concentric ripples in Koi Pond.
+const KOI_RIPPLE_COUNT: usize = 5;
+/// Number of gliding koi fish silhouettes in Koi Pond.
+const KOI_FISH_COUNT: usize = 3;
+/// Number of drifting lily pads in Koi Pond.
+const KOI_PAD_COUNT: usize = 5;
+
+/// Precomputed concentric ripple ring in Koi Pond.
+#[derive(Clone, Copy)]
+struct KoiRipple {
+    /// Horizontal center in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical center in normalized coordinates.
+    v: f32,
+    /// Primary ring radius.
+    radius: f32,
+    /// Opacity weight (`0..=1`).
+    alpha: f32,
+}
+
+/// Precomputed swimming koi fish in Koi Pond.
+#[derive(Clone, Copy)]
+struct KoiFish {
+    /// Horizontal center in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical center in normalized coordinates.
+    v: f32,
+    /// Swim direction (`+1.0` right, `-1.0` left).
+    dir: f32,
+    /// Tail wag phase in radians.
+    wag: f32,
+    /// Primary koi body RGB color.
+    rgb: (f32, f32, f32),
+}
+
+/// Precomputed drifting lily pad (and optional lotus blossom) in Koi Pond.
+#[derive(Clone, Copy)]
+struct KoiLilyPad {
+    /// Horizontal center in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical center in normalized coordinates.
+    v: f32,
+    /// Pad disc radius.
+    radius: f32,
+    /// Whether this pad carries a lotus blossom.
+    has_blossom: bool,
+}
+
+/// Stack-only precomputed frame state for `AmbientPreset::KoiPond`.
+#[derive(Clone, Copy)]
+struct KoiPondFrame {
+    /// Frame aspect ratio (`width / height`).
+    aspect: f32,
+    /// Wrapped frame time in seconds.
+    secs: f32,
+    /// Slow concentric surface ripples.
+    ripples: [KoiRipple; KOI_RIPPLE_COUNT],
+    /// Gliding subsurface koi fish.
+    koi: [KoiFish; KOI_FISH_COUNT],
+    /// Drifting emerald lily pads and lotus blossoms.
+    pads: [KoiLilyPad; KOI_PAD_COUNT],
+}
+
+impl KoiPondFrame {
+    /// Builds deterministic stack-only Koi Pond state for `phase_ms` and `aspect`.
+    fn new(phase_ms: u64, aspect: f32) -> Self {
+        let secs = ((phase_ms % PHASE_WRAP_MS) as f32) * 0.001;
+        let span = aspect.max(1.0);
+
+        let mut ripples = [KoiRipple {
+            sx: 0.0,
+            v: 0.0,
+            radius: 0.05,
+            alpha: 0.0,
+        }; KOI_RIPPLE_COUNT];
+        for (i, ripple) in ripples.iter_mut().enumerate() {
+            let idx = i as u64;
+            let period = 5.2 + 1.8 * deterministic_unit_f32(401, idx);
+            let cycle = wrap_positive(secs / period + deterministic_unit_f32(402, idx), 1.0);
+            *ripple = KoiRipple {
+                sx: (0.10 + 0.80 * deterministic_unit_f32(403, idx)) * span,
+                v: 0.20 + 0.60 * deterministic_unit_f32(404, idx),
+                radius: 0.05 + cycle * 0.58,
+                alpha: (1.0 - cycle) * smoothstep(0.0, 0.12, cycle) * 0.40,
+            };
+        }
+
+        let koi_specs = [
+            (0.18, 0.34, 1.0, 0.24, (0.94, 0.36, 0.14)),
+            (0.68, 0.64, -1.0, 0.19, (0.96, 0.74, 0.28)),
+            (0.42, 0.50, 1.0, 0.16, (0.92, 0.88, 0.82)),
+        ];
+        let mut koi = [KoiFish {
+            sx: 0.0,
+            v: 0.5,
+            dir: 1.0,
+            wag: 0.0,
+            rgb: (0.9, 0.4, 0.2),
+        }; KOI_FISH_COUNT];
+        let wrap_span = span + 1.2;
+        for (i, (u0, v0, dir, speed, rgb)) in koi_specs.iter().enumerate() {
+            let sx = wrap_positive(u0 * wrap_span + secs * speed * dir, wrap_span) - 0.6;
+            let v = v0 + 0.09 * fast_sin(secs * 0.45 + (i as f32) * 2.1);
+            koi[i] = KoiFish {
+                sx,
+                v,
+                dir: *dir,
+                wag: secs * 3.2 + (i as f32) * 1.9,
+                rgb: *rgb,
+            };
+        }
+
+        let pad_specs = [
+            (0.12, 0.26, 0.20, true),
+            (0.35, 0.78, 0.17, false),
+            (0.58, 0.24, 0.21, true),
+            (0.79, 0.74, 0.18, false),
+            (0.92, 0.36, 0.16, true),
+        ];
+        let mut pads = [KoiLilyPad {
+            sx: 0.0,
+            v: 0.0,
+            radius: 0.18,
+            has_blossom: false,
+        }; KOI_PAD_COUNT];
+        for (i, (u0, v0, radius, has_blossom)) in pad_specs.iter().enumerate() {
+            let drift_x = 0.08 * fast_sin(secs * 0.18 + (i as f32) * 1.3);
+            let drift_y = 0.04 * fast_cos(secs * 0.22 + (i as f32) * 1.7);
+            pads[i] = KoiLilyPad {
+                sx: u0 * span + drift_x,
+                v: v0 + drift_y,
+                radius: *radius,
+                has_blossom: *has_blossom,
+            };
+        }
+
+        Self {
+            aspect,
+            secs,
+            ripples,
+            koi,
+            pads,
+        }
+    }
+}
+
+/// Shades one Koi Pond pixel with ink-blue water, concentric ripples, koi, and lily pads.
+#[inline]
+fn shade_koi_pond_pixel(u: f32, sx: f32, v: f32, frame: &KoiPondFrame) -> (f32, f32, f32) {
+    let shimmer = 0.5 + 0.5 * fast_sin(sx * 1.6 + v * 3.2 + frame.secs * 0.55)
+        * fast_cos(sx * 1.1 - v * 2.4 - frame.secs * 0.42);
+    let mut rgb = lerp_rgb((0.025, 0.082, 0.155), (0.055, 0.160, 0.245), v * 0.75 + u * 0.25);
+    rgb = add_rgb(rgb, (0.07, 0.18, 0.24), shimmer * 0.22);
+
+    for fish in &frame.koi {
+        let dx = (sx - fish.sx) * fish.dir;
+        let dy = v - fish.v;
+        if dx.abs() < 0.34 && dy.abs() < 0.16 {
+            let tail_sway = if dx < 0.0 {
+                0.045 * fast_sin(fish.wag + dx * 10.0) * (-dx / 0.34)
+            } else {
+                0.0
+            };
+            let adj_dy = dy - tail_sway;
+            let body_d2 = (dx / 0.21) * (dx / 0.21) + (adj_dy / 0.072) * (adj_dy / 0.072);
+            let body = smoothstep(1.0, 0.35, body_d2);
+            let tail = if dx < -0.10 {
+                let t_w = 0.03 + (-dx - 0.10) * 0.28;
+                smoothstep(t_w, 0.0, adj_dy.abs()) * smoothstep(-0.33, -0.14, dx)
+            } else {
+                0.0
+            };
+            let mask = body.max(tail * 0.75);
+            if mask > 0.0 {
+                rgb = lerp_rgb(rgb, fish.rgb, mask * 0.76);
+            }
+        }
+    }
+
+    for ripple in &frame.ripples {
+        let dx = sx - ripple.sx;
+        let dy = v - ripple.v;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let outer = smoothstep(0.042, 0.0, (dist - ripple.radius).abs());
+        let inner = smoothstep(0.035, 0.0, (dist - ripple.radius * 0.62).abs()) * 0.55;
+        let ring = (outer + inner).min(1.0);
+        if ring > 0.0 {
+            rgb = add_rgb(rgb, (0.55, 0.84, 0.92), ring * ripple.alpha);
+        }
+    }
+
+    for pad in &frame.pads {
+        let dx = sx - pad.sx;
+        let dy = v - pad.v;
+        let d2 = dx * dx + dy * dy;
+        let r2 = pad.radius * pad.radius;
+        if d2 < r2 {
+            let notch = dx > 0.0 && dy.abs() < dx * 0.28;
+            if !notch {
+                let norm = (d2 / r2).sqrt();
+                let pad_rgb = lerp_rgb((0.09, 0.33, 0.20), (0.17, 0.48, 0.27), norm);
+                rgb = lerp_rgb(rgb, pad_rgb, smoothstep(1.0, 0.82, norm) * 0.92);
+                if pad.has_blossom && norm < 0.45 {
+                    let petal = smoothstep(0.45, 0.12, norm);
+                    let center = smoothstep(0.16, 0.0, norm);
+                    rgb = lerp_rgb(rgb, (0.96, 0.72, 0.82), petal * 0.88);
+                    rgb = lerp_rgb(rgb, (0.98, 0.84, 0.36), center * 0.92);
+                }
+            }
+        }
+    }
+
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
+/// Koi Pond: calm ink-blue pond with slow concentric ripples, gliding koi, and drifting lily pads.
+fn render_koi_pond_pixel(u: f32, v: f32, frame: &KoiPondFrame) -> (f32, f32, f32) {
+    shade_koi_pond_pixel(u, u * frame.aspect, v, frame)
+}
+
+/// Number of drifting golden dust motes in Solar Eclipse.
+const ECLIPSE_MOTE_COUNT: usize = 14;
+/// Number of faint background stars in Solar Eclipse.
+const ECLIPSE_STAR_COUNT: usize = 12;
+
+/// Precomputed drifting golden dust mote in Solar Eclipse.
+#[derive(Clone, Copy)]
+struct EclipseMote {
+    /// Horizontal position in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical position in normalized coordinates.
+    v: f32,
+    /// Glow radius.
+    radius: f32,
+    /// Brightness scalar.
+    alpha: f32,
+}
+
+/// Precomputed background star in Solar Eclipse.
+#[derive(Clone, Copy)]
+struct EclipseStar {
+    /// Horizontal position in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical position in normalized coordinates.
+    v: f32,
+    /// Twinkle brightness.
+    alpha: f32,
+}
+
+/// Stack-only precomputed frame state for `AmbientPreset::SolarEclipse`.
+#[derive(Clone, Copy)]
+struct SolarEclipseFrame {
+    /// Frame aspect ratio (`width / height`).
+    aspect: f32,
+    /// Wrapped frame time in seconds.
+    secs: f32,
+    /// Horizontal disc center in aspect-scaled coordinates.
+    cx: f32,
+    /// Vertical disc center in normalized coordinates.
+    cy: f32,
+    /// Lunar disc occlusion radius.
+    disc_r: f32,
+    /// Diamond-ring flare direction unit vector `(cos, sin)`.
+    flare_dir: (f32, f32),
+    /// Drifting golden dust motes.
+    motes: [EclipseMote; ECLIPSE_MOTE_COUNT],
+    /// Faint twinkling stars.
+    stars: [EclipseStar; ECLIPSE_STAR_COUNT],
+}
+
+impl SolarEclipseFrame {
+    /// Builds deterministic stack-only Solar Eclipse state for `phase_ms` and `aspect`.
+    fn new(phase_ms: u64, aspect: f32) -> Self {
+        let secs = ((phase_ms % PHASE_WRAP_MS) as f32) * 0.001;
+        let span = aspect.max(1.0);
+        let cx = span * 0.50 + 0.12 * fast_sin(secs * 0.16);
+        let cy = 0.50 + 0.03 * fast_cos(secs * 0.21);
+        let flare_angle = secs * 0.28 + 0.6;
+
+        let mut motes = [EclipseMote {
+            sx: 0.0,
+            v: 0.0,
+            radius: 0.05,
+            alpha: 0.0,
+        }; ECLIPSE_MOTE_COUNT];
+        for (i, mote) in motes.iter_mut().enumerate() {
+            let idx = i as u64;
+            let u0 = deterministic_unit_f32(501, idx * 3 + 1);
+            let v0 = 0.10 + 0.80 * deterministic_unit_f32(501, idx * 3 + 2);
+            let speed = 0.035 + 0.045 * deterministic_unit_f32(501, idx * 3 + 3);
+            let sx = wrap_positive(u0 * span + secs * speed * span * 0.22, span);
+            let v = v0 + 0.06 * fast_sin(secs * 0.55 + (i as f32) * 1.1);
+            let shimmer = 0.55 + 0.45 * fast_sin(secs * 1.4 + (i as f32) * 2.3);
+            *mote = EclipseMote {
+                sx,
+                v,
+                radius: 0.045 + 0.035 * deterministic_unit_f32(502, idx),
+                alpha: 0.52 * shimmer,
+            };
+        }
+
+        let mut stars = [EclipseStar {
+            sx: 0.0,
+            v: 0.0,
+            alpha: 0.0,
+        }; ECLIPSE_STAR_COUNT];
+        for (i, star) in stars.iter_mut().enumerate() {
+            let idx = i as u64;
+            let sx = deterministic_unit_f32(510, idx * 2 + 1) * span;
+            let v = 0.08 + 0.84 * deterministic_unit_f32(510, idx * 2 + 2);
+            let twinkle = 0.4 + 0.6 * fast_sin(secs * (0.9 + 0.12 * (i as f32)) + (i as f32) * 1.7);
+            *star = EclipseStar {
+                sx,
+                v,
+                alpha: 0.45 * twinkle.max(0.0),
+            };
+        }
+
+        Self {
+            aspect,
+            secs,
+            cx,
+            cy,
+            disc_r: 0.33,
+            flare_dir: (fast_cos(flare_angle), fast_sin(flare_angle)),
+            motes,
+            stars,
+        }
+    }
+}
+
+/// Shades one Solar Eclipse pixel with dark lunar disc, shimmering golden corona, and dust motes.
+#[inline]
+fn shade_solar_eclipse_pixel(sx: f32, v: f32, frame: &SolarEclipseFrame) -> (f32, f32, f32) {
+    let dx = sx - frame.cx;
+    let dy = v - frame.cy;
+    let dist = (dx * dx + dy * dy).sqrt();
+
+    let horizon_glow = (1.0 / (1.0 + (dx * dx) * 0.22 + (dy * dy) * 1.8)).clamp(0.0, 1.0);
+    let mut rgb = lerp_rgb((0.020, 0.024, 0.058), (0.095, 0.055, 0.110), horizon_glow * 0.75);
+
+    if dist > frame.disc_r * 1.15 {
+        for star in &frame.stars {
+            let sdx = sx - star.sx;
+            let sdy = v - star.v;
+            let sd2 = sdx * sdx + sdy * sdy;
+            if sd2 < 0.0028 {
+                let s = smoothstep(0.0028, 0.0, sd2);
+                rgb = add_rgb(rgb, (0.85, 0.88, 1.0), s * star.alpha);
+            }
+        }
+    }
+
+    let inv_d = if dist > 1e-4 { 1.0 / dist } else { 0.0 };
+    let nx = dx * inv_d;
+    let ny = dy * inv_d;
+    let angle = dy.atan2(dx);
+
+    let ray_a = 0.5 + 0.5 * fast_sin(angle * 7.0 + frame.secs * 0.65);
+    let ray_b = 0.5 + 0.5 * fast_cos(angle * 11.0 - frame.secs * 0.45);
+    let streamer = 0.65 + 0.35 * (ray_a * 0.6 + ray_b * 0.4);
+    let outside = (dist - frame.disc_r).max(0.0);
+
+    let outer_corona = (1.0 / (1.0 + outside * 3.4 * outside * 3.4)) * streamer;
+    let inner_rim = smoothstep(0.09, 0.0, (dist - frame.disc_r).abs());
+    let diamond = (nx * frame.flare_dir.0 + ny * frame.flare_dir.1).max(0.0);
+    let diamond_glow = diamond * diamond * diamond * smoothstep(0.18, 0.0, (dist - frame.disc_r).abs());
+
+    rgb = add_rgb(rgb, (0.88, 0.46, 0.12), outer_corona * 0.72);
+    rgb = add_rgb(rgb, (1.0, 0.82, 0.38), inner_rim * 0.92);
+    rgb = add_rgb(rgb, (1.0, 0.96, 0.82), diamond_glow * 0.85);
+
+    if dist < frame.disc_r {
+        let edge_soft = smoothstep(frame.disc_r, frame.disc_r - 0.035, dist);
+        let disc_rgb = (0.015, 0.015, 0.030);
+        rgb = lerp_rgb(rgb, disc_rgb, edge_soft);
+    }
+
+    for mote in &frame.motes {
+        let mdx = sx - mote.sx;
+        let mdy = v - mote.v;
+        let r2 = mote.radius * mote.radius;
+        let md2 = mdx * mdx + mdy * mdy;
+        if md2 < r2 {
+            let g = smoothstep(r2, 0.0, md2);
+            rgb = add_rgb(rgb, (1.0, 0.80, 0.42), g * mote.alpha);
+        }
+    }
+
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
+/// Solar Eclipse: dark disc with shimmering golden corona and drifting dust motes.
+fn render_solar_eclipse_pixel(u: f32, v: f32, frame: &SolarEclipseFrame) -> (f32, f32, f32) {
+    shade_solar_eclipse_pixel(u * frame.aspect, v, frame)
+}
+
+/// Number of horizontal neon traffic streaks in Neon Skyline.
+const NEON_TRAFFIC_COUNT: usize = 6;
+/// Number of slanted foreground rain streaks in Neon Skyline.
+const NEON_RAIN_COUNT: usize = 14;
+
+/// Precomputed street-level traffic light streak in Neon Skyline.
+#[derive(Clone, Copy)]
+struct NeonTrafficStreak {
+    /// Horizontal center in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical lane position in normalized coordinates.
+    v: f32,
+    /// Horizontal half-length of the streak.
+    half_len: f32,
+    /// Streak RGB color.
+    rgb: (f32, f32, f32),
+}
+
+/// Precomputed slanted rain streak in Neon Skyline.
+#[derive(Clone, Copy)]
+struct NeonRainDrop {
+    /// Horizontal anchor in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical head coordinate in normalized coordinates.
+    v: f32,
+    /// Vertical streak length.
+    len: f32,
+    /// Brightness scalar.
+    alpha: f32,
+}
+
+/// Stack-only precomputed frame state for `AmbientPreset::NeonSkyline`.
+#[derive(Clone, Copy)]
+struct NeonSkylineFrame {
+    /// Frame aspect ratio (`width / height`).
+    aspect: f32,
+    /// Wrapped frame time in seconds.
+    secs: f32,
+    /// Far skyline parallax scroll offset.
+    far_scroll: f32,
+    /// Near skyline parallax scroll offset.
+    near_scroll: f32,
+    /// Street-level neon traffic light streaks.
+    traffic: [NeonTrafficStreak; NEON_TRAFFIC_COUNT],
+    /// Slanted foreground rain drops.
+    rain: [NeonRainDrop; NEON_RAIN_COUNT],
+}
+
+impl NeonSkylineFrame {
+    /// Builds deterministic stack-only Neon Skyline state for `phase_ms` and `aspect`.
+    fn new(phase_ms: u64, aspect: f32) -> Self {
+        let secs = ((phase_ms % PHASE_WRAP_MS) as f32) * 0.001;
+        let span = aspect.max(1.0);
+        let wrap_span = span + 1.0;
+
+        let mut traffic = [NeonTrafficStreak {
+            sx: 0.0,
+            v: 0.88,
+            half_len: 0.2,
+            rgb: (0.2, 0.9, 1.0),
+        }; NEON_TRAFFIC_COUNT];
+        for (i, streak) in traffic.iter_mut().enumerate() {
+            let idx = i as u64;
+            let right_bound = i % 2 == 0;
+            let dir = if right_bound { 1.0 } else { -1.0 };
+            let speed = 0.75 + 0.55 * deterministic_unit_f32(601, idx);
+            let start = deterministic_unit_f32(602, idx) * wrap_span;
+            *streak = NeonTrafficStreak {
+                sx: wrap_positive(start + secs * speed * dir, wrap_span) - 0.5,
+                v: if right_bound { 0.86 } else { 0.92 },
+                half_len: 0.16 + 0.14 * deterministic_unit_f32(603, idx),
+                rgb: if right_bound {
+                    (0.28, 0.92, 1.0)
+                } else {
+                    (1.0, 0.22, 0.52)
+                },
+            };
+        }
+
+        let mut rain = [NeonRainDrop {
+            sx: 0.0,
+            v: 0.0,
+            len: 0.2,
+            alpha: 0.3,
+        }; NEON_RAIN_COUNT];
+        for (i, drop) in rain.iter_mut().enumerate() {
+            let idx = i as u64;
+            let speed = 1.15 + 0.85 * deterministic_unit_f32(610, idx);
+            let phase = deterministic_unit_f32(611, idx);
+            let v = wrap_positive(phase + secs * speed, 1.4) - 0.2;
+            let sx = wrap_positive(
+                deterministic_unit_f32(612, idx) * span - v * 0.22,
+                span,
+            );
+            *drop = NeonRainDrop {
+                sx,
+                v,
+                len: 0.18 + 0.12 * deterministic_unit_f32(613, idx),
+                alpha: 0.25 + 0.20 * deterministic_unit_f32(614, idx),
+            };
+        }
+
+        Self {
+            aspect,
+            secs,
+            far_scroll: secs * 0.14,
+            near_scroll: secs * 0.30,
+            traffic,
+            rain,
+        }
+    }
+}
+
+/// Shades one Neon Skyline pixel with parallax towers, blinking windows, traffic streaks, and rain.
+#[inline]
+fn shade_neon_skyline_pixel(sx: f32, v: f32, frame: &NeonSkylineFrame) -> (f32, f32, f32) {
+    let sky_top = (0.035, 0.025, 0.105);
+    let sky_mid = (0.125, 0.045, 0.215);
+    let sky_hor = (0.260, 0.075, 0.275);
+    let mut rgb = if v < 0.55 {
+        lerp_rgb(sky_top, sky_mid, v / 0.55)
+    } else {
+        lerp_rgb(sky_mid, sky_hor, ((v - 0.55) / 0.30).clamp(0.0, 1.0))
+    };
+
+    let far_x = sx + frame.far_scroll;
+    let far_col = (far_x / 0.42).floor() as i64;
+    let far_seed = (far_col.rem_euclid(128)) as u64;
+    let far_roof = 0.24 + 0.42 * deterministic_unit_f32(620, far_seed);
+    if v >= far_roof && v < 0.83 {
+        rgb = (0.075, 0.050, 0.155);
+        let local_x = wrap_positive(far_x, 0.42) / 0.42;
+        if local_x > 0.18 && local_x < 0.82 && ((v * 20.0) as i32) % 2 == 0 {
+            let win_hash = deterministic_unit_f32(621, far_seed * 17 + ((v * 20.0) as u64));
+            if win_hash > 0.62 {
+                rgb = add_rgb(rgb, (0.35, 0.62, 0.85), 0.35);
+            }
+        }
+    }
+
+    let near_x = sx + frame.near_scroll;
+    let near_col = (near_x / 0.52).floor() as i64;
+    let near_seed = (near_col.rem_euclid(128)) as u64;
+    let near_roof = 0.18 + 0.46 * deterministic_unit_f32(630, near_seed);
+    let local_nx = wrap_positive(near_x, 0.52) / 0.52;
+    if v < near_roof
+        && v >= near_roof - 0.11
+        && (local_nx - 0.5).abs() < 0.045
+        && deterministic_unit_f32(631, near_seed) > 0.55
+    {
+        let blink = 0.5 + 0.5 * fast_sin(frame.secs * 4.0 + (near_seed as f32));
+        rgb = add_rgb(rgb, (1.0, 0.18, 0.34), blink * 0.85);
+    }
+    if v >= near_roof && v < 0.83 {
+        rgb = (0.032, 0.028, 0.068);
+        let gx = (local_nx * 4.0).floor() as u64;
+        let gy = ((v - near_roof) * 18.0).floor() as u64;
+        let in_cell_x = (local_nx * 4.0).fract();
+        let in_cell_y = ((v - near_roof) * 18.0).fract();
+        if local_nx > 0.10
+            && local_nx < 0.90
+            && in_cell_x > 0.22
+            && in_cell_x < 0.78
+            && in_cell_y > 0.22
+            && in_cell_y < 0.78
+        {
+            let w_hash = deterministic_unit_f32(632, near_seed * 31 + gx * 7 + gy);
+            if w_hash > 0.54 {
+                let flicker = 0.65 + 0.35 * fast_sin(frame.secs * 1.8 + w_hash * TAU);
+                let win_rgb = if w_hash > 0.84 {
+                    (1.0, 0.28, 0.72)
+                } else if w_hash > 0.68 {
+                    (0.22, 0.92, 0.98)
+                } else {
+                    (1.0, 0.78, 0.32)
+                };
+                rgb = lerp_rgb(rgb, win_rgb, flicker * 0.85);
+            }
+        }
+    }
+
+    if v >= 0.83 {
+        let street_t = ((v - 0.83) / 0.17).clamp(0.0, 1.0);
+        rgb = lerp_rgb((0.055, 0.035, 0.105), (0.025, 0.020, 0.055), street_t);
+        for streak in &frame.traffic {
+            let dx = (sx - streak.sx).abs();
+            let dy = (v - streak.v).abs();
+            if dx < streak.half_len && dy < 0.065 {
+                let x_fall = 1.0 - dx / streak.half_len;
+                let y_fall = smoothstep(0.065, 0.0, dy);
+                rgb = add_rgb(rgb, streak.rgb, x_fall * y_fall * 0.95);
+            }
+        }
+    }
+
+    for drop in &frame.rain {
+        let dv = drop.v - v;
+        if dv >= 0.0 && dv <= drop.len {
+            let slant_x = drop.sx + dv * 0.22;
+            let dx = (sx - slant_x).abs();
+            if dx < 0.026 {
+                let m = smoothstep(0.026, 0.0, dx) * (1.0 - dv / drop.len);
+                rgb = add_rgb(rgb, (0.58, 0.86, 1.0), m * drop.alpha);
+            }
+        }
+    }
+
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
+/// Neon Skyline: parallax skyline silhouettes, blinking windows, traffic streaks, and rain.
+fn render_neon_skyline_pixel(u: f32, v: f32, frame: &NeonSkylineFrame) -> (f32, f32, f32) {
+    shade_neon_skyline_pixel(u * frame.aspect, v, frame)
+}
+
+/// Number of twinkling night stars in Campfire Night.
+const CAMPFIRE_STAR_COUNT: usize = 16;
+/// Number of rising embers in Campfire Night.
+const CAMPFIRE_EMBER_COUNT: usize = 12;
+/// Number of meandering forest fireflies in Campfire Night.
+const CAMPFIRE_FIREFLY_COUNT: usize = 8;
+
+/// Precomputed twinkling star in Campfire Night.
+#[derive(Clone, Copy)]
+struct CampfireStar {
+    /// Horizontal position in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical position in normalized coordinates.
+    v: f32,
+    /// Twinkle intensity.
+    alpha: f32,
+}
+
+/// Precomputed rising ember particle in Campfire Night.
+#[derive(Clone, Copy)]
+struct CampfireEmber {
+    /// Horizontal position in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical position in normalized coordinates.
+    v: f32,
+    /// Glow radius.
+    radius: f32,
+    /// Ember color cooling from yellow-orange to deep red as it rises.
+    rgb: (f32, f32, f32),
+    /// Fade scalar.
+    alpha: f32,
+}
+
+/// Precomputed meandering firefly in Campfire Night.
+#[derive(Clone, Copy)]
+struct CampfireFirefly {
+    /// Horizontal position in aspect-scaled coordinates.
+    sx: f32,
+    /// Vertical position in normalized coordinates.
+    v: f32,
+    /// Pulse intensity.
+    alpha: f32,
+}
+
+/// Stack-only precomputed frame state for `AmbientPreset::CampfireNight`.
+#[derive(Clone, Copy)]
+struct CampfireNightFrame {
+    /// Frame aspect ratio (`width / height`).
+    aspect: f32,
+    /// Wrapped frame time in seconds.
+    secs: f32,
+    /// Horizontal center of the campfire in aspect-scaled coordinates.
+    fire_sx: f32,
+    /// Flickering firelight scalar (`0.82..=1.18`).
+    flicker: f32,
+    /// Twinkling night stars.
+    stars: [CampfireStar; CAMPFIRE_STAR_COUNT],
+    /// Rising campfire embers.
+    embers: [CampfireEmber; CAMPFIRE_EMBER_COUNT],
+    /// Meandering forest fireflies.
+    fireflies: [CampfireFirefly; CAMPFIRE_FIREFLY_COUNT],
+}
+
+impl CampfireNightFrame {
+    /// Builds deterministic stack-only Campfire Night state for `phase_ms` and `aspect`.
+    fn new(phase_ms: u64, aspect: f32) -> Self {
+        let secs = ((phase_ms % PHASE_WRAP_MS) as f32) * 0.001;
+        let span = aspect.max(1.0);
+        let fire_sx = span * 0.50;
+        let flicker = 1.0
+            + 0.11 * fast_sin(secs * 7.3)
+            + 0.07 * fast_cos(secs * 12.7 + 1.1);
+
+        let mut stars = [CampfireStar {
+            sx: 0.0,
+            v: 0.0,
+            alpha: 0.0,
+        }; CAMPFIRE_STAR_COUNT];
+        for (i, star) in stars.iter_mut().enumerate() {
+            let idx = i as u64;
+            let sx = deterministic_unit_f32(701, idx * 2 + 1) * span;
+            let v = 0.06 + 0.44 * deterministic_unit_f32(701, idx * 2 + 2);
+            let twinkle = 0.45 + 0.55 * fast_sin(secs * (1.2 + 0.15 * (i as f32)) + (i as f32) * 2.1);
+            *star = CampfireStar {
+                sx,
+                v,
+                alpha: 0.65 * twinkle.max(0.0),
+            };
+        }
+
+        let mut embers = [CampfireEmber {
+            sx: 0.0,
+            v: 0.0,
+            radius: 0.04,
+            rgb: (1.0, 0.5, 0.1),
+            alpha: 0.0,
+        }; CAMPFIRE_EMBER_COUNT];
+        for (i, ember) in embers.iter_mut().enumerate() {
+            let idx = i as u64;
+            let period = 1.9 + 1.4 * deterministic_unit_f32(710, idx);
+            let life = wrap_positive(secs / period + deterministic_unit_f32(711, idx), 1.0);
+            let spread = (deterministic_unit_f32(712, idx) - 0.5) * 0.46;
+            let wind = 0.16 * fast_sin(life * 5.2 + (i as f32) * 1.4) + life * 0.14;
+            let sx = fire_sx + spread * (0.4 + life * 1.2) + wind;
+            let v = 0.84 - life * 0.78;
+            let rgb = lerp_rgb((1.0, 0.88, 0.35), (0.95, 0.24, 0.06), life);
+            *ember = CampfireEmber {
+                sx,
+                v,
+                radius: 0.038 + 0.018 * (1.0 - life),
+                rgb,
+                alpha: (1.0 - life) * smoothstep(0.0, 0.12, life),
+            };
+        }
+
+        let mut fireflies = [CampfireFirefly {
+            sx: 0.0,
+            v: 0.0,
+            alpha: 0.0,
+        }; CAMPFIRE_FIREFLY_COUNT];
+        for (i, fly) in fireflies.iter_mut().enumerate() {
+            let idx = i as u64;
+            let left_side = i % 2 == 0;
+            let base_u = if left_side {
+                0.06 + 0.30 * deterministic_unit_f32(720, idx)
+            } else {
+                0.64 + 0.30 * deterministic_unit_f32(720, idx)
+            };
+            let base_v = 0.34 + 0.46 * deterministic_unit_f32(721, idx);
+            let sx = base_u * span + 0.16 * fast_sin(secs * 0.7 + (i as f32) * 1.8);
+            let v = base_v + 0.08 * fast_cos(secs * 0.9 + (i as f32) * 1.3);
+            let pulse = 0.5 + 0.5 * fast_sin(secs * 2.1 + (i as f32) * 2.4);
+            *fly = CampfireFirefly {
+                sx,
+                v,
+                alpha: 0.82 * pulse * pulse,
+            };
+        }
+
+        Self {
+            aspect,
+            secs,
+            fire_sx,
+            flicker,
+            stars,
+            embers,
+            fireflies,
+        }
+    }
+}
+
+/// Shades one Campfire Night pixel with pine silhouettes, flickering firelight, embers, and fireflies.
+#[inline]
+fn shade_campfire_night_pixel(sx: f32, v: f32, frame: &CampfireNightFrame) -> (f32, f32, f32) {
+    let mut rgb = lerp_rgb((0.018, 0.026, 0.072), (0.055, 0.064, 0.135), v);
+
+    let dx_fire = sx - frame.fire_sx;
+    let dy_fire = v - 0.84;
+    let fire_d2 = dx_fire * dx_fire * 0.35 + dy_fire * dy_fire * 1.25;
+    let fire_glow = (1.0 / (1.0 + fire_d2 * 1.9)) * frame.flicker;
+    rgb = add_rgb(rgb, (0.58, 0.24, 0.06), fire_glow * 0.55);
+
+    if v < 0.58 {
+        for star in &frame.stars {
+            let sdx = sx - star.sx;
+            let sdy = v - star.v;
+            let sd2 = sdx * sdx + sdy * sdy;
+            if sd2 < 0.0026 {
+                let s = smoothstep(0.0026, 0.0, sd2);
+                rgb = add_rgb(rgb, (0.86, 0.90, 1.0), s * star.alpha);
+            }
+        }
+    }
+
+    let clearing_dist = (sx - frame.fire_sx).abs();
+    let pine_period = 0.46;
+    let pine_cell = (sx / pine_period).floor() as i64;
+    let pine_local = wrap_positive(sx, pine_period) / pine_period - 0.5;
+    let pine_h = 0.24 + 0.22 * deterministic_unit_f32(730, (pine_cell.rem_euclid(64)) as u64);
+    let clearing_factor = smoothstep(0.55, 1.35, clearing_dist);
+    let tree_top = 0.86 - (pine_h * (0.38 + 0.62 * clearing_factor)) * (1.0 - pine_local.abs() * 1.85).max(0.0);
+    if v >= tree_top && v < 0.88 {
+        let rim = smoothstep(1.8, 0.45, clearing_dist) * frame.flicker;
+        rgb = lerp_rgb((0.020, 0.032, 0.035), (0.14, 0.08, 0.04), rim * 0.65);
+    }
+
+    if v >= 0.86 {
+        let ground_warm = smoothstep(2.2, 0.0, clearing_dist) * frame.flicker;
+        rgb = lerp_rgb((0.025, 0.028, 0.038), (0.28, 0.13, 0.05), ground_warm * 0.85);
+    }
+
+    if dx_fire.abs() < 0.34 && v > 0.28 {
+        if (0.82..=0.92).contains(&v) && dx_fire.abs() < 0.24 {
+            rgb = lerp_rgb(rgb, (0.14, 0.06, 0.03), 0.85);
+        }
+        let flame_h = 0.44 * frame.flicker;
+        let sway = 0.045 * fast_sin(frame.secs * 9.5 + (0.86 - v) * 8.0);
+        let rel_y = ((0.86 - v) / flame_h).clamp(0.0, 1.2);
+        let half_w = 0.22 * (1.0 - rel_y * 0.82).max(0.0);
+        let fdx = (dx_fire - sway * rel_y).abs();
+        if v <= 0.87 && rel_y <= 1.0 && half_w > 0.001 && fdx < half_w {
+            let core = 1.0 - (fdx / half_w);
+            let hot = (core * (1.0 - rel_y * 0.65)).clamp(0.0, 1.0);
+            let flame_rgb = if hot > 0.62 {
+                (1.0, 0.94, 0.62)
+            } else if hot > 0.32 {
+                (1.0, 0.56, 0.12)
+            } else {
+                (0.88, 0.20, 0.04)
+            };
+            rgb = lerp_rgb(rgb, flame_rgb, smoothstep(0.0, 0.25, core));
+        }
+    }
+
+    for ember in &frame.embers {
+        let edx = sx - ember.sx;
+        let edy = v - ember.v;
+        let r2 = ember.radius * ember.radius;
+        let ed2 = edx * edx + edy * edy;
+        if ed2 < r2 * 2.5 {
+            let g = smoothstep(r2 * 2.5, 0.0, ed2);
+            rgb = add_rgb(rgb, ember.rgb, g * ember.alpha);
+        }
+    }
+
+    for fly in &frame.fireflies {
+        let fdx = sx - fly.sx;
+        let fdy = v - fly.v;
+        let fd2 = fdx * fdx + fdy * fdy;
+        if fd2 < 0.0055 {
+            let g = smoothstep(0.0055, 0.0, fd2);
+            rgb = add_rgb(rgb, (0.78, 0.96, 0.34), g * fly.alpha);
+        }
+    }
+
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
+/// Campfire Night: silhouetted pines, flickering firelight, rising embers, and fireflies under stars.
+fn render_campfire_night_pixel(u: f32, v: f32, frame: &CampfireNightFrame) -> (f32, f32, f32) {
+    shade_campfire_night_pixel(u * frame.aspect, v, frame)
+}
+
 /// Stack-allocated column tables for Aurora Drift hoisting all `(u, t)` waves out of the row loop.
 struct AuroraTables {
     /// Primary ribbon centerline per column.
@@ -4669,7 +5901,51 @@ struct TorchlitDungeonTables {
     sx: [f32; MAX_AMBIENT_WIDTH],
 }
 
-/// Stack-only hoisted frame and column tables covering all 9 built-in presets with zero heap allocations.
+/// Stack-allocated column coordinate tables for Rain on Glass (`0` heap allocations).
+struct RainOnGlassTables {
+    /// Precomputed twilight bokeh orbs, glass streaks, and ripples for this frame.
+    frame: RainOnGlassFrame,
+    /// Normalized horizontal pixel centers `u` across `0..width`.
+    u: [f32; MAX_AMBIENT_WIDTH],
+    /// Aspect-scaled horizontal pixel centers `u * frame.aspect` across `0..width`.
+    sx: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-allocated column coordinate tables for Koi Pond (`0` heap allocations).
+struct KoiPondTables {
+    /// Precomputed pond ripples, koi fish, and lily pads for this frame.
+    frame: KoiPondFrame,
+    /// Normalized horizontal pixel centers `u` across `0..width`.
+    u: [f32; MAX_AMBIENT_WIDTH],
+    /// Aspect-scaled horizontal pixel centers `u * frame.aspect` across `0..width`.
+    sx: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-allocated column coordinate tables for Solar Eclipse (`0` heap allocations).
+struct SolarEclipseTables {
+    /// Precomputed eclipse disc, corona flare, stars, and dust motes for this frame.
+    frame: SolarEclipseFrame,
+    /// Aspect-scaled horizontal pixel centers `u * frame.aspect` across `0..width`.
+    sx: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-allocated column coordinate tables for Neon Skyline (`0` heap allocations).
+struct NeonSkylineTables {
+    /// Precomputed skyline parallax offsets, traffic streaks, and rain for this frame.
+    frame: NeonSkylineFrame,
+    /// Aspect-scaled horizontal pixel centers `u * frame.aspect` across `0..width`.
+    sx: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-allocated column coordinate tables for Campfire Night (`0` heap allocations).
+struct CampfireNightTables {
+    /// Precomputed campfire flicker, stars, rising embers, and fireflies for this frame.
+    frame: CampfireNightFrame,
+    /// Aspect-scaled horizontal pixel centers `u * frame.aspect` across `0..width`.
+    sx: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-only hoisted frame and column tables covering all 14 built-in presets with zero heap allocations.
 ///
 /// Kept unboxed intentionally so every ambient frame executes with strictly zero heap allocations.
 #[allow(clippy::large_enum_variant)]
@@ -4692,6 +5968,16 @@ enum PreparedFrameTables {
     CorridorCrawl(CorridorCrawlTables),
     /// Hoisted coordinate and torch tables for `AmbientPreset::TorchlitDungeon`.
     TorchlitDungeon(TorchlitDungeonTables),
+    /// Hoisted coordinate and bokeh tables for `AmbientPreset::RainOnGlass`.
+    RainOnGlass(RainOnGlassTables),
+    /// Hoisted coordinate and pond tables for `AmbientPreset::KoiPond`.
+    KoiPond(KoiPondTables),
+    /// Hoisted coordinate and corona tables for `AmbientPreset::SolarEclipse`.
+    SolarEclipse(SolarEclipseTables),
+    /// Hoisted coordinate and skyline tables for `AmbientPreset::NeonSkyline`.
+    NeonSkyline(NeonSkylineTables),
+    /// Hoisted coordinate and campfire tables for `AmbientPreset::CampfireNight`.
+    CampfireNight(CampfireNightTables),
 }
 
 impl PreparedFrameTables {
@@ -4875,6 +6161,67 @@ impl PreparedFrameTables {
                 }
                 Self::TorchlitDungeon(tables)
             }
+            AmbientPreset::RainOnGlass => {
+                let frame = RainOnGlassFrame::new(phase_ms, aspect);
+                let mut tables = RainOnGlassTables {
+                    frame,
+                    u: [0.0; MAX_AMBIENT_WIDTH],
+                    sx: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                for x in 0..width {
+                    let u = (x as f32 + 0.5) / width_f32;
+                    tables.u[x] = u;
+                    tables.sx[x] = u * tables.frame.aspect;
+                }
+                Self::RainOnGlass(tables)
+            }
+            AmbientPreset::KoiPond => {
+                let frame = KoiPondFrame::new(phase_ms, aspect);
+                let mut tables = KoiPondTables {
+                    frame,
+                    u: [0.0; MAX_AMBIENT_WIDTH],
+                    sx: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                for x in 0..width {
+                    let u = (x as f32 + 0.5) / width_f32;
+                    tables.u[x] = u;
+                    tables.sx[x] = u * tables.frame.aspect;
+                }
+                Self::KoiPond(tables)
+            }
+            AmbientPreset::SolarEclipse => {
+                let frame = SolarEclipseFrame::new(phase_ms, aspect);
+                let mut tables = SolarEclipseTables {
+                    frame,
+                    sx: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                for x in 0..width {
+                    tables.sx[x] = ((x as f32 + 0.5) / width_f32) * tables.frame.aspect;
+                }
+                Self::SolarEclipse(tables)
+            }
+            AmbientPreset::NeonSkyline => {
+                let frame = NeonSkylineFrame::new(phase_ms, aspect);
+                let mut tables = NeonSkylineTables {
+                    frame,
+                    sx: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                for x in 0..width {
+                    tables.sx[x] = ((x as f32 + 0.5) / width_f32) * tables.frame.aspect;
+                }
+                Self::NeonSkyline(tables)
+            }
+            AmbientPreset::CampfireNight => {
+                let frame = CampfireNightFrame::new(phase_ms, aspect);
+                let mut tables = CampfireNightTables {
+                    frame,
+                    sx: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                for x in 0..width {
+                    tables.sx[x] = ((x as f32 + 0.5) / width_f32) * tables.frame.aspect;
+                }
+                Self::CampfireNight(tables)
+            }
         }
     }
 
@@ -4890,6 +6237,11 @@ impl PreparedFrameTables {
             Self::AssemblyLine(tables) => synthesize_assembly_line_row(tables, v, width, row),
             Self::CorridorCrawl(tables) => synthesize_corridor_crawl_row(tables, v, width, row),
             Self::TorchlitDungeon(tables) => synthesize_torchlit_dungeon_row(tables, v, width, row),
+            Self::RainOnGlass(tables) => synthesize_rain_on_glass_row(tables, v, width, row),
+            Self::KoiPond(tables) => synthesize_koi_pond_row(tables, v, width, row),
+            Self::SolarEclipse(tables) => synthesize_solar_eclipse_row(tables, v, width, row),
+            Self::NeonSkyline(tables) => synthesize_neon_skyline_row(tables, v, width, row),
+            Self::CampfireNight(tables) => synthesize_campfire_night_row(tables, v, width, row),
         }
     }
 }
@@ -5832,6 +7184,81 @@ fn synthesize_torchlit_dungeon_row(
     let frame = &tables.frame;
     for x in 0..width {
         let rgb = shade_torchlit_dungeon_pixel(tables.u[x], tables.sx[x], v, frame);
+        row.r[x] = rgb.0;
+        row.g[x] = rgb.1;
+        row.b[x] = rgb.2;
+    }
+}
+
+/// Synthesizes one Rain on Glass scanline in O(width) using hoisted bokeh and rain streak tables.
+fn synthesize_rain_on_glass_row(
+    tables: &RainOnGlassTables,
+    v: f32,
+    width: usize,
+    row: &mut RgbRow,
+) {
+    let frame = &tables.frame;
+    for x in 0..width {
+        let rgb = shade_rain_on_glass_pixel(tables.u[x], tables.sx[x], v, frame);
+        row.r[x] = rgb.0;
+        row.g[x] = rgb.1;
+        row.b[x] = rgb.2;
+    }
+}
+
+/// Synthesizes one Koi Pond scanline in O(width) using hoisted ripple, koi, and lily pad tables.
+fn synthesize_koi_pond_row(tables: &KoiPondTables, v: f32, width: usize, row: &mut RgbRow) {
+    let frame = &tables.frame;
+    for x in 0..width {
+        let rgb = shade_koi_pond_pixel(tables.u[x], tables.sx[x], v, frame);
+        row.r[x] = rgb.0;
+        row.g[x] = rgb.1;
+        row.b[x] = rgb.2;
+    }
+}
+
+/// Synthesizes one Solar Eclipse scanline in O(width) using hoisted corona and dust mote tables.
+fn synthesize_solar_eclipse_row(
+    tables: &SolarEclipseTables,
+    v: f32,
+    width: usize,
+    row: &mut RgbRow,
+) {
+    let frame = &tables.frame;
+    for x in 0..width {
+        let rgb = shade_solar_eclipse_pixel(tables.sx[x], v, frame);
+        row.r[x] = rgb.0;
+        row.g[x] = rgb.1;
+        row.b[x] = rgb.2;
+    }
+}
+
+/// Synthesizes one Neon Skyline scanline in O(width) using hoisted skyline and traffic tables.
+fn synthesize_neon_skyline_row(
+    tables: &NeonSkylineTables,
+    v: f32,
+    width: usize,
+    row: &mut RgbRow,
+) {
+    let frame = &tables.frame;
+    for x in 0..width {
+        let rgb = shade_neon_skyline_pixel(tables.sx[x], v, frame);
+        row.r[x] = rgb.0;
+        row.g[x] = rgb.1;
+        row.b[x] = rgb.2;
+    }
+}
+
+/// Synthesizes one Campfire Night scanline in O(width) using hoisted firelight and ember tables.
+fn synthesize_campfire_night_row(
+    tables: &CampfireNightTables,
+    v: f32,
+    width: usize,
+    row: &mut RgbRow,
+) {
+    let frame = &tables.frame;
+    for x in 0..width {
+        let rgb = shade_campfire_night_pixel(tables.sx[x], v, frame);
         row.r[x] = rgb.0;
         row.g[x] = rgb.1;
         row.b[x] = rgb.2;

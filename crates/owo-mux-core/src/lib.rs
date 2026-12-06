@@ -60,13 +60,14 @@ pub use agents::{
 };
 pub use ambient::{
     AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AMBIENT_PHASE_SPEED,
-    AMBIENT_SCHEMA_VERSION, AMBIENT_TARGET_FPS, AmbientPersistenceError, AmbientPreset,
-    AmbientSliverState, DEFAULT_AMBIENT_STATE_RELATIVE_PATH, MAX_AMBIENT_HEIGHT, MAX_AMBIENT_WIDTH,
-    default_ambient_state_path, fast_sin, load_ambient_state, parse_ambient_state,
-    render_ambient_frame, render_ambient_frame_bgra, render_ambient_frame_scalar_reference,
-    render_ambient_nv12_planes, render_ambient_pixel, render_custom_ambient_frame,
-    render_custom_ambient_frame_bgra, render_custom_ambient_nv12_planes,
-    render_custom_ambient_pixel, save_ambient_state_atomic, serialize_ambient_state,
+    AMBIENT_SCHEMA_VERSION, AMBIENT_TARGET_FPS, AmbientCategory, AmbientPersistenceError,
+    AmbientPreset, AmbientSliverState, DEFAULT_AMBIENT_STATE_RELATIVE_PATH, MAX_AMBIENT_HEIGHT,
+    MAX_AMBIENT_WIDTH, default_ambient_state_path, fast_sin, load_ambient_state,
+    parse_ambient_state, render_ambient_frame, render_ambient_frame_bgra,
+    render_ambient_frame_scalar_reference, render_ambient_nv12_planes, render_ambient_pixel,
+    render_custom_ambient_frame, render_custom_ambient_frame_bgra,
+    render_custom_ambient_nv12_planes, render_custom_ambient_pixel, save_ambient_state_atomic,
+    serialize_ambient_state,
 };
 pub use artifact_discovery::{
     ArtifactStreamScanner, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,

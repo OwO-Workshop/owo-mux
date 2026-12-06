@@ -1066,6 +1066,11 @@ const fn ambient_preset_row_id(preset: AmbientPreset) -> &'static str {
         AmbientPreset::AssemblyLine => "ambient-popover-preset-assembly-line",
         AmbientPreset::CorridorCrawl => "ambient-popover-preset-corridor-crawl",
         AmbientPreset::TorchlitDungeon => "ambient-popover-preset-torchlit-dungeon",
+        AmbientPreset::RainOnGlass => "ambient-popover-preset-rain-on-glass",
+        AmbientPreset::KoiPond => "ambient-popover-preset-koi-pond",
+        AmbientPreset::SolarEclipse => "ambient-popover-preset-solar-eclipse",
+        AmbientPreset::NeonSkyline => "ambient-popover-preset-neon-skyline",
+        AmbientPreset::CampfireNight => "ambient-popover-preset-campfire-night",
     }
 }
 
@@ -1645,6 +1650,16 @@ mod tests {
         assert_eq!(host.preset(), AmbientPreset::LiquidPlasma);
         host.set_preset(host.preset().prev());
         assert_eq!(host.preset(), AmbientPreset::AuroraDrift);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::CampfireNight);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::NeonSkyline);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::SolarEclipse);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::KoiPond);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::RainOnGlass);
         host.set_preset(host.preset().prev());
         assert_eq!(host.preset(), AmbientPreset::TorchlitDungeon);
         host.set_preset(host.preset().prev());
