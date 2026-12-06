@@ -44,8 +44,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    AnyWindowHandle, App, Application, Bounds, Entity, KeyBinding, Menu, MenuItem, SystemMenuType,
-    TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, actions, prelude::*, px, size,
+    AnyWindowHandle, App, Application, Bounds, Context, Entity, KeyBinding, Menu, MenuItem, Render,
+    SystemMenuType, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
+    actions, prelude::*, px, size,
 };
 use owo_mux_core::{
     AppSettings, BuddyStateController, CockpitRuntime, CoreError, PanelSlot, SessionBackend,
@@ -156,6 +157,27 @@ pub struct LaunchOptions {
     pub socket_path: Option<PathBuf>,
 }
 
+/// Schedules a deferred `window_handle.update` from a global `cx.on_action` callback so GPUI 0.2.2
+/// can restore the active window after `App::update_window_id`'s `take()` before the handler runs.
+pub fn defer_window_action_update<V, F>(
+    window_handle: WindowHandle<V>,
+    action_name: &'static str,
+    cx: &mut App,
+    update: F,
+) where
+    V: Render + 'static,
+    F: FnOnce(&mut V, &mut Window, &mut Context<V>) + 'static,
+{
+    cx.defer(move |cx| {
+        let main_handle = AnyWindowHandle::from(window_handle);
+        if let Err(err) = window_handle.update(cx, update)
+            && cx.windows().contains(&main_handle)
+        {
+            eprintln!("owo-mux menu action {action_name} failed: {err}");
+        }
+    });
+}
+
 /// Launches the native macOS GPUI OwO Mux desktop window with default options.
 pub fn launch_app() {
     launch_app_with_options(LaunchOptions::default());
@@ -215,9 +237,14 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                 let cockpit_weak: Option<WeakEntity<CockpitShell>> =
                     cockpit_entity.take().map(|entity| entity.downgrade());
                 cx.on_action(move |_: &OpenSettings, cx| {
-                    let _ = window_handle.update(cx, |shell, window, cx| {
-                        shell.open_mux_settings(Some(window), cx);
-                    });
+                    defer_window_action_update(
+                        window_handle,
+                        "OpenSettings",
+                        cx,
+                        |shell, window, cx| {
+                            shell.open_mux_settings(Some(window), cx);
+                        },
+                    );
                 });
                 let quitting = Rc::new(Cell::new(false));
                 cx.on_window_closed(move |cx| {
@@ -229,26 +256,46 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                 .detach();
                 // App-level fallback ensures Reset Layout fires even if focus is unset.
                 cx.on_action(move |_: &ResetLayout, cx| {
-                    let _ = window_handle.update(cx, |shell, window, cx| {
-                        if !shell.has_open_modal_overlay() {
-                            shell.reset_panel_layout(window, cx);
-                        }
-                    });
+                    defer_window_action_update(
+                        window_handle,
+                        "ResetLayout",
+                        cx,
+                        |shell, window, cx| {
+                            if !shell.has_open_modal_overlay() {
+                                shell.reset_panel_layout(window, cx);
+                            }
+                        },
+                    );
                 });
                 cx.on_action(move |_: &ToggleCommandPalette, cx| {
-                    let _ = window_handle.update(cx, |shell, window, cx| {
-                        shell.toggle_command_palette(window, cx);
-                    });
+                    defer_window_action_update(
+                        window_handle,
+                        "ToggleCommandPalette",
+                        cx,
+                        |shell, window, cx| {
+                            shell.toggle_command_palette(window, cx);
+                        },
+                    );
                 });
                 cx.on_action(move |_: &ToggleTicketsKanban, cx| {
-                    let _ = window_handle.update(cx, |shell, window, cx| {
-                        shell.toggle_tickets_kanban(window, cx);
-                    });
+                    defer_window_action_update(
+                        window_handle,
+                        "ToggleTicketsKanban",
+                        cx,
+                        |shell, window, cx| {
+                            shell.toggle_tickets_kanban(window, cx);
+                        },
+                    );
                 });
                 cx.on_action(move |_: &ToggleSystemMonitor, cx| {
-                    let _ = window_handle.update(cx, |shell, window, cx| {
-                        shell.toggle_system_monitor(window, cx);
-                    });
+                    defer_window_action_update(
+                        window_handle,
+                        "ToggleSystemMonitor",
+                        cx,
+                        |shell, window, cx| {
+                            shell.toggle_system_monitor(window, cx);
+                        },
+                    );
                 });
                 // Persist sessions, detach tmux clients, and unlink control.sock before `[NSApp terminate:]` bypasses Rust `Drop` on Cmd+Q.
                 cx.on_app_quit(move |cx| {
