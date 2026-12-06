@@ -13584,7 +13584,7 @@ impl CockpitShell {
     pub(crate) fn launch_or_focus_configured_app(
         &mut self,
         app_id: &str,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Result<(SessionId, bool, bool), ControlError> {
         let Some(app) = self
@@ -13633,7 +13633,7 @@ impl CockpitShell {
                 self.runtime.focus_session(existing_id)?;
                 self.finish_session_focus_change(
                     previous_active != Some(existing_id),
-                    window.as_deref_mut(),
+                    window,
                     true,
                     cx,
                 );
@@ -13696,7 +13696,7 @@ impl CockpitShell {
         self.runtime.focus_session(session_id)?;
         self.finish_session_focus_change(
             previous_active != Some(session_id),
-            window.as_deref_mut(),
+            window,
             false,
             cx,
         );
