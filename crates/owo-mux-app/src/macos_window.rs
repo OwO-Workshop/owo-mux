@@ -2,6 +2,7 @@
 //! workspace notification observers, and zero-polling `StageRectHub` pub/sub.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
@@ -730,18 +731,229 @@ impl Drop for StageWorkspaceObserver {
     }
 }
 
+/// Synchronized state owned by `TerminalDropBridge`.
+struct TerminalDropBridgeState {
+    /// `true` when an active terminal session is visible and not occluded by a WebView or modal overlay.
+    can_accept_terminal_drop: bool,
+    /// Latest center-stage terminal bounds in GPUI window-local top-left coordinates.
+    terminal_bounds: StageLocalBounds,
+    /// `true` while a non-Finder AppKit drag is hovering over the terminal drop target.
+    drag_hover_active: bool,
+    /// Resolved local file paths queued by the AppKit drop bridge for `CockpitShell`.
+    pending_drops: Vec<Vec<PathBuf>>,
+    /// Drop materialization errors queued for surfacing in `CockpitShell`.
+    pending_errors: Vec<String>,
+    /// Monotonic sequence number for timestamped raw-image PNG filenames.
+    next_image_sequence: u64,
+}
+
+/// Shared state bridging AppKit `NSDraggingDestination` events for modern drops (`public.file-url`,
+/// `NSFilePromiseReceiver`, `public.png`, `public.tiff`) into `CockpitShell` without polling.
+pub struct TerminalDropBridge {
+    state: Mutex<TerminalDropBridgeState>,
+    wakeup: WakeupSignal,
+}
+
+impl TerminalDropBridge {
+    /// Creates a bridge wired to `wakeup` so drops and hover transitions notify the UI loop immediately.
+    pub fn new(wakeup: WakeupSignal) -> Self {
+        Self {
+            state: Mutex::new(TerminalDropBridgeState {
+                can_accept_terminal_drop: false,
+                terminal_bounds: StageLocalBounds::default(),
+                drag_hover_active: false,
+                pending_drops: Vec::new(),
+                pending_errors: Vec::new(),
+                next_image_sequence: 1,
+            }),
+            wakeup,
+        }
+    }
+
+    /// Updates whether the active center stage is an unobstructed terminal drop target.
+    pub fn set_can_accept_terminal_drop(&self, can_accept: bool) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.can_accept_terminal_drop = can_accept;
+        if !can_accept && guard.drag_hover_active {
+            guard.drag_hover_active = false;
+            drop(guard);
+            self.wakeup.signal();
+        }
+    }
+
+    /// Records the latest terminal drop target rectangle in GPUI window-local top-left points.
+    pub fn set_terminal_bounds(&self, bounds: StageLocalBounds) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.terminal_bounds = bounds;
+    }
+
+    /// Returns `true` when `(local_x, local_y)` lies inside the visible, unobstructed terminal drop target.
+    pub fn point_hits_terminal(&self, local_x: f32, local_y: f32) -> bool {
+        if !local_x.is_finite() || !local_y.is_finite() {
+            return false;
+        }
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.can_accept_terminal_drop {
+            return false;
+        }
+        let b = guard.terminal_bounds;
+        if !b.x.is_finite()
+            || !b.y.is_finite()
+            || !b.width.is_finite()
+            || !b.height.is_finite()
+            || b.width <= 0.0
+            || b.height <= 0.0
+        {
+            return false;
+        }
+        local_x >= b.x
+            && local_x < b.x + b.width
+            && local_y >= b.y
+            && local_y < b.y + b.height
+    }
+
+    /// Updates the native drag-hover highlight state, signaling `wakeup` only on transitions.
+    pub fn set_drag_hover(&self, active: bool) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.drag_hover_active != active {
+            guard.drag_hover_active = active;
+            drop(guard);
+            self.wakeup.signal();
+        }
+    }
+
+    /// Returns whether a non-Finder AppKit drag is currently hovering over the terminal panel.
+    pub fn is_drag_hover_active(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drag_hover_active
+    }
+
+    /// Queues resolved local file paths for delivery to `CockpitShell` and wakes the UI loop.
+    pub fn push_resolved_drop(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.drag_hover_active = false;
+        guard.pending_drops.push(paths);
+        drop(guard);
+        self.wakeup.signal();
+    }
+
+    /// Queues a materialization error for display in `CockpitShell` and wakes the UI loop.
+    pub fn push_drop_error(&self, message: String) {
+        if message.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.drag_hover_active = false;
+        guard.pending_errors.push(message);
+        drop(guard);
+        self.wakeup.signal();
+    }
+
+    /// Allocates the next monotonic sequence number for a materialized screenshot PNG.
+    pub fn next_image_sequence(&self) -> u64 {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let seq = guard.next_image_sequence;
+        guard.next_image_sequence = seq.saturating_add(1);
+        seq
+    }
+
+    /// Drains all queued drops and errors along with the current native drag-hover flag.
+    pub fn drain_events(&self) -> (bool, Vec<Vec<PathBuf>>, Vec<String>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let hover = guard.drag_hover_active;
+        let drops = std::mem::take(&mut guard.pending_drops);
+        let errors = std::mem::take(&mut guard.pending_errors);
+        (hover, drops, errors)
+    }
+}
+
+/// RAII handle owning the AppKit `NSWindow` modern drag-and-drop bridge registration.
+pub struct TerminalDropObserver {
+    #[cfg(target_os = "macos")]
+    inner: Option<macos_ffi::MacosTerminalDropObserver>,
+}
+
+impl TerminalDropObserver {
+    /// Registers modern dragged types (`public.file-url`, `NSFilePromiseReceiver`, `public.png`,
+    /// `public.tiff`, preserving `NSFilenamesPboardType`) on the GPUI `NSWindow` and bridges
+    /// non-Finder drops into `bridge`.
+    pub fn attach(window: &Window, bridge: Arc<TerminalDropBridge>) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let window_handle = HasWindowHandle::window_handle(window).ok()?;
+            match window_handle.as_raw() {
+                RawWindowHandle::AppKit(appkit_handle) => {
+                    let inner = macos_ffi::MacosTerminalDropObserver::attach(
+                        appkit_handle.ns_view.as_ptr(),
+                        bridge,
+                    )?;
+                    Some(Self { inner: Some(inner) })
+                }
+                _ => None,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, bridge);
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for TerminalDropObserver {
+    fn drop(&mut self) {
+        let _ = self.inner.take();
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos_ffi {
+    use std::collections::HashMap;
     use std::ffi::{c_char, c_void};
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
-    use std::ptr::NonNull;
-    use std::sync::Arc;
+    use std::ptr::{self, NonNull};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use block2::RcBlock;
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, ProtocolObject, Sel};
+    use objc2::{ClassType, msg_send, sel};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationOptions, NSApplicationPresentationOptions,
+        NSBitmapImageFileType, NSBitmapImageRep, NSDragOperation, NSFilePromiseReceiver,
+        NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF,
         NSRunningApplication, NSScreen, NSView, NSWindow, NSWindowButton,
         NSWindowDidChangeScreenNotification, NSWindowDidDeminiaturizeNotification,
         NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
@@ -752,14 +964,19 @@ mod macos_ffi {
         NSWorkspaceDidUnhideApplicationNotification,
     };
     use objc2_foundation::{
-        MainThreadMarker, NSNotification, NSNotificationCenter, NSNotificationName,
-        NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+        MainThreadMarker, NSArray, NSData, NSDictionary, NSError, NSNotification,
+        NSNotificationCenter, NSNotificationName, NSObjectProtocol, NSOperationQueue, NSPoint,
+        NSRect, NSSize, NSString, NSURL,
     };
     use owo_mux_core::ExternalAppTarget;
 
+    use crate::file_drop::{
+        default_drop_cache_dir, ensure_drop_cache_dir, materialize_dropped_image_png,
+    };
+
     use super::{
-        BorderlessFullScreenState, CocoaRect, FrontmostAppInfo, StageRectHub, WindowStageMetrics,
-        validate_cg_window_id,
+        BorderlessFullScreenState, CocoaRect, FrontmostAppInfo, StageRectHub, TerminalDropBridge,
+        WindowStageMetrics, validate_cg_window_id,
     };
 
     #[link(name = "objc")]
@@ -1111,18 +1328,516 @@ mod macos_ffi {
             }
         }
     }
+
+    type DraggingEnteredImp =
+        unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> NSDragOperation;
+    type DraggingUpdatedImp =
+        unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> NSDragOperation;
+    type DraggingExitedImp = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject);
+    type PerformDragImp = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool;
+    type ConcludeDragImp = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject);
+
+    #[derive(Clone, Copy)]
+    struct OriginalWindowDragImps {
+        dragging_entered: Option<DraggingEnteredImp>,
+        dragging_updated: Option<DraggingUpdatedImp>,
+        dragging_exited: Option<DraggingExitedImp>,
+        perform_drag_operation: Option<PerformDragImp>,
+        conclude_drag_operation: Option<ConcludeDragImp>,
+    }
+
+    static WINDOW_DROP_BRIDGES: OnceLock<Mutex<HashMap<usize, Arc<TerminalDropBridge>>>> =
+        OnceLock::new();
+    static ORIGINAL_DRAG_IMPS: OnceLock<Mutex<HashMap<usize, OriginalWindowDragImps>>> =
+        OnceLock::new();
+
+    fn window_drop_bridges() -> &'static Mutex<HashMap<usize, Arc<TerminalDropBridge>>> {
+        WINDOW_DROP_BRIDGES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn original_drag_imps() -> &'static Mutex<HashMap<usize, OriginalWindowDragImps>> {
+        ORIGINAL_DRAG_IMPS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn lookup_bridge(window_obj: *mut AnyObject) -> Option<Arc<TerminalDropBridge>> {
+        window_drop_bridges()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&(window_obj as usize))
+            .cloned()
+    }
+
+    fn lookup_original_imps(window_obj: *mut AnyObject) -> Option<OriginalWindowDragImps> {
+        let cls = unsafe { objc2::ffi::object_getClass(window_obj.cast()) } as usize;
+        original_drag_imps()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&cls)
+            .copied()
+    }
+
+    /// Replaces `sel` on `cls` with `replacement`, returning the previous `Imp` if the method existed.
+    unsafe fn replace_instance_method(
+        cls: *const AnyClass,
+        sel: Sel,
+        replacement: Imp,
+    ) -> Option<Imp> {
+        let method = unsafe { objc2::ffi::class_getInstanceMethod(cls.cast(), sel) };
+        if method.is_null() {
+            return None;
+        }
+        unsafe { objc2::ffi::method_setImplementation(method, replacement) }
+    }
+
+    /// Installs the `NSDraggingDestination` trampolines once per runtime `NSWindow` class.
+    fn install_window_drag_hooks(ns_window: &NSWindow) {
+        let window_obj: *const AnyObject = (ns_window as *const NSWindow).cast();
+        let cls = unsafe { objc2::ffi::object_getClass(window_obj.cast()) };
+        if cls.is_null() {
+            return;
+        }
+        let cls_key = cls as usize;
+        let mut imps_map = original_drag_imps()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if imps_map.contains_key(&cls_key) {
+            return;
+        }
+
+        let cls_ptr = cls.cast::<AnyClass>();
+        let orig = unsafe {
+            let entered_imp: Imp = std::mem::transmute::<DraggingEnteredImp, Imp>(
+                bridge_dragging_entered,
+            );
+            let updated_imp: Imp = std::mem::transmute::<DraggingUpdatedImp, Imp>(
+                bridge_dragging_updated,
+            );
+            let exited_imp: Imp = std::mem::transmute::<DraggingExitedImp, Imp>(
+                bridge_dragging_exited,
+            );
+            let perform_imp: Imp = std::mem::transmute::<PerformDragImp, Imp>(
+                bridge_perform_drag_operation,
+            );
+            let conclude_imp: Imp = std::mem::transmute::<ConcludeDragImp, Imp>(
+                bridge_conclude_drag_operation,
+            );
+
+            OriginalWindowDragImps {
+                dragging_entered: replace_instance_method(cls_ptr, sel!(draggingEntered:), entered_imp)
+                    .map(|imp| std::mem::transmute::<Imp, DraggingEnteredImp>(imp)),
+                dragging_updated: replace_instance_method(cls_ptr, sel!(draggingUpdated:), updated_imp)
+                    .map(|imp| std::mem::transmute::<Imp, DraggingUpdatedImp>(imp)),
+                dragging_exited: replace_instance_method(cls_ptr, sel!(draggingExited:), exited_imp)
+                    .map(|imp| std::mem::transmute::<Imp, DraggingExitedImp>(imp)),
+                perform_drag_operation: replace_instance_method(
+                    cls_ptr,
+                    sel!(performDragOperation:),
+                    perform_imp,
+                )
+                .map(|imp| std::mem::transmute::<Imp, PerformDragImp>(imp)),
+                conclude_drag_operation: replace_instance_method(
+                    cls_ptr,
+                    sel!(concludeDragOperation:),
+                    conclude_imp,
+                )
+                .map(|imp| std::mem::transmute::<Imp, ConcludeDragImp>(imp)),
+            }
+        };
+        imps_map.insert(cls_key, orig);
+    }
+
+    /// Converts AppKit `draggingLocation` (window bottom-left) to GPUI top-left local coordinates.
+    unsafe fn drag_location_in_window_top_left(
+        window_obj: *mut AnyObject,
+        dragging_info: *mut AnyObject,
+    ) -> Option<(f32, f32)> {
+        let ns_window = unsafe { window_obj.cast::<NSWindow>().as_ref()? };
+        let drag_loc: NSPoint = unsafe { msg_send![dragging_info, draggingLocation] };
+        let content_height = ns_window
+            .contentView()
+            .map(|view| view.frame().size.height)
+            .unwrap_or_else(|| ns_window.contentRectForFrameRect(ns_window.frame()).size.height);
+        Some((drag_loc.x as f32, (content_height - drag_loc.y) as f32))
+    }
+
+    /// Returns the `NSPasteboard` attached to an `id<NSDraggingInfo>`.
+    unsafe fn dragging_pasteboard(dragging_info: *mut AnyObject) -> Option<Retained<NSPasteboard>> {
+        if dragging_info.is_null() {
+            return None;
+        }
+        unsafe { msg_send![dragging_info, draggingPasteboard] }
+    }
+
+    /// Returns `true` when the pasteboard carries legacy `NSFilenamesPboardType` (Finder drags).
+    fn pasteboard_has_legacy_filenames(pasteboard: &NSPasteboard) -> bool {
+        let legacy_type = NSString::from_str("NSFilenamesPboardType");
+        pasteboard.propertyListForType(&legacy_type).is_some()
+    }
+
+    /// Builds the list of non-Finder pasteboard types accepted by the modern drop bridge.
+    fn modern_drag_types() -> Retained<NSArray<NSString>> {
+        let mut types: Vec<Retained<NSString>> = Vec::new();
+        unsafe {
+            types.push(Retained::from(NSPasteboardTypeFileURL));
+            types.push(Retained::from(NSPasteboardTypePNG));
+            types.push(Retained::from(NSPasteboardTypeTIFF));
+        }
+        let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
+        for ty in promise_types.iter() {
+            types.push(Retained::from(&*ty));
+        }
+        NSArray::from_retained_slice(&types)
+    }
+
+    /// Returns `true` when the pasteboard advertises at least one modern file/promise/image type.
+    fn pasteboard_has_modern_payload(pasteboard: &NSPasteboard) -> bool {
+        let types = modern_drag_types();
+        pasteboard.availableTypeFromArray(&types).is_some()
+    }
+
+    /// Priority 1: extracts local filesystem paths from `public.file-url` (`NSPasteboardTypeFileURL`) items.
+    fn extract_file_url_paths(pasteboard: &NSPasteboard) -> Vec<PathBuf> {
+        let Some(items) = pasteboard.pasteboardItems() else {
+            return Vec::new();
+        };
+        let file_url_type = unsafe { NSPasteboardTypeFileURL };
+        let mut paths = Vec::new();
+        for item in items.iter() {
+            let Some(url_str) = item.stringForType(file_url_type) else {
+                continue;
+            };
+            let Some(url) = NSURL::URLWithString(&url_str) else {
+                continue;
+            };
+            if !url.isFileURL() {
+                continue;
+            }
+            let resolved = url.filePathURL().unwrap_or(url);
+            if let Some(path) = resolved.path() {
+                let path_str = path.to_string();
+                if !path_str.is_empty() {
+                    paths.push(PathBuf::from(path_str));
+                }
+            }
+        }
+        paths
+    }
+
+    /// Priority 2: starts asynchronous `NSFilePromiseReceiver` materialization into the `0700` drop cache.
+    fn start_file_promise_materialization(
+        pasteboard: &NSPasteboard,
+        bridge: &Arc<TerminalDropBridge>,
+    ) -> Result<bool, String> {
+        let classes: Retained<NSArray<AnyClass>> = unsafe {
+            let cls_obj: *const AnyClass = NSFilePromiseReceiver::class();
+            msg_send![NSArray::<AnyClass>::class(), arrayWithObject: cls_obj]
+        };
+        let receivers: Option<Retained<NSArray<NSFilePromiseReceiver>>> = unsafe {
+            msg_send![
+                pasteboard,
+                readObjectsForClasses: &*classes,
+                options: ptr::null::<AnyObject>()
+            ]
+        };
+        let Some(receivers) = receivers else {
+            return Ok(false);
+        };
+        let count = receivers.len();
+        if count == 0 {
+            return Ok(false);
+        }
+
+        let cache_dir = default_drop_cache_dir().map_err(|err| err.to_string())?;
+        ensure_drop_cache_dir(&cache_dir).map_err(|err| err.to_string())?;
+        let dest_str = NSString::from_str(&cache_dir.to_string_lossy());
+        let dest_url = NSURL::fileURLWithPath_isDirectory(&dest_str, true);
+        let options = NSDictionary::<AnyObject, AnyObject>::new();
+        let op_queue = NSOperationQueue::new();
+
+        let remaining = Arc::new(AtomicUsize::new(count));
+        let collected = Arc::new(Mutex::new(Vec::<PathBuf>::with_capacity(count)));
+        let first_error = Arc::new(Mutex::new(None::<String>));
+
+        for receiver in receivers.iter() {
+            let remaining = Arc::clone(&remaining);
+            let collected = Arc::clone(&collected);
+            let first_error = Arc::clone(&first_error);
+            let bridge = Arc::clone(bridge);
+
+            let reader = RcBlock::new(move |file_url: NonNull<NSURL>, err: *mut NSError| {
+                if !err.is_null() {
+                    let err_ref = unsafe { &*err };
+                    let mut err_guard = first_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if err_guard.is_none() {
+                        *err_guard = Some(format!(
+                            "failed to materialize promised file: {}",
+                            err_ref.localizedDescription()
+                        ));
+                    }
+                } else {
+                    let url = unsafe { file_url.as_ref() };
+                    let resolved = url.filePathURL();
+                    let target_url = resolved.as_deref().unwrap_or(url);
+                    if let Some(path) = target_url.path() {
+                        let path_str = path.to_string();
+                        if !path_str.is_empty() {
+                            collected
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .push(PathBuf::from(path_str));
+                        }
+                    }
+                }
+
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let paths = std::mem::take(
+                        &mut *collected
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    );
+                    if !paths.is_empty() {
+                        bridge.push_resolved_drop(paths);
+                    } else if let Some(message) = first_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        bridge.push_drop_error(message);
+                    }
+                }
+            });
+
+            unsafe {
+                receiver.receivePromisedFilesAtDestination_options_operationQueue_reader(
+                    &dest_url,
+                    &options,
+                    &op_queue,
+                    &reader,
+                );
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Priority 3: extracts raw `public.png` or `public.tiff` bytes (converting TIFF -> PNG via
+    /// `NSBitmapImageRep`) and writes a timestamped `0600` `.png` in the `0700` drop cache.
+    fn materialize_pasteboard_image(
+        pasteboard: &NSPasteboard,
+        bridge: &TerminalDropBridge,
+    ) -> Result<Option<PathBuf>, String> {
+        let png_data: Option<Retained<NSData>> = unsafe {
+            pasteboard
+                .dataForType(NSPasteboardTypePNG)
+                .or_else(|| {
+                    let tiff = pasteboard.dataForType(NSPasteboardTypeTIFF)?;
+                    let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+                    let props = NSDictionary::new();
+                    rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
+                })
+        };
+        let Some(png_data) = png_data else {
+            return Ok(None);
+        };
+        let bytes = unsafe { png_data.as_bytes_unchecked() };
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let cache_dir = default_drop_cache_dir().map_err(|err| err.to_string())?;
+        let path = materialize_dropped_image_png(&cache_dir, bytes, bridge.next_image_sequence())
+            .map_err(|err| err.to_string())?;
+        Ok(Some(path))
+    }
+
+    unsafe extern "C" fn bridge_dragging_entered(
+        this: *mut AnyObject,
+        sel: Sel,
+        dragging_info: *mut AnyObject,
+    ) -> NSDragOperation {
+        if let Some(bridge) = lookup_bridge(this)
+            && let Some(pasteboard) = unsafe { dragging_pasteboard(dragging_info) }
+            && !pasteboard_has_legacy_filenames(&pasteboard)
+        {
+            let accepted = pasteboard_has_modern_payload(&pasteboard)
+                && unsafe { drag_location_in_window_top_left(this, dragging_info) }
+                    .is_some_and(|(x, y)| bridge.point_hits_terminal(x, y));
+            bridge.set_drag_hover(accepted);
+            return if accepted {
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::None
+            };
+        }
+
+        if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.dragging_entered) {
+            unsafe { orig(this, sel, dragging_info) }
+        } else {
+            NSDragOperation::None
+        }
+    }
+
+    unsafe extern "C" fn bridge_dragging_updated(
+        this: *mut AnyObject,
+        sel: Sel,
+        dragging_info: *mut AnyObject,
+    ) -> NSDragOperation {
+        if let Some(bridge) = lookup_bridge(this)
+            && let Some(pasteboard) = unsafe { dragging_pasteboard(dragging_info) }
+            && !pasteboard_has_legacy_filenames(&pasteboard)
+        {
+            let accepted = pasteboard_has_modern_payload(&pasteboard)
+                && unsafe { drag_location_in_window_top_left(this, dragging_info) }
+                    .is_some_and(|(x, y)| bridge.point_hits_terminal(x, y));
+            bridge.set_drag_hover(accepted);
+            return if accepted {
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::None
+            };
+        }
+
+        if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.dragging_updated) {
+            unsafe { orig(this, sel, dragging_info) }
+        } else {
+            NSDragOperation::None
+        }
+    }
+
+    unsafe extern "C" fn bridge_dragging_exited(
+        this: *mut AnyObject,
+        sel: Sel,
+        dragging_info: *mut AnyObject,
+    ) {
+        if let Some(bridge) = lookup_bridge(this) {
+            bridge.set_drag_hover(false);
+        }
+        if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.dragging_exited) {
+            unsafe { orig(this, sel, dragging_info) };
+        }
+    }
+
+    unsafe extern "C" fn bridge_perform_drag_operation(
+        this: *mut AnyObject,
+        sel: Sel,
+        dragging_info: *mut AnyObject,
+    ) -> Bool {
+        if let Some(bridge) = lookup_bridge(this)
+            && let Some(pasteboard) = unsafe { dragging_pasteboard(dragging_info) }
+            && !pasteboard_has_legacy_filenames(&pasteboard)
+        {
+            bridge.set_drag_hover(false);
+            let inside = unsafe { drag_location_in_window_top_left(this, dragging_info) }
+                .is_some_and(|(x, y)| bridge.point_hits_terminal(x, y));
+            if !inside {
+                return Bool::NO;
+            }
+
+            let file_url_paths = extract_file_url_paths(&pasteboard);
+            if !file_url_paths.is_empty() {
+                bridge.push_resolved_drop(file_url_paths);
+                return Bool::YES;
+            }
+
+            match start_file_promise_materialization(&pasteboard, &bridge) {
+                Ok(true) => return Bool::YES,
+                Ok(false) => {}
+                Err(err) => {
+                    bridge.push_drop_error(err);
+                    return Bool::NO;
+                }
+            }
+
+            match materialize_pasteboard_image(&pasteboard, &bridge) {
+                Ok(Some(image_path)) => {
+                    bridge.push_resolved_drop(vec![image_path]);
+                    return Bool::YES;
+                }
+                Ok(None) => return Bool::NO,
+                Err(err) => {
+                    bridge.push_drop_error(err);
+                    return Bool::NO;
+                }
+            }
+        }
+
+        if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.perform_drag_operation) {
+            unsafe { orig(this, sel, dragging_info) }
+        } else {
+            Bool::NO
+        }
+    }
+
+    unsafe extern "C" fn bridge_conclude_drag_operation(
+        this: *mut AnyObject,
+        sel: Sel,
+        dragging_info: *mut AnyObject,
+    ) {
+        if let Some(bridge) = lookup_bridge(this) {
+            bridge.set_drag_hover(false);
+        }
+        if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.conclude_drag_operation)
+        {
+            unsafe { orig(this, sel, dragging_info) };
+        }
+    }
+
+    /// Live macOS `NSWindow` drag-and-drop bridge registration removed cleanly on `Drop`.
+    pub(super) struct MacosTerminalDropObserver {
+        window_key: usize,
+        bridge: Arc<TerminalDropBridge>,
+    }
+
+    impl MacosTerminalDropObserver {
+        pub(super) fn attach(
+            ns_view_ptr: *mut c_void,
+            bridge: Arc<TerminalDropBridge>,
+        ) -> Option<Self> {
+            let _mtm = MainThreadMarker::new()?;
+            let ns_window = ns_window_from_view_ptr(ns_view_ptr)?;
+            install_window_drag_hooks(&ns_window);
+
+            let window_key = (&*ns_window as *const NSWindow) as usize;
+            window_drop_bridges()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(window_key, Arc::clone(&bridge));
+
+            let mut all_types: Vec<Retained<NSString>> = Vec::new();
+            all_types.push(NSString::from_str("NSFilenamesPboardType"));
+            for ty in modern_drag_types().iter() {
+                all_types.push(Retained::from(&*ty));
+            }
+            let registered = NSArray::from_retained_slice(&all_types);
+            ns_window.registerForDraggedTypes(&registered);
+
+            Some(Self { window_key, bridge })
+        }
+    }
+
+    impl Drop for MacosTerminalDropObserver {
+        fn drop(&mut self) {
+            self.bridge.set_drag_hover(false);
+            window_drop_bridges()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.window_key);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use owo_mux_core::{CoreError, ExternalAppTarget, SessionId};
 
     use super::{
-        CocoaRect, FrontmostAppInfo, StageLocalBounds, StageRectHub, TopLeftScreenRect,
-        WindowStageMetrics, cocoa_window_and_stage_to_top_left_screen_rect, compute_mux_frontmost,
-        validate_cg_window_id,
+        CocoaRect, FrontmostAppInfo, StageLocalBounds, StageRectHub, TerminalDropBridge,
+        TopLeftScreenRect, WindowStageMetrics, cocoa_window_and_stage_to_top_left_screen_rect,
+        compute_mux_frontmost, validate_cg_window_id,
     };
 
     #[test]
@@ -1471,5 +2186,54 @@ mod tests {
         drop(sub_drop);
         assert!(wakeup_signal.is_pending());
         Ok(())
+    }
+
+    #[test]
+    fn terminal_drop_bridge_hit_tests_bounds_gates_overlays_and_drains_events() {
+        let (wakeup_signal, _wakeup_rx) = crate::wakeup::wakeup_channel();
+        let bridge = TerminalDropBridge::new(wakeup_signal.clone());
+
+        bridge.set_terminal_bounds(StageLocalBounds {
+            x: 220.0,
+            y: 32.0,
+            width: 800.0,
+            height: 600.0,
+        });
+        assert!(!bridge.point_hits_terminal(400.0, 200.0));
+
+        bridge.set_can_accept_terminal_drop(true);
+        assert!(bridge.point_hits_terminal(220.0, 32.0));
+        assert!(bridge.point_hits_terminal(500.0, 300.0));
+        assert!(!bridge.point_hits_terminal(219.9, 300.0));
+        assert!(!bridge.point_hits_terminal(1020.0, 300.0));
+        assert!(!bridge.point_hits_terminal(500.0, 632.0));
+        assert!(!bridge.point_hits_terminal(f32::NAN, 100.0));
+
+        bridge.set_drag_hover(true);
+        assert!(bridge.is_drag_hover_active());
+        assert!(wakeup_signal.is_pending());
+
+        // Opening an overlay/WebView clears active hover immediately.
+        bridge.set_can_accept_terminal_drop(false);
+        assert!(!bridge.is_drag_hover_active());
+        assert!(!bridge.point_hits_terminal(500.0, 300.0));
+
+        bridge.set_can_accept_terminal_drop(true);
+        bridge.set_drag_hover(true);
+        bridge.push_resolved_drop(vec![PathBuf::from("/tmp/shot.png")]);
+        bridge.push_drop_error("promise failed".to_string());
+
+        let (hover, drops, errors) = bridge.drain_events();
+        assert!(!hover);
+        assert_eq!(drops, vec![vec![PathBuf::from("/tmp/shot.png")]]);
+        assert_eq!(errors, vec!["promise failed".to_string()]);
+
+        let (hover_after, drops_after, errors_after) = bridge.drain_events();
+        assert!(!hover_after);
+        assert!(drops_after.is_empty());
+        assert!(errors_after.is_empty());
+
+        assert_eq!(bridge.next_image_sequence(), 1);
+        assert_eq!(bridge.next_image_sequence(), 2);
     }
 }

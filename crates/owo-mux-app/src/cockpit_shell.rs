@@ -1067,6 +1067,12 @@ pub struct CockpitShell {
     next_file_drop_sequence: u64,
     /// Active background remote file-drop transfers keyed by drop sequence -> Host label for the floating status overlay.
     in_flight_remote_drops: BTreeMap<u64, String>,
+    /// `true` while a non-Finder AppKit drag (screenshot, `public.file-url`, promised file) hovers the terminal panel.
+    native_drag_hover_active: bool,
+    /// Shared zero-polling bridge receiving modern macOS `NSDraggingDestination` events from `macos_window`.
+    terminal_drop_bridge: Arc<macos_window::TerminalDropBridge>,
+    /// Live macOS `NSWindow` drag-and-drop bridge registration removed cleanly on drop.
+    _terminal_drop_observer: Option<macos_window::TerminalDropObserver>,
     /// Defers `focus_handle.focus(window)` to the next `render` pass when an MCP command focuses a Session without a `Window` handle.
     pending_terminal_focus: bool,
     /// Handle to the shell's GPUI window used to bring OwO Mux to the macOS foreground on demand.
@@ -1662,6 +1668,7 @@ impl CockpitShell {
                     let mut changed = shell.drain_control_commands(cx);
                     changed |= shell.drain_built_in_webview_messages(cx);
                     changed |= shell.reconcile_dead_adopted_external_apps(cx);
+                    shell.drain_native_file_drops(cx);
                     if changed {
                         cx.notify();
                     }
@@ -1691,6 +1698,13 @@ impl CockpitShell {
         );
         let stage_workspace_observer =
             macos_window::StageWorkspaceObserver::attach(window, Arc::clone(&stage_rect_hub));
+        let terminal_drop_bridge = Arc::new(macos_window::TerminalDropBridge::new(
+            control_wakeup_signal.clone(),
+        ));
+        let terminal_drop_observer = macos_window::TerminalDropObserver::attach(
+            window,
+            Arc::clone(&terminal_drop_bridge),
+        );
 
         let mut center_webview = CenterStageWebViewHost::new(theme_colors, false);
         let built_in_ipc_wakeup = control_wakeup_signal.clone();
@@ -1899,6 +1913,9 @@ impl CockpitShell {
             daily_audit_reprobe_task: None,
             next_file_drop_sequence: INITIAL_FILE_DROP_SEQUENCE,
             in_flight_remote_drops: BTreeMap::new(),
+            native_drag_hover_active: false,
+            terminal_drop_bridge,
+            _terminal_drop_observer: terminal_drop_observer,
             pending_terminal_focus: false,
             window_handle,
             main_window_id,
@@ -2371,6 +2388,11 @@ impl CockpitShell {
             daily_audit_reprobe_task: None,
             next_file_drop_sequence: INITIAL_FILE_DROP_SEQUENCE,
             in_flight_remote_drops: BTreeMap::new(),
+            native_drag_hover_active: false,
+            terminal_drop_bridge: Arc::new(macos_window::TerminalDropBridge::new(
+                wakeup_channel().0,
+            )),
+            _terminal_drop_observer: None,
             pending_terminal_focus: false,
             window_handle,
             main_window_id,
@@ -6865,15 +6887,16 @@ impl CockpitShell {
             .update_window_and_frontmost(metrics, frontmost);
     }
 
-    /// Records the center stage's GPUI window-local bounds into `stage_rect_hub` for `stage-rect` / `watch-stage`.
+    /// Records the center stage's GPUI window-local bounds into `stage_rect_hub` and `terminal_drop_bridge`.
     fn record_stage_local_bounds(&self, bounds: Bounds<Pixels>) {
-        self.stage_rect_hub
-            .update_stage_local_bounds(macos_window::StageLocalBounds {
-                x: f32::from(bounds.origin.x),
-                y: f32::from(bounds.origin.y),
-                width: f32::from(bounds.size.width),
-                height: f32::from(bounds.size.height),
-            });
+        let local_bounds = macos_window::StageLocalBounds {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        };
+        self.stage_rect_hub.update_stage_local_bounds(local_bounds);
+        self.terminal_drop_bridge.set_terminal_bounds(local_bounds);
     }
 
     /// Safely activates/raises the external macOS application paired with `session_id` (no-op in `sim_mode`).
@@ -15784,18 +15807,47 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window);
+        self.handle_terminal_file_drop_paths(external_paths.paths().to_vec(), cx);
+    }
+
+    /// Drains modern macOS AppKit drag-hover transitions, materialized file drops, and errors from `terminal_drop_bridge`.
+    fn drain_native_file_drops(&mut self, cx: &mut Context<Self>) {
+        let (hover_active, dropped_batches, errors) = self.terminal_drop_bridge.drain_events();
+        if self.native_drag_hover_active != hover_active {
+            self.native_drag_hover_active = hover_active;
+            self.notify_panels(PanelDirtyMask::TERMINAL, cx);
+        }
+        for err in errors {
+            self.last_error = Some(err);
+            self.notify_panels(
+                PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME),
+                cx,
+            );
+        }
+        for paths in dropped_batches {
+            self.pending_terminal_focus = true;
+            self.handle_terminal_file_drop_paths(paths, cx);
+        }
+    }
+
+    /// Shared local/remote file-drop delivery used by both GPUI `ExternalPaths` (`NSFilenamesPboardType`)
+    /// and the native AppKit bridge (`public.file-url`, `NSFilePromiseReceiver`, `public.png`, `public.tiff`).
+    fn handle_terminal_file_drop_paths(
+        &mut self,
+        dropped_paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         self.buddy_picker = None;
         self.terminal_selection.end_drag();
         self.terminal_selection.dismiss_context_menu();
 
-        let dropped_paths = external_paths.paths().to_vec();
         if dropped_paths.is_empty() {
-            cx.notify();
+            self.notify_panels(PanelDirtyMask::TERMINAL, cx);
             return;
         }
 
         let Some(target_session_id) = self.runtime.controller().active_session_id() else {
-            cx.notify();
+            self.notify_panels(PanelDirtyMask::TERMINAL, cx);
             return;
         };
         let Some(host_snapshot) = self
@@ -15811,7 +15863,7 @@ impl CockpitShell {
             })
             .cloned()
         else {
-            cx.notify();
+            self.notify_panels(PanelDirtyMask::TERMINAL, cx);
             return;
         };
 
@@ -15819,18 +15871,27 @@ impl CockpitShell {
             HostKind::Local => match format_dropped_paths(&dropped_paths) {
                 Ok(formatted) => {
                     self.deliver_dropped_paste_to_session(target_session_id, &formatted, true);
-                    cx.notify();
+                    self.notify_panels(
+                        PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME),
+                        cx,
+                    );
                 }
                 Err(err) => {
                     self.last_error = Some(err.to_string());
-                    cx.notify();
+                    self.notify_panels(
+                        PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME),
+                        cx,
+                    );
                 }
             },
             HostKind::RemoteSsh { alias } => {
                 let drop_seq = self.next_file_drop_sequence;
                 let Some(next_seq) = self.next_file_drop_sequence.checked_add(1) else {
                     self.last_error = Some(CoreError::ArithmeticOverflow.to_string());
-                    cx.notify();
+                    self.notify_panels(
+                        PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME),
+                        cx,
+                    );
                     return;
                 };
                 self.next_file_drop_sequence = next_seq;
@@ -15840,7 +15901,7 @@ impl CockpitShell {
 
                 self.in_flight_remote_drops
                     .insert(drop_seq, host_label.clone());
-                cx.notify();
+                self.notify_panels(PanelDirtyMask::TERMINAL, cx);
 
                 cx.spawn(async move |this, cx| {
                     let staging_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
@@ -15863,12 +15924,16 @@ impl CockpitShell {
                                     &staged.formatted_paste,
                                     false,
                                 );
+                                shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
                             }
                             Err(err) => {
                                 shell.last_error = Some(err.to_string());
+                                shell.notify_panels(
+                                    PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME),
+                                    cx,
+                                );
                             }
                         }
-                        cx.notify();
                     });
                 })
                 .detach();
@@ -16685,7 +16750,9 @@ impl CockpitShell {
             .is_some_and(owo_mux_core::Session::is_webview);
         let has_active_terminal_session =
             has_active_session && active_external_app.is_none() && !active_is_webview;
-        let hovered_link = (!self.has_open_overlay(active_session_id))
+        let has_open_overlay = self.has_open_overlay(active_session_id);
+        let native_drag_hover = self.native_drag_hover_active;
+        let hovered_link = (!has_open_overlay)
             .then(|| self.hovered_terminal_link.clone())
             .flatten();
         let hovered_link_for_paint = hovered_link.clone();
@@ -16759,10 +16826,15 @@ impl CockpitShell {
             .flex_col()
             .bg(rgb(effective_terminal_bg))
             .border_2()
-            .border_color(rgb(effective_terminal_bg))
+            .border_color(rgb(if native_drag_hover {
+                colors.border_accent
+            } else {
+                effective_terminal_bg
+            }))
             .overflow_hidden()
             .can_drop(move |dragged, _window, _cx| {
                 has_active_terminal_session
+                    && !has_open_overlay
                     && dragged
                         .downcast_ref::<ExternalPaths>()
                         .is_some_and(|paths| !paths.paths().is_empty())
@@ -20054,6 +20126,12 @@ impl Render for CockpitShell {
         let viewport_size = window.viewport_size();
         let viewport_width_px = f32::from(viewport_size.width);
         let active_session_id = controller.active_session_id();
+        let can_accept_terminal_drop = active_session_id
+            .and_then(|id| controller.session(id))
+            .is_some_and(|session| session.external_app.is_none() && !session.is_webview())
+            && !self.has_open_overlay(active_session_id);
+        self.terminal_drop_bridge
+            .set_can_accept_terminal_drop(can_accept_terminal_drop);
         let sidebar_context_menu =
             self.sidebar_context_menu
                 .clone()

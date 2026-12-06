@@ -5,8 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use owo_mux_app::file_drop::{
     FileDropError, build_local_tar_args, build_remote_staging_script,
-    build_remote_staging_ssh_args, build_staged_remote_paths, format_staging_status_banner,
-    next_drop_id, parse_remote_staging_dir, plan_drop_entries, stage_dropped_paths_with_executor,
+    build_remote_staging_ssh_args, build_staged_remote_paths, ensure_drop_cache_dir,
+    format_staging_status_banner, materialize_dropped_image_png, next_drop_id,
+    parse_remote_staging_dir, plan_drop_entries, resolve_drop_paths_priority,
+    stage_dropped_paths_with_executor,
 };
 use owo_mux_core::{
     DEFAULT_SSH_CONNECT_TIMEOUT_SECS, HostId, RemoteHostConfig, command_control_socket_path_checked,
@@ -88,20 +90,11 @@ fn plans_drop_entries_preserving_basenames_and_avoiding_case_and_duplicate_colli
 
     let refs: Vec<_> = entries.iter().take(2).collect();
     let tar_args = build_local_tar_args(&refs);
-    assert_eq!(
-        tar_args,
-        vec![
-            "-H",
-            "-cf",
-            "-",
-            "-C",
-            "/a",
-            "./Report.pdf",
-            "-C",
-            "/b",
-            "./2"
-        ]
-    );
+    let mut expected_tar_args = Vec::new();
+    #[cfg(target_os = "macos")]
+    expected_tar_args.push("--no-xattrs");
+    expected_tar_args.extend(["-H", "-cf", "-", "-C", "/a", "./Report.pdf", "-C", "/b", "./2"]);
+    assert_eq!(tar_args, expected_tar_args);
     Ok(())
 }
 
@@ -318,6 +311,69 @@ fn stages_files_directories_case_collisions_and_handles_large_early_failure_with
         Err(FileDropError::TransferFailed { ref host, ref message })
             if host == "devbox" && message.contains("host offline")
     ));
+
+    Ok(())
+}
+
+#[test]
+fn materializes_dropped_images_with_private_permissions_and_enforces_priority_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempTestDir::create("drop-cache")?;
+    let cache_dir = temp.path().join("drops");
+    ensure_drop_cache_dir(&cache_dir)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(&cache_dir)?.permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
+
+    assert_eq!(
+        materialize_dropped_image_png(&cache_dir, &[], 1),
+        Err(FileDropError::EmptyDrop)
+    );
+
+    let png_magic = b"\x89PNG\r\n\x1a\nfake-screenshot-payload";
+    let first = materialize_dropped_image_png(&cache_dir, png_magic, 1)?;
+    let second = materialize_dropped_image_png(&cache_dir, png_magic, 2)?;
+    assert_ne!(first, second);
+    assert_eq!(fs::read(&first)?, png_magic);
+    assert!(
+        first
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("screenshot-") && name.ends_with(".png"))
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = fs::metadata(&first)?.permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+    }
+
+    assert_eq!(
+        resolve_drop_paths_priority(
+            vec![PathBuf::from("/tmp/url.png")],
+            vec![PathBuf::from("/tmp/promised.png")],
+            Some(first.clone()),
+        ),
+        vec![PathBuf::from("/tmp/url.png")]
+    );
+    assert_eq!(
+        resolve_drop_paths_priority(
+            Vec::new(),
+            vec![PathBuf::from("/tmp/promised.png")],
+            Some(first.clone()),
+        ),
+        vec![PathBuf::from("/tmp/promised.png")]
+    );
+    assert_eq!(
+        resolve_drop_paths_priority(Vec::new(), Vec::new(), Some(first.clone())),
+        vec![first]
+    );
+    assert!(resolve_drop_paths_priority(Vec::new(), Vec::new(), None).is_empty());
 
     Ok(())
 }

@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs;
-use std::io::Read;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -96,6 +98,93 @@ pub fn next_drop_id(sequence: u64) -> String {
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
     format!("drop-{epoch_ms}-{}-{sequence}", std::process::id())
+}
+
+/// Resolves the local cache directory (`~/Library/Caches/owo-mux/drops`) used to materialize
+/// promised files and raw pasteboard screenshots before local or remote terminal drop delivery.
+pub fn default_drop_cache_dir() -> Result<PathBuf, FileDropError> {
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty()).ok_or_else(|| {
+        FileDropError::LocalSourceUnavailable {
+            path: "~/Library/Caches/owo-mux/drops".into(),
+            message: "HOME environment variable is unset".into(),
+        }
+    })?;
+    Ok(PathBuf::from(home)
+        .join("Library")
+        .join("Caches")
+        .join("owo-mux")
+        .join("drops"))
+}
+
+/// Ensures `cache_dir` exists with owner-only (`0700`) permissions on Unix.
+pub fn ensure_drop_cache_dir(cache_dir: &Path) -> Result<(), FileDropError> {
+    fs::create_dir_all(cache_dir).map_err(|err| FileDropError::LocalSourceUnavailable {
+        path: cache_dir.display().to_string(),
+        message: format!("failed to create drop cache directory: {err}"),
+    })?;
+    #[cfg(unix)]
+    fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+        FileDropError::LocalSourceUnavailable {
+            path: cache_dir.display().to_string(),
+            message: format!("failed to set 0700 permissions on drop cache directory: {err}"),
+        }
+    })?;
+    Ok(())
+}
+
+/// Writes raw PNG screenshot bytes into a timestamped `0600` file inside `cache_dir`.
+pub fn materialize_dropped_image_png(
+    cache_dir: &Path,
+    png_bytes: &[u8],
+    sequence: u64,
+) -> Result<PathBuf, FileDropError> {
+    if png_bytes.is_empty() {
+        return Err(FileDropError::EmptyDrop);
+    }
+    ensure_drop_cache_dir(cache_dir)?;
+
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let file_path = cache_dir.join(format!(
+        "screenshot-{epoch_ms}-{}-{sequence}.png",
+        std::process::id()
+    ));
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+
+    let mut file = options
+        .open(&file_path)
+        .map_err(|err| FileDropError::LocalSourceUnavailable {
+            path: file_path.display().to_string(),
+            message: format!("failed to create dropped image file: {err}"),
+        })?;
+    file.write_all(png_bytes)
+        .map_err(|err| FileDropError::LocalSourceUnavailable {
+            path: file_path.display().to_string(),
+            message: format!("failed to write dropped image file: {err}"),
+        })?;
+    Ok(file_path)
+}
+
+/// Selects resolved drop paths in priority order: `public.file-url` paths, then materialized
+/// `NSFilePromiseReceiver` files, then a materialized raw PNG/TIFF screenshot.
+pub fn resolve_drop_paths_priority(
+    file_urls: Vec<PathBuf>,
+    promised_paths: Vec<PathBuf>,
+    image_path: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    if !file_urls.is_empty() {
+        return file_urls;
+    }
+    if !promised_paths.is_empty() {
+        return promised_paths;
+    }
+    image_path.into_iter().collect()
 }
 
 /// Formats the non-blocking terminal status pill displayed while remote drop transfers are in flight.
@@ -223,10 +312,13 @@ pub fn build_staged_remote_paths(
     Ok(paths)
 }
 
-/// Builds local `tar` arguments streaming every entry in `entries` to stdout, dereferencing top-level symlinks (`-H`)
-/// and prefixing `./` so filenames starting with `-` are never parsed as options.
+/// Builds local `tar` arguments streaming every entry in `entries` to stdout, dereferencing top-level symlinks (`-H`),
+/// omitting macOS `LIBARCHIVE.xattr.*` headers (`--no-xattrs`), and prefixing `./` so filenames starting with `-` are
+/// never parsed as options.
 pub fn build_local_tar_args(entries: &[&StagedDropEntry]) -> Vec<OsString> {
-    let mut args = Vec::with_capacity(3 + entries.len() * 3);
+    let mut args = Vec::with_capacity(4 + entries.len() * 3);
+    #[cfg(target_os = "macos")]
+    args.push(OsString::from("--no-xattrs"));
     args.push(OsString::from("-H"));
     args.push(OsString::from("-cf"));
     args.push(OsString::from("-"));
