@@ -17610,7 +17610,7 @@ impl CockpitShell {
         self.selected_kanban_ticket_id = None;
         for id in built_in_surface_session_ids(self.runtime.controller(), MuxBuiltInSurface::Kanban)
         {
-            self.close_session_inner(id, cx)?;
+            self.close_session_inner(id, None, false, cx)?;
         }
         self.sync_modal_webview_occlusion();
         self.reschedule_deadline_timer(cx);
