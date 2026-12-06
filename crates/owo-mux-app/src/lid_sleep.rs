@@ -495,6 +495,7 @@ mod tests {
             external_app: None,
             adopted_prior_title: None,
             webview: None,
+            built_in_webview: None,
             user_named: false,
         };
         let sessions = [

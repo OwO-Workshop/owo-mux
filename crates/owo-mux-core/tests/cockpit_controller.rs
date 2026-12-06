@@ -1151,3 +1151,44 @@ fn open_webview_session_creates_one_session_per_target_and_refocuses_existing()
     );
     Ok(())
 }
+
+#[test]
+fn open_built_in_webview_session_is_singleton_per_surface_and_refocuses_existing()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let local = HostId::new("local");
+    let shell = controller.create_session(&local, "zsh".into(), None)?;
+
+    let (kanban_id, created) =
+        controller.open_built_in_webview_session(&local, owo_mux_core::MuxBuiltInSurface::Kanban)?;
+    assert!(created);
+    let (sysmon_id, created) = controller.open_built_in_webview_session(
+        &local,
+        owo_mux_core::MuxBuiltInSurface::SystemMonitor,
+    )?;
+    assert!(created);
+    assert_ne!(kanban_id, sysmon_id);
+    assert_eq!(controller.sessions().len(), 3);
+    assert_eq!(controller.active_session_id(), Some(sysmon_id));
+
+    let kanban = controller
+        .session(kanban_id)
+        .ok_or(CoreError::UnknownSession(kanban_id))?;
+    assert!(kanban.is_webview());
+    assert_eq!(
+        kanban.built_in_webview,
+        Some(owo_mux_core::MuxBuiltInSurface::Kanban)
+    );
+    assert_eq!(kanban.webview, None);
+    assert_eq!(kanban.title, "Kanban");
+
+    controller.focus_session(shell)?;
+    assert_eq!(
+        controller
+            .open_built_in_webview_session(&local, owo_mux_core::MuxBuiltInSurface::Kanban)?,
+        (kanban_id, false)
+    );
+    assert_eq!(controller.active_session_id(), Some(kanban_id));
+    assert_eq!(controller.sessions().len(), 3);
+    Ok(())
+}

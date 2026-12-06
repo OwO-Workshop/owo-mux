@@ -3,6 +3,7 @@
 //! via `owo-artifact://local/<path>` — zero TCP ports, zero external network requests.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,12 +17,14 @@ use gpui::{
 #[cfg(unix)]
 use owo_mux_core::validate_owo_ui_socket_path_before_connect;
 use owo_mux_core::{
-    CenterStageView, CoreError, OWO_ARTIFACT_SCHEME, OWO_UI_SCHEME, OWO_UI_STRICT_CSP,
+    BuiltInWebViewMessage, CenterStageView, CoreError, JsonValue, MuxBuiltInSurface,
+    OWO_ARTIFACT_SCHEME, OWO_MUX_BUILT_IN_CSP, OWO_MUX_SCHEME, OWO_UI_SCHEME, OWO_UI_STRICT_CSP,
     OpenCenterTabList, OwOUiSurface, OwOUiWebViewTarget, SessionId, SidebarMenuTarget, ThemeColors,
-    WebViewBounds, build_owo_artifact_uri, default_owo_ui_socket_path, fetch_owo_ui_unix_socket,
+    WebViewBounds, build_owo_artifact_uri, default_owo_ui_socket_path,
+    encode_built_in_webview_update_script, fetch_owo_ui_unix_socket,
     is_owo_ui_socket_unavailable_error, parse_owo_artifact_request_path,
-    parse_owo_ui_request_target, render_owo_ui_offline_fallback_html, resolve_owo_cli_binary,
-    resolve_scoped_artifact_file,
+    parse_owo_mux_request_surface, parse_owo_ui_request_target, render_built_in_surface_html,
+    render_owo_ui_offline_fallback_html, resolve_owo_cli_binary, resolve_scoped_artifact_file,
 };
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::{Request, Response, StatusCode, header};
@@ -40,16 +43,21 @@ const SERVE_SOCKET_WAIT_BUDGET_MS: u64 = 800;
 const SERVE_SOCKET_POLL_STEP_MS: u64 = 40;
 /// Minimum cooldown in milliseconds between lazy `owo ui serve-socket` spawn attempts.
 const SERVE_SOCKET_SPAWN_COOLDOWN_MS: u64 = 3_000;
+/// Maximum number of queued JS -> Rust IPC messages retained before dropping oldest entries.
+const MAX_QUEUED_IPC_MESSAGES: usize = 256;
 
-/// Shared synchronized state read by custom `WKURLSchemeHandler` callbacks off the GPUI thread.
-#[derive(Debug)]
+/// Shared synchronized state read by custom `WKURLSchemeHandler` and IPC callbacks off the GPUI thread.
 struct CenterWebViewProtocolState {
-    /// Latest resolved `ThemeColors` used when rendering the offline fallback HTML document.
+    /// Latest resolved `ThemeColors` used when rendering built-in and offline fallback HTML documents.
     theme: RwLock<ThemeColors>,
     /// Authorized canonical root directory for `owo-artifact://local/...`, or `None` when no local artifact is open.
     artifact_root: RwLock<Option<PathBuf>>,
     /// Timestamp of the last lazy `owo ui serve-socket` spawn attempt preventing concurrent spawn storms.
     last_spawn_attempt: Mutex<Option<Instant>>,
+    /// Bounded FIFO queue of validated JS -> Rust IPC messages received from built-in `owo-mux://` pages.
+    ipc_queue: Mutex<VecDeque<BuiltInWebViewMessage>>,
+    /// Optional wakeup callback signaling the GPUI shell to drain `ipc_queue`.
+    ipc_wakeup: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl CenterWebViewProtocolState {
@@ -58,7 +66,46 @@ impl CenterWebViewProtocolState {
             theme: RwLock::new(theme),
             artifact_root: RwLock::new(None),
             last_spawn_attempt: Mutex::new(None),
+            ipc_queue: Mutex::new(VecDeque::new()),
+            ipc_wakeup: Mutex::new(None),
         }
+    }
+
+    fn set_ipc_wakeup(&self, wakeup: Arc<dyn Fn() + Send + Sync>) {
+        match self.ipc_wakeup.lock() {
+            Ok(mut guard) => *guard = Some(wakeup),
+            Err(poisoned) => *poisoned.into_inner() = Some(wakeup),
+        }
+    }
+
+    fn enqueue_ipc_payload(&self, raw: &str) -> Result<(), CoreError> {
+        let message = BuiltInWebViewMessage::from_json_str(raw)?;
+        {
+            let mut queue = match self.ipc_queue.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if queue.len() >= MAX_QUEUED_IPC_MESSAGES {
+                queue.pop_front();
+            }
+            queue.push_back(message);
+        }
+        let wakeup = match self.ipc_wakeup.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(wakeup) = wakeup {
+            wakeup();
+        }
+        Ok(())
+    }
+
+    fn drain_ipc_messages(&self) -> Vec<BuiltInWebViewMessage> {
+        let mut queue = match self.ipc_queue.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        queue.drain(..).collect()
     }
 
     fn current_theme(&self) -> ThemeColors {
@@ -106,7 +153,7 @@ impl CenterWebViewProtocolState {
     }
 }
 
-/// Returns `true` ONLY for allowlisted `owo-ui://` or `owo-artifact://` URIs; rejects all network/file/js navigations.
+/// Returns `true` ONLY for allowlisted `owo-ui://`, `owo-mux://`, or `owo-artifact://` URIs; rejects all network/file/js navigations.
 pub(crate) fn is_allowed_center_webview_navigation(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -118,6 +165,13 @@ pub(crate) fn is_allowed_center_webview_navigation(url: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(&ui_prefix))
     {
         return parse_owo_ui_request_target(trimmed).is_ok();
+    }
+    let mux_prefix = format!("{OWO_MUX_SCHEME}://");
+    if trimmed
+        .get(..mux_prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(&mux_prefix))
+    {
+        return parse_owo_mux_request_surface(trimmed).is_ok();
     }
     let artifact_prefix = format!("{OWO_ARTIFACT_SCHEME}://");
     if trimmed
@@ -274,6 +328,32 @@ fn render_offline_or_503(
     }
 }
 
+/// Handles one `owo-mux://<slug>/` custom protocol request directly in-app without any external server.
+fn handle_owo_mux_protocol_request(
+    request: &Request<Vec<u8>>,
+    state: &CenterWebViewProtocolState,
+) -> Response<Cow<'static, [u8]>> {
+    let uri = request.uri().to_string();
+    let surface = match parse_owo_mux_request_surface(&uri) {
+        Ok(surface) => surface,
+        Err(err) => {
+            return build_http_response(
+                403,
+                "text/plain; charset=utf-8",
+                Some(OWO_MUX_BUILT_IN_CSP),
+                format!("Forbidden: {err}").into_bytes(),
+            );
+        }
+    };
+    let html = render_built_in_surface_html(surface, state.current_theme());
+    build_http_response(
+        200,
+        "text/html; charset=utf-8",
+        Some(OWO_MUX_BUILT_IN_CSP),
+        html.into_bytes(),
+    )
+}
+
 /// Handles one `owo-artifact://local/<path>` custom protocol request strictly inside `authorized_root`.
 fn handle_owo_artifact_protocol_request(
     request: &Request<Vec<u8>>,
@@ -362,6 +442,8 @@ pub(crate) struct CenterStageWebViewHost {
     sim_mode: bool,
     /// Latest user-visible host error shown in the Center Stage chrome, if any.
     last_error: Option<String>,
+    /// Last JSON state snapshot pushed to the active built-in `owo-mux://` surface (for dedup & tests).
+    last_pushed_snapshot: Option<JsonValue>,
 }
 
 impl CenterStageWebViewHost {
@@ -378,7 +460,24 @@ impl CenterStageWebViewHost {
             webview_hidden: true,
             sim_mode,
             last_error: None,
+            last_pushed_snapshot: None,
         }
+    }
+
+    /// Registers a thread-safe wakeup callback triggered whenever JS posts a valid IPC message.
+    pub(crate) fn set_ipc_wakeup(&mut self, wakeup: Arc<dyn Fn() + Send + Sync>) {
+        self.protocol_state.set_ipc_wakeup(wakeup);
+    }
+
+    /// Drains all validated JS -> Rust IPC messages queued from built-in `owo-mux://` views.
+    pub(crate) fn drain_ipc_messages(&self) -> Vec<BuiltInWebViewMessage> {
+        self.protocol_state.drain_ipc_messages()
+    }
+
+    /// Returns the last JSON snapshot pushed to a built-in `owo-mux://` surface (for tests).
+    #[cfg(test)]
+    pub(crate) fn last_pushed_snapshot(&self) -> Option<&JsonValue> {
+        self.last_pushed_snapshot.as_ref()
     }
 
     /// Returns the currently active `CenterStageView`.
@@ -427,6 +526,7 @@ impl CenterStageWebViewHost {
         self.active_uri = Some(uri.clone());
         self.synced_bounds = None;
         self.last_error = None;
+        self.last_pushed_snapshot = None;
         if let Some(webview) = &self.webview
             && let Err(err) = webview.load_url(&uri)
         {
@@ -436,6 +536,58 @@ impl CenterStageWebViewHost {
         }
         self.apply_native_visibility();
         Ok(())
+    }
+
+    /// Shows built-in `owo-mux://` webview Session `session_id` in Center Stage without any external server.
+    pub(crate) fn show_built_in_webview_session(
+        &mut self,
+        session_id: SessionId,
+        surface: MuxBuiltInSurface,
+    ) -> Result<(), CoreError> {
+        let uri = surface.uri();
+        self.protocol_state.set_artifact_root(None);
+        self.active_view = CenterStageView::BuiltInWebViewSession {
+            session_id,
+            surface,
+        };
+        self.active_uri = Some(uri.clone());
+        self.synced_bounds = None;
+        self.last_error = None;
+        self.last_pushed_snapshot = None;
+        if let Some(webview) = &self.webview
+            && let Err(err) = webview.load_url(&uri)
+        {
+            let msg = format!("failed to navigate center webview to {uri}: {err}");
+            self.last_error = Some(msg.clone());
+            return Err(CoreError::backend("open built-in webview surface", msg));
+        }
+        self.apply_native_visibility();
+        Ok(())
+    }
+
+    /// Pushes a JSON state snapshot into `window.__owoMuxUpdate(snapshot)` when a built-in `owo-mux://` surface is active.
+    pub(crate) fn push_built_in_state_snapshot(
+        &mut self,
+        snapshot: &JsonValue,
+        force: bool,
+    ) -> Result<bool, CoreError> {
+        if self.active_view.built_in_surface().is_none() {
+            return Ok(false);
+        }
+        if !force && self.last_pushed_snapshot.as_ref() == Some(snapshot) {
+            return Ok(false);
+        }
+        let script = encode_built_in_webview_update_script(snapshot);
+        if !self.sim_mode
+            && let Some(webview) = &self.webview
+            && let Err(err) = webview.evaluate_script(&script)
+        {
+            let msg = format!("failed to push built-in webview state: {err}");
+            self.last_error = Some(msg.clone());
+            return Err(CoreError::backend("push built-in webview state", msg));
+        }
+        self.last_pushed_snapshot = Some(snapshot.clone());
+        Ok(true)
     }
 
     /// Opens a validated local HTML artifact inside Center Stage via scoped `owo-artifact://local/<entry>`, recording its ephemeral sidebar tab.
@@ -482,6 +634,7 @@ impl CenterStageWebViewHost {
         self.active_uri = Some(uri.clone());
         self.synced_bounds = None;
         self.last_error = None;
+        self.last_pushed_snapshot = None;
         if let Some(webview) = &self.webview
             && let Err(err) = webview.load_url(&uri)
         {
@@ -500,6 +653,7 @@ impl CenterStageWebViewHost {
         self.active_uri = None;
         self.synced_bounds = None;
         self.last_error = None;
+        self.last_pushed_snapshot = None;
         self.protocol_state.set_artifact_root(None);
         self.apply_native_visibility();
         was_active
@@ -565,6 +719,7 @@ impl CenterStageWebViewHost {
             }
         }
         self.last_error = None;
+        self.last_pushed_snapshot = None;
         Ok(())
     }
 
@@ -625,6 +780,7 @@ impl CenterStageWebViewHost {
         self.active_uri = None;
         self.synced_bounds = None;
         self.webview_hidden = true;
+        self.last_pushed_snapshot = None;
         self.protocol_state.set_artifact_root(None);
     }
 
@@ -661,7 +817,9 @@ impl CenterStageWebViewHost {
             .clone()
             .unwrap_or_else(|| OwOUiSurface::Mux.uri());
         let ui_state = Arc::clone(&self.protocol_state);
+        let mux_state = Arc::clone(&self.protocol_state);
         let artifact_state = Arc::clone(&self.protocol_state);
+        let ipc_state = Arc::clone(&self.protocol_state);
 
         let rect = Rect {
             position: LogicalPosition::new(bounds.x, bounds.y).into(),
@@ -680,9 +838,17 @@ impl CenterStageWebViewHost {
                     });
                 },
             )
+            .with_custom_protocol(OWO_MUX_SCHEME.to_string(), move |_id, req| {
+                handle_owo_mux_protocol_request(&req, &mux_state)
+            })
             .with_custom_protocol(OWO_ARTIFACT_SCHEME.to_string(), move |_id, req| {
                 let root = artifact_state.current_artifact_root();
                 handle_owo_artifact_protocol_request(&req, root.as_deref())
+            })
+            .with_ipc_handler(move |req| {
+                if let Err(err) = ipc_state.enqueue_ipc_payload(req.body()) {
+                    eprintln!("owo-mux ignored invalid built-in webview IPC message: {err}");
+                }
             })
             .with_navigation_handler(|url| is_allowed_center_webview_navigation(&url))
             .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Deny)
@@ -699,6 +865,7 @@ impl CenterStageWebViewHost {
         self.synced_bounds = Some(bounds);
         self.webview_hidden = false;
         self.last_error = None;
+        self.last_pushed_snapshot = None;
         Ok(())
     }
 }
@@ -715,6 +882,7 @@ pub(crate) fn render_center_stage_webview_panel(
     let subtitle = match view {
         CenterStageView::Terminal => String::new(),
         CenterStageView::WebViewSession { target, .. } => target.uri(),
+        CenterStageView::BuiltInWebViewSession { surface, .. } => surface.uri(),
         CenterStageView::Artifact { path, .. } => path.display().to_string(),
     };
     let artifact_browser_path = view.artifact_path().map(Path::to_path_buf);
@@ -909,7 +1077,11 @@ pub(crate) fn render_center_stage_webview_panel(
 
     let viewport_placeholder = if sim_mode || error_banner.is_some() {
         let body_copy = error_banner.unwrap_or_else(|| {
-            format!("Zero-network local WKWebView surface ({subtitle}) · 0600 AF_UNIX · strict CSP")
+            if view.built_in_surface().is_some() {
+                format!("Built-in in-app WKWebView surface ({subtitle}) · zero-network · live JS bridge")
+            } else {
+                format!("Zero-network local WKWebView surface ({subtitle}) · 0600 AF_UNIX · strict CSP")
+            }
         });
         Some(
             div()
@@ -1010,19 +1182,23 @@ pub(crate) fn render_center_stage_webview_panel(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use owo_mux_core::{
-        CenterStageView, OWO_UI_STRICT_CSP, OwOUiSurface, OwOUiWebViewTarget, SessionId,
+        BuiltInWebViewMessage, CenterStageView, JsonValue, MuxBuiltInSurface,
+        OWO_MUX_BUILT_IN_CSP, OWO_UI_STRICT_CSP, OwOUiSurface, OwOUiWebViewTarget, SessionId,
         ThemeColors, ThemePreset,
     };
     use wry::http::Request;
 
     use super::{
         CenterStageWebViewHost, CenterWebViewProtocolState, handle_owo_artifact_protocol_request,
-        handle_owo_ui_protocol_request, is_allowed_center_webview_navigation,
+        handle_owo_mux_protocol_request, handle_owo_ui_protocol_request,
+        is_allowed_center_webview_navigation,
     };
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -1055,6 +1231,13 @@ mod tests {
         assert!(is_allowed_center_webview_navigation(
             "owo-ui://config/tokens/tokens.css"
         ));
+        assert!(is_allowed_center_webview_navigation("owo-mux://kanban/"));
+        assert!(is_allowed_center_webview_navigation(
+            "owo-mux://system-monitor/"
+        ));
+        assert!(is_allowed_center_webview_navigation(
+            "owo-mux://session-tracker/"
+        ));
         assert!(is_allowed_center_webview_navigation(
             "owo-artifact://local/report.html"
         ));
@@ -1068,6 +1251,10 @@ mod tests {
         assert!(!is_allowed_center_webview_navigation("file:///etc/passwd"));
         assert!(!is_allowed_center_webview_navigation("javascript:alert(1)"));
         assert!(!is_allowed_center_webview_navigation("owo-ui://unknown/"));
+        assert!(!is_allowed_center_webview_navigation("owo-mux://unknown/"));
+        assert!(!is_allowed_center_webview_navigation(
+            "owo-mux://kanban/../secret"
+        ));
         assert!(!is_allowed_center_webview_navigation(
             "owo-ui://mux/../secret"
         ));
@@ -1186,6 +1373,112 @@ mod tests {
             .body(Vec::new())?;
         let escape_resp = handle_owo_artifact_protocol_request(&escape_req, Some(&dir.path));
         assert_eq!(escape_resp.status().as_u16(), 403);
+        Ok(())
+    }
+
+    #[test]
+    fn owo_mux_protocol_serves_built_in_html_without_socket_and_rejects_bad_uri()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = CenterWebViewProtocolState::new(ThemeColors::from_preset(ThemePreset::Nord));
+
+        for surface in MuxBuiltInSurface::ALL {
+            let req = Request::builder().uri(surface.uri()).body(Vec::new())?;
+            let resp = handle_owo_mux_protocol_request(&req, &state);
+            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(
+                resp.headers()
+                    .get("Content-Security-Policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some(OWO_MUX_BUILT_IN_CSP)
+            );
+            let body = std::str::from_utf8(resp.body())?;
+            assert!(body.contains(surface.title()));
+            assert!(body.contains("--owo-bg-window:"));
+            assert!(body.contains("window.__owoMuxUpdate"));
+            assert!(body.contains("window.ipc.postMessage"));
+        }
+
+        let bad_req = Request::builder()
+            .uri("owo-mux://unknown/")
+            .body(Vec::new())?;
+        let bad_resp = handle_owo_mux_protocol_request(&bad_req, &state);
+        assert_eq!(bad_resp.status().as_u16(), 403);
+        Ok(())
+    }
+
+    #[test]
+    fn host_switches_between_built_in_owo_ui_artifact_and_terminal_with_bridge()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new("bridge-host")?;
+        let html_file = dir.path.join("report.html");
+        fs::write(&html_file, "<h1>Report</h1>")?;
+
+        let mut host =
+            CenterStageWebViewHost::new(ThemeColors::from_preset(ThemePreset::Midnight), true);
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let wakeups_clone = Arc::clone(&wakeups);
+        host.set_ipc_wakeup(Arc::new(move || {
+            wakeups_clone.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        // Terminal -> built-in owo-mux://
+        host.show_built_in_webview_session(SessionId::new(10), MuxBuiltInSurface::Kanban)?;
+        assert_eq!(
+            host.active_view(),
+            &CenterStageView::BuiltInWebViewSession {
+                session_id: SessionId::new(10),
+                surface: MuxBuiltInSurface::Kanban,
+            }
+        );
+        assert_eq!(host.active_uri(), Some("owo-mux://kanban/"));
+
+        // Rust -> JS snapshot push + dedup + force push
+        let mut map = BTreeMap::new();
+        map.insert("surface".into(), JsonValue::String("kanban".into()));
+        let snap = JsonValue::Object(map);
+        assert!(host.push_built_in_state_snapshot(&snap, false)?);
+        assert_eq!(host.last_pushed_snapshot(), Some(&snap));
+        assert!(!host.push_built_in_state_snapshot(&snap, false)?);
+        assert!(host.push_built_in_state_snapshot(&snap, true)?);
+
+        // JS -> Rust IPC queue + wakeup + malformed rejection
+        host.protocol_state
+            .enqueue_ipc_payload(r#"{"type":"ready","surface":"kanban"}"#)?;
+        host.protocol_state
+            .enqueue_ipc_payload(r#"{"type":"focus_session","session_id":7}"#)?;
+        assert!(host.protocol_state.enqueue_ipc_payload("not-json").is_err());
+        assert_eq!(wakeups.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            host.drain_ipc_messages(),
+            vec![
+                BuiltInWebViewMessage::Ready {
+                    surface: MuxBuiltInSurface::Kanban,
+                },
+                BuiltInWebViewMessage::FocusSession {
+                    session_id: SessionId::new(7),
+                },
+            ]
+        );
+        assert!(host.drain_ipc_messages().is_empty());
+
+        // Switch built-in -> owo-ui:// -> artifact -> built-in -> terminal
+        host.show_webview_session(
+            SessionId::new(11),
+            OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?,
+        )?;
+        assert_eq!(host.active_uri(), Some("owo-ui://mux/"));
+        assert!(!host.push_built_in_state_snapshot(&snap, true)?);
+
+        host.open_local_artifact(html_file, "Report".into())?;
+        assert_eq!(host.active_uri(), Some("owo-artifact://local/report.html"));
+
+        host.show_built_in_webview_session(SessionId::new(12), MuxBuiltInSurface::SystemMonitor)?;
+        assert_eq!(host.active_uri(), Some("owo-mux://system-monitor/"));
+        assert!(host.push_built_in_state_snapshot(&snap, false)?);
+
+        assert!(host.show_terminal());
+        assert!(host.is_terminal());
+        assert_eq!(host.last_pushed_snapshot(), None);
         Ok(())
     }
 }

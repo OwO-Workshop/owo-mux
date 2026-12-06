@@ -17,7 +17,7 @@ use crate::domain::{
 use crate::error::CoreError;
 use crate::icon_packs::BuddyIconId;
 use crate::json::{JsonValue, parse_json};
-use crate::owo_ui::OwOUiWebViewTarget;
+use crate::owo_ui::{MuxBuiltInSurface, OwOUiWebViewTarget};
 use crate::runtime::CockpitRuntime;
 use crate::session_backend::SessionBackend;
 use crate::terminal::TerminalBackend;
@@ -83,6 +83,8 @@ pub struct PersistedSession {
     pub agent_profile: Option<String>,
     /// `owo ui` target for a webview Session, restored without a PTY (`None` for terminal Sessions).
     pub webview: Option<OwOUiWebViewTarget>,
+    /// Built-in `owo-mux://` surface for a webview Session, restored without a PTY (`None` for other Sessions).
+    pub built_in_webview: Option<MuxBuiltInSurface>,
 }
 
 /// Display mode of the Left Sessions Sidebar (`Expanded` 264 px or `Condensed` 60 px icon rail).
@@ -386,6 +388,15 @@ pub fn parse_sessions_state(
             && OwOUiWebViewTarget::from_json(raw).is_none()
         {
             eprintln!("owo-mux dropping persisted session {index}: invalid webview target");
+            continue;
+        }
+        if let Some(raw) = item.get("built_in_webview")
+            && !matches!(raw, JsonValue::Null)
+            && MuxBuiltInSurface::from_json(raw).is_none()
+        {
+            eprintln!(
+                "owo-mux dropping persisted session {index}: invalid built_in_webview surface"
+            );
             continue;
         }
         let mut session = parse_persisted_session(item, index)?;
@@ -761,6 +772,7 @@ where
                 folder_id,
                 agent_profile: session.agent_profile.clone(),
                 webview: session.webview.clone(),
+                built_in_webview: session.built_in_webview,
             },
         ));
     }
@@ -960,6 +972,9 @@ fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
     if let Some(webview) = &session.webview {
         map.insert("webview".into(), webview.to_json());
     }
+    if let Some(built_in_webview) = session.built_in_webview {
+        map.insert("built_in_webview".into(), built_in_webview.to_json());
+    }
     JsonValue::Object(map)
 }
 
@@ -1158,6 +1173,15 @@ fn parse_persisted_session(
         })?),
     };
 
+    let built_in_webview = match map.get("built_in_webview") {
+        None | Some(JsonValue::Null) => None,
+        Some(raw) => Some(MuxBuiltInSurface::from_json(raw).ok_or_else(|| {
+            SessionPersistenceError::Parse(format!(
+                "sessions[{index}].built_in_webview must be an allowlisted built-in surface slug"
+            ))
+        })?),
+    };
+
     let user_named = match map.get("user_named") {
         None => false,
         Some(JsonValue::Bool(flag)) => *flag,
@@ -1183,6 +1207,7 @@ fn parse_persisted_session(
         folder_id,
         agent_profile,
         webview,
+        built_in_webview,
     })
 }
 

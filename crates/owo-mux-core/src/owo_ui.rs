@@ -23,18 +23,26 @@ use crate::domain::{Session, SessionId};
 use crate::error::CoreError;
 #[cfg(unix)]
 use crate::host_config::current_euid;
-use crate::json::JsonValue;
+use crate::json::{JsonValue, parse_json};
 use crate::mux_apps::{ConfiguredMuxApp, find_matching_session_for_configured_app};
 use crate::theme::{ThemeColors, format_hex_rgb_color};
 
 /// Custom URI scheme handled by OwO Mux's Center Stage `WKURLSchemeHandler` for `owo ui`.
 pub const OWO_UI_SCHEME: &str = "owo-ui";
+/// Custom URI scheme handled by OwO Mux's Center Stage `WKURLSchemeHandler` for built-in workspace views.
+pub const OWO_MUX_SCHEME: &str = "owo-mux";
 /// Custom URI scheme handled by OwO Mux's Center Stage `WKURLSchemeHandler` for scoped local HTML artifacts.
 pub const OWO_ARTIFACT_SCHEME: &str = "owo-artifact";
 /// Canonical macOS relative path under `$HOME` for `owo ui serve-socket`'s `0600` Unix domain socket.
 pub const OWO_UI_SOCKET_RELATIVE_PATH: &str = "Library/Application Support/owo/ui.sock";
 /// Strict Content-Security-Policy header enforced on every `owo-ui://` response (zero remote network loads).
 pub const OWO_UI_STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+/// Strict Content-Security-Policy header enforced on every in-app `owo-mux://` response (zero network access).
+pub const OWO_MUX_BUILT_IN_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+/// Maximum byte length of a single JS -> Rust IPC payload received from a built-in `owo-mux://` WebView (`64 KiB`).
+pub const MAX_BUILTIN_WEBVIEW_IPC_BYTES: usize = 64 * 1024;
+/// Maximum byte length of a built-in WebView IPC action name.
+pub const MAX_BUILTIN_ACTION_NAME_BYTES: usize = 64;
 /// Maximum request body size accepted for `POST` API calls over `ui.sock` (`64 KiB`, matching `owo-control`'s `ui_guard.rs`).
 pub const OWO_UI_MAX_POST_BODY_BYTES: usize = 64 * 1024;
 /// Maximum HTTP response payload size read from `ui.sock` (`4 MiB` fail-closed bound).
@@ -247,6 +255,280 @@ impl OwOUiWebViewTarget {
     }
 }
 
+/// Compile-time allowlist of built-in OwO Mux workspace views served in-app via `owo-mux://<slug>/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MuxBuiltInSurface {
+    /// Full-window Kanban board view (`owo-mux://kanban/`).
+    Kanban,
+    /// Full-window System Monitor view (`owo-mux://system-monitor/`).
+    SystemMonitor,
+    /// Full-window Session Tracker view (`owo-mux://session-tracker/`).
+    SessionTracker,
+}
+
+impl MuxBuiltInSurface {
+    /// Canonical ordered list of every built-in `owo-mux://` surface.
+    pub const ALL: [Self; 3] = [Self::Kanban, Self::SystemMonitor, Self::SessionTracker];
+
+    /// Parses a canonical built-in surface slug (`kanban`, `system-monitor`, `session-tracker`), rejecting arbitrary values.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "kanban" => Some(Self::Kanban),
+            "system-monitor" => Some(Self::SystemMonitor),
+            "session-tracker" => Some(Self::SessionTracker),
+            _ => None,
+        }
+    }
+
+    /// Lowercase URL-safe slug used as the `owo-mux://<slug>/` authority and JSON wire value.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Kanban => "kanban",
+            Self::SystemMonitor => "system-monitor",
+            Self::SessionTracker => "session-tracker",
+        }
+    }
+
+    /// Alias for [`Self::slug`] matching `OwOUiSurface::as_str`.
+    pub const fn as_str(self) -> &'static str {
+        self.slug()
+    }
+
+    /// Canonical route path (`/<slug>`) for this built-in surface.
+    pub const fn route(self) -> &'static str {
+        match self {
+            Self::Kanban => "/kanban",
+            Self::SystemMonitor => "/system-monitor",
+            Self::SessionTracker => "/session-tracker",
+        }
+    }
+
+    /// Human-readable display title rendered in the Sidebar Session row and Center Stage header.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Kanban => "Kanban",
+            Self::SystemMonitor => "System Monitor",
+            Self::SessionTracker => "Session Tracker",
+        }
+    }
+
+    /// Alias for [`Self::title`] matching `OwOUiSurface::label`.
+    pub const fn label(self) -> &'static str {
+        self.title()
+    }
+
+    /// Canonical entry URI (`owo-mux://<slug>/`) loaded into Center Stage `WKWebView`.
+    pub fn uri(self) -> String {
+        format!("{OWO_MUX_SCHEME}://{}/", self.slug())
+    }
+
+    /// Serializes this built-in surface to its canonical JSON string representation.
+    pub fn to_json(self) -> JsonValue {
+        JsonValue::String(self.slug().to_string())
+    }
+
+    /// Deserializes a built-in surface from a JSON string value.
+    pub fn from_json(value: &JsonValue) -> Option<Self> {
+        value.as_str().and_then(Self::parse)
+    }
+}
+
+impl fmt::Display for MuxBuiltInSurface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}
+
+/// Typed JS -> Rust IPC message sent by a built-in `owo-mux://` WebView via `window.ipc.postMessage`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BuiltInWebViewMessage {
+    /// Sent by the built-in page once its DOM and `window.__owoMuxUpdate` handler are ready.
+    Ready {
+        /// Built-in surface that finished loading.
+        surface: MuxBuiltInSurface,
+    },
+    /// Requests a fresh state snapshot push for `surface`.
+    RequestRefresh {
+        /// Built-in surface requesting a refresh.
+        surface: MuxBuiltInSurface,
+    },
+    /// Requests focusing an existing Session in `CockpitShell`.
+    FocusSession {
+        /// Target Session identifier to focus.
+        session_id: SessionId,
+    },
+    /// Requests closing the active built-in WebView Session for `surface`.
+    CloseSurface {
+        /// Built-in surface requesting close.
+        surface: MuxBuiltInSurface,
+    },
+    /// Validated extensible surface action (`name` restricted to `[a-z0-9_-]`) for follow-up views.
+    Action {
+        /// Built-in surface emitting the action.
+        surface: MuxBuiltInSurface,
+        /// Validated lowercase action identifier.
+        name: String,
+        /// Structured JSON payload attached to the action (defaults to `JsonValue::Null`).
+        payload: JsonValue,
+    },
+}
+
+/// Validates a built-in WebView IPC action identifier (`1..=64` ASCII `[a-z0-9_-]`).
+fn validate_built_in_action_name(raw: &str) -> Result<String, CoreError> {
+    if raw.is_empty()
+        || raw.len() > MAX_BUILTIN_ACTION_NAME_BYTES
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(CoreError::InvalidConfig {
+            key: "ipc.name".into(),
+            message: format!(
+                "invalid built-in webview action name `{}` (expected 1..={MAX_BUILTIN_ACTION_NAME_BYTES} chars of [a-z0-9_-])",
+                raw.escape_default()
+            ),
+        });
+    }
+    Ok(raw.to_string())
+}
+
+impl BuiltInWebViewMessage {
+    /// Parses and validates a raw UTF-8 JSON IPC payload from `window.ipc.postMessage`.
+    pub fn from_json_str(raw: &str) -> Result<Self, CoreError> {
+        if raw.len() > MAX_BUILTIN_WEBVIEW_IPC_BYTES {
+            return Err(CoreError::InvalidConfig {
+                key: "ipc".into(),
+                message: format!(
+                    "built-in webview IPC payload exceeds {MAX_BUILTIN_WEBVIEW_IPC_BYTES} bytes"
+                ),
+            });
+        }
+        let value = parse_json(raw).map_err(|err| CoreError::InvalidConfig {
+            key: "ipc".into(),
+            message: format!("invalid JSON in built-in webview IPC message: {err}"),
+        })?;
+        Self::from_json(&value)
+    }
+
+    /// Parses and validates a structured `JsonValue` IPC message.
+    pub fn from_json(value: &JsonValue) -> Result<Self, CoreError> {
+        let obj = value.as_object().ok_or_else(|| CoreError::InvalidConfig {
+            key: "ipc".into(),
+            message: "built-in webview IPC message must be a JSON object".into(),
+        })?;
+        let kind = obj
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| CoreError::InvalidConfig {
+                key: "ipc.type".into(),
+                message: "built-in webview IPC message requires a string `type`".into(),
+            })?;
+        let parse_surface = || {
+            obj.get("surface")
+                .and_then(MuxBuiltInSurface::from_json)
+                .ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.surface".into(),
+                    message: "built-in webview IPC message requires a valid `surface`".into(),
+                })
+        };
+        match kind {
+            "ready" => Ok(Self::Ready {
+                surface: parse_surface()?,
+            }),
+            "request_refresh" => Ok(Self::RequestRefresh {
+                surface: parse_surface()?,
+            }),
+            "focus_session" => {
+                let raw_id = obj
+                    .get("session_id")
+                    .and_then(JsonValue::as_u64)
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.session_id".into(),
+                        message: "focus_session requires a positive integer `session_id`".into(),
+                    })?;
+                Ok(Self::FocusSession {
+                    session_id: SessionId::new(raw_id),
+                })
+            }
+            "close_surface" => Ok(Self::CloseSurface {
+                surface: parse_surface()?,
+            }),
+            "action" => {
+                let surface = parse_surface()?;
+                let raw_name = obj
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.name".into(),
+                        message: "action requires a string `name`".into(),
+                    })?;
+                let name = validate_built_in_action_name(raw_name)?;
+                let payload = obj.get("payload").cloned().unwrap_or(JsonValue::Null);
+                Ok(Self::Action {
+                    surface,
+                    name,
+                    payload,
+                })
+            }
+            other => Err(CoreError::InvalidConfig {
+                key: "ipc.type".into(),
+                message: format!(
+                    "unknown built-in webview IPC message type `{}`",
+                    other.escape_default()
+                ),
+            }),
+        }
+    }
+
+    /// Serializes this typed IPC message to its canonical JSON wire representation.
+    pub fn to_json(&self) -> JsonValue {
+        let mut map = std::collections::BTreeMap::new();
+        match self {
+            Self::Ready { surface } => {
+                map.insert("type".into(), JsonValue::String("ready".into()));
+                map.insert("surface".into(), surface.to_json());
+            }
+            Self::RequestRefresh { surface } => {
+                map.insert("type".into(), JsonValue::String("request_refresh".into()));
+                map.insert("surface".into(), surface.to_json());
+            }
+            Self::FocusSession { session_id } => {
+                map.insert("type".into(), JsonValue::String("focus_session".into()));
+                map.insert(
+                    "session_id".into(),
+                    crate::control::session_id_to_json(*session_id),
+                );
+            }
+            Self::CloseSurface { surface } => {
+                map.insert("type".into(), JsonValue::String("close_surface".into()));
+                map.insert("surface".into(), surface.to_json());
+            }
+            Self::Action {
+                surface,
+                name,
+                payload,
+            } => {
+                map.insert("type".into(), JsonValue::String("action".into()));
+                map.insert("surface".into(), surface.to_json());
+                map.insert("name".into(), JsonValue::String(name.clone()));
+                map.insert("payload".into(), payload.clone());
+            }
+        }
+        JsonValue::Object(map)
+    }
+}
+
+/// Encodes a safe JavaScript snippet that pushes `snapshot` into `window.__owoMuxUpdate(snapshot)`.
+pub fn encode_built_in_webview_update_script(snapshot: &JsonValue) -> String {
+    let serialized = snapshot
+        .to_json_string()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+        .replace("</", "<\\/");
+    format!("window.__owoMuxUpdate && window.__owoMuxUpdate({serialized});")
+}
+
 /// Active view occupying the Center Stage main pane (either the live Terminal or a pooled `WKWebView`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum CenterStageView {
@@ -259,6 +541,13 @@ pub enum CenterStageView {
         session_id: SessionId,
         /// Surface and route the Session shows.
         target: OwOUiWebViewTarget,
+    },
+    /// The active Session is a built-in in-app `owo-mux://` webview Session (no external server).
+    BuiltInWebViewSession {
+        /// The built-in webview Session this view belongs to.
+        session_id: SessionId,
+        /// Built-in workspace surface rendered in-app.
+        surface: MuxBuiltInSurface,
     },
     /// Validated local HTML artifact rendered inside Center Stage via scoped `owo-artifact://`.
     Artifact {
@@ -275,19 +564,38 @@ impl CenterStageView {
         matches!(self, Self::Terminal)
     }
 
-    /// Returns the active `OwOUiSurface`, or `None` when Terminal or Artifact is active.
+    /// Returns the active `OwOUiSurface`, or `None` when Terminal, built-in, or Artifact is active.
     pub const fn surface(&self) -> Option<OwOUiSurface> {
         match self {
             Self::WebViewSession { target, .. } => Some(target.surface),
+            Self::Terminal | Self::BuiltInWebViewSession { .. } | Self::Artifact { .. } => None,
+        }
+    }
+
+    /// Returns the active built-in `MuxBuiltInSurface`, or `None` for other views.
+    pub const fn built_in_surface(&self) -> Option<MuxBuiltInSurface> {
+        match self {
+            Self::BuiltInWebViewSession { surface, .. } => Some(*surface),
+            Self::Terminal | Self::WebViewSession { .. } | Self::Artifact { .. } => None,
+        }
+    }
+
+    /// Returns the owning `SessionId` when this view is a WebView Session (`owo-ui://` or `owo-mux://`).
+    pub const fn webview_session_id(&self) -> Option<SessionId> {
+        match self {
+            Self::WebViewSession { session_id, .. }
+            | Self::BuiltInWebViewSession { session_id, .. } => Some(*session_id),
             Self::Terminal | Self::Artifact { .. } => None,
         }
     }
 
-    /// Returns the active local Artifact file path, or `None` when Terminal or `owo-ui` is active.
+    /// Returns the active local Artifact file path, or `None` when Terminal or a WebView Session is active.
     pub fn artifact_path(&self) -> Option<&Path> {
         match self {
             Self::Artifact { path, .. } => Some(path.as_path()),
-            Self::Terminal | Self::WebViewSession { .. } => None,
+            Self::Terminal
+            | Self::WebViewSession { .. }
+            | Self::BuiltInWebViewSession { .. } => None,
         }
     }
 
@@ -296,6 +604,7 @@ impl CenterStageView {
         match self {
             Self::Terminal => "Terminal".to_string(),
             Self::WebViewSession { target, .. } => target.title(),
+            Self::BuiltInWebViewSession { surface, .. } => surface.title().to_string(),
             Self::Artifact { title, path } => {
                 let trimmed = title.trim();
                 if !trimmed.is_empty() {
@@ -310,11 +619,12 @@ impl CenterStageView {
         }
     }
 
-    /// Stable lowercase wire kind string (`terminal`, `webview_session`, or `artifact`) for `get_state`.
+    /// Stable lowercase wire kind string (`terminal`, `webview_session`, `built_in_webview_session`, or `artifact`) for `get_state`.
     pub const fn kind_str(&self) -> &'static str {
         match self {
             Self::Terminal => "terminal",
             Self::WebViewSession { .. } => "webview_session",
+            Self::BuiltInWebViewSession { .. } => "built_in_webview_session",
             Self::Artifact { .. } => "artifact",
         }
     }
@@ -330,6 +640,13 @@ impl CenterStageView {
                 None => JsonValue::Null,
             },
         );
+        map.insert(
+            "built_in_surface".into(),
+            match self.built_in_surface() {
+                Some(surface) => surface.to_json(),
+                None => JsonValue::Null,
+            },
+        );
         let (session_id, path) = match self {
             Self::WebViewSession { session_id, target } => (
                 crate::control::session_id_to_json(*session_id),
@@ -337,6 +654,10 @@ impl CenterStageView {
                     .path
                     .as_ref()
                     .map_or(JsonValue::Null, |path| JsonValue::String(path.clone())),
+            ),
+            Self::BuiltInWebViewSession { session_id, .. } => (
+                crate::control::session_id_to_json(*session_id),
+                JsonValue::Null,
             ),
             Self::Terminal | Self::Artifact { .. } => (JsonValue::Null, JsonValue::Null),
         };
@@ -354,12 +675,24 @@ impl CenterStageView {
     }
 }
 
-/// Center Stage view a Session owns: `WebViewSession` for an `owo ui` webview Session, else `Terminal`.
+/// Center Stage view a Session owns: `BuiltInWebViewSession` for an `owo-mux://` Session, `WebViewSession` for `owo-ui://`, else `Terminal`.
 pub fn center_view_for_session(session: Option<&Session>) -> CenterStageView {
-    match session.and_then(|session| Some((session.id, session.webview.clone()?))) {
-        Some((session_id, target)) => CenterStageView::WebViewSession { session_id, target },
-        None => CenterStageView::Terminal,
+    let Some(session) = session else {
+        return CenterStageView::Terminal;
+    };
+    if let Some(surface) = session.built_in_webview {
+        return CenterStageView::BuiltInWebViewSession {
+            session_id: session.id,
+            surface,
+        };
     }
+    if let Some(target) = session.webview.clone() {
+        return CenterStageView::WebViewSession {
+            session_id: session.id,
+            target,
+        };
+    }
+    CenterStageView::Terminal
 }
 
 /// Decoded HTTP/1.1 response received over `ui.sock`, always paired with `OWO_UI_STRICT_CSP`.
@@ -491,6 +824,70 @@ pub fn parse_owo_ui_request_target(uri: &str) -> Result<(OwOUiSurface, String), 
         None => mapped_path,
     };
     Ok((surface, target))
+}
+
+/// Parses and fail-closed validates an `owo-mux://<slug>/` URI into a [`MuxBuiltInSurface`].
+pub fn parse_owo_mux_request_surface(uri: &str) -> Result<MuxBuiltInSurface, CoreError> {
+    if uri.is_empty() || contains_control_or_backslash(uri) {
+        return Err(CoreError::backend(
+            "owo-mux URI",
+            "URI is empty or contains forbidden control/backslash bytes",
+        ));
+    }
+
+    let without_fragment = uri.split('#').next().unwrap_or(uri);
+    let prefix = format!("{OWO_MUX_SCHEME}://");
+    let head = without_fragment
+        .get(..prefix.len())
+        .ok_or_else(|| CoreError::backend("owo-mux URI", "URI must use the owo-mux:// scheme"))?;
+    if !head.eq_ignore_ascii_case(&prefix) {
+        return Err(CoreError::backend(
+            "owo-mux URI",
+            "URI must use the owo-mux:// scheme",
+        ));
+    }
+    let after_scheme = &without_fragment[prefix.len()..];
+    let authority_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return Err(CoreError::backend(
+            "owo-mux URI",
+            "URI authority must be a bare allowed owo-mux surface slug",
+        ));
+    }
+    let surface = MuxBuiltInSurface::parse(authority).ok_or_else(|| {
+        CoreError::backend(
+            "owo-mux URI",
+            format!("unknown owo-mux built-in surface `{authority}`"),
+        )
+    })?;
+
+    let remainder = &after_scheme[authority_end..];
+    let (raw_path, raw_query) = match remainder.find('?') {
+        Some(idx) => (&remainder[..idx], Some(&remainder[idx + 1..])),
+        None => (remainder, None),
+    };
+    if contains_forbidden_percent_encoding(raw_path) || path_has_traversal_segment(raw_path) {
+        return Err(CoreError::backend(
+            "owo-mux URI",
+            "URI path contains forbidden traversal or encoded path separators",
+        ));
+    }
+    if let Some(query) = raw_query
+        && contains_forbidden_percent_encoding(query)
+    {
+        return Err(CoreError::backend(
+            "owo-mux URI",
+            "URI query contains forbidden encoded path traversal bytes",
+        ));
+    }
+    if !raw_path.is_empty() && raw_path != "/" {
+        return Err(CoreError::backend(
+            "owo-mux URI",
+            format!("unsupported owo-mux subpath `{raw_path}`"),
+        ));
+    }
+    Ok(surface)
 }
 
 /// Builds the canonical scoped `owo-artifact://local/<encoded-relative-path>` URI for a local HTML entry file.
@@ -1236,6 +1633,113 @@ code {{ font-family: ui-monospace, \"SF Mono\", Menlo, monospace; font-size: 12p
     )
 }
 
+/// Renders the in-app HTML/CSS/JS shell for a built-in `owo-mux://` surface with active theme CSS variables and live bridge hooks.
+pub fn render_built_in_surface_html(surface: MuxBuiltInSurface, theme: ThemeColors) -> String {
+    let bg_window = format_hex_rgb_color(theme.bg_window);
+    let bg_panel = format_hex_rgb_color(theme.bg_panel);
+    let bg_surface = format_hex_rgb_color(theme.bg_surface);
+    let bg_surface_hover = format_hex_rgb_color(theme.bg_surface_hover);
+    let border_subtle = format_hex_rgb_color(theme.border_subtle);
+    let border_accent = format_hex_rgb_color(theme.border_accent);
+    let accent = format_hex_rgb_color(theme.accent_primary);
+    let text_primary = format_hex_rgb_color(theme.text_primary);
+    let text_secondary = format_hex_rgb_color(theme.text_secondary);
+    let text_muted = format_hex_rgb_color(theme.text_muted);
+    let status_running = format_hex_rgb_color(theme.status_running);
+    let status_attention = format_hex_rgb_color(theme.status_attention);
+    let status_error = format_hex_rgb_color(theme.status_error);
+
+    let title = escape_html_text(surface.title());
+    let uri = escape_html_text(&surface.uri());
+    let slug = surface.slug();
+
+    format!(
+        "<!DOCTYPE html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<title>{title} — OwO Mux</title>\n\
+<style>\n\
+:root {{\n\
+  color-scheme: dark light;\n\
+  --owo-bg-window: {bg_window};\n\
+  --owo-bg-panel: {bg_panel};\n\
+  --owo-bg-surface: {bg_surface};\n\
+  --owo-bg-surface-hover: {bg_surface_hover};\n\
+  --owo-border-subtle: {border_subtle};\n\
+  --owo-border-accent: {border_accent};\n\
+  --owo-accent-primary: {accent};\n\
+  --owo-text-primary: {text_primary};\n\
+  --owo-text-secondary: {text_secondary};\n\
+  --owo-text-muted: {text_muted};\n\
+  --owo-status-running: {status_running};\n\
+  --owo-status-attention: {status_attention};\n\
+  --owo-status-error: {status_error};\n\
+}}\n\
+* {{ box-sizing: border-box; }}\n\
+html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: var(--owo-bg-window); color: var(--owo-text-primary); font-family: -apple-system, BlinkMacSystemFont, \"SF Pro Text\", sans-serif; }}\n\
+main {{ max-width: 960px; margin: 0 auto; padding: 28px 32px; display: flex; flex-direction: column; gap: 16px; }}\n\
+header {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--owo-border-subtle); padding-bottom: 14px; }}\n\
+.eyebrow {{ font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--owo-accent-primary); font-weight: 600; }}\n\
+h1 {{ margin: 4px 0 0 0; font-size: 20px; font-weight: 600; color: var(--owo-text-primary); }}\n\
+.actions {{ display: flex; gap: 8px; }}\n\
+button {{ background: var(--owo-bg-surface); color: var(--owo-text-primary); border: 1px solid var(--owo-border-subtle); border-radius: 6px; padding: 6px 12px; font-size: 12px; cursor: pointer; }}\n\
+button:hover {{ background: var(--owo-bg-surface-hover); border-color: var(--owo-border-accent); }}\n\
+.card {{ background: var(--owo-bg-surface); border: 1px solid var(--owo-border-subtle); border-radius: 10px; padding: 16px 20px; }}\n\
+.status {{ font-size: 12px; color: var(--owo-text-secondary); margin: 0 0 10px 0; }}\n\
+pre {{ margin: 0; padding: 12px; background: var(--owo-bg-panel); border: 1px solid var(--owo-border-subtle); border-radius: 6px; font-family: ui-monospace, \"SF Mono\", Menlo, monospace; font-size: 12px; color: var(--owo-text-secondary); overflow: auto; max-height: 60vh; white-space: pre-wrap; word-break: break-word; }}\n\
+</style>\n\
+</head>\n\
+<body data-owo-surface=\"{slug}\">\n\
+<main>\n\
+<header>\n\
+  <div>\n\
+    <div class=\"eyebrow\">Built-in Surface · {uri}</div>\n\
+    <h1>{title}</h1>\n\
+  </div>\n\
+  <div class=\"actions\">\n\
+    <button id=\"owo-refresh-btn\" type=\"button\">Refresh</button>\n\
+  </div>\n\
+</header>\n\
+<section class=\"card\">\n\
+  <p id=\"owo-status\" class=\"status\">Waiting for live state snapshot…</p>\n\
+  <pre id=\"owo-state-json\">{{}}</pre>\n\
+</section>\n\
+</main>\n\
+<script>\n\
+(function() {{\n\
+  const SURFACE = \"{slug}\";\n\
+  const statusEl = document.getElementById(\"owo-status\");\n\
+  const stateEl = document.getElementById(\"owo-state-json\");\n\
+  const refreshBtn = document.getElementById(\"owo-refresh-btn\");\n\
+  function postIpc(msg) {{\n\
+    if (window.ipc && typeof window.ipc.postMessage === \"function\") {{\n\
+      window.ipc.postMessage(JSON.stringify(msg));\n\
+    }}\n\
+  }}\n\
+  window.__owoMuxPost = postIpc;\n\
+  window.__owoMuxUpdate = function(snapshot) {{\n\
+    if (statusEl) {{\n\
+      statusEl.textContent = \"Live state synced\";\n\
+    }}\n\
+    if (stateEl) {{\n\
+      stateEl.textContent = JSON.stringify(snapshot, null, 2);\n\
+    }}\n\
+  }};\n\
+  if (refreshBtn) {{\n\
+    refreshBtn.addEventListener(\"click\", function() {{\n\
+      postIpc({{ type: \"request_refresh\", surface: SURFACE }});\n\
+    }});\n\
+  }}\n\
+  postIpc({{ type: \"ready\", surface: SURFACE }});\n\
+}})();\n\
+</script>\n\
+</body>\n\
+</html>\n"
+    )
+}
+
 /// Target opened when clicking an entry in the Left Sidebar `MENUS` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarMenuTarget {
@@ -1404,7 +1908,9 @@ fn center_tab_to_sidebar_menu_item(
     active_center_view: &CenterStageView,
 ) -> Option<SidebarMenuItem> {
     match tab {
-        CenterStageView::Terminal | CenterStageView::WebViewSession { .. } => None,
+        CenterStageView::Terminal
+        | CenterStageView::WebViewSession { .. }
+        | CenterStageView::BuiltInWebViewSession { .. } => None,
         CenterStageView::Artifact { path, title } => {
             let display_title = tab.title();
             Some(SidebarMenuItem {

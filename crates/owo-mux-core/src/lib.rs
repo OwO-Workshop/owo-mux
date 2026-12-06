@@ -280,17 +280,19 @@ pub use notifications::{
 #[cfg(unix)]
 pub use owo_ui::validate_owo_ui_socket_path_before_connect;
 pub use owo_ui::{
-    CenterStageView, OWO_ARTIFACT_SCHEME, OWO_UI_MAX_POST_BODY_BYTES, OWO_UI_MAX_RESPONSE_BYTES,
-    OWO_UI_SCHEME, OWO_UI_SOCKET_IO_TIMEOUT_MS, OWO_UI_SOCKET_RELATIVE_PATH,
-    OWO_UI_SOCKET_SECURITY_CONTEXT, OWO_UI_SOCKET_UNAVAILABLE_CONTEXT, OWO_UI_STRICT_CSP,
-    OpenCenterTabList, OwOUiHttpResponse, OwOUiSurface, OwOUiWebViewTarget, SidebarMenuItem,
-    SidebarMenuTarget, build_owo_artifact_uri, build_sidebar_app_menu_items,
-    build_sidebar_menu_items, center_view_for_session, default_owo_ui_socket_path,
-    default_owo_ui_socket_path_from, fetch_owo_ui_unix_socket, format_owo_ui_http_request,
+    BuiltInWebViewMessage, CenterStageView, MAX_BUILTIN_ACTION_NAME_BYTES,
+    MAX_BUILTIN_WEBVIEW_IPC_BYTES, MuxBuiltInSurface, OWO_ARTIFACT_SCHEME, OWO_MUX_BUILT_IN_CSP,
+    OWO_MUX_SCHEME, OWO_UI_MAX_POST_BODY_BYTES, OWO_UI_MAX_RESPONSE_BYTES, OWO_UI_SCHEME,
+    OWO_UI_SOCKET_IO_TIMEOUT_MS, OWO_UI_SOCKET_RELATIVE_PATH, OWO_UI_SOCKET_SECURITY_CONTEXT,
+    OWO_UI_SOCKET_UNAVAILABLE_CONTEXT, OWO_UI_STRICT_CSP, OpenCenterTabList, OwOUiHttpResponse,
+    OwOUiSurface, OwOUiWebViewTarget, SidebarMenuItem, SidebarMenuTarget, build_owo_artifact_uri,
+    build_sidebar_app_menu_items, build_sidebar_menu_items, center_view_for_session,
+    default_owo_ui_socket_path, default_owo_ui_socket_path_from,
+    encode_built_in_webview_update_script, fetch_owo_ui_unix_socket, format_owo_ui_http_request,
     is_owo_ui_socket_unavailable_error, parse_owo_artifact_request_path,
-    parse_owo_ui_http_response, parse_owo_ui_request_target, render_owo_ui_offline_fallback_html,
-    resolve_owo_cli_binary, resolve_owo_cli_binary_in, resolve_scoped_artifact_file,
-    validate_owo_ui_route_path,
+    parse_owo_mux_request_surface, parse_owo_ui_http_response, parse_owo_ui_request_target,
+    render_built_in_surface_html, render_owo_ui_offline_fallback_html, resolve_owo_cli_binary,
+    resolve_owo_cli_binary_in, resolve_scoped_artifact_file, validate_owo_ui_route_path,
 };
 pub use palette::{
     DEFAULT_MAX_PALETTE_RESULTS, FuzzyMatch, MAX_PALETTE_QUERY_CHARS,
