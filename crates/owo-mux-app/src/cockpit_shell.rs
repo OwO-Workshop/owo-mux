@@ -13121,14 +13121,12 @@ impl CockpitShell {
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         let (session_id, created) = self.runtime.open_webview_session(target)?;
-        let activate_external_app = window.is_some();
         self.finish_session_focus_change(
             created || previous_active != Some(session_id),
             window,
-            activate_external_app,
+            false,
             cx,
         );
-        self.sync_stage_rect_sessions();
         self.notify_panels(
             PanelDirtyMask::SIDEBAR
                 .union(PanelDirtyMask::TERMINAL)
@@ -13149,14 +13147,12 @@ impl CockpitShell {
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         let (session_id, created) = self.runtime.open_built_in_webview_session(surface)?;
-        let activate_external_app = window.is_some();
         self.finish_session_focus_change(
             created || previous_active != Some(session_id),
             window,
-            activate_external_app,
+            false,
             cx,
         );
-        self.sync_stage_rect_sessions();
         self.notify_panels(
             PanelDirtyMask::SIDEBAR
                 .union(PanelDirtyMask::TERMINAL)
