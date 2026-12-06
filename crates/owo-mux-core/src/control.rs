@@ -1247,6 +1247,10 @@ pub struct StatusBarSettingsUpdate {
     pub show_pace: Option<bool>,
     /// Optional toggle for active subagent count (`⚡2`).
     pub show_subagents: Option<bool>,
+    /// Optional toggle for the active Session folder basename in the center group.
+    pub show_folder: Option<bool>,
+    /// Optional toggle for the Daily Audit button in the center group.
+    pub show_audit_button: Option<bool>,
     /// Optional toggle for the right-hand clickable System Monitor / Keep Alive pill.
     pub show_system_summary: Option<bool>,
 }
@@ -1260,6 +1264,8 @@ impl StatusBarSettingsUpdate {
             && self.show_7d_quota.is_none()
             && self.show_pace.is_none()
             && self.show_subagents.is_none()
+            && self.show_folder.is_none()
+            && self.show_audit_button.is_none()
             && self.show_system_summary.is_none()
     }
 
@@ -1282,6 +1288,12 @@ impl StatusBarSettingsUpdate {
         }
         if let Some(enabled) = self.show_subagents {
             target.show_subagents = enabled;
+        }
+        if let Some(enabled) = self.show_folder {
+            target.show_folder = enabled;
+        }
+        if let Some(enabled) = self.show_audit_button {
+            target.show_audit_button = enabled;
         }
         if let Some(enabled) = self.show_system_summary {
             target.show_system_summary = enabled;
@@ -2322,6 +2334,8 @@ impl ControlCommand {
                         "status_bar_show_7d_quota",
                         "status_bar_show_pace",
                         "status_bar_show_subagents",
+                        "status_bar_show_folder",
+                        "status_bar_show_audit_button",
                         "status_bar_show_system_summary",
                         "terminal",
                         "reset_terminal_defaults",
@@ -4015,6 +4029,15 @@ impl ControlCommand {
                 if let Some(enabled) = status_bar.show_subagents {
                     map.insert("status_bar_show_subagents".into(), JsonValue::Bool(enabled));
                 }
+                if let Some(enabled) = status_bar.show_folder {
+                    map.insert("status_bar_show_folder".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = status_bar.show_audit_button {
+                    map.insert(
+                        "status_bar_show_audit_button".into(),
+                        JsonValue::Bool(enabled),
+                    );
+                }
                 if let Some(enabled) = status_bar.show_system_summary {
                     map.insert(
                         "status_bar_show_system_summary".into(),
@@ -4762,6 +4785,8 @@ fn parse_status_bar_settings_update(
                     "show_7d_quota",
                     "show_pace",
                     "show_subagents",
+                    "show_folder",
+                    "show_audit_button",
                     "show_system_summary",
                 ],
             )?;
@@ -4816,6 +4841,20 @@ fn parse_status_bar_settings_update(
             "status_bar_show_subagents",
             "show_subagents",
             optional_bool(tool, args, "status_bar_show_subagents")?,
+            nested_map,
+        )?,
+        show_folder: merge_status_bar_bool(
+            tool,
+            "status_bar_show_folder",
+            "show_folder",
+            optional_bool(tool, args, "status_bar_show_folder")?,
+            nested_map,
+        )?,
+        show_audit_button: merge_status_bar_bool(
+            tool,
+            "status_bar_show_audit_button",
+            "show_audit_button",
+            optional_bool(tool, args, "status_bar_show_audit_button")?,
             nested_map,
         )?,
         show_system_summary: merge_status_bar_bool(
@@ -8873,7 +8912,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "status_bar",
                         SchemaType::Scalar("object"),
-                        "Optional nested Bottom Status Bar patch object (keys: visible, show_context_window, show_5h_quota, show_7d_quota, show_pace, show_subagents, show_system_summary)",
+                        "Optional nested Bottom Status Bar patch object (keys: visible, show_context_window, show_5h_quota, show_7d_quota, show_pace, show_subagents, show_folder, show_audit_button, show_system_summary)",
                     ),
                     (
                         "status_bar_visible",
@@ -8904,6 +8943,16 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "status_bar_show_subagents",
                         SchemaType::Scalar("boolean"),
                         "Show or hide active subagent count in the Bottom Status Bar",
+                    ),
+                    (
+                        "status_bar_show_folder",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide the active Session folder basename in the Bottom Status Bar",
+                    ),
+                    (
+                        "status_bar_show_audit_button",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide the Daily Audit button in the Bottom Status Bar",
                     ),
                     (
                         "status_bar_show_system_summary",

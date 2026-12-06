@@ -4093,6 +4093,10 @@ fn cli_status_bar_settings_flags_parse_validate_and_round_trip_over_socket() -> 
         "false".into(),
         "--status-bar-show-subagents".into(),
         "true".into(),
+        "--status-bar-show-folder".into(),
+        "false".into(),
+        "--status-bar-show-audit-button".into(),
+        "false".into(),
         "--status-bar-show-system-summary".into(),
         "false".into(),
     ])?;
@@ -4124,6 +4128,8 @@ fn cli_status_bar_settings_flags_parse_validate_and_round_trip_over_socket() -> 
                     show_7d_quota: Some(false),
                     show_pace: Some(false),
                     show_subagents: Some(true),
+                    show_folder: Some(false),
+                    show_audit_button: Some(false),
                     show_system_summary: Some(false),
                 },
                 terminal: Box::default(),
@@ -4182,6 +4188,10 @@ fn cli_status_bar_settings_flags_parse_validate_and_round_trip_over_socket() -> 
         "false",
         "--status-bar-show-pace",
         "false",
+        "--status-bar-show-folder",
+        "false",
+        "--status-bar-show-audit-button",
+        "false",
         "--status-bar-show-system-summary",
         "false",
         "--socket",
@@ -4195,6 +4205,14 @@ fn cli_status_bar_settings_flags_parse_validate_and_round_trip_over_socket() -> 
     assert_eq!(sb.get("visible").and_then(JsonValue::as_bool), Some(false));
     assert_eq!(
         sb.get("show_pace").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        sb.get("show_folder").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        sb.get("show_audit_button").and_then(JsonValue::as_bool),
         Some(false)
     );
     assert_eq!(

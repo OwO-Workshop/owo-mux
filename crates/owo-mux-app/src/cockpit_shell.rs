@@ -77,7 +77,8 @@ use owo_mux_core::{
     merge_session_telemetry_with_structured, normalize_html_artifact_path,
     open_artifact_in_browser_response, open_ui_surface_response, parse_local_pack_character_id,
     persisted_adoption_target_index, plan_worktree_dispatch_with_registry,
-    probe_speak_store_fingerprint, project_status_bar_audit_pill, project_status_bar_for_agent,
+    probe_speak_store_fingerprint, project_status_bar_audit_pill, project_status_bar_folder_name,
+    project_status_bar_for_agent,
     quota_provider_for_agent, record_dismissed_remote_pane, remove_remote_host_from_config_path,
     remove_remote_host_from_config_path_with_legacy, resolve_active_context_plugin,
     resolve_active_session_repo, resolve_addon_lifecycle_command, resolve_and_parse_ghostty_import,
@@ -9280,6 +9281,14 @@ impl CockpitShell {
         }
         self.persist_settings_now();
         self.sync_status_bar_usage_poll_task(cx);
+        if self.app_settings.status_bar.allows_audit_button() {
+            self.maybe_refresh_active_daily_audit(false, cx);
+        }
+        if !self.is_status_bar_audit_pill_visible() {
+            self.status_bar_breathing_next_ms = None;
+        }
+        self.reschedule_deadline_timer(cx);
+        self.notify_panels(PanelDirtyMask::STATUS_BAR, cx);
         cx.notify();
     }
 
@@ -19493,6 +19502,10 @@ impl CockpitShell {
             None,
             quota_pool_badge,
         )?;
+        view.folder_name = project_status_bar_folder_name(
+            active_session.and_then(|session| session.working_directory.as_deref()),
+            effective_status_bar.show_folder,
+        );
         view.audit_pill = self.active_status_bar_audit_pill();
         if self.lid_sleep.state.lid_sleep_disabled()
             && let Some(pill) = view.system_pill.as_mut()
@@ -19520,9 +19533,9 @@ impl CockpitShell {
         )
     }
 
-    /// Returns the active Session's projected `StatusBarAuditPill` when visible and overdue/due-soon.
+    /// Returns the active Session's projected `StatusBarAuditPill` when visible, enabled, and overdue/due-soon.
     fn active_status_bar_audit_pill(&self) -> Option<StatusBarAuditPill> {
-        if !self.app_settings.status_bar.visible {
+        if !self.app_settings.status_bar.allows_audit_button() {
             return None;
         }
         let (_, _, _, key) = self.active_daily_audit_target()?;
@@ -19534,13 +19547,17 @@ impl CockpitShell {
 
     /// Returns `true` when the Bottom Status Bar is visible and currently displays a breathing Daily Audit button.
     fn is_status_bar_audit_pill_visible(&self) -> bool {
-        self.app_settings.status_bar.visible && self.active_status_bar_audit_pill().is_some()
+        self.app_settings.status_bar.allows_audit_button()
+            && self.active_status_bar_audit_pill().is_some()
     }
 
     /// Spawns a deduplicated Utility-QoS probe of `$OWO_HOME/audits/` for the active Session's Host and repo
     /// when missing, stale (`>= 10 min`), or across a midnight rollover (strictly 0 Hz when unfocused or in `sim_mode`).
     fn maybe_refresh_active_daily_audit(&mut self, force: bool, cx: &mut Context<Self>) {
-        if self.sim_mode || !self.window_is_active || !self.app_settings.status_bar.visible {
+        if self.sim_mode
+            || !self.window_is_active
+            || !self.app_settings.status_bar.allows_audit_button()
+        {
             return;
         }
         let Some((host_id, repo, active_cwd, cache_key)) = self.active_daily_audit_target() else {

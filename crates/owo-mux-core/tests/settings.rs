@@ -734,7 +734,21 @@ fn settings_status_bar_defaults_round_trip_and_validation() -> TestResult {
     assert!(parsed_partial.show_7d_quota);
     assert!(!parsed_partial.show_pace);
     assert!(parsed_partial.show_subagents);
+    assert!(parsed_partial.show_folder);
+    assert!(parsed_partial.show_audit_button);
+    assert!(parsed_partial.allows_audit_button());
     assert!(parsed_partial.show_system_summary);
+
+    let audit_hidden = owo_mux_core::StatusBarSettings {
+        show_audit_button: false,
+        ..owo_mux_core::StatusBarSettings::default()
+    };
+    assert!(!audit_hidden.allows_audit_button());
+    let bar_hidden = owo_mux_core::StatusBarSettings {
+        visible: false,
+        ..owo_mux_core::StatusBarSettings::default()
+    };
+    assert!(!bar_hidden.allows_audit_button());
 
     let custom = AppSettings {
         status_bar: owo_mux_core::StatusBarSettings {
@@ -744,6 +758,8 @@ fn settings_status_bar_defaults_round_trip_and_validation() -> TestResult {
             show_7d_quota: false,
             show_pace: false,
             show_subagents: true,
+            show_folder: false,
+            show_audit_button: false,
             show_system_summary: false,
         },
         ..AppSettings::default()
@@ -752,6 +768,8 @@ fn settings_status_bar_defaults_round_trip_and_validation() -> TestResult {
     let serialized = serialize_app_settings(&custom);
     assert!(serialized.contains("\"status_bar\":{"));
     assert!(serialized.contains("\"visible\":false"));
+    assert!(serialized.contains("\"show_folder\":false"));
+    assert!(serialized.contains("\"show_audit_button\":false"));
     assert!(serialized.contains("\"show_system_summary\":false"));
     assert_eq!(parse_app_settings(&serialized)?, custom);
 

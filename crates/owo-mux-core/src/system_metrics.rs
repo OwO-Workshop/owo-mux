@@ -1378,20 +1378,25 @@ pub struct StatusBarInput<'a> {
 pub struct StatusBarView {
     /// Left-hand ordered telemetry and plan-quota segments joined by ` · `.
     pub segments: Vec<StatusBarSegment>,
-    /// Optional clickable breathing Daily Audit button rendered between left segments and right controls.
+    /// Optional active Session folder basename rendered alongside the Daily Audit button in the center group.
+    pub folder_name: Option<String>,
+    /// Optional clickable breathing Daily Audit button rendered in the center group.
     pub audit_pill: Option<StatusBarAuditPill>,
     /// Optional right-hand clickable System Monitor stats group.
     pub system_pill: Option<StatusBarSystemPill>,
 }
 
 impl StatusBarView {
-    /// Joins all visible segments, optional audit button, and optional right-hand pill with ` · ` for deterministic testing.
+    /// Joins all visible segments, optional folder name, optional audit button, and optional right-hand pill with ` · ` for deterministic testing.
     pub fn plain_text(&self) -> String {
         let mut parts: Vec<String> = self
             .segments
             .iter()
             .map(StatusBarSegment::display_text)
             .collect();
+        if let Some(folder) = &self.folder_name {
+            parts.push(folder.clone());
+        }
         if let Some(audit) = &self.audit_pill {
             parts.push(audit.label.clone());
         }
@@ -1400,6 +1405,32 @@ impl StatusBarView {
         }
         parts.join(STATUS_BAR_SEGMENT_SEPARATOR)
     }
+}
+
+/// Projects the active Session's folder basename for the Bottom Status Bar center group.
+///
+/// Strips trailing `/` separators, preserves root `"/"`, and returns `None` when `show_folder`
+/// is disabled or `working_directory` is missing/blank.
+pub fn project_status_bar_folder_name(
+    working_directory: Option<&str>,
+    show_folder: bool,
+) -> Option<String> {
+    if !show_folder {
+        return None;
+    }
+    let trimmed = working_directory?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() {
+        return Some("/".to_string());
+    }
+    let basename = stripped.rsplit('/').next().unwrap_or(stripped).trim();
+    if basename.is_empty() {
+        return None;
+    }
+    Some(basename.to_string())
 }
 
 /// Maps a `LoadLevel` threshold tier to its corresponding `StatusBarTone`.
@@ -1807,6 +1838,7 @@ pub fn project_status_bar_for_agent(
 
     Some(StatusBarView {
         segments,
+        folder_name: None,
         audit_pill: None,
         system_pill,
     })
