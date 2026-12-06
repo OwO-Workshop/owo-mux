@@ -7,8 +7,7 @@ use owo_mux_app::file_drop::{
     FileDropError, build_local_tar_args, build_remote_staging_script,
     build_remote_staging_ssh_args, build_staged_remote_paths, ensure_drop_cache_dir,
     format_staging_status_banner, materialize_dropped_image_png, next_drop_id,
-    parse_remote_staging_dir, plan_drop_entries, resolve_drop_paths_priority,
-    stage_dropped_paths_with_executor,
+    parse_remote_staging_dir, plan_drop_entries, stage_dropped_paths_with_executor,
 };
 use owo_mux_core::{
     DEFAULT_SSH_CONNECT_TIMEOUT_SECS, HostId, RemoteHostConfig, command_control_socket_path_checked,
@@ -316,7 +315,7 @@ fn stages_files_directories_case_collisions_and_handles_large_early_failure_with
 }
 
 #[test]
-fn materializes_dropped_images_with_private_permissions_and_enforces_priority_order()
+fn materializes_dropped_images_with_private_permissions_and_rejects_symlink_cache()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempTestDir::create("drop-cache")?;
     let cache_dir = temp.path().join("drops");
@@ -324,9 +323,16 @@ fn materializes_dropped_images_with_private_permissions_and_enforces_priority_or
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let dir_mode = fs::metadata(&cache_dir)?.permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
+
+        let symlink_cache = temp.path().join("drops-link");
+        symlink(&cache_dir, &symlink_cache)?;
+        assert!(matches!(
+            ensure_drop_cache_dir(&symlink_cache),
+            Err(FileDropError::LocalSourceUnavailable { .. })
+        ));
     }
 
     assert_eq!(
@@ -352,28 +358,6 @@ fn materializes_dropped_images_with_private_permissions_and_enforces_priority_or
         let file_mode = fs::metadata(&first)?.permissions().mode() & 0o777;
         assert_eq!(file_mode, 0o600);
     }
-
-    assert_eq!(
-        resolve_drop_paths_priority(
-            vec![PathBuf::from("/tmp/url.png")],
-            vec![PathBuf::from("/tmp/promised.png")],
-            Some(first.clone()),
-        ),
-        vec![PathBuf::from("/tmp/url.png")]
-    );
-    assert_eq!(
-        resolve_drop_paths_priority(
-            Vec::new(),
-            vec![PathBuf::from("/tmp/promised.png")],
-            Some(first.clone()),
-        ),
-        vec![PathBuf::from("/tmp/promised.png")]
-    );
-    assert_eq!(
-        resolve_drop_paths_priority(Vec::new(), Vec::new(), Some(first.clone())),
-        vec![first]
-    );
-    assert!(resolve_drop_paths_priority(Vec::new(), Vec::new(), None).is_empty());
 
     Ok(())
 }

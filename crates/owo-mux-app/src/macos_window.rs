@@ -834,14 +834,6 @@ impl TerminalDropBridge {
         }
     }
 
-    /// Returns whether a non-Finder AppKit drag is currently hovering over the terminal panel.
-    pub fn is_drag_hover_active(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drag_hover_active
-    }
-
     /// Queues resolved local file paths for delivery to `CockpitShell` and wakes the UI loop.
     pub fn push_resolved_drop(&self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
@@ -899,7 +891,7 @@ impl TerminalDropBridge {
 /// RAII handle owning the AppKit `NSWindow` modern drag-and-drop bridge registration.
 pub struct TerminalDropObserver {
     #[cfg(target_os = "macos")]
-    inner: Option<macos_ffi::MacosTerminalDropObserver>,
+    _inner: macos_ffi::MacosTerminalDropObserver,
 }
 
 impl TerminalDropObserver {
@@ -916,7 +908,7 @@ impl TerminalDropObserver {
                         appkit_handle.ns_view.as_ptr(),
                         bridge,
                     )?;
-                    Some(Self { inner: Some(inner) })
+                    Some(Self { _inner: inner })
                 }
                 _ => None,
             }
@@ -926,13 +918,6 @@ impl TerminalDropObserver {
             let _ = (window, bridge);
             None
         }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for TerminalDropObserver {
-    fn drop(&mut self) {
-        let _ = self.inner.take();
     }
 }
 
@@ -1368,15 +1353,23 @@ mod macos_ffi {
     }
 
     fn lookup_original_imps(window_obj: *mut AnyObject) -> Option<OriginalWindowDragImps> {
-        let cls = unsafe { objc2::ffi::object_getClass(window_obj.cast()) } as usize;
-        original_drag_imps()
+        // Use Objective-C `-class` rather than `object_getClass` so KVO dynamic subclasses
+        // (`NSKVONotifying_GPUIWindow`) resolve to the true underlying window class.
+        let mut cls: *const AnyClass = unsafe { msg_send![window_obj, class] };
+        let imps_map = original_drag_imps()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&cls)
-            .copied()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !cls.is_null() {
+            if let Some(imps) = imps_map.get(&(cls as usize)).copied() {
+                return Some(imps);
+            }
+            cls = unsafe { objc2::ffi::class_getSuperclass(cls.cast()).cast() };
+        }
+        None
     }
 
-    /// Replaces `sel` on `cls` with `replacement`, returning the previous `Imp` if the method existed.
+    /// Replaces `sel` on `cls` with `replacement`, returning the previous `Imp` if the method existed
+    /// and was not already pointing to `replacement`.
     unsafe fn replace_instance_method(
         cls: *const AnyClass,
         sel: Sel,
@@ -1386,13 +1379,17 @@ mod macos_ffi {
         if method.is_null() {
             return None;
         }
+        let current = unsafe { objc2::ffi::method_getImplementation(method) };
+        if current.is_some_and(|imp| std::ptr::fn_addr_eq(imp, replacement)) {
+            return None;
+        }
         unsafe { objc2::ffi::method_setImplementation(method, replacement) }
     }
 
     /// Installs the `NSDraggingDestination` trampolines once per runtime `NSWindow` class.
     fn install_window_drag_hooks(ns_window: &NSWindow) {
         let window_obj: *const AnyObject = (ns_window as *const NSWindow).cast();
-        let cls = unsafe { objc2::ffi::object_getClass(window_obj.cast()) };
+        let cls: *const AnyClass = unsafe { msg_send![window_obj, class] };
         if cls.is_null() {
             return;
         }
@@ -1404,7 +1401,7 @@ mod macos_ffi {
             return;
         }
 
-        let cls_ptr = cls.cast::<AnyClass>();
+        let cls_ptr = cls;
         let orig = unsafe {
             let entered_imp: Imp = std::mem::transmute::<DraggingEnteredImp, Imp>(
                 bridge_dragging_entered,
@@ -1468,10 +1465,20 @@ mod macos_ffi {
         unsafe { msg_send![dragging_info, draggingPasteboard] }
     }
 
-    /// Returns `true` when the pasteboard carries legacy `NSFilenamesPboardType` (Finder drags).
+    /// Returns `true` when the pasteboard carries a non-empty legacy `NSFilenamesPboardType` array (Finder drags).
     fn pasteboard_has_legacy_filenames(pasteboard: &NSPasteboard) -> bool {
         let legacy_type = NSString::from_str("NSFilenamesPboardType");
-        pasteboard.propertyListForType(&legacy_type).is_some()
+        let Some(plist) = pasteboard.propertyListForType(&legacy_type) else {
+            return false;
+        };
+        let is_array: Bool = unsafe {
+            msg_send![&*plist, isKindOfClass: NSArray::<AnyObject>::class()]
+        };
+        if !is_array.as_bool() {
+            return false;
+        }
+        let count: usize = unsafe { msg_send![&*plist, count] };
+        count > 0
     }
 
     /// Builds the list of non-Finder pasteboard types accepted by the modern drop bridge.
@@ -1495,6 +1502,21 @@ mod macos_ffi {
         pasteboard.availableTypeFromArray(&types).is_some()
     }
 
+    /// Resolves a local `file://` `NSURL` (including macOS `file:///.file/id=...` file reference URLs)
+    /// to a real POSIX `PathBuf`, returning `None` for non-file or unresolvable reference URLs.
+    fn resolve_local_file_url_path(url: &NSURL) -> Option<PathBuf> {
+        if !url.isFileURL() {
+            return None;
+        }
+        let resolved = if url.isFileReferenceURL() {
+            url.filePathURL()?
+        } else {
+            url.filePathURL().unwrap_or_else(|| Retained::from(url))
+        };
+        let path_str = resolved.path()?.to_string();
+        (!path_str.is_empty()).then(|| PathBuf::from(path_str))
+    }
+
     /// Priority 1: extracts local filesystem paths from `public.file-url` (`NSPasteboardTypeFileURL`) items.
     fn extract_file_url_paths(pasteboard: &NSPasteboard) -> Vec<PathBuf> {
         let Some(items) = pasteboard.pasteboardItems() else {
@@ -1509,15 +1531,8 @@ mod macos_ffi {
             let Some(url) = NSURL::URLWithString(&url_str) else {
                 continue;
             };
-            if !url.isFileURL() {
-                continue;
-            }
-            let resolved = url.filePathURL().unwrap_or(url);
-            if let Some(path) = resolved.path() {
-                let path_str = path.to_string();
-                if !path_str.is_empty() {
-                    paths.push(PathBuf::from(path_str));
-                }
+            if let Some(path) = resolve_local_file_url_path(&url) {
+                paths.push(path);
             }
         }
         paths
@@ -1542,10 +1557,20 @@ mod macos_ffi {
         let Some(receivers) = receivers else {
             return Ok(false);
         };
-        let count = receivers.len();
-        if count == 0 {
+        if receivers.is_empty() {
             return Ok(false);
         }
+
+        let expected_callbacks: usize = receivers
+            .iter()
+            .map(|receiver| {
+                receiver
+                    .fileNames()
+                    .len()
+                    .max(receiver.fileTypes().len())
+                    .max(1)
+            })
+            .sum();
 
         let cache_dir = default_drop_cache_dir().map_err(|err| err.to_string())?;
         ensure_drop_cache_dir(&cache_dir).map_err(|err| err.to_string())?;
@@ -1554,8 +1579,8 @@ mod macos_ffi {
         let options = NSDictionary::<AnyObject, AnyObject>::new();
         let op_queue = NSOperationQueue::new();
 
-        let remaining = Arc::new(AtomicUsize::new(count));
-        let collected = Arc::new(Mutex::new(Vec::<PathBuf>::with_capacity(count)));
+        let remaining = Arc::new(AtomicUsize::new(expected_callbacks));
+        let collected = Arc::new(Mutex::new(Vec::<PathBuf>::with_capacity(expected_callbacks)));
         let first_error = Arc::new(Mutex::new(None::<String>));
 
         for receiver in receivers.iter() {
@@ -1564,7 +1589,9 @@ mod macos_ffi {
             let first_error = Arc::clone(&first_error);
             let bridge = Arc::clone(bridge);
 
-            let reader = RcBlock::new(move |file_url: NonNull<NSURL>, err: *mut NSError| {
+            // Use raw `*mut NSURL` because AppKit may pass `nil` for `fileURL` when `err != nil`.
+            let reader = RcBlock::new(move |file_url: *mut NSURL, err: *mut NSError| {
+                let mut resolved_path = None;
                 if !err.is_null() {
                     let err_ref = unsafe { &*err };
                     let mut err_guard = first_error
@@ -1576,47 +1603,67 @@ mod macos_ffi {
                             err_ref.localizedDescription()
                         ));
                     }
-                } else {
-                    let url = unsafe { file_url.as_ref() };
-                    let resolved = url.filePathURL();
-                    let target_url = resolved.as_deref().unwrap_or(url);
-                    if let Some(path) = target_url.path() {
-                        let path_str = path.to_string();
-                        if !path_str.is_empty() {
+                } else if !file_url.is_null() {
+                    let url = unsafe { &*file_url };
+                    resolved_path = resolve_local_file_url_path(url);
+                }
+
+                let prev_remaining = remaining.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |current| current.checked_sub(1),
+                );
+                match prev_remaining {
+                    Ok(1) => {
+                        let mut paths = std::mem::take(
+                            &mut *collected
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                        );
+                        if let Some(path) = resolved_path {
+                            paths.push(path);
+                        }
+                        let error_msg = first_error
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        let had_paths = !paths.is_empty();
+                        if had_paths {
+                            bridge.push_resolved_drop(paths);
+                        }
+                        if let Some(message) = error_msg {
+                            bridge.push_drop_error(message);
+                        } else if !had_paths {
+                            bridge.push_drop_error(
+                                "promised file drag produced no readable local files".to_string(),
+                            );
+                        }
+                    }
+                    Ok(_) => {
+                        if let Some(path) = resolved_path {
                             collected
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .push(PathBuf::from(path_str));
+                                .push(path);
                         }
                     }
-                }
-
-                if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    let paths = std::mem::take(
-                        &mut *collected
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                    );
-                    if !paths.is_empty() {
-                        bridge.push_resolved_drop(paths);
-                    } else if let Some(message) = first_error
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .take()
-                    {
-                        bridge.push_drop_error(message);
+                    Err(_) => {
+                        if let Some(path) = resolved_path {
+                            bridge.push_resolved_drop(vec![path]);
+                        }
                     }
                 }
             });
 
-            unsafe {
-                receiver.receivePromisedFilesAtDestination_options_operationQueue_reader(
-                    &dest_url,
-                    &options,
-                    &op_queue,
-                    &reader,
-                );
-            }
+            let _: () = unsafe {
+                msg_send![
+                    &*receiver,
+                    receivePromisedFilesAtDestination: &*dest_url,
+                    options: &*options,
+                    operationQueue: &*op_queue,
+                    reader: &*reader
+                ]
+            };
         }
 
         Ok(true)
@@ -1631,8 +1678,11 @@ mod macos_ffi {
         let png_data: Option<Retained<NSData>> = unsafe {
             pasteboard
                 .dataForType(NSPasteboardTypePNG)
+                .filter(|data| !data.is_empty())
                 .or_else(|| {
-                    let tiff = pasteboard.dataForType(NSPasteboardTypeTIFF)?;
+                    let tiff = pasteboard
+                        .dataForType(NSPasteboardTypeTIFF)
+                        .filter(|data| !data.is_empty())?;
                     let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
                     let props = NSDictionary::new();
                     rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
@@ -1651,26 +1701,36 @@ mod macos_ffi {
         Ok(Some(path))
     }
 
+    /// Handles `draggingEntered:` / `draggingUpdated:` for non-Finder drags; returns `None` when
+    /// the drag should fall through to GPUI's original IMP.
+    unsafe fn handle_modern_drag_hover(
+        this: *mut AnyObject,
+        dragging_info: *mut AnyObject,
+    ) -> Option<NSDragOperation> {
+        let bridge = lookup_bridge(this)?;
+        let pasteboard = unsafe { dragging_pasteboard(dragging_info)? };
+        if pasteboard_has_legacy_filenames(&pasteboard) {
+            return None;
+        }
+        let accepted = pasteboard_has_modern_payload(&pasteboard)
+            && unsafe { drag_location_in_window_top_left(this, dragging_info) }
+                .is_some_and(|(x, y)| bridge.point_hits_terminal(x, y));
+        bridge.set_drag_hover(accepted);
+        Some(if accepted {
+            NSDragOperation::Copy
+        } else {
+            NSDragOperation::None
+        })
+    }
+
     unsafe extern "C" fn bridge_dragging_entered(
         this: *mut AnyObject,
         sel: Sel,
         dragging_info: *mut AnyObject,
     ) -> NSDragOperation {
-        if let Some(bridge) = lookup_bridge(this)
-            && let Some(pasteboard) = unsafe { dragging_pasteboard(dragging_info) }
-            && !pasteboard_has_legacy_filenames(&pasteboard)
-        {
-            let accepted = pasteboard_has_modern_payload(&pasteboard)
-                && unsafe { drag_location_in_window_top_left(this, dragging_info) }
-                    .is_some_and(|(x, y)| bridge.point_hits_terminal(x, y));
-            bridge.set_drag_hover(accepted);
-            return if accepted {
-                NSDragOperation::Copy
-            } else {
-                NSDragOperation::None
-            };
+        if let Some(op) = unsafe { handle_modern_drag_hover(this, dragging_info) } {
+            return op;
         }
-
         if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.dragging_entered) {
             unsafe { orig(this, sel, dragging_info) }
         } else {
@@ -1683,21 +1743,9 @@ mod macos_ffi {
         sel: Sel,
         dragging_info: *mut AnyObject,
     ) -> NSDragOperation {
-        if let Some(bridge) = lookup_bridge(this)
-            && let Some(pasteboard) = unsafe { dragging_pasteboard(dragging_info) }
-            && !pasteboard_has_legacy_filenames(&pasteboard)
-        {
-            let accepted = pasteboard_has_modern_payload(&pasteboard)
-                && unsafe { drag_location_in_window_top_left(this, dragging_info) }
-                    .is_some_and(|(x, y)| bridge.point_hits_terminal(x, y));
-            bridge.set_drag_hover(accepted);
-            return if accepted {
-                NSDragOperation::Copy
-            } else {
-                NSDragOperation::None
-            };
+        if let Some(op) = unsafe { handle_modern_drag_hover(this, dragging_info) } {
+            return op;
         }
-
         if let Some(orig) = lookup_original_imps(this).and_then(|imps| imps.dragging_updated) {
             unsafe { orig(this, sel, dragging_info) }
         } else {
@@ -2210,12 +2258,12 @@ mod tests {
         assert!(!bridge.point_hits_terminal(f32::NAN, 100.0));
 
         bridge.set_drag_hover(true);
-        assert!(bridge.is_drag_hover_active());
+        assert!(bridge.drain_events().0);
         assert!(wakeup_signal.is_pending());
 
         // Opening an overlay/WebView clears active hover immediately.
         bridge.set_can_accept_terminal_drop(false);
-        assert!(!bridge.is_drag_hover_active());
+        assert!(!bridge.drain_events().0);
         assert!(!bridge.point_hits_terminal(500.0, 300.0));
 
         bridge.set_can_accept_terminal_drop(true);

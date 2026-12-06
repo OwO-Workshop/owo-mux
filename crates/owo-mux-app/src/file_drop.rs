@@ -116,12 +116,21 @@ pub fn default_drop_cache_dir() -> Result<PathBuf, FileDropError> {
         .join("drops"))
 }
 
-/// Ensures `cache_dir` exists with owner-only (`0700`) permissions on Unix.
+/// Ensures `cache_dir` exists as a real directory (not a symlink) with owner-only (`0700`) permissions on Unix.
 pub fn ensure_drop_cache_dir(cache_dir: &Path) -> Result<(), FileDropError> {
-    fs::create_dir_all(cache_dir).map_err(|err| FileDropError::LocalSourceUnavailable {
-        path: cache_dir.display().to_string(),
-        message: format!("failed to create drop cache directory: {err}"),
-    })?;
+    if let Ok(meta) = fs::symlink_metadata(cache_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(FileDropError::LocalSourceUnavailable {
+                path: cache_dir.display().to_string(),
+                message: "drop cache path must be a real directory, not a symlink or file".into(),
+            });
+        }
+    } else {
+        fs::create_dir_all(cache_dir).map_err(|err| FileDropError::LocalSourceUnavailable {
+            path: cache_dir.display().to_string(),
+            message: format!("failed to create drop cache directory: {err}"),
+        })?;
+    }
     #[cfg(unix)]
     fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
         FileDropError::LocalSourceUnavailable {
@@ -163,28 +172,15 @@ pub fn materialize_dropped_image_png(
             path: file_path.display().to_string(),
             message: format!("failed to create dropped image file: {err}"),
         })?;
-    file.write_all(png_bytes)
-        .map_err(|err| FileDropError::LocalSourceUnavailable {
+    if let Err(err) = file.write_all(png_bytes) {
+        drop(file);
+        let _ = fs::remove_file(&file_path);
+        return Err(FileDropError::LocalSourceUnavailable {
             path: file_path.display().to_string(),
             message: format!("failed to write dropped image file: {err}"),
-        })?;
+        });
+    }
     Ok(file_path)
-}
-
-/// Selects resolved drop paths in priority order: `public.file-url` paths, then materialized
-/// `NSFilePromiseReceiver` files, then a materialized raw PNG/TIFF screenshot.
-pub fn resolve_drop_paths_priority(
-    file_urls: Vec<PathBuf>,
-    promised_paths: Vec<PathBuf>,
-    image_path: Option<PathBuf>,
-) -> Vec<PathBuf> {
-    if !file_urls.is_empty() {
-        return file_urls;
-    }
-    if !promised_paths.is_empty() {
-        return promised_paths;
-    }
-    image_path.into_iter().collect()
 }
 
 /// Formats the non-blocking terminal status pill displayed while remote drop transfers are in flight.

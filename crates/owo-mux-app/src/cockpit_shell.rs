@@ -15807,7 +15807,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window);
-        self.handle_terminal_file_drop_paths(external_paths.paths().to_vec(), cx);
+        self.handle_terminal_file_drop_paths(external_paths.paths().to_vec(), false, cx);
     }
 
     /// Drains modern macOS AppKit drag-hover transitions, materialized file drops, and errors from `terminal_drop_bridge`.
@@ -15825,8 +15825,7 @@ impl CockpitShell {
             );
         }
         for paths in dropped_batches {
-            self.pending_terminal_focus = true;
-            self.handle_terminal_file_drop_paths(paths, cx);
+            self.handle_terminal_file_drop_paths(paths, true, cx);
         }
     }
 
@@ -15835,13 +15834,14 @@ impl CockpitShell {
     fn handle_terminal_file_drop_paths(
         &mut self,
         dropped_paths: Vec<PathBuf>,
+        request_terminal_focus: bool,
         cx: &mut Context<Self>,
     ) {
         self.buddy_picker = None;
         self.terminal_selection.end_drag();
         self.terminal_selection.dismiss_context_menu();
 
-        if dropped_paths.is_empty() {
+        if dropped_paths.is_empty() || !self.center_webview.is_terminal() {
             self.notify_panels(PanelDirtyMask::TERMINAL, cx);
             return;
         }
@@ -15854,6 +15854,7 @@ impl CockpitShell {
             .runtime
             .controller()
             .session(target_session_id)
+            .filter(|session| session.external_app.is_none() && !session.is_webview())
             .and_then(|session| {
                 self.runtime
                     .controller()
@@ -15866,6 +15867,10 @@ impl CockpitShell {
             self.notify_panels(PanelDirtyMask::TERMINAL, cx);
             return;
         };
+
+        if request_terminal_focus {
+            self.pending_terminal_focus = true;
+        }
 
         match host_snapshot.kind {
             HostKind::Local => match format_dropped_paths(&dropped_paths) {
@@ -15901,7 +15906,12 @@ impl CockpitShell {
 
                 self.in_flight_remote_drops
                     .insert(drop_seq, host_label.clone());
-                self.notify_panels(PanelDirtyMask::TERMINAL, cx);
+                let initial_mask = if request_terminal_focus {
+                    PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME)
+                } else {
+                    PanelDirtyMask::TERMINAL
+                };
+                self.notify_panels(initial_mask, cx);
 
                 cx.spawn(async move |this, cx| {
                     let staging_result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
@@ -15919,12 +15929,18 @@ impl CockpitShell {
                         shell.in_flight_remote_drops.remove(&drop_seq);
                         match staging_result {
                             Ok(staged) => {
+                                let previous_error = shell.last_error.clone();
                                 shell.deliver_dropped_paste_to_session(
                                     target_session_id,
                                     &staged.formatted_paste,
                                     false,
                                 );
-                                shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
+                                let mask = if shell.last_error != previous_error {
+                                    PanelDirtyMask::TERMINAL.union(PanelDirtyMask::SHELL_CHROME)
+                                } else {
+                                    PanelDirtyMask::TERMINAL
+                                };
+                                shell.notify_panels(mask, cx);
                             }
                             Err(err) => {
                                 shell.last_error = Some(err.to_string());
@@ -20126,9 +20142,10 @@ impl Render for CockpitShell {
         let viewport_size = window.viewport_size();
         let viewport_width_px = f32::from(viewport_size.width);
         let active_session_id = controller.active_session_id();
-        let can_accept_terminal_drop = active_session_id
-            .and_then(|id| controller.session(id))
-            .is_some_and(|session| session.external_app.is_none() && !session.is_webview())
+        let can_accept_terminal_drop = self.center_webview.is_terminal()
+            && active_session_id
+                .and_then(|id| controller.session(id))
+                .is_some_and(|session| session.external_app.is_none() && !session.is_webview())
             && !self.has_open_overlay(active_session_id);
         self.terminal_drop_bridge
             .set_can_accept_terminal_drop(can_accept_terminal_drop);
