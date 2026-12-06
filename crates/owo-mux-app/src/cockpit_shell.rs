@@ -201,7 +201,8 @@ use crate::worktree_dispatch::{
     discover_git_repo_from_dir, discover_remote_git_repo_from_dir, prepare_worktree_for_host,
 };
 use crate::{
-    LaunchOptions, ResetLayout, ToggleCommandPalette, ToggleSystemMonitor, ToggleTicketsKanban,
+    LaunchOptions, OpenSettings, ResetLayout, ToggleCommandPalette, ToggleSystemMonitor,
+    ToggleTicketsKanban,
 };
 #[cfg(any(test, feature = "sim-harness"))]
 use owo_mux_core::{SpeakSnippet, SpeakStatus, SpeakTranscriptSummary};
@@ -6714,6 +6715,8 @@ impl CockpitShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.last_error = None;
+        self.last_toasted_error = None;
         let artifact_closed = self.center_webview.active_view().artifact_path().is_some()
             && self.center_webview.show_terminal();
         self.sync_center_stage_to_active_session();
@@ -6727,8 +6730,6 @@ impl CockpitShell {
         }
         self.dismiss_transient_overlays();
         self.last_terminal_pointer_position = None;
-        self.last_error = None;
-        self.last_toasted_error = None;
         if let Some(active_id) = self.runtime.controller().active_session_id()
             && self.toasts.dismiss_for_session(active_id)
         {
@@ -17283,6 +17284,16 @@ impl CockpitShell {
         }
     }
 
+    /// GPUI action handler opening or focusing the OwO Mux Settings WebView Session (`Cmd+,` / menu).
+    fn handle_open_settings(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_mux_settings(Some(window), cx);
+    }
+
     /// GPUI action handler toggling the 4-column Tickets Kanban board pop-up modal (`Cmd+M` / `Cmd+Shift+K` / menu).
     fn handle_toggle_tickets_kanban(
         &mut self,
@@ -20111,6 +20122,7 @@ impl Render for CockpitShell {
             .id("owo-mux-root")
             .relative()
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::handle_open_settings))
             .on_action(cx.listener(Self::handle_reset_layout))
             .on_action(cx.listener(Self::handle_toggle_command_palette))
             .on_action(cx.listener(Self::handle_toggle_tickets_kanban))
