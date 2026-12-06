@@ -282,14 +282,16 @@ pub use notifications::{
 #[cfg(unix)]
 pub use owo_ui::validate_owo_ui_socket_path_before_connect;
 pub use owo_ui::{
-    BuiltInWebViewMessage, CenterStageView, KanbanSnapshotInput, KanbanWebViewAction,
+    AmbientSnapshotInput, AmbientWebViewAction, BuiltInWebViewMessage, CenterStageView,
+    CustomAmbientSummary, KanbanSnapshotInput, KanbanWebViewAction,
     MAX_BUILTIN_ACTION_NAME_BYTES, MAX_BUILTIN_WEBVIEW_IPC_BYTES, MuxBuiltInSurface,
     OWO_ARTIFACT_SCHEME, OWO_MUX_BUILT_IN_CSP, OWO_MUX_SCHEME, OWO_UI_MAX_POST_BODY_BYTES,
     OWO_UI_MAX_RESPONSE_BYTES, OWO_UI_SCHEME, OWO_UI_SOCKET_IO_TIMEOUT_MS,
     OWO_UI_SOCKET_RELATIVE_PATH, OWO_UI_SOCKET_SECURITY_CONTEXT,
     OWO_UI_SOCKET_UNAVAILABLE_CONTEXT, OWO_UI_STRICT_CSP, OpenCenterTabList, OwOUiHttpResponse,
     OwOUiSurface, OwOUiWebViewTarget, SidebarMenuItem, SidebarMenuTarget,
-    build_kanban_webview_snapshot, build_owo_artifact_uri, build_sidebar_app_menu_items,
+    build_ambient_webview_snapshot, build_kanban_webview_snapshot, build_owo_artifact_uri,
+    build_sidebar_app_menu_items,
     build_sidebar_menu_items, center_view_for_session, default_owo_ui_socket_path,
     default_owo_ui_socket_path_from, encode_built_in_webview_update_script,
     fetch_owo_ui_unix_socket, format_owo_ui_http_request, is_owo_ui_socket_unavailable_error,

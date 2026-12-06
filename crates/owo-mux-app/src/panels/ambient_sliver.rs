@@ -5,8 +5,8 @@ use core_video::pixel_buffer::CVPixelBuffer;
 #[cfg(target_os = "macos")]
 use gpui::surface;
 use gpui::{
-    BoxShadow, Context, FontWeight, ImageSource, MouseButton, ObjectFit, RenderImage, SharedString,
-    div, img, point, prelude::*, px, rgb, rgba,
+    BoxShadow, Context, ImageSource, MouseButton, ObjectFit, RenderImage, div, img, point,
+    prelude::*, px, rgb, rgba,
 };
 use image::{Frame, RgbaImage};
 use owo_mux_core::{
@@ -17,7 +17,6 @@ use owo_mux_core::{
 
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
-use crate::theme;
 
 /// Byte length of one `AMBIENT_FRAME_WIDTH x AMBIENT_FRAME_HEIGHT` RGBA/BGRA8 ambient frame (`160 * 18 * 4 = 11,520` bytes).
 const AMBIENT_FRAME_BYTES: usize = AMBIENT_FRAME_WIDTH * AMBIENT_FRAME_HEIGHT * 4;
@@ -25,12 +24,8 @@ const AMBIENT_FRAME_BYTES: usize = AMBIENT_FRAME_WIDTH * AMBIENT_FRAME_HEIGHT * 
 const MAX_AMBIENT_STEP_MS: u64 = 250;
 /// Subtle hover opacity applied to `#ambient-wasm-sliver` so pointer affordance is visible and GPUI 0.2.2 dismisses tooltips cleanly on mouse-leave.
 const AMBIENT_BAR_HOVER_OPACITY: f32 = 0.96;
-/// Hover tooltip copy explaining that clicking the ambient bar opens the style picker and hide popover.
-const AMBIENT_BAR_TOOLTIP: &str = "Click to change ambient style or hide";
-/// Compact logical width in pixels of the floating ambient style/hide popover (224 px fits "Breathing Moiré", active check, and "Hide Ambient Bar ⌘⇧V").
-const AMBIENT_POPOVER_WIDTH_PX: f32 = 224.0;
-/// Vertical gap in logical pixels separating the floating style popover from the 56 px ambient bar bottom hairline.
-const AMBIENT_POPOVER_TOP_GAP_PX: f32 = 6.0;
+/// Hover tooltip copy explaining that clicking the ambient bar opens the Ambient configuration Session.
+const AMBIENT_BAR_TOOLTIP: &str = "Click to configure ambient style or visibility";
 /// Tight downward contact drop-shadow tint beneath `#ambient-wasm-sliver` (`#000000` at 35% opacity).
 const AMBIENT_SHADOW_PRIMARY_RGBA: u32 = 0x0000_0059;
 /// Vertical offset in logical pixels of the primary downward contact shadow beneath `#ambient-wasm-sliver`.
@@ -73,8 +68,6 @@ pub struct AmbientSliverHost {
     paused: bool,
     /// Tracks whether a full-window modal overlay is occluding the ambient bar non-destructively.
     occluded: bool,
-    /// Whether the click-to-pick style and hide popover is currently open beneath the ambient bar.
-    picker_open: bool,
     /// Accumulated animation phase clock in milliseconds, advancing only while `should_animate_now()`.
     phase_ms: u64,
     /// Monotonic shell timestamp when the latest frame was rendered, or `None` when freshly primed/resumed.
@@ -103,7 +96,6 @@ impl AmbientSliverHost {
             window_is_active,
             paused: false,
             occluded: false,
-            picker_open: false,
             phase_ms: 0,
             last_frame_at_ms: None,
             #[cfg(target_os = "macos")]
@@ -140,11 +132,6 @@ impl AmbientSliverHost {
     #[allow(dead_code)]
     pub const fn is_paused(&self) -> bool {
         self.paused
-    }
-
-    /// Returns whether the click-to-pick ambient style and hide popover is currently open.
-    pub const fn is_picker_open(&self) -> bool {
-        self.state.is_visible() && !self.occluded && self.picker_open
     }
 
     /// Returns the currently selected persisted ambient preset.
@@ -221,6 +208,7 @@ impl AmbientSliverHost {
     }
 
     /// Clears the active hover preview only if it still targets `preset`, guarding against hover-leave races when moving directly between pills.
+    #[cfg(test)]
     pub fn clear_preview_if_preset(&mut self, preset: AmbientPreset) -> bool {
         if matches!(
             self.preview_target,
@@ -347,7 +335,6 @@ impl AmbientSliverHost {
         }
         self.window_is_active = active;
         if !active {
-            self.picker_open = false;
             let _ = self.clear_preview();
         }
         self.last_frame_at_ms = None;
@@ -382,33 +369,16 @@ impl AmbientSliverHost {
 
     /// Non-destructively pauses or resumes ambient animation while a full-window modal overlay is open.
     ///
-    /// Preserves `state.visible`, `preset`, and `phase_ms` while dismissing any open style popover and hover preview.
+    /// Preserves `state.visible`, `preset`, and `phase_ms` while clearing any active hover preview.
     pub fn set_occluded(&mut self, occluded: bool) {
         if self.occluded == occluded {
             return;
         }
         self.occluded = occluded;
         if occluded {
-            self.picker_open = false;
             let _ = self.clear_preview();
         }
         self.last_frame_at_ms = None;
-    }
-
-    /// Opens or closes the floating style/hide popover, refusing to open while hidden or occluded.
-    ///
-    /// Closing the popover clears any active hover preview so the committed style is restored.
-    /// Returns `true` when the effective open state changed.
-    pub fn set_picker_open(&mut self, open: bool) -> bool {
-        let next_open = open && self.state.is_visible() && !self.occluded;
-        if self.picker_open == next_open {
-            return false;
-        }
-        self.picker_open = next_open;
-        if !next_open {
-            let _ = self.clear_preview();
-        }
-        true
     }
 
     /// Releases the macOS `CVPixelBuffer` ring, retires any fallback `RenderImage`, and clears transient state while retaining persisted settings.
@@ -419,7 +389,6 @@ impl AmbientSliverHost {
         }
         self.retire_cached_frame(None);
         self.last_frame_at_ms = None;
-        self.picker_open = false;
         self.preview_target = None;
     }
 
@@ -1049,38 +1018,6 @@ pub(crate) fn build_ambient_frame_image(
     Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
 }
 
-/// Returns the vertical offset in logical pixels anchoring `#ambient-style-popover` below the `56 px` Ambient bar.
-pub(crate) const fn ambient_popover_overlay_top_px() -> f32 {
-    theme::AMBIENT_SLIVER_HEIGHT_PX + AMBIENT_POPOVER_TOP_GAP_PX
-}
-
-/// Returns the stable GPUI element identifier for a preset option row inside `#ambient-style-popover`.
-const fn ambient_preset_row_id(preset: AmbientPreset) -> &'static str {
-    match preset {
-        AmbientPreset::AuroraDrift => "ambient-popover-preset-aurora-drift",
-        AmbientPreset::LiquidPlasma => "ambient-popover-preset-liquid-plasma",
-        AmbientPreset::BreathingMoire => "ambient-popover-preset-breathing-moire",
-        AmbientPreset::LavaFlow => "ambient-popover-preset-lava-flow",
-        AmbientPreset::Aquarium => "ambient-popover-preset-aquarium",
-        AmbientPreset::Space => "ambient-popover-preset-space",
-        AmbientPreset::AssemblyLine => "ambient-popover-preset-assembly-line",
-        AmbientPreset::CorridorCrawl => "ambient-popover-preset-corridor-crawl",
-        AmbientPreset::TorchlitDungeon => "ambient-popover-preset-torchlit-dungeon",
-        AmbientPreset::RainOnGlass => "ambient-popover-preset-rain-on-glass",
-        AmbientPreset::KoiPond => "ambient-popover-preset-koi-pond",
-        AmbientPreset::SolarEclipse => "ambient-popover-preset-solar-eclipse",
-        AmbientPreset::NeonSkyline => "ambient-popover-preset-neon-skyline",
-        AmbientPreset::CampfireNight => "ambient-popover-preset-campfire-night",
-        AmbientPreset::GameOfLife => "ambient-popover-preset-game-of-life",
-        AmbientPreset::BoidsFlock => "ambient-popover-preset-boids-flock",
-        AmbientPreset::Sandpile => "ambient-popover-preset-sandpile",
-        AmbientPreset::WaveTank => "ambient-popover-preset-wave-tank",
-        AmbientPreset::ReactionDiffusion => "ambient-popover-preset-reaction-diffusion",
-        AmbientPreset::AntColony => "ambient-popover-preset-ant-colony",
-        AmbientPreset::GravityOrbits => "ambient-popover-preset-gravity-orbits",
-    }
-}
-
 /// Builds the downward GPUI `BoxShadow` layers grounding `#ambient-wasm-sliver` over `#center-terminal-panel`.
 fn ambient_bar_drop_shadows() -> Vec<BoxShadow> {
     vec![
@@ -1104,8 +1041,7 @@ fn ambient_bar_drop_shadows() -> Vec<BoxShadow> {
 ///
 /// The root `#ambient-sliver-layer` stays `.relative().size_full()` (never `.absolute()`) so
 /// GPUI's `AnyView::cached` `layout_as_root(bounds.size)` fills the full cached width and height.
-/// The floating `#ambient-style-popover` is rendered separately via
-/// `render_ambient_style_popover_overlay` so it is never clipped to the `56 px` bar bounds.
+/// Clicking `#ambient-wasm-sliver` opens or focuses the built-in `owo-mux://ambient` WebView Session.
 pub(crate) fn render_ambient_sliver(
     host: &AmbientSliverHost,
     colors: ThemeColors,
@@ -1161,221 +1097,6 @@ pub(crate) fn render_ambient_sliver(
         .relative()
         .size_full()
         .child(bar)
-}
-
-/// Renders the floating `#ambient-style-popover` anchored directly below the `56 px` Ambient bar
-/// inside `#center-column` (outside `AmbientPanelView`'s `AnyView::cached` bounds so it is never clipped).
-pub(crate) fn render_ambient_style_popover_overlay(
-    host: &AmbientSliverHost,
-    custom_ambients: &[(&str, &str)],
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement + use<> {
-    let active_preset = host.preset();
-    let active_custom_id = host.custom_ambient_id();
-    let card =
-        render_ambient_style_popover(active_preset, active_custom_id, custom_ambients, colors, cx);
-
-    div()
-        .id("ambient-style-popover-layer")
-        .absolute()
-        .top(px(ambient_popover_overlay_top_px()))
-        .left_0()
-        .right_0()
-        .px_2()
-        .flex()
-        .justify_center()
-        .child(card)
-}
-
-/// Renders the compact floating GPUI popover anchored beneath `#ambient-wasm-sliver` listing all
-/// built-in and saved custom ambient styles with an active check indicator plus the `Hide Ambient Bar` action.
-fn render_ambient_style_popover(
-    active_preset: AmbientPreset,
-    active_custom_id: Option<&str>,
-    custom_ambients: &[(&str, &str)],
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement + use<> {
-    let mut card = div()
-        .id("ambient-style-popover")
-        .occlude()
-        .w(px(AMBIENT_POPOVER_WIDTH_PX))
-        .max_w_full()
-        .p_1p5()
-        .rounded_lg()
-        .bg(rgb(colors.bg_panel))
-        .border_1()
-        .border_color(rgb(colors.border_accent))
-        .shadow_md()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .child(
-            div()
-                .px_2()
-                .py_1()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(colors.text_muted))
-                .child("Ambient Style"),
-        );
-
-    for preset in AmbientPreset::ALL {
-        let is_selected = active_custom_id.is_none() && preset == active_preset;
-        card = card.child(
-            div()
-                .id(ambient_preset_row_id(preset))
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .text_xs()
-                .when(is_selected, |el| {
-                    el.bg(rgb(colors.bg_surface_active))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(colors.text_primary))
-                })
-                .when(!is_selected, |el| {
-                    el.text_color(rgb(colors.text_secondary)).hover(|style| {
-                        style
-                            .bg(rgb(colors.bg_surface_hover))
-                            .text_color(rgb(colors.text_primary))
-                    })
-                })
-                .on_hover(cx.listener(move |shell, hovered: &bool, _window, cx| {
-                    if *hovered {
-                        shell.preview_ambient_preset(preset, cx);
-                    } else {
-                        shell.clear_ambient_preset_preview(preset, cx);
-                    }
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.select_ambient_preset(preset, window, cx);
-                    }),
-                )
-                .child(preset.label())
-                .when(is_selected, |el| {
-                    el.child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(colors.accent_primary))
-                            .child("✓"),
-                    )
-                }),
-        );
-    }
-
-    if !custom_ambients.is_empty() {
-        card = card
-            .child(div().h_px().my_1().bg(rgb(colors.border_subtle)))
-            .child(
-                div()
-                    .px_2()
-                    .py_0p5()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(colors.text_muted))
-                    .child("Custom"),
-            );
-        for &(id, label) in custom_ambients {
-            let is_selected = active_custom_id == Some(id);
-            let id_for_hover = id.to_string();
-            let id_owned = id.to_string();
-            let label_owned = label.to_string();
-            card = card.child(
-                div()
-                    .id(SharedString::from(format!("ambient-popover-custom-{id}")))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .text_xs()
-                    .when(is_selected, |el| {
-                        el.bg(rgb(colors.bg_surface_active))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(colors.text_primary))
-                    })
-                    .when(!is_selected, |el| {
-                        el.text_color(rgb(colors.text_secondary)).hover(|style| {
-                            style
-                                .bg(rgb(colors.bg_surface_hover))
-                                .text_color(rgb(colors.text_primary))
-                        })
-                    })
-                    .on_hover(cx.listener(move |shell, hovered: &bool, _window, cx| {
-                        if *hovered {
-                            shell.preview_custom_ambient(&id_for_hover, cx);
-                        } else {
-                            shell.clear_custom_ambient_preview(&id_for_hover, cx);
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _, window, cx| {
-                            cx.stop_propagation();
-                            shell.select_custom_ambient(&id_owned, window, cx);
-                        }),
-                    )
-                    .child(label_owned)
-                    .when(is_selected, |el| {
-                        el.child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(colors.accent_primary))
-                                .child("✓"),
-                        )
-                    }),
-            );
-        }
-    }
-
-    card.child(div().h_px().my_1().bg(rgb(colors.border_subtle)))
-        .child(
-            div()
-                .id("ambient-popover-hide")
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .text_xs()
-                .text_color(rgb(colors.text_secondary))
-                .hover(|style| {
-                    style
-                        .bg(rgb(colors.bg_surface_hover))
-                        .text_color(rgb(colors.text_primary))
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.toggle_ambient_sliver(window, cx);
-                    }),
-                )
-                .child("Hide Ambient Bar")
-                .child(div().text_color(rgb(colors.text_muted)).child("⌘⇧V")),
-        )
 }
 
 #[cfg(test)]
@@ -1638,20 +1359,9 @@ mod tests {
     }
 
     #[test]
-    fn picker_popover_opens_only_when_visible_and_auto_dismisses_on_hide_blur_or_occlusion()
-    -> TestResult {
+    fn preset_cycling_wraps_across_all_ambient_presets() -> TestResult {
         let mut host = AmbientSliverHost::new(AmbientSliverState::default(), true);
-        assert!(!host.is_picker_open());
-        assert!(!host.set_picker_open(true));
-
         host.set_visible(true)?;
-        assert!(host.set_picker_open(true));
-        assert!(host.is_picker_open());
-        assert!(host.set_picker_open(false));
-        assert!(!host.is_picker_open());
-
-        assert!(host.set_picker_open(true));
-        assert!(host.is_picker_open());
 
         host.set_preset(host.preset().next());
         assert_eq!(host.preset(), AmbientPreset::LiquidPlasma);
@@ -1691,34 +1401,7 @@ mod tests {
         assert_eq!(host.preset(), AmbientPreset::Space);
         host.set_preset(host.preset().prev());
         assert_eq!(host.preset(), AmbientPreset::Aquarium);
-        assert!(host.is_picker_open());
-
-        host.set_occluded(true);
-        assert!(!host.is_picker_open());
-        assert!(!host.set_picker_open(true));
-        host.set_occluded(false);
-        assert!(!host.is_picker_open());
-
-        assert!(host.set_picker_open(true));
-        host.set_window_active(false);
-        assert!(!host.is_picker_open());
-        host.set_window_active(true);
-
-        assert!(host.set_picker_open(true));
-        host.set_visible(false)?;
-        assert!(!host.is_picker_open());
         Ok(())
-    }
-
-    #[test]
-    fn preset_row_ids_are_unique_across_all_ambient_presets() {
-        let ids: Vec<&str> = AmbientPreset::ALL
-            .iter()
-            .map(|preset| ambient_preset_row_id(*preset))
-            .collect();
-        let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(ids.len(), AmbientPreset::ALL.len());
-        assert_eq!(unique.len(), ids.len());
     }
 
     #[test]
@@ -1809,12 +1492,6 @@ mod tests {
         assert_eq!(host.custom_ambient_id(), None);
         assert!(host.effective_custom_spec().is_none());
 
-        assert!(host.set_picker_open(true));
-        assert!(host.set_preview_preset(AmbientPreset::Space));
-        assert!(host.set_picker_open(false));
-        assert!(!host.is_previewing());
-        assert_eq!(host.effective_preset(), AmbientPreset::LavaFlow);
-
         assert!(host.set_preview_preset(AmbientPreset::Aquarium));
         host.set_occluded(true);
         assert!(!host.is_previewing());
@@ -1861,15 +1538,7 @@ mod tests {
     }
 
     #[test]
-    fn ambient_bar_and_popover_separation_invariants_hold() {
-        const {
-            assert!(AMBIENT_POPOVER_WIDTH_PX > 0.0);
-            assert!(ambient_popover_overlay_top_px() > theme::AMBIENT_SLIVER_HEIGHT_PX);
-        }
-        assert_eq!(
-            ambient_popover_overlay_top_px(),
-            theme::AMBIENT_SLIVER_HEIGHT_PX + AMBIENT_POPOVER_TOP_GAP_PX
-        );
+    fn all_ambient_presets_render_valid_fallback_images() {
         for preset in AmbientPreset::ALL {
             assert!(
                 build_ambient_frame_image(preset, None, 4_200).is_some(),

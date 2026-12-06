@@ -32,9 +32,7 @@ pub(crate) use addons::{
     sanitize_lifecycle_error_output,
 };
 
-pub(crate) use ambient_sliver::{
-    AmbientSliverHost, render_ambient_sliver, render_ambient_style_popover_overlay,
-};
+pub(crate) use ambient_sliver::{AmbientSliverHost, render_ambient_sliver};
 #[cfg(any(test, feature = "sim-harness"))]
 pub(crate) use artifact_webview::ArtifactPreviewStatus;
 pub(crate) use artifact_webview::{

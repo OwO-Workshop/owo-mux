@@ -890,6 +890,8 @@ pub enum PaletteActionKind {
     ToggleBuddies,
     /// Toggles the optional top-middle Rust -> WASM ambient sliver (`Cmd+Shift+V`).
     ToggleAmbientSliver,
+    /// Opens or focuses the built-in `owo-mux://ambient` configuration WebView Session.
+    OpenAmbientPicker,
     /// Cycles to the next ambient sliver preset.
     NextAmbientPreset,
     /// Applies one of the built-in `ThemePreset` palettes.
