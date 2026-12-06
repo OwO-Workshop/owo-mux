@@ -2988,7 +2988,8 @@ impl CockpitShell {
             } else {
                 None
             };
-            let audit_refresh_deadline = if !self.sim_mode && self.app_settings.status_bar.visible {
+            let audit_refresh_deadline =
+                if !self.sim_mode && self.app_settings.status_bar.allows_audit_button() {
                 self.active_daily_audit_target()
                     .and_then(|(_, _, _, key)| self.daily_audit_by_key.get(&key))
                     .map(|cached| {
@@ -9281,9 +9282,7 @@ impl CockpitShell {
         }
         self.persist_settings_now();
         self.sync_status_bar_usage_poll_task(cx);
-        if self.app_settings.status_bar.allows_audit_button() {
-            self.maybe_refresh_active_daily_audit(false, cx);
-        }
+        self.maybe_refresh_active_daily_audit(false, cx);
         if !self.is_status_bar_audit_pill_visible() {
             self.status_bar_breathing_next_ms = None;
         }
@@ -11942,7 +11941,9 @@ impl CockpitShell {
         check_stale_current_repo: bool,
         cx: &mut Context<Self>,
     ) {
-        self.last_active_session_cwd = self.active_session_cwd_snapshot();
+        let next_cwd = self.active_session_cwd_snapshot();
+        let cwd_changed = self.last_active_session_cwd != next_cwd;
+        self.last_active_session_cwd = next_cwd;
         if self.sim_mode {
             return;
         }
@@ -12012,7 +12013,8 @@ impl CockpitShell {
         }
         let audit_breathing_changed = self.window_is_active
             && (self.status_bar_breathing_next_ms.is_some() != audit_pill_visible);
-        if self.tickets.current_repo != previous_current_repo
+        if cwd_changed
+            || self.tickets.current_repo != previous_current_repo
             || self.tickets.sync_phase.is_syncing() != previous_syncing
             || audit_breathing_changed
         {
@@ -19547,8 +19549,7 @@ impl CockpitShell {
 
     /// Returns `true` when the Bottom Status Bar is visible and currently displays a breathing Daily Audit button.
     fn is_status_bar_audit_pill_visible(&self) -> bool {
-        self.app_settings.status_bar.allows_audit_button()
-            && self.active_status_bar_audit_pill().is_some()
+        self.active_status_bar_audit_pill().is_some()
     }
 
     /// Spawns a deduplicated Utility-QoS probe of `$OWO_HOME/audits/` for the active Session's Host and repo

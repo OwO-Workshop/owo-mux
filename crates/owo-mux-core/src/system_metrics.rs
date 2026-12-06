@@ -1426,11 +1426,10 @@ pub fn project_status_bar_folder_name(
     if stripped.is_empty() {
         return Some("/".to_string());
     }
-    let basename = stripped.rsplit('/').next().unwrap_or(stripped).trim();
-    if basename.is_empty() {
-        return None;
-    }
-    Some(basename.to_string())
+    let raw_basename = stripped.rsplit('/').next()?;
+    let sanitized: String = raw_basename.chars().filter(|ch| !ch.is_control()).collect();
+    let basename = sanitized.trim();
+    (!basename.is_empty()).then(|| basename.to_string())
 }
 
 /// Maps a `LoadLevel` threshold tier to its corresponding `StatusBarTone`.

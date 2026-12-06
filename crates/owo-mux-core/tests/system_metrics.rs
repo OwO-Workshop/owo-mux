@@ -3213,6 +3213,11 @@ fn status_bar_folder_name_extracts_basename_and_respects_toggle() -> TestResult 
         project_status_bar_folder_name(Some("  ~/dev/my project/  "), true).as_deref(),
         Some("my project")
     );
+    assert_eq!(
+        project_status_bar_folder_name(Some("/tmp/foo\n\x1bbar"), true).as_deref(),
+        Some("foobar")
+    );
+    assert_eq!(project_status_bar_folder_name(Some("/tmp/\x1b\x07"), true), None);
     assert_eq!(project_status_bar_folder_name(None, true), None);
     assert_eq!(project_status_bar_folder_name(Some(""), true), None);
     assert_eq!(project_status_bar_folder_name(Some("   "), true), None);

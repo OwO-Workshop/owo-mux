@@ -220,7 +220,9 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "status_bar": {
       "show_5h_quota": true,
       "show_7d_quota": true,
+      "show_audit_button": true,
       "show_context_window": true,
+      "show_folder": true,
       "show_pace": true,
       "show_subagents": true,
       "show_system_summary": true,
@@ -483,6 +485,8 @@ owo-mux ctl settings set \
   [--status-bar-show-7d-quota <true|false>] \
   [--status-bar-show-pace <true|false>] \
   [--status-bar-show-subagents <true|false>] \
+  [--status-bar-show-folder <true|false>] \
+  [--status-bar-show-audit-button <true|false>] \
   [--status-bar-show-system-summary <true|false>]
 owo-mux ctl settings import-ghostty [--path <file>] [--dry-run]
 owo-mux ctl settings terminal-themes
@@ -526,7 +530,9 @@ owo-mux ctl settings terminal-themes
   "status_bar": {
     "show_5h_quota": true,
     "show_7d_quota": true,
+    "show_audit_button": true,
     "show_context_window": true,
+    "show_folder": true,
     "show_pace": true,
     "show_subagents": true,
     "show_system_summary": true,
@@ -573,7 +579,7 @@ owo-mux ctl settings terminal-themes
 - Every mutation updates live UI state across the main cockpit and the `mux` Settings Session, clears terminal `shaped_row_cache` where needed, and persists atomically to `settings.json` / `ambient.json`.
 - `--apply-to-all` clears all per-Session Buddy sprite overrides immediately so every open Session uses the active Icon Pack (preserving custom Buddy notes).
 - Pass `--attention-color default` (or JSON `"default"` / `null` in MCP) to clear the custom Needs-Attention override back to the active theme preset's default. The same `#RRGGBB`, named swatch, or `"default"` / `null` syntax works for `--toast-info-color`, `--toast-attention-color`, `--toast-error-color`, and `--toast-success-color`.
-- MCP `update_settings` (`customize` tier) accepts both flat `status_bar_*` booleans (`status_bar_visible`, `status_bar_show_context_window`, `status_bar_show_5h_quota`, `status_bar_show_7d_quota`, `status_bar_show_pace`, `status_bar_show_subagents`, `status_bar_show_system_summary`) and an optional nested `status_bar` object with the corresponding unprefixed keys (`visible`, `show_context_window`, etc.).
+- MCP `update_settings` (`customize` tier) accepts both flat `status_bar_*` booleans (`status_bar_visible`, `status_bar_show_context_window`, `status_bar_show_5h_quota`, `status_bar_show_7d_quota`, `status_bar_show_pace`, `status_bar_show_subagents`, `status_bar_show_folder`, `status_bar_show_audit_button`, `status_bar_show_system_summary`) and an optional nested `status_bar` object with the corresponding unprefixed keys (`visible`, `show_context_window`, etc.).
 - MCP `update_settings` also accepts a nested `terminal` object covering all 27 Ghostty-compatible terminal preferences plus optional `reset_terminal_defaults: true` (resets terminal preferences to defaults before applying sibling `terminal` / `terminal_font_size_px` fields). Specifying both top-level `terminal_font_size_px` and `terminal.font_size_px` in the same call is rejected fail-closed, as are unknown keys and out-of-range numeric values.
 - `--speak-tab-mode <auto|always|hidden>` (`speak_tab_mode`) sets the OwO Speak Dictation Context Tile (`hidden` disables it, `auto` re-enables it); `--control-tile-hidden <bool>` (`control_tile_hidden`) hides or shows the OwO Control tile; `--local-buddy-pack <pack_id>` (`local_buddy_pack`) applies an unlocked local Buddy pack workspace-wide, resolved by id among discovered packs (never a path) and rejected together with `custom_buddy_id`.
 - `ctl hosts add <id> --ssh <alias|user@host> [--label <l>] [--tmux-session <name>] [--cwd <dir>]` (`add_remote_host`) persists a remote Host to `mux.toml` and connects it live; `ssh_alias` and `tmux_session` accept only plain tokens (no whitespace, shell metacharacters or leading `-`) and `--cwd` must be absolute or `~/`. `ctl hosts remove <id> --yes` (`remove_remote_host`, wire `confirm: true` required) removes it and detaches its Sessions without killing remote panes. Hosts are listed in `ctl state` under `hosts`.
