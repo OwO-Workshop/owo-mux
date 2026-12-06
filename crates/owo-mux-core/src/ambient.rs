@@ -6014,7 +6014,7 @@ struct GameOfLifeFrame {
     prev_alive: [GolRow; GOL_H],
     /// Cells alive for at least 2 generations.
     age1: [GolRow; GOL_H],
-    /// Cells alive for at least 4 generations.
+    /// Cells alive for at least 3 generations.
     age2: [GolRow; GOL_H],
     /// Subtle phase shimmer for background grid lines.
     shimmer: f32,
@@ -6875,7 +6875,7 @@ struct GravityOrbitsFrame {
 }
 
 impl GravityOrbitsFrame {
-    /// Builds deterministic stack-only N-body Gravity Orbits state via softened Verlet integration.
+    /// Builds deterministic stack-only N-body Gravity Orbits state via softened symplectic Euler integration.
     fn new(phase_ms: u64, aspect: f32) -> Self {
         let secs = ((phase_ms % PHASE_WRAP_MS) as f32) * 0.001;
         let span = aspect.max(1.0);
@@ -7196,60 +7196,34 @@ struct CampfireNightTables {
     sx: [f32; MAX_AMBIENT_WIDTH],
 }
 
-/// Stack-allocated column coordinate tables for Game of Life (`0` heap allocations).
-struct GameOfLifeTables {
-    /// Precomputed Conway's Game of Life bit-grid and age planes for this frame.
-    frame: GameOfLifeFrame,
-    /// Normalized horizontal pixel centers `u` across `0..width`.
-    u: [f32; MAX_AMBIENT_WIDTH],
+/// Stack-allocated generic column coordinate table (`u` or `sx`) for simulation presets (`0` heap allocations).
+struct CoordFrameTables<F> {
+    /// Precomputed frame state for the preset.
+    frame: F,
+    /// Hoisted per-column coordinate (`u` or `u * aspect`) across `0..width`.
+    coord: [f32; MAX_AMBIENT_WIDTH],
 }
 
-/// Stack-allocated column coordinate tables for Boids Flock (`0` heap allocations).
-struct BoidsFlockTables {
-    /// Precomputed steering boids and trails for this frame.
-    frame: BoidsFlockFrame,
-    /// Aspect-scaled horizontal pixel centers `u * frame.aspect` across `0..width`.
-    sx: [f32; MAX_AMBIENT_WIDTH],
-}
+impl<F> CoordFrameTables<F> {
+    /// Builds a table hoisting normalized horizontal centers `u` across `0..width`.
+    fn with_u(frame: F, width: usize) -> Self {
+        let width_f32 = width as f32;
+        let mut coord = [0.0; MAX_AMBIENT_WIDTH];
+        for (x, slot) in coord.iter_mut().take(width).enumerate() {
+            *slot = (x as f32 + 0.5) / width_f32;
+        }
+        Self { frame, coord }
+    }
 
-/// Stack-allocated column coordinate tables for Falling Sand (`0` heap allocations).
-struct SandpileTables {
-    /// Precomputed falling sand grid and pour nozzles for this frame.
-    frame: SandpileFrame,
-    /// Normalized horizontal pixel centers `u` across `0..width`.
-    u: [f32; MAX_AMBIENT_WIDTH],
-}
-
-/// Stack-allocated column coordinate tables for Wave Tank (`0` heap allocations).
-struct WaveTankTables {
-    /// Precomputed raindrop impulses for this frame.
-    frame: WaveTankFrame,
-    /// Aspect-scaled horizontal pixel centers `u * frame.aspect` across `0..width`.
-    sx: [f32; MAX_AMBIENT_WIDTH],
-}
-
-/// Stack-allocated column coordinate tables for Reaction-Diffusion (`0` heap allocations).
-struct ReactionDiffusionTables {
-    /// Precomputed Gray-Scott Turing field for this frame.
-    frame: ReactionDiffusionFrame,
-    /// Normalized horizontal pixel centers `u` across `0..width`.
-    u: [f32; MAX_AMBIENT_WIDTH],
-}
-
-/// Stack-allocated column coordinate tables for Ant Colony (`0` heap allocations).
-struct AntColonyTables {
-    /// Precomputed pheromone terrain and ant positions for this frame.
-    frame: AntColonyFrame,
-    /// Normalized horizontal pixel centers `u` across `0..width`.
-    u: [f32; MAX_AMBIENT_WIDTH],
-}
-
-/// Stack-allocated column coordinate tables for Gravity Orbits (`0` heap allocations).
-struct GravityOrbitsTables {
-    /// Precomputed N-body orbital positions and trails for this frame.
-    frame: GravityOrbitsFrame,
-    /// Aspect-scaled horizontal pixel centers `u * frame.aspect` across `0..width`.
-    sx: [f32; MAX_AMBIENT_WIDTH],
+    /// Builds a table hoisting aspect-scaled horizontal centers `u * aspect` across `0..width`.
+    fn with_sx(frame: F, width: usize, aspect: f32) -> Self {
+        let width_f32 = width as f32;
+        let mut coord = [0.0; MAX_AMBIENT_WIDTH];
+        for (x, slot) in coord.iter_mut().take(width).enumerate() {
+            *slot = ((x as f32 + 0.5) / width_f32) * aspect;
+        }
+        Self { frame, coord }
+    }
 }
 
 /// Stack-only hoisted frame and column tables covering all 21 built-in presets with zero heap allocations.
@@ -7286,19 +7260,19 @@ enum PreparedFrameTables {
     /// Hoisted coordinate and campfire tables for `AmbientPreset::CampfireNight`.
     CampfireNight(CampfireNightTables),
     /// Hoisted coordinate and bit-grid tables for `AmbientPreset::GameOfLife`.
-    GameOfLife(GameOfLifeTables),
+    GameOfLife(CoordFrameTables<GameOfLifeFrame>),
     /// Hoisted coordinate and boid tables for `AmbientPreset::BoidsFlock`.
-    BoidsFlock(BoidsFlockTables),
+    BoidsFlock(CoordFrameTables<BoidsFlockFrame>),
     /// Hoisted coordinate and sand grid tables for `AmbientPreset::Sandpile`.
-    Sandpile(SandpileTables),
+    Sandpile(CoordFrameTables<SandpileFrame>),
     /// Hoisted coordinate and wave impulse tables for `AmbientPreset::WaveTank`.
-    WaveTank(WaveTankTables),
+    WaveTank(CoordFrameTables<WaveTankFrame>),
     /// Hoisted coordinate and Turing field tables for `AmbientPreset::ReactionDiffusion`.
-    ReactionDiffusion(ReactionDiffusionTables),
+    ReactionDiffusion(CoordFrameTables<ReactionDiffusionFrame>),
     /// Hoisted coordinate and pheromone grid tables for `AmbientPreset::AntColony`.
-    AntColony(AntColonyTables),
+    AntColony(CoordFrameTables<AntColonyFrame>),
     /// Hoisted coordinate and orbital body tables for `AmbientPreset::GravityOrbits`.
-    GravityOrbits(GravityOrbitsTables),
+    GravityOrbits(CoordFrameTables<GravityOrbitsFrame>),
 }
 
 impl PreparedFrameTables {
@@ -7544,81 +7518,29 @@ impl PreparedFrameTables {
                 Self::CampfireNight(tables)
             }
             AmbientPreset::GameOfLife => {
-                let frame = GameOfLifeFrame::new(phase_ms);
-                let mut tables = GameOfLifeTables {
-                    frame,
-                    u: [0.0; MAX_AMBIENT_WIDTH],
-                };
-                for x in 0..width {
-                    tables.u[x] = (x as f32 + 0.5) / width_f32;
-                }
-                Self::GameOfLife(tables)
+                Self::GameOfLife(CoordFrameTables::with_u(GameOfLifeFrame::new(phase_ms), width))
             }
             AmbientPreset::BoidsFlock => {
                 let frame = BoidsFlockFrame::new(phase_ms, aspect);
-                let mut tables = BoidsFlockTables {
-                    frame,
-                    sx: [0.0; MAX_AMBIENT_WIDTH],
-                };
-                for x in 0..width {
-                    tables.sx[x] = ((x as f32 + 0.5) / width_f32) * tables.frame.aspect;
-                }
-                Self::BoidsFlock(tables)
+                Self::BoidsFlock(CoordFrameTables::with_sx(frame, width, frame.aspect))
             }
             AmbientPreset::Sandpile => {
-                let frame = SandpileFrame::new(phase_ms);
-                let mut tables = SandpileTables {
-                    frame,
-                    u: [0.0; MAX_AMBIENT_WIDTH],
-                };
-                for x in 0..width {
-                    tables.u[x] = (x as f32 + 0.5) / width_f32;
-                }
-                Self::Sandpile(tables)
+                Self::Sandpile(CoordFrameTables::with_u(SandpileFrame::new(phase_ms), width))
             }
             AmbientPreset::WaveTank => {
                 let frame = WaveTankFrame::new(phase_ms, aspect);
-                let mut tables = WaveTankTables {
-                    frame,
-                    sx: [0.0; MAX_AMBIENT_WIDTH],
-                };
-                for x in 0..width {
-                    tables.sx[x] = ((x as f32 + 0.5) / width_f32) * tables.frame.aspect;
-                }
-                Self::WaveTank(tables)
+                Self::WaveTank(CoordFrameTables::with_sx(frame, width, frame.aspect))
             }
-            AmbientPreset::ReactionDiffusion => {
-                let frame = ReactionDiffusionFrame::new(phase_ms);
-                let mut tables = ReactionDiffusionTables {
-                    frame,
-                    u: [0.0; MAX_AMBIENT_WIDTH],
-                };
-                for x in 0..width {
-                    tables.u[x] = (x as f32 + 0.5) / width_f32;
-                }
-                Self::ReactionDiffusion(tables)
-            }
+            AmbientPreset::ReactionDiffusion => Self::ReactionDiffusion(CoordFrameTables::with_u(
+                ReactionDiffusionFrame::new(phase_ms),
+                width,
+            )),
             AmbientPreset::AntColony => {
-                let frame = AntColonyFrame::new(phase_ms);
-                let mut tables = AntColonyTables {
-                    frame,
-                    u: [0.0; MAX_AMBIENT_WIDTH],
-                };
-                for x in 0..width {
-                    tables.u[x] = (x as f32 + 0.5) / width_f32;
-                }
-                Self::AntColony(tables)
+                Self::AntColony(CoordFrameTables::with_u(AntColonyFrame::new(phase_ms), width))
             }
             AmbientPreset::GravityOrbits => {
                 let frame = GravityOrbitsFrame::new(phase_ms, aspect);
-                let mut tables = GravityOrbitsTables {
-                    frame,
-                    sx: [0.0; MAX_AMBIENT_WIDTH],
-                };
-                for x in 0..width {
-                    tables.sx[x] = ((x as f32 + 0.5) / width_f32) * tables.frame.aspect;
-                }
-                Self::GravityOrbits(tables)
+                Self::GravityOrbits(CoordFrameTables::with_sx(frame, width, frame.aspect))
             }
         }
     }
@@ -7640,15 +7562,27 @@ impl PreparedFrameTables {
             Self::SolarEclipse(tables) => synthesize_solar_eclipse_row(tables, v, width, row),
             Self::NeonSkyline(tables) => synthesize_neon_skyline_row(tables, v, width, row),
             Self::CampfireNight(tables) => synthesize_campfire_night_row(tables, v, width, row),
-            Self::GameOfLife(tables) => synthesize_game_of_life_row(tables, v, width, row),
-            Self::BoidsFlock(tables) => synthesize_boids_flock_row(tables, v, width, row),
-            Self::Sandpile(tables) => synthesize_sandpile_row(tables, v, width, row),
-            Self::WaveTank(tables) => synthesize_wave_tank_row(tables, v, width, row),
-            Self::ReactionDiffusion(tables) => {
-                synthesize_reaction_diffusion_row(tables, v, width, row)
+            Self::GameOfLife(tables) => {
+                synthesize_coord_row(tables, width, row, |u, f| shade_game_of_life_pixel(u, v, f))
             }
-            Self::AntColony(tables) => synthesize_ant_colony_row(tables, v, width, row),
-            Self::GravityOrbits(tables) => synthesize_gravity_orbits_row(tables, v, width, row),
+            Self::BoidsFlock(tables) => {
+                synthesize_coord_row(tables, width, row, |sx, f| shade_boids_flock_pixel(sx, v, f))
+            }
+            Self::Sandpile(tables) => {
+                synthesize_coord_row(tables, width, row, |u, f| shade_sandpile_pixel(u, v, f))
+            }
+            Self::WaveTank(tables) => {
+                synthesize_coord_row(tables, width, row, |sx, f| shade_wave_tank_pixel(sx, v, f))
+            }
+            Self::ReactionDiffusion(tables) => synthesize_coord_row(tables, width, row, |u, f| {
+                shade_reaction_diffusion_pixel(u, v, f)
+            }),
+            Self::AntColony(tables) => {
+                synthesize_coord_row(tables, width, row, |u, f| shade_ant_colony_pixel(u, v, f))
+            }
+            Self::GravityOrbits(tables) => synthesize_coord_row(tables, width, row, |sx, f| {
+                shade_gravity_orbits_pixel(sx, v, f)
+            }),
         }
     }
 }
@@ -8672,112 +8606,17 @@ fn synthesize_campfire_night_row(
     }
 }
 
-/// Synthesizes one Game of Life scanline in O(width) using hoisted bit-grid tables.
-fn synthesize_game_of_life_row(
-    tables: &GameOfLifeTables,
-    v: f32,
+/// Synthesizes one scanline in O(width) using a hoisted coordinate table and per-pixel shader closure.
+#[inline]
+fn synthesize_coord_row<F>(
+    tables: &CoordFrameTables<F>,
     width: usize,
     row: &mut RgbRow,
+    shade: impl Fn(f32, &F) -> (f32, f32, f32),
 ) {
     let frame = &tables.frame;
     for x in 0..width {
-        let rgb = shade_game_of_life_pixel(tables.u[x], v, frame);
-        row.r[x] = rgb.0;
-        row.g[x] = rgb.1;
-        row.b[x] = rgb.2;
-    }
-}
-
-/// Synthesizes one Boids Flock scanline in O(width) using hoisted boid trail tables.
-fn synthesize_boids_flock_row(
-    tables: &BoidsFlockTables,
-    v: f32,
-    width: usize,
-    row: &mut RgbRow,
-) {
-    let frame = &tables.frame;
-    for x in 0..width {
-        let rgb = shade_boids_flock_pixel(tables.sx[x], v, frame);
-        row.r[x] = rgb.0;
-        row.g[x] = rgb.1;
-        row.b[x] = rgb.2;
-    }
-}
-
-/// Synthesizes one Falling Sand scanline in O(width) using hoisted sand grid tables.
-fn synthesize_sandpile_row(
-    tables: &SandpileTables,
-    v: f32,
-    width: usize,
-    row: &mut RgbRow,
-) {
-    let frame = &tables.frame;
-    for x in 0..width {
-        let rgb = shade_sandpile_pixel(tables.u[x], v, frame);
-        row.r[x] = rgb.0;
-        row.g[x] = rgb.1;
-        row.b[x] = rgb.2;
-    }
-}
-
-/// Synthesizes one Wave Tank scanline in O(width) using hoisted raindrop impulse tables.
-fn synthesize_wave_tank_row(
-    tables: &WaveTankTables,
-    v: f32,
-    width: usize,
-    row: &mut RgbRow,
-) {
-    let frame = &tables.frame;
-    for x in 0..width {
-        let rgb = shade_wave_tank_pixel(tables.sx[x], v, frame);
-        row.r[x] = rgb.0;
-        row.g[x] = rgb.1;
-        row.b[x] = rgb.2;
-    }
-}
-
-/// Synthesizes one Reaction-Diffusion scanline in O(width) using hoisted Gray-Scott field tables.
-fn synthesize_reaction_diffusion_row(
-    tables: &ReactionDiffusionTables,
-    v: f32,
-    width: usize,
-    row: &mut RgbRow,
-) {
-    let frame = &tables.frame;
-    for x in 0..width {
-        let rgb = shade_reaction_diffusion_pixel(tables.u[x], v, frame);
-        row.r[x] = rgb.0;
-        row.g[x] = rgb.1;
-        row.b[x] = rgb.2;
-    }
-}
-
-/// Synthesizes one Ant Colony scanline in O(width) using hoisted pheromone terrain tables.
-fn synthesize_ant_colony_row(
-    tables: &AntColonyTables,
-    v: f32,
-    width: usize,
-    row: &mut RgbRow,
-) {
-    let frame = &tables.frame;
-    for x in 0..width {
-        let rgb = shade_ant_colony_pixel(tables.u[x], v, frame);
-        row.r[x] = rgb.0;
-        row.g[x] = rgb.1;
-        row.b[x] = rgb.2;
-    }
-}
-
-/// Synthesizes one Gravity Orbits scanline in O(width) using hoisted orbital body tables.
-fn synthesize_gravity_orbits_row(
-    tables: &GravityOrbitsTables,
-    v: f32,
-    width: usize,
-    row: &mut RgbRow,
-) {
-    let frame = &tables.frame;
-    for x in 0..width {
-        let rgb = shade_gravity_orbits_pixel(tables.sx[x], v, frame);
+        let rgb = shade(tables.coord[x], frame);
         row.r[x] = rgb.0;
         row.g[x] = rgb.1;
         row.b[x] = rgb.2;
