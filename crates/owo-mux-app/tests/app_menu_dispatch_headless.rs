@@ -22,7 +22,7 @@ fn main() {
     };
     use owo_mux_app::{
         OpenSettings, ResetLayout, ToggleCommandPalette, ToggleSystemMonitor, ToggleTicketsKanban,
-        defer_window_action_update,
+        on_window_action,
     };
 
     struct MenuDispatchTestView {
@@ -81,45 +81,20 @@ fn main() {
             }
         };
 
-        cx.on_action(move |_: &OpenSettings, cx| {
-            defer_window_action_update(window_handle, "OpenSettings", cx, |view, _window, _cx| {
-                view.events.borrow_mut().push("global:OpenSettings");
-            });
+        on_window_action::<OpenSettings, _>(window_handle, cx, |view, _window, _cx| {
+            view.events.borrow_mut().push("global:OpenSettings");
         });
-        cx.on_action(move |_: &ResetLayout, cx| {
-            defer_window_action_update(window_handle, "ResetLayout", cx, |view, _window, _cx| {
-                view.events.borrow_mut().push("global:ResetLayout");
-            });
+        on_window_action::<ResetLayout, _>(window_handle, cx, |view, _window, _cx| {
+            view.events.borrow_mut().push("global:ResetLayout");
         });
-        cx.on_action(move |_: &ToggleCommandPalette, cx| {
-            defer_window_action_update(
-                window_handle,
-                "ToggleCommandPalette",
-                cx,
-                |view, _window, _cx| {
-                    view.events.borrow_mut().push("global:ToggleCommandPalette");
-                },
-            );
+        on_window_action::<ToggleCommandPalette, _>(window_handle, cx, |view, _window, _cx| {
+            view.events.borrow_mut().push("global:ToggleCommandPalette");
         });
-        cx.on_action(move |_: &ToggleTicketsKanban, cx| {
-            defer_window_action_update(
-                window_handle,
-                "ToggleTicketsKanban",
-                cx,
-                |view, _window, _cx| {
-                    view.events.borrow_mut().push("global:ToggleTicketsKanban");
-                },
-            );
+        on_window_action::<ToggleTicketsKanban, _>(window_handle, cx, |view, _window, _cx| {
+            view.events.borrow_mut().push("global:ToggleTicketsKanban");
         });
-        cx.on_action(move |_: &ToggleSystemMonitor, cx| {
-            defer_window_action_update(
-                window_handle,
-                "ToggleSystemMonitor",
-                cx,
-                |view, _window, _cx| {
-                    view.events.borrow_mut().push("global:ToggleSystemMonitor");
-                },
-            );
+        on_window_action::<ToggleSystemMonitor, _>(window_handle, cx, |view, _window, _cx| {
+            view.events.borrow_mut().push("global:ToggleSystemMonitor");
         });
 
         let events_for_task = Rc::clone(&events);
@@ -186,25 +161,26 @@ fn main() {
                     ));
                 }
 
-                // Scenario C: Closed-window safety — dispatching via global fallback and closing
-                // the window before deferred execution must not panic.
-                let ns_view = window_handle
-                    .update(cx, |view, window, cx| {
-                        view.handle_open_settings_on_root = false;
-                        cx.notify();
-                        window.refresh();
-                        extract_ns_view_ptr(window)
-                    })
-                    .map_err(|err| format!("disable root handler failed: {err}"))?
-                    .map_err(|err| format!("extract_ns_view_ptr failed: {err}"))?;
-                capture_ns_view_png(ns_view)
-                    .map_err(|err| format!("sync frame draw failed: {err}"))?;
+                // Scenario C: Closed-window safety — remove the window first, then dispatch a
+                // global action so `on_window_action`'s deferred `window_handle.update` actually
+                // executes against the closed window without panicking or running the callback.
+                events_for_task.borrow_mut().clear();
                 window_handle
-                    .update(cx, |_view, window, cx| {
-                        window.dispatch_action(OpenSettings.boxed_clone(), cx);
+                    .update(cx, |_view, window, _cx| {
                         window.remove_window();
                     })
-                    .map_err(|err| format!("close-window dispatch failed: {err}"))?;
+                    .map_err(|err| format!("remove_window failed: {err}"))?;
+                cx.update(|cx| {
+                    cx.dispatch_action(&OpenSettings);
+                })
+                .map_err(|err| format!("closed-window global dispatch failed: {err}"))?;
+
+                let recorded_closed = events_for_task.borrow().clone();
+                if !recorded_closed.is_empty() {
+                    return Err(format!(
+                        "closed-window global dispatch unexpectedly ran callback: {recorded_closed:?}"
+                    ));
+                }
 
                 Ok(())
             })();
