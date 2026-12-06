@@ -4828,6 +4828,8 @@ fn mcp_status_bar_settings_get_update_flat_nested_and_validation_parity() -> Tes
         "show_7d_quota",
         "show_pace",
         "show_subagents",
+        "show_folder",
+        "show_audit_button",
         "show_system_summary",
     ] {
         assert_eq!(sb.get(key).and_then(JsonValue::as_bool), Some(true));
@@ -4836,6 +4838,11 @@ fn mcp_status_bar_settings_get_update_flat_nested_and_validation_parity() -> Tes
     let mut flat_args = BTreeMap::new();
     flat_args.insert("status_bar_visible".into(), JsonValue::Bool(false));
     flat_args.insert("status_bar_show_pace".into(), JsonValue::Bool(false));
+    flat_args.insert("status_bar_show_folder".into(), JsonValue::Bool(false));
+    flat_args.insert(
+        "status_bar_show_audit_button".into(),
+        JsonValue::Bool(false),
+    );
     flat_args.insert(
         "status_bar_show_system_summary".into(),
         JsonValue::Bool(false),
@@ -4859,6 +4866,16 @@ fn mcp_status_bar_settings_get_update_flat_nested_and_validation_parity() -> Tes
         Some(false)
     );
     assert_eq!(
+        sb_flat.get("show_folder").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        sb_flat
+            .get("show_audit_button")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
         sb_flat
             .get("show_system_summary")
             .and_then(JsonValue::as_bool),
@@ -4877,6 +4894,8 @@ fn mcp_status_bar_settings_get_update_flat_nested_and_validation_parity() -> Tes
     nested.insert("show_5h_quota".into(), JsonValue::Bool(false));
     nested.insert("show_7d_quota".into(), JsonValue::Bool(false));
     nested.insert("show_subagents".into(), JsonValue::Bool(false));
+    nested.insert("show_folder".into(), JsonValue::Bool(true));
+    nested.insert("show_audit_button".into(), JsonValue::Bool(true));
     let mut nested_args = BTreeMap::new();
     nested_args.insert("status_bar".into(), JsonValue::Object(nested));
     let updated_nested = extract_tool_payload(&call_tool(
@@ -4910,6 +4929,16 @@ fn mcp_status_bar_settings_get_update_flat_nested_and_validation_parity() -> Tes
     assert_eq!(
         sb_nested.get("show_subagents").and_then(JsonValue::as_bool),
         Some(false)
+    );
+    assert_eq!(
+        sb_nested.get("show_folder").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        sb_nested
+            .get("show_audit_button")
+            .and_then(JsonValue::as_bool),
+        Some(true)
     );
 
     let mut conflict_nested = BTreeMap::new();

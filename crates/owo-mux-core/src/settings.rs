@@ -232,6 +232,10 @@ pub struct StatusBarSettings {
     pub show_pace: bool,
     /// When `true`, shows the active subagent count (`⚡2`) whenever at least one subagent is running.
     pub show_subagents: bool,
+    /// When `true`, shows the active Session folder basename in the center group.
+    pub show_folder: bool,
+    /// When `true`, shows the Daily Audit button in the center group whenever an audit is due or overdue.
+    pub show_audit_button: bool,
     /// When `true`, shows the right-hand clickable System Monitor / Keep Alive pill (`☕ Keep Alive`).
     pub show_system_summary: bool,
 }
@@ -245,6 +249,8 @@ impl Default for StatusBarSettings {
             show_7d_quota: true,
             show_pace: true,
             show_subagents: true,
+            show_folder: true,
+            show_audit_button: true,
             show_system_summary: true,
         }
     }
@@ -254,6 +260,11 @@ impl StatusBarSettings {
     /// Returns `true` when at least one plan-usage cache segment (`5h`, `7d`, or `pace`) is enabled.
     pub const fn needs_usage_cache(self) -> bool {
         self.show_5h_quota || self.show_7d_quota || self.show_pace
+    }
+
+    /// Returns `true` when both the bottom status bar and its Daily Audit button are enabled.
+    pub const fn allows_audit_button(self) -> bool {
+        self.visible && self.show_audit_button
     }
 }
 
@@ -506,6 +517,11 @@ pub(crate) fn status_bar_settings_to_json_map(
         "show_subagents".into(),
         JsonValue::Bool(status_bar.show_subagents),
     );
+    obj.insert("show_folder".into(), JsonValue::Bool(status_bar.show_folder));
+    obj.insert(
+        "show_audit_button".into(),
+        JsonValue::Bool(status_bar.show_audit_button),
+    );
     obj.insert(
         "show_system_summary".into(),
         JsonValue::Bool(status_bar.show_system_summary),
@@ -708,6 +724,12 @@ fn parse_status_bar_settings(
         show_7d_quota: parse_optional_bool_field(obj, "show_7d_quota", defaults.show_7d_quota)?,
         show_pace: parse_optional_bool_field(obj, "show_pace", defaults.show_pace)?,
         show_subagents: parse_optional_bool_field(obj, "show_subagents", defaults.show_subagents)?,
+        show_folder: parse_optional_bool_field(obj, "show_folder", defaults.show_folder)?,
+        show_audit_button: parse_optional_bool_field(
+            obj,
+            "show_audit_button",
+            defaults.show_audit_button,
+        )?,
         show_system_summary: parse_optional_bool_field(
             obj,
             "show_system_summary",

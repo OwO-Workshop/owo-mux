@@ -15,6 +15,8 @@ const STATUS_BAR_LINE_HEIGHT_PX: f32 = 13.0;
 const STATUS_BAR_PILL_HEIGHT_PX: f32 = 16.0;
 /// Maximum logical width in pixels for the leading active Host name inside the telemetry pill so narrow viewports never clip CPU / RAM / Disk.
 const STATUS_BAR_HOST_LABEL_MAX_WIDTH_PX: f32 = 112.0;
+/// Maximum logical width in pixels for the center active folder basename so long directory names truncate cleanly without squeezing `<system>`.
+const STATUS_BAR_FOLDER_LABEL_MAX_WIDTH_PX: f32 = 180.0;
 
 /// Returns the crisp `DEBUG` status-bar indicator label only when `debug_mode` is active (zero elements when off).
 pub(crate) const fn status_bar_debug_badge_label(debug_mode: bool) -> Option<&'static str> {
@@ -111,7 +113,6 @@ pub(crate) fn render_status_bar(
 ) -> impl IntoElement + use<> {
     let mut left_strip = div()
         .id("status-bar-segments")
-        .flex_1()
         .min_w_0()
         .overflow_hidden()
         .flex()
@@ -321,6 +322,41 @@ pub(crate) fn render_status_bar(
             .child(badge_label)
     });
 
+    let folder_label = view.folder_name.as_ref().map(|folder| {
+        div()
+            .id("status-bar-folder-name")
+            .min_w_0()
+            .max_w(px(STATUS_BAR_FOLDER_LABEL_MAX_WIDTH_PX))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(colors.text_secondary))
+            .child(folder.clone())
+    });
+
+    let center_group = (folder_label.is_some() || audit_pill.is_some()).then(|| {
+        div()
+            .id("status-bar-center-group")
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .when_some(folder_label, |el, folder| el.child(folder))
+            .when_some(audit_pill, |el, pill| el.child(pill))
+    });
+
+    let right_group = div()
+        .id("status-bar-right-group")
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .when_some(debug_badge, |el, badge| el.child(badge))
+        .when_some(system_pill, |el, pill| el.child(pill));
+
     div()
         .id("bottom-status-bar")
         .flex_shrink_0()
@@ -336,11 +372,10 @@ pub(crate) fn render_status_bar(
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_1p5()
+        .gap_2()
         .child(left_strip)
-        .when_some(audit_pill, |el, pill| el.child(pill))
-        .when_some(debug_badge, |el, badge| el.child(badge))
-        .when_some(system_pill, |el, pill| el.child(pill))
+        .when_some(center_group, |el, center| el.child(center))
+        .child(right_group)
 }
 
 #[cfg(test)]

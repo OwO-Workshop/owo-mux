@@ -3184,3 +3184,82 @@ fn projects_active_host_name_inside_status_bar_system_pill_with_empty_fallback()
 
     Ok(())
 }
+
+#[test]
+fn status_bar_folder_name_extracts_basename_and_respects_toggle() -> TestResult {
+    use owo_mux_core::{
+        AuditUrgency, SessionTelemetry, StatusBarAuditPill, StatusBarInput, StatusBarSettings,
+        project_status_bar, project_status_bar_folder_name,
+    };
+
+    assert_eq!(
+        project_status_bar_folder_name(Some("/Volumes/Tabletop/Office/owo-mux"), true).as_deref(),
+        Some("owo-mux")
+    );
+    assert_eq!(
+        project_status_bar_folder_name(Some("/Volumes/Tabletop/Office/owo-mux///"), true)
+            .as_deref(),
+        Some("owo-mux")
+    );
+    assert_eq!(
+        project_status_bar_folder_name(Some("/"), true).as_deref(),
+        Some("/")
+    );
+    assert_eq!(
+        project_status_bar_folder_name(Some("///"), true).as_deref(),
+        Some("/")
+    );
+    assert_eq!(
+        project_status_bar_folder_name(Some("  ~/dev/my project/  "), true).as_deref(),
+        Some("my project")
+    );
+    assert_eq!(
+        project_status_bar_folder_name(Some("/tmp/foo\n\x1bbar"), true).as_deref(),
+        Some("foobar")
+    );
+    assert_eq!(project_status_bar_folder_name(Some("/tmp/\x1b\x07"), true), None);
+    assert_eq!(project_status_bar_folder_name(None, true), None);
+    assert_eq!(project_status_bar_folder_name(Some(""), true), None);
+    assert_eq!(project_status_bar_folder_name(Some("   "), true), None);
+    assert_eq!(
+        project_status_bar_folder_name(Some("/Volumes/Tabletop/Office/owo-mux"), false),
+        None
+    );
+
+    let mut view = project_status_bar(&StatusBarInput {
+        settings: StatusBarSettings {
+            show_context_window: false,
+            show_5h_quota: false,
+            show_7d_quota: false,
+            show_pace: false,
+            show_subagents: false,
+            ..StatusBarSettings::default()
+        },
+        telemetry: SessionTelemetry::default(),
+        usage: &UsageCacheState::Missing,
+        now_epoch_secs: 2_000,
+        keep_alive_enabled: false,
+        active_host_label: Some("Local"),
+        system_metrics: None,
+    })
+    .ok_or("expected visible status bar view")?;
+    assert_eq!(view.folder_name, None);
+
+    view.folder_name =
+        project_status_bar_folder_name(Some("/Volumes/Tabletop/Office/owo-mux"), true);
+    view.audit_pill = Some(StatusBarAuditPill {
+        label: "Audit".into(),
+        tooltip: "Daily audit due".into(),
+        urgency: AuditUrgency::DueSoon,
+        days_overdue: Some(1),
+        recommended_audit: "clean-slate-audit".into(),
+        repo_label: "OwO-Workshop/owo-mux".into(),
+        last_audit_date: None,
+    });
+    assert_eq!(
+        view.plain_text(),
+        "owo-mux · Audit · Local · CPU -- · RAM -- · Disk --"
+    );
+
+    Ok(())
+}
