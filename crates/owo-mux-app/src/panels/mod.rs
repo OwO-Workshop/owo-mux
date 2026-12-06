@@ -16,8 +16,8 @@ mod transcripts;
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    AnyView, App, Context, CursorStyle, FontWeight, ImageSource, MouseButton, ObjectFit, Render,
-    RenderImage, SharedString, Window, div, img, prelude::*, px, rgb,
+    AnyView, App, Context, CursorStyle, Div, FontWeight, ImageSource, MouseButton, ObjectFit,
+    Render, RenderImage, SharedString, Stateful, Window, div, img, prelude::*, px, rgb,
 };
 use owo_mux_core::{
     CockpitController, ContextDrawerTileInputs, ContextDrawerWasmPluginSummary, ContextPluginId,
@@ -103,9 +103,9 @@ const CONTEXT_MICRO_LABEL_FONT_PX: f32 = 10.5;
 /// Embedded canonical OwO Mux app icon (`docs/logo.png`, 512×512 8-bit RGBA PNG).
 const PRODUCT_LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../../docs/logo.png");
 /// Logical width and height in pixels of the top-right OwO Mux product logo badge.
-pub(crate) const PRODUCT_LOGO_SIZE_PX: f32 = 28.0;
+const PRODUCT_LOGO_SIZE_PX: f32 = 28.0;
 /// Top inset in logical pixels vertically centering the product logo inside the 56 px top band.
-pub(crate) const PRODUCT_LOGO_TOP_INSET_PX: f32 =
+const PRODUCT_LOGO_TOP_INSET_PX: f32 =
     (theme::PANEL_HEADER_HEIGHT_PX - PRODUCT_LOGO_SIZE_PX) / 2.0;
 /// Right inset in logical pixels aligning the floating center-column logo with the Right Drawer header (`px_3`).
 const PRODUCT_LOGO_RIGHT_INSET_PX: f32 = 12.0;
@@ -113,9 +113,10 @@ const PRODUCT_LOGO_RIGHT_INSET_PX: f32 = 12.0;
 static PRODUCT_LOGO_RENDER_IMAGE: OnceLock<Result<Arc<RenderImage>, SpriteError>> = OnceLock::new();
 
 /// Decodes and caches the embedded OwO Mux product logo once as a GPUI BGRA8 `RenderImage`.
-pub(crate) fn cached_product_logo_render_image() -> Result<Arc<RenderImage>, SpriteError> {
+fn cached_product_logo_render_image() -> Result<Arc<RenderImage>, SpriteError> {
     PRODUCT_LOGO_RENDER_IMAGE
         .get_or_init(|| {
+            // shortcut: buddy_sprites caps PNG decode/render at 512 px; decode directly if docs/logo.png exceeds 512 px.
             let result = decode_rgba_png(PRODUCT_LOGO_PNG_BYTES).and_then(|rgba| {
                 build_render_image_from_rgba(&rgba.rgba, rgba.width, rgba.height, 1)
             });
@@ -128,7 +129,7 @@ pub(crate) fn cached_product_logo_render_image() -> Result<Arc<RenderImage>, Spr
 }
 
 /// Renders the crisp `#owo-mux-product-logo` image badge when the embedded logo decoded cleanly.
-fn render_product_logo_badge() -> Option<impl IntoElement + use<>> {
+fn render_product_logo_badge() -> Option<Stateful<Div>> {
     let image = cached_product_logo_render_image().ok()?;
     Some(
         div()
@@ -149,14 +150,11 @@ fn render_product_logo_badge() -> Option<impl IntoElement + use<>> {
 /// Renders the non-blocking top-right product logo overlay inside `#center-column` when the Right
 /// Context Drawer is closed, aligned vertically inside the 56 px top band.
 pub(crate) fn render_center_column_product_logo_overlay() -> Option<impl IntoElement + use<>> {
-    let badge = render_product_logo_badge()?;
     Some(
-        div()
-            .id("center-column-product-logo-overlay")
+        render_product_logo_badge()?
             .absolute()
             .top(px(PRODUCT_LOGO_TOP_INSET_PX))
-            .right(px(PRODUCT_LOGO_RIGHT_INSET_PX))
-            .child(badge),
+            .right(px(PRODUCT_LOGO_RIGHT_INSET_PX)),
     )
 }
 

@@ -20219,14 +20219,15 @@ impl Render for CockpitShell {
             colors,
             cx,
         );
+        let show_center_column_logo =
+            !right_drawer_open && (ambient_visible || self.center_webview.is_terminal());
         let debug_hud_overlays = (self.app_settings.debug_mode && self.debug_hud_open).then(|| {
             let hud_snapshot = self.build_debug_hud_snapshot(now_ms);
             (
                 render_debug_hud_left_overlay(&hud_snapshot, ambient_visible, colors, window, cx),
                 render_debug_hud_right_overlay(
                     &hud_snapshot,
-                    ambient_visible,
-                    right_drawer_open,
+                    ambient_visible || show_center_column_logo,
                     colors,
                     window,
                     cx,
@@ -20356,7 +20357,7 @@ impl Render for CockpitShell {
                             .when_some(status_bar_element, |el, bar| el.child(bar))
                             .when_some(ambient_panel, |el, sliver| el.child(sliver))
                             .when_some(
-                                (!right_drawer_open)
+                                show_center_column_logo
                                     .then(render_center_column_product_logo_overlay)
                                     .flatten(),
                                 |el, logo| el.child(logo),
