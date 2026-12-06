@@ -4138,9 +4138,31 @@ fn navigate_ui_controls_every_overlay_and_get_state_exposes_ui_and_windows() -> 
     assert_eq!(
         detail_open
             .get("ui")
+            .and_then(|u| u.get("kanban_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        detail_open
+            .get("ui")
             .and_then(|u| u.get("ticket_detail_id"))
             .and_then(JsonValue::as_str),
         Some("owo-workshop/owo-mux#137")
+    );
+
+    let kanban_closed = call_nav(&mut server, 220, "kanban", "close", &[])?;
+    assert_eq!(
+        kanban_closed
+            .get("ui")
+            .and_then(|u| u.get("kanban_open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        kanban_closed
+            .get("ui")
+            .and_then(|u| u.get("ticket_detail_id")),
+        Some(&JsonValue::Null)
     );
 
     let palette_open = call_nav(

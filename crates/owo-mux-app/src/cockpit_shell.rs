@@ -101,7 +101,11 @@ use owo_mux_core::{
     tickets_next_deadline_ms, validate_font_family,
 };
 
-use owo_mux_core::{mux_settings_session_ids, mux_settings_ui_state, plan_mux_settings_open};
+use owo_mux_core::{
+    KanbanSnapshotInput, KanbanWebViewAction, build_kanban_webview_snapshot,
+    built_in_surface_session_ids, is_built_in_surface_active, mux_settings_session_ids,
+    mux_settings_ui_state, plan_mux_settings_open,
+};
 
 use crate::agent_shim::{apply_harness_status_line, status_line_launcher};
 use crate::app_adapters::{
@@ -143,17 +147,16 @@ use crate::panels::{
     PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
     RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState, SessionTrackerState,
     SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget, SidebarItemSpan,
-    SpeakFilterTab, SystemMonitorRenderProps, SystemMonitorState, TicketDetailModalState,
-    TicketsPanelState, TranscriptsPanelState, ZoomModalState, ZoomModalViewport,
-    active_builtin_icon_for_session, apply_buddy_picker_sprite, artifact_row_subtitle,
-    compute_artifact_preview_layout, detect_completed_tickets, detect_installed_agents,
-    drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
-    render_ambient_sliver, render_ambient_style_popover_overlay, render_buddy_character_picker,
+    SpeakFilterTab, SystemMonitorRenderProps, SystemMonitorState, TicketsPanelState,
+    TranscriptsPanelState, active_builtin_icon_for_session, apply_buddy_picker_sprite,
+    artifact_row_subtitle, compute_artifact_preview_layout, detect_completed_tickets,
+    detect_installed_agents, drop_slot_to_target_index, error_should_offer_configure_hosts,
+    filter_valid_artifacts, project_panel_tickets_status_bar, render_ambient_sliver,
+    render_ambient_style_popover_overlay, render_buddy_character_picker,
     render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
     render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
     render_session_tracker, render_sidebar_panel, render_status_bar, render_system_monitor_modal,
-    render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
-    sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
+    render_toast_overlay, sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
     select_buddy_picker_local_pack, select_buddy_picker_pack,
     toggle_buddy_character_picker_with_local_pack, uses_link_card_preview,
 };
@@ -1106,10 +1109,8 @@ pub struct CockpitShell {
     command_palette: Option<CommandPaletteState>,
     /// Active Cmd+Shift+S Session Tracker & History modal state, present only while open.
     session_tracker: Option<SessionTrackerState>,
-    /// Lifecycle and zoom animation state for the 4-column Tickets Kanban board pop-up modal.
-    kanban_modal: ZoomModalState,
-    /// Lifecycle and zoom animation state for the clickable Ticket Detail pop-up modal layered above Kanban.
-    ticket_detail_modal: TicketDetailModalState,
+    /// Canonical Ticket ID selected inside the built-in `owo-mux://kanban` WebView Session, if any.
+    selected_kanban_ticket_id: Option<TicketId>,
     /// Pending interactive Session close confirmation dialog, present only while awaiting user Cancel/Confirm.
     close_confirm_modal: Option<CloseSessionConfirmModal>,
     /// `true` while the multi-line paste prompt is open; the macOS sheet opens a tick later, so without it a quick double Cmd+V pastes twice.
@@ -1558,11 +1559,6 @@ impl CockpitShell {
                 shell.status_bar_breathing_next_ms = None;
                 shell.close_command_palette_on_blur();
                 shell.close_session_tracker_on_blur();
-                let kanban_snapped = shell.kanban_modal.snap_on_blur();
-                let detail_snapped = shell.ticket_detail_modal.snap_on_blur();
-                if kanban_snapped || detail_snapped {
-                    shell.sync_modal_webview_occlusion();
-                }
                 shell.terminal_selection.end_interaction();
                 shell.sidebar_drag = None;
                 shell.sidebar_context_menu = None;
@@ -1924,8 +1920,7 @@ impl CockpitShell {
             hot_reload_task: None,
             command_palette: None,
             session_tracker: None,
-            kanban_modal: ZoomModalState::Closed,
-            ticket_detail_modal: TicketDetailModalState::default(),
+            selected_kanban_ticket_id: None,
             close_confirm_modal: None,
             paste_confirm_pending: false,
             system_monitor: None,
@@ -2398,8 +2393,7 @@ impl CockpitShell {
             hot_reload_task: None,
             command_palette: None,
             session_tracker: None,
-            kanban_modal: ZoomModalState::Closed,
-            ticket_detail_modal: TicketDetailModalState::default(),
+            selected_kanban_ticket_id: None,
             close_confirm_modal: None,
             paste_confirm_pending: false,
             system_monitor: None,
@@ -2760,11 +2754,7 @@ impl CockpitShell {
         now_ms: u64,
         cx: &mut Context<Self>,
     ) -> PanelDirtyMask {
-        let mut inputs = FrameDirtyInputs {
-            tickets_modal_visible: self.kanban_modal.is_visible()
-                || self.ticket_detail_modal.is_visible(),
-            ..Default::default()
-        };
+        let mut inputs = FrameDirtyInputs::default();
         if self.runtime.is_active_artifact_viewport_scan_due(now_ms) {
             self.cached_snapshot = None;
             self.snapshot_dirty = true;
@@ -2841,30 +2831,12 @@ impl CockpitShell {
         }
     }
 
-    /// Returns `true` while the right-hand drawer is open on the `Tickets` tab or a Tickets zoom modal is visible.
+    /// Returns `true` while the right-hand drawer is open on the `Tickets` tab or the built-in Kanban WebView Session is active.
     fn is_tickets_visible(&self) -> bool {
         self.runtime
             .controller()
             .is_panel_visible(PanelSlot::Tickets)
-            || self.kanban_modal.is_visible()
-            || self.ticket_detail_modal.is_visible()
-    }
-
-    /// Returns `true` when an open Tickets modal displays at least one live linked-Session Buddy.
-    fn kanban_buddies_visible(&self) -> bool {
-        let linked = self.runtime.controller().linked_sessions_by_ticket();
-        if linked.is_empty() {
-            return false;
-        }
-        if self.kanban_modal.is_visible() {
-            return true;
-        }
-        self.ticket_detail_modal.is_visible()
-            && self
-                .ticket_detail_modal
-                .ticket_id
-                .as_ref()
-                .is_some_and(|ticket_id| linked.contains_key(ticket_id))
+            || is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban)
     }
 
     /// Returns `true` only when cursor blinking should actively arm `deadline_timer_task` (0 Hz idle when off, unfocused, or hidden).
@@ -2914,7 +2886,7 @@ impl CockpitShell {
             self.runtime.controller(),
             self.window_is_active,
             self.buddy_picker.as_ref(),
-            self.kanban_buddies_visible(),
+            false,
             now_ms,
         );
         let ambient_deadline = self.ambient_sliver.next_frame_deadline_ms(now_ms);
@@ -3165,11 +3137,7 @@ impl CockpitShell {
         }
 
         let mut tick_inputs = FrameDirtyInputs {
-            buddy_overlay_visible: self.buddy_picker.is_some()
-                || self.kanban_modal.is_visible()
-                || self.ticket_detail_modal.is_visible(),
-            tickets_modal_visible: self.kanban_modal.is_visible()
-                || self.ticket_detail_modal.is_visible(),
+            buddy_overlay_visible: self.buddy_picker.is_some(),
             ..Default::default()
         };
 
@@ -3177,7 +3145,7 @@ impl CockpitShell {
             self.runtime.controller(),
             self.window_is_active,
             self.buddy_picker.as_ref(),
-            self.kanban_buddies_visible(),
+            false,
             now_ms,
         ) {
             tick_inputs.buddy_tick_changed = true;
@@ -6258,27 +6226,7 @@ impl CockpitShell {
             self.tickets.dispatch_launcher = None;
             self.tickets.dispatch_task = None;
         }
-        let closed_detail_on_dispatch = if self.ticket_detail_modal.is_interactive() {
-            self.ticket_detail_modal.close(self.elapsed_ms());
-            if !self.window_is_active {
-                self.ticket_detail_modal.snap_on_blur();
-            }
-            true
-        } else {
-            false
-        };
-        let closed_kanban_on_dispatch = if self.kanban_modal.is_interactive() {
-            self.kanban_modal.start_close(self.elapsed_ms());
-            if !self.window_is_active {
-                self.kanban_modal.snap_on_blur();
-            }
-            true
-        } else {
-            false
-        };
-        if closed_detail_on_dispatch || closed_kanban_on_dispatch {
-            self.sync_modal_webview_occlusion();
-        }
+        self.selected_kanban_ticket_id = None;
         self.sync_active_session_repo(cx);
         self.sync_tickets_to_controller();
         self.last_error = None;
@@ -6287,11 +6235,7 @@ impl CockpitShell {
         self.pending_terminal_focus = true;
         self.user_switched_session = true;
         self.persist_sessions_now();
-        if closed_detail_on_dispatch || closed_kanban_on_dispatch {
-            self.reschedule_deadline_timer(cx);
-        } else {
-            self.reschedule_deadline_timer_if_sooner(cx);
-        }
+        self.reschedule_deadline_timer_if_sooner(cx);
 
         // Claim the GitHub Issue asynchronously in a detached task so parallel dispatches never cancel each other.
         let source = self.tickets.source.clone();
@@ -7649,15 +7593,15 @@ impl CockpitShell {
     /// Projects current open overlays, modals, Sidebar mode, and right-drawer tab into a `UiStateSnapshot` (`RULE-027`).
     fn ui_state_snapshot(&self, _cx: &App) -> UiStateSnapshot {
         let (settings_open, settings_tab) = mux_settings_ui_state(self.runtime.controller());
+        let kanban_open =
+            is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban);
         UiStateSnapshot {
             settings_open,
             settings_tab,
-            kanban_open: self.kanban_modal.is_visible(),
-            ticket_detail_id: if self.ticket_detail_modal.is_visible() {
-                self.ticket_detail_modal.ticket_id.clone()
-            } else {
-                None
-            },
+            kanban_open,
+            ticket_detail_id: kanban_open
+                .then(|| self.selected_kanban_ticket_id.clone())
+                .flatten(),
             command_palette_open: self.command_palette.is_some(),
             icon_picker_open: self.buddy_picker.is_some(),
             ambient_picker_open: self.ambient_sliver.is_picker_open(),
@@ -7833,16 +7777,13 @@ impl CockpitShell {
             }
             UiNavigationTarget::Kanban { open } => {
                 if open {
-                    self.open_tickets_kanban_inner(cx);
-                    self.kanban_modal = ZoomModalState::Open;
-                    self.sync_modal_webview_occlusion();
+                    if let Err(err) = self.open_tickets_kanban_inner(None, cx) {
+                        return (Err(ControlError::Core(err)), true);
+                    }
                 } else {
-                    self.tickets.cancel_dispatch();
-                    self.tickets.dismiss_runbook_popover();
-                    self.ticket_detail_modal.close_immediately();
-                    self.kanban_modal = ZoomModalState::Closed;
-                    self.sync_modal_webview_occlusion();
-                    self.reschedule_deadline_timer(cx);
+                    if let Err(err) = self.close_tickets_kanban_inner(cx) {
+                        return (Err(ControlError::Core(err)), true);
+                    }
                 }
                 self.pending_terminal_focus = true;
                 cx.notify();
@@ -7879,13 +7820,13 @@ impl CockpitShell {
                     else {
                         return (Err(ControlError::Core(CoreError::UnknownTicket(id))), false);
                     };
-                    self.open_ticket_detail_inner(record, cx);
-                    self.ticket_detail_modal.zoom = ZoomModalState::Open;
-                    self.sync_modal_webview_occlusion();
+                    if let Err(err) = self.open_ticket_detail_inner(record, None, cx) {
+                        return (Err(ControlError::Core(err)), true);
+                    }
                 } else {
                     self.tickets.dismiss_runbook_popover();
-                    self.ticket_detail_modal.close_immediately();
-                    self.sync_modal_webview_occlusion();
+                    self.selected_kanban_ticket_id = None;
+                    let _ = self.push_built_in_webview_snapshot_if_active(true);
                     self.reschedule_deadline_timer(cx);
                 }
                 self.pending_terminal_focus = true;
@@ -8083,11 +8024,6 @@ impl CockpitShell {
                         .records
                         .iter()
                         .find(|candidate| candidate.id == id)
-                        .or_else(|| {
-                            self.ticket_detail_modal
-                                .resolve_record(&self.tickets.records)
-                                .filter(|candidate| candidate.id == id)
-                        })
                         .cloned()
                     else {
                         return (Err(ControlError::Core(CoreError::UnknownTicket(id))), false);
@@ -8193,7 +8129,7 @@ impl CockpitShell {
         }
     }
 
-    /// Immediately closes any open full-window modal overlays (`command_palette`, `session_tracker`, `kanban_modal`, `ticket_detail_modal`, `close_confirm_modal`)
+    /// Immediately closes any open full-window modal overlays (`command_palette`, `session_tracker`, `system_monitor`, `close_confirm_modal`)
     /// and restores native `WKWebView`/ambient occlusion state (`RULE-027`).
     fn close_full_window_modals_immediately(&mut self, cx: &mut Context<Self>) {
         let had_modal = self.has_open_modal_overlay();
@@ -8201,12 +8137,7 @@ impl CockpitShell {
         self.session_tracker = None;
         self.close_confirm_modal = None;
         self.clear_system_monitor_state();
-        if self.kanban_modal.is_visible() {
-            self.tickets.cancel_dispatch();
-            self.kanban_modal = ZoomModalState::Closed;
-        }
         self.tickets.dismiss_runbook_popover();
-        self.ticket_detail_modal.close_immediately();
         self.sync_modal_webview_occlusion();
         if had_modal {
             self.reschedule_deadline_timer(cx);
@@ -10222,7 +10153,7 @@ impl CockpitShell {
         if right_drawer_hidden {
             self.dismiss_artifact_hover_preview_internal();
         }
-        if !tickets_visible && !self.kanban_modal.is_visible() {
+        if !tickets_visible {
             self.tickets.cancel_dispatch();
             self.tickets.dismiss_runbook_popover();
         }
@@ -11237,6 +11168,7 @@ impl CockpitShell {
             self.tickets.update_loading_flag(active_key.as_ref());
             self.reschedule_deadline_timer(cx);
         }
+        let _ = self.push_built_in_webview_snapshot_if_active(false);
     }
 
     /// Dismisses any transient coordinated-Dispatch status notice banner inside the Tickets UI.
@@ -11387,11 +11319,7 @@ impl CockpitShell {
             .linked_sessions_by_ticket()
             .contains_key(&ticket.id)
         {
-            if self.kanban_modal.is_interactive() {
-                self.focus_ticket_from_kanban(&ticket.id, window, cx);
-            } else {
-                self.focus_ticket_by_id(&ticket.id, window, cx);
-            }
+            self.focus_ticket_by_id(&ticket.id, window, cx);
             return;
         }
         self.dismiss_transient_overlays();
@@ -11739,11 +11667,7 @@ impl CockpitShell {
         {
             let ticket_id = plan.ticket_id.clone();
             self.tickets.cancel_dispatch();
-            if self.kanban_modal.is_interactive() {
-                self.focus_ticket_from_kanban(&ticket_id, window, cx);
-            } else {
-                self.focus_ticket_by_id(&ticket_id, window, cx);
-            }
+            self.focus_ticket_by_id(&ticket_id, window, cx);
             return;
         }
         let Some(host) = self
@@ -12180,6 +12104,7 @@ impl CockpitShell {
             .collect();
         self.runtime.sync_tickets(domain_tickets);
         self.tickets.rebuild_grouped(self.runtime.controller());
+        let _ = self.push_built_in_webview_snapshot_if_active(false);
     }
 
     /// Toggles the unprivileged macOS Keep Alive IOKit assertion via headless MCP/CLI control, dismissing Sidebar menus only on success (`RULE-027`, `PROG-064`).
@@ -13121,7 +13046,6 @@ impl CockpitShell {
 
     /// Focuses the built-in `owo-mux://` webview Session for `surface`, creating it when none is open;
     /// returns the Session and whether it was created.
-    #[allow(dead_code)]
     pub(crate) fn open_built_in_webview_session(
         &mut self,
         surface: MuxBuiltInSurface,
@@ -13147,7 +13071,32 @@ impl CockpitShell {
     }
 
     /// Builds the live JSON state snapshot pushed to an active built-in `owo-mux://` WebView surface.
-    fn built_in_webview_snapshot(&self, surface: MuxBuiltInSurface) -> JsonValue {
+    fn built_in_webview_snapshot(&mut self, surface: MuxBuiltInSurface) -> JsonValue {
+        if surface == MuxBuiltInSurface::Kanban {
+            let now_ms = self.elapsed_ms();
+            let controller = self.runtime.controller();
+            let watched_repo_count = self.tickets.watched_repos().len();
+            let status_bar =
+                project_panel_tickets_status_bar(&self.tickets, watched_repo_count, now_ms);
+            let linked_sessions = controller.linked_sessions_by_ticket();
+            let columns = self.tickets.kanban_columns(controller).clone();
+            return build_kanban_webview_snapshot(&KanbanSnapshotInput {
+                theme: self.theme_preset.as_str(),
+                columns: &columns,
+                records: &self.tickets.records,
+                sessions: controller.sessions(),
+                linked_sessions: &linked_sessions,
+                filter: self.tickets.effective_filter(),
+                current_repo: self.tickets.current_repo.as_ref(),
+                watched_repo_count,
+                status_bar: &status_bar,
+                loading: self.tickets.loading,
+                status_error: self.tickets.status_error.as_deref(),
+                config_error: self.tickets.config_error.as_deref(),
+                dispatch_notice: self.tickets.dispatch_notice.as_deref(),
+                selected_ticket_id: self.selected_kanban_ticket_id.as_ref(),
+            });
+        }
         let controller = self.runtime.controller();
         let mut root = BTreeMap::new();
         root.insert("surface".into(), surface.to_json());
@@ -13245,16 +13194,128 @@ impl CockpitShell {
                         && let Some(session_id) =
                             self.center_webview.active_view().webview_session_id()
                     {
+                        if surface == MuxBuiltInSurface::Kanban {
+                            self.selected_kanban_ticket_id = None;
+                        }
                         if let Err(err) = self.close_session_inner(session_id, cx) {
                             self.last_error = Some(err.to_string());
                         }
                         changed = true;
                     }
                 }
+                BuiltInWebViewMessage::Action {
+                    surface: MuxBuiltInSurface::Kanban,
+                    name,
+                    payload,
+                } if active_surface == MuxBuiltInSurface::Kanban => {
+                    match KanbanWebViewAction::from_built_in_action(&name, &payload) {
+                        Ok(action) => {
+                            changed |= self.handle_kanban_webview_action(action, cx);
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            changed = true;
+                        }
+                    }
+                }
                 BuiltInWebViewMessage::Action { .. } => {}
             }
         }
         changed
+    }
+
+    /// Executes one validated [`KanbanWebViewAction`] received over the `owo-mux://kanban` JS bridge.
+    fn handle_kanban_webview_action(
+        &mut self,
+        action: KanbanWebViewAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match action {
+            KanbanWebViewAction::ToggleRepoScope => {
+                let next_filter = if self.tickets.effective_filter() == TicketFilter::CurrentRepo {
+                    TicketFilter::AllWatchedRepos
+                } else {
+                    TicketFilter::CurrentRepo
+                };
+                self.apply_ticket_filter(next_filter, cx);
+                self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                let _ = self.push_built_in_webview_snapshot_if_active(true);
+                true
+            }
+            KanbanWebViewAction::Refresh => {
+                self.refresh_tickets(cx);
+                let _ = self.push_built_in_webview_snapshot_if_active(true);
+                true
+            }
+            KanbanWebViewAction::SelectTicket { ticket_id } => {
+                if self.tickets.records.iter().any(|r| r.id == ticket_id) {
+                    self.selected_kanban_ticket_id = Some(ticket_id);
+                    let _ = self.push_built_in_webview_snapshot_if_active(true);
+                    return true;
+                }
+                false
+            }
+            KanbanWebViewAction::CloseDetail => {
+                if self.selected_kanban_ticket_id.take().is_some() {
+                    let _ = self.push_built_in_webview_snapshot_if_active(true);
+                    return true;
+                }
+                false
+            }
+            KanbanWebViewAction::DispatchTicket { ticket_id } => {
+                let Some(record) = self
+                    .tickets
+                    .records
+                    .iter()
+                    .find(|candidate| candidate.id == ticket_id)
+                    .cloned()
+                else {
+                    return false;
+                };
+                if let Some(&session_id) = self
+                    .runtime
+                    .controller()
+                    .linked_sessions_by_ticket()
+                    .get(&ticket_id)
+                {
+                    let previous_active = self.runtime.controller().active_session_id();
+                    self.runtime.set_timestamp_ms(self.elapsed_ms());
+                    if let Err(err) = self.runtime.focus_session(session_id) {
+                        self.last_error = Some(err.to_string());
+                    } else {
+                        self.finish_session_focus_change(
+                            previous_active != Some(session_id),
+                            None,
+                            cx,
+                        );
+                        self.sync_stage_rect_sessions();
+                        self.notify_panels(
+                            PanelDirtyMask::SIDEBAR
+                                .union(PanelDirtyMask::TERMINAL)
+                                .union(PanelDirtyMask::SHELL_CHROME),
+                            cx,
+                        );
+                    }
+                    return true;
+                }
+                if !self
+                    .runtime
+                    .controller()
+                    .is_panel_visible(PanelSlot::Tickets)
+                {
+                    let _ = self.runtime.toggle_panel(PanelSlot::Tickets);
+                    self.sync_right_drawer_side_effects(cx);
+                }
+                self.tickets
+                    .open_dispatch_launcher(record, self.runtime.controller());
+                self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                true
+            }
+            KanbanWebViewAction::OpenExternalUrl { url } => {
+                self.open_safe_ticket_url(&url, cx);
+                false
+            }
+        }
     }
 
     /// Points Center Stage at the active Session's webview (or the Terminal), leaving an open artifact tab alone.
@@ -15623,10 +15684,6 @@ impl CockpitShell {
             self.handle_session_tracker_key_down(event, window, cx);
             return;
         }
-        if self.ticket_detail_modal.is_visible() || self.kanban_modal.is_visible() {
-            self.handle_tickets_modal_key_down(event, window, cx);
-            return;
-        }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
 
@@ -17162,8 +17219,6 @@ impl CockpitShell {
         self.command_palette.is_some()
             || self.session_tracker.is_some()
             || self.system_monitor.is_some()
-            || self.kanban_modal.is_visible()
-            || self.ticket_detail_modal.is_visible()
             || self.close_confirm_modal.is_some()
     }
 
@@ -17441,185 +17496,113 @@ impl CockpitShell {
         }
     }
 
-    /// Toggles the Tickets Kanban board modal open or smoothly zooms it back down into the Tickets drawer.
+    /// Toggles the built-in `owo-mux://kanban` WebView Session open/focused or closed.
     pub(crate) fn toggle_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_confirm_modal.is_some() {
             return;
         }
-        if self.kanban_modal.is_interactive() {
+        if is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban) {
             self.close_tickets_kanban(window, cx);
         } else {
             self.open_tickets_kanban(window, cx);
         }
     }
 
-    /// Shared state transition opening the 4-column Tickets Kanban board modal (`RULE-027`).
-    fn open_tickets_kanban_inner(&mut self, cx: &mut Context<Self>) {
+    /// Shared state transition opening/focusing the built-in `owo-mux://kanban` WebView Session (`RULE-027`).
+    fn open_tickets_kanban_inner(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
         self.runtime.cancel_pending_prompt_edits();
         self.clear_system_monitor_state();
         self.command_palette = None;
         self.session_tracker = None;
         self.close_confirm_modal = None;
-        self.ticket_detail_modal.close_immediately();
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
         }
-        let now_ms = self.elapsed_ms();
-        self.kanban_modal.start_open(now_ms);
-        if !self.window_is_active {
-            self.kanban_modal.snap_on_blur();
-        }
+        self.open_built_in_webview_session(MuxBuiltInSurface::Kanban, window, cx)?;
         self.sync_modal_webview_occlusion();
         self.maybe_auto_refresh_stale_tickets(cx);
+        let _ = self.push_built_in_webview_snapshot_if_active(true);
         self.reschedule_deadline_timer(cx);
+        Ok(())
     }
 
-    /// Smoothly zooms the 4-column Tickets Kanban board out from the Tickets drawer, pausing the ambient bar and occluding the Artifact `WKWebView`.
+    /// Opens or focuses the built-in `owo-mux://kanban` WebView Session.
     pub(crate) fn open_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_tickets_kanban_inner(cx);
-        self.focus_handle.focus(window);
+        if let Err(err) = self.open_tickets_kanban_inner(Some(window), cx) {
+            self.last_error = Some(err.to_string());
+        }
         cx.notify();
     }
 
-    /// Smoothly zooms the Tickets Kanban board back down toward the Tickets drawer, keeping native `WKWebView`s occluded until `Closed`.
-    pub(crate) fn close_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.kanban_modal.is_visible() {
-            return;
-        }
+    /// Shared state transition closing any open `owo-mux://kanban` built-in WebView Session (`RULE-027`).
+    fn close_tickets_kanban_inner(&mut self, cx: &mut Context<Self>) -> Result<(), CoreError> {
         self.tickets.cancel_dispatch();
         self.tickets.dismiss_runbook_popover();
-        let now_ms = self.elapsed_ms();
-        if self.ticket_detail_modal.is_visible() {
-            self.ticket_detail_modal.close(now_ms);
-            if !self.window_is_active {
-                self.ticket_detail_modal.snap_on_blur();
-            }
-        }
-        self.kanban_modal.start_close(now_ms);
-        if !self.window_is_active {
-            self.kanban_modal.snap_on_blur();
+        self.selected_kanban_ticket_id = None;
+        for id in built_in_surface_session_ids(self.runtime.controller(), MuxBuiltInSurface::Kanban)
+        {
+            self.close_session_inner(id, cx)?;
         }
         self.sync_modal_webview_occlusion();
         self.reschedule_deadline_timer(cx);
+        Ok(())
+    }
+
+    /// Closes any open `owo-mux://kanban` built-in WebView Session and restores terminal focus.
+    pub(crate) fn close_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = self.close_tickets_kanban_inner(cx) {
+            self.last_error = Some(err.to_string());
+        }
         self.focus_handle.focus(window);
         cx.notify();
     }
 
-    /// Shared state transition opening the Ticket Detail modal for `record` (`RULE-027`).
-    fn open_ticket_detail_inner(&mut self, record: TicketRecord, cx: &mut Context<Self>) {
-        self.runtime.cancel_pending_prompt_edits();
-        self.clear_system_monitor_state();
-        self.command_palette = None;
-        self.session_tracker = None;
-        self.close_confirm_modal = None;
-        self.dismiss_transient_overlays();
-        self.terminal_selection.end_interaction();
-        if self.right_drawer_resize.end_drag() {
-            self.artifact_panel.invalidate_bounds();
-        }
-        let now_ms = self.elapsed_ms();
-        self.ticket_detail_modal.open(record, now_ms);
-        if !self.window_is_active {
-            self.ticket_detail_modal.snap_on_blur();
-        }
-        self.sync_modal_webview_occlusion();
-        self.reschedule_deadline_timer(cx);
+    /// Shared state transition opening/focusing `owo-mux://kanban` with `record` selected in the Ticket Detail drawer (`RULE-027`).
+    fn open_ticket_detail_inner(
+        &mut self,
+        record: TicketRecord,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
+        self.selected_kanban_ticket_id = Some(record.id);
+        self.open_tickets_kanban_inner(window, cx)
     }
 
-    /// Smoothly zooms forward the Ticket Detail modal for `record` above Kanban (or from the Right Drawer) while occluding native `WKWebView`s.
+    /// Opens/focuses the built-in `owo-mux://kanban` WebView Session with `record` selected in Ticket Detail.
     pub(crate) fn open_ticket_detail(
         &mut self,
         record: TicketRecord,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_ticket_detail_inner(record, cx);
-        self.focus_handle.focus(window);
+        if let Err(err) = self.open_ticket_detail_inner(record, Some(window), cx) {
+            self.last_error = Some(err.to_string());
+        }
         cx.notify();
     }
 
-    /// Smoothly zooms the Ticket Detail modal closed without dismissing the Kanban board behind it.
+    /// Clears the selected Ticket Detail inside `owo-mux://kanban` without closing the Kanban Session.
     pub(crate) fn close_ticket_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ticket_detail_modal.is_visible() {
+        if self.selected_kanban_ticket_id.take().is_none() {
             return;
         }
         self.tickets.dismiss_runbook_popover();
-        let now_ms = self.elapsed_ms();
-        self.ticket_detail_modal.close(now_ms);
-        if !self.window_is_active {
-            self.ticket_detail_modal.snap_on_blur();
-        }
-        self.sync_modal_webview_occlusion();
-        self.reschedule_deadline_timer(cx);
+        let _ = self.push_built_in_webview_snapshot_if_active(true);
         self.focus_handle.focus(window);
         cx.notify();
     }
 
-    /// Toggles the anchored runbook step-progress popover for `ticket_id` when it resolves to a Ticket with a `runbook:*` label.
-    pub(crate) fn toggle_runbook_popover_by_id(
-        &mut self,
-        ticket_id: &TicketId,
-        anchor_x_px: f32,
-        anchor_y_px: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(record) = self
-            .tickets
-            .records
-            .iter()
-            .find(|candidate| &candidate.id == ticket_id)
-            .or_else(|| {
-                self.ticket_detail_modal
-                    .resolve_record(&self.tickets.records)
-                    .filter(|candidate| &candidate.id == ticket_id)
-            })
-            .cloned()
-        else {
-            return;
-        };
-        self.sidebar_rename = None;
-        self.sidebar_drag = None;
-        self.sidebar_context_menu = None;
-        self.buddy_picker = None;
-        self.ambient_sliver.set_picker_open(false);
-        self.terminal_selection.dismiss_context_menu();
-        self.tickets
-            .toggle_runbook_popover(&record, anchor_x_px, anchor_y_px);
-        self.focus_handle.focus(window);
-        cx.notify();
-    }
-
-    /// Dismisses any open runbook step-progress popover without closing underlying Ticket modals.
+    /// Dismisses any open runbook step-progress popover.
     pub(crate) fn dismiss_runbook_popover(&mut self, cx: &mut Context<Self>) {
         if self.tickets.dismiss_runbook_popover() {
             cx.notify();
         }
-    }
-
-    /// Focuses the live Session linked to `ticket_id` and smoothly closes Ticket Detail and Kanban modals.
-    pub(crate) fn focus_ticket_from_detail(
-        &mut self,
-        ticket_id: &TicketId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.focus_ticket_by_id(ticket_id, window, cx);
-        self.close_ticket_detail(window, cx);
-        self.close_tickets_kanban(window, cx);
-    }
-
-    /// Focuses the live Session linked to `ticket_id` and smoothly zooms the Tickets Kanban board back down.
-    pub(crate) fn focus_ticket_from_kanban(
-        &mut self,
-        ticket_id: &TicketId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.focus_ticket_by_id(ticket_id, window, cx);
-        self.close_tickets_kanban(window, cx);
     }
 
     /// Opens a validated `http://` or `https://` GitHub Ticket URL in the default macOS browser (`PROG-064`).
@@ -17627,75 +17610,6 @@ impl CockpitShell {
         if is_safe_openable_url(url) {
             cx.open_url(url);
         }
-    }
-
-    /// Handles keyboard input while Ticket Detail and/or Tickets Kanban modals are open, keeping keys from leaking into the terminal behind them.
-    fn handle_tickets_modal_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let keystroke = &event.keystroke;
-        let modifiers = to_key_modifiers(keystroke.modifiers);
-
-        if modifiers.platform {
-            if should_pass_through_kanban_platform_key(keystroke.key.as_str(), modifiers) {
-                return;
-            }
-            if is_toggle_tickets_kanban_shortcut(keystroke.key.as_str(), modifiers) {
-                self.toggle_tickets_kanban(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if is_refresh_all_shortcut(keystroke.key.as_str(), modifiers) {
-                self.refresh_all_and_redraw_terminal(cx);
-                cx.stop_propagation();
-                return;
-            }
-            cx.stop_propagation();
-            return;
-        }
-
-        if !modifiers.control && !modifiers.alt && !modifiers.shift {
-            match keystroke.key.as_str() {
-                "escape" => {
-                    match resolve_tickets_modal_escape_action(
-                        self.tickets.has_open_runbook_popover(),
-                        self.ticket_detail_modal.is_interactive(),
-                        self.tickets.has_open_dispatch_launcher(),
-                        self.kanban_modal.is_interactive(),
-                    ) {
-                        TicketsModalEscapeAction::CloseRunbookPopover => {
-                            self.dismiss_runbook_popover(cx);
-                        }
-                        TicketsModalEscapeAction::CloseDetail => {
-                            self.close_ticket_detail(window, cx);
-                        }
-                        TicketsModalEscapeAction::CancelDispatchLauncher => {
-                            self.cancel_ticket_dispatch(cx);
-                        }
-                        TicketsModalEscapeAction::CloseBoard => {
-                            self.close_tickets_kanban(window, cx);
-                        }
-                        TicketsModalEscapeAction::Ignore => {}
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                "enter"
-                    if !self.tickets.has_open_runbook_popover()
-                        && !self.ticket_detail_modal.is_interactive()
-                        && self.tickets.has_open_dispatch_launcher() =>
-                {
-                    self.confirm_ticket_dispatch(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
-        }
-        cx.stop_propagation();
     }
 
     /// GPUI action handler toggling the Cmd+K fuzzy search & command palette (`Cmd+K` / menu).
@@ -17721,29 +17635,17 @@ impl CockpitShell {
     }
 
     /// Dismisses competing full-window modals, transient popovers, terminal selection drags, and right-drawer drags
-    /// before opening `Cmd+K` or `Cmd+Shift+S`, returning `true` when Kanban or Ticket Detail was closed (`RULE-027`).
+    /// before opening `Cmd+K` or `Cmd+Shift+S` (`RULE-027`).
     fn prepare_for_full_window_modal(&mut self) -> bool {
         self.runtime.cancel_pending_prompt_edits();
         self.clear_system_monitor_state();
         self.close_confirm_modal = None;
-        let closed_kanban = self.kanban_modal.is_visible() || self.ticket_detail_modal.is_visible();
-        if self.kanban_modal.is_visible() {
-            self.kanban_modal = ZoomModalState::Closed;
-            if !self
-                .runtime
-                .controller()
-                .is_panel_visible(PanelSlot::Tickets)
-            {
-                self.tickets.cancel_dispatch();
-            }
-        }
-        self.ticket_detail_modal.close_immediately();
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
         }
-        closed_kanban
+        false
     }
 
     /// Shared state transition opening the Cmd+K Command Palette with an optional prefilled query (`RULE-027`).
@@ -19927,31 +19829,6 @@ impl Render for CockpitShell {
             self.reschedule_deadline_timer_if_sooner(cx);
         }
         let mut modal_finished_closing = false;
-        if self.kanban_modal.is_animating() {
-            let transitioned = if self.window_is_active {
-                self.kanban_modal.advance(now_ms)
-            } else {
-                self.kanban_modal.snap_on_blur()
-            };
-            if transitioned && !self.kanban_modal.is_visible() {
-                modal_finished_closing = true;
-            }
-        }
-        if self.ticket_detail_modal.is_animating() {
-            let transitioned = if self.window_is_active {
-                self.ticket_detail_modal.advance(now_ms)
-            } else {
-                self.ticket_detail_modal.snap_on_blur()
-            };
-            if transitioned && !self.ticket_detail_modal.is_visible() {
-                modal_finished_closing = true;
-            }
-        }
-        if (self.kanban_modal.is_animating() || self.ticket_detail_modal.is_animating())
-            && self.window_is_active
-        {
-            window.request_animation_frame();
-        }
         if let Some(modal) = self.close_confirm_modal.as_ref()
             && self
                 .runtime
@@ -20156,39 +20033,6 @@ impl Render for CockpitShell {
             )
         });
 
-        let modal_viewport = ZoomModalViewport {
-            width_px: viewport_width_px,
-            height_px: f32::from(viewport_size.height),
-            right_drawer_width_px: right_layout.open_drawer_width_px,
-        };
-        let kanban_visible = self.kanban_modal.is_visible();
-        let kanban_modal_overlay = kanban_visible.then(|| {
-            render_tickets_kanban_modal(
-                controller,
-                &mut self.tickets,
-                &mut self.buddies,
-                self.kanban_modal,
-                modal_viewport,
-                now_ms,
-                colors,
-                window,
-                cx,
-            )
-        });
-        let ticket_detail_modal_overlay = self.ticket_detail_modal.is_visible().then(|| {
-            render_ticket_detail_modal(
-                controller,
-                &self.tickets,
-                &mut self.buddies,
-                &self.ticket_detail_modal,
-                modal_viewport,
-                kanban_visible,
-                now_ms,
-                colors,
-                window,
-                cx,
-            )
-        });
         let runbook_popover_overlay = render_runbook_step_popover(
             &self.tickets,
             RunbookPopoverViewport {
@@ -20364,8 +20208,6 @@ impl Render for CockpitShell {
             .when_some(sidebar_context_menu, |el, (target, click_pos)| {
                 el.child(self.render_sidebar_context_menu(target, click_pos, viewport_size, cx))
             })
-            .when_some(kanban_modal_overlay, |el, modal| el.child(modal))
-            .when_some(ticket_detail_modal_overlay, |el, modal| el.child(modal))
             .when_some(runbook_popover_overlay, |el, popover| el.child(popover))
             .when_some(self.command_palette.as_ref(), |el, palette| {
                 el.child(render_command_palette(
@@ -22061,50 +21903,6 @@ fn render_close_session_confirm_modal(
             }),
         )
         .child(modal_card)
-}
-
-/// Returns `true` when `key` + `modifiers` matches `Cmd+M` (primary) or `Cmd+Shift+K` (alias) without Ctrl or Option to toggle the Tickets Kanban board.
-fn is_toggle_tickets_kanban_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
-    if !modifiers.platform || modifiers.control || modifiers.alt {
-        return false;
-    }
-    (!modifiers.shift && key.eq_ignore_ascii_case("m"))
-        || (modifiers.shift && key.eq_ignore_ascii_case("k"))
-}
-
-/// Precedence outcome when pressing `Escape` while Tickets modal overlays (Detail and/or Kanban) are open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TicketsModalEscapeAction {
-    /// Dismiss the floating runbook step-progress popover without closing underlying Ticket modals.
-    CloseRunbookPopover,
-    /// Close the topmost Ticket Detail zoom modal without dismissing the Kanban board behind it.
-    CloseDetail,
-    /// Cancel the inline Dispatch launcher while keeping the Kanban board open.
-    CancelDispatchLauncher,
-    /// Zoom the Kanban board closed.
-    CloseBoard,
-    /// No-op when every open Tickets modal is already closing or closed.
-    Ignore,
-}
-
-/// Resolves `Escape` precedence across stacked Tickets modals: Runbook popover first, Detail second, Dispatch launcher third, Kanban board fourth.
-const fn resolve_tickets_modal_escape_action(
-    has_runbook_popover: bool,
-    detail_interactive: bool,
-    has_dispatch_launcher: bool,
-    kanban_interactive: bool,
-) -> TicketsModalEscapeAction {
-    if has_runbook_popover {
-        TicketsModalEscapeAction::CloseRunbookPopover
-    } else if detail_interactive {
-        TicketsModalEscapeAction::CloseDetail
-    } else if !kanban_interactive {
-        TicketsModalEscapeAction::Ignore
-    } else if has_dispatch_launcher {
-        TicketsModalEscapeAction::CancelDispatchLauncher
-    } else {
-        TicketsModalEscapeAction::CloseBoard
-    }
 }
 
 /// Terminal font-size zoom actions matched from macOS `Cmd` keyboard shortcuts.
@@ -25572,90 +25370,6 @@ mod tests {
             assert_eq!(runtime.controller().active_right_drawer_tab(), expected_tab);
         }
         Ok(())
-    }
-
-    #[test]
-    fn toggle_tickets_kanban_shortcut_matches_cmd_m_and_cmd_shift_k_only() {
-        let cmd_shift = key_modifiers(true, false, false, true);
-        let cmd_only = key_modifiers(true, false, false, false);
-        assert!(is_toggle_tickets_kanban_shortcut("m", cmd_only));
-        assert!(is_toggle_tickets_kanban_shortcut("M", cmd_only));
-        assert!(is_toggle_tickets_kanban_shortcut("k", cmd_shift));
-        assert!(is_toggle_tickets_kanban_shortcut("K", cmd_shift));
-
-        assert!(!is_toggle_tickets_kanban_shortcut("b", cmd_only));
-        assert!(!is_toggle_tickets_kanban_shortcut("B", cmd_only));
-        assert!(!is_toggle_tickets_kanban_shortcut("m", cmd_shift));
-        assert!(!is_toggle_tickets_kanban_shortcut(
-            "m",
-            key_modifiers(true, true, false, false)
-        ));
-        assert!(!is_toggle_tickets_kanban_shortcut(
-            "m",
-            key_modifiers(true, false, true, false)
-        ));
-        assert!(!is_toggle_tickets_kanban_shortcut(
-            "m",
-            key_modifiers(false, false, false, false)
-        ));
-        assert!(!is_toggle_tickets_kanban_shortcut("k", cmd_only));
-        assert!(!is_toggle_tickets_kanban_shortcut(
-            "k",
-            key_modifiers(true, true, false, true)
-        ));
-        assert!(!is_toggle_tickets_kanban_shortcut(
-            "k",
-            key_modifiers(true, false, true, true)
-        ));
-        assert!(!is_toggle_tickets_kanban_shortcut(
-            "k",
-            key_modifiers(false, false, false, true)
-        ));
-        assert!(!is_toggle_tickets_kanban_shortcut("t", cmd_shift));
-    }
-
-    #[test]
-    fn tickets_modal_escape_action_closes_runbook_popover_detail_launcher_then_board() {
-        assert_eq!(
-            resolve_tickets_modal_escape_action(true, true, true, true),
-            TicketsModalEscapeAction::CloseRunbookPopover
-        );
-        assert_eq!(
-            resolve_tickets_modal_escape_action(true, false, false, true),
-            TicketsModalEscapeAction::CloseRunbookPopover
-        );
-        assert_eq!(
-            resolve_tickets_modal_escape_action(true, false, false, false),
-            TicketsModalEscapeAction::CloseRunbookPopover
-        );
-        assert_eq!(
-            resolve_tickets_modal_escape_action(false, true, true, true),
-            TicketsModalEscapeAction::CloseDetail
-        );
-        assert_eq!(
-            resolve_tickets_modal_escape_action(false, true, false, true),
-            TicketsModalEscapeAction::CloseDetail
-        );
-        assert_eq!(
-            resolve_tickets_modal_escape_action(false, true, false, false),
-            TicketsModalEscapeAction::CloseDetail
-        );
-        assert_eq!(
-            resolve_tickets_modal_escape_action(false, false, true, true),
-            TicketsModalEscapeAction::CancelDispatchLauncher
-        );
-        assert_eq!(
-            resolve_tickets_modal_escape_action(false, false, false, true),
-            TicketsModalEscapeAction::CloseBoard
-        );
-        assert_eq!(
-            resolve_tickets_modal_escape_action(false, false, true, false),
-            TicketsModalEscapeAction::Ignore
-        );
-        assert_eq!(
-            resolve_tickets_modal_escape_action(false, false, false, false),
-            TicketsModalEscapeAction::Ignore
-        );
     }
 
     #[test]

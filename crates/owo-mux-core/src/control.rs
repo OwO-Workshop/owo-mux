@@ -54,7 +54,9 @@ use crate::notifications::{
 };
 #[cfg(any(test, feature = "sim"))]
 use crate::notifications::{SimBellPlayer, ToastCenter, ToastRequest};
-use crate::owo_ui::{CenterStageView, OwOUiSurface, OwOUiWebViewTarget, center_view_for_session};
+use crate::owo_ui::{
+    CenterStageView, MuxBuiltInSurface, OwOUiSurface, OwOUiWebViewTarget, center_view_for_session,
+};
 use crate::power::KeepAliveSummary;
 #[cfg(any(test, feature = "sim"))]
 use crate::power::{KeepAliveController, PowerEnvironment, SimPowerAssertion};
@@ -5784,6 +5786,30 @@ pub fn plan_mux_settings_open(
     }
 }
 
+/// Returns all open built-in `owo-mux://` WebView Session IDs matching `surface`.
+pub fn built_in_surface_session_ids(
+    controller: &CockpitController,
+    surface: MuxBuiltInSurface,
+) -> Vec<SessionId> {
+    controller
+        .sessions()
+        .iter()
+        .filter(|session| session.built_in_webview == Some(surface))
+        .map(|session| session.id)
+        .collect()
+}
+
+/// Returns `true` while the active Session is the built-in `owo-mux://` WebView Session for `surface`.
+pub fn is_built_in_surface_active(
+    controller: &CockpitController,
+    surface: MuxBuiltInSurface,
+) -> bool {
+    controller
+        .active_session_id()
+        .and_then(|id| controller.session(id))
+        .is_some_and(|session| session.built_in_webview == Some(surface))
+}
+
 /// Settings `(open, tab)` for `UiStateSnapshot`: open while the active Session is a `mux` webview Session.
 pub fn mux_settings_ui_state(controller: &CockpitController) -> (bool, Option<SettingsTab>) {
     let active_target = controller
@@ -10346,9 +10372,7 @@ pub struct SimControlServer {
     ambient: AmbientSliverState,
     /// Live 2-state Left Sessions Sidebar mode.
     sidebar_mode: SidebarMode,
-    /// Whether the simulated Tickets Kanban modal is currently open.
-    kanban_open: bool,
-    /// Canonical Ticket ID open inside the simulated Ticket Detail modal, if any.
+    /// Canonical Ticket ID selected inside the built-in Kanban WebView Session, if any.
     ticket_detail_id: Option<TicketId>,
     /// Whether the simulated Command Palette modal is currently open.
     command_palette_open: bool,
@@ -10467,7 +10491,6 @@ impl SimControlServer {
             app_settings: AppSettings::default(),
             ambient: AmbientSliverState::default(),
             sidebar_mode: SidebarMode::Expanded,
-            kanban_open: false,
             ticket_detail_id: None,
             command_palette_open: false,
             command_palette_query: None,
@@ -10640,11 +10663,13 @@ impl SimControlServer {
     /// Builds a `UiStateSnapshot` reflecting current simulated overlays, modals, Sidebar mode, and right-drawer tab.
     fn ui_state_snapshot(&self) -> UiStateSnapshot {
         let (settings_open, settings_tab) = mux_settings_ui_state(self.runtime.controller());
+        let kanban_open =
+            is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban);
         UiStateSnapshot {
             settings_open,
             settings_tab,
-            kanban_open: self.kanban_open,
-            ticket_detail_id: self.ticket_detail_id.clone(),
+            kanban_open,
+            ticket_detail_id: kanban_open.then(|| self.ticket_detail_id.clone()).flatten(),
             command_palette_open: self.command_palette_open,
             icon_picker_open: self.icon_picker_open,
             ambient_picker_open: self.ambient_picker_open,
@@ -11283,7 +11308,6 @@ impl ControlServer for SimControlServer {
                         }
                     }
                     UiNavigationTarget::Kanban { open } => {
-                        self.kanban_open = open;
                         if open {
                             self.command_palette_open = false;
                             self.command_palette_query = None;
@@ -11293,9 +11317,18 @@ impl ControlServer for SimControlServer {
                             self.system_monitor_open = false;
                             self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
+                            self.runtime
+                                .open_built_in_webview_session(MuxBuiltInSurface::Kanban)?;
+                            self.center_view = CenterStageView::Terminal;
                         } else {
                             self.ticket_detail_id = None;
                             self.runbook_popover_ticket_id = None;
+                            for id in built_in_surface_session_ids(
+                                self.runtime.controller(),
+                                MuxBuiltInSurface::Kanban,
+                            ) {
+                                self.runtime.close_session(id)?;
+                            }
                         }
                     }
                     UiNavigationTarget::TicketDetail { open, ticket_id } => {
@@ -11315,6 +11348,9 @@ impl ControlServer for SimControlServer {
                             self.system_monitor_open = false;
                             self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
+                            self.runtime
+                                .open_built_in_webview_session(MuxBuiltInSurface::Kanban)?;
+                            self.center_view = CenterStageView::Terminal;
                             self.ticket_detail_id = Some(id);
                         } else {
                             self.ticket_detail_id = None;
@@ -11323,8 +11359,6 @@ impl ControlServer for SimControlServer {
                     }
                     UiNavigationTarget::CommandPalette { open, query } => {
                         if open {
-                            self.kanban_open = false;
-                            self.ticket_detail_id = None;
                             self.icon_picker_open = false;
                             self.ambient_picker_open = false;
                             self.system_monitor_open = false;
@@ -11344,8 +11378,6 @@ impl ControlServer for SimControlServer {
                                 session_id,
                                 "no active session for icon picker",
                             )?;
-                            self.kanban_open = false;
-                            self.ticket_detail_id = None;
                             self.command_palette_open = false;
                             self.command_palette_query = None;
                             self.ambient_picker_open = false;
@@ -11359,8 +11391,6 @@ impl ControlServer for SimControlServer {
                     }
                     UiNavigationTarget::AmbientPicker { open } => {
                         if open {
-                            self.kanban_open = false;
-                            self.ticket_detail_id = None;
                             self.command_palette_open = false;
                             self.command_palette_query = None;
                             self.icon_picker_open = false;
@@ -11375,8 +11405,6 @@ impl ControlServer for SimControlServer {
                     }
                     UiNavigationTarget::SystemMonitor { open } => {
                         if open {
-                            self.kanban_open = false;
-                            self.ticket_detail_id = None;
                             self.command_palette_open = false;
                             self.command_palette_query = None;
                             self.icon_picker_open = false;
@@ -11390,8 +11418,6 @@ impl ControlServer for SimControlServer {
                     }
                     UiNavigationTarget::SessionTracker { open } => {
                         if open {
-                            self.kanban_open = false;
-                            self.ticket_detail_id = None;
                             self.command_palette_open = false;
                             self.command_palette_query = None;
                             self.icon_picker_open = false;

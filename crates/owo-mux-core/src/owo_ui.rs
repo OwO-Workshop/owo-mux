@@ -2,6 +2,7 @@
 //! HTTP/1.1 client for `owo ui serve-socket`, scoped `owo-artifact://` path validator,
 //! offline themed HTML fallback renderer, and Left Sidebar `MENUS` projection.
 
+use std::collections::{BTreeMap, HashMap};
 #[cfg(target_os = "macos")]
 use std::ffi::c_int;
 use std::fmt;
@@ -18,14 +19,19 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::artifacts::{encode_url_path_segments, mime_type_for_path};
-use crate::control::MAX_UNIX_SOCKET_PATH_BYTES;
-use crate::domain::{Session, SessionId};
+use crate::control::{MAX_UNIX_SOCKET_PATH_BYTES, session_id_to_json};
+use crate::domain::{Session, SessionId, TicketId};
 use crate::error::CoreError;
 #[cfg(unix)]
 use crate::host_config::current_euid;
 use crate::json::{JsonValue, parse_json};
 use crate::mux_apps::{ConfiguredMuxApp, find_matching_session_for_configured_app};
+use crate::selection::is_safe_openable_url;
 use crate::theme::{ThemeColors, format_hex_rgb_color};
+use crate::tickets::{
+    KanbanBoardColumns, KanbanTicket, RepoSlug, RunbookStepStatus, TicketFilter, TicketRecord,
+    TicketsStatusBarView, TicketsStatusTone, project_runbook_progress_popover,
+};
 
 /// Custom URI scheme handled by OwO Mux's Center Stage `WKURLSchemeHandler` for `owo ui`.
 pub const OWO_UI_SCHEME: &str = "owo-ui";
@@ -1650,8 +1656,472 @@ code {{ font-family: ui-monospace, \"SF Mono\", Menlo, monospace; font-size: 12p
     )
 }
 
+/// Validated Kanban surface action decoded from [`BuiltInWebViewMessage::Action`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KanbanWebViewAction {
+    /// Toggles between `CurrentRepo` and `AllWatchedRepos` scope.
+    ToggleRepoScope,
+    /// Triggers a manual Tickets sync / retry.
+    Refresh,
+    /// Selects a Ticket card to display in the inline/slide-over Ticket Detail view.
+    SelectTicket {
+        /// Canonical Ticket identifier (`owner/repo#number`).
+        ticket_id: TicketId,
+    },
+    /// Closes the inline/slide-over Ticket Detail view while staying on the Kanban board.
+    CloseDetail,
+    /// Opens the Dispatch launcher (or focuses the linked Session) for `ticket_id`.
+    DispatchTicket {
+        /// Canonical Ticket identifier (`owner/repo#number`).
+        ticket_id: TicketId,
+    },
+    /// Opens a validated `http://` or `https://` URL externally in the default browser.
+    OpenExternalUrl {
+        /// Validated external URL.
+        url: String,
+    },
+}
+
+impl KanbanWebViewAction {
+    /// Parses and validates a Kanban [`BuiltInWebViewMessage::Action`] `(name, payload)` pair.
+    pub fn from_built_in_action(name: &str, payload: &JsonValue) -> Result<Self, CoreError> {
+        let parse_ticket_id = || -> Result<TicketId, CoreError> {
+            let raw = payload
+                .as_object()
+                .and_then(|obj| obj.get("ticket_id"))
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload.ticket_id".into(),
+                    message: format!(
+                        "kanban action `{name}` requires non-empty string `payload.ticket_id`"
+                    ),
+                })?;
+            Ok(TicketId::new(raw))
+        };
+        match name {
+            "toggle_repo_scope" => Ok(Self::ToggleRepoScope),
+            "refresh" => Ok(Self::Refresh),
+            "select_ticket" => Ok(Self::SelectTicket {
+                ticket_id: parse_ticket_id()?,
+            }),
+            "close_detail" => Ok(Self::CloseDetail),
+            "dispatch_ticket" => Ok(Self::DispatchTicket {
+                ticket_id: parse_ticket_id()?,
+            }),
+            "open_external_url" => {
+                let raw_url = payload
+                    .as_object()
+                    .and_then(|obj| obj.get("url"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload.url".into(),
+                        message: "kanban action `open_external_url` requires string `payload.url`"
+                            .into(),
+                    })?;
+                if !is_safe_openable_url(raw_url) {
+                    return Err(CoreError::InvalidConfig {
+                        key: "ipc.payload.url".into(),
+                        message: format!(
+                            "unsafe external URL `{}` (only http:// and https:// are allowed)",
+                            raw_url.escape_default()
+                        ),
+                    });
+                }
+                Ok(Self::OpenExternalUrl {
+                    url: raw_url.to_string(),
+                })
+            }
+            other => Err(CoreError::InvalidConfig {
+                key: "ipc.name".into(),
+                message: format!("unknown kanban webview action `{}`", other.escape_default()),
+            }),
+        }
+    }
+}
+
+/// Pure inputs required to project live Kanban board + Ticket Detail state into JSON for `owo-mux://kanban`.
+pub struct KanbanSnapshotInput<'a> {
+    /// Active theme preset slug.
+    pub theme: &'a str,
+    /// Projected 4-column Kanban board cards.
+    pub columns: &'a KanbanBoardColumns,
+    /// Full set of fetched open Ticket records (for resolving selected Ticket detail).
+    pub records: &'a [TicketRecord],
+    /// Live Sessions (for linked Session titles, hosts, and statuses).
+    pub sessions: &'a [Session],
+    /// Map of linked `TicketId` -> `SessionId`.
+    pub linked_sessions: &'a HashMap<TicketId, SessionId>,
+    /// Active Tickets scope filter.
+    pub filter: TicketFilter,
+    /// Active Session's resolved repository, if any.
+    pub current_repo: Option<&'a RepoSlug>,
+    /// Total count of deduplicated watched repositories.
+    pub watched_repo_count: usize,
+    /// Projected sync status bar view.
+    pub status_bar: &'a TicketsStatusBarView,
+    /// Whether a Tickets refresh/discovery task is currently in flight.
+    pub loading: bool,
+    /// Latest transient sync error message, if any.
+    pub status_error: Option<&'a str>,
+    /// Persistent config parse error message, if any.
+    pub config_error: Option<&'a str>,
+    /// Transient inline dispatch notice, if any.
+    pub dispatch_notice: Option<&'a str>,
+    /// Currently selected Ticket identifier for the inline/slide-over detail drawer, if any.
+    pub selected_ticket_id: Option<&'a TicketId>,
+}
+
+fn serialize_linked_session_json(
+    session_id: SessionId,
+    sessions_by_id: &HashMap<SessionId, &Session>,
+) -> JsonValue {
+    let mut map = BTreeMap::new();
+    map.insert("id".into(), session_id_to_json(session_id));
+    if let Some(session) = sessions_by_id.get(&session_id) {
+        map.insert("title".into(), JsonValue::String(session.title.clone()));
+        map.insert(
+            "host_id".into(),
+            JsonValue::String(session.host_id.as_str().to_string()),
+        );
+        map.insert(
+            "status".into(),
+            JsonValue::String(session.status.as_str().to_string()),
+        );
+    } else {
+        map.insert("title".into(), JsonValue::String(format!("Session #{session_id}")));
+        map.insert("host_id".into(), JsonValue::String(String::new()));
+        map.insert("status".into(), JsonValue::String("idle".into()));
+    }
+    JsonValue::Object(map)
+}
+
+fn serialize_ticket_base_fields(
+    record: &TicketRecord,
+    linked_session_id: Option<SessionId>,
+    open_blocker_numbers: &[u64],
+    active_blocker_count: u32,
+    sessions_by_id: &HashMap<SessionId, &Session>,
+) -> BTreeMap<String, JsonValue> {
+    let mut map = BTreeMap::new();
+    map.insert("id".into(), JsonValue::String(record.id.as_str().to_string()));
+    map.insert(
+        "repository".into(),
+        JsonValue::String(record.repository.to_string()),
+    );
+    map.insert(
+        "number".into(),
+        JsonValue::Integer(i64::try_from(record.number).unwrap_or(i64::MAX)),
+    );
+    map.insert("title".into(), JsonValue::String(record.display_title()));
+    map.insert(
+        "url".into(),
+        if is_safe_openable_url(&record.url) {
+            JsonValue::String(record.url.clone())
+        } else {
+            JsonValue::Null
+        },
+    );
+    map.insert(
+        "labels".into(),
+        JsonValue::Array(
+            record
+                .labels
+                .iter()
+                .map(|label| JsonValue::String(label.clone()))
+                .collect(),
+        ),
+    );
+    map.insert(
+        "assignees".into(),
+        JsonValue::Array(
+            record
+                .assignees
+                .iter()
+                .map(|assignee| JsonValue::String(assignee.clone()))
+                .collect(),
+        ),
+    );
+    map.insert(
+        "author".into(),
+        record
+            .author
+            .as_ref()
+            .map_or(JsonValue::Null, |a| JsonValue::String(a.clone())),
+    );
+    map.insert(
+        "comment_count".into(),
+        JsonValue::Integer(i64::from(record.comment_count)),
+    );
+    map.insert(
+        "updated_at".into(),
+        record
+            .updated_at
+            .as_ref()
+            .map_or(JsonValue::Null, |ts| JsonValue::String(ts.clone())),
+    );
+    map.insert(
+        "open_blocker_numbers".into(),
+        JsonValue::Array(
+            open_blocker_numbers
+                .iter()
+                .map(|n| JsonValue::Integer(i64::try_from(*n).unwrap_or(i64::MAX)))
+                .collect(),
+        ),
+    );
+    map.insert(
+        "active_blocker_count".into(),
+        JsonValue::Integer(i64::from(active_blocker_count)),
+    );
+    map.insert(
+        "parent_number".into(),
+        record.parent_number.map_or(JsonValue::Null, |n| {
+            JsonValue::Integer(i64::try_from(n).unwrap_or(i64::MAX))
+        }),
+    );
+    map.insert(
+        "sub_issue_completed".into(),
+        JsonValue::Integer(i64::from(record.sub_issue_completed)),
+    );
+    map.insert(
+        "sub_issue_total".into(),
+        JsonValue::Integer(i64::from(record.sub_issue_total)),
+    );
+    map.insert(
+        "runbook".into(),
+        match record.runbook_step_progress() {
+            Some(progress) => {
+                let mut rb = BTreeMap::new();
+                rb.insert(
+                    "step_number".into(),
+                    JsonValue::Integer(i64::from(progress.step_number)),
+                );
+                rb.insert(
+                    "total_steps".into(),
+                    progress
+                        .total_steps
+                        .map_or(JsonValue::Null, |t| JsonValue::Integer(i64::from(t))),
+                );
+                rb.insert("step_name".into(), JsonValue::String(progress.step_name.clone()));
+                rb.insert("pill_label".into(), JsonValue::String(progress.pill_label()));
+                rb.insert(
+                    "progress_percent".into(),
+                    progress.progress_fraction().map_or(JsonValue::Null, |f| {
+                        JsonValue::Integer((f * 100.0).round() as i64)
+                    }),
+                );
+                JsonValue::Object(rb)
+            }
+            None => JsonValue::Null,
+        },
+    );
+    map.insert(
+        "linked_session".into(),
+        linked_session_id.map_or(JsonValue::Null, |sid| {
+            serialize_linked_session_json(sid, sessions_by_id)
+        }),
+    );
+    map
+}
+
+fn serialize_kanban_card(
+    card: &KanbanTicket,
+    sessions_by_id: &HashMap<SessionId, &Session>,
+) -> JsonValue {
+    JsonValue::Object(serialize_ticket_base_fields(
+        &card.grouped.record,
+        card.grouped.linked_session_id,
+        &card.open_blocker_numbers,
+        card.grouped.active_blocker_count,
+        sessions_by_id,
+    ))
+}
+
+/// Projects live Kanban board columns, sync status, repo scope, and optional selected Ticket detail into JSON for `owo-mux://kanban`.
+pub fn build_kanban_webview_snapshot(input: &KanbanSnapshotInput<'_>) -> JsonValue {
+    let sessions_by_id: HashMap<SessionId, &Session> =
+        input.sessions.iter().map(|s| (s.id, s)).collect();
+
+    let mut columns_map = BTreeMap::new();
+    columns_map.insert(
+        "frontier".into(),
+        JsonValue::Array(
+            input
+                .columns
+                .frontier
+                .iter()
+                .map(|c| serialize_kanban_card(c, &sessions_by_id))
+                .collect(),
+        ),
+    );
+    columns_map.insert(
+        "active".into(),
+        JsonValue::Array(
+            input
+                .columns
+                .active
+                .iter()
+                .map(|c| serialize_kanban_card(c, &sessions_by_id))
+                .collect(),
+        ),
+    );
+    columns_map.insert(
+        "needs_human".into(),
+        JsonValue::Array(
+            input
+                .columns
+                .needs_human
+                .iter()
+                .map(|c| serialize_kanban_card(c, &sessions_by_id))
+                .collect(),
+        ),
+    );
+    columns_map.insert(
+        "blocked".into(),
+        JsonValue::Array(
+            input
+                .columns
+                .blocked
+                .iter()
+                .map(|c| serialize_kanban_card(c, &sessions_by_id))
+                .collect(),
+        ),
+    );
+
+    let mut sync_map = BTreeMap::new();
+    let tone_str = match input.status_bar.tone {
+        TicketsStatusTone::Syncing => "syncing",
+        TicketsStatusTone::Healthy => "healthy",
+        TicketsStatusTone::Idle => "idle",
+        TicketsStatusTone::Error(_) => "error",
+    };
+    sync_map.insert("tone".into(), JsonValue::String(tone_str.into()));
+    sync_map.insert(
+        "label".into(),
+        JsonValue::String(input.status_bar.label.clone()),
+    );
+    sync_map.insert("loading".into(), JsonValue::Bool(input.loading));
+    sync_map.insert(
+        "show_retry".into(),
+        JsonValue::Bool(input.status_bar.show_retry),
+    );
+    sync_map.insert(
+        "status_error".into(),
+        input
+            .status_error
+            .map_or(JsonValue::Null, |e| JsonValue::String(e.to_string())),
+    );
+    sync_map.insert(
+        "config_error".into(),
+        input
+            .config_error
+            .map_or(JsonValue::Null, |e| JsonValue::String(e.to_string())),
+    );
+    sync_map.insert(
+        "dispatch_notice".into(),
+        input
+            .dispatch_notice
+            .map_or(JsonValue::Null, |n| JsonValue::String(n.to_string())),
+    );
+
+    let selected_ticket = input.selected_ticket_id.and_then(|selected_id| {
+        let record = input.records.iter().find(|r| &r.id == selected_id)?;
+        let linked_session_id = input.linked_sessions.get(&record.id).copied();
+        let all_cards = input
+            .columns
+            .frontier
+            .iter()
+            .chain(input.columns.active.iter())
+            .chain(input.columns.needs_human.iter())
+            .chain(input.columns.blocked.iter());
+        let matched_card = all_cards.into_iter().find(|c| c.grouped.record.id == record.id);
+        let open_blockers: Vec<u64> = matched_card
+            .map(|c| c.open_blocker_numbers.clone())
+            .unwrap_or_else(|| record.blocked_by_numbers.clone());
+        let active_blocker_count = matched_card
+            .map(|c| c.grouped.active_blocker_count)
+            .unwrap_or(record.open_blocker_count);
+        let mut detail = serialize_ticket_base_fields(
+            record,
+            linked_session_id,
+            &open_blockers,
+            active_blocker_count,
+            &sessions_by_id,
+        );
+        detail.insert("body".into(), JsonValue::String(record.body.clone()));
+        detail.insert(
+            "runbook_steps".into(),
+            match project_runbook_progress_popover(record) {
+                Some(popover) => JsonValue::Array(
+                    popover
+                        .steps
+                        .into_iter()
+                        .map(|step| {
+                            let mut s = BTreeMap::new();
+                            s.insert(
+                                "step_number".into(),
+                                JsonValue::Integer(i64::from(step.step_number)),
+                            );
+                            s.insert("label".into(), JsonValue::String(step.label));
+                            let status = match step.status {
+                                RunbookStepStatus::Completed => "completed",
+                                RunbookStepStatus::Current => "current",
+                                RunbookStepStatus::Remaining => "remaining",
+                                RunbookStepStatus::Skipped => "skipped",
+                            };
+                            s.insert("status".into(), JsonValue::String(status.into()));
+                            JsonValue::Object(s)
+                        })
+                        .collect(),
+                ),
+                None => JsonValue::Array(Vec::new()),
+            },
+        );
+        Some(JsonValue::Object(detail))
+    });
+
+    let scope = if input.filter == TicketFilter::CurrentRepo {
+        "current_repo"
+    } else {
+        "all_watched_repos"
+    };
+
+    let mut root = BTreeMap::new();
+    root.insert("surface".into(), MuxBuiltInSurface::Kanban.to_json());
+    root.insert("theme".into(), JsonValue::String(input.theme.to_string()));
+    root.insert("scope".into(), JsonValue::String(scope.into()));
+    root.insert(
+        "current_repo".into(),
+        input
+            .current_repo
+            .map_or(JsonValue::Null, |r| JsonValue::String(r.to_string())),
+    );
+    root.insert(
+        "watched_repo_count".into(),
+        JsonValue::Integer(i64::try_from(input.watched_repo_count).unwrap_or(i64::MAX)),
+    );
+    root.insert("sync".into(), JsonValue::Object(sync_map));
+    root.insert("columns".into(), JsonValue::Object(columns_map));
+    root.insert(
+        "selected_ticket_id".into(),
+        input.selected_ticket_id.map_or(JsonValue::Null, |id| {
+            JsonValue::String(id.as_str().to_string())
+        }),
+    );
+    root.insert(
+        "selected_ticket".into(),
+        selected_ticket.unwrap_or(JsonValue::Null),
+    );
+    JsonValue::Object(root)
+}
+
 /// Renders the in-app HTML/CSS/JS shell for a built-in `owo-mux://` surface with active theme CSS variables and live bridge hooks.
 pub fn render_built_in_surface_html(surface: MuxBuiltInSurface, theme: ThemeColors) -> String {
+    if surface == MuxBuiltInSurface::Kanban {
+        return render_kanban_surface_html(theme);
+    }
     let bg_window = format_hex_rgb_color(theme.bg_window);
     let bg_panel = format_hex_rgb_color(theme.bg_panel);
     let bg_surface = format_hex_rgb_color(theme.bg_surface);
@@ -1755,6 +2225,539 @@ pre {{ margin: 0; padding: 12px; background: var(--owo-bg-panel); border: 1px so
 </body>\n\
 </html>\n"
     )
+}
+
+/// Renders the interactive 4-column Kanban Board + slide-over Ticket Detail HTML/CSS/JS surface for `owo-mux://kanban`.
+fn render_kanban_surface_html(theme: ThemeColors) -> String {
+    let bg_window = format_hex_rgb_color(theme.bg_window);
+    let bg_panel = format_hex_rgb_color(theme.bg_panel);
+    let bg_surface = format_hex_rgb_color(theme.bg_surface);
+    let bg_surface_hover = format_hex_rgb_color(theme.bg_surface_hover);
+    let bg_surface_active = format_hex_rgb_color(theme.bg_surface_active);
+    let border_subtle = format_hex_rgb_color(theme.border_subtle);
+    let border_accent = format_hex_rgb_color(theme.border_accent);
+    let accent = format_hex_rgb_color(theme.accent_primary);
+    let text_primary = format_hex_rgb_color(theme.text_primary);
+    let text_secondary = format_hex_rgb_color(theme.text_secondary);
+    let text_muted = format_hex_rgb_color(theme.text_muted);
+    let status_running = format_hex_rgb_color(theme.status_running);
+    let status_attention = format_hex_rgb_color(theme.status_attention);
+    let status_error = format_hex_rgb_color(theme.status_error);
+
+    let css_vars = format!(
+        ":root {{\n\
+  color-scheme: dark light;\n\
+  --owo-bg-window: {bg_window};\n\
+  --owo-bg-panel: {bg_panel};\n\
+  --owo-bg-surface: {bg_surface};\n\
+  --owo-bg-surface-hover: {bg_surface_hover};\n\
+  --owo-bg-surface-active: {bg_surface_active};\n\
+  --owo-border-subtle: {border_subtle};\n\
+  --owo-border-accent: {border_accent};\n\
+  --owo-accent-primary: {accent};\n\
+  --owo-text-primary: {text_primary};\n\
+  --owo-text-secondary: {text_secondary};\n\
+  --owo-text-muted: {text_muted};\n\
+  --owo-status-running: {status_running};\n\
+  --owo-status-attention: {status_attention};\n\
+  --owo-status-error: {status_error};\n\
+}}"
+    );
+
+    const TEMPLATE: &str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kanban — OwO Mux</title>
+<style>
+__CSS_VARS__
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%;
+  background: var(--owo-bg-window); color: var(--owo-text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  font-size: 13px; overflow: hidden;
+}
+#app { display: flex; flex-direction: column; width: 100%; height: 100%; }
+.toolbar {
+  flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 18px; background: var(--owo-bg-panel); border-bottom: 1px solid var(--owo-border-subtle);
+}
+.toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.title-row { display: flex; align-items: center; gap: 8px; }
+.title { font-size: 15px; font-weight: 600; margin: 0; }
+.count-pill {
+  font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+  background: var(--owo-bg-surface); border: 1px solid var(--owo-border-subtle); color: var(--owo-text-secondary);
+}
+.sync-pill {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
+  color: var(--owo-text-secondary); padding: 4px 9px; border-radius: 6px;
+  background: var(--owo-bg-surface); border: 1px solid var(--owo-border-subtle);
+}
+.dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--owo-text-muted); }
+.dot.healthy, .dot.running { background: var(--owo-status-running); }
+.dot.syncing, .dot.attention { background: var(--owo-status-attention); }
+.dot.error { background: var(--owo-status-error); }
+button {
+  background: var(--owo-bg-surface); color: var(--owo-text-primary);
+  border: 1px solid var(--owo-border-subtle); border-radius: 6px;
+  padding: 5px 10px; font-size: 12px; font-weight: 500; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 5px;
+}
+button:hover { background: var(--owo-bg-surface-hover); border-color: var(--owo-border-accent); }
+button.primary { background: var(--owo-bg-surface-active); border-color: var(--owo-border-accent); }
+button.subtle { background: transparent; border-color: transparent; color: var(--owo-text-secondary); padding: 3px 6px; }
+button.subtle:hover { background: var(--owo-bg-surface-hover); color: var(--owo-text-primary); }
+.banners { flex-shrink: 0; display: flex; flex-direction: column; gap: 6px; padding: 0 18px; }
+.banners:not(:empty) { padding-top: 10px; }
+.banner {
+  font-size: 12px; padding: 8px 12px; border-radius: 8px;
+  background: var(--owo-bg-surface); border: 1px solid var(--owo-border-subtle);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.banner.error { border-color: var(--owo-status-error); color: var(--owo-status-error); }
+.banner.notice { border-color: var(--owo-border-accent); color: var(--owo-text-secondary); }
+.board {
+  flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(4, minmax(230px, 1fr));
+  gap: 14px; padding: 14px 18px 18px; overflow-x: auto; overflow-y: hidden;
+}
+.column {
+  display: flex; flex-direction: column; min-height: 0;
+  background: var(--owo-bg-panel); border: 1px solid var(--owo-border-subtle); border-radius: 10px;
+  overflow: hidden;
+}
+.col-header {
+  flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 10px 12px; border-bottom: 1px solid var(--owo-border-subtle);
+  font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+}
+.col-title { display: inline-flex; align-items: center; gap: 7px; color: var(--owo-text-secondary); }
+.col-body {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 10px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.col-empty { font-size: 12px; color: var(--owo-text-muted); text-align: center; padding: 24px 8px; }
+.card {
+  background: var(--owo-bg-surface); border: 1px solid var(--owo-border-subtle);
+  border-radius: 8px; padding: 10px 11px; cursor: pointer;
+  display: flex; flex-direction: column; gap: 7px; transition: border-color 100ms ease, background 100ms ease;
+}
+.card:hover { background: var(--owo-bg-surface-hover); border-color: var(--owo-border-accent); }
+.card.selected { background: var(--owo-bg-surface-active); border-color: var(--owo-accent-primary); }
+.card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.card-id { font-size: 11px; font-weight: 600; color: var(--owo-text-secondary); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+.card-repo { font-size: 10px; color: var(--owo-text-muted); margin-left: 5px; }
+.card-title { font-size: 13px; font-weight: 500; line-height: 1.35; color: var(--owo-text-primary); word-break: break-word; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.chip {
+  font-size: 10px; padding: 2px 6px; border-radius: 4px;
+  background: var(--owo-bg-panel); border: 1px solid var(--owo-border-subtle); color: var(--owo-text-secondary);
+}
+.chip.blocker { border-color: var(--owo-status-error); color: var(--owo-status-error); }
+.chip.runbook { border-color: var(--owo-border-accent); color: var(--owo-accent-primary); }
+.progress-track { width: 100%; height: 4px; border-radius: 999px; background: var(--owo-bg-panel); overflow: hidden; }
+.progress-fill { height: 100%; background: var(--owo-accent-primary); border-radius: 999px; }
+.session-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding-top: 6px; border-top: 1px solid var(--owo-border-subtle);
+}
+.session-info { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; color: var(--owo-text-secondary); }
+.session-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drawer-backdrop {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45);
+  display: none; justify-content: flex-end; z-index: 20;
+}
+.drawer-backdrop.open { display: flex; }
+.drawer {
+  width: min(600px, 92vw); height: 100%; background: var(--owo-bg-panel);
+  border-left: 1px solid var(--owo-border-accent); display: flex; flex-direction: column;
+  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.4);
+}
+.drawer-header {
+  flex-shrink: 0; padding: 14px 18px; border-bottom: 1px solid var(--owo-border-subtle);
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+}
+.drawer-title { margin: 4px 0 0 0; font-size: 16px; font-weight: 600; line-height: 1.35; }
+.drawer-actions {
+  flex-shrink: 0; padding: 10px 18px; border-bottom: 1px solid var(--owo-border-subtle);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.drawer-body {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.meta-grid { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--owo-text-secondary); }
+.section-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--owo-text-muted); margin-bottom: 6px; }
+.step-list { list-style: none; margin: 8px 0 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.step-item { font-size: 12px; display: flex; align-items: center; gap: 7px; color: var(--owo-text-secondary); }
+.step-item.current { color: var(--owo-text-primary); font-weight: 600; }
+.step-item.completed { color: var(--owo-status-running); }
+.step-item.skipped { color: var(--owo-text-muted); text-decoration: line-through; }
+.body-box {
+  background: var(--owo-bg-window); border: 1px solid var(--owo-border-subtle);
+  border-radius: 8px; padding: 12px 14px; font-size: 12.5px; line-height: 1.5;
+  white-space: pre-wrap; word-break: break-word; color: var(--owo-text-primary);
+}
+.body-empty { color: var(--owo-text-muted); font-style: italic; }
+</style>
+</head>
+<body data-owo-surface="kanban">
+<div id="app">
+  <header class="toolbar">
+    <div class="toolbar-left">
+      <div class="title-row">
+        <h1 class="title">Tickets Kanban</h1>
+        <span id="total-count" class="count-pill">0</span>
+      </div>
+      <button id="scope-btn" type="button">Scope: Current Repo</button>
+    </div>
+    <div class="toolbar-right">
+      <div id="sync-pill" class="sync-pill">
+        <span id="sync-dot" class="dot"></span>
+        <span id="sync-label">Waiting for live state…</span>
+      </div>
+      <button id="retry-btn" type="button" style="display:none">Retry</button>
+      <button id="refresh-btn" type="button">Refresh</button>
+    </div>
+  </header>
+  <div id="banners" class="banners"></div>
+  <main id="board" class="board"></main>
+</div>
+<div id="detail-backdrop" class="drawer-backdrop" role="dialog" aria-modal="true" aria-label="Ticket Detail">
+  <aside class="drawer" id="detail-drawer"></aside>
+</div>
+<script>
+(function() {
+  const SURFACE = "kanban";
+  const COLUMNS = [
+    { key: "frontier", label: "Frontier", dotClass: "" },
+    { key: "active", label: "Active", dotClass: "running" },
+    { key: "needs_human", label: "Needs Human", dotClass: "attention" },
+    { key: "blocked", label: "Blocked", dotClass: "error" }
+  ];
+
+  const totalCountEl = document.getElementById("total-count");
+  const scopeBtn = document.getElementById("scope-btn");
+  const syncDotEl = document.getElementById("sync-dot");
+  const syncLabelEl = document.getElementById("sync-label");
+  const retryBtn = document.getElementById("retry-btn");
+  const refreshBtn = document.getElementById("refresh-btn");
+  const bannersEl = document.getElementById("banners");
+  const boardEl = document.getElementById("board");
+  const backdropEl = document.getElementById("detail-backdrop");
+  const drawerEl = document.getElementById("detail-drawer");
+
+  let latestSnapshot = null;
+
+  function postIpc(msg) {
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(msg));
+    }
+  }
+
+  function postAction(name, payload) {
+    postIpc({ type: "action", surface: SURFACE, name: name, payload: payload === undefined ? null : payload });
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function statusDotClass(status) {
+    if (status === "running" || status === "healthy") return "running";
+    if (status === "needs_attention" || status === "syncing") return "attention";
+    if (status === "error") return "error";
+    return "";
+  }
+
+  function renderBanners(sync) {
+    bannersEl.textContent = "";
+    if (!sync) return;
+    if (sync.config_error) {
+      bannersEl.appendChild(el("div", "banner error", "Config error: " + sync.config_error));
+    }
+    if (sync.status_error) {
+      const row = el("div", "banner error");
+      row.appendChild(el("span", "", sync.status_error));
+      const retry = el("button", "", "Retry");
+      retry.type = "button";
+      retry.addEventListener("click", function() { postAction("refresh"); });
+      row.appendChild(retry);
+      bannersEl.appendChild(row);
+    }
+    if (sync.dispatch_notice) {
+      bannersEl.appendChild(el("div", "banner notice", sync.dispatch_notice));
+    }
+  }
+
+  function renderCard(card, selectedId, multiRepo) {
+    const node = el("article", "card" + (selectedId === card.id ? " selected" : ""));
+    node.setAttribute("data-ticket-id", card.id);
+    node.addEventListener("click", function() {
+      postAction("select_ticket", { ticket_id: card.id });
+    });
+
+    const top = el("div", "card-top");
+    const idWrap = el("div");
+    idWrap.appendChild(el("span", "card-id", "#" + card.number));
+    if (multiRepo && card.repository) {
+      idWrap.appendChild(el("span", "card-repo", card.repository));
+    }
+    top.appendChild(idWrap);
+    if (card.url) {
+      const ghBtn = el("button", "subtle", "GitHub \u2197");
+      ghBtn.type = "button";
+      ghBtn.addEventListener("click", function(ev) {
+        ev.stopPropagation();
+        postAction("open_external_url", { url: card.url });
+      });
+      top.appendChild(ghBtn);
+    }
+    node.appendChild(top);
+    node.appendChild(el("div", "card-title", card.title));
+
+    const chips = el("div", "chips");
+    if (card.runbook && card.runbook.pill_label) {
+      chips.appendChild(el("span", "chip runbook", card.runbook.pill_label));
+    }
+    if (card.open_blocker_numbers && card.open_blocker_numbers.length > 0) {
+      chips.appendChild(el("span", "chip blocker", "Blocked by #" + card.open_blocker_numbers.join(", #")));
+    } else if (card.active_blocker_count > 0) {
+      chips.appendChild(el("span", "chip blocker", card.active_blocker_count + " blocker(s)"));
+    }
+    if (card.sub_issue_total > 0) {
+      chips.appendChild(el("span", "chip", card.sub_issue_completed + "/" + card.sub_issue_total + " sub-issues"));
+    }
+    if (card.comment_count > 0) {
+      chips.appendChild(el("span", "chip", card.comment_count + " comments"));
+    }
+    if (Array.isArray(card.labels)) {
+      card.labels.slice(0, 4).forEach(function(label) {
+        if (!label.startsWith("runbook:")) {
+          chips.appendChild(el("span", "chip", label));
+        }
+      });
+    }
+    if (chips.childNodes.length > 0) {
+      node.appendChild(chips);
+    }
+
+    if (card.runbook && typeof card.runbook.progress_percent === "number") {
+      const track = el("div", "progress-track");
+      const fill = el("div", "progress-fill");
+      fill.style.width = Math.max(0, Math.min(100, card.runbook.progress_percent)) + "%";
+      track.appendChild(fill);
+      node.appendChild(track);
+    }
+
+    if (card.linked_session) {
+      const sRow = el("div", "session-row");
+      const sInfo = el("div", "session-info");
+      sInfo.appendChild(el("span", "dot " + statusDotClass(card.linked_session.status)));
+      sInfo.appendChild(el("span", "session-name", card.linked_session.title));
+      sRow.appendChild(sInfo);
+      const focusBtn = el("button", "primary", "Focus");
+      focusBtn.type = "button";
+      focusBtn.addEventListener("click", function(ev) {
+        ev.stopPropagation();
+        postIpc({ type: "focus_session", session_id: card.linked_session.id });
+      });
+      sRow.appendChild(focusBtn);
+      node.appendChild(sRow);
+    }
+
+    return node;
+  }
+
+  function renderDetailDrawer(ticket) {
+    if (!ticket) {
+      backdropEl.classList.remove("open");
+      drawerEl.textContent = "";
+      return;
+    }
+    backdropEl.classList.add("open");
+    drawerEl.textContent = "";
+
+    const header = el("div", "drawer-header");
+    const hLeft = el("div");
+    hLeft.appendChild(el("div", "card-id", ticket.repository + " #" + ticket.number));
+    hLeft.appendChild(el("h2", "drawer-title", ticket.title));
+    header.appendChild(hLeft);
+    const closeBtn = el("button", "subtle", "\u00d7");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close ticket detail");
+    closeBtn.addEventListener("click", function() { postAction("close_detail"); });
+    header.appendChild(closeBtn);
+    drawerEl.appendChild(header);
+
+    const actions = el("div", "drawer-actions");
+    const aLeft = el("div", "toolbar-left");
+    if (ticket.linked_session) {
+      const focusBtn = el("button", "primary", "Focus Session (" + ticket.linked_session.title + ")");
+      focusBtn.type = "button";
+      focusBtn.addEventListener("click", function() {
+        postIpc({ type: "focus_session", session_id: ticket.linked_session.id });
+      });
+      aLeft.appendChild(focusBtn);
+    } else {
+      const dispatchBtn = el("button", "primary", "Dispatch");
+      dispatchBtn.type = "button";
+      dispatchBtn.addEventListener("click", function() {
+        postAction("dispatch_ticket", { ticket_id: ticket.id });
+      });
+      aLeft.appendChild(dispatchBtn);
+    }
+    actions.appendChild(aLeft);
+
+    const aRight = el("div", "toolbar-right");
+    if (ticket.url) {
+      const ghBtn = el("button", "", "GitHub \u2197");
+      ghBtn.type = "button";
+      ghBtn.addEventListener("click", function() {
+        postAction("open_external_url", { url: ticket.url });
+      });
+      aRight.appendChild(ghBtn);
+    }
+    actions.appendChild(aRight);
+    drawerEl.appendChild(actions);
+
+    const body = el("div", "drawer-body");
+    const meta = el("div", "meta-grid");
+    if (ticket.author) meta.appendChild(el("span", "", "Author: @" + ticket.author));
+    if (Array.isArray(ticket.assignees) && ticket.assignees.length > 0) {
+      meta.appendChild(el("span", "", "Assignees: " + ticket.assignees.map(function(a) { return "@" + a; }).join(", ")));
+    }
+    meta.appendChild(el("span", "", "Comments: " + (ticket.comment_count || 0)));
+    if (ticket.parent_number) meta.appendChild(el("span", "", "Parent: #" + ticket.parent_number));
+    if (ticket.sub_issue_total > 0) {
+      meta.appendChild(el("span", "", "Sub-issues: " + ticket.sub_issue_completed + "/" + ticket.sub_issue_total));
+    }
+    body.appendChild(meta);
+
+    if ((Array.isArray(ticket.labels) && ticket.labels.length > 0) || (ticket.open_blocker_numbers && ticket.open_blocker_numbers.length > 0)) {
+      const chips = el("div", "chips");
+      if (ticket.open_blocker_numbers && ticket.open_blocker_numbers.length > 0) {
+        chips.appendChild(el("span", "chip blocker", "Blocked by #" + ticket.open_blocker_numbers.join(", #")));
+      }
+      if (Array.isArray(ticket.labels)) {
+        ticket.labels.forEach(function(label) {
+          chips.appendChild(el("span", label.startsWith("runbook:") ? "chip runbook" : "chip", label));
+        });
+      }
+      body.appendChild(chips);
+    }
+
+    if (ticket.runbook) {
+      const rbSection = el("section");
+      rbSection.appendChild(el("div", "section-label", "Runbook Progress · " + ticket.runbook.pill_label));
+      if (typeof ticket.runbook.progress_percent === "number") {
+        const track = el("div", "progress-track");
+        const fill = el("div", "progress-fill");
+        fill.style.width = Math.max(0, Math.min(100, ticket.runbook.progress_percent)) + "%";
+        track.appendChild(fill);
+        rbSection.appendChild(track);
+      }
+      if (Array.isArray(ticket.runbook_steps) && ticket.runbook_steps.length > 0) {
+        const list = el("ul", "step-list");
+        ticket.runbook_steps.forEach(function(step) {
+          const icon = step.status === "completed" ? "\u2713" : step.status === "current" ? "\u25b8" : step.status === "skipped" ? "\u2013" : "\u25cb";
+          const li = el("li", "step-item " + step.status, icon + " " + step.step_number + ". " + step.label);
+          list.appendChild(li);
+        });
+        rbSection.appendChild(list);
+      }
+      body.appendChild(rbSection);
+    }
+
+    const descSection = el("section");
+    descSection.appendChild(el("div", "section-label", "Description"));
+    const bodyText = (ticket.body || "").trim();
+    const box = el("div", "body-box" + (bodyText ? "" : " body-empty"), bodyText || "No description provided.");
+    descSection.appendChild(box);
+    body.appendChild(descSection);
+
+    drawerEl.appendChild(body);
+  }
+
+  function render(snapshot) {
+    latestSnapshot = snapshot;
+    const cols = snapshot.columns || {};
+    const total = COLUMNS.reduce(function(sum, col) {
+      return sum + (Array.isArray(cols[col.key]) ? cols[col.key].length : 0);
+    }, 0);
+    totalCountEl.textContent = String(total);
+
+    const isCurrent = snapshot.scope === "current_repo";
+    scopeBtn.textContent = isCurrent
+      ? ("Scope: " + (snapshot.current_repo || "Current Repo"))
+      : ("Scope: All Repos (" + (snapshot.watched_repo_count || 0) + ")");
+
+    const sync = snapshot.sync || {};
+    syncDotEl.className = "dot " + statusDotClass(sync.tone);
+    syncLabelEl.textContent = sync.label || "Idle";
+    retryBtn.style.display = sync.show_retry ? "inline-flex" : "none";
+    refreshBtn.textContent = sync.loading ? "Syncing\u2026" : "Refresh";
+
+    renderBanners(sync);
+
+    const multiRepo = !isCurrent && (snapshot.watched_repo_count || 0) > 1;
+    boardEl.textContent = "";
+    COLUMNS.forEach(function(col) {
+      const cards = Array.isArray(cols[col.key]) ? cols[col.key] : [];
+      const colEl = el("section", "column");
+      colEl.setAttribute("data-column", col.key);
+
+      const header = el("div", "col-header");
+      const title = el("span", "col-title");
+      title.appendChild(el("span", "dot " + col.dotClass));
+      title.appendChild(document.createTextNode(col.label));
+      header.appendChild(title);
+      header.appendChild(el("span", "count-pill", String(cards.length)));
+      colEl.appendChild(header);
+
+      const body = el("div", "col-body");
+      if (cards.length === 0) {
+        body.appendChild(el("div", "col-empty", "No tickets"));
+      } else {
+        cards.forEach(function(card) {
+          body.appendChild(renderCard(card, snapshot.selected_ticket_id, multiRepo));
+        });
+      }
+      colEl.appendChild(body);
+      boardEl.appendChild(colEl);
+    });
+
+    renderDetailDrawer(snapshot.selected_ticket || null);
+  }
+
+  scopeBtn.addEventListener("click", function() { postAction("toggle_repo_scope"); });
+  refreshBtn.addEventListener("click", function() { postAction("refresh"); });
+  retryBtn.addEventListener("click", function() { postAction("refresh"); });
+  backdropEl.addEventListener("click", function(ev) {
+    if (ev.target === backdropEl) postAction("close_detail");
+  });
+  window.addEventListener("keydown", function(ev) {
+    if (ev.key === "Escape" && latestSnapshot && latestSnapshot.selected_ticket) {
+      ev.preventDefault();
+      postAction("close_detail");
+    }
+  });
+
+  window.__owoMuxPost = postIpc;
+  window.__owoMuxUpdate = render;
+  postIpc({ type: "ready", surface: SURFACE });
+})();
+</script>
+</body>
+</html>
+"##;
+
+    TEMPLATE.replace("__CSS_VARS__", &css_vars)
 }
 
 /// Target opened when clicking an entry in the Left Sidebar `MENUS` section.

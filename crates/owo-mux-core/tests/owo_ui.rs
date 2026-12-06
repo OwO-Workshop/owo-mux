@@ -741,3 +741,238 @@ fn built_in_webview_ipc_message_parses_validates_and_round_trips()
     }
     Ok(())
 }
+
+#[test]
+fn kanban_webview_action_parses_valid_actions_and_rejects_unsafe_inputs()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+
+    use owo_mux_core::{JsonValue, KanbanWebViewAction, TicketId};
+
+    assert_eq!(
+        KanbanWebViewAction::from_built_in_action("toggle_repo_scope", &JsonValue::Null)?,
+        KanbanWebViewAction::ToggleRepoScope
+    );
+    assert_eq!(
+        KanbanWebViewAction::from_built_in_action("refresh", &JsonValue::Null)?,
+        KanbanWebViewAction::Refresh
+    );
+    assert_eq!(
+        KanbanWebViewAction::from_built_in_action("close_detail", &JsonValue::Null)?,
+        KanbanWebViewAction::CloseDetail
+    );
+
+    let mut select_payload = BTreeMap::new();
+    select_payload.insert(
+        "ticket_id".into(),
+        JsonValue::String("OwO-Workshop/owo-mux#434".into()),
+    );
+    assert_eq!(
+        KanbanWebViewAction::from_built_in_action(
+            "select_ticket",
+            &JsonValue::Object(select_payload.clone()),
+        )?,
+        KanbanWebViewAction::SelectTicket {
+            ticket_id: TicketId::new("OwO-Workshop/owo-mux#434"),
+        }
+    );
+    assert_eq!(
+        KanbanWebViewAction::from_built_in_action(
+            "dispatch_ticket",
+            &JsonValue::Object(select_payload),
+        )?,
+        KanbanWebViewAction::DispatchTicket {
+            ticket_id: TicketId::new("OwO-Workshop/owo-mux#434"),
+        }
+    );
+
+    let mut url_payload = BTreeMap::new();
+    url_payload.insert(
+        "url".into(),
+        JsonValue::String("https://github.com/OwO-Workshop/owo-mux/issues/434".into()),
+    );
+    assert_eq!(
+        KanbanWebViewAction::from_built_in_action(
+            "open_external_url",
+            &JsonValue::Object(url_payload),
+        )?,
+        KanbanWebViewAction::OpenExternalUrl {
+            url: "https://github.com/OwO-Workshop/owo-mux/issues/434".into(),
+        }
+    );
+
+    let mut unsafe_url = BTreeMap::new();
+    unsafe_url.insert("url".into(), JsonValue::String("javascript:alert(1)".into()));
+    assert!(
+        KanbanWebViewAction::from_built_in_action(
+            "open_external_url",
+            &JsonValue::Object(unsafe_url),
+        )
+        .is_err()
+    );
+    assert!(KanbanWebViewAction::from_built_in_action("select_ticket", &JsonValue::Null).is_err());
+    assert!(KanbanWebViewAction::from_built_in_action("unknown_action", &JsonValue::Null).is_err());
+    Ok(())
+}
+
+#[test]
+fn build_kanban_webview_snapshot_projects_four_columns_sync_and_selected_detail()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::HashMap;
+
+    use owo_mux_core::{
+        CockpitController, Host, HostId, KanbanSnapshotInput, MuxBuiltInSurface, RepoSlug,
+        SessionStatus, ThemeColors, ThemePreset, TicketFilter, TicketRecord, TicketSyncPhase,
+        TicketsStatusBarInput, build_kanban_webview_snapshot, project_kanban_columns,
+        project_tickets_status_bar, render_built_in_surface_html,
+    };
+
+    let repo = RepoSlug::parse("OwO-Workshop/owo-mux")?;
+    let local_id = HostId::new("local");
+    let mut controller = CockpitController::new(Host::local(local_id.clone(), "mac-mini"));
+    let active_sid = controller.create_session(&local_id, "Worker #10".into(), None)?;
+    let attention_sid = controller.create_session(&local_id, "Needs Help #11".into(), None)?;
+    controller.set_session_status(attention_sid, SessionStatus::NeedsAttention)?;
+
+    let make_ticket = |num: u64, title: &str, labels: &[&str], url: &str, body: &str| {
+        let id = repo.ticket_id(num);
+        TicketRecord {
+            id,
+            repository: repo.clone(),
+            number: num,
+            title: title.into(),
+            url: url.into(),
+            body: body.into(),
+            labels: labels.iter().map(|s| (*s).to_string()).collect(),
+            assignees: vec!["constdecimalserrno".into()],
+            is_open: true,
+            parent_number: None,
+            sub_issue_total: 2,
+            sub_issue_completed: 1,
+            open_blocker_count: 0,
+            blocked_by_numbers: Vec::new(),
+            updated_at: Some("2026-12-05T00:00:00Z".into()),
+            author: Some("constdecimalserrno".into()),
+            comment_count: 3,
+        }
+    };
+
+    let t_frontier = make_ticket(
+        10,
+        "Frontier item",
+        &["ready-for-agent"],
+        "https://github.com/OwO-Workshop/owo-mux/issues/10",
+        "Frontier body",
+    );
+    let t_active = make_ticket(
+        11,
+        "Active item",
+        &["runbook:03-implement"],
+        "javascript:evil()",
+        "## Rollout\n- [x] 1. Plan\n- [x] 2. Workspace\n- [ ] 3. Implement",
+    );
+    let t_needs_human = make_ticket(
+        12,
+        "Needs human item",
+        &["ready-for-human"],
+        "https://github.com/OwO-Workshop/owo-mux/issues/12",
+        "Human review needed",
+    );
+    let mut t_blocked = make_ticket(
+        13,
+        "Blocked item",
+        &["ready-for-agent"],
+        "https://github.com/OwO-Workshop/owo-mux/issues/13",
+        "Blocked on #10",
+    );
+    t_blocked.open_blocker_count = 1;
+    t_blocked.blocked_by_numbers = vec![10];
+
+    let records = vec![t_frontier, t_active.clone(), t_needs_human, t_blocked];
+    let mut linked = HashMap::new();
+    linked.insert(t_active.id.clone(), active_sid);
+    let mut statuses = HashMap::new();
+    statuses.insert(active_sid, SessionStatus::Running);
+    statuses.insert(attention_sid, SessionStatus::NeedsAttention);
+
+    let columns = project_kanban_columns(
+        &records,
+        &linked,
+        &statuses,
+        TicketFilter::CurrentRepo,
+        Some(&repo),
+    );
+    let status_bar = project_tickets_status_bar(&TicketsStatusBarInput {
+        phase: &TicketSyncPhase::Idle,
+        last_synced_at_ms: Some(1_000),
+        now_ms: 2_000,
+        status_error: None,
+        filter: TicketFilter::CurrentRepo,
+        current_repo: Some(&repo),
+        watched_repo_count: 1,
+    });
+
+    let snapshot = build_kanban_webview_snapshot(&KanbanSnapshotInput {
+        theme: "midnight",
+        columns: &columns,
+        records: &records,
+        sessions: controller.sessions(),
+        linked_sessions: &linked,
+        filter: TicketFilter::CurrentRepo,
+        current_repo: Some(&repo),
+        watched_repo_count: 1,
+        status_bar: &status_bar,
+        loading: false,
+        status_error: None,
+        config_error: None,
+        dispatch_notice: None,
+        selected_ticket_id: Some(&t_active.id),
+    });
+
+    assert_eq!(snapshot.get("surface").and_then(|v| v.as_str()), Some("kanban"));
+    assert_eq!(snapshot.get("scope").and_then(|v| v.as_str()), Some("current_repo"));
+    let cols = snapshot
+        .get("columns")
+        .and_then(|v| v.as_object())
+        .ok_or("missing columns object")?;
+    assert_eq!(cols.get("frontier").and_then(|v| v.as_array()).map(<[_]>::len), Some(1));
+    assert_eq!(cols.get("active").and_then(|v| v.as_array()).map(<[_]>::len), Some(1));
+    assert_eq!(cols.get("needs_human").and_then(|v| v.as_array()).map(<[_]>::len), Some(1));
+    assert_eq!(cols.get("blocked").and_then(|v| v.as_array()).map(<[_]>::len), Some(1));
+
+    let selected = snapshot
+        .get("selected_ticket")
+        .and_then(|v| v.as_object())
+        .ok_or("missing selected_ticket")?;
+    assert_eq!(selected.get("number").and_then(|v| v.as_u64()), Some(11));
+    // Unsafe `javascript:` URL must be nulled out.
+    assert_eq!(selected.get("url"), Some(&owo_mux_core::JsonValue::Null));
+    assert_eq!(
+        selected
+            .get("linked_session")
+            .and_then(|v| v.get("title"))
+            .and_then(|v| v.as_str()),
+        Some("Worker #10")
+    );
+    assert!(
+        selected
+            .get("runbook_steps")
+            .and_then(|v| v.as_array())
+            .is_some_and(|steps| steps.len() >= 3)
+    );
+
+    let html = render_built_in_surface_html(
+        MuxBuiltInSurface::Kanban,
+        ThemeColors::from_preset(ThemePreset::Midnight),
+    );
+    assert!(html.contains("Tickets Kanban"));
+    assert!(html.contains("toggle_repo_scope"));
+    assert!(html.contains("select_ticket"));
+    assert!(html.contains("close_detail"));
+    assert!(html.contains("dispatch_ticket"));
+    assert!(html.contains("open_external_url"));
+    assert!(html.contains("window.__owoMuxUpdate"));
+    assert!(html.contains("window.ipc.postMessage"));
+    assert!(!html.contains("innerHTML"));
+    Ok(())
+}
