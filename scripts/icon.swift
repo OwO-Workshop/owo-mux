@@ -1,5 +1,5 @@
-// OwO Mux's app icon (Terminal Buddy): a black Big Sur squircle, a dark-gray terminal chassis,
-// a neutral-gray screen housing the UwU face, and a dead-centered >_ prompt on the chin, drawn from vectors at every size.
+// Generates OwO Mux's AppIcon.iconset, 512x512 docs/logo.png, and Retina DMG backgrounds
+// from the canonical Figma product icon at .owo-spec/assets/product-icons/png/owo-mux.png.
 // usage: swift scripts/icon.swift [--signed | --ad-hoc] <out-dir> [logo.png]
 import AppKit
 
@@ -17,40 +17,16 @@ enum IconError: Error, CustomStringConvertible {
 
 let usageMessage = "usage: swift scripts/icon.swift [--signed | --ad-hoc] <out-dir> [logo.png]"
 
-let black = CGColor(gray: 0, alpha: 1)                                     // #000000 squircle body & strokes
-let screenGray = CGColor(srgbRed: 0.58, green: 0.58, blue: 0.58, alpha: 1)  // #949494 primary neutral gray (matches 3kc)
-let chassisGray = CGColor(srgbRed: 0.37, green: 0.37, blue: 0.37, alpha: 1) // #5E5E5E chassis & trim gray (matches 3kc)
+let black = CGColor(gray: 0, alpha: 1)
+let screenGray = CGColor(srgbRed: 0.58, green: 0.58, blue: 0.58, alpha: 1)
+let chassisGray = CGColor(srgbRed: 0.37, green: 0.37, blue: 0.37, alpha: 1)
 
-let gridSize: CGFloat = 1024
-let squircleHalf: CGFloat = 412
-let squircleExponent: CGFloat = 5
-let tinyThreshold = 16
-let smallThreshold = 32
 let logoSize = 512
 let iconsetPointSizes = [16, 32, 128, 256, 512]
 let dmgWidth: CGFloat = 640
 let dmgHeight: CGFloat = 400
 
-// Big Sur's icon body (824 of 1024, centered) as an n=5 superellipse for continuous corners.
-func squircle(_ half: CGFloat, n: CGFloat = squircleExponent) -> CGPath {
-    let path = CGMutablePath()
-    for degree in 0..<360 {
-        let theta = CGFloat(degree) * .pi / 180
-        let cosTheta = cos(theta)
-        let sinTheta = sin(theta)
-        let point = CGPoint(
-            x: half * copysign(pow(abs(cosTheta), 2 / n), cosTheta),
-            y: half * copysign(pow(abs(sinTheta), 2 / n), sinTheta)
-        )
-        if degree == 0 {
-            path.move(to: point)
-        } else {
-            path.addLine(to: point)
-        }
-    }
-    path.closeSubpath()
-    return path
-}
+let canonicalIconRelativePath = ".owo-spec/assets/product-icons/png/owo-mux.png"
 
 func strokeRounded(_ ctx: CGContext, path: CGPath, color: CGColor, lineWidth: CGFloat) {
     ctx.addPath(path)
@@ -59,66 +35,6 @@ func strokeRounded(_ ctx: CGContext, path: CGPath, color: CGColor, lineWidth: CG
     ctx.setLineCap(.round)
     ctx.setLineJoin(.round)
     ctx.strokePath()
-}
-
-func uwuFacePath(
-    y: CGFloat,
-    eyeX: CGFloat,
-    eyeHalf: CGFloat,
-    eyeTop: CGFloat,
-    eyeBowl: CGFloat,
-    mouthX: CGFloat,
-    mouth: CGFloat,
-    mouthY: CGFloat
-) -> CGPath {
-    let path = CGMutablePath()
-    for side: CGFloat in [-1, 1] {
-        let centerX = side * eyeX
-        path.move(to: CGPoint(x: centerX - eyeHalf, y: y + eyeTop))
-        path.addArc(
-            center: CGPoint(x: centerX, y: y + eyeBowl),
-            radius: eyeHalf,
-            startAngle: .pi,
-            endAngle: 0,
-            clockwise: false
-        )
-        path.addLine(to: CGPoint(x: centerX + eyeHalf, y: y + eyeTop))
-    }
-    guard mouth > 0 else { return path }
-    let crossAngle = acos(min(mouthX / mouth, 1))
-    let my = y + mouthY
-    path.move(to: CGPoint(x: -mouthX - mouth, y: my))
-    path.addArc(center: CGPoint(x: -mouthX, y: my), radius: mouth, startAngle: .pi, endAngle: -crossAngle, clockwise: false)
-    path.addArc(center: CGPoint(x: mouthX, y: my), radius: mouth, startAngle: .pi + crossAngle, endAngle: 0, clockwise: false)
-    return path
-}
-
-func promptGlyphPath(
-    originX: CGFloat,
-    centerY: CGFloat,
-    chevronWidth: CGFloat,
-    chevronHeight: CGFloat,
-    dashGap: CGFloat,
-    dashWidth: CGFloat
-) -> CGPath {
-    let path = CGMutablePath()
-    path.move(to: CGPoint(x: originX, y: centerY + chevronHeight))
-    path.addLine(to: CGPoint(x: originX + chevronWidth, y: centerY))
-    path.addLine(to: CGPoint(x: originX, y: centerY - chevronHeight))
-    let dashStartX = originX + chevronWidth + dashGap
-    let dashY = centerY - chevronHeight
-    path.move(to: CGPoint(x: dashStartX, y: dashY))
-    path.addLine(to: CGPoint(x: dashStartX + dashWidth, y: dashY))
-    return path
-}
-
-// Below 64px curved w arcs blur, so lay down the six crisp square pixels: X.XX.X over .X..X.
-func drawPixelMouth(_ ctx: CGContext, y: CGFloat, mouthY: CGFloat, pixel: CGFloat) {
-    ctx.setFillColor(black)
-    let coords: [(CGFloat, CGFloat)] = [(-3, 0), (-1, 0), (0, 0), (2, 0), (-2, -1), (1, -1)]
-    for (x, dy) in coords {
-        ctx.fill(CGRect(x: x * pixel, y: y + mouthY + (dy - 0.5) * pixel, width: pixel, height: pixel))
-    }
 }
 
 func makeContext(width: Int, height: Int) throws -> CGContext {
@@ -153,90 +69,31 @@ func encodePNG(_ ctx: CGContext, pointSize: NSSize? = nil) throws -> Data {
     return data
 }
 
-// Renders one s x s pixel icon straight from vectors so 32px and 16px get pixel-crisp layouts.
-func renderIcon(_ size: Int) throws -> Data {
+func loadCanonicalIcon() throws -> (data: Data, image: CGImage) {
+    let repoRoot = URL(fileURLWithPath: #filePath)
+        .standardizedFileURL
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let iconURL = repoRoot.appendingPathComponent(canonicalIconRelativePath)
+    let data: Data
+    do {
+        data = try Data(contentsOf: iconURL)
+    } catch {
+        throw IconError.graphicsInit("failed to read canonical icon at \(iconURL.path): \(error)")
+    }
+    guard let rep = NSBitmapImageRep(data: data), let image = rep.cgImage else {
+        throw IconError.graphicsInit("failed to decode PNG at \(iconURL.path)")
+    }
+    return (data, image)
+}
+
+func renderIcon(_ size: Int, sourceData: Data, sourceImage: CGImage) throws -> Data {
+    if size == sourceImage.width && size == sourceImage.height {
+        return sourceData
+    }
     let ctx = try makeContext(width: size, height: size)
-    let scale = CGFloat(size) / gridSize
-    ctx.scaleBy(x: scale, y: scale)
-    ctx.translateBy(x: gridSize / 2, y: gridSize / 2)
-
-    ctx.saveGState()
-    if size > smallThreshold {
-        ctx.setShadow(
-            offset: CGSize(width: 0, height: -10 * scale),
-            blur: 20 * scale,
-            color: CGColor(gray: 0, alpha: 0.3)
-        )
-    }
-    let bodyHalf = size > smallThreshold ? squircleHalf : (squircleHalf * scale).rounded(.up) / scale
-    ctx.addPath(squircle(bodyHalf))
-    ctx.setFillColor(black)
-    ctx.fillPath()
-    ctx.restoreGState()
-
-    if size <= tinyThreshold {
-        let screenRect = CGRect(x: -320, y: -288, width: 640, height: 576)
-        ctx.setFillColor(screenGray)
-        ctx.addPath(CGPath(roundedRect: screenRect, cornerWidth: 128, cornerHeight: 128, transform: nil))
-        ctx.fillPath()
-
-        let face = uwuFacePath(y: 0, eyeX: 160, eyeHalf: 64, eyeTop: 128, eyeBowl: 64, mouthX: 0, mouth: 0, mouthY: -96)
-        strokeRounded(ctx, path: face, color: black, lineWidth: 64)
-        drawPixelMouth(ctx, y: 0, mouthY: -96, pixel: 64)
-    } else if size <= smallThreshold {
-        let px: CGFloat = 32
-        let outer = CGRect(x: -10 * px, y: -9 * px, width: 20 * px, height: 18 * px)
-        ctx.setFillColor(chassisGray)
-        ctx.addPath(CGPath(roundedRect: outer, cornerWidth: 3 * px, cornerHeight: 3 * px, transform: nil))
-        ctx.fillPath()
-
-        let screen = CGRect(
-            x: outer.minX + px,
-            y: outer.minY + 2 * px,
-            width: outer.width - 2 * px,
-            height: outer.height - 3 * px
-        )
-        ctx.setFillColor(screenGray)
-        ctx.addPath(CGPath(roundedRect: screen, cornerWidth: 2 * px, cornerHeight: 2 * px, transform: nil))
-        ctx.fillPath()
-
-        let face = uwuFacePath(
-            y: 1.5 * px,
-            eyeX: 4 * px,
-            eyeHalf: 1.5 * px,
-            eyeTop: 2 * px,
-            eyeBowl: 0.5 * px,
-            mouthX: 0,
-            mouth: 0,
-            mouthY: -3 * px
-        )
-        strokeRounded(ctx, path: face, color: black, lineWidth: px)
-        drawPixelMouth(ctx, y: 1.5 * px, mouthY: -3 * px, pixel: px)
-    } else {
-        let chassis = CGRect(x: -280, y: -248, width: 560, height: 504)
-        ctx.setFillColor(chassisGray)
-        ctx.addPath(CGPath(roundedRect: chassis, cornerWidth: 96, cornerHeight: 96, transform: nil))
-        ctx.fillPath()
-
-        let screen = CGRect(x: -248, y: -152, width: 496, height: 376)
-        ctx.setFillColor(screenGray)
-        ctx.addPath(CGPath(roundedRect: screen, cornerWidth: 68, cornerHeight: 68, transform: nil))
-        ctx.fillPath()
-
-        let face = uwuFacePath(y: 36, eyeX: 100, eyeHalf: 34, eyeTop: 42, eyeBowl: 12, mouthX: 22, mouth: 24, mouthY: -44)
-        strokeRounded(ctx, path: face, color: black, lineWidth: 26)
-
-        let prompt = promptGlyphPath(
-            originX: -45,
-            centerY: -200,
-            chevronWidth: 24,
-            chevronHeight: 16,
-            dashGap: 18,
-            dashWidth: 48
-        )
-        strokeRounded(ctx, path: prompt, color: black, lineWidth: 16)
-    }
-
+    ctx.interpolationQuality = .high
+    ctx.draw(sourceImage, in: CGRect(x: 0, y: 0, width: size, height: size))
     return try encodePNG(ctx)
 }
 
@@ -336,19 +193,23 @@ func parseArgs(_ argv: [String]) throws -> Options {
 
 do {
     let options = try parseArgs(CommandLine.arguments)
+    let canonical = try loadCanonicalIcon()
     let outURL = URL(fileURLWithPath: options.outDir)
     let iconsetURL = outURL.appendingPathComponent("AppIcon.iconset")
     try FileManager.default.createDirectory(at: iconsetURL, withIntermediateDirectories: true)
 
     for pt in iconsetPointSizes {
-        try renderIcon(pt).write(to: iconsetURL.appendingPathComponent("icon_\(pt)x\(pt).png"), options: .atomic)
-        try renderIcon(pt * 2).write(to: iconsetURL.appendingPathComponent("icon_\(pt)x\(pt)@2x.png"), options: .atomic)
+        try renderIcon(pt, sourceData: canonical.data, sourceImage: canonical.image)
+            .write(to: iconsetURL.appendingPathComponent("icon_\(pt)x\(pt).png"), options: .atomic)
+        try renderIcon(pt * 2, sourceData: canonical.data, sourceImage: canonical.image)
+            .write(to: iconsetURL.appendingPathComponent("icon_\(pt)x\(pt)@2x.png"), options: .atomic)
     }
 
     if let logoPath = options.logoPath {
         let logoURL = URL(fileURLWithPath: logoPath)
         try FileManager.default.createDirectory(at: logoURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try renderIcon(logoSize).write(to: logoURL, options: .atomic)
+        try renderIcon(logoSize, sourceData: canonical.data, sourceImage: canonical.image)
+            .write(to: logoURL, options: .atomic)
     }
 
     try renderBackground(scale: 1, signed: options.signed)

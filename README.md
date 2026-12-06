@@ -124,7 +124,7 @@ For local ad-hoc development `.app` / `.dmg` packaging without Apple credentials
 
 ## macOS App Bundle & `.dmg` Packaging
 
-Package an Apple Silicon `OwO Mux.app` (`dev.constdecimalserrno.owo-mux`), compressed `OwOMux-<version>-arm64.dmg` (with vector `AppIcon.icns`, Retina `.background/background.tiff`, `/Applications` symlink, and volume icon), and `SHA256SUMS.txt` into gitignored `dist/`:
+Package an Apple Silicon `OwO Mux.app` (`dev.constdecimalserrno.owo-mux`), compressed `OwOMux-<version>-arm64.dmg` (with Figma-sourced `AppIcon.icns`, Retina `.background/background.tiff`, `/Applications` symlink, and volume icon), and `SHA256SUMS.txt` into gitignored `dist/`:
 
 ```bash
 # Local ad-hoc signed .app + .dmg
