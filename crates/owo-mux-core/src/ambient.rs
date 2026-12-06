@@ -133,11 +133,25 @@ pub enum AmbientPreset {
     NeonSkyline,
     /// Silhouetted pines framing flickering campfire light, rising embers, and fireflies under a starry sky.
     CampfireNight,
+    /// Conway's cellular automaton on a 160x18 toroidal grid with age-colored glow and periodic reseeding.
+    GameOfLife,
+    /// Steering-behavior flock (separation, alignment, cohesion) sweeping across the strip with soft trails.
+    BoidsFlock,
+    /// Colored falling sand grains piling and avalanching across dunes with cycling palettes and pour nozzles.
+    Sandpile,
+    /// 2D damped wave equation with periodic raindrops, tank wall reflections, and luminous interference patterns.
+    WaveTank,
+    /// Gray-Scott Turing stripes and spots morphing smoothly across the strip.
+    ReactionDiffusion,
+    /// Pheromone-following foraging ants weaving glowing trails across dark terrain.
+    AntColony,
+    /// Miniature N-body gravitational slingshots with luminous orbital trails.
+    GravityOrbits,
 }
 
 impl AmbientPreset {
     /// Canonical ordered list of all built-in ambient presets.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 21] = [
         Self::AuroraDrift,
         Self::LiquidPlasma,
         Self::BreathingMoire,
@@ -152,9 +166,16 @@ impl AmbientPreset {
         Self::SolarEclipse,
         Self::NeonSkyline,
         Self::CampfireNight,
+        Self::GameOfLife,
+        Self::BoidsFlock,
+        Self::Sandpile,
+        Self::WaveTank,
+        Self::ReactionDiffusion,
+        Self::AntColony,
+        Self::GravityOrbits,
     ];
 
-    /// Stable numeric preset identifier (`0..=13`, with `0..=3` matching the legacy WASM bundle).
+    /// Stable numeric preset identifier (`0..=20`, with `0..=3` matching the legacy WASM bundle).
     pub const fn id(self) -> u32 {
         match self {
             Self::AuroraDrift => 0,
@@ -171,10 +192,17 @@ impl AmbientPreset {
             Self::SolarEclipse => 11,
             Self::NeonSkyline => 12,
             Self::CampfireNight => 13,
+            Self::GameOfLife => 14,
+            Self::BoidsFlock => 15,
+            Self::Sandpile => 16,
+            Self::WaveTank => 17,
+            Self::ReactionDiffusion => 18,
+            Self::AntColony => 19,
+            Self::GravityOrbits => 20,
         }
     }
 
-    /// Resolves a numeric preset identifier (`0..=13`) back to an `AmbientPreset`.
+    /// Resolves a numeric preset identifier (`0..=20`) back to an `AmbientPreset`.
     pub const fn from_id(id: u32) -> Option<Self> {
         match id {
             0 => Some(Self::AuroraDrift),
@@ -191,6 +219,13 @@ impl AmbientPreset {
             11 => Some(Self::SolarEclipse),
             12 => Some(Self::NeonSkyline),
             13 => Some(Self::CampfireNight),
+            14 => Some(Self::GameOfLife),
+            15 => Some(Self::BoidsFlock),
+            16 => Some(Self::Sandpile),
+            17 => Some(Self::WaveTank),
+            18 => Some(Self::ReactionDiffusion),
+            19 => Some(Self::AntColony),
+            20 => Some(Self::GravityOrbits),
             _ => None,
         }
     }
@@ -212,6 +247,13 @@ impl AmbientPreset {
             Self::SolarEclipse => "solar_eclipse",
             Self::NeonSkyline => "neon_skyline",
             Self::CampfireNight => "campfire_night",
+            Self::GameOfLife => "game_of_life",
+            Self::BoidsFlock => "boids_flock",
+            Self::Sandpile => "sandpile",
+            Self::WaveTank => "wave_tank",
+            Self::ReactionDiffusion => "reaction_diffusion",
+            Self::AntColony => "ant_colony",
+            Self::GravityOrbits => "gravity_orbits",
         }
     }
 
@@ -232,6 +274,13 @@ impl AmbientPreset {
             "solar_eclipse" => Some(Self::SolarEclipse),
             "neon_skyline" => Some(Self::NeonSkyline),
             "campfire_night" => Some(Self::CampfireNight),
+            "game_of_life" => Some(Self::GameOfLife),
+            "boids_flock" => Some(Self::BoidsFlock),
+            "sandpile" => Some(Self::Sandpile),
+            "wave_tank" => Some(Self::WaveTank),
+            "reaction_diffusion" => Some(Self::ReactionDiffusion),
+            "ant_colony" => Some(Self::AntColony),
+            "gravity_orbits" => Some(Self::GravityOrbits),
             _ => None,
         }
     }
@@ -253,6 +302,13 @@ impl AmbientPreset {
             Self::SolarEclipse => "Solar Eclipse",
             Self::NeonSkyline => "Neon Skyline",
             Self::CampfireNight => "Campfire Night",
+            Self::GameOfLife => "Game of Life",
+            Self::BoidsFlock => "Boids Flock",
+            Self::Sandpile => "Falling Sand",
+            Self::WaveTank => "Wave Tank",
+            Self::ReactionDiffusion => "Reaction-Diffusion",
+            Self::AntColony => "Ant Colony",
+            Self::GravityOrbits => "Gravity Orbits",
         }
     }
 
@@ -273,10 +329,17 @@ impl AmbientPreset {
             | Self::TorchlitDungeon
             | Self::NeonSkyline
             | Self::CampfireNight => AmbientCategory::Animation,
+            Self::GameOfLife
+            | Self::BoidsFlock
+            | Self::Sandpile
+            | Self::WaveTank
+            | Self::ReactionDiffusion
+            | Self::AntColony
+            | Self::GravityOrbits => AmbientCategory::Simulation,
         }
     }
 
-    /// Returns the next preset in canonical order, wrapping from `CampfireNight` to `AuroraDrift`.
+    /// Returns the next preset in canonical order, wrapping from `GravityOrbits` to `AuroraDrift`.
     pub const fn next(self) -> Self {
         match self {
             Self::AuroraDrift => Self::LiquidPlasma,
@@ -292,14 +355,21 @@ impl AmbientPreset {
             Self::KoiPond => Self::SolarEclipse,
             Self::SolarEclipse => Self::NeonSkyline,
             Self::NeonSkyline => Self::CampfireNight,
-            Self::CampfireNight => Self::AuroraDrift,
+            Self::CampfireNight => Self::GameOfLife,
+            Self::GameOfLife => Self::BoidsFlock,
+            Self::BoidsFlock => Self::Sandpile,
+            Self::Sandpile => Self::WaveTank,
+            Self::WaveTank => Self::ReactionDiffusion,
+            Self::ReactionDiffusion => Self::AntColony,
+            Self::AntColony => Self::GravityOrbits,
+            Self::GravityOrbits => Self::AuroraDrift,
         }
     }
 
-    /// Returns the previous preset in canonical order, wrapping from `AuroraDrift` to `CampfireNight`.
+    /// Returns the previous preset in canonical order, wrapping from `AuroraDrift` to `GravityOrbits`.
     pub const fn prev(self) -> Self {
         match self {
-            Self::AuroraDrift => Self::CampfireNight,
+            Self::AuroraDrift => Self::GravityOrbits,
             Self::LiquidPlasma => Self::AuroraDrift,
             Self::BreathingMoire => Self::LiquidPlasma,
             Self::LavaFlow => Self::BreathingMoire,
@@ -313,6 +383,13 @@ impl AmbientPreset {
             Self::SolarEclipse => Self::KoiPond,
             Self::NeonSkyline => Self::SolarEclipse,
             Self::CampfireNight => Self::NeonSkyline,
+            Self::GameOfLife => Self::CampfireNight,
+            Self::BoidsFlock => Self::GameOfLife,
+            Self::Sandpile => Self::BoidsFlock,
+            Self::WaveTank => Self::Sandpile,
+            Self::ReactionDiffusion => Self::WaveTank,
+            Self::AntColony => Self::ReactionDiffusion,
+            Self::GravityOrbits => Self::AntColony,
         }
     }
 }
@@ -696,6 +773,7 @@ fn wrap_positive(value: f32, span: f32) -> f32 {
 
 /// Stack-only precomputed frame state for one preset, avoiding heap allocations across pixel loops.
 #[derive(Clone, Copy)]
+#[allow(clippy::large_enum_variant)]
 enum PreparedPresetFrame {
     /// Aurora Drift shader phase in radians.
     AuroraDrift(f32),
@@ -725,6 +803,20 @@ enum PreparedPresetFrame {
     NeonSkyline(NeonSkylineFrame),
     /// Precomputed Campfire Night flicker intensity, stars, rising embers, and fireflies for this frame.
     CampfireNight(CampfireNightFrame),
+    /// Precomputed Conway's Game of Life toroidal bit-grid and cell age planes for this frame.
+    GameOfLife(GameOfLifeFrame),
+    /// Precomputed Boids steering flock positions and soft trails for this frame.
+    BoidsFlock(BoidsFlockFrame),
+    /// Precomputed Falling Sand grain grid and pour nozzles for this frame.
+    Sandpile(SandpileFrame),
+    /// Precomputed Wave Tank raindrop impulses and reflections for this frame.
+    WaveTank(WaveTankFrame),
+    /// Precomputed Gray-Scott Reaction-Diffusion activator field for this frame.
+    ReactionDiffusion(ReactionDiffusionFrame),
+    /// Precomputed Ant Colony pheromone grid and foraging ant positions for this frame.
+    AntColony(AntColonyFrame),
+    /// Precomputed Gravity Orbits N-body positions and orbital trails for this frame.
+    GravityOrbits(GravityOrbitsFrame),
 }
 
 impl PreparedPresetFrame {
@@ -762,6 +854,17 @@ impl PreparedPresetFrame {
             AmbientPreset::CampfireNight => {
                 Self::CampfireNight(CampfireNightFrame::new(phase_ms, aspect))
             }
+            AmbientPreset::GameOfLife => Self::GameOfLife(GameOfLifeFrame::new(phase_ms)),
+            AmbientPreset::BoidsFlock => Self::BoidsFlock(BoidsFlockFrame::new(phase_ms, aspect)),
+            AmbientPreset::Sandpile => Self::Sandpile(SandpileFrame::new(phase_ms)),
+            AmbientPreset::WaveTank => Self::WaveTank(WaveTankFrame::new(phase_ms, aspect)),
+            AmbientPreset::ReactionDiffusion => {
+                Self::ReactionDiffusion(ReactionDiffusionFrame::new(phase_ms))
+            }
+            AmbientPreset::AntColony => Self::AntColony(AntColonyFrame::new(phase_ms)),
+            AmbientPreset::GravityOrbits => {
+                Self::GravityOrbits(GravityOrbitsFrame::new(phase_ms, aspect))
+            }
         }
     }
 
@@ -785,6 +888,13 @@ impl PreparedPresetFrame {
             Self::SolarEclipse(ref frame) => render_solar_eclipse_pixel(u, v, frame),
             Self::NeonSkyline(ref frame) => render_neon_skyline_pixel(u, v, frame),
             Self::CampfireNight(ref frame) => render_campfire_night_pixel(u, v, frame),
+            Self::GameOfLife(ref frame) => shade_game_of_life_pixel(u, v, frame),
+            Self::BoidsFlock(ref frame) => shade_boids_flock_pixel(u * frame.aspect, v, frame),
+            Self::Sandpile(ref frame) => shade_sandpile_pixel(u, v, frame),
+            Self::WaveTank(ref frame) => shade_wave_tank_pixel(u * frame.aspect, v, frame),
+            Self::ReactionDiffusion(ref frame) => shade_reaction_diffusion_pixel(u, v, frame),
+            Self::AntColony(ref frame) => shade_ant_colony_pixel(u, v, frame),
+            Self::GravityOrbits(ref frame) => shade_gravity_orbits_pixel(u * frame.aspect, v, frame),
         };
         [
             channel_to_u8(r),
@@ -5769,6 +5879,1147 @@ fn render_campfire_night_pixel(u: f32, v: f32, frame: &CampfireNightFrame) -> (f
     shade_campfire_night_pixel(u * frame.aspect, v, frame)
 }
 
+/// Width of the bit-packed toroidal Game of Life grid matching the 160px strip.
+const GOL_W: usize = AMBIENT_FRAME_WIDTH;
+/// Height of the bit-packed toroidal Game of Life grid matching the 18px strip.
+const GOL_H: usize = AMBIENT_FRAME_HEIGHT;
+/// Bitmask keeping only the valid 32 bits (`128..160`) in the third 64-bit word of each Game of Life row.
+const GOL_TOP_MASK: u64 = 0xFFFF_FFFF;
+
+/// One 160-cell Game of Life row packed into three 64-bit words.
+type GolRow = [u64; 3];
+
+/// Shifts a 160-bit toroidal row left by 1 cell (`x -> (x + 1) % 160`).
+#[inline]
+fn gol_shl1(row: GolRow) -> GolRow {
+    let wrap = (row[2] >> 31) & 1;
+    let w0 = (row[0] << 1) | wrap;
+    let w1 = (row[1] << 1) | (row[0] >> 63);
+    let w2 = ((row[2] << 1) | (row[1] >> 63)) & GOL_TOP_MASK;
+    [w0, w1, w2]
+}
+
+/// Shifts a 160-bit toroidal row right by 1 cell (`x -> (x + 159) % 160`).
+#[inline]
+fn gol_shr1(row: GolRow) -> GolRow {
+    let wrap = (row[0] & 1) << 31;
+    let w0 = (row[0] >> 1) | ((row[1] & 1) << 63);
+    let w1 = (row[1] >> 1) | ((row[2] & 1) << 63);
+    let w2 = ((row[2] >> 1) | wrap) & GOL_TOP_MASK;
+    [w0, w1, w2]
+}
+
+/// Sets a single cell `(x, y)` on a 160x18 toroidal Game of Life bit-grid.
+#[inline]
+fn gol_set(grid: &mut [GolRow; GOL_H], x: usize, y: usize) {
+    let cx = x % GOL_W;
+    let cy = y % GOL_H;
+    grid[cy][cx / 64] |= 1u64 << (cx % 64);
+}
+
+/// Tests whether cell `(x, y)` is set on a 160x18 Game of Life bit-grid.
+#[inline]
+fn gol_get(grid: &[GolRow; GOL_H], x: usize, y: usize) -> bool {
+    let cx = x % GOL_W;
+    let cy = y % GOL_H;
+    ((grid[cy][cx / 64] >> (cx % 64)) & 1) != 0
+}
+
+/// Counts total live cells across the 160x18 bit-grid.
+fn gol_population(grid: &[GolRow; GOL_H]) -> u32 {
+    let mut total = 0u32;
+    for row in grid {
+        total += row[0].count_ones() + row[1].count_ones() + (row[2] & GOL_TOP_MASK).count_ones();
+    }
+    total
+}
+
+/// Seeds a deterministic mix of gliders, R-pentominoes, and spaceships across the 160x18 strip.
+fn gol_seed_epoch(grid: &mut [GolRow; GOL_H], seed: u64) {
+    const R_PENTOMINO: [(usize, usize); 5] = [(1, 0), (2, 0), (0, 1), (1, 1), (1, 2)];
+    const GLIDER: [(usize, usize); 5] = [(1, 0), (2, 1), (0, 2), (1, 2), (2, 2)];
+    const LWSS: [(usize, usize); 9] = [
+        (1, 0),
+        (4, 0),
+        (0, 1),
+        (0, 2),
+        (4, 2),
+        (0, 3),
+        (1, 3),
+        (2, 3),
+        (3, 3),
+    ];
+
+    for cluster in 0..10u64 {
+        let bx = ((cluster * 16) as usize + (deterministic_unit_f32(seed, cluster * 3 + 1) * 10.0) as usize) % GOL_W;
+        let by = (deterministic_unit_f32(seed, cluster * 3 + 2) * 14.0) as usize;
+        let kind = cluster % 3;
+        if kind == 0 {
+            for (dx, dy) in R_PENTOMINO {
+                gol_set(grid, bx + dx, by + dy);
+            }
+        } else if kind == 1 {
+            for (dx, dy) in GLIDER {
+                gol_set(grid, bx + dx, by + dy);
+            }
+        } else {
+            for (dx, dy) in LWSS {
+                gol_set(grid, bx + dx, by + dy);
+            }
+        }
+    }
+}
+
+/// Advances Conway's Game of Life by one toroidal generation using bit-parallel full adders.
+fn gol_step(cur: &[GolRow; GOL_H], next: &mut [GolRow; GOL_H]) {
+    for y in 0..GOL_H {
+        let up = cur[(y + GOL_H - 1) % GOL_H];
+        let mid = cur[y];
+        let dn = cur[(y + 1) % GOL_H];
+
+        let up_l = gol_shl1(up);
+        let up_r = gol_shr1(up);
+        let mid_l = gol_shl1(mid);
+        let mid_r = gol_shr1(mid);
+        let dn_l = gol_shl1(dn);
+        let dn_r = gol_shr1(dn);
+
+        for w in 0..3 {
+            let mut s0 = 0u64;
+            let mut s1 = 0u64;
+            let mut s2 = 0u64;
+            for n in [
+                up_l[w], up[w], up_r[w], mid_l[w], mid_r[w], dn_l[w], dn[w], dn_r[w],
+            ] {
+                let c0 = s0 & n;
+                s0 ^= n;
+                let c1 = s1 & c0;
+                s1 ^= c0;
+                s2 ^= c1;
+            }
+            let eq3 = !s2 & s1 & s0;
+            let eq2 = !s2 & s1 & !s0;
+            let mask = if w == 2 { GOL_TOP_MASK } else { u64::MAX };
+            next[y][w] = (eq3 | (eq2 & mid[w])) & mask;
+        }
+    }
+}
+
+/// Stack-only precomputed frame state for `AmbientPreset::GameOfLife`.
+#[derive(Clone, Copy)]
+struct GameOfLifeFrame {
+    /// Current live cell bit-grid.
+    alive: [GolRow; GOL_H],
+    /// Previous generation live bit-grid used for fading afterglow.
+    prev_alive: [GolRow; GOL_H],
+    /// Cells alive for at least 2 generations.
+    age1: [GolRow; GOL_H],
+    /// Cells alive for at least 3 generations.
+    age2: [GolRow; GOL_H],
+    /// Subtle phase shimmer for background grid lines.
+    shimmer: f32,
+}
+
+impl GameOfLifeFrame {
+    /// Builds deterministic stack-only Conway's Game of Life state for `phase_ms`.
+    fn new(phase_ms: u64) -> Self {
+        let wrapped = phase_ms % PHASE_WRAP_MS;
+        let gen_index = wrapped / 140;
+        let epoch = gen_index / 24;
+        let steps = (gen_index % 24) as usize + 6;
+
+        let mut alive = [[0u64; 3]; GOL_H];
+        let mut next = [[0u64; 3]; GOL_H];
+        let mut prev_alive = [[0u64; 3]; GOL_H];
+        let mut age1 = [[0u64; 3]; GOL_H];
+        let mut age2 = [[0u64; 3]; GOL_H];
+
+        gol_seed_epoch(&mut alive, 901 + epoch.wrapping_mul(37));
+
+        for step in 0..steps {
+            prev_alive = alive;
+            gol_step(&alive, &mut next);
+            if gol_population(&next) < 40 {
+                gol_seed_epoch(&mut next, 1_307 + epoch.wrapping_mul(53) + step as u64);
+            }
+            for y in 0..GOL_H {
+                for w in 0..3 {
+                    let stayed = alive[y][w] & next[y][w];
+                    let next_age2 = (age2[y][w] | age1[y][w]) & stayed;
+                    age1[y][w] = stayed;
+                    age2[y][w] = next_age2;
+                }
+            }
+            alive = next;
+        }
+
+        Self {
+            alive,
+            prev_alive,
+            age1,
+            age2,
+            shimmer: (wrapped as f32) * 0.001,
+        }
+    }
+}
+
+/// Shades one Game of Life pixel with age-colored cells, neighbor halo, and fading afterglow.
+#[inline]
+fn shade_game_of_life_pixel(u: f32, v: f32, frame: &GameOfLifeFrame) -> (f32, f32, f32) {
+    let gx = ((u * (GOL_W as f32)) as usize).min(GOL_W - 1);
+    let gy = ((v * (GOL_H as f32)) as usize).min(GOL_H - 1);
+
+    let bg_wave = 0.5 + 0.5 * fast_sin(u * 6.0 + frame.shimmer * 0.6);
+    let mut rgb = lerp_rgb((0.020, 0.032, 0.068), (0.042, 0.058, 0.115), v * 0.7 + bg_wave * 0.3);
+
+    if gol_get(&frame.alive, gx, gy) {
+        let cell_rgb = if gol_get(&frame.age2, gx, gy) {
+            (0.95, 0.62, 0.24)
+        } else if gol_get(&frame.age1, gx, gy) {
+            (0.18, 0.88, 0.68)
+        } else {
+            (0.58, 0.96, 1.0)
+        };
+        rgb = lerp_rgb(rgb, cell_rgb, 0.94);
+    } else {
+        let mut halo = 0.0f32;
+        if gol_get(&frame.prev_alive, gx, gy) {
+            rgb = add_rgb(rgb, (0.28, 0.16, 0.52), 0.55);
+        }
+        if gol_get(&frame.alive, (gx + GOL_W - 1) % GOL_W, gy) {
+            halo += 0.22;
+        }
+        if gol_get(&frame.alive, (gx + 1) % GOL_W, gy) {
+            halo += 0.22;
+        }
+        if gol_get(&frame.alive, gx, (gy + GOL_H - 1) % GOL_H) {
+            halo += 0.18;
+        }
+        if gol_get(&frame.alive, gx, (gy + 1) % GOL_H) {
+            halo += 0.18;
+        }
+        if halo > 0.0 {
+            rgb = add_rgb(rgb, (0.14, 0.52, 0.64), halo.min(0.60));
+        }
+    }
+
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
+/// Number of steering boids simulated in `AmbientPreset::BoidsFlock`.
+const BOID_COUNT: usize = 14;
+/// Number of trail positions recorded per boid (index `0` is the head).
+const BOID_TRAIL_LEN: usize = 4;
+
+/// Single boid with trail history and color tint.
+#[derive(Clone, Copy)]
+struct BoidState {
+    /// Recent positions `(sx, v)` from head `[0]` to oldest tail `[BOID_TRAIL_LEN - 1]`.
+    trail: [(f32, f32); BOID_TRAIL_LEN],
+    /// Accent RGB tint for this boid.
+    rgb: (f32, f32, f32),
+}
+
+/// Stack-only precomputed frame state for `AmbientPreset::BoidsFlock`.
+#[derive(Clone, Copy)]
+struct BoidsFlockFrame {
+    /// Frame aspect ratio (`width / height`).
+    aspect: f32,
+    /// Wrapped frame time in seconds.
+    secs: f32,
+    /// Simulated boids with soft trail histories.
+    boids: [BoidState; BOID_COUNT],
+}
+
+impl BoidsFlockFrame {
+    /// Builds deterministic stack-only Boids Flock state via continuous steering integration.
+    fn new(phase_ms: u64, aspect: f32) -> Self {
+        let secs = ((phase_ms % PHASE_WRAP_MS) as f32) * 0.001;
+        let span = aspect.max(1.0);
+        let t0 = secs - 1.2;
+
+        let mut pos = [(0.0f32, 0.5f32); BOID_COUNT];
+        let mut vel = [(0.8f32, 0.0f32); BOID_COUNT];
+        let mut trails = [[(0.0f32, 0.5f32); BOID_TRAIL_LEN]; BOID_COUNT];
+
+        for i in 0..BOID_COUNT {
+            let fi = i as f32;
+            let flock_group = (i % 2) as f32;
+            let base_x = wrap_positive(
+                t0 * (0.95 + 0.18 * flock_group) + fi * (span / (BOID_COUNT as f32)) * 0.85
+                    + 0.35 * fast_sin(t0 * 0.45 + fi * 0.7),
+                span,
+            );
+            let base_y = (0.50 + 0.28 * fast_sin(t0 * 0.62 + fi * 0.55 + flock_group * 1.9))
+                .clamp(0.14, 0.86);
+            pos[i] = (base_x, base_y);
+            vel[i] = (
+                0.95 + 0.18 * flock_group,
+                0.22 * fast_cos(t0 * 0.62 + fi * 0.55),
+            );
+            for slot in &mut trails[i] {
+                *slot = pos[i];
+            }
+        }
+
+        let dt = 0.10f32;
+        for step in 0..12usize {
+            let sim_t = t0 + (step as f32) * dt;
+            let mut next_vel = vel;
+            for i in 0..BOID_COUNT {
+                let (px, py) = pos[i];
+                let mut sep_x = 0.0f32;
+                let mut sep_y = 0.0f32;
+                let mut ali_x = 0.0f32;
+                let mut ali_y = 0.0f32;
+                let mut coh_x = 0.0f32;
+                let mut coh_y = 0.0f32;
+                let mut neighbors = 0.0f32;
+
+                for j in 0..BOID_COUNT {
+                    if i == j {
+                        continue;
+                    }
+                    let mut dx = pos[j].0 - px;
+                    if dx > span * 0.5 {
+                        dx -= span;
+                    } else if dx < -span * 0.5 {
+                        dx += span;
+                    }
+                    let dy = pos[j].1 - py;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < 1.15 && d2 > 0.0001 {
+                        neighbors += 1.0;
+                        ali_x += vel[j].0;
+                        ali_y += vel[j].1;
+                        coh_x += dx;
+                        coh_y += dy;
+                        if d2 < 0.14 {
+                            let push = (0.14 - d2) / (d2 + 0.02);
+                            sep_x -= dx * push;
+                            sep_y -= dy * push;
+                        }
+                    }
+                }
+
+                let mut ax = 0.18 * fast_cos(sim_t * 0.5 + (i as f32) * 0.3);
+                let mut ay = 0.26 * fast_sin(sim_t * 0.7 + px * 0.6);
+                if neighbors > 0.0 {
+                    let inv = 1.0 / neighbors;
+                    ax += sep_x * 0.85 + (ali_x * inv - vel[i].0) * 0.55 + (coh_x * inv) * 0.45;
+                    ay += sep_y * 0.85 + (ali_y * inv - vel[i].1) * 0.55 + (coh_y * inv) * 0.45;
+                }
+                if py < 0.20 {
+                    ay += (0.20 - py) * 4.5;
+                } else if py > 0.80 {
+                    ay -= (py - 0.80) * 4.5;
+                }
+
+                let mut vx = vel[i].0 + ax * dt;
+                let mut vy = vel[i].1 + ay * dt;
+                let speed = (vx * vx + vy * vy).sqrt().max(0.001);
+                let target_speed = speed.clamp(0.75, 1.45);
+                vx = (vx / speed) * target_speed;
+                vy = (vy / speed) * target_speed;
+                next_vel[i] = (vx, vy);
+            }
+            vel = next_vel;
+            for i in 0..BOID_COUNT {
+                pos[i].0 = wrap_positive(pos[i].0 + vel[i].0 * dt, span);
+                pos[i].1 = (pos[i].1 + vel[i].1 * dt).clamp(0.08, 0.92);
+                if step >= 8 {
+                    for s in (1..BOID_TRAIL_LEN).rev() {
+                        trails[i][s] = trails[i][s - 1];
+                    }
+                    trails[i][0] = pos[i];
+                }
+            }
+        }
+
+        let mut boids = [BoidState {
+            trail: [(0.0, 0.5); BOID_TRAIL_LEN],
+            rgb: (0.4, 0.9, 1.0),
+        }; BOID_COUNT];
+        for (i, boid) in boids.iter_mut().enumerate() {
+            let tint = (i as f32) / (BOID_COUNT as f32);
+            let rgb = if i % 3 == 0 {
+                lerp_rgb((0.36, 0.94, 0.98), (0.66, 0.98, 0.82), tint)
+            } else if i % 3 == 1 {
+                lerp_rgb((0.98, 0.72, 0.34), (0.98, 0.46, 0.52), tint)
+            } else {
+                lerp_rgb((0.52, 0.78, 1.0), (0.76, 0.58, 1.0), tint)
+            };
+            *boid = BoidState {
+                trail: trails[i],
+                rgb,
+            };
+        }
+
+        Self {
+            aspect,
+            secs,
+            boids,
+        }
+    }
+}
+
+/// Shades one Boids Flock pixel with dusk wind backdrop and luminous boid trails.
+#[inline]
+fn shade_boids_flock_pixel(sx: f32, v: f32, frame: &BoidsFlockFrame) -> (f32, f32, f32) {
+    let span = frame.aspect.max(1.0);
+    let wind = 0.5 + 0.5 * fast_sin(sx * 0.85 - frame.secs * 0.45 + v * 2.2);
+    let mut rgb = lerp_rgb((0.022, 0.044, 0.095), (0.056, 0.105, 0.165), v * 0.75 + wind * 0.25);
+
+    for boid in &frame.boids {
+        for (t_idx, &(bx, by)) in boid.trail.iter().enumerate() {
+            let mut dx = (sx - bx).abs();
+            if dx > span * 0.5 {
+                dx = span - dx;
+            }
+            let dy = v - by;
+            let d2 = dx * dx + dy * dy;
+            let radius = if t_idx == 0 { 0.115 } else { 0.088 - (t_idx as f32) * 0.012 };
+            let r2 = radius * radius;
+            if d2 < r2 {
+                let falloff = smoothstep(r2, 0.0, d2);
+                let weight = match t_idx {
+                    0 => 0.92,
+                    1 => 0.48,
+                    2 => 0.26,
+                    _ => 0.13,
+                };
+                let color = if t_idx == 0 {
+                    lerp_rgb(boid.rgb, (1.0, 0.98, 0.92), falloff * 0.5)
+                } else {
+                    boid.rgb
+                };
+                rgb = add_rgb(rgb, color, falloff * weight);
+            }
+        }
+    }
+
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
+/// Width of the falling sand cellular grid (`2 px` per grain at 160px strip width).
+const SAND_W: usize = 80;
+/// Height of the falling sand cellular grid matching the 18px strip height.
+const SAND_H: usize = AMBIENT_FRAME_HEIGHT;
+
+/// Stack-only precomputed frame state for `AmbientPreset::Sandpile`.
+#[derive(Clone, Copy)]
+struct SandpileFrame {
+    /// Occupied grain palette index (`0 = empty`, `1..=255 = sand color`).
+    cells: [u8; SAND_W * SAND_H],
+    /// Horizontal pour nozzle columns in `0..SAND_W`.
+    nozzles: [usize; 3],
+    /// Wrapped frame time in seconds for sky shimmer.
+    secs: f32,
+}
+
+impl SandpileFrame {
+    /// Builds deterministic stack-only Falling Sand state with layered dunes and active avalanches.
+    fn new(phase_ms: u64) -> Self {
+        let wrapped = phase_ms % PHASE_WRAP_MS;
+        let secs = (wrapped as f32) * 0.001;
+        let tick = wrapped / 85;
+        let epoch = tick / 28;
+        let steps = (tick % 28) as usize + 8;
+
+        let mut cells = [0u8; SAND_W * SAND_H];
+        let epoch_f = epoch as f32;
+        for x in 0..SAND_W {
+            let u = (x as f32) / (SAND_W as f32);
+            let dune = 4.0
+                + 2.8 * fast_sin(u * TAU * 2.0 + epoch_f * 0.45)
+                + 1.6 * fast_cos(u * TAU * 3.0 - epoch_f * 0.30);
+            let h = (dune.round() as isize).clamp(2, (SAND_H as isize) - 6) as usize;
+            for dy in 0..h {
+                let y = SAND_H - 1 - dy;
+                let strata = ((dy * 19 + x / 3 + (epoch as usize) * 11) % 240) as u8 + 1;
+                cells[y * SAND_W + x] = strata;
+            }
+        }
+
+        let mut nozzles = [16usize, 40usize, 64usize];
+        for step in 0..steps {
+            let t_step = (epoch * 28 + step as u64) as f32;
+            for (n_idx, nozzle) in nozzles.iter_mut().enumerate() {
+                let phase = t_step * (0.07 + 0.02 * (n_idx as f32)) + (n_idx as f32) * 2.1;
+                let nx = ((0.5 + 0.42 * fast_sin(phase)) * ((SAND_W - 1) as f32)) as usize;
+                *nozzle = nx.min(SAND_W - 1);
+                let color = (((epoch * 29 + step as u64 * 5 + n_idx as u64 * 67) % 240) as u8) + 1;
+                if cells[*nozzle] == 0 {
+                    cells[*nozzle] = color;
+                }
+            }
+
+            for y in (0..SAND_H - 1).rev() {
+                for x in 0..SAND_W {
+                    let idx = y * SAND_W + x;
+                    let grain = cells[idx];
+                    if grain == 0 {
+                        continue;
+                    }
+                    let below = (y + 1) * SAND_W + x;
+                    if cells[below] == 0 {
+                        cells[below] = grain;
+                        cells[idx] = 0;
+                    } else {
+                        let left_first = ((x + y + step) & 1) == 0;
+                        let dl = (x + SAND_W - 1) % SAND_W;
+                        let dr = (x + 1) % SAND_W;
+                        let (first, second) = if left_first { (dl, dr) } else { (dr, dl) };
+                        if cells[(y + 1) * SAND_W + first] == 0 {
+                            cells[(y + 1) * SAND_W + first] = grain;
+                            cells[idx] = 0;
+                        } else if cells[(y + 1) * SAND_W + second] == 0 {
+                            cells[(y + 1) * SAND_W + second] = grain;
+                            cells[idx] = 0;
+                        }
+                    }
+                }
+            }
+
+            if step % 6 == 5 {
+                for x in 0..SAND_W {
+                    if cells[3 * SAND_W + x] != 0 {
+                        for y in (1..SAND_H).rev() {
+                            cells[y * SAND_W + x] = cells[(y - 1) * SAND_W + x];
+                        }
+                        cells[x] = 0;
+                    }
+                }
+            }
+        }
+
+        Self {
+            cells,
+            nozzles,
+            secs,
+        }
+    }
+}
+
+/// Maps a falling-sand grain index (`1..=255`) to a warm desert/oasis palette color.
+#[inline]
+fn sand_palette_rgb(grain: u8) -> (f32, f32, f32) {
+    let t = (f32::from(grain) / 255.0) * 4.0;
+    if t < 1.0 {
+        lerp_rgb((0.92, 0.72, 0.30), (0.94, 0.44, 0.20), t)
+    } else if t < 2.0 {
+        lerp_rgb((0.94, 0.44, 0.20), (0.86, 0.28, 0.44), t - 1.0)
+    } else if t < 3.0 {
+        lerp_rgb((0.86, 0.28, 0.44), (0.28, 0.76, 0.78), t - 2.0)
+    } else {
+        lerp_rgb((0.28, 0.76, 0.78), (0.96, 0.82, 0.42), (t - 3.0).clamp(0.0, 1.0))
+    }
+}
+
+/// Shades one Falling Sand pixel with desert dusk backdrop, pour glow, and layered grains.
+#[inline]
+fn shade_sandpile_pixel(u: f32, v: f32, frame: &SandpileFrame) -> (f32, f32, f32) {
+    let gx = ((u * (SAND_W as f32)) as usize).min(SAND_W - 1);
+    let gy = ((v * (SAND_H as f32)) as usize).min(SAND_H - 1);
+
+    let grain = frame.cells[gy * SAND_W + gx];
+    if grain != 0 {
+        let mut rgb = sand_palette_rgb(grain);
+        let top_lit = gy == 0 || frame.cells[(gy - 1) * SAND_W + gx] == 0;
+        if top_lit {
+            rgb = add_rgb(rgb, (0.22, 0.18, 0.12), 0.7);
+        } else {
+            let depth = (gy as f32) / (SAND_H as f32);
+            rgb = lerp_rgb(rgb, (0.14, 0.08, 0.06), depth * 0.28);
+        }
+        return (
+            rgb.0.clamp(0.0, 1.0),
+            rgb.1.clamp(0.0, 1.0),
+            rgb.2.clamp(0.0, 1.0),
+        );
+    }
+
+    let sky_shimmer = 0.5 + 0.5 * fast_sin(u * 5.0 + frame.secs * 0.35);
+    let mut rgb = lerp_rgb((0.035, 0.032, 0.088), (0.14, 0.075, 0.125), v * 0.8 + sky_shimmer * 0.2);
+    for &nozzle in &frame.nozzles {
+        let dist = gx.abs_diff(nozzle);
+        if dist <= 1 && gy <= 2 {
+            let glow = if dist == 0 { 0.45 } else { 0.18 };
+            rgb = add_rgb(rgb, (1.0, 0.82, 0.48), glow * (1.0 - (gy as f32) * 0.25));
+        }
+    }
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
+/// Number of periodic raindrop wave sources in `AmbientPreset::WaveTank`.
+const WAVE_DROP_COUNT: usize = 8;
+
+/// Single periodic raindrop wave impulse in `WaveTankFrame`.
+#[derive(Clone, Copy)]
+struct WaveDrop {
+    /// Horizontal drop coordinate in aspect-scaled space.
+    sx: f32,
+    /// Vertical drop coordinate in normalized `[0, 1]` space.
+    v: f32,
+    /// Elapsed seconds since this raindrop struck the tank surface.
+    age: f32,
+    /// Peak amplitude scaled by temporal damping.
+    amp: f32,
+}
+
+/// Stack-only precomputed frame state for `AmbientPreset::WaveTank`.
+#[derive(Clone, Copy)]
+struct WaveTankFrame {
+    /// Frame aspect ratio (`width / height`).
+    aspect: f32,
+    /// Wrapped frame time in seconds.
+    secs: f32,
+    /// Active raindrop impulses.
+    drops: [WaveDrop; WAVE_DROP_COUNT],
+}
+
+impl WaveTankFrame {
+    /// Builds deterministic stack-only Wave Tank raindrop impulses for `phase_ms` and `aspect`.
+    fn new(phase_ms: u64, aspect: f32) -> Self {
+        let secs = ((phase_ms % PHASE_WRAP_MS) as f32) * 0.001;
+        let span = aspect.max(1.0);
+        let mut drops = [WaveDrop {
+            sx: 0.0,
+            v: 0.5,
+            age: 0.0,
+            amp: 0.0,
+        }; WAVE_DROP_COUNT];
+
+        for (i, drop) in drops.iter_mut().enumerate() {
+            let idx = i as u64;
+            let period = 2.4 + 0.35 * (i as f32);
+            let offset = deterministic_unit_f32(811, idx) * period;
+            let cycle = ((secs + offset) / period).floor() as u64;
+            let age = wrap_positive(secs + offset, period);
+            let sx = (0.06 + 0.88 * deterministic_unit_f32(821 + cycle, idx * 2 + 1)) * span;
+            let v = 0.16 + 0.68 * deterministic_unit_f32(821 + cycle, idx * 2 + 2);
+            let amp = (-age * 0.95).exp() * smoothstep(0.0, 0.08, age);
+            *drop = WaveDrop { sx, v, age, amp };
+        }
+
+        Self {
+            aspect,
+            secs,
+            drops,
+        }
+    }
+}
+
+/// Evaluates one damped 2D circular wave impulse at distance `r`.
+#[inline]
+fn eval_wave_impulse(r: f32, age: f32, amp: f32) -> f32 {
+    let front = age * 1.45;
+    if r > front + 0.25 {
+        return 0.0;
+    }
+    let env = smoothstep(front + 0.25, front - 0.10, r) / (1.0 + r * 2.4);
+    amp * env * fast_cos(r * 16.5 - age * 13.0)
+}
+
+/// Shades one Wave Tank pixel with damped raindrop interference and top/bottom wall reflections.
+#[inline]
+fn shade_wave_tank_pixel(sx: f32, v: f32, frame: &WaveTankFrame) -> (f32, f32, f32) {
+    let mut height = 0.06 * fast_sin(sx * 1.8 + frame.secs * 0.9) * fast_cos(v * 3.1 - frame.secs * 0.6);
+    let mut splash = 0.0f32;
+
+    for drop in &frame.drops {
+        let dx = sx - drop.sx;
+        let dy = v - drop.v;
+        let r = (dx * dx + dy * dy).sqrt();
+        height += eval_wave_impulse(r, drop.age, drop.amp);
+
+        let dy_top = v + drop.v;
+        let r_top = (dx * dx + dy_top * dy_top).sqrt();
+        height += 0.45 * eval_wave_impulse(r_top, drop.age, drop.amp);
+
+        let dy_bot = v - (2.0 - drop.v);
+        let r_bot = (dx * dx + dy_bot * dy_bot).sqrt();
+        height += 0.45 * eval_wave_impulse(r_bot, drop.age, drop.amp);
+
+        if drop.age < 0.28 && r < 0.18 {
+            splash += (1.0 - drop.age / 0.28) * smoothstep(0.18, 0.0, r);
+        }
+    }
+
+    let base = lerp_rgb((0.016, 0.052, 0.125), (0.028, 0.115, 0.205), v);
+    let crest = height.clamp(0.0, 1.2);
+    let trough = (-height).clamp(0.0, 1.0);
+    let mut rgb = lerp_rgb(base, (0.04, 0.03, 0.16), trough * 0.55);
+    rgb = add_rgb(rgb, (0.14, 0.78, 0.94), crest * 0.72);
+    if crest > 0.35 {
+        rgb = add_rgb(rgb, (0.76, 0.98, 1.0), (crest - 0.35) * 0.85);
+    }
+    if splash > 0.0 {
+        rgb = add_rgb(rgb, (0.85, 0.98, 1.0), splash.min(1.0) * 0.65);
+    }
+
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
+/// Width of the compact toroidal Gray-Scott Reaction-Diffusion PDE grid.
+const RD_W: usize = 40;
+/// Height of the compact toroidal Gray-Scott Reaction-Diffusion PDE grid.
+const RD_H: usize = 10;
+
+/// Stack-only precomputed frame state for `AmbientPreset::ReactionDiffusion`.
+#[derive(Clone, Copy)]
+struct ReactionDiffusionFrame {
+    /// Chemical `V` concentration field across the `RD_W x RD_H` toroidal grid.
+    v_field: [f32; RD_W * RD_H],
+    /// Smoothly cycling color phase in radians.
+    color_phase: f32,
+}
+
+impl ReactionDiffusionFrame {
+    /// Builds deterministic stack-only Gray-Scott Reaction-Diffusion state for `phase_ms`.
+    fn new(phase_ms: u64) -> Self {
+        let secs = ((phase_ms % PHASE_WRAP_MS) as f32) * 0.001;
+        let feed = 0.038 + 0.012 * fast_sin(secs * 0.24);
+        let kill = 0.060 + 0.004 * fast_cos(secs * 0.19);
+
+        let mut u_buf = [1.0f32; RD_W * RD_H];
+        let mut v_buf = [0.0f32; RD_W * RD_H];
+        let mut u_next = [1.0f32; RD_W * RD_H];
+        let mut v_next = [0.0f32; RD_W * RD_H];
+
+        for y in 0..RD_H {
+            let fy = (y as f32) / (RD_H as f32);
+            for x in 0..RD_W {
+                let fx = (x as f32) / (RD_W as f32);
+                let w1 = fast_sin(fx * TAU * 4.0 + secs * 0.55 + fast_cos(fy * TAU * 2.0 - secs * 0.35));
+                let w2 = fast_cos(fx * TAU * 7.0 - secs * 0.42 + fy * TAU * 3.0);
+                let w3 = fast_sin((fx * 5.0 - fy * 2.0) * TAU + secs * 0.31);
+                let seed = ((w1 * 0.45 + w2 * 0.35 + w3 * 0.20) * 0.5 + 0.5).clamp(0.0, 1.0);
+                let idx = y * RD_W + x;
+                u_buf[idx] = 1.0 - 0.55 * seed;
+                v_buf[idx] = 0.12 + 0.48 * seed * seed;
+            }
+        }
+
+        for _ in 0..10usize {
+            for y in 0..RD_H {
+                let ym = if y == 0 { RD_H - 1 } else { y - 1 };
+                let yp = if y + 1 == RD_H { 0 } else { y + 1 };
+                for x in 0..RD_W {
+                    let xm = if x == 0 { RD_W - 1 } else { x - 1 };
+                    let xp = if x + 1 == RD_W { 0 } else { x + 1 };
+                    let idx = y * RD_W + x;
+                    let u_c = u_buf[idx];
+                    let v_c = v_buf[idx];
+                    let lap_u = 0.20
+                        * (u_buf[y * RD_W + xm]
+                            + u_buf[y * RD_W + xp]
+                            + u_buf[ym * RD_W + x]
+                            + u_buf[yp * RD_W + x])
+                        + 0.05
+                            * (u_buf[ym * RD_W + xm]
+                                + u_buf[ym * RD_W + xp]
+                                + u_buf[yp * RD_W + xm]
+                                + u_buf[yp * RD_W + xp])
+                        - u_c;
+                    let lap_v = 0.20
+                        * (v_buf[y * RD_W + xm]
+                            + v_buf[y * RD_W + xp]
+                            + v_buf[ym * RD_W + x]
+                            + v_buf[yp * RD_W + x])
+                        + 0.05
+                            * (v_buf[ym * RD_W + xm]
+                                + v_buf[ym * RD_W + xp]
+                                + v_buf[yp * RD_W + xm]
+                                + v_buf[yp * RD_W + xp])
+                        - v_c;
+                    let uvv = u_c * v_c * v_c;
+                    u_next[idx] = (u_c + 0.18 * lap_u - uvv + feed * (1.0 - u_c)).clamp(0.0, 1.0);
+                    v_next[idx] =
+                        (v_c + 0.09 * lap_v + uvv - (feed + kill) * v_c).clamp(0.0, 1.0);
+                }
+            }
+            u_buf = u_next;
+            v_buf = v_next;
+        }
+
+        Self {
+            v_field: v_buf,
+            color_phase: secs * 0.22,
+        }
+    }
+}
+
+/// Shades one Reaction-Diffusion pixel via toroidal bilinear sampling of the Gray-Scott `V` field.
+#[inline]
+fn shade_reaction_diffusion_pixel(u: f32, v: f32, frame: &ReactionDiffusionFrame) -> (f32, f32, f32) {
+    let gx = u * (RD_W as f32);
+    let gy = v * (RD_H as f32);
+    let x0 = (gx.floor() as usize) % RD_W;
+    let y0 = (gy.floor() as usize) % RD_H;
+    let x1 = (x0 + 1) % RD_W;
+    let y1 = (y0 + 1) % RD_H;
+    let fx = gx - gx.floor();
+    let fy = gy - gy.floor();
+
+    let v00 = frame.v_field[y0 * RD_W + x0];
+    let v10 = frame.v_field[y0 * RD_W + x1];
+    let v01 = frame.v_field[y1 * RD_W + x0];
+    let v11 = frame.v_field[y1 * RD_W + x1];
+    let top = v00 + (v10 - v00) * fx;
+    let bot = v01 + (v11 - v01) * fx;
+    let val = ((top + (bot - top) * fy - 0.08) * 2.1).clamp(0.0, 1.0);
+
+    let shift = 0.5 + 0.5 * fast_sin(frame.color_phase);
+    let mid_rgb = lerp_rgb((0.10, 0.68, 0.72), (0.52, 0.28, 0.84), shift);
+    let peak_rgb = lerp_rgb((0.96, 0.76, 0.36), (0.38, 0.98, 0.74), shift);
+    let rgb = if val < 0.52 {
+        lerp_rgb((0.025, 0.030, 0.085), mid_rgb, val / 0.52)
+    } else {
+        lerp_rgb(mid_rgb, peak_rgb, (val - 0.52) / 0.48)
+    };
+
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
+/// Width of the Ant Colony pheromone terrain grid.
+const ANT_W: usize = 80;
+/// Height of the Ant Colony pheromone terrain grid.
+const ANT_H: usize = AMBIENT_FRAME_HEIGHT;
+/// Number of foraging ants simulated in `AmbientPreset::AntColony`.
+const ANT_COUNT: usize = 16;
+
+/// Stack-only precomputed frame state for `AmbientPreset::AntColony`.
+#[derive(Clone, Copy)]
+struct AntColonyFrame {
+    /// Pheromone intensity across `ANT_W x ANT_H` (`0..=255`).
+    pheromone: [u8; ANT_W * ANT_H],
+    /// Current foraging ant `(x, y)` grid coordinates.
+    ants: [(u8, u8); ANT_COUNT],
+}
+
+impl AntColonyFrame {
+    /// Builds deterministic stack-only Ant Colony pheromone trails and foraging ants for `phase_ms`.
+    fn new(phase_ms: u64) -> Self {
+        let wrapped = phase_ms % PHASE_WRAP_MS;
+        let tick = wrapped / 120;
+        let epoch = tick / 32;
+        let steps = (tick % 32) as usize + 8;
+
+        let mut pheromone = [0u8; ANT_W * ANT_H];
+        let epoch_f = epoch as f32;
+        for x in 0..ANT_W {
+            let u = (x as f32) / (ANT_W as f32);
+            let path_a = ((0.5 + 0.32 * fast_sin(u * TAU * 2.0 + epoch_f * 0.7)) * ((ANT_H - 1) as f32))
+                as usize;
+            let path_b = ((0.5 + 0.30 * fast_cos(u * TAU * 3.0 - epoch_f * 0.5)) * ((ANT_H - 1) as f32))
+                as usize;
+            pheromone[path_a.min(ANT_H - 1) * ANT_W + x] = 90;
+            pheromone[path_b.min(ANT_H - 1) * ANT_W + x] =
+                pheromone[path_b.min(ANT_H - 1) * ANT_W + x].saturating_add(70);
+        }
+
+        const DIRS: [(isize, isize); 8] = [
+            (1, 0),
+            (1, 1),
+            (0, 1),
+            (-1, 1),
+            (-1, 0),
+            (-1, -1),
+            (0, -1),
+            (1, -1),
+        ];
+
+        let mut ant_pos = [(0usize, 0usize, 0usize); ANT_COUNT];
+        for (i, slot) in ant_pos.iter_mut().enumerate() {
+            let idx = i as u64;
+            let ax = (deterministic_unit_f32(941 + epoch, idx * 3 + 1) * (ANT_W as f32)) as usize;
+            let ay = (deterministic_unit_f32(941 + epoch, idx * 3 + 2) * (ANT_H as f32)) as usize;
+            let dir = (deterministic_unit_f32(941 + epoch, idx * 3 + 3) * 8.0) as usize;
+            *slot = (ax % ANT_W, ay % ANT_H, dir % 8);
+        }
+
+        for step in 0..steps {
+            for (i, (ax, ay, dir)) in ant_pos.iter_mut().enumerate() {
+                let d_left = (*dir + 7) % 8;
+                let d_fwd = *dir;
+                let d_right = (*dir + 1) % 8;
+
+                let sample = |d: usize| -> u8 {
+                    let (dx, dy) = DIRS[d];
+                    let nx = ((*ax as isize + dx).rem_euclid(ANT_W as isize)) as usize;
+                    let ny = ((*ay as isize + dy).rem_euclid(ANT_H as isize)) as usize;
+                    pheromone[ny * ANT_W + nx]
+                };
+
+                let here = pheromone[*ay * ANT_W + *ax];
+                let pl = sample(d_left);
+                let pf = sample(d_fwd);
+                let pr = sample(d_right);
+
+                if here > 180 {
+                    *dir = if ((i + step) & 1) == 0 { d_right } else { d_left };
+                } else if pl > pf && pl >= pr {
+                    *dir = d_left;
+                } else if pr > pf && pr > pl {
+                    *dir = d_right;
+                } else if (step + i) % 5 == 0 {
+                    *dir = if ((step ^ i) & 1) == 0 { d_left } else { d_right };
+                }
+
+                let (dx, dy) = DIRS[*dir];
+                *ax = ((*ax as isize + dx).rem_euclid(ANT_W as isize)) as usize;
+                *ay = ((*ay as isize + dy).rem_euclid(ANT_H as isize)) as usize;
+                let cell = &mut pheromone[*ay * ANT_W + *ax];
+                *cell = cell.saturating_add(56);
+            }
+
+            if step % 4 == 3 {
+                for p in &mut pheromone {
+                    *p = p.saturating_sub(3);
+                }
+            }
+        }
+
+        let mut ants = [(0u8, 0u8); ANT_COUNT];
+        for (dst, &(ax, ay, _)) in ants.iter_mut().zip(ant_pos.iter()) {
+            *dst = (ax as u8, ay as u8);
+        }
+
+        Self { pheromone, ants }
+    }
+}
+
+/// Shades one Ant Colony pixel with dark terrain, glowing pheromone trails, and foraging ants.
+#[inline]
+fn shade_ant_colony_pixel(u: f32, v: f32, frame: &AntColonyFrame) -> (f32, f32, f32) {
+    let gx = ((u * (ANT_W as f32)) as usize).min(ANT_W - 1);
+    let gy = ((v * (ANT_H as f32)) as usize).min(ANT_H - 1);
+
+    let grain = 0.012 * (((gx * 13 + gy * 7) & 3) as f32);
+    let mut rgb = (0.024 + grain, 0.022 + grain, 0.032 + grain);
+
+    let p = f32::from(frame.pheromone[gy * ANT_W + gx]) / 255.0;
+    if p > 0.01 {
+        let trail_rgb = if p < 0.55 {
+            lerp_rgb((0.06, 0.34, 0.24), (0.36, 0.86, 0.34), p / 0.55)
+        } else {
+            lerp_rgb((0.36, 0.86, 0.34), (0.98, 0.82, 0.28), (p - 0.55) / 0.45)
+        };
+        rgb = lerp_rgb(rgb, trail_rgb, (p * 1.15).min(0.95));
+    }
+
+    for &(ax, ay) in &frame.ants {
+        let dx = gx.abs_diff(usize::from(ax));
+        let dy = gy.abs_diff(usize::from(ay));
+        if dx == 0 && dy == 0 {
+            rgb = (1.0, 0.94, 0.72);
+            break;
+        } else if dx + dy == 1 {
+            rgb = add_rgb(rgb, (0.96, 0.48, 0.16), 0.16);
+        }
+    }
+
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
+/// Number of gravitating bodies simulated in `AmbientPreset::GravityOrbits`.
+const ORBIT_BODY_COUNT: usize = 6;
+/// Number of trail samples per orbiting body (index `0` is the current body position).
+const ORBIT_TRAIL_LEN: usize = 6;
+
+/// Single celestial body with orbital trail and color tint.
+#[derive(Clone, Copy)]
+struct OrbitBody {
+    /// Recent positions `(sx, v)` from head `[0]` to oldest tail `[ORBIT_TRAIL_LEN - 1]`.
+    trail: [(f32, f32); ORBIT_TRAIL_LEN],
+    /// Visual core radius in aspect-scaled coordinates.
+    radius: f32,
+    /// Luminous RGB color of this body and its trail.
+    rgb: (f32, f32, f32),
+}
+
+/// Stack-only precomputed frame state for `AmbientPreset::GravityOrbits`.
+#[derive(Clone, Copy)]
+struct GravityOrbitsFrame {
+    /// Frame aspect ratio (`width / height`).
+    aspect: f32,
+    /// Wrapped frame time in seconds.
+    secs: f32,
+    /// Simulated celestial bodies and their luminous trails.
+    bodies: [OrbitBody; ORBIT_BODY_COUNT],
+}
+
+impl GravityOrbitsFrame {
+    /// Builds deterministic stack-only N-body Gravity Orbits state via softened symplectic Euler integration.
+    fn new(phase_ms: u64, aspect: f32) -> Self {
+        let secs = ((phase_ms % PHASE_WRAP_MS) as f32) * 0.001;
+        let span = aspect.max(1.0);
+        let cx = span * 0.50;
+        let t0 = secs - 1.2;
+
+        let masses = [2.2f32, 1.8f32, 0.25f32, 0.22f32, 0.20f32, 0.18f32];
+        let mut pos = [(cx, 0.5f32); ORBIT_BODY_COUNT];
+        let mut vel = [(0.0f32, 0.0f32); ORBIT_BODY_COUNT];
+        let mut trails = [[(cx, 0.5f32); ORBIT_TRAIL_LEN]; ORBIT_BODY_COUNT];
+
+        let star_sep = span * 0.18;
+        let star_ang = t0 * 0.18;
+        pos[0] = (cx - star_sep * fast_cos(star_ang), 0.50 + 0.10 * fast_sin(star_ang));
+        vel[0] = (star_sep * 0.18 * fast_sin(star_ang), 0.10 * 0.18 * fast_cos(star_ang));
+        pos[1] = (cx + star_sep * fast_cos(star_ang), 0.50 - 0.10 * fast_sin(star_ang));
+        vel[1] = (-star_sep * 0.18 * fast_sin(star_ang), -0.10 * 0.18 * fast_cos(star_ang));
+
+        for i in 2..ORBIT_BODY_COUNT {
+            let k = (i - 2) as f32;
+            let omega = 0.26 + 0.07 * k;
+            let ang = t0 * omega + k * 1.57;
+            let rx = span * (0.26 + 0.05 * k);
+            let ry = 0.26 + 0.04 * (k % 2.0);
+            pos[i] = (cx + rx * fast_cos(ang), 0.50 + ry * fast_sin(ang));
+            vel[i] = (
+                -rx * omega * fast_sin(ang) * 0.72,
+                ry * omega * fast_cos(ang) * 0.72,
+            );
+        }
+
+        for i in 0..ORBIT_BODY_COUNT {
+            for slot in &mut trails[i] {
+                *slot = pos[i];
+            }
+        }
+
+        let dt = 0.055f32;
+        let soft_sq = 0.065f32;
+        let g_const = 0.14f32;
+        for step in 0..16usize {
+            let mut acc = [(0.0f32, 0.0f32); ORBIT_BODY_COUNT];
+            for i in 0..ORBIT_BODY_COUNT {
+                for j in 0..ORBIT_BODY_COUNT {
+                    if i == j {
+                        continue;
+                    }
+                    let dx = pos[j].0 - pos[i].0;
+                    let dy = pos[j].1 - pos[i].1;
+                    let dist_sq = dx * dx + dy * dy + soft_sq;
+                    let inv_dist = 1.0 / dist_sq.sqrt();
+                    let force = g_const * masses[j] * inv_dist * inv_dist * inv_dist;
+                    acc[i].0 += dx * force;
+                    acc[i].1 += dy * force;
+                }
+                acc[i].0 += (cx - pos[i].0) * 0.06;
+                acc[i].1 += (0.50 - pos[i].1) * 0.28;
+            }
+            for i in 0..ORBIT_BODY_COUNT {
+                vel[i].0 = (vel[i].0 + acc[i].0 * dt).clamp(-1.4, 1.4);
+                vel[i].1 = (vel[i].1 + acc[i].1 * dt).clamp(-0.9, 0.9);
+                pos[i].0 = (pos[i].0 + vel[i].0 * dt).clamp(0.08, span - 0.08);
+                pos[i].1 = (pos[i].1 + vel[i].1 * dt).clamp(0.08, 0.92);
+                if step >= 10 {
+                    for s in (1..ORBIT_TRAIL_LEN).rev() {
+                        trails[i][s] = trails[i][s - 1];
+                    }
+                    trails[i][0] = pos[i];
+                }
+            }
+        }
+
+        let palette = [
+            (1.0, 0.84, 0.42),
+            (0.58, 0.86, 1.0),
+            (0.32, 0.96, 0.86),
+            (0.98, 0.46, 0.56),
+            (0.74, 0.56, 1.0),
+            (0.62, 0.98, 0.46),
+        ];
+        let radii = [0.135f32, 0.120, 0.082, 0.078, 0.074, 0.072];
+
+        let mut bodies = [OrbitBody {
+            trail: [(cx, 0.5); ORBIT_TRAIL_LEN],
+            radius: 0.08,
+            rgb: (1.0, 1.0, 1.0),
+        }; ORBIT_BODY_COUNT];
+        for i in 0..ORBIT_BODY_COUNT {
+            bodies[i] = OrbitBody {
+                trail: trails[i],
+                radius: radii[i],
+                rgb: palette[i],
+            };
+        }
+
+        Self {
+            aspect,
+            secs,
+            bodies,
+        }
+    }
+}
+
+/// Shades one Gravity Orbits pixel with deep-space backdrop, binary cores, and orbital trails.
+#[inline]
+fn shade_gravity_orbits_pixel(sx: f32, v: f32, frame: &GravityOrbitsFrame) -> (f32, f32, f32) {
+    let neb = 0.5 + 0.5 * fast_sin(sx * 0.72 + frame.secs * 0.18 + fast_cos(v * 2.4));
+    let mut rgb = lerp_rgb((0.012, 0.016, 0.048), (0.038, 0.032, 0.095), neb * 0.7 + v * 0.3);
+
+    for (b_idx, body) in frame.bodies.iter().enumerate() {
+        for (t_idx, &(bx, by)) in body.trail.iter().enumerate() {
+            let dx = sx - bx;
+            let dy = v - by;
+            let d2 = dx * dx + dy * dy;
+            let rad = if t_idx == 0 {
+                body.radius * 1.85
+            } else {
+                body.radius * (1.15 - (t_idx as f32) * 0.13).max(0.35)
+            };
+            let r2 = rad * rad;
+            if d2 < r2 {
+                let g = smoothstep(r2, 0.0, d2);
+                let weight = if t_idx == 0 {
+                    if b_idx < 2 { 1.10 } else { 0.92 }
+                } else {
+                    0.46 * (1.0 - (t_idx as f32) / (ORBIT_TRAIL_LEN as f32))
+                };
+                let color = if t_idx == 0 {
+                    lerp_rgb(body.rgb, (1.0, 0.99, 0.96), g * 0.65)
+                } else {
+                    body.rgb
+                };
+                rgb = add_rgb(rgb, color, g * weight);
+            }
+        }
+    }
+
+    (
+        rgb.0.clamp(0.0, 1.0),
+        rgb.1.clamp(0.0, 1.0),
+        rgb.2.clamp(0.0, 1.0),
+    )
+}
+
 /// Stack-allocated column tables for Aurora Drift hoisting all `(u, t)` waves out of the row loop.
 struct AuroraTables {
     /// Primary ribbon centerline per column.
@@ -5945,7 +7196,37 @@ struct CampfireNightTables {
     sx: [f32; MAX_AMBIENT_WIDTH],
 }
 
-/// Stack-only hoisted frame and column tables covering all 14 built-in presets with zero heap allocations.
+/// Stack-allocated generic column coordinate table (`u` or `sx`) for simulation presets (`0` heap allocations).
+struct CoordFrameTables<F> {
+    /// Precomputed frame state for the preset.
+    frame: F,
+    /// Hoisted per-column coordinate (`u` or `u * aspect`) across `0..width`.
+    coord: [f32; MAX_AMBIENT_WIDTH],
+}
+
+impl<F> CoordFrameTables<F> {
+    /// Builds a table hoisting normalized horizontal centers `u` across `0..width`.
+    fn with_u(frame: F, width: usize) -> Self {
+        let width_f32 = width as f32;
+        let mut coord = [0.0; MAX_AMBIENT_WIDTH];
+        for (x, slot) in coord.iter_mut().take(width).enumerate() {
+            *slot = (x as f32 + 0.5) / width_f32;
+        }
+        Self { frame, coord }
+    }
+
+    /// Builds a table hoisting aspect-scaled horizontal centers `u * aspect` across `0..width`.
+    fn with_sx(frame: F, width: usize, aspect: f32) -> Self {
+        let width_f32 = width as f32;
+        let mut coord = [0.0; MAX_AMBIENT_WIDTH];
+        for (x, slot) in coord.iter_mut().take(width).enumerate() {
+            *slot = ((x as f32 + 0.5) / width_f32) * aspect;
+        }
+        Self { frame, coord }
+    }
+}
+
+/// Stack-only hoisted frame and column tables covering all 21 built-in presets with zero heap allocations.
 ///
 /// Kept unboxed intentionally so every ambient frame executes with strictly zero heap allocations.
 #[allow(clippy::large_enum_variant)]
@@ -5978,6 +7259,20 @@ enum PreparedFrameTables {
     NeonSkyline(NeonSkylineTables),
     /// Hoisted coordinate and campfire tables for `AmbientPreset::CampfireNight`.
     CampfireNight(CampfireNightTables),
+    /// Hoisted coordinate and bit-grid tables for `AmbientPreset::GameOfLife`.
+    GameOfLife(CoordFrameTables<GameOfLifeFrame>),
+    /// Hoisted coordinate and boid tables for `AmbientPreset::BoidsFlock`.
+    BoidsFlock(CoordFrameTables<BoidsFlockFrame>),
+    /// Hoisted coordinate and sand grid tables for `AmbientPreset::Sandpile`.
+    Sandpile(CoordFrameTables<SandpileFrame>),
+    /// Hoisted coordinate and wave impulse tables for `AmbientPreset::WaveTank`.
+    WaveTank(CoordFrameTables<WaveTankFrame>),
+    /// Hoisted coordinate and Turing field tables for `AmbientPreset::ReactionDiffusion`.
+    ReactionDiffusion(CoordFrameTables<ReactionDiffusionFrame>),
+    /// Hoisted coordinate and pheromone grid tables for `AmbientPreset::AntColony`.
+    AntColony(CoordFrameTables<AntColonyFrame>),
+    /// Hoisted coordinate and orbital body tables for `AmbientPreset::GravityOrbits`.
+    GravityOrbits(CoordFrameTables<GravityOrbitsFrame>),
 }
 
 impl PreparedFrameTables {
@@ -6222,6 +7517,31 @@ impl PreparedFrameTables {
                 }
                 Self::CampfireNight(tables)
             }
+            AmbientPreset::GameOfLife => {
+                Self::GameOfLife(CoordFrameTables::with_u(GameOfLifeFrame::new(phase_ms), width))
+            }
+            AmbientPreset::BoidsFlock => {
+                let frame = BoidsFlockFrame::new(phase_ms, aspect);
+                Self::BoidsFlock(CoordFrameTables::with_sx(frame, width, frame.aspect))
+            }
+            AmbientPreset::Sandpile => {
+                Self::Sandpile(CoordFrameTables::with_u(SandpileFrame::new(phase_ms), width))
+            }
+            AmbientPreset::WaveTank => {
+                let frame = WaveTankFrame::new(phase_ms, aspect);
+                Self::WaveTank(CoordFrameTables::with_sx(frame, width, frame.aspect))
+            }
+            AmbientPreset::ReactionDiffusion => Self::ReactionDiffusion(CoordFrameTables::with_u(
+                ReactionDiffusionFrame::new(phase_ms),
+                width,
+            )),
+            AmbientPreset::AntColony => {
+                Self::AntColony(CoordFrameTables::with_u(AntColonyFrame::new(phase_ms), width))
+            }
+            AmbientPreset::GravityOrbits => {
+                let frame = GravityOrbitsFrame::new(phase_ms, aspect);
+                Self::GravityOrbits(CoordFrameTables::with_sx(frame, width, frame.aspect))
+            }
         }
     }
 
@@ -6242,6 +7562,27 @@ impl PreparedFrameTables {
             Self::SolarEclipse(tables) => synthesize_solar_eclipse_row(tables, v, width, row),
             Self::NeonSkyline(tables) => synthesize_neon_skyline_row(tables, v, width, row),
             Self::CampfireNight(tables) => synthesize_campfire_night_row(tables, v, width, row),
+            Self::GameOfLife(tables) => {
+                synthesize_coord_row(tables, width, row, |u, f| shade_game_of_life_pixel(u, v, f))
+            }
+            Self::BoidsFlock(tables) => {
+                synthesize_coord_row(tables, width, row, |sx, f| shade_boids_flock_pixel(sx, v, f))
+            }
+            Self::Sandpile(tables) => {
+                synthesize_coord_row(tables, width, row, |u, f| shade_sandpile_pixel(u, v, f))
+            }
+            Self::WaveTank(tables) => {
+                synthesize_coord_row(tables, width, row, |sx, f| shade_wave_tank_pixel(sx, v, f))
+            }
+            Self::ReactionDiffusion(tables) => synthesize_coord_row(tables, width, row, |u, f| {
+                shade_reaction_diffusion_pixel(u, v, f)
+            }),
+            Self::AntColony(tables) => {
+                synthesize_coord_row(tables, width, row, |u, f| shade_ant_colony_pixel(u, v, f))
+            }
+            Self::GravityOrbits(tables) => synthesize_coord_row(tables, width, row, |sx, f| {
+                shade_gravity_orbits_pixel(sx, v, f)
+            }),
         }
     }
 }
@@ -7259,6 +8600,23 @@ fn synthesize_campfire_night_row(
     let frame = &tables.frame;
     for x in 0..width {
         let rgb = shade_campfire_night_pixel(tables.sx[x], v, frame);
+        row.r[x] = rgb.0;
+        row.g[x] = rgb.1;
+        row.b[x] = rgb.2;
+    }
+}
+
+/// Synthesizes one scanline in O(width) using a hoisted coordinate table and per-pixel shader closure.
+#[inline]
+fn synthesize_coord_row<F>(
+    tables: &CoordFrameTables<F>,
+    width: usize,
+    row: &mut RgbRow,
+    shade: impl Fn(f32, &F) -> (f32, f32, f32),
+) {
+    let frame = &tables.frame;
+    for x in 0..width {
+        let rgb = shade(tables.coord[x], frame);
         row.r[x] = rgb.0;
         row.g[x] = rgb.1;
         row.b[x] = rgb.2;

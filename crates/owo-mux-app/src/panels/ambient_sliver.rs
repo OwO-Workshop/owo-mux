@@ -1071,6 +1071,13 @@ const fn ambient_preset_row_id(preset: AmbientPreset) -> &'static str {
         AmbientPreset::SolarEclipse => "ambient-popover-preset-solar-eclipse",
         AmbientPreset::NeonSkyline => "ambient-popover-preset-neon-skyline",
         AmbientPreset::CampfireNight => "ambient-popover-preset-campfire-night",
+        AmbientPreset::GameOfLife => "ambient-popover-preset-game-of-life",
+        AmbientPreset::BoidsFlock => "ambient-popover-preset-boids-flock",
+        AmbientPreset::Sandpile => "ambient-popover-preset-sandpile",
+        AmbientPreset::WaveTank => "ambient-popover-preset-wave-tank",
+        AmbientPreset::ReactionDiffusion => "ambient-popover-preset-reaction-diffusion",
+        AmbientPreset::AntColony => "ambient-popover-preset-ant-colony",
+        AmbientPreset::GravityOrbits => "ambient-popover-preset-gravity-orbits",
     }
 }
 
@@ -1650,6 +1657,20 @@ mod tests {
         assert_eq!(host.preset(), AmbientPreset::LiquidPlasma);
         host.set_preset(host.preset().prev());
         assert_eq!(host.preset(), AmbientPreset::AuroraDrift);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::GravityOrbits);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::AntColony);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::ReactionDiffusion);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::WaveTank);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::Sandpile);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::BoidsFlock);
+        host.set_preset(host.preset().prev());
+        assert_eq!(host.preset(), AmbientPreset::GameOfLife);
         host.set_preset(host.preset().prev());
         assert_eq!(host.preset(), AmbientPreset::CampfireNight);
         host.set_preset(host.preset().prev());
