@@ -2764,9 +2764,9 @@ pub(crate) fn render_sidebar_panel(
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |shell, _, _window, cx| {
+                                cx.listener(move |shell, _, window, cx| {
                                     cx.stop_propagation();
-                                    shell.close_session_by_id(session_id, cx);
+                                    shell.close_session_by_id(session_id, window, cx);
                                 }),
                             )
                             .child("×"),
