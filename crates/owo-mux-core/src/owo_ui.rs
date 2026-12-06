@@ -2347,13 +2347,11 @@ pub fn build_ambient_webview_snapshot(input: &AmbientSnapshotInput<'_>) -> JsonV
 }
 
 /// Typed JS -> Rust IPC action sent from the built-in `owo-mux://session-tracker` WebView Session.
+///
+/// Focus and refresh use the top-level [`BuiltInWebViewMessage::FocusSession`] and
+/// [`BuiltInWebViewMessage::RequestRefresh`] messages directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionTrackerWebViewAction {
-    /// Focuses an active live Session by ID.
-    FocusSession {
-        /// Session ID to focus.
-        session_id: SessionId,
-    },
     /// Attaches a live unattached `tmux` pane into OwO Mux (or focuses it if already live).
     AttachUnattachedPane {
         /// Owning Host identifier.
@@ -2361,67 +2359,74 @@ pub enum SessionTrackerWebViewAction {
         /// Remote `tmux` pane identifier (for example `%5`).
         tmux_pane_id: String,
     },
-    /// Reopens a closed historical Session by its index in `session_history.entries()`.
+    /// Reopens a closed historical Session identified by its stable `(host_id, title, closed_at_ms)` key.
     ReopenHistory {
-        /// Zero-based index into `session_history.entries()`.
-        index: usize,
+        /// Owning Host identifier.
+        host_id: HostId,
+        /// Closed Session title.
+        title: String,
+        /// Closed Unix epoch timestamp in milliseconds.
+        closed_at_ms: u64,
     },
-    /// Deletes one closed historical Session entry by its index in `session_history.entries()`.
+    /// Deletes one closed historical Session entry identified by its stable `(host_id, title, closed_at_ms)` key.
     DeleteHistory {
-        /// Zero-based index into `session_history.entries()`.
-        index: usize,
+        /// Owning Host identifier.
+        host_id: HostId,
+        /// Closed Session title.
+        title: String,
+        /// Closed Unix epoch timestamp in milliseconds.
+        closed_at_ms: u64,
     },
     /// Clears all closed Session history entries.
     ClearHistory,
-    /// Requests a fresh snapshot push.
-    Refresh,
 }
 
 impl SessionTrackerWebViewAction {
     /// Parses and validates a Session Tracker [`BuiltInWebViewMessage::Action`] `(name, payload)` pair.
     pub fn from_built_in_action(name: &str, payload: &JsonValue) -> Result<Self, CoreError> {
-        let parse_index = || -> Result<usize, CoreError> {
-            let raw = payload
-                .as_object()
-                .and_then(|obj| obj.get("index"))
-                .and_then(JsonValue::as_i64)
+        let parse_history_key = || -> Result<(HostId, String, u64), CoreError> {
+            let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
+                key: "ipc.payload".into(),
+                message: format!("session-tracker action `{name}` requires object payload"),
+            })?;
+            let host_raw = obj
+                .get("host_id")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| CoreError::InvalidConfig {
-                    key: "ipc.payload.index".into(),
+                    key: "ipc.payload.host_id".into(),
                     message: format!(
-                        "session-tracker action `{name}` requires integer `payload.index`"
+                        "session-tracker action `{name}` requires non-empty `payload.host_id`"
                     ),
                 })?;
-            usize::try_from(raw).map_err(|_| CoreError::InvalidConfig {
-                key: "ipc.payload.index".into(),
+            let title = obj
+                .get("title")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload.title".into(),
+                    message: format!(
+                        "session-tracker action `{name}` requires string `payload.title`"
+                    ),
+                })?;
+            let closed_at_raw = obj
+                .get("closed_at_ms")
+                .and_then(JsonValue::as_i64)
+                .ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload.closed_at_ms".into(),
+                    message: format!(
+                        "session-tracker action `{name}` requires integer `payload.closed_at_ms`"
+                    ),
+                })?;
+            let closed_at_ms = u64::try_from(closed_at_raw).map_err(|_| CoreError::InvalidConfig {
+                key: "ipc.payload.closed_at_ms".into(),
                 message: format!(
-                    "session-tracker action `{name}` requires non-negative `payload.index`"
+                    "session-tracker action `{name}` requires non-negative `payload.closed_at_ms`"
                 ),
-            })
+            })?;
+            Ok((HostId::new(host_raw), title.to_string(), closed_at_ms))
         };
         match name {
-            "focus_session" => {
-                let raw = payload
-                    .as_object()
-                    .and_then(|obj| obj.get("session_id"))
-                    .and_then(JsonValue::as_i64)
-                    .ok_or_else(|| CoreError::InvalidConfig {
-                        key: "ipc.payload.session_id".into(),
-                        message: "session-tracker action `focus_session` requires integer `payload.session_id`".into(),
-                    })?;
-                if raw <= 0 {
-                    return Err(CoreError::InvalidConfig {
-                        key: "ipc.payload.session_id".into(),
-                        message: "session-tracker `payload.session_id` must be > 0".into(),
-                    });
-                }
-                let id = u64::try_from(raw).map_err(|_| CoreError::InvalidConfig {
-                    key: "ipc.payload.session_id".into(),
-                    message: "session-tracker `payload.session_id` out of range".into(),
-                })?;
-                Ok(Self::FocusSession {
-                    session_id: SessionId::new(id),
-                })
-            }
             "attach_unattached_pane" => {
                 let obj = payload.as_object().ok_or_else(|| CoreError::InvalidConfig {
                     key: "ipc.payload".into(),
@@ -2450,14 +2455,23 @@ impl SessionTrackerWebViewAction {
                     tmux_pane_id: pane_raw.to_string(),
                 })
             }
-            "reopen_history" => Ok(Self::ReopenHistory {
-                index: parse_index()?,
-            }),
-            "delete_history" => Ok(Self::DeleteHistory {
-                index: parse_index()?,
-            }),
+            "reopen_history" => {
+                let (host_id, title, closed_at_ms) = parse_history_key()?;
+                Ok(Self::ReopenHistory {
+                    host_id,
+                    title,
+                    closed_at_ms,
+                })
+            }
+            "delete_history" => {
+                let (host_id, title, closed_at_ms) = parse_history_key()?;
+                Ok(Self::DeleteHistory {
+                    host_id,
+                    title,
+                    closed_at_ms,
+                })
+            }
             "clear_history" => Ok(Self::ClearHistory),
-            "refresh" => Ok(Self::Refresh),
             other => Err(CoreError::InvalidConfig {
                 key: "ipc.name".into(),
                 message: format!(
@@ -2560,11 +2574,6 @@ pub fn build_session_tracker_webview_snapshot(
                 "is_active".into(),
                 JsonValue::Bool(input.active_session_id == Some(session.id)),
             );
-            item.insert("is_webview".into(), JsonValue::Bool(session.is_webview()));
-            item.insert(
-                "is_external_app".into(),
-                JsonValue::Bool(session.is_external_app()),
-            );
             JsonValue::Object(item)
         })
         .collect();
@@ -2591,10 +2600,6 @@ pub fn build_session_tracker_webview_snapshot(
             item.insert(
                 "tmux_pane_id".into(),
                 JsonValue::String(pane.tmux_pane_id.clone()),
-            );
-            item.insert(
-                "tmux_window_id".into(),
-                JsonValue::String(pane.tmux_window_id.clone()),
             );
             item.insert("title".into(), JsonValue::String(pane.title.clone()));
             item.insert(
@@ -2628,14 +2633,13 @@ pub fn build_session_tracker_webview_snapshot(
     let history_entries: Vec<JsonValue> = input
         .history_entries
         .iter()
-        .enumerate()
-        .filter(|(_, entry)| {
+        .filter(|entry| {
             !entry
                 .tmux_pane_id
                 .as_deref()
                 .is_some_and(|pane_id| unattached_keys.contains(&(&entry.host_id, pane_id)))
         })
-        .map(|(history_index, entry)| {
+        .map(|entry| {
             let live_id = tracker_item_live_session_id(
                 &SessionTrackerItem::PreviousSession(entry.clone()),
                 input.live_sessions_by_pane,
@@ -2646,10 +2650,6 @@ pub fn build_session_tracker_webview_snapshot(
                 .or_else(|| entry.buddy_species.map(BuddySpecies::label))
                 .unwrap_or("History");
             let mut item = BTreeMap::new();
-            item.insert(
-                "history_index".into(),
-                JsonValue::Integer(i64::try_from(history_index).unwrap_or(i64::MAX)),
-            );
             item.insert("title".into(), JsonValue::String(entry.title.clone()));
             item.insert(
                 "host_id".into(),
@@ -2704,24 +2704,9 @@ pub fn build_session_tracker_webview_snapshot(
         })
         .collect();
 
-    let mut counts = BTreeMap::new();
-    counts.insert(
-        "active".into(),
-        JsonValue::Integer(i64::try_from(active_sessions.len()).unwrap_or(i64::MAX)),
-    );
-    counts.insert(
-        "unattached".into(),
-        JsonValue::Integer(i64::try_from(unattached_panes.len()).unwrap_or(i64::MAX)),
-    );
-    counts.insert(
-        "history".into(),
-        JsonValue::Integer(i64::try_from(history_entries.len()).unwrap_or(i64::MAX)),
-    );
-
     let mut root = BTreeMap::new();
     root.insert("surface".into(), MuxBuiltInSurface::SessionTracker.to_json());
     root.insert("theme".into(), JsonValue::String(input.theme.to_string()));
-    root.insert("counts".into(), JsonValue::Object(counts));
     root.insert("active_sessions".into(), JsonValue::Array(active_sessions));
     root.insert(
         "unattached_panes".into(),
@@ -4330,7 +4315,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
         if (s.linked_ticket_id) badges.push({ text: s.linked_ticket_id, cls: "ticket" });
         const metaParts = [s.host_id];
         if (s.working_directory) metaParts.push(s.working_directory);
-        const activate = function() { postAction("focus_session", { session_id: s.id }); };
+        const activate = function() { postIpc({ type: "focus_session", session_id: s.id }); };
         visibleActions.push(activate);
         return buildRow({
           title: s.title,
@@ -4351,7 +4336,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
         badges.push({ text: p.tmux_pane_id, cls: "" });
         const isLive = p.action === "focus" && p.live_session_id;
         const activate = isLive
-          ? function() { postAction("focus_session", { session_id: p.live_session_id }); }
+          ? function() { postIpc({ type: "focus_session", session_id: p.live_session_id }); }
           : function() { postAction("attach_unattached_pane", { host_id: p.host_id, tmux_pane_id: p.tmux_pane_id }); };
         visibleActions.push(activate);
         return buildRow({
@@ -4377,9 +4362,10 @@ button.danger:hover { border-color: var(--owo-status-error); }
         }
         if (h.linked_ticket_id) badges.push({ text: h.linked_ticket_id, cls: "ticket" });
         if (h.closed_age) badges.push({ text: h.closed_age, cls: "" });
+        const historyKey = { host_id: h.host_id, title: h.title, closed_at_ms: h.closed_at_ms };
         const activate = isLive
-          ? function() { postAction("focus_session", { session_id: h.live_session_id }); }
-          : function() { postAction("reopen_history", { index: h.history_index }); };
+          ? function() { postIpc({ type: "focus_session", session_id: h.live_session_id }); }
+          : function() { postAction("reopen_history", historyKey); };
         visibleActions.push(activate);
         return buildRow({
           title: h.title,
@@ -4388,7 +4374,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
           meta: h.subtitle,
           actionLabel: isLive ? "Focus" : "Reopen",
           onActivate: activate,
-          onDelete: function() { postAction("delete_history", { index: h.history_index }); }
+          onDelete: function() { postAction("delete_history", historyKey); }
         }, flatIdx++);
       });
       sections.push(buildSection("Previous Sessions", rows));
@@ -4407,7 +4393,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
   }
 
   refreshBtn.addEventListener("click", function() {
-    postAction("refresh", null);
+    postIpc({ type: "request_refresh", surface: SURFACE });
   });
   clearHistoryBtn.addEventListener("click", function() {
     postAction("clear_history", null);
@@ -4445,7 +4431,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
       updateSelectionHighlight();
       const activeRow = contentEl.querySelector('.row[data-flat-idx="' + selectedIndex + '"]');
       if (activeRow) activeRow.scrollIntoView({ block: "nearest" });
-    } else if (e.key === "Enter" && document.activeElement === searchInput) {
+    } else if (e.key === "Enter" && (document.activeElement === searchInput || document.activeElement === document.body)) {
       e.preventDefault();
       const fn = visibleActions[selectedIndex];
       if (fn) fn();
@@ -4458,6 +4444,7 @@ button.danger:hover { border-color: var(--owo-status-error); }
     render();
   };
 
+  searchInput.focus();
   postIpc({ type: "ready", surface: SURFACE });
 })();
 </script>

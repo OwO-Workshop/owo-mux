@@ -3534,7 +3534,7 @@ impl CockpitShell {
     }
 
     /// Records a newly closed Session into `session_history`, enqueues `session-history.json` on the coalescing E-core writer,
-    /// and refreshes any open Session Tracker modal so external closes stay live.
+    /// and refreshes any active `owo-mux://session-tracker` WebView Session so external closes stay live.
     fn record_closed_session_history(&mut self, entry: SessionHistoryEntry) {
         self.session_history.record(entry);
         self.persist_session_history_now();
@@ -6492,10 +6492,17 @@ impl CockpitShell {
                 self.sync_stage_rect_sessions();
                 self.sync_active_session_repo(cx);
                 self.sync_terminal_bridge(self.elapsed_ms());
+                self.sync_center_stage_to_active_session();
                 if let Some(window) = window {
                     self.focus_handle.focus(window);
                 } else {
                     self.pending_terminal_focus = true;
+                    self.notify_panels(
+                        PanelDirtyMask::SIDEBAR
+                            .union(PanelDirtyMask::TERMINAL)
+                            .union(PanelDirtyMask::SHELL_CHROME),
+                        cx,
+                    );
                 }
                 self.reschedule_deadline_timer_if_sooner(cx);
             }
@@ -8012,7 +8019,7 @@ impl CockpitShell {
                     self.close_session_tracker_inner(cx)
                 };
                 if let Err(err) = nav_result {
-                    return (Err(ControlError::Core(err)), false);
+                    return (Err(ControlError::Core(err)), true);
                 }
                 self.pending_terminal_focus = true;
                 cx.notify();
@@ -18815,10 +18822,6 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> bool {
         match action {
-            SessionTrackerWebViewAction::FocusSession { session_id } => {
-                self.focus_session_from_built_in_webview(session_id, cx);
-                true
-            }
             SessionTrackerWebViewAction::AttachUnattachedPane {
                 host_id,
                 tmux_pane_id,
@@ -18845,19 +18848,43 @@ impl CockpitShell {
                     true
                 }
             }
-            SessionTrackerWebViewAction::ReopenHistory { index } => {
-                if let Some(entry) = self.session_history.entries().get(index).cloned() {
+            SessionTrackerWebViewAction::ReopenHistory {
+                host_id,
+                title,
+                closed_at_ms,
+            } => {
+                if let Some(entry) = self
+                    .session_history
+                    .entries()
+                    .iter()
+                    .find(|e| {
+                        e.host_id == host_id && e.title == title && e.closed_at_ms == closed_at_ms
+                    })
+                    .cloned()
+                {
                     self.reopen_session_from_history(entry, None, cx);
                     true
                 } else {
                     self.last_error =
-                        Some(format!("Session history entry #{index} is no longer available"));
+                        Some(format!("Session history entry `{title}` is no longer available"));
                     let _ = self.push_built_in_webview_snapshot_if_active(true);
                     true
                 }
             }
-            SessionTrackerWebViewAction::DeleteHistory { index } => {
-                if let Some(entry) = self.session_history.entries().get(index).cloned() {
+            SessionTrackerWebViewAction::DeleteHistory {
+                host_id,
+                title,
+                closed_at_ms,
+            } => {
+                if let Some(entry) = self
+                    .session_history
+                    .entries()
+                    .iter()
+                    .find(|e| {
+                        e.host_id == host_id && e.title == title && e.closed_at_ms == closed_at_ms
+                    })
+                    .cloned()
+                {
                     self.delete_session_history_entry(entry, cx);
                     true
                 } else {
@@ -18867,10 +18894,6 @@ impl CockpitShell {
             }
             SessionTrackerWebViewAction::ClearHistory => {
                 self.clear_session_history(cx);
-                true
-            }
-            SessionTrackerWebViewAction::Refresh => {
-                let _ = self.push_built_in_webview_snapshot_if_active(true);
                 true
             }
         }
@@ -18946,7 +18969,7 @@ impl CockpitShell {
     }
 
     /// Removes one closed Session entry from `session-history.json` and refreshes any active Session Tracker WebView Session.
-    pub(crate) fn delete_session_history_entry(
+    fn delete_session_history_entry(
         &mut self,
         entry: SessionHistoryEntry,
         cx: &mut Context<Self>,
@@ -18959,7 +18982,7 @@ impl CockpitShell {
     }
 
     /// Clears all closed Session history entries from `session-history.json` and refreshes any active Session Tracker WebView Session.
-    pub(crate) fn clear_session_history(&mut self, cx: &mut Context<Self>) {
+    fn clear_session_history(&mut self, cx: &mut Context<Self>) {
         if self.session_history.clear() {
             self.persist_session_history_now();
             self.refresh_open_session_tracker();
@@ -21566,7 +21589,7 @@ fn resolve_plain_command_shortcut(
     }
 }
 
-/// Returns `true` when `key` + `modifiers` matches `Cmd+Shift+S` (without Ctrl or Option) to toggle the Session Tracker & History modal.
+/// Returns `true` when `key` + `modifiers` matches `Cmd+Shift+S` (without Ctrl or Option) to toggle the Session Tracker WebView Session.
 fn is_toggle_session_tracker_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     modifiers.platform
         && modifiers.shift

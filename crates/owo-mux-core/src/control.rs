@@ -1543,9 +1543,9 @@ pub enum UiNavigationTarget {
         /// `true` to open the System Monitor modal, `false` to close it.
         open: bool,
     },
-    /// Open or close the Cmd+Shift+S Session Tracker & History modal overlay.
+    /// Open or close the Cmd+Shift+S Session Tracker built-in WebView Session.
     SessionTracker {
-        /// `true` to open the Session Tracker modal, `false` to close it.
+        /// `true` to open or focus the Session Tracker WebView Session, `false` to close it.
         open: bool,
     },
     /// Open (targeting `ticket_id`) or close the clickable runbook step-progress popover.
@@ -5713,7 +5713,7 @@ pub struct UiStateSnapshot {
     pub ambient_picker_open: bool,
     /// Whether the Cmd+S System Monitor modal is currently open.
     pub system_monitor_open: bool,
-    /// Whether the Cmd+Shift+S Session Tracker & History modal is currently open.
+    /// Whether the Cmd+Shift+S Session Tracker built-in WebView Session is currently active.
     pub session_tracker_open: bool,
     /// Canonical Ticket ID displayed inside the open runbook step-progress popover, if any.
     pub runbook_popover_ticket_id: Option<TicketId>,

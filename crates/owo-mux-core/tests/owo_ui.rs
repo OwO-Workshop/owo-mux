@@ -1156,19 +1156,7 @@ fn session_tracker_webview_action_parses_all_supported_actions_and_rejects_inval
 -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::BTreeMap;
 
-    use owo_mux_core::{HostId, JsonValue, SessionId, SessionTrackerWebViewAction};
-
-    let mut focus_payload = BTreeMap::new();
-    focus_payload.insert("session_id".into(), JsonValue::Integer(42));
-    assert_eq!(
-        SessionTrackerWebViewAction::from_built_in_action(
-            "focus_session",
-            &JsonValue::Object(focus_payload),
-        )?,
-        SessionTrackerWebViewAction::FocusSession {
-            session_id: SessionId::new(42),
-        }
-    );
+    use owo_mux_core::{HostId, JsonValue, SessionTrackerWebViewAction};
 
     let mut attach_payload = BTreeMap::new();
     attach_payload.insert("host_id".into(), JsonValue::String("devbox".into()));
@@ -1184,49 +1172,39 @@ fn session_tracker_webview_action_parses_all_supported_actions_and_rejects_inval
         }
     );
 
-    let mut reopen_payload = BTreeMap::new();
-    reopen_payload.insert("index".into(), JsonValue::Integer(3));
+    let mut history_key = BTreeMap::new();
+    history_key.insert("host_id".into(), JsonValue::String("local".into()));
+    history_key.insert("title".into(), JsonValue::String("Docs site".into()));
+    history_key.insert("closed_at_ms".into(), JsonValue::Integer(4_000));
     assert_eq!(
         SessionTrackerWebViewAction::from_built_in_action(
             "reopen_history",
-            &JsonValue::Object(reopen_payload),
+            &JsonValue::Object(history_key.clone()),
         )?,
-        SessionTrackerWebViewAction::ReopenHistory { index: 3 }
+        SessionTrackerWebViewAction::ReopenHistory {
+            host_id: HostId::new("local"),
+            title: "Docs site".into(),
+            closed_at_ms: 4_000,
+        }
     );
-
-    let mut delete_payload = BTreeMap::new();
-    delete_payload.insert("index".into(), JsonValue::Integer(1));
     assert_eq!(
         SessionTrackerWebViewAction::from_built_in_action(
             "delete_history",
-            &JsonValue::Object(delete_payload),
+            &JsonValue::Object(history_key),
         )?,
-        SessionTrackerWebViewAction::DeleteHistory { index: 1 }
+        SessionTrackerWebViewAction::DeleteHistory {
+            host_id: HostId::new("local"),
+            title: "Docs site".into(),
+            closed_at_ms: 4_000,
+        }
     );
 
     assert_eq!(
         SessionTrackerWebViewAction::from_built_in_action("clear_history", &JsonValue::Null)?,
         SessionTrackerWebViewAction::ClearHistory
     );
-    assert_eq!(
-        SessionTrackerWebViewAction::from_built_in_action("refresh", &JsonValue::Null)?,
-        SessionTrackerWebViewAction::Refresh
-    );
 
     // Invalid payloads fail closed.
-    assert!(
-        SessionTrackerWebViewAction::from_built_in_action("focus_session", &JsonValue::Null)
-            .is_err()
-    );
-    let mut zero_sid = BTreeMap::new();
-    zero_sid.insert("session_id".into(), JsonValue::Integer(0));
-    assert!(
-        SessionTrackerWebViewAction::from_built_in_action(
-            "focus_session",
-            &JsonValue::Object(zero_sid),
-        )
-        .is_err()
-    );
     let mut bad_attach = BTreeMap::new();
     bad_attach.insert("host_id".into(), JsonValue::String("devbox".into()));
     bad_attach.insert("tmux_pane_id".into(), JsonValue::String("   ".into()));
@@ -1237,19 +1215,21 @@ fn session_tracker_webview_action_parses_all_supported_actions_and_rejects_inval
         )
         .is_err()
     );
-    let mut neg_index = BTreeMap::new();
-    neg_index.insert("index".into(), JsonValue::Integer(-1));
+    let mut neg_ts = BTreeMap::new();
+    neg_ts.insert("host_id".into(), JsonValue::String("local".into()));
+    neg_ts.insert("title".into(), JsonValue::String("Docs site".into()));
+    neg_ts.insert("closed_at_ms".into(), JsonValue::Integer(-1));
     assert!(
         SessionTrackerWebViewAction::from_built_in_action(
             "reopen_history",
-            &JsonValue::Object(neg_index.clone()),
+            &JsonValue::Object(neg_ts.clone()),
         )
         .is_err()
     );
     assert!(
         SessionTrackerWebViewAction::from_built_in_action(
             "delete_history",
-            &JsonValue::Object(neg_index),
+            &JsonValue::Object(neg_ts),
         )
         .is_err()
     );
@@ -1379,8 +1359,8 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
         .ok_or("missing history_entries")?;
     assert_eq!(history_out.len(), 1);
     assert_eq!(
-        history_out[0].get("history_index").and_then(|v| v.as_i64()),
-        Some(1)
+        history_out[0].get("closed_at_ms").and_then(|v| v.as_i64()),
+        Some(4_000)
     );
     assert_eq!(
         history_out[0].get("title").and_then(|v| v.as_str()),
