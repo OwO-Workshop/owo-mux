@@ -28,7 +28,7 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 - `Cmd+N` — spawn a new local PTY Session
 - `Cmd+W` — close the active Session
 - `Cmd+Up` / `Cmd+Down` (or `Cmd+Option+Up` / `Cmd+Option+Down`) — focus previous / next Session
-- `Cmd+S` — toggle the multi-Host System Monitor modal
+- `Cmd+S` — toggle the built-in multi-Host System Monitor WebView Session (`owo-mux://system-monitor/`)
 - `Cmd+Shift+S` — toggle the searchable Session Tracker & History WebView Session (`owo-mux://session-tracker/`)
 - `Cmd+B` / `Cmd+Shift+T` — toggle collapsible Right Tickets Panel
 - `Cmd+Shift+V` — toggle optional top-middle `56 px` native GPUI ambient visualization bar

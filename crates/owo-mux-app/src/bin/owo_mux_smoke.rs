@@ -297,13 +297,13 @@ fn run_smoke_suite(config: SmokeCliConfig) -> ExitCode {
                     .map_err(|err| format!("failed to close tickets kanban session: {err}"))?;
                 shell
                     .sim_navigate_ui(UiNavigationTarget::SystemMonitor { open: true }, cx)
-                    .map_err(|err| format!("failed to open system monitor modal: {err}"))?;
+                    .map_err(|err| format!("failed to open system monitor session: {err}"))?;
                 Ok(())
             }
             SmokeShotId::CommandPalette => {
                 shell
                     .sim_navigate_ui(UiNavigationTarget::SystemMonitor { open: false }, cx)
-                    .map_err(|err| format!("failed to close system monitor modal: {err}"))?;
+                    .map_err(|err| format!("failed to close system monitor session: {err}"))?;
                 shell
                     .sim_navigate_ui(
                         UiNavigationTarget::CommandPalette {

@@ -22,13 +22,19 @@ use crate::agent_detect::DetectedAgentKind;
 use crate::ambient::{AmbientCategory, AmbientPreset};
 use crate::artifacts::{encode_url_path_segments, mime_type_for_path};
 use crate::control::{MAX_UNIX_SOCKET_PATH_BYTES, session_id_to_json};
+use crate::HostConnectionStatus;
 use crate::domain::{BuddySpecies, HostId, Session, SessionId, TicketId};
 use crate::error::CoreError;
 #[cfg(unix)]
 use crate::host_config::current_euid;
 use crate::json::{JsonValue, parse_json};
 use crate::mux_apps::{ConfiguredMuxApp, find_matching_session_for_configured_app};
+use crate::power::KeepAliveSummary;
 use crate::selection::is_safe_openable_url;
+use crate::system_metrics::{
+    LoadLevel, SystemMetricsSnapshot, UsageCacheState, classify_load_level, format_bytes,
+    format_duration_compact, usage_percent,
+};
 use crate::session_history::{
     SessionHistoryEntry, SessionTrackerItem, UnattachedPaneItem, format_history_entry_subtitle,
     format_relative_closed_age, format_unattached_pane_subtitle, tracker_item_live_session_id,
@@ -2135,6 +2141,430 @@ pub fn build_kanban_webview_snapshot(input: &KanbanSnapshotInput<'_>) -> JsonVal
     JsonValue::Object(root)
 }
 
+/// Maximum number of top RSS process rows projected into the System Monitor WebView snapshot.
+const MAX_SYSTEM_MONITOR_PROCESS_ROWS: usize = 10;
+/// Maximum number of mounted storage volumes projected into the System Monitor WebView snapshot.
+const MAX_SYSTEM_MONITOR_STORAGE_VOLUMES: usize = 8;
+/// Visual amplification factor applied to per-process RSS percentage bars (matching `system-tui`'s `p * 3.0`).
+const SYSTEM_MONITOR_PROCESS_BAR_SCALE_FACTOR: f32 = 3.0;
+/// Seconds per minute used to convert stale usage cache age into whole minutes.
+const SYSTEM_MONITOR_SECS_PER_MINUTE: i64 = 60;
+
+/// Validated System Monitor surface action decoded from [`BuiltInWebViewMessage::Action`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemMonitorWebViewAction {
+    /// Selects `host_id` to inspect and poll live metrics.
+    SelectHost {
+        /// Registered Host identifier.
+        host_id: HostId,
+    },
+    /// Triggers an immediate manual metrics refresh.
+    Refresh,
+    /// Toggles Keep Alive ("caffeine") sleep prevention.
+    ToggleKeepAlive,
+}
+
+impl SystemMonitorWebViewAction {
+    /// Parses and validates a System Monitor [`BuiltInWebViewMessage::Action`] `(name, payload)` pair.
+    pub fn from_built_in_action(name: &str, payload: &JsonValue) -> Result<Self, CoreError> {
+        match name {
+            "select_host" => {
+                let raw = payload
+                    .as_object()
+                    .and_then(|obj| obj.get("host_id"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| CoreError::InvalidConfig {
+                        key: "ipc.payload.host_id".into(),
+                        message: "system-monitor action `select_host` requires non-empty string `payload.host_id`"
+                            .into(),
+                    })?;
+                Ok(Self::SelectHost {
+                    host_id: HostId::new(raw),
+                })
+            }
+            "refresh" => Ok(Self::Refresh),
+            "toggle_keep_alive" => Ok(Self::ToggleKeepAlive),
+            other => Err(CoreError::InvalidConfig {
+                key: "ipc.name".into(),
+                message: format!(
+                    "unknown system-monitor webview action `{}`",
+                    other.escape_default()
+                ),
+            }),
+        }
+    }
+}
+
+/// Host entry displayed in the `owo-mux://system-monitor` Host selector bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemMonitorHostSummary {
+    /// Stable registered Host identifier.
+    pub id: HostId,
+    /// Human-readable Host display label.
+    pub label: String,
+    /// Live transport connection status for the Host dot indicator.
+    pub connection_status: HostConnectionStatus,
+}
+
+/// Pure inputs required to project live multi-Host telemetry, Keep Alive, and Host Sessions into JSON for `owo-mux://system-monitor`.
+pub struct SystemMonitorSnapshotInput<'a> {
+    /// Active theme preset slug.
+    pub theme: &'a str,
+    /// Currently selected Host ID.
+    pub selected_host_id: &'a HostId,
+    /// Ordered list of registered Hosts (local + remote SSH).
+    pub hosts: &'a [SystemMonitorHostSummary],
+    /// Latest collected metrics snapshot for `selected_host_id`, if any.
+    pub snapshot: Option<&'a SystemMetricsSnapshot>,
+    /// Latest collection error message for `selected_host_id`, if any.
+    pub error: Option<&'a str>,
+    /// `true` while an initial or switched-Host poll is in flight.
+    pub loading: bool,
+    /// Live Keep Alive status summary.
+    pub keep_alive_summary: &'a KeepAliveSummary,
+    /// Elapsed seconds since the active Keep Alive assertion was acquired, or `None` when disabled.
+    pub keep_alive_awake_secs: Option<u64>,
+    /// Live Sessions across all Hosts (filtered to `selected_host_id` for the Host Sessions card).
+    pub sessions: &'a [Session],
+}
+
+const fn load_level_slug(level: LoadLevel) -> &'static str {
+    match level {
+        LoadLevel::Normal => "normal",
+        LoadLevel::Elevated => "elevated",
+        LoadLevel::Critical => "critical",
+    }
+}
+
+const fn host_connection_status_slug(status: &HostConnectionStatus) -> &'static str {
+    match status {
+        HostConnectionStatus::Local => "local",
+        HostConnectionStatus::Connected => "connected",
+        HostConnectionStatus::Connecting => "connecting",
+        HostConnectionStatus::Reconnecting { .. } => "reconnecting",
+        HostConnectionStatus::Disconnected => "disconnected",
+    }
+}
+
+fn sanitize_percent(value: f32) -> f64 {
+    if value.is_finite() {
+        f64::from(value.clamp(0.0, 100.0))
+    } else {
+        0.0
+    }
+}
+
+fn serialize_system_metrics_json(snapshot: &SystemMetricsSnapshot) -> JsonValue {
+    let mut cpu_map = BTreeMap::new();
+    cpu_map.insert(
+        "global_percent".into(),
+        JsonValue::Float(sanitize_percent(snapshot.cpu.global_percent)),
+    );
+    cpu_map.insert(
+        "global_level".into(),
+        JsonValue::String(load_level_slug(classify_load_level(snapshot.cpu.global_percent)).into()),
+    );
+    cpu_map.insert(
+        "core_count".into(),
+        JsonValue::Integer(i64::try_from(snapshot.cpu.per_core_percent.len()).unwrap_or(i64::MAX)),
+    );
+    cpu_map.insert(
+        "per_core".into(),
+        JsonValue::Array(
+            snapshot
+                .cpu
+                .per_core_percent
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(idx, pct)| {
+                    let mut core = BTreeMap::new();
+                    core.insert(
+                        "index".into(),
+                        JsonValue::Integer(i64::try_from(idx).unwrap_or(i64::MAX)),
+                    );
+                    core.insert("percent".into(), JsonValue::Float(sanitize_percent(pct)));
+                    core.insert(
+                        "level".into(),
+                        JsonValue::String(load_level_slug(classify_load_level(pct)).into()),
+                    );
+                    JsonValue::Object(core)
+                })
+                .collect(),
+        ),
+    );
+
+    let mem = &snapshot.memory;
+    let ram_pct = mem.ram_percent();
+    let swap_pct = mem.swap_percent();
+    let mut mem_map = BTreeMap::new();
+    mem_map.insert(
+        "ram_used_label".into(),
+        JsonValue::String(format_bytes(mem.ram_used_bytes)),
+    );
+    mem_map.insert(
+        "ram_total_label".into(),
+        JsonValue::String(format_bytes(mem.ram_total_bytes)),
+    );
+    mem_map.insert("ram_percent".into(), JsonValue::Float(sanitize_percent(ram_pct)));
+    mem_map.insert(
+        "ram_level".into(),
+        JsonValue::String(load_level_slug(classify_load_level(ram_pct)).into()),
+    );
+    mem_map.insert(
+        "swap_used_label".into(),
+        JsonValue::String(format_bytes(mem.swap_used_bytes)),
+    );
+    mem_map.insert(
+        "swap_total_label".into(),
+        JsonValue::String(format_bytes(mem.swap_total_bytes)),
+    );
+    mem_map.insert(
+        "swap_percent".into(),
+        JsonValue::Float(sanitize_percent(swap_pct)),
+    );
+    mem_map.insert(
+        "swap_level".into(),
+        JsonValue::String(load_level_slug(classify_load_level(swap_pct)).into()),
+    );
+
+    let total_ram = mem.ram_total_bytes;
+    let top_processes = JsonValue::Array(
+        snapshot
+            .top_processes
+            .iter()
+            .take(MAX_SYSTEM_MONITOR_PROCESS_ROWS)
+            .map(|entry| {
+                let pct = usage_percent(entry.rss_bytes, total_ram);
+                let scaled = (pct * SYSTEM_MONITOR_PROCESS_BAR_SCALE_FACTOR).min(100.0);
+                let mut row = BTreeMap::new();
+                row.insert("name".into(), JsonValue::String(entry.name.clone()));
+                row.insert(
+                    "rss_label".into(),
+                    JsonValue::String(format_bytes(entry.rss_bytes)),
+                );
+                row.insert("percent".into(), JsonValue::Float(sanitize_percent(pct)));
+                row.insert(
+                    "bar_percent".into(),
+                    JsonValue::Float(sanitize_percent(scaled)),
+                );
+                row.insert(
+                    "level".into(),
+                    JsonValue::String(load_level_slug(classify_load_level(scaled)).into()),
+                );
+                JsonValue::Object(row)
+            })
+            .collect(),
+    );
+
+    let storage = JsonValue::Array(
+        snapshot
+            .storage
+            .iter()
+            .take(MAX_SYSTEM_MONITOR_STORAGE_VOLUMES)
+            .map(|volume| {
+                let pct = volume.used_percent();
+                let mut row = BTreeMap::new();
+                row.insert(
+                    "mount_point".into(),
+                    JsonValue::String(volume.mount_point.clone()),
+                );
+                row.insert(
+                    "used_label".into(),
+                    JsonValue::String(format_bytes(volume.used_bytes)),
+                );
+                row.insert(
+                    "total_label".into(),
+                    JsonValue::String(format_bytes(volume.total_bytes)),
+                );
+                row.insert("used_percent".into(), JsonValue::Float(sanitize_percent(pct)));
+                row.insert(
+                    "level".into(),
+                    JsonValue::String(load_level_slug(classify_load_level(pct)).into()),
+                );
+                JsonValue::Object(row)
+            })
+            .collect(),
+    );
+
+    let mut usage_map = BTreeMap::new();
+    match &snapshot.agent_usage {
+        UsageCacheState::Missing => {
+            usage_map.insert("state".into(), JsonValue::String("missing".into()));
+        }
+        UsageCacheState::Unreadable => {
+            usage_map.insert("state".into(), JsonValue::String("unreadable".into()));
+        }
+        UsageCacheState::Available(usage) => {
+            let stale = usage.is_stale(snapshot.collected_at_epoch_secs);
+            let stale_mins = usage.age_secs(snapshot.collected_at_epoch_secs)
+                / SYSTEM_MONITOR_SECS_PER_MINUTE;
+            let mood = usage.pace_mood();
+            usage_map.insert("state".into(), JsonValue::String("available".into()));
+            usage_map.insert("stale".into(), JsonValue::Bool(stale));
+            usage_map.insert("stale_mins".into(), JsonValue::Integer(stale_mins.max(0)));
+            usage_map.insert(
+                "five_hour_percent".into(),
+                JsonValue::Float(sanitize_percent(usage.five_hour_percent)),
+            );
+            usage_map.insert(
+                "five_hour_level".into(),
+                JsonValue::String(
+                    load_level_slug(classify_load_level(usage.five_hour_percent)).into(),
+                ),
+            );
+            usage_map.insert(
+                "five_hour_reset".into(),
+                JsonValue::String(usage.five_hour_reset.clone()),
+            );
+            usage_map.insert(
+                "seven_day_percent".into(),
+                JsonValue::Float(sanitize_percent(usage.seven_day_percent)),
+            );
+            usage_map.insert(
+                "seven_day_level".into(),
+                JsonValue::String(
+                    load_level_slug(classify_load_level(usage.seven_day_percent)).into(),
+                ),
+            );
+            usage_map.insert(
+                "seven_day_reset".into(),
+                JsonValue::String(usage.seven_day_reset.clone()),
+            );
+            usage_map.insert(
+                "pace_percent".into(),
+                JsonValue::Integer(i64::from(usage.pace_percent)),
+            );
+            usage_map.insert(
+                "pace_mood_label".into(),
+                JsonValue::String(mood.label().into()),
+            );
+            usage_map.insert(
+                "pace_level".into(),
+                JsonValue::String(load_level_slug(mood.load_level()).into()),
+            );
+        }
+    }
+
+    let mut map = BTreeMap::new();
+    map.insert("cpu".into(), JsonValue::Object(cpu_map));
+    map.insert("memory".into(), JsonValue::Object(mem_map));
+    map.insert("top_processes".into(), top_processes);
+    map.insert("storage".into(), storage);
+    map.insert("agent_usage".into(), JsonValue::Object(usage_map));
+    JsonValue::Object(map)
+}
+
+/// Projects live multi-Host system metrics, Keep Alive status, and per-Host Sessions into JSON for `owo-mux://system-monitor`.
+pub fn build_system_monitor_webview_snapshot(input: &SystemMonitorSnapshotInput<'_>) -> JsonValue {
+    let hosts = JsonValue::Array(
+        input
+            .hosts
+            .iter()
+            .map(|host| {
+                let session_count = input
+                    .sessions
+                    .iter()
+                    .filter(|s| {
+                        s.host_id == host.id
+                            && s.built_in_webview != Some(MuxBuiltInSurface::SystemMonitor)
+                    })
+                    .count();
+                let mut item = BTreeMap::new();
+                item.insert("id".into(), JsonValue::String(host.id.as_str().to_string()));
+                item.insert("label".into(), JsonValue::String(host.label.clone()));
+                item.insert(
+                    "status".into(),
+                    JsonValue::String(host_connection_status_slug(&host.connection_status).into()),
+                );
+                item.insert(
+                    "selected".into(),
+                    JsonValue::Bool(&host.id == input.selected_host_id),
+                );
+                item.insert(
+                    "session_count".into(),
+                    JsonValue::Integer(i64::try_from(session_count).unwrap_or(i64::MAX)),
+                );
+                JsonValue::Object(item)
+            })
+            .collect(),
+    );
+
+    let keep_alive_badge = if input.keep_alive_summary.enabled {
+        format!(
+            "\u{2615} awake {}",
+            format_duration_compact(input.keep_alive_awake_secs.unwrap_or(0))
+        )
+    } else {
+        "Keep Alive: Off".to_string()
+    };
+    let mut keep_alive_map = BTreeMap::new();
+    keep_alive_map.insert(
+        "enabled".into(),
+        JsonValue::Bool(input.keep_alive_summary.enabled),
+    );
+    keep_alive_map.insert(
+        "headline".into(),
+        JsonValue::String(input.keep_alive_summary.headline.into()),
+    );
+    keep_alive_map.insert("badge".into(), JsonValue::String(keep_alive_badge));
+
+    let host_sessions = JsonValue::Array(
+        input
+            .sessions
+            .iter()
+            .filter(|s| {
+                &s.host_id == input.selected_host_id
+                    && s.built_in_webview != Some(MuxBuiltInSurface::SystemMonitor)
+            })
+            .map(|session| {
+                let mut item = BTreeMap::new();
+                item.insert("id".into(), session_id_to_json(session.id));
+                item.insert("title".into(), JsonValue::String(session.title.clone()));
+                item.insert(
+                    "status".into(),
+                    JsonValue::String(session.status.as_str().to_string()),
+                );
+                item.insert(
+                    "working_directory".into(),
+                    session
+                        .working_directory
+                        .as_ref()
+                        .map_or(JsonValue::Null, |dir| JsonValue::String(dir.clone())),
+                );
+                JsonValue::Object(item)
+            })
+            .collect(),
+    );
+
+    let mut root = BTreeMap::new();
+    root.insert("surface".into(), MuxBuiltInSurface::SystemMonitor.to_json());
+    root.insert("theme".into(), JsonValue::String(input.theme.to_string()));
+    root.insert(
+        "selected_host_id".into(),
+        JsonValue::String(input.selected_host_id.as_str().to_string()),
+    );
+    root.insert("loading".into(), JsonValue::Bool(input.loading));
+    root.insert(
+        "error".into(),
+        input
+            .error
+            .map_or(JsonValue::Null, |e| JsonValue::String(e.to_string())),
+    );
+    root.insert("hosts".into(), hosts);
+    root.insert("keep_alive".into(), JsonValue::Object(keep_alive_map));
+    root.insert(
+        "metrics".into(),
+        input
+            .snapshot
+            .map_or(JsonValue::Null, serialize_system_metrics_json),
+    );
+    root.insert("sessions".into(), host_sessions);
+    JsonValue::Object(root)
+}
+
 /// Formats the `:root { --owo-*: ... }` CSS custom property block shared by all built-in `owo-mux://` surfaces.
 fn format_built_in_surface_css_vars(theme: ThemeColors) -> String {
     let bg_window = format_hex_rgb_color(theme.bg_window);
@@ -2720,6 +3150,9 @@ pub fn build_session_tracker_webview_snapshot(
 pub fn render_built_in_surface_html(surface: MuxBuiltInSurface, theme: ThemeColors) -> String {
     if surface == MuxBuiltInSurface::Kanban {
         return render_kanban_surface_html(theme);
+    }
+    if surface == MuxBuiltInSurface::SystemMonitor {
+        return render_system_monitor_surface_html(theme);
     }
     if surface == MuxBuiltInSurface::Ambient {
         return render_ambient_surface_html(theme);
@@ -4445,6 +4878,473 @@ button.danger:hover { border-color: var(--owo-status-error); }
   };
 
   searchInput.focus();
+  postIpc({ type: "ready", surface: SURFACE });
+})();
+</script>
+</body>
+</html>
+"##;
+
+    TEMPLATE.replace("__CSS_VARS__", &css_vars)
+}
+
+/// Renders the interactive multi-Host System Monitor HTML/CSS/JS dashboard for `owo-mux://system-monitor`.
+fn render_system_monitor_surface_html(theme: ThemeColors) -> String {
+    let css_vars = format_built_in_surface_css_vars(theme);
+
+    const TEMPLATE: &str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Monitor — OwO Mux</title>
+<style>
+__CSS_VARS__
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%;
+  background: var(--owo-bg-window); color: var(--owo-text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  font-size: 13px; overflow: hidden;
+}
+#app { display: flex; flex-direction: column; width: 100%; height: 100%; }
+.toolbar {
+  flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 18px; background: var(--owo-bg-panel); border-bottom: 1px solid var(--owo-border-subtle);
+}
+.toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.title { font-size: 15px; font-weight: 600; margin: 0; }
+.kbd-pill {
+  font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 5px;
+  background: var(--owo-bg-surface-active); border: 1px solid var(--owo-border-accent);
+  color: var(--owo-text-primary);
+}
+.host-bar {
+  flex-shrink: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  padding: 9px 18px; background: var(--owo-bg-window); border-bottom: 1px solid var(--owo-border-subtle);
+}
+button {
+  background: var(--owo-bg-surface); color: var(--owo-text-primary);
+  border: 1px solid var(--owo-border-subtle); border-radius: 6px;
+  padding: 5px 10px; font-size: 12px; font-weight: 500; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 6px;
+}
+button:hover { background: var(--owo-bg-surface-hover); border-color: var(--owo-border-accent); }
+button.active { background: var(--owo-bg-surface-active); border-color: var(--owo-border-accent); font-weight: 600; }
+button.keep-alive-on { color: var(--owo-status-running); border-color: var(--owo-border-accent); }
+.dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--owo-text-muted); }
+.dot.local { background: var(--owo-border-accent); }
+.dot.connected, .dot.running { background: var(--owo-status-running); }
+.dot.connecting, .dot.reconnecting, .dot.needs_attention { background: var(--owo-status-attention); }
+.dot.disconnected, .dot.error { background: var(--owo-status-error); }
+.badge-count {
+  font-size: 10px; padding: 1px 5px; border-radius: 999px;
+  background: var(--owo-bg-panel); color: var(--owo-text-secondary);
+}
+.content {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px;
+  display: flex; flex-direction: column; gap: 12px;
+}
+.banner {
+  font-size: 12px; padding: 9px 12px; border-radius: 8px;
+  background: var(--owo-bg-surface); border: 1px solid var(--owo-status-error);
+  color: var(--owo-status-error);
+}
+.grid {
+  display: grid; grid-template-columns: repeat(2, minmax(280px, 1fr)); gap: 14px;
+  align-items: start;
+}
+@media (max-width: 720px) {
+  .grid { grid-template-columns: 1fr; }
+}
+.col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.card {
+  background: var(--owo-bg-surface); border: 1px solid var(--owo-border-subtle);
+  border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+}
+.card-title {
+  font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--owo-text-muted);
+}
+.empty-note { font-size: 12px; color: var(--owo-text-muted); }
+.gauge { display: flex; flex-direction: column; gap: 5px; }
+.gauge-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px;
+}
+.gauge-label { font-weight: 500; color: var(--owo-text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gauge-val { flex-shrink: 0; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11.5px; color: var(--owo-text-secondary); }
+.track {
+  width: 100%; height: 8px; border-radius: 4px; overflow: hidden;
+  background: var(--owo-bg-window); border: 1px solid var(--owo-border-subtle);
+}
+.track.mini { height: 6px; }
+.fill { height: 100%; border-radius: 3px; background: var(--owo-status-running); }
+.fill.normal { background: var(--owo-status-running); }
+.fill.elevated { background: var(--owo-status-attention); }
+.fill.critical { background: var(--owo-status-error); }
+.val-normal { color: var(--owo-status-running); }
+.val-elevated { color: var(--owo-status-attention); }
+.val-critical { color: var(--owo-status-error); }
+.cores { display: grid; grid-template-columns: 1fr; gap: 5px; }
+.cores.two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 14px; }
+.core-row, .proc-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; }
+.core-idx { width: 20px; flex-shrink: 0; text-align: right; color: var(--owo-text-muted); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+.core-pct { width: 42px; flex-shrink: 0; text-align: right; color: var(--owo-text-secondary); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+.proc-name { width: 132px; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--owo-text-primary); }
+.proc-rss { width: 96px; flex-shrink: 0; text-align: right; color: var(--owo-text-secondary); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+.bar-wrap { flex: 1; min-width: 0; }
+.pace-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding-top: 4px; font-size: 12px;
+}
+.keep-alive-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.keep-alive-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.keep-alive-badge { font-size: 14px; font-weight: 600; color: var(--owo-text-secondary); }
+.keep-alive-badge.on { color: var(--owo-status-running); }
+.keep-alive-sub { font-size: 11.5px; color: var(--owo-text-muted); }
+.session-list { display: flex; flex-direction: column; gap: 6px; }
+.session-item {
+  width: 100%; justify-content: space-between; text-align: left; padding: 7px 10px;
+  background: var(--owo-bg-panel); border: 1px solid var(--owo-border-subtle); border-radius: 7px;
+}
+.session-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.session-title { font-size: 12px; font-weight: 500; color: var(--owo-text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-cwd { font-size: 11px; color: var(--owo-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.footer {
+  flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 7px 18px; background: var(--owo-bg-panel); border-top: 1px solid var(--owo-border-subtle);
+  font-size: 11.5px; color: var(--owo-text-muted);
+}
+</style>
+</head>
+<body data-owo-surface="system-monitor">
+<div id="app">
+  <header class="toolbar">
+    <div class="toolbar-left">
+      <span class="kbd-pill">⌘S</span>
+      <h1 class="title">System Monitor</h1>
+    </div>
+    <div class="toolbar-right">
+      <button id="header-keep-alive-btn" type="button">Keep Alive: Off</button>
+      <button id="refresh-btn" type="button">Refresh</button>
+    </div>
+  </header>
+  <nav id="host-bar" class="host-bar" aria-label="Hosts"></nav>
+  <main id="content" class="content"></main>
+  <footer class="footer">
+    <span>←→ / Tab Switch Host · Esc Close · 1s live refresh (0 Hz when unfocused)</span>
+    <span id="footer-status">Waiting for live state…</span>
+  </footer>
+</div>
+<script>
+(function() {
+  const SURFACE = "system-monitor";
+  const hostBarEl = document.getElementById("host-bar");
+  const contentEl = document.getElementById("content");
+  const headerKeepAliveBtn = document.getElementById("header-keep-alive-btn");
+  const refreshBtn = document.getElementById("refresh-btn");
+  const footerStatusEl = document.getElementById("footer-status");
+
+  let latestSnapshot = null;
+
+  function postIpc(msg) {
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(msg));
+    }
+  }
+
+  function postAction(name, payload) {
+    postIpc({ type: "action", surface: SURFACE, name: name, payload: payload === undefined ? null : payload });
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function makeGaugeBar(percent, level, mini) {
+    const track = el("div", mini ? "track mini" : "track");
+    const fill = el("div", "fill " + (level || "normal"));
+    const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+    fill.style.width = clamped.toFixed(1) + "%";
+    track.appendChild(fill);
+    return track;
+  }
+
+  function makeLabeledGauge(label, valueText, percent, level, colorValue) {
+    const wrap = el("div", "gauge");
+    const head = el("div", "gauge-head");
+    head.appendChild(el("span", "gauge-label", label));
+    const valClass = colorValue ? "gauge-val val-" + (level || "normal") : "gauge-val";
+    head.appendChild(el("span", valClass, valueText));
+    wrap.appendChild(head);
+    wrap.appendChild(makeGaugeBar(percent, level, false));
+    return wrap;
+  }
+
+  function makeCard(title) {
+    const card = el("section", "card");
+    card.appendChild(el("div", "card-title", title));
+    return card;
+  }
+
+  function renderHostBar(snapshot) {
+    hostBarEl.textContent = "";
+    const hosts = Array.isArray(snapshot.hosts) ? snapshot.hosts : [];
+    hosts.forEach(function(host) {
+      const btn = el("button", host.selected ? "active" : "");
+      btn.type = "button";
+      btn.setAttribute("data-host-id", host.id);
+      btn.appendChild(el("span", "dot " + (host.status || "disconnected")));
+      btn.appendChild(el("span", "", host.label || host.id));
+      if (host.session_count > 0) {
+        btn.appendChild(el("span", "badge-count", host.session_count));
+      }
+      btn.addEventListener("click", function() {
+        postAction("select_host", { host_id: host.id });
+      });
+      hostBarEl.appendChild(btn);
+    });
+  }
+
+  function renderCpuCard(metrics) {
+    const cpu = metrics.cpu || {};
+    const cores = Array.isArray(cpu.per_core) ? cpu.per_core : [];
+    const card = makeCard("CPU (" + (cpu.core_count || cores.length) + " cores)");
+    const globalPct = Number(cpu.global_percent) || 0;
+    card.appendChild(makeLabeledGauge("Total", globalPct.toFixed(1) + "%", globalPct, cpu.global_level, true));
+
+    if (cores.length > 0) {
+      const grid = el("div", cores.length > 8 ? "cores two-col" : "cores");
+      cores.forEach(function(core) {
+        const row = el("div", "core-row");
+        row.appendChild(el("span", "core-idx", core.index));
+        const barWrap = el("div", "bar-wrap");
+        barWrap.appendChild(makeGaugeBar(core.percent, core.level, true));
+        row.appendChild(barWrap);
+        row.appendChild(el("span", "core-pct", (Number(core.percent) || 0).toFixed(1) + "%"));
+        grid.appendChild(row);
+      });
+      card.appendChild(grid);
+    }
+    return card;
+  }
+
+  function renderMemoryCard(metrics) {
+    const mem = metrics.memory || {};
+    const card = makeCard("MEMORY");
+    const ramPct = Number(mem.ram_percent) || 0;
+    const swapPct = Number(mem.swap_percent) || 0;
+    card.appendChild(makeLabeledGauge(
+      "RAM",
+      (mem.ram_used_label || "0B") + " / " + (mem.ram_total_label || "0B") + " (" + ramPct.toFixed(0) + "%)",
+      ramPct,
+      mem.ram_level,
+      false
+    ));
+    card.appendChild(makeLabeledGauge(
+      "SWAP",
+      (mem.swap_used_label || "0B") + " / " + (mem.swap_total_label || "0B") + " (" + swapPct.toFixed(0) + "%)",
+      swapPct,
+      mem.swap_level,
+      false
+    ));
+    return card;
+  }
+
+  function renderProcessesCard(metrics) {
+    const mem = metrics.memory || {};
+    const card = makeCard("MEMORY BY PROCESS (of " + (mem.ram_total_label || "0B") + ")");
+    const procs = Array.isArray(metrics.top_processes) ? metrics.top_processes : [];
+    if (procs.length === 0) {
+      card.appendChild(el("div", "empty-note", "No process memory samples available."));
+      return card;
+    }
+    procs.forEach(function(proc) {
+      const row = el("div", "proc-row");
+      row.appendChild(el("span", "proc-name", proc.name));
+      const barWrap = el("div", "bar-wrap");
+      barWrap.appendChild(makeGaugeBar(proc.bar_percent, proc.level, true));
+      row.appendChild(barWrap);
+      row.appendChild(el("span", "proc-rss", (proc.rss_label || "0B") + " " + (Number(proc.percent) || 0).toFixed(1) + "%"));
+      card.appendChild(row);
+    });
+    return card;
+  }
+
+  function renderStorageCard(metrics) {
+    const card = makeCard("STORAGE");
+    const vols = Array.isArray(metrics.storage) ? metrics.storage : [];
+    if (vols.length === 0) {
+      card.appendChild(el("div", "empty-note", "No mounted volumes reported."));
+      return card;
+    }
+    vols.forEach(function(vol) {
+      const pct = Number(vol.used_percent) || 0;
+      card.appendChild(makeLabeledGauge(
+        vol.mount_point,
+        (vol.used_label || "0B") + " / " + (vol.total_label || "0B") + " (" + pct.toFixed(0) + "%)",
+        pct,
+        vol.level,
+        false
+      ));
+    });
+    return card;
+  }
+
+  function renderAgentUsageCard(metrics) {
+    const usage = metrics.agent_usage || { state: "missing" };
+    const title = usage.state === "available" && usage.stale
+      ? "AGENT USAGE (stale " + usage.stale_mins + "m)"
+      : "AGENT USAGE";
+    const card = makeCard(title);
+    if (usage.state === "missing") {
+      card.appendChild(el("div", "empty-note", "No usage cached — needs a live Claude session"));
+      return card;
+    }
+    if (usage.state === "unreadable") {
+      card.appendChild(el("div", "empty-note", "Usage row unreadable — statusline format changed?"));
+      return card;
+    }
+    const fivePct = Number(usage.five_hour_percent) || 0;
+    const sevenPct = Number(usage.seven_day_percent) || 0;
+    card.appendChild(makeLabeledGauge("5h Window", fivePct.toFixed(0) + "% \u00b7 \u21ba" + (usage.five_hour_reset || ""), fivePct, usage.five_hour_level, false));
+    card.appendChild(makeLabeledGauge("7d Window", sevenPct.toFixed(0) + "% \u00b7 \u21ba" + (usage.seven_day_reset || ""), sevenPct, usage.seven_day_level, false));
+    const paceRow = el("div", "pace-row");
+    const paceLeft = el("span", "", "Pace ");
+    const paceVal = el("strong", "val-" + (usage.pace_level || "normal"), (usage.pace_percent >= 0 ? "+" : "") + usage.pace_percent + "%");
+    paceLeft.appendChild(paceVal);
+    paceRow.appendChild(paceLeft);
+    paceRow.appendChild(el("span", "val-" + (usage.pace_level || "normal"), usage.pace_mood_label || ""));
+    card.appendChild(paceRow);
+    return card;
+  }
+
+  function renderKeepAliveCard(keepAlive) {
+    const ka = keepAlive || { enabled: false, headline: "", badge: "Keep Alive: Off" };
+    const card = makeCard("KEEP ALIVE");
+    const row = el("div", "keep-alive-row");
+    const main = el("div", "keep-alive-main");
+    main.appendChild(el("div", ka.enabled ? "keep-alive-badge on" : "keep-alive-badge", ka.badge));
+    main.appendChild(el("div", "keep-alive-sub", ka.headline));
+    row.appendChild(main);
+    const btn = el("button", ka.enabled ? "active" : "", ka.enabled ? "Turn Off" : "Turn On");
+    btn.type = "button";
+    btn.addEventListener("click", function() {
+      postAction("toggle_keep_alive");
+    });
+    row.appendChild(btn);
+    card.appendChild(row);
+    return card;
+  }
+
+  function renderHostSessionsCard(snapshot) {
+    const sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : [];
+    const card = makeCard("SESSIONS ON " + String(snapshot.selected_host_id || "local").toUpperCase() + " (" + sessions.length + ")");
+    if (sessions.length === 0) {
+      card.appendChild(el("div", "empty-note", "No active Sessions on this Host."));
+      return card;
+    }
+    const list = el("div", "session-list");
+    sessions.forEach(function(session) {
+      const btn = el("button", "session-item");
+      btn.type = "button";
+      const left = el("div", "session-left");
+      left.appendChild(el("span", "dot " + (session.status || "idle")));
+      left.appendChild(el("span", "session-title", session.title || ("Session #" + session.id)));
+      btn.appendChild(left);
+      if (session.working_directory) {
+        btn.appendChild(el("span", "session-cwd", session.working_directory));
+      }
+      btn.addEventListener("click", function() {
+        postIpc({ type: "focus_session", session_id: session.id });
+      });
+      list.appendChild(btn);
+    });
+    card.appendChild(list);
+    return card;
+  }
+
+  function render(snapshot) {
+    latestSnapshot = snapshot;
+    const ka = snapshot.keep_alive || {};
+    headerKeepAliveBtn.textContent = ka.badge || "Keep Alive: Off";
+    headerKeepAliveBtn.className = ka.enabled ? "keep-alive-on" : "";
+    renderHostBar(snapshot);
+
+    contentEl.textContent = "";
+    const hostId = snapshot.selected_host_id || "local";
+    if (snapshot.metrics) {
+      if (snapshot.error) {
+        contentEl.appendChild(el("div", "banner", snapshot.error));
+      }
+      const grid = el("div", "grid");
+      const left = el("div", "col");
+      left.appendChild(renderCpuCard(snapshot.metrics));
+      left.appendChild(renderMemoryCard(snapshot.metrics));
+      left.appendChild(renderProcessesCard(snapshot.metrics));
+      const right = el("div", "col");
+      right.appendChild(renderStorageCard(snapshot.metrics));
+      right.appendChild(renderAgentUsageCard(snapshot.metrics));
+      right.appendChild(renderKeepAliveCard(snapshot.keep_alive));
+      right.appendChild(renderHostSessionsCard(snapshot));
+      grid.appendChild(left);
+      grid.appendChild(right);
+      contentEl.appendChild(grid);
+    } else if (snapshot.error) {
+      contentEl.appendChild(el("div", "banner", "Unable to collect metrics for `" + hostId + "`: " + snapshot.error));
+      contentEl.appendChild(renderKeepAliveCard(snapshot.keep_alive));
+      contentEl.appendChild(renderHostSessionsCard(snapshot));
+    } else {
+      const loadingCard = makeCard("TELEMETRY");
+      loadingCard.appendChild(el("div", "empty-note", "Collecting live metrics for `" + hostId + "`\u2026"));
+      contentEl.appendChild(loadingCard);
+      contentEl.appendChild(renderKeepAliveCard(snapshot.keep_alive));
+      contentEl.appendChild(renderHostSessionsCard(snapshot));
+    }
+
+    footerStatusEl.textContent = snapshot.loading ? ("Polling " + hostId + "\u2026") : ("Host: " + hostId);
+  }
+
+  function cycleHost(forward) {
+    if (!latestSnapshot || !Array.isArray(latestSnapshot.hosts) || latestSnapshot.hosts.length <= 1) {
+      return;
+    }
+    const hosts = latestSnapshot.hosts;
+    const idx = hosts.findIndex(function(h) { return h.id === latestSnapshot.selected_host_id; });
+    const current = idx >= 0 ? idx : 0;
+    const next = forward ? (current + 1) % hosts.length : (current === 0 ? hosts.length - 1 : current - 1);
+    postAction("select_host", { host_id: hosts[next].id });
+  }
+
+  headerKeepAliveBtn.addEventListener("click", function() {
+    postAction("toggle_keep_alive");
+  });
+  refreshBtn.addEventListener("click", function() {
+    postAction("refresh");
+  });
+  window.addEventListener("keydown", function(ev) {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) {
+      return;
+    }
+    if (ev.key === "Escape" && !ev.shiftKey) {
+      ev.preventDefault();
+      postIpc({ type: "close_surface", surface: SURFACE });
+    } else if ((ev.key === "ArrowRight" && !ev.shiftKey) || (ev.key === "Tab" && !ev.shiftKey)) {
+      ev.preventDefault();
+      cycleHost(true);
+    } else if ((ev.key === "ArrowLeft" && !ev.shiftKey) || (ev.key === "Tab" && ev.shiftKey)) {
+      ev.preventDefault();
+      cycleHost(false);
+    }
+  });
+
+  window.__owoMuxPost = postIpc;
+  window.__owoMuxUpdate = render;
   postIpc({ type: "ready", surface: SURFACE });
 })();
 </script>

@@ -484,6 +484,15 @@ fn mcp_settings_keep_alive_and_navigate_system_monitor_round_trip() -> TestResul
             .and_then(JsonValue::as_bool),
         Some(true)
     );
+    let state_open = server.execute(ControlCommand::GetState)?;
+    assert!(
+        state_open
+            .get("sessions")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|sessions| sessions.iter().any(|s| {
+                s.get("title").and_then(JsonValue::as_str) == Some("System Monitor")
+            }))
+    );
 
     let close_resp = server.execute(ControlCommand::NavigateUi {
         target: UiNavigationTarget::SystemMonitor { open: false },
@@ -496,6 +505,15 @@ fn mcp_settings_keep_alive_and_navigate_system_monitor_round_trip() -> TestResul
             .and_then(|ui| ui.get("system_monitor_open"))
             .and_then(JsonValue::as_bool),
         Some(false)
+    );
+    let state_closed = server.execute(ControlCommand::GetState)?;
+    assert!(
+        !state_closed
+            .get("sessions")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|sessions| sessions.iter().any(|s| {
+                s.get("title").and_then(JsonValue::as_str) == Some("System Monitor")
+            }))
     );
 
     server

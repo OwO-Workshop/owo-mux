@@ -1390,3 +1390,218 @@ fn build_session_tracker_webview_snapshot_projects_active_unattached_and_history
     assert!(!html.contains("innerHTML"));
     Ok(())
 }
+
+#[test]
+fn system_monitor_webview_action_parses_valid_actions_and_rejects_invalid_inputs()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+
+    use owo_mux_core::{HostId, JsonValue, SystemMonitorWebViewAction};
+
+    assert_eq!(
+        SystemMonitorWebViewAction::from_built_in_action("refresh", &JsonValue::Null)?,
+        SystemMonitorWebViewAction::Refresh
+    );
+    assert_eq!(
+        SystemMonitorWebViewAction::from_built_in_action("toggle_keep_alive", &JsonValue::Null)?,
+        SystemMonitorWebViewAction::ToggleKeepAlive
+    );
+
+    let mut select_payload = BTreeMap::new();
+    select_payload.insert("host_id".into(), JsonValue::String("devbox".into()));
+    assert_eq!(
+        SystemMonitorWebViewAction::from_built_in_action(
+            "select_host",
+            &JsonValue::Object(select_payload),
+        )?,
+        SystemMonitorWebViewAction::SelectHost {
+            host_id: HostId::new("devbox"),
+        }
+    );
+
+    let mut blank_host = BTreeMap::new();
+    blank_host.insert("host_id".into(), JsonValue::String("   ".into()));
+    assert!(
+        SystemMonitorWebViewAction::from_built_in_action(
+            "select_host",
+            &JsonValue::Object(blank_host),
+        )
+        .is_err()
+    );
+    assert!(
+        SystemMonitorWebViewAction::from_built_in_action("select_host", &JsonValue::Null).is_err()
+    );
+    assert!(
+        SystemMonitorWebViewAction::from_built_in_action("unknown_action", &JsonValue::Null)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn build_system_monitor_webview_snapshot_projects_telemetry_hosts_keep_alive_and_sessions()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_mux_core::{
+        AgentUsageMetrics, CockpitController, CpuMetrics, Host, HostConnectionStatus, HostId,
+        MemoryMetrics, MuxBuiltInSurface, ProcessMemoryEntry, SessionStatus, StorageVolume,
+        SystemMetricsSnapshot, SystemMonitorHostSummary, SystemMonitorSnapshotInput, ThemeColors,
+        ThemePreset, UsageCacheState, build_system_monitor_webview_snapshot,
+        render_built_in_surface_html,
+    };
+
+    let local_id = HostId::new("local");
+    let remote_id = HostId::new("txbot-1");
+    let mut controller = CockpitController::new(Host::local(local_id.clone(), "mac-mini"));
+    controller.register_host(Host::remote_ssh(
+        remote_id.clone(),
+        "txbot-1",
+        "txbot-1",
+    ))?;
+    let local_sid = controller.create_session(&local_id, "Build Agent".into(), None)?;
+    controller.set_session_status(local_sid, SessionStatus::Running)?;
+    let _remote_sid = controller.create_session(&remote_id, "Remote Monitor".into(), None)?;
+    let (_sysmon_sid, _) =
+        controller.open_built_in_webview_session(&local_id, MuxBuiltInSurface::SystemMonitor)?;
+
+    let metrics = SystemMetricsSnapshot {
+        host_id: local_id.clone(),
+        collected_at_epoch_secs: 2_000,
+        cpu: CpuMetrics {
+            global_percent: 42.5,
+            per_core_percent: vec![20.0, 65.0, 90.0],
+        },
+        memory: MemoryMetrics {
+            ram_used_bytes: 16 * 1024 * 1024 * 1024,
+            ram_total_bytes: 32 * 1024 * 1024 * 1024,
+            swap_used_bytes: 1024 * 1024 * 1024,
+            swap_total_bytes: 4 * 1024 * 1024 * 1024,
+        },
+        top_processes: vec![ProcessMemoryEntry {
+            name: "rust-analyzer".into(),
+            rss_bytes: 4 * 1024 * 1024 * 1024,
+        }],
+        storage: vec![StorageVolume {
+            mount_point: "/Volumes/Tabletop".into(),
+            used_bytes: 900 * 1024 * 1024 * 1024,
+            total_bytes: 1_800 * 1024 * 1024 * 1024,
+        }],
+        agent_usage: UsageCacheState::Available(AgentUsageMetrics {
+            epoch_secs: 1_900,
+            five_hour_percent: 38.0,
+            five_hour_reset: "2h10m".into(),
+            seven_day_percent: 55.0,
+            seven_day_reset: "4d".into(),
+            pace_percent: 12,
+            five_hour_disabled: false,
+        }),
+        raw_cpu_ticks: None,
+    };
+    let mut keep_alive_ctrl = owo_mux_core::KeepAliveController::new(
+        owo_mux_core::SimPowerAssertion::new(owo_mux_core::PowerEnvironment::default()),
+    );
+    keep_alive_ctrl.enable()?;
+    let keep_alive = keep_alive_ctrl.summary(controller.hosts(), controller.sessions());
+
+    let host_summaries = vec![
+        SystemMonitorHostSummary {
+            id: local_id.clone(),
+            label: "mac-mini".into(),
+            connection_status: HostConnectionStatus::Local,
+        },
+        SystemMonitorHostSummary {
+            id: remote_id.clone(),
+            label: "txbot-1".into(),
+            connection_status: HostConnectionStatus::Connected,
+        },
+    ];
+
+    let snapshot = build_system_monitor_webview_snapshot(&SystemMonitorSnapshotInput {
+        theme: "midnight",
+        selected_host_id: &local_id,
+        hosts: &host_summaries,
+        snapshot: Some(&metrics),
+        error: None,
+        loading: false,
+        keep_alive_summary: &keep_alive,
+        keep_alive_awake_secs: Some(3_660),
+        sessions: controller.sessions(),
+    });
+
+    assert_eq!(
+        snapshot.get("surface").and_then(|v| v.as_str()),
+        Some("system-monitor")
+    );
+    assert_eq!(
+        snapshot.get("selected_host_id").and_then(|v| v.as_str()),
+        Some("local")
+    );
+    assert_eq!(
+        snapshot
+            .get("hosts")
+            .and_then(|v| v.as_array())
+            .map(<[_]>::len),
+        Some(2)
+    );
+    assert_eq!(
+        snapshot
+            .get("keep_alive")
+            .and_then(|v| v.get("enabled"))
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        snapshot
+            .get("metrics")
+            .and_then(|v| v.get("cpu"))
+            .and_then(|v| v.get("core_count"))
+            .and_then(|v| v.as_u64()),
+        Some(3)
+    );
+    assert_eq!(
+        snapshot
+            .get("metrics")
+            .and_then(|v| v.get("top_processes"))
+            .and_then(|v| v.as_array())
+            .map(<[_]>::len),
+        Some(1)
+    );
+    assert_eq!(
+        snapshot
+            .get("metrics")
+            .and_then(|v| v.get("storage"))
+            .and_then(|v| v.as_array())
+            .map(<[_]>::len),
+        Some(1)
+    );
+    assert_eq!(
+        snapshot
+            .get("metrics")
+            .and_then(|v| v.get("agent_usage"))
+            .and_then(|v| v.get("state"))
+            .and_then(|v| v.as_str()),
+        Some("available")
+    );
+    // Only non-SystemMonitor sessions on the selected host (`local`) appear in the host sessions list.
+    let host_sessions = snapshot
+        .get("sessions")
+        .and_then(|v| v.as_array())
+        .ok_or("missing sessions array")?;
+    assert_eq!(host_sessions.len(), 1);
+    assert_eq!(
+        host_sessions[0].get("title").and_then(|v| v.as_str()),
+        Some("Build Agent")
+    );
+
+    let html = render_built_in_surface_html(
+        MuxBuiltInSurface::SystemMonitor,
+        ThemeColors::from_preset(ThemePreset::Midnight),
+    );
+    assert!(html.contains("System Monitor"));
+    assert!(html.contains("select_host"));
+    assert!(html.contains("toggle_keep_alive"));
+    assert!(html.contains("focus_session"));
+    assert!(html.contains("window.__owoMuxUpdate"));
+    assert!(html.contains("window.ipc.postMessage"));
+    assert!(!html.contains("innerHTML"));
+    Ok(())
+}
