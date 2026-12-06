@@ -13,9 +13,11 @@ mod tickets;
 mod toast_overlay;
 mod transcripts;
 
+use std::sync::{Arc, OnceLock};
+
 use gpui::{
-    AnyView, App, Context, CursorStyle, FontWeight, MouseButton, Render, SharedString, Window, div,
-    prelude::*, px, rgb,
+    AnyView, App, Context, CursorStyle, Div, FontWeight, ImageSource, MouseButton, ObjectFit,
+    Render, RenderImage, SharedString, Stateful, Window, div, img, prelude::*, px, rgb,
 };
 use owo_mux_core::{
     CockpitController, ContextDrawerTileInputs, ContextDrawerWasmPluginSummary, ContextPluginId,
@@ -24,6 +26,7 @@ use owo_mux_core::{
     context_tile_row_ranges,
 };
 
+use crate::buddy_sprites::{SpriteError, build_render_image_from_rgba, decode_rgba_png};
 use crate::cockpit_shell::CockpitShell;
 use crate::theme;
 
@@ -97,6 +100,63 @@ const DOCUMENT_ICON_LINE_WIDTHS_PX: [f32; 2] = [6.0, 4.0];
 const DICTATION_WAVEFORM_BAR_HEIGHTS_PX: [f32; 4] = [6.0, 12.0, 9.0, 5.0];
 /// Font size in logical pixels for micro-labels such as the WASM plugin revision badge.
 const CONTEXT_MICRO_LABEL_FONT_PX: f32 = 10.5;
+/// Embedded canonical OwO Mux app icon (`docs/logo.png`, 512×512 8-bit RGBA PNG).
+const PRODUCT_LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../../docs/logo.png");
+/// Logical width and height in pixels of the top-right OwO Mux product logo badge.
+const PRODUCT_LOGO_SIZE_PX: f32 = 28.0;
+/// Top inset in logical pixels vertically centering the product logo inside the 56 px top band.
+const PRODUCT_LOGO_TOP_INSET_PX: f32 =
+    (theme::PANEL_HEADER_HEIGHT_PX - PRODUCT_LOGO_SIZE_PX) / 2.0;
+/// Right inset in logical pixels aligning the floating center-column logo with the Right Drawer header (`px_3`).
+const PRODUCT_LOGO_RIGHT_INSET_PX: f32 = 12.0;
+
+static PRODUCT_LOGO_RENDER_IMAGE: OnceLock<Result<Arc<RenderImage>, SpriteError>> = OnceLock::new();
+
+/// Decodes and caches the embedded OwO Mux product logo once as a GPUI BGRA8 `RenderImage`.
+fn cached_product_logo_render_image() -> Result<Arc<RenderImage>, SpriteError> {
+    PRODUCT_LOGO_RENDER_IMAGE
+        .get_or_init(|| {
+            // shortcut: buddy_sprites caps PNG decode/render at 512 px; decode directly if docs/logo.png exceeds 512 px.
+            let result = decode_rgba_png(PRODUCT_LOGO_PNG_BYTES).and_then(|rgba| {
+                build_render_image_from_rgba(&rgba.rgba, rgba.width, rgba.height, 1)
+            });
+            if let Err(err) = &result {
+                eprintln!("owo-mux failed to decode embedded product logo: {err}");
+            }
+            result
+        })
+        .clone()
+}
+
+/// Renders the crisp `#owo-mux-product-logo` image badge when the embedded logo decoded cleanly.
+fn render_product_logo_badge() -> Option<Stateful<Div>> {
+    let image = cached_product_logo_render_image().ok()?;
+    Some(
+        div()
+            .id("owo-mux-product-logo")
+            .flex_shrink_0()
+            .w(px(PRODUCT_LOGO_SIZE_PX))
+            .h(px(PRODUCT_LOGO_SIZE_PX))
+            .rounded_md()
+            .overflow_hidden()
+            .child(
+                img(ImageSource::Render(image))
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            ),
+    )
+}
+
+/// Renders the non-blocking top-right product logo overlay inside `#center-column` when the Right
+/// Context Drawer is closed, aligned vertically inside the 56 px top band.
+pub(crate) fn render_center_column_product_logo_overlay() -> Option<impl IntoElement + use<>> {
+    Some(
+        render_product_logo_badge()?
+            .absolute()
+            .top(px(PRODUCT_LOGO_TOP_INSET_PX))
+            .right(px(PRODUCT_LOGO_RIGHT_INSET_PX)),
+    )
+}
 
 /// Reusable theme-aware GPUI hover tooltip view shared across Sidebar, Buddy picker, and upcoming rail/palette controls (`RULE-027`).
 ///
@@ -215,7 +275,8 @@ const fn plugin_status_dot_color(dot: ContextPluginStatusDot, colors: ThemeColor
 }
 
 /// Renders the collapsible Context Drawer with a draggable left-edge resize handle,
-/// a flush top Plugin Tile Grid starting at `y = 0`, and the active plugin's panel body underneath.
+/// a 56 px header with the right-aligned OwO Mux product logo, the Plugin Tile Grid underneath,
+/// and the active plugin's panel body.
 pub(crate) fn render_right_drawer(
     controller: &CockpitController,
     props: RightDrawerProps<'_>,
@@ -259,6 +320,20 @@ pub(crate) fn render_right_drawer(
     let total_slots = tiles.len();
     let cols = context_tile_grid_columns(total_slots, props.width_px);
     let row_ranges = context_tile_row_ranges(total_slots, cols);
+
+    let header = div()
+        .id("right-drawer-header")
+        .flex_shrink_0()
+        .w_full()
+        .h(px(theme::PANEL_HEADER_HEIGHT_PX))
+        .px_3()
+        .border_b_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .when_some(render_product_logo_badge(), |el, logo| el.child(logo));
 
     let mut tile_grid = div()
         .id("context-drawer-plugin-tile-grid")
@@ -362,6 +437,7 @@ pub(crate) fn render_right_drawer(
                 .min_h_0()
                 .flex()
                 .flex_col()
+                .child(header)
                 .child(tile_grid)
                 .child(
                     div()
@@ -761,9 +837,11 @@ mod tests {
     use super::{
         CONTEXT_TILE_HEIGHT_PX, CONTEXT_TILE_ICON_SIZE_PX, ContextTileIconKind,
         DICTATION_WAVEFORM_BAR_HEIGHTS_PX, DOCUMENT_ICON_FOLD_SIZE_PX, DOCUMENT_ICON_HEIGHT_PX,
-        DOCUMENT_ICON_LINE_WIDTHS_PX, DOCUMENT_ICON_WIDTH_PX, SimpleTooltip,
-        TICKETS_ICON_BAR_WIDTHS_PX, context_plugin_tile_colors, context_plugin_tile_element_id,
-        context_tile_icon_kind, filter_valid_artifacts, valid_artifact_count,
+        DOCUMENT_ICON_LINE_WIDTHS_PX, DOCUMENT_ICON_WIDTH_PX, PRODUCT_LOGO_SIZE_PX,
+        PRODUCT_LOGO_TOP_INSET_PX, SimpleTooltip, TICKETS_ICON_BAR_WIDTHS_PX,
+        cached_product_logo_render_image, context_plugin_tile_colors,
+        context_plugin_tile_element_id, context_tile_icon_kind, filter_valid_artifacts,
+        valid_artifact_count,
     };
     use crate::theme;
 
@@ -942,5 +1020,27 @@ mod tests {
                 .iter()
                 .all(|&w| w > 0.0 && w <= DOCUMENT_ICON_WIDTH_PX - 2.0)
         );
+    }
+
+    #[test]
+    fn embedded_product_logo_decodes_with_valid_dimensions_and_caches_arc()
+    -> Result<(), crate::buddy_sprites::SpriteError> {
+        let first = cached_product_logo_render_image()?;
+        let second = cached_product_logo_render_image()?;
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "product logo RenderImage must be decoded once and reused across frames"
+        );
+        let size = first.size(0);
+        assert_eq!(size.width, gpui::DevicePixels(512));
+        assert_eq!(size.height, gpui::DevicePixels(512));
+        const {
+            assert!(
+                PRODUCT_LOGO_TOP_INSET_PX >= 0.0
+                    && PRODUCT_LOGO_TOP_INSET_PX + PRODUCT_LOGO_SIZE_PX
+                        <= theme::PANEL_HEADER_HEIGHT_PX
+            );
+        }
+        Ok(())
     }
 }

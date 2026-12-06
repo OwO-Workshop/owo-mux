@@ -149,8 +149,9 @@ use crate::panels::{
     compute_artifact_preview_layout, detect_completed_tickets, detect_installed_agents,
     drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
     render_ambient_sliver, render_ambient_style_popover_overlay, render_buddy_character_picker,
-    render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
-    render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
+    render_center_column_product_logo_overlay, render_center_stage_webview_panel,
+    render_command_palette, render_debug_hud_left_overlay, render_debug_hud_right_overlay,
+    render_right_drawer, render_runbook_step_popover,
     render_session_tracker, render_sidebar_panel, render_status_bar, render_system_monitor_modal,
     render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
     sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
@@ -20218,11 +20219,19 @@ impl Render for CockpitShell {
             colors,
             cx,
         );
+        let show_center_column_logo =
+            !right_drawer_open && (ambient_visible || self.center_webview.is_terminal());
         let debug_hud_overlays = (self.app_settings.debug_mode && self.debug_hud_open).then(|| {
             let hud_snapshot = self.build_debug_hud_snapshot(now_ms);
             (
                 render_debug_hud_left_overlay(&hud_snapshot, ambient_visible, colors, window, cx),
-                render_debug_hud_right_overlay(&hud_snapshot, ambient_visible, colors, window, cx),
+                render_debug_hud_right_overlay(
+                    &hud_snapshot,
+                    ambient_visible || show_center_column_logo,
+                    colors,
+                    window,
+                    cx,
+                ),
             )
         });
         if let Some(start) = debug_render_start {
@@ -20347,6 +20356,12 @@ impl Render for CockpitShell {
                             .child(center_stage_panel)
                             .when_some(status_bar_element, |el, bar| el.child(bar))
                             .when_some(ambient_panel, |el, sliver| el.child(sliver))
+                            .when_some(
+                                show_center_column_logo
+                                    .then(render_center_column_product_logo_overlay)
+                                    .flatten(),
+                                |el, logo| el.child(logo),
+                            )
                             .when_some(ambient_popover_overlay, |el, popover| el.child(popover))
                             .when_some(debug_hud_overlays, |el, (left_hud, right_hud)| {
                                 el.child(left_hud).child(right_hud)
