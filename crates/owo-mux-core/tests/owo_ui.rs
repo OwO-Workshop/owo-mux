@@ -608,6 +608,7 @@ fn mux_built_in_surface_round_trips_and_parses_uris() -> Result<(), Box<dyn std:
             "Session Tracker",
             "/session-tracker",
         ),
+        (MuxBuiltInSurface::Ambient, "ambient", "Ambient", "/ambient"),
     ] {
         assert_eq!(surface.slug(), slug);
         assert_eq!(surface.as_str(), slug);
@@ -971,6 +972,179 @@ fn build_kanban_webview_snapshot_projects_four_columns_sync_and_selected_detail(
     assert!(html.contains("close_detail"));
     assert!(html.contains("dispatch_ticket"));
     assert!(html.contains("open_external_url"));
+    assert!(html.contains("window.__owoMuxUpdate"));
+    assert!(html.contains("window.ipc.postMessage"));
+    assert!(!html.contains("innerHTML"));
+    Ok(())
+}
+
+#[test]
+fn ambient_webview_action_parses_valid_actions_and_rejects_invalid_inputs()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+
+    use owo_mux_core::{AmbientPreset, AmbientWebViewAction, JsonValue};
+
+    assert_eq!(
+        AmbientWebViewAction::from_built_in_action("clear_preview", &JsonValue::Null)?,
+        AmbientWebViewAction::ClearPreview
+    );
+    assert_eq!(
+        AmbientWebViewAction::from_built_in_action("toggle_visible", &JsonValue::Null)?,
+        AmbientWebViewAction::ToggleVisible
+    );
+
+    let mut preset_payload = BTreeMap::new();
+    preset_payload.insert("preset".into(), JsonValue::String("game_of_life".into()));
+    let preset_obj = JsonValue::Object(preset_payload);
+    assert_eq!(
+        AmbientWebViewAction::from_built_in_action("preview_preset", &preset_obj)?,
+        AmbientWebViewAction::PreviewPreset {
+            preset: AmbientPreset::GameOfLife,
+        }
+    );
+    assert_eq!(
+        AmbientWebViewAction::from_built_in_action("select_preset", &preset_obj)?,
+        AmbientWebViewAction::SelectPreset {
+            preset: AmbientPreset::GameOfLife,
+        }
+    );
+
+    let mut custom_payload = BTreeMap::new();
+    custom_payload.insert("id".into(), JsonValue::String("sunset_tide".into()));
+    let custom_obj = JsonValue::Object(custom_payload);
+    assert_eq!(
+        AmbientWebViewAction::from_built_in_action("preview_custom", &custom_obj)?,
+        AmbientWebViewAction::PreviewCustom {
+            id: "sunset_tide".into(),
+        }
+    );
+    assert_eq!(
+        AmbientWebViewAction::from_built_in_action("select_custom", &custom_obj)?,
+        AmbientWebViewAction::SelectCustom {
+            id: "sunset_tide".into(),
+        }
+    );
+    assert_eq!(
+        AmbientWebViewAction::from_built_in_action("delete_custom", &custom_obj)?,
+        AmbientWebViewAction::DeleteCustom {
+            id: "sunset_tide".into(),
+        }
+    );
+
+    let mut bad_preset = BTreeMap::new();
+    bad_preset.insert("preset".into(), JsonValue::String("not_a_preset".into()));
+    assert!(
+        AmbientWebViewAction::from_built_in_action("select_preset", &JsonValue::Object(bad_preset))
+            .is_err()
+    );
+    let mut empty_id = BTreeMap::new();
+    empty_id.insert("id".into(), JsonValue::String("   ".into()));
+    assert!(
+        AmbientWebViewAction::from_built_in_action("delete_custom", &JsonValue::Object(empty_id))
+            .is_err()
+    );
+    assert!(
+        AmbientWebViewAction::from_built_in_action("preview_preset", &JsonValue::Null).is_err()
+    );
+    assert!(
+        AmbientWebViewAction::from_built_in_action("unknown_action", &JsonValue::Null).is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn build_ambient_webview_snapshot_projects_categories_presets_and_custom_ambients()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_mux_core::{
+        AmbientCategory, AmbientPreset, AmbientSnapshotInput, CustomAmbientSummary,
+        MuxBuiltInSurface, ThemeColors, ThemePreset, build_ambient_webview_snapshot,
+        render_built_in_surface_html,
+    };
+
+    let custom = vec![
+        CustomAmbientSummary {
+            id: "sunset_tide",
+            label: "Sunset Tide",
+        },
+        CustomAmbientSummary {
+            id: "neon_rain",
+            label: "Neon Rain",
+        },
+    ];
+    let snapshot = build_ambient_webview_snapshot(&AmbientSnapshotInput {
+        theme: "midnight",
+        visible: true,
+        active_preset: AmbientPreset::KoiPond,
+        active_custom_id: Some("sunset_tide"),
+        custom_ambients: &custom,
+    });
+
+    assert_eq!(
+        snapshot.get("surface").and_then(|v| v.as_str()),
+        Some("ambient")
+    );
+    assert_eq!(snapshot.get("theme").and_then(|v| v.as_str()), Some("midnight"));
+    assert_eq!(snapshot.get("visible").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        snapshot.get("active_preset").and_then(|v| v.as_str()),
+        Some("koi_pond")
+    );
+    assert_eq!(
+        snapshot.get("active_custom_id").and_then(|v| v.as_str()),
+        Some("sunset_tide")
+    );
+
+    let categories = snapshot
+        .get("categories")
+        .and_then(|v| v.as_array())
+        .ok_or("missing categories array")?;
+    assert_eq!(categories.len(), AmbientCategory::ALL.len());
+    let category_slugs: Vec<&str> = categories
+        .iter()
+        .filter_map(|c| c.get("slug").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(category_slugs, vec!["zen", "animation", "simulation"]);
+
+    let presets = snapshot
+        .get("presets")
+        .and_then(|v| v.as_array())
+        .ok_or("missing presets array")?;
+    assert_eq!(presets.len(), AmbientPreset::ALL.len());
+    for category in AmbientCategory::ALL {
+        let count = presets
+            .iter()
+            .filter(|p| p.get("category").and_then(|v| v.as_str()) == Some(category.slug()))
+            .count();
+        assert_eq!(count, 7, "expected 7 presets in category {}", category.slug());
+    }
+
+    let custom_out = snapshot
+        .get("custom_ambients")
+        .and_then(|v| v.as_array())
+        .ok_or("missing custom_ambients array")?;
+    assert_eq!(custom_out.len(), 2);
+    assert_eq!(
+        custom_out[0].get("id").and_then(|v| v.as_str()),
+        Some("sunset_tide")
+    );
+    assert_eq!(
+        custom_out[0].get("label").and_then(|v| v.as_str()),
+        Some("Sunset Tide")
+    );
+
+    let html = render_built_in_surface_html(
+        MuxBuiltInSurface::Ambient,
+        ThemeColors::from_preset(ThemePreset::Midnight),
+    );
+    assert!(html.contains("data-owo-surface=\"ambient\""));
+    assert!(html.contains("preview_preset"));
+    assert!(html.contains("preview_custom"));
+    assert!(html.contains("clear_preview"));
+    assert!(html.contains("select_preset"));
+    assert!(html.contains("select_custom"));
+    assert!(html.contains("toggle_visible"));
+    assert!(html.contains("delete_custom"));
     assert!(html.contains("window.__owoMuxUpdate"));
     assert!(html.contains("window.ipc.postMessage"));
     assert!(!html.contains("innerHTML"));

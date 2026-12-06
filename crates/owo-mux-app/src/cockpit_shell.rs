@@ -20,11 +20,13 @@ use gpui::{
 use owo_mux_core::{
     AMBIENT_TARGET_FPS, ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction,
     AgentContextSnapshot, AgentRegistry, AgyQuotaSnapshot, AmbientPreset, AmbientSliverState,
+    AmbientSnapshotInput, AmbientWebViewAction,
     AppSettings, ArtifactError, ArtifactOpenRoute, ArtifactResolver, ArtifactStateSnapshot,
     ArtifactTarget, AssetFileChange, AssetRegistry, AttentionColorUpdate, BridgesConfig,
     BuddyIconId, BuddySpriteCommand, BuiltInWebViewMessage, ClickCursorTrigger, CockpitController,
     CockpitRuntime, CockpitStateSnapshot, ConfiguredMuxApp, ContextDrawerWasmPluginSummary,
-    ContextPluginId, ControlCommand, ControlError, CoreError, CustomBuddyCharacter, CycleDirection,
+    ContextPluginId, ControlCommand, ControlError, CoreError, CustomAmbientSummary,
+    CustomBuddyCharacter, CycleDirection,
     DAILY_AUDIT_REFRESH_INTERVAL_MS, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
     DEBUG_MODE_REQUIRED_ERROR, DEFAULT_AGENT_FALLBACK, DEFAULT_SPEAK_LIST_LIMIT,
     DEFAULT_TERMINAL_FONT_SIZE_PX, DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode,
@@ -57,7 +59,8 @@ use owo_mux_core::{
     UsageCacheState, WebViewBounds, WindowsStateSnapshot,
     add_remote_host_to_config_path_with_legacy, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
-    artifact_kind_wire_name, build_attach_pane_palette_item, build_daily_audit_nudge_prompt,
+    artifact_kind_wire_name, build_ambient_webview_snapshot, build_attach_pane_palette_item,
+    build_daily_audit_nudge_prompt,
     build_reopen_session_palette_item, build_sidebar_app_menu_items, build_sidebar_menu_items,
     build_terminal_text_palette_items, build_ticket_dispatch_prompt,
     capture_closed_session_history_entry, capture_persisted_sessions_preserving_order,
@@ -152,7 +155,7 @@ use crate::panels::{
     artifact_row_subtitle, compute_artifact_preview_layout, detect_completed_tickets,
     detect_installed_agents, drop_slot_to_target_index, error_should_offer_configure_hosts,
     filter_valid_artifacts, project_panel_tickets_status_bar, render_ambient_sliver,
-    render_ambient_style_popover_overlay, render_buddy_character_picker,
+    render_buddy_character_picker,
     render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
     render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
     render_session_tracker, render_sidebar_panel, render_status_bar, render_system_monitor_modal,
@@ -3460,6 +3463,11 @@ impl CockpitShell {
             eprintln!("owo-mux failed to focus reattached remote session {session_id}: {err}");
         }
         self.dismiss_transient_overlays();
+        if !is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient)
+            && self.ambient_sliver.clear_preview()
+        {
+            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        }
         self.last_terminal_pointer_position = None;
         self.last_error = None;
         self.last_toasted_error = None;
@@ -4971,8 +4979,10 @@ impl CockpitShell {
                         {
                             self.ambient_sliver
                                 .set_custom_ambient(Arc::new(saved.clone()));
+                            self.push_ambient_webview_snapshot_if_active();
                             cx.notify();
                         } else {
+                            self.push_ambient_webview_snapshot_if_active();
                             cx.notify();
                         }
                         let mut out = BTreeMap::new();
@@ -4991,24 +5001,17 @@ impl CockpitShell {
                 )),
                 false,
             ),
-            ControlCommand::DeleteAmbient { id } => match self.assets.stage_ambient_removal(&id) {
-                Ok((removed, change)) => {
-                    self.enqueue_asset_change(change);
-                    let mut reset_to_builtin = false;
-                    let _ = self.ambient_sliver.clear_preview_if_custom(&id);
-                    if self.ambient_sliver.custom_ambient_id() == Some(id.as_str()) {
-                        self.ambient_sliver.clear_custom_ambient();
-                        self.persist_ambient_state_now();
-                        reset_to_builtin = true;
+            ControlCommand::DeleteAmbient { id } => {
+                match self.delete_custom_ambient_inner(&id, cx) {
+                    Ok((removed, reset_to_builtin)) => {
+                        let mut out = BTreeMap::new();
+                        out.insert("deleted".into(), JsonValue::String(removed.id));
+                        out.insert("reset_to_builtin".into(), JsonValue::Bool(reset_to_builtin));
+                        (Ok(JsonValue::Object(out)), true)
                     }
-                    cx.notify();
-                    let mut out = BTreeMap::new();
-                    out.insert("deleted".into(), JsonValue::String(removed.id));
-                    out.insert("reset_to_builtin".into(), JsonValue::Bool(reset_to_builtin));
-                    (Ok(JsonValue::Object(out)), true)
+                    Err(err) => (Err(ControlError::Asset(err)), false),
                 }
-                Err(err) => (Err(ControlError::Asset(err)), false),
-            },
+            }
             ControlCommand::CreateBuddySprite {
                 id,
                 label,
@@ -6460,7 +6463,6 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
-        self.ambient_sliver.set_picker_open(false);
         match result {
             Ok(session_id) => {
                 if let Some(host_id) = self
@@ -6519,7 +6521,6 @@ impl CockpitShell {
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
         self.sidebar_drag = None;
-        self.ambient_sliver.set_picker_open(false);
         self.dismiss_artifact_hover_preview_internal();
         let cleared_confirm =
             clear_close_confirm_for_session(&mut self.close_confirm_modal, session_id);
@@ -6529,6 +6530,15 @@ impl CockpitShell {
             .controller()
             .session(session_id)
             .is_some_and(|session| session.built_in_webview == Some(MuxBuiltInSurface::Kanban));
+        if self
+            .runtime
+            .controller()
+            .session(session_id)
+            .is_some_and(|session| session.built_in_webview == Some(MuxBuiltInSurface::Ambient))
+            && self.ambient_sliver.clear_preview()
+        {
+            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        }
         let local_host_id = self.runtime.local_host_id().clone();
         let closed_history_entry = capture_closed_session_history_entry(
             self.runtime.controller(),
@@ -6621,7 +6631,6 @@ impl CockpitShell {
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
         self.sidebar_drag = None;
-        self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
         self.hovered_terminal_link = None;
         self.tickets.dismiss_runbook_popover();
@@ -6729,6 +6738,12 @@ impl CockpitShell {
             );
         }
         self.dismiss_transient_overlays();
+        if active_changed
+            && !is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient)
+            && self.ambient_sliver.clear_preview()
+        {
+            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        }
         self.last_terminal_pointer_position = None;
         if let Some(active_id) = self.runtime.controller().active_session_id()
             && self.toasts.dismiss_for_session(active_id)
@@ -7276,7 +7291,6 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.sidebar_drag = None;
-        self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
         self.hovered_terminal_link = None;
         self.tickets.dismiss_runbook_popover();
@@ -7614,6 +7628,8 @@ impl CockpitShell {
         let (settings_open, settings_tab) = mux_settings_ui_state(self.runtime.controller());
         let kanban_open =
             is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban);
+        let ambient_picker_open =
+            is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient);
         UiStateSnapshot {
             settings_open,
             settings_tab,
@@ -7623,7 +7639,7 @@ impl CockpitShell {
                 .flatten(),
             command_palette_open: self.command_palette.is_some(),
             icon_picker_open: self.buddy_picker.is_some(),
-            ambient_picker_open: self.ambient_sliver.is_picker_open(),
+            ambient_picker_open,
             system_monitor_open: self.system_monitor.is_some(),
             session_tracker_open: self.session_tracker.is_some(),
             runbook_popover_ticket_id: self.tickets.active_runbook_popover_ticket_id().cloned(),
@@ -7935,19 +7951,13 @@ impl CockpitShell {
                 )
             }
             UiNavigationTarget::AmbientPicker { open } => {
-                if open {
-                    self.close_full_window_modals_immediately(cx);
-                    self.dismiss_transient_overlays();
-                    if !self.ambient_sliver.is_visible() {
-                        if let Err(err) = self.ambient_sliver.set_visible(true) {
-                            return (Err(ControlError::Core(err)), false);
-                        }
-                        self.persist_ambient_state_now();
-                    }
-                    let _ = self.ambient_sliver.set_picker_open(true);
-                    self.reschedule_deadline_timer(cx);
+                let result = if open {
+                    self.open_ambient_picker_inner(None, cx)
                 } else {
-                    let _ = self.ambient_sliver.set_picker_open(false);
+                    self.close_ambient_picker_inner(cx)
+                };
+                if let Err(err) = result {
+                    return (Err(ControlError::Core(err)), true);
                 }
                 self.pending_terminal_focus = true;
                 cx.notify();
@@ -8050,7 +8060,6 @@ impl CockpitShell {
                     self.sidebar_drag = None;
                     self.sidebar_context_menu = None;
                     self.buddy_picker = None;
-                    self.ambient_sliver.set_picker_open(false);
                     self.terminal_selection.dismiss_context_menu();
                     self.dismiss_artifact_hover_preview_internal();
                     if !self.tickets.open_runbook_popover(
@@ -10158,7 +10167,6 @@ impl CockpitShell {
     fn sync_right_drawer_side_effects(&mut self, cx: &mut Context<Self>) {
         self.right_drawer_resize.end_drag();
         self.buddy_picker = None;
-        self.ambient_sliver.set_picker_open(false);
         let controller = self.runtime.controller();
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
         let was_tickets_visible = self.tickets_was_visible;
@@ -10203,7 +10211,6 @@ impl CockpitShell {
         );
         self.sidebar_drag = None;
         self.terminal_selection.dismiss_context_menu();
-        self.ambient_sliver.set_picker_open(false);
         self.artifact_panel.invalidate_bounds();
         self.persist_sessions_now();
         self.reschedule_deadline_timer(cx);
@@ -13130,6 +13137,24 @@ impl CockpitShell {
                 selected_ticket_id: self.selected_kanban_ticket_id.as_ref(),
             });
         }
+        if surface == MuxBuiltInSurface::Ambient {
+            let custom_ambients: Vec<CustomAmbientSummary<'_>> = self
+                .assets
+                .ambients()
+                .values()
+                .map(|spec| CustomAmbientSummary {
+                    id: spec.id.as_str(),
+                    label: spec.label.as_str(),
+                })
+                .collect();
+            return build_ambient_webview_snapshot(&AmbientSnapshotInput {
+                theme: self.theme_preset.as_str(),
+                visible: self.ambient_sliver.is_visible(),
+                active_preset: self.ambient_sliver.preset(),
+                active_custom_id: self.ambient_sliver.custom_ambient_id(),
+                custom_ambients: &custom_ambients,
+            });
+        }
         let controller = self.runtime.controller();
         let mut root = BTreeMap::new();
         root.insert("surface".into(), surface.to_json());
@@ -13213,6 +13238,11 @@ impl CockpitShell {
                         if surface == MuxBuiltInSurface::Kanban {
                             self.selected_kanban_ticket_id = None;
                         }
+                        if surface == MuxBuiltInSurface::Ambient
+                            && self.ambient_sliver.clear_preview()
+                        {
+                            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+                        }
                         if let Err(err) = self.close_session_inner(session_id, cx) {
                             self.last_error = Some(err.to_string());
                         }
@@ -13228,6 +13258,21 @@ impl CockpitShell {
                     match KanbanWebViewAction::from_built_in_action(&name, &payload) {
                         Ok(action) => {
                             changed |= self.handle_kanban_webview_action(action, cx);
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            changed = true;
+                        }
+                    }
+                }
+                BuiltInWebViewMessage::Action {
+                    surface: MuxBuiltInSurface::Ambient,
+                    name,
+                    payload,
+                } if active_surface == MuxBuiltInSurface::Ambient => {
+                    match AmbientWebViewAction::from_built_in_action(&name, &payload) {
+                        Ok(action) => {
+                            changed |= self.handle_ambient_webview_action(action, cx);
                         }
                         Err(err) => {
                             self.last_error = Some(err.to_string());
@@ -14066,24 +14111,43 @@ impl CockpitShell {
         self.persist_ambient_state_now();
         self.last_error = None;
         self.reschedule_deadline_timer(cx);
+        self.push_ambient_webview_snapshot_if_active();
         cx.notify();
         Ok(())
+    }
+
+    /// Pushes a live snapshot to `owo-mux://ambient` if that built-in WebView Session is currently active.
+    fn push_ambient_webview_snapshot_if_active(&mut self) {
+        if self.center_webview.active_view().built_in_surface() == Some(MuxBuiltInSurface::Ambient)
+        {
+            let _ = self.push_built_in_webview_snapshot_if_active(true);
+        }
+    }
+
+    /// Stages deletion of custom ambient `ambient_id`, clearing any active preview/selection and refreshing `owo-mux://ambient`.
+    fn delete_custom_ambient_inner(
+        &mut self,
+        ambient_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(owo_mux_core::CustomAmbientSpec, bool), owo_mux_core::AssetError> {
+        let (removed, change) = self.assets.stage_ambient_removal(ambient_id)?;
+        self.enqueue_asset_change(change);
+        let mut reset_to_builtin = false;
+        let _ = self.ambient_sliver.clear_preview_if_custom(ambient_id);
+        if self.ambient_sliver.custom_ambient_id() == Some(ambient_id) {
+            self.ambient_sliver.clear_custom_ambient();
+            self.persist_ambient_state_now();
+            reset_to_builtin = true;
+        }
+        self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        self.push_ambient_webview_snapshot_if_active();
+        cx.notify();
+        Ok((removed, reset_to_builtin))
     }
 
     /// Applies a non-persisted hover preview of built-in `preset` to the top Ambient bar without writing `ambient.json`.
     pub(crate) fn preview_ambient_preset(&mut self, preset: AmbientPreset, cx: &mut Context<Self>) {
         if self.ambient_sliver.set_preview_preset(preset) {
-            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
-        }
-    }
-
-    /// Clears an active built-in hover preview only if it still targets `preset` (hover-leave race guard).
-    pub(crate) fn clear_ambient_preset_preview(
-        &mut self,
-        preset: AmbientPreset,
-        cx: &mut Context<Self>,
-    ) {
-        if self.ambient_sliver.clear_preview_if_preset(preset) {
             self.notify_panels(PanelDirtyMask::AMBIENT, cx);
         }
     }
@@ -14101,17 +14165,6 @@ impl CockpitShell {
         }
     }
 
-    /// Clears an active custom ambient hover preview only if it still targets `ambient_id` (hover-leave race guard).
-    pub(crate) fn clear_custom_ambient_preview(
-        &mut self,
-        ambient_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        if self.ambient_sliver.clear_preview_if_custom(ambient_id) {
-            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
-        }
-    }
-
     /// Switches the active ambient visualization preset, clears any hover preview, persists `ambient.json`, and notifies observers (`RULE-027`).
     pub(crate) fn set_ambient_preset(&mut self, preset: AmbientPreset, cx: &mut Context<Self>) {
         let changed = self.ambient_sliver.preset() != preset
@@ -14121,6 +14174,7 @@ impl CockpitShell {
         if changed {
             self.persist_ambient_state_now();
         }
+        self.push_ambient_webview_snapshot_if_active();
         if changed || had_preview {
             cx.notify();
         }
@@ -14133,18 +14187,59 @@ impl CockpitShell {
         };
         self.ambient_sliver.set_custom_ambient(Arc::new(spec));
         self.persist_ambient_state_now();
+        self.push_ambient_webview_snapshot_if_active();
         cx.notify();
     }
 
-    /// Immediately switches the ambient visualization to a saved custom ambient from the main cockpit popover and persists `ambient.json`.
-    pub(crate) fn select_custom_ambient(
+    /// Executes one validated [`AmbientWebViewAction`] received over the `owo-mux://ambient` JS bridge.
+    fn handle_ambient_webview_action(
         &mut self,
-        ambient_id: &str,
-        window: &mut Window,
+        action: AmbientWebViewAction,
         cx: &mut Context<Self>,
-    ) {
-        self.set_custom_ambient(ambient_id, cx);
-        self.focus_handle.focus(window);
+    ) -> bool {
+        match action {
+            AmbientWebViewAction::PreviewPreset { preset } => {
+                self.preview_ambient_preset(preset, cx);
+                false
+            }
+            AmbientWebViewAction::PreviewCustom { id } => {
+                self.preview_custom_ambient(&id, cx);
+                false
+            }
+            AmbientWebViewAction::ClearPreview => {
+                if self.ambient_sliver.clear_preview() {
+                    self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+                }
+                false
+            }
+            AmbientWebViewAction::SelectPreset { preset } => {
+                self.set_ambient_preset(preset, cx);
+                true
+            }
+            AmbientWebViewAction::SelectCustom { id } => {
+                if self.assets.ambient(&id).is_some() {
+                    self.set_custom_ambient(&id, cx);
+                } else {
+                    self.last_error = Some(format!("custom ambient `{id}` no longer exists"));
+                    self.push_ambient_webview_snapshot_if_active();
+                }
+                true
+            }
+            AmbientWebViewAction::ToggleVisible => {
+                let next_visible = !self.ambient_sliver.is_visible();
+                if let Err(err) = self.set_ambient_visible(next_visible, cx) {
+                    self.last_error = Some(err.to_string());
+                }
+                true
+            }
+            AmbientWebViewAction::DeleteCustom { id } => {
+                if let Err(err) = self.delete_custom_ambient_inner(&id, cx) {
+                    self.last_error = Some(err.to_string());
+                    self.push_ambient_webview_snapshot_if_active();
+                }
+                true
+            }
+        }
     }
 
     /// Toggles the optional top-middle native ambient visualization bar (`Cmd+Shift+V`),
@@ -14163,26 +14258,66 @@ impl CockpitShell {
         }
     }
 
-    /// Toggles the floating ambient style picker and hide popover anchored beneath `#ambient-wasm-sliver`.
-    pub(crate) fn toggle_ambient_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next_open = !self.ambient_sliver.is_picker_open();
+    /// Shared state transition opening or focusing the built-in `owo-mux://ambient` WebView Session (`RULE-027`).
+    fn open_ambient_picker_inner(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
+        self.runtime.cancel_pending_prompt_edits();
+        self.clear_system_monitor_state();
+        self.command_palette = None;
+        self.session_tracker = None;
+        self.close_confirm_modal = None;
         self.dismiss_transient_overlays();
-        if next_open {
-            let _ = self.ambient_sliver.set_picker_open(true);
+        self.terminal_selection.end_interaction();
+        if self.right_drawer_resize.end_drag() {
+            self.artifact_panel.invalidate_bounds();
         }
-        self.focus_handle.focus(window);
+        self.open_built_in_webview_session(MuxBuiltInSurface::Ambient, window, cx)?;
+        self.sync_modal_webview_occlusion();
+        let _ = self.push_built_in_webview_snapshot_if_active(true);
+        self.reschedule_deadline_timer(cx);
+        Ok(())
+    }
+
+    /// Opens or focuses the built-in `owo-mux://ambient` WebView Session.
+    pub(crate) fn open_ambient_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = self.open_ambient_picker_inner(Some(window), cx) {
+            self.last_error = Some(err.to_string());
+        }
         cx.notify();
     }
 
-    /// Immediately switches the ambient visualization to `preset` from the main cockpit popover and persists `ambient.json`.
-    pub(crate) fn select_ambient_preset(
-        &mut self,
-        preset: AmbientPreset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_ambient_preset(preset, cx);
-        self.focus_handle.focus(window);
+    /// Shared state transition closing any open `owo-mux://ambient` built-in WebView Session (`RULE-027`).
+    fn close_ambient_picker_inner(&mut self, cx: &mut Context<Self>) -> Result<(), CoreError> {
+        if self.ambient_sliver.clear_preview() {
+            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        }
+        for id in
+            built_in_surface_session_ids(self.runtime.controller(), MuxBuiltInSurface::Ambient)
+        {
+            self.close_session_inner(id, cx)?;
+        }
+        self.sync_modal_webview_occlusion();
+        self.reschedule_deadline_timer(cx);
+        Ok(())
+    }
+
+    /// Toggles the built-in `owo-mux://ambient` WebView Session open/focused or closed.
+    pub(crate) fn toggle_ambient_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirm_modal.is_some() {
+            return;
+        }
+        if is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient) {
+            if let Err(err) = self.close_ambient_picker_inner(cx) {
+                self.last_error = Some(err.to_string());
+            }
+            self.focus_handle.focus(window);
+            cx.notify();
+        } else {
+            self.open_ambient_picker(window, cx);
+        }
     }
 
     /// Cycles forward through the built-in ambient visualization presets and persists the selection.
@@ -14454,7 +14589,6 @@ impl CockpitShell {
     ) -> bool {
         let closed_menu = self.terminal_selection.dismiss_context_menu();
         if self.has_open_modal_overlay()
-            || self.ambient_sliver.is_picker_open()
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
             || (self.is_tickets_visible() && self.tickets.has_open_dispatch_launcher())
@@ -15298,7 +15432,6 @@ impl CockpitShell {
     /// Returns `true` when any modal, floating menu, or popover overlay is open above the terminal surface.
     fn has_open_overlay(&self, active_id: Option<SessionId>) -> bool {
         self.has_open_modal_overlay()
-            || self.ambient_sliver.is_picker_open()
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
             || self.tickets.has_open_runbook_popover()
@@ -15334,7 +15467,6 @@ impl CockpitShell {
     /// Focuses the terminal surface, dismisses non-terminal overlays, and stops event propagation.
     fn focus_terminal_from_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window);
-        self.ambient_sliver.set_picker_open(false);
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
@@ -15573,7 +15705,6 @@ impl CockpitShell {
     ) {
         self.focus_handle.focus(window);
         self.buddy_picker = None;
-        self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.end_drag();
         self.terminal_selection.dismiss_context_menu();
 
@@ -15835,26 +15966,6 @@ impl CockpitShell {
             }
         } else if self.buddy_picker.take().is_some() {
             cx.notify();
-        }
-
-        if self.ambient_sliver.is_picker_open() {
-            match route_floating_picker_key(
-                true,
-                keystroke.key.as_str(),
-                to_key_modifiers(modifiers),
-            ) {
-                BuddyPickerKeyOutcome::Dismissed => {
-                    self.ambient_sliver.set_picker_open(false);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                BuddyPickerKeyOutcome::Consumed => {
-                    cx.stop_propagation();
-                    return;
-                }
-                BuddyPickerKeyOutcome::PassThrough => {}
-            }
         }
 
         if self.tickets.has_open_runbook_popover() {
@@ -16584,7 +16695,6 @@ impl CockpitShell {
                 cx.listener(|shell, _, window, cx| {
                     shell.focus_handle.focus(window);
                     shell.terminal_selection.dismiss_context_menu();
-                    shell.ambient_sliver.set_picker_open(false);
                     shell.sidebar_rename = None;
                     shell.sidebar_context_menu = None;
                     cx.notify();
@@ -17274,7 +17384,6 @@ impl CockpitShell {
             self.artifact_panel.set_visible(artifact_visible);
         }
         let center_occluded = occluded
-            || self.ambient_sliver.is_picker_open()
             || self.buddy_picker.is_some()
             || self.sidebar_context_menu.is_some()
             || self.tickets.has_open_runbook_popover();
@@ -18102,6 +18211,15 @@ impl CockpitShell {
                 kind: PaletteActionKind::ToggleAmbientSliver,
             },
             QuickActionSpec {
+                id: "action:open-ambient-picker",
+                title: "Configure Ambient Styles",
+                subtitle: "Open the built-in Ambient configuration Session (owo-mux://ambient)"
+                    .into(),
+                keywords: "ambient picker style preset zen animation simulation custom",
+                shortcut: None,
+                kind: PaletteActionKind::OpenAmbientPicker,
+            },
+            QuickActionSpec {
                 id: "action:next-ambient-preset",
                 title: "Next Ambient Preset",
                 subtitle: format!("Current preset: {}", self.ambient_sliver.preset().label()),
@@ -18581,6 +18699,7 @@ impl CockpitShell {
                 PaletteActionKind::ToggleArtifactsPanel => self.toggle_artifact_panel(window, cx),
                 PaletteActionKind::ToggleBuddies => self.toggle_buddies_panel(window, cx),
                 PaletteActionKind::ToggleAmbientSliver => self.toggle_ambient_sliver(window, cx),
+                PaletteActionKind::OpenAmbientPicker => self.open_ambient_picker(window, cx),
                 PaletteActionKind::NextAmbientPreset => self.next_ambient_preset(window, cx),
                 PaletteActionKind::SetTheme(preset) => self.set_theme_preset(preset, cx),
                 PaletteActionKind::RefreshTickets => self.refresh_all_and_redraw_terminal(cx),
@@ -20031,15 +20150,6 @@ impl Render for CockpitShell {
                 .h(px(crate::theme::AMBIENT_SLIVER_HEIGHT_PX));
             AnyView::from(self.ambient_view.clone()).cached(ambient_cached_style)
         });
-        let ambient_popover_overlay = self.ambient_sliver.is_picker_open().then(|| {
-            let custom_ambients: Vec<(&str, &str)> = self
-                .assets
-                .ambients()
-                .values()
-                .map(|spec| (spec.id.as_str(), spec.label.as_str()))
-                .collect();
-            render_ambient_style_popover_overlay(&self.ambient_sliver, &custom_ambients, colors, cx)
-        });
         let right_layout = resolve_right_drawer_layout_widths(
             &self.right_drawer_resize,
             active_right_tab,
@@ -20134,9 +20244,6 @@ impl Render for CockpitShell {
                 cx.listener(|shell, _, _window, cx| {
                     shell.runtime.cancel_pending_prompt_edits();
                     let mut changed = false;
-                    if shell.ambient_sliver.set_picker_open(false) {
-                        changed = true;
-                    }
                     if shell.terminal_selection.dismiss_context_menu() {
                         changed = true;
                     }
@@ -20178,9 +20285,6 @@ impl Render for CockpitShell {
                         changed = true;
                     }
                     if shell.sidebar_drag.take().is_some() {
-                        changed = true;
-                    }
-                    if shell.ambient_sliver.set_picker_open(false) {
                         changed = true;
                     }
                     if shell.tickets.dismiss_runbook_popover() {
@@ -20236,7 +20340,6 @@ impl Render for CockpitShell {
                             .child(center_stage_panel)
                             .when_some(status_bar_element, |el, bar| el.child(bar))
                             .when_some(ambient_panel, |el, sliver| el.child(sliver))
-                            .when_some(ambient_popover_overlay, |el, popover| el.child(popover))
                             .when_some(debug_hud_overlays, |el, (left_hud, right_hud)| {
                                 el.child(left_hud).child(right_hud)
                             }),
@@ -22337,7 +22440,7 @@ enum BuddyPickerKeyOutcome {
     PassThrough,
 }
 
-/// Routes keyboard input while a floating picker popover (`buddy_picker`, `#ambient-style-popover`, or `runbook_popover`) is open:
+/// Routes keyboard input while a floating picker popover (`buddy_picker` or `runbook_popover`) is open:
 /// dismisses on unmodified `Escape`, lets `Cmd` shortcuts pass through, and consumes other keys so they never leak to a PTY (`RULE-027`).
 fn route_floating_picker_key(
     is_open: bool,
@@ -25191,7 +25294,7 @@ mod tests {
     }
 
     #[test]
-    fn ambient_picker_key_handler_dismisses_on_escape_blocks_pty_typing_and_passes_cmd_shortcuts() {
+    fn floating_picker_key_handler_dismisses_on_escape_blocks_pty_typing_and_passes_cmd_shortcuts() {
         let plain = key_modifiers(false, false, false, false);
         let cmd_only = key_modifiers(true, false, false, false);
         let cmd_shift = key_modifiers(true, false, false, true);

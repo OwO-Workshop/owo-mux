@@ -4197,6 +4197,14 @@ fn navigate_ui_controls_every_overlay_and_get_state_exposes_ui_and_windows() -> 
             .and_then(JsonValue::as_bool),
         Some(true)
     );
+    let ambient_closed = call_nav(&mut server, 250, "ambient_picker", "close", &[])?;
+    assert_eq!(
+        ambient_closed
+            .get("ui")
+            .and_then(|u| u.get("ambient_picker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
 
     let sidebar_condensed = call_nav(&mut server, 26, "sidebar_mode", "condensed", &[])?;
     assert_eq!(
@@ -7715,5 +7723,81 @@ fn remote_host_and_addon_tools_validate_confirm_and_execute_in_sim() -> TestResu
     let settings =
         extract_tool_payload(&call_tool(&mut server, 12, "get_settings", json_args(&[]))?)?;
     assert!(installed(&settings).is_empty());
+    Ok(())
+}
+
+#[test]
+fn ambient_picker_navigation_opens_and_closes_built_in_ambient_webview_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut server = McpServer::new(
+        McpPolicy::with_orchestrate(true),
+        SimControlServer::new_with_local_session()?,
+    );
+    let nav = |server: &mut McpServer<SimControlServer>, id: i64, action: &str| {
+        extract_tool_payload(&call_tool(
+            server,
+            id,
+            "navigate_ui",
+            json_args(&[
+                ("target", JsonValue::String("ambient_picker".into())),
+                ("action", JsonValue::String(action.into())),
+            ]),
+        )?)
+    };
+
+    let open_first = nav(&mut server, 1, "open")?;
+    assert_eq!(
+        open_first
+            .get("ui")
+            .and_then(|u| u.get("ambient_picker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let ambient_sessions_after_first = server
+        .backend()
+        .runtime()
+        .controller()
+        .sessions()
+        .iter()
+        .filter(|s| s.built_in_webview == Some(owo_mux_core::MuxBuiltInSurface::Ambient))
+        .count();
+    assert_eq!(ambient_sessions_after_first, 1);
+
+    // Second open focuses the existing singleton session without duplicating it.
+    let open_second = nav(&mut server, 2, "open")?;
+    assert_eq!(
+        open_second
+            .get("ui")
+            .and_then(|u| u.get("ambient_picker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let ambient_sessions_after_second = server
+        .backend()
+        .runtime()
+        .controller()
+        .sessions()
+        .iter()
+        .filter(|s| s.built_in_webview == Some(owo_mux_core::MuxBuiltInSurface::Ambient))
+        .count();
+    assert_eq!(ambient_sessions_after_second, 1);
+
+    let close_res = nav(&mut server, 3, "close")?;
+    assert_eq!(
+        close_res
+            .get("ui")
+            .and_then(|u| u.get("ambient_picker_open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let ambient_sessions_after_close = server
+        .backend()
+        .runtime()
+        .controller()
+        .sessions()
+        .iter()
+        .filter(|s| s.built_in_webview == Some(owo_mux_core::MuxBuiltInSurface::Ambient))
+        .count();
+    assert_eq!(ambient_sessions_after_close, 0);
     Ok(())
 }

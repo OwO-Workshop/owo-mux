@@ -18,6 +18,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::ambient::{AmbientCategory, AmbientPreset};
 use crate::artifacts::{encode_url_path_segments, mime_type_for_path};
 use crate::control::{MAX_UNIX_SOCKET_PATH_BYTES, session_id_to_json};
 use crate::domain::{Session, SessionId, TicketId};
@@ -270,18 +271,26 @@ pub enum MuxBuiltInSurface {
     SystemMonitor,
     /// Full-window Session Tracker view (`owo-mux://session-tracker/`).
     SessionTracker,
+    /// Full-window Ambient configuration view (`owo-mux://ambient/`).
+    Ambient,
 }
 
 impl MuxBuiltInSurface {
     /// Canonical ordered list of every built-in `owo-mux://` surface.
-    pub const ALL: [Self; 3] = [Self::Kanban, Self::SystemMonitor, Self::SessionTracker];
+    pub const ALL: [Self; 4] = [
+        Self::Kanban,
+        Self::SystemMonitor,
+        Self::SessionTracker,
+        Self::Ambient,
+    ];
 
-    /// Parses a canonical built-in surface slug (`kanban`, `system-monitor`, `session-tracker`), rejecting arbitrary values.
+    /// Parses a canonical built-in surface slug (`kanban`, `system-monitor`, `session-tracker`, `ambient`), rejecting arbitrary values.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "kanban" => Some(Self::Kanban),
             "system-monitor" => Some(Self::SystemMonitor),
             "session-tracker" => Some(Self::SessionTracker),
+            "ambient" => Some(Self::Ambient),
             _ => None,
         }
     }
@@ -292,6 +301,7 @@ impl MuxBuiltInSurface {
             Self::Kanban => "kanban",
             Self::SystemMonitor => "system-monitor",
             Self::SessionTracker => "session-tracker",
+            Self::Ambient => "ambient",
         }
     }
 
@@ -306,6 +316,7 @@ impl MuxBuiltInSurface {
             Self::Kanban => "/kanban",
             Self::SystemMonitor => "/system-monitor",
             Self::SessionTracker => "/session-tracker",
+            Self::Ambient => "/ambient",
         }
     }
 
@@ -315,6 +326,7 @@ impl MuxBuiltInSurface {
             Self::Kanban => "Kanban",
             Self::SystemMonitor => "System Monitor",
             Self::SessionTracker => "Session Tracker",
+            Self::Ambient => "Ambient",
         }
     }
 
@@ -2156,10 +2168,186 @@ fn format_built_in_surface_css_vars(theme: ThemeColors) -> String {
     )
 }
 
+/// Validated Ambient surface action decoded from [`BuiltInWebViewMessage::Action`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AmbientWebViewAction {
+    /// Live-previews a built-in preset in the top ambient bar without persisting `ambient.json`.
+    PreviewPreset {
+        /// Built-in preset to preview.
+        preset: AmbientPreset,
+    },
+    /// Live-previews a saved custom ambient in the top ambient bar without persisting `ambient.json`.
+    PreviewCustom {
+        /// Custom ambient identifier to preview.
+        id: String,
+    },
+    /// Clears any active hover preview and restores the committed ambient style.
+    ClearPreview,
+    /// Selects and persists a built-in ambient preset.
+    SelectPreset {
+        /// Built-in preset to persist.
+        preset: AmbientPreset,
+    },
+    /// Selects and persists a saved custom ambient by ID.
+    SelectCustom {
+        /// Custom ambient identifier to persist.
+        id: String,
+    },
+    /// Toggles visibility of the top ambient bar.
+    ToggleVisible,
+    /// Deletes a saved custom ambient by ID.
+    DeleteCustom {
+        /// Custom ambient identifier to delete.
+        id: String,
+    },
+}
+
+impl AmbientWebViewAction {
+    /// Parses and validates an Ambient [`BuiltInWebViewMessage::Action`] `(name, payload)` pair.
+    pub fn from_built_in_action(name: &str, payload: &JsonValue) -> Result<Self, CoreError> {
+        let parse_preset = || -> Result<AmbientPreset, CoreError> {
+            let raw = payload
+                .as_object()
+                .and_then(|obj| obj.get("preset"))
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload.preset".into(),
+                    message: format!("ambient action `{name}` requires string `payload.preset`"),
+                })?;
+            AmbientPreset::from_slug(raw).ok_or_else(|| CoreError::InvalidConfig {
+                key: "ipc.payload.preset".into(),
+                message: format!("unknown ambient preset `{}`", raw.escape_default()),
+            })
+        };
+        let parse_custom_id = || -> Result<String, CoreError> {
+            let raw = payload
+                .as_object()
+                .and_then(|obj| obj.get("id"))
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CoreError::InvalidConfig {
+                    key: "ipc.payload.id".into(),
+                    message: format!("ambient action `{name}` requires non-empty string `payload.id`"),
+                })?;
+            Ok(raw.to_string())
+        };
+        match name {
+            "preview_preset" => Ok(Self::PreviewPreset {
+                preset: parse_preset()?,
+            }),
+            "preview_custom" => Ok(Self::PreviewCustom {
+                id: parse_custom_id()?,
+            }),
+            "clear_preview" => Ok(Self::ClearPreview),
+            "select_preset" => Ok(Self::SelectPreset {
+                preset: parse_preset()?,
+            }),
+            "select_custom" => Ok(Self::SelectCustom {
+                id: parse_custom_id()?,
+            }),
+            "toggle_visible" => Ok(Self::ToggleVisible),
+            "delete_custom" => Ok(Self::DeleteCustom {
+                id: parse_custom_id()?,
+            }),
+            other => Err(CoreError::InvalidConfig {
+                key: "ipc.name".into(),
+                message: format!("unknown ambient webview action `{}`", other.escape_default()),
+            }),
+        }
+    }
+}
+
+/// Lightweight custom ambient summary projected into the `owo-mux://ambient` live snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustomAmbientSummary<'a> {
+    /// Stable custom ambient slug ID.
+    pub id: &'a str,
+    /// Human-readable display label.
+    pub label: &'a str,
+}
+
+/// Pure inputs required to project live Ambient bar state into JSON for `owo-mux://ambient`.
+#[derive(Debug, Clone, Copy)]
+pub struct AmbientSnapshotInput<'a> {
+    /// Active theme preset slug.
+    pub theme: &'a str,
+    /// Whether the top ambient bar is currently visible.
+    pub visible: bool,
+    /// Active built-in preset (fallback when no custom ambient is active).
+    pub active_preset: AmbientPreset,
+    /// Active custom ambient ID, if a custom ambient is currently selected.
+    pub active_custom_id: Option<&'a str>,
+    /// Saved custom ambients available for selection or deletion.
+    pub custom_ambients: &'a [CustomAmbientSummary<'a>],
+}
+
+/// Projects live ambient state, categorized built-in presets, and saved custom ambients into the JSON snapshot consumed by `owo-mux://ambient`.
+pub fn build_ambient_webview_snapshot(input: &AmbientSnapshotInput<'_>) -> JsonValue {
+    let categories: Vec<JsonValue> = AmbientCategory::ALL
+        .into_iter()
+        .map(|category| {
+            let mut item = BTreeMap::new();
+            item.insert("slug".into(), JsonValue::String(category.slug().into()));
+            item.insert("label".into(), JsonValue::String(category.label().into()));
+            JsonValue::Object(item)
+        })
+        .collect();
+
+    let presets: Vec<JsonValue> = AmbientPreset::ALL
+        .into_iter()
+        .map(|preset| {
+            let category = preset.category();
+            let mut item = BTreeMap::new();
+            item.insert("slug".into(), JsonValue::String(preset.slug().into()));
+            item.insert("label".into(), JsonValue::String(preset.label().into()));
+            item.insert("category".into(), JsonValue::String(category.slug().into()));
+            item.insert(
+                "category_label".into(),
+                JsonValue::String(category.label().into()),
+            );
+            JsonValue::Object(item)
+        })
+        .collect();
+
+    let custom_ambients: Vec<JsonValue> = input
+        .custom_ambients
+        .iter()
+        .map(|custom| {
+            let mut item = BTreeMap::new();
+            item.insert("id".into(), JsonValue::String(custom.id.to_string()));
+            item.insert("label".into(), JsonValue::String(custom.label.to_string()));
+            JsonValue::Object(item)
+        })
+        .collect();
+
+    let mut root = BTreeMap::new();
+    root.insert("surface".into(), MuxBuiltInSurface::Ambient.to_json());
+    root.insert("theme".into(), JsonValue::String(input.theme.to_string()));
+    root.insert("visible".into(), JsonValue::Bool(input.visible));
+    root.insert(
+        "active_preset".into(),
+        JsonValue::String(input.active_preset.slug().into()),
+    );
+    root.insert(
+        "active_custom_id".into(),
+        input
+            .active_custom_id
+            .map_or(JsonValue::Null, |id| JsonValue::String(id.to_string())),
+    );
+    root.insert("categories".into(), JsonValue::Array(categories));
+    root.insert("presets".into(), JsonValue::Array(presets));
+    root.insert("custom_ambients".into(), JsonValue::Array(custom_ambients));
+    JsonValue::Object(root)
+}
+
 /// Renders the in-app HTML/CSS/JS shell for a built-in `owo-mux://` surface with active theme CSS variables and live bridge hooks.
 pub fn render_built_in_surface_html(surface: MuxBuiltInSurface, theme: ThemeColors) -> String {
     if surface == MuxBuiltInSurface::Kanban {
         return render_kanban_surface_html(theme);
+    }
+    if surface == MuxBuiltInSurface::Ambient {
+        return render_ambient_surface_html(theme);
     }
     let css_vars = format_built_in_surface_css_vars(theme);
     let title = escape_html_text(surface.title());
@@ -2730,6 +2918,552 @@ button.subtle:hover { background: var(--owo-bg-surface-hover); color: var(--owo-
 
   window.__owoMuxPost = postIpc;
   window.__owoMuxUpdate = render;
+  postIpc({ type: "ready", surface: SURFACE });
+})();
+</script>
+</body>
+</html>
+"##;
+
+    TEMPLATE.replace("__CSS_VARS__", &css_vars)
+}
+
+/// Renders the interactive Ambient configuration HTML/CSS/JS surface for `owo-mux://ambient`.
+fn render_ambient_surface_html(theme: ThemeColors) -> String {
+    let css_vars = format_built_in_surface_css_vars(theme);
+
+    const TEMPLATE: &str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ambient — OwO Mux</title>
+<style>
+__CSS_VARS__
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--owo-bg-window);
+  color: var(--owo-text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-panel);
+  flex-shrink: 0;
+}
+.eyebrow {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--owo-accent-primary);
+  font-weight: 600;
+}
+.title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-top: 2px;
+}
+h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+.subtitle {
+  font-size: 12px;
+  color: var(--owo-text-secondary);
+}
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+button {
+  background: var(--owo-bg-surface);
+  color: var(--owo-text-primary);
+  border: 1px solid var(--owo-border-subtle);
+  border-radius: 7px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+button:hover {
+  background: var(--owo-bg-surface-hover);
+  border-color: var(--owo-border-accent);
+}
+button.primary {
+  background: var(--owo-bg-surface-active);
+  border-color: var(--owo-accent-primary);
+  color: var(--owo-text-primary);
+}
+button.danger {
+  color: var(--owo-status-error);
+  border-color: transparent;
+  background: transparent;
+  padding: 3px 7px;
+  font-size: 11px;
+}
+button.danger:hover {
+  background: var(--owo-bg-surface-hover);
+  border-color: var(--owo-status-error);
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-window);
+  flex-shrink: 0;
+}
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--owo-bg-surface);
+  color: var(--owo-text-secondary);
+  border: 1px solid var(--owo-border-subtle);
+}
+.tab.active {
+  background: var(--owo-bg-surface-active);
+  color: var(--owo-text-primary);
+  border-color: var(--owo-accent-primary);
+  font-weight: 600;
+}
+.tab-count {
+  font-size: 11px;
+  color: var(--owo-text-muted);
+}
+.tab.active .tab-count {
+  color: var(--owo-accent-primary);
+}
+.search-input {
+  width: 240px;
+  max-width: 100%;
+  padding: 6px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-panel);
+  color: var(--owo-text-primary);
+  font-size: 12px;
+  outline: none;
+}
+.search-input:focus {
+  border-color: var(--owo-accent-primary);
+}
+.search-input::placeholder {
+  color: var(--owo-text-muted);
+}
+.content {
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 24px 28px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--owo-text-muted);
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--owo-border-subtle);
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 10px;
+}
+.card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: var(--owo-bg-surface);
+  border: 1px solid var(--owo-border-subtle);
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s ease, border-color 0.12s ease, transform 0.1s ease;
+}
+.card:hover {
+  background: var(--owo-bg-surface-hover);
+  border-color: var(--owo-border-accent);
+}
+.card.selected {
+  background: var(--owo-bg-surface-active);
+  border-color: var(--owo-accent-primary);
+}
+.card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--owo-text-primary);
+  line-height: 1.3;
+}
+.card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: var(--owo-bg-panel);
+  color: var(--owo-text-muted);
+  border: 1px solid var(--owo-border-subtle);
+}
+.badge.active-badge {
+  color: var(--owo-accent-primary);
+  border-color: var(--owo-accent-primary);
+}
+.empty {
+  padding: 36px 16px;
+  text-align: center;
+  color: var(--owo-text-muted);
+  border: 1px dashed var(--owo-border-subtle);
+  border-radius: 10px;
+  font-size: 12px;
+}
+</style>
+</head>
+<body data-owo-surface="ambient">
+<div class="app">
+  <header class="topbar">
+    <div>
+      <div class="eyebrow">Built-in Surface · owo-mux://ambient/</div>
+      <div class="title-row">
+        <h1>Ambient</h1>
+        <span id="ambient-subtitle" class="subtitle">Hover any style to live-preview in the top bar</span>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="toggle-visible-btn" type="button">Show Ambient Bar</button>
+      <button id="close-btn" type="button">Close</button>
+    </div>
+  </header>
+  <div class="toolbar">
+    <div id="category-tabs" class="tabs" role="tablist"></div>
+    <input id="search-input" class="search-input" type="search" placeholder="Search ambient styles…" autocomplete="off">
+  </div>
+  <main id="content" class="content"></main>
+</div>
+<script>
+(function() {
+  const SURFACE = "ambient";
+  const subtitleEl = document.getElementById("ambient-subtitle");
+  const toggleBtn = document.getElementById("toggle-visible-btn");
+  const closeBtn = document.getElementById("close-btn");
+  const tabsEl = document.getElementById("category-tabs");
+  const searchInput = document.getElementById("search-input");
+  const contentEl = document.getElementById("content");
+
+  let state = null;
+  let activeTab = "all";
+  let searchQuery = "";
+  let previewActive = false;
+
+  function postIpc(msg) {
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(msg));
+    }
+  }
+
+  function postAction(name, payload) {
+    postIpc({ type: "action", surface: SURFACE, name: name, payload: payload === undefined ? null : payload });
+  }
+
+  function clearPreview() {
+    if (!previewActive) return;
+    previewActive = false;
+    postAction("clear_preview", null);
+  }
+
+  function matchesQuery(text) {
+    if (!searchQuery) return true;
+    return String(text || "").toLowerCase().indexOf(searchQuery) !== -1;
+  }
+
+  function buildCard(opts) {
+    const card = document.createElement("div");
+    card.className = opts.isSelected ? "card selected" : "card";
+    card.setAttribute("role", "button");
+    card.tabIndex = 0;
+
+    const top = document.createElement("div");
+    top.className = "card-top";
+    const title = document.createElement("div");
+    title.className = "card-title";
+    title.textContent = opts.label;
+    top.appendChild(title);
+    if (opts.isSelected) {
+      const badge = document.createElement("span");
+      badge.className = "badge active-badge";
+      badge.textContent = "✓ Active";
+      top.appendChild(badge);
+    }
+
+    const footer = document.createElement("div");
+    footer.className = "card-footer";
+    const cat = document.createElement("span");
+    cat.className = "badge";
+    cat.textContent = opts.badge;
+    footer.appendChild(cat);
+
+    if (opts.onDelete) {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "danger";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        opts.onDelete();
+      });
+      footer.appendChild(delBtn);
+    }
+
+    card.appendChild(top);
+    card.appendChild(footer);
+
+    card.addEventListener("mouseenter", function() {
+      previewActive = true;
+      opts.onPreview();
+    });
+    card.addEventListener("mouseleave", clearPreview);
+    card.addEventListener("click", function() {
+      previewActive = false;
+      opts.onSelect();
+    });
+    card.addEventListener("keydown", function(e) {
+      if (e.target !== card) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        previewActive = false;
+        opts.onSelect();
+      }
+    });
+    return card;
+  }
+
+  function buildGroup(titleText, cards) {
+    const section = document.createElement("section");
+    section.className = "group";
+    const header = document.createElement("div");
+    header.className = "group-header";
+    const title = document.createElement("span");
+    title.textContent = titleText;
+    const count = document.createElement("span");
+    count.textContent = String(cards.length);
+    header.appendChild(title);
+    header.appendChild(count);
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    for (let i = 0; i < cards.length; i++) {
+      grid.appendChild(cards[i]);
+    }
+    section.appendChild(header);
+    section.appendChild(grid);
+    return section;
+  }
+
+  function renderTabs() {
+    if (!state) return;
+    const presets = Array.isArray(state.presets) ? state.presets : [];
+    const custom = Array.isArray(state.custom_ambients) ? state.custom_ambients : [];
+    const categories = Array.isArray(state.categories) ? state.categories : [];
+
+    const tabs = [{ slug: "all", label: "All", count: presets.length + custom.length }];
+    for (let i = 0; i < categories.length; i++) {
+      const c = categories[i];
+      const count = presets.filter(function(p) { return p.category === c.slug; }).length;
+      tabs.push({ slug: c.slug, label: c.label, count: count });
+    }
+    tabs.push({ slug: "custom", label: "Custom", count: custom.length });
+
+    const nodes = tabs.map(function(t) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = activeTab === t.slug ? "tab active" : "tab";
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", activeTab === t.slug ? "true" : "false");
+      const lbl = document.createElement("span");
+      lbl.textContent = t.label;
+      const cnt = document.createElement("span");
+      cnt.className = "tab-count";
+      cnt.textContent = String(t.count);
+      btn.appendChild(lbl);
+      btn.appendChild(cnt);
+      btn.addEventListener("click", function() {
+        activeTab = t.slug;
+        render();
+      });
+      return btn;
+    });
+    tabsEl.replaceChildren.apply(tabsEl, nodes);
+  }
+
+  function render() {
+    if (!state) return;
+    clearPreview();
+    const visible = Boolean(state.visible);
+    const activePreset = state.active_preset || "";
+    const activeCustomId = state.active_custom_id || null;
+    const presets = Array.isArray(state.presets) ? state.presets : [];
+    const custom = Array.isArray(state.custom_ambients) ? state.custom_ambients : [];
+    const categories = Array.isArray(state.categories) ? state.categories : [];
+
+    toggleBtn.textContent = visible ? "Hide Ambient Bar" : "Show Ambient Bar";
+    toggleBtn.className = visible ? "primary" : "";
+    subtitleEl.textContent = visible
+      ? "Hover any style to live-preview in the top bar · Click to save"
+      : "Ambient bar is hidden · Click Show Ambient Bar to display it";
+
+    renderTabs();
+
+    const groups = [];
+    if (activeTab !== "custom") {
+      const catList = activeTab === "all"
+        ? categories
+        : categories.filter(function(c) { return c.slug === activeTab; });
+      for (let i = 0; i < catList.length; i++) {
+        const cat = catList[i];
+        const items = presets.filter(function(p) {
+          return p.category === cat.slug && (matchesQuery(p.label) || matchesQuery(p.slug) || matchesQuery(cat.label));
+        });
+        if (items.length > 0) {
+          const cards = items.map(function(p) {
+            return buildCard({
+              label: p.label,
+              badge: p.category_label,
+              isSelected: !activeCustomId && p.slug === activePreset,
+              onPreview: function() { postAction("preview_preset", { preset: p.slug }); },
+              onSelect: function() { postAction("select_preset", { preset: p.slug }); }
+            });
+          });
+          groups.push(buildGroup(cat.label, cards));
+        }
+      }
+    }
+
+    if (activeTab === "all" || activeTab === "custom") {
+      const matchedCustom = custom.filter(function(c) {
+        return matchesQuery(c.label) || matchesQuery(c.id) || matchesQuery("custom");
+      });
+      if (matchedCustom.length > 0) {
+        const cards = matchedCustom.map(function(c) {
+          return buildCard({
+            label: c.label,
+            badge: "Custom",
+            isSelected: activeCustomId === c.id,
+            onPreview: function() { postAction("preview_custom", { id: c.id }); },
+            onSelect: function() { postAction("select_custom", { id: c.id }); },
+            onDelete: function() { postAction("delete_custom", { id: c.id }); }
+          });
+        });
+        groups.push(buildGroup("Custom", cards));
+      }
+    }
+
+    if (groups.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = activeTab === "custom" && !searchQuery
+        ? "No custom ambients saved yet."
+        : "No ambient styles match your search.";
+      contentEl.replaceChildren(empty);
+    } else {
+      contentEl.replaceChildren.apply(contentEl, groups);
+    }
+  }
+
+  toggleBtn.addEventListener("click", function() {
+    postAction("toggle_visible", null);
+  });
+  closeBtn.addEventListener("click", function() {
+    clearPreview();
+    postIpc({ type: "close_surface", surface: SURFACE });
+  });
+  searchInput.addEventListener("input", function() {
+    searchQuery = searchInput.value.trim().toLowerCase();
+    render();
+  });
+  window.addEventListener("blur", clearPreview);
+  document.addEventListener("mouseleave", clearPreview);
+  window.addEventListener("keydown", function(e) {
+    if (e.key === "Escape") {
+      if (searchInput.value) {
+        searchInput.value = "";
+        searchQuery = "";
+        render();
+      } else {
+        clearPreview();
+        postIpc({ type: "close_surface", surface: SURFACE });
+      }
+    }
+  });
+
+  window.__owoMuxPost = postIpc;
+  window.__owoMuxUpdate = function(snapshot) {
+    state = snapshot;
+    render();
+  };
+
   postIpc({ type: "ready", surface: SURFACE });
 })();
 </script>

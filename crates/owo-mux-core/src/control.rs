@@ -10380,8 +10380,6 @@ pub struct SimControlServer {
     command_palette_query: Option<String>,
     /// Whether the simulated Buddy Character Picker popover is currently open.
     icon_picker_open: bool,
-    /// Whether the simulated Ambient Style Picker popover is currently open.
-    ambient_picker_open: bool,
     /// Whether the simulated System Monitor modal is currently open.
     system_monitor_open: bool,
     /// Whether the simulated Session Tracker & History modal is currently open.
@@ -10495,7 +10493,6 @@ impl SimControlServer {
             command_palette_open: false,
             command_palette_query: None,
             icon_picker_open: false,
-            ambient_picker_open: false,
             system_monitor_open: false,
             session_tracker_open: false,
             runbook_popover_ticket_id: None,
@@ -10665,6 +10662,8 @@ impl SimControlServer {
         let (settings_open, settings_tab) = mux_settings_ui_state(self.runtime.controller());
         let kanban_open =
             is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban);
+        let ambient_picker_open =
+            is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient);
         UiStateSnapshot {
             settings_open,
             settings_tab,
@@ -10672,7 +10671,7 @@ impl SimControlServer {
             ticket_detail_id: kanban_open.then(|| self.ticket_detail_id.clone()).flatten(),
             command_palette_open: self.command_palette_open,
             icon_picker_open: self.icon_picker_open,
-            ambient_picker_open: self.ambient_picker_open,
+            ambient_picker_open,
             system_monitor_open: self.system_monitor_open,
             session_tracker_open: self.session_tracker_open,
             runbook_popover_ticket_id: self.runbook_popover_ticket_id.clone(),
@@ -11142,9 +11141,6 @@ impl ControlServer for SimControlServer {
                     .set_option_as_alt(self.app_settings.terminal.macos_option_as_alt);
                 if let Some(visible) = ambient_visible {
                     self.ambient.set_visible(visible);
-                    if !visible {
-                        self.ambient_picker_open = false;
-                    }
                 }
                 if let Some(custom_id) = custom_ambient_id {
                     self.ambient.set_custom_ambient_id(Some(custom_id));
@@ -11313,7 +11309,6 @@ impl ControlServer for SimControlServer {
                             self.command_palette_query = None;
                             self.ticket_detail_id = None;
                             self.icon_picker_open = false;
-                            self.ambient_picker_open = false;
                             self.system_monitor_open = false;
                             self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
@@ -11344,7 +11339,6 @@ impl ControlServer for SimControlServer {
                             self.command_palette_open = false;
                             self.command_palette_query = None;
                             self.icon_picker_open = false;
-                            self.ambient_picker_open = false;
                             self.system_monitor_open = false;
                             self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
@@ -11360,7 +11354,6 @@ impl ControlServer for SimControlServer {
                     UiNavigationTarget::CommandPalette { open, query } => {
                         if open {
                             self.icon_picker_open = false;
-                            self.ambient_picker_open = false;
                             self.system_monitor_open = false;
                             self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
@@ -11380,7 +11373,6 @@ impl ControlServer for SimControlServer {
                             )?;
                             self.command_palette_open = false;
                             self.command_palette_query = None;
-                            self.ambient_picker_open = false;
                             self.system_monitor_open = false;
                             self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
@@ -11397,10 +11389,16 @@ impl ControlServer for SimControlServer {
                             self.system_monitor_open = false;
                             self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
-                            self.ambient.set_visible(true);
-                            self.ambient_picker_open = true;
+                            self.runtime
+                                .open_built_in_webview_session(MuxBuiltInSurface::Ambient)?;
+                            self.center_view = CenterStageView::Terminal;
                         } else {
-                            self.ambient_picker_open = false;
+                            for id in built_in_surface_session_ids(
+                                self.runtime.controller(),
+                                MuxBuiltInSurface::Ambient,
+                            ) {
+                                self.runtime.close_session(id)?;
+                            }
                         }
                     }
                     UiNavigationTarget::SystemMonitor { open } => {
@@ -11408,7 +11406,6 @@ impl ControlServer for SimControlServer {
                             self.command_palette_open = false;
                             self.command_palette_query = None;
                             self.icon_picker_open = false;
-                            self.ambient_picker_open = false;
                             self.session_tracker_open = false;
                             self.runbook_popover_ticket_id = None;
                             self.system_monitor_open = true;
@@ -11421,7 +11418,6 @@ impl ControlServer for SimControlServer {
                             self.command_palette_open = false;
                             self.command_palette_query = None;
                             self.icon_picker_open = false;
-                            self.ambient_picker_open = false;
                             self.system_monitor_open = false;
                             self.runbook_popover_ticket_id = None;
                             self.session_tracker_open = true;
@@ -11450,7 +11446,6 @@ impl ControlServer for SimControlServer {
                                 });
                             }
                             self.icon_picker_open = false;
-                            self.ambient_picker_open = false;
                             self.runbook_popover_ticket_id = Some(id);
                         } else {
                             self.runbook_popover_ticket_id = None;
