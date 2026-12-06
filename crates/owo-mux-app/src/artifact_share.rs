@@ -5,15 +5,15 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use owo_mux_core::{DiscoveredArtifact, DiscoveredArtifactTarget, HostId};
+use owo_mux_core::{DiscoveredArtifact, DiscoveredArtifactTarget, is_html_artifact_file};
 
 use crate::gh_tickets::GhCommandRunner;
 
 /// Base URL used to render a secret GitHub Gist's HTML file in a browser.
-pub const GIST_PREVIEW_BASE_URL: &str = "https://gistpreview.github.io/?";
+const GIST_PREVIEW_BASE_URL: &str = "https://gistpreview.github.io/?";
 
 /// Maximum HTML artifact size in bytes allowed for secret Gist publishing (`16 MiB`).
-pub const MAX_SHARED_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SHARED_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Fallback Gist description when an artifact has an empty or whitespace-only title.
 const DEFAULT_GIST_DESCRIPTION: &str = "OwO Mux Artifact";
@@ -32,6 +32,7 @@ pub enum ArtifactShareDispatch {
 /// Typed failure surfaced via toast when sharing an HTML artifact via `gh gist create` fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactShareError {
+    UnsupportedFileType(PathBuf),
     EmptyFile(PathBuf),
     FileTooLarge { path: PathBuf, size_bytes: u64 },
     Io { path: PathBuf, message: String },
@@ -45,6 +46,13 @@ pub enum ArtifactShareError {
 impl fmt::Display for ArtifactShareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnsupportedFileType(path) => {
+                write!(
+                    f,
+                    "Only HTML artifacts can be shared as a secret Gist ({})",
+                    path.display()
+                )
+            }
             Self::EmptyFile(path) => {
                 write!(f, "Cannot share empty artifact file ({})", path.display())
             }
@@ -81,21 +89,28 @@ impl fmt::Display for ArtifactShareError {
 
 impl std::error::Error for ArtifactShareError {}
 
-/// Determines how a discovered artifact should be shared based on its target and Host.
-pub fn plan_discovered_artifact_share(
-    item: &DiscoveredArtifact,
-    local_host_id: &HostId,
-) -> ArtifactShareDispatch {
+/// Returns `true` when `item` supports one-click sharing (Claude artifact URLs or HTML artifacts).
+pub fn is_shareable_discovered_artifact(item: &DiscoveredArtifact) -> bool {
+    plan_discovered_artifact_share(item).is_some()
+}
+
+/// Determines how a discovered artifact should be shared, or `None` for non-HTML binary files.
+pub fn plan_discovered_artifact_share(item: &DiscoveredArtifact) -> Option<ArtifactShareDispatch> {
     match &item.target {
-        DiscoveredArtifactTarget::Url(url) => ArtifactShareDispatch::CopyUrl(url.clone()),
-        DiscoveredArtifactTarget::RemotePull { .. } => ArtifactShareDispatch::PublishRemoteHtml,
+        DiscoveredArtifactTarget::Url(url) => Some(ArtifactShareDispatch::CopyUrl(url.clone())),
+        DiscoveredArtifactTarget::RemotePull { .. } => {
+            Some(ArtifactShareDispatch::PublishRemoteHtml)
+        }
         DiscoveredArtifactTarget::FilePath(path) => {
-            if item.is_remote_file || &item.host_id != local_host_id {
-                ArtifactShareDispatch::PublishRemoteHtml
+            if !is_html_artifact_file(Path::new(path)) {
+                return None;
+            }
+            if item.is_remote_file {
+                Some(ArtifactShareDispatch::PublishRemoteHtml)
             } else {
-                ArtifactShareDispatch::PublishLocalHtml {
+                Some(ArtifactShareDispatch::PublishLocalHtml {
                     raw_path: path.clone(),
-                }
+                })
             }
         }
     }
@@ -122,9 +137,9 @@ pub fn build_gist_create_args(
     let path_str = file_path.to_str().ok_or_else(|| {
         ArtifactShareError::InvalidPath(format!("{} is not valid UTF-8", file_path.display()))
     })?;
-    if path_str.trim().is_empty() {
+    if path_str.trim().is_empty() || path_str == "-" {
         return Err(ArtifactShareError::InvalidPath(
-            "artifact path must not be empty".into(),
+            "artifact path must be a concrete file path".into(),
         ));
     }
     let description = sanitize_gist_description(title, file_path);
@@ -202,12 +217,17 @@ fn looks_like_gh_auth_error(detail: &str) -> bool {
         || lower.contains("gist scope")
 }
 
-/// Validates `file_path`, publishes it as a secret GitHub Gist via `runner`, and returns its `gistpreview.github.io` URL.
+/// Validates `file_path` is a non-empty HTML file, publishes it as a secret GitHub Gist via `runner`, and returns its `gistpreview.github.io` URL.
 pub fn publish_html_artifact_gist(
     runner: &dyn GhCommandRunner,
     file_path: &Path,
     title: &str,
 ) -> Result<String, ArtifactShareError> {
+    if !is_html_artifact_file(file_path) {
+        return Err(ArtifactShareError::UnsupportedFileType(
+            file_path.to_path_buf(),
+        ));
+    }
     let meta = fs::metadata(file_path).map_err(|err| ArtifactShareError::Io {
         path: file_path.to_path_buf(),
         message: err.to_string(),
@@ -258,7 +278,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use owo_mux_core::{
-        CoreError, DiscoveredArtifactKind, DiscoveredArtifactSource, SessionId,
+        CoreError, DiscoveredArtifactKind, DiscoveredArtifactSource, HostId, SessionId,
     };
 
     use super::*;
@@ -424,6 +444,10 @@ mod tests {
             ]
         );
         assert!(!args.iter().any(|arg| arg == "--public" || arg == "-p"));
+        assert!(matches!(
+            build_gist_create_args(Path::new("-"), "Stdin Trap"),
+            Err(ArtifactShareError::InvalidPath(_))
+        ));
         Ok(())
     }
 
@@ -473,6 +497,13 @@ mod tests {
         ));
         assert!(missing_runner.calls().is_empty());
 
+        let binary_file = TempHtmlFile::new("diagram.png", "PNG")?;
+        assert!(matches!(
+            publish_html_artifact_gist(&missing_runner, &binary_file.path, "Diagram"),
+            Err(ArtifactShareError::UnsupportedFileType(_))
+        ));
+        assert!(missing_runner.calls().is_empty());
+
         let valid_file = TempHtmlFile::new("ok.html", "<p>ok</p>")?;
 
         let auth_runner = MockGhRunner::exit_err(
@@ -500,16 +531,16 @@ mod tests {
 
     #[test]
     fn plan_discovered_artifact_share_routes_urls_local_and_remote_files() {
-        let local = HostId::new("local");
-
         let claude_url = sample_discovered(
             "remote-box",
             true,
             DiscoveredArtifactTarget::Url("https://claude.ai/artifact/abc-123".into()),
         );
         assert_eq!(
-            plan_discovered_artifact_share(&claude_url, &local),
-            ArtifactShareDispatch::CopyUrl("https://claude.ai/artifact/abc-123".into())
+            plan_discovered_artifact_share(&claude_url),
+            Some(ArtifactShareDispatch::CopyUrl(
+                "https://claude.ai/artifact/abc-123".into()
+            ))
         );
 
         let local_html = sample_discovered(
@@ -518,10 +549,10 @@ mod tests {
             DiscoveredArtifactTarget::FilePath("/tmp/a.html".into()),
         );
         assert_eq!(
-            plan_discovered_artifact_share(&local_html, &local),
-            ArtifactShareDispatch::PublishLocalHtml {
+            plan_discovered_artifact_share(&local_html),
+            Some(ArtifactShareDispatch::PublishLocalHtml {
                 raw_path: "/tmp/a.html".into(),
-            }
+            })
         );
 
         let remote_html = sample_discovered(
@@ -530,8 +561,8 @@ mod tests {
             DiscoveredArtifactTarget::FilePath("/Users/me/a.html".into()),
         );
         assert_eq!(
-            plan_discovered_artifact_share(&remote_html, &local),
-            ArtifactShareDispatch::PublishRemoteHtml
+            plan_discovered_artifact_share(&remote_html),
+            Some(ArtifactShareDispatch::PublishRemoteHtml)
         );
 
         let remote_pull = sample_discovered(
@@ -540,8 +571,16 @@ mod tests {
             DiscoveredArtifactTarget::RemotePull { host: "mbp".into() },
         );
         assert_eq!(
-            plan_discovered_artifact_share(&remote_pull, &local),
-            ArtifactShareDispatch::PublishRemoteHtml
+            plan_discovered_artifact_share(&remote_pull),
+            Some(ArtifactShareDispatch::PublishRemoteHtml)
         );
+
+        let binary_png = sample_discovered(
+            "local",
+            false,
+            DiscoveredArtifactTarget::FilePath("/tmp/screenshot.png".into()),
+        );
+        assert_eq!(plan_discovered_artifact_share(&binary_png), None);
+        assert!(!is_shareable_discovered_artifact(&binary_png));
     }
 }

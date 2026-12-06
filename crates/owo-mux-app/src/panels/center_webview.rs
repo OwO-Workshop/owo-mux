@@ -21,7 +21,7 @@ use owo_mux_core::{
     OWO_ARTIFACT_SCHEME, OWO_MUX_BUILT_IN_CSP, OWO_MUX_SCHEME, OWO_UI_SCHEME, OWO_UI_STRICT_CSP,
     OpenCenterTabList, OwOUiSurface, OwOUiWebViewTarget, SessionId, SidebarMenuTarget, ThemeColors,
     WebViewBounds, build_owo_artifact_uri, default_owo_ui_socket_path,
-    encode_built_in_webview_update_script, fetch_owo_ui_unix_socket,
+    encode_built_in_webview_update_script, fetch_owo_ui_unix_socket, is_html_artifact_file,
     is_owo_ui_socket_unavailable_error, parse_owo_artifact_request_path,
     parse_owo_mux_request_surface, parse_owo_ui_request_target, render_built_in_surface_html,
     render_owo_ui_offline_fallback_html, resolve_owo_cli_binary, resolve_scoped_artifact_file,
@@ -1034,6 +1034,7 @@ pub(crate) fn render_center_stage_webview_panel(
                         .child("Reload"),
                 )
                 .when_some(artifact_browser_path, |el, path| {
+                    let is_html = is_html_artifact_file(&path);
                     let share_path = path.clone();
                     let share_title = title.clone();
                     let share_label = if is_sharing_artifact {
@@ -1046,43 +1047,45 @@ pub(crate) fn render_center_stage_webview_panel(
                     } else {
                         "Share link (publishes secret Gist)"
                     };
-                    el.child(
-                        div()
-                            .id("center-stage-share-artifact")
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(rgb(colors.bg_surface))
-                            .border_1()
-                            .border_color(rgb(colors.border_subtle))
-                            .hover(|style| {
-                                style
-                                    .bg(rgb(colors.bg_surface_hover))
-                                    .border_color(rgb(colors.border_accent))
-                            })
-                            .tooltip(simple_tooltip_builder(share_tooltip, colors))
-                            .text_xs()
-                            .text_color(rgb(if is_sharing_artifact {
-                                colors.text_muted
-                            } else {
-                                colors.text_secondary
-                            }))
-                            .whitespace_nowrap()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |shell, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    shell.share_center_stage_artifact(
-                                        share_path.clone(),
-                                        share_title.clone(),
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(share_label),
-                    )
+                    el.when(is_html, |el| {
+                        el.child(
+                            div()
+                                .id("center-stage-share-artifact")
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(rgb(colors.bg_surface))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| {
+                                    style
+                                        .bg(rgb(colors.bg_surface_hover))
+                                        .border_color(rgb(colors.border_accent))
+                                })
+                                .tooltip(simple_tooltip_builder(share_tooltip, colors))
+                                .text_xs()
+                                .text_color(rgb(if is_sharing_artifact {
+                                    colors.text_muted
+                                } else {
+                                    colors.text_secondary
+                                }))
+                                .whitespace_nowrap()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |shell, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        shell.share_center_stage_artifact(
+                                            share_path.clone(),
+                                            share_title.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(share_label),
+                        )
+                    })
                     .child(
                         div()
                             .id("center-stage-open-browser")

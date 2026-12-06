@@ -13964,7 +13964,15 @@ impl CockpitShell {
         item: DiscoveredArtifact,
         cx: &mut Context<Self>,
     ) {
-        match plan_discovered_artifact_share(&item, self.runtime.local_host_id()) {
+        let Some(dispatch) = plan_discovered_artifact_share(&item) else {
+            let _ = self.push_toast(
+                ToastRequest::new(ToastKind::Error, "Share failed")
+                    .with_body("Only HTML artifacts and Claude URLs can be shared"),
+                cx,
+            );
+            return;
+        };
+        match dispatch {
             ArtifactShareDispatch::CopyUrl(url) => {
                 self.copy_text_to_clipboard(url.clone(), cx);
                 let _ = self.push_toast(
@@ -14053,6 +14061,14 @@ impl CockpitShell {
         title: String,
         cx: &mut Context<Self>,
     ) {
+        if self.sim_mode {
+            let _ = self.push_toast(
+                ToastRequest::new(ToastKind::Error, "Share unavailable")
+                    .with_body("Secret Gist publishing is disabled in simulation mode"),
+                cx,
+            );
+            return;
+        }
         if !self.in_flight_artifact_shares.insert(share_key.clone()) {
             return;
         }
@@ -14063,32 +14079,12 @@ impl CockpitShell {
         cx.spawn(async move |this, cx| {
             let result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
                 publish_html_artifact_gist(&SystemGhRunner::new(), &path, &title)
+                    .map_err(|err| err.to_string())
             })
             .await;
 
             let _ = this.update(cx, |shell, cx| {
-                shell.in_flight_artifact_shares.remove(&share_key);
-                match result {
-                    Ok(preview_url) => {
-                        shell.copy_text_to_clipboard(preview_url.clone(), cx);
-                        let _ = shell.push_toast(
-                            ToastRequest::new(ToastKind::Success, "Copied share link")
-                                .with_body(preview_url),
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        let _ = shell.push_toast(
-                            ToastRequest::new(ToastKind::Error, "Share failed")
-                                .with_body(err.to_string()),
-                            cx,
-                        );
-                    }
-                }
-                shell.notify_panels(
-                    PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SHELL_CHROME),
-                    cx,
-                );
+                shell.finish_artifact_gist_share(&share_key, result, cx);
             });
         })
         .detach();
@@ -14102,6 +14098,14 @@ impl CockpitShell {
         title: String,
         cx: &mut Context<Self>,
     ) {
+        if self.sim_mode {
+            let _ = self.push_toast(
+                ToastRequest::new(ToastKind::Error, "Share unavailable")
+                    .with_body("Secret Gist publishing is disabled in simulation mode"),
+                cx,
+            );
+            return;
+        }
         if let Err(err) = build_remote_artifact_fetch_command(&resolved_request) {
             let _ = self.push_toast(
                 ToastRequest::new(ToastKind::Error, "Share failed").with_body(err.to_string()),
@@ -14128,49 +14132,73 @@ impl CockpitShell {
         );
         let remote_host_configs = self.remote_host_configs.clone();
         let request_for_cache = resolved_request.clone();
+        let cache_for_task = Arc::clone(&cache);
         cx.spawn(async move |this, cx| {
-            let result = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                let fetched =
-                    fetch_remote_artifact(&resolved_request, &remote_host_configs, &cache)
-                        .map_err(|err| err.to_string())?;
-                let preview_url =
-                    publish_html_artifact_gist(&SystemGhRunner::new(), &fetched.local_path, &title)
-                        .map_err(|err| err.to_string())?;
-                Ok::<(FetchedRemoteArtifact, String), String>((fetched, preview_url))
-            })
-            .await;
+            let (fetched_artifact, publish_result) =
+                spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                    match fetch_remote_artifact(
+                        &resolved_request,
+                        &remote_host_configs,
+                        &cache_for_task,
+                    ) {
+                        Ok(fetched) => {
+                            let publish = publish_html_artifact_gist(
+                                &SystemGhRunner::new(),
+                                &fetched.local_path,
+                                &title,
+                            )
+                            .map_err(|err| err.to_string());
+                            (Some(fetched), publish)
+                        }
+                        Err(err) => (None, Err(err.to_string())),
+                    }
+                })
+                .await;
 
             let _ = this.update(cx, |shell, cx| {
-                shell.in_flight_artifact_shares.remove(&share_key);
-                match result {
-                    Ok((fetched, preview_url)) => {
-                        if shell.remote_artifact_cache.is_some() {
-                            shell
-                                .cached_remote_artifacts
-                                .insert(request_for_cache, fetched);
-                        }
-                        shell.copy_text_to_clipboard(preview_url.clone(), cx);
-                        let _ = shell.push_toast(
-                            ToastRequest::new(ToastKind::Success, "Copied share link")
-                                .with_body(preview_url),
-                            cx,
-                        );
-                    }
-                    Err(err_message) => {
-                        let _ = shell.push_toast(
-                            ToastRequest::new(ToastKind::Error, "Share failed")
-                                .with_body(err_message),
-                            cx,
-                        );
+                if let Some(fetched) = fetched_artifact {
+                    if shell.remote_artifact_cache.is_some() {
+                        shell
+                            .cached_remote_artifacts
+                            .insert(request_for_cache, fetched);
+                    } else {
+                        cache.remove_fetch_dir(&fetched.fetch_dir);
                     }
                 }
-                shell.notify_panels(
-                    PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SHELL_CHROME),
-                    cx,
-                );
+                shell.finish_artifact_gist_share(&share_key, publish_result, cx);
             });
         })
         .detach();
+    }
+
+    /// Clears in-flight share state, copies the preview URL on success, and surfaces the result toast.
+    fn finish_artifact_gist_share(
+        &mut self,
+        share_key: &str,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_flight_artifact_shares.remove(share_key);
+        match result {
+            Ok(preview_url) => {
+                self.copy_text_to_clipboard(preview_url.clone(), cx);
+                let _ = self.push_toast(
+                    ToastRequest::new(ToastKind::Success, "Copied share link")
+                        .with_body(preview_url),
+                    cx,
+                );
+            }
+            Err(err_message) => {
+                let _ = self.push_toast(
+                    ToastRequest::new(ToastKind::Error, "Share failed").with_body(err_message),
+                    cx,
+                );
+            }
+        }
+        self.notify_panels(
+            PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SHELL_CHROME),
+            cx,
+        );
     }
 
     /// Syncs GPUI Center Stage viewport slot bounds into the pooled native `WKWebView`.

@@ -18,7 +18,7 @@ use wry::WebView;
 #[cfg(test)]
 use crate::artifact_server::materialize_sample_wasm_artifact;
 use crate::artifact_server::{ArtifactHotReloadHandle, ArtifactServer};
-use crate::artifact_share::discovered_artifact_share_key;
+use crate::artifact_share::{discovered_artifact_share_key, is_shareable_discovered_artifact};
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
 #[cfg(test)]
@@ -1087,6 +1087,7 @@ fn render_discovered_artifact_row(
     let key_for_hover = ArtifactPreviewKey::from_artifact(item);
     let item_for_share = item.clone();
     let item_for_button = item.clone();
+    let is_shareable = is_shareable_discovered_artifact(item);
     let is_url = matches!(item.target, DiscoveredArtifactTarget::Url(_));
     let is_sharing = sharing_keys.contains(&discovered_artifact_share_key(item));
     let share_tooltip = if is_url {
@@ -1160,34 +1161,36 @@ fn render_discovered_artifact_row(
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(
-                    div()
-                        .id(("discovered-artifact-share", index))
-                        .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(rgb(colors.bg_surface))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .hover(move |style| style.bg(rgb(colors.bg_surface_active)))
-                        .tooltip(simple_tooltip_builder(share_tooltip, colors))
-                        .text_xs()
-                        .text_color(rgb(if is_sharing {
-                            colors.text_muted
-                        } else {
-                            colors.text_primary
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |shell, _, _window, cx| {
-                                cx.stop_propagation();
-                                shell.share_discovered_artifact(item_for_share.clone(), cx);
-                            }),
-                        )
-                        .child(share_label),
-                )
+                .when(is_shareable, |actions| {
+                    actions.child(
+                        div()
+                            .id(("discovered-artifact-share", index))
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(colors.bg_surface))
+                            .border_1()
+                            .border_color(rgb(colors.border_subtle))
+                            .hover(move |style| style.bg(rgb(colors.bg_surface_active)))
+                            .tooltip(simple_tooltip_builder(share_tooltip, colors))
+                            .text_xs()
+                            .text_color(rgb(if is_sharing {
+                                colors.text_muted
+                            } else {
+                                colors.text_primary
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    shell.share_discovered_artifact(item_for_share.clone(), cx);
+                                }),
+                            )
+                            .child(share_label),
+                    )
+                })
                 .child(
                     div()
                         .id(("discovered-artifact-open-browser", index))
