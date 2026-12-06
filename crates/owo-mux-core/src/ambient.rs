@@ -798,8 +798,7 @@ impl PreparedPresetFrame {
 /// Renders one RGBA pixel for `preset` at `(x, y)` inside a `width x height` frame at `phase_ms`.
 ///
 /// Mirrors the exact `f32` shader math compiled into `assets/ambient-wasm/module.wasm` for presets `0..=3`,
-/// and shares the exact stack-only frame state used by `render_ambient_frame` for `Aquarium`, `Space`,
-/// `AssemblyLine`, `CorridorCrawl`, and `TorchlitDungeon`.
+/// and shares the exact stack-only frame state used by `render_ambient_frame` for all remaining built-in presets.
 pub fn render_ambient_pixel(
     preset: AmbientPreset,
     x: usize,
@@ -5236,7 +5235,7 @@ impl SolarEclipseFrame {
 
 /// Shades one Solar Eclipse pixel with dark lunar disc, shimmering golden corona, and dust motes.
 #[inline]
-fn shade_solar_eclipse_pixel(_u: f32, sx: f32, v: f32, frame: &SolarEclipseFrame) -> (f32, f32, f32) {
+fn shade_solar_eclipse_pixel(sx: f32, v: f32, frame: &SolarEclipseFrame) -> (f32, f32, f32) {
     let dx = sx - frame.cx;
     let dy = v - frame.cy;
     let dist = (dx * dx + dy * dy).sqrt();
@@ -5301,7 +5300,7 @@ fn shade_solar_eclipse_pixel(_u: f32, sx: f32, v: f32, frame: &SolarEclipseFrame
 
 /// Solar Eclipse: dark disc with shimmering golden corona and drifting dust motes.
 fn render_solar_eclipse_pixel(u: f32, v: f32, frame: &SolarEclipseFrame) -> (f32, f32, f32) {
-    shade_solar_eclipse_pixel(u, u * frame.aspect, v, frame)
+    shade_solar_eclipse_pixel(u * frame.aspect, v, frame)
 }
 
 /// Number of horizontal neon traffic streaks in Neon Skyline.
@@ -5419,7 +5418,7 @@ impl NeonSkylineFrame {
 
 /// Shades one Neon Skyline pixel with parallax towers, blinking windows, traffic streaks, and rain.
 #[inline]
-fn shade_neon_skyline_pixel(_u: f32, sx: f32, v: f32, frame: &NeonSkylineFrame) -> (f32, f32, f32) {
+fn shade_neon_skyline_pixel(sx: f32, v: f32, frame: &NeonSkylineFrame) -> (f32, f32, f32) {
     let sky_top = (0.035, 0.025, 0.105);
     let sky_mid = (0.125, 0.045, 0.215);
     let sky_hor = (0.260, 0.075, 0.275);
@@ -5429,7 +5428,6 @@ fn shade_neon_skyline_pixel(_u: f32, sx: f32, v: f32, frame: &NeonSkylineFrame) 
         lerp_rgb(sky_mid, sky_hor, ((v - 0.55) / 0.30).clamp(0.0, 1.0))
     };
 
-    // Far skyline silhouette layer
     let far_x = sx + frame.far_scroll;
     let far_col = (far_x / 0.42).floor() as i64;
     let far_seed = (far_col.rem_euclid(128)) as u64;
@@ -5445,7 +5443,6 @@ fn shade_neon_skyline_pixel(_u: f32, sx: f32, v: f32, frame: &NeonSkylineFrame) 
         }
     }
 
-    // Near skyline silhouette layer with blinking neon windows and rooftop beacons
     let near_x = sx + frame.near_scroll;
     let near_col = (near_x / 0.52).floor() as i64;
     let near_seed = (near_col.rem_euclid(128)) as u64;
@@ -5487,7 +5484,6 @@ fn shade_neon_skyline_pixel(_u: f32, sx: f32, v: f32, frame: &NeonSkylineFrame) 
         }
     }
 
-    // Wet neon street and traffic light streaks
     if v >= 0.83 {
         let street_t = ((v - 0.83) / 0.17).clamp(0.0, 1.0);
         rgb = lerp_rgb((0.055, 0.035, 0.105), (0.025, 0.020, 0.055), street_t);
@@ -5502,7 +5498,6 @@ fn shade_neon_skyline_pixel(_u: f32, sx: f32, v: f32, frame: &NeonSkylineFrame) 
         }
     }
 
-    // Slanted neon-tinted rain streaks
     for drop in &frame.rain {
         let dv = drop.v - v;
         if dv >= 0.0 && dv <= drop.len {
@@ -5524,7 +5519,7 @@ fn shade_neon_skyline_pixel(_u: f32, sx: f32, v: f32, frame: &NeonSkylineFrame) 
 
 /// Neon Skyline: parallax skyline silhouettes, blinking windows, traffic streaks, and rain.
 fn render_neon_skyline_pixel(u: f32, v: f32, frame: &NeonSkylineFrame) -> (f32, f32, f32) {
-    shade_neon_skyline_pixel(u, u * frame.aspect, v, frame)
+    shade_neon_skyline_pixel(u * frame.aspect, v, frame)
 }
 
 /// Number of twinkling night stars in Campfire Night.
@@ -5680,7 +5675,7 @@ impl CampfireNightFrame {
 
 /// Shades one Campfire Night pixel with pine silhouettes, flickering firelight, embers, and fireflies.
 #[inline]
-fn shade_campfire_night_pixel(_u: f32, sx: f32, v: f32, frame: &CampfireNightFrame) -> (f32, f32, f32) {
+fn shade_campfire_night_pixel(sx: f32, v: f32, frame: &CampfireNightFrame) -> (f32, f32, f32) {
     let mut rgb = lerp_rgb((0.018, 0.026, 0.072), (0.055, 0.064, 0.135), v);
 
     let dx_fire = sx - frame.fire_sx;
@@ -5689,7 +5684,6 @@ fn shade_campfire_night_pixel(_u: f32, sx: f32, v: f32, frame: &CampfireNightFra
     let fire_glow = (1.0 / (1.0 + fire_d2 * 1.9)) * frame.flicker;
     rgb = add_rgb(rgb, (0.58, 0.24, 0.06), fire_glow * 0.55);
 
-    // Twinkling stars in upper sky
     if v < 0.58 {
         for star in &frame.stars {
             let sdx = sx - star.sx;
@@ -5702,7 +5696,6 @@ fn shade_campfire_night_pixel(_u: f32, sx: f32, v: f32, frame: &CampfireNightFra
         }
     }
 
-    // Silhouetted pine treeline framing the clearing
     let clearing_dist = (sx - frame.fire_sx).abs();
     let pine_period = 0.46;
     let pine_cell = (sx / pine_period).floor() as i64;
@@ -5715,13 +5708,11 @@ fn shade_campfire_night_pixel(_u: f32, sx: f32, v: f32, frame: &CampfireNightFra
         rgb = lerp_rgb((0.020, 0.032, 0.035), (0.14, 0.08, 0.04), rim * 0.65);
     }
 
-    // Forest floor warmed by firelight
     if v >= 0.86 {
         let ground_warm = smoothstep(2.2, 0.0, clearing_dist) * frame.flicker;
         rgb = lerp_rgb((0.025, 0.028, 0.038), (0.28, 0.13, 0.05), ground_warm * 0.85);
     }
 
-    // Campfire logs and multi-tongue flickering flame
     if dx_fire.abs() < 0.34 && v > 0.28 {
         if (0.82..=0.92).contains(&v) && dx_fire.abs() < 0.24 {
             rgb = lerp_rgb(rgb, (0.14, 0.06, 0.03), 0.85);
@@ -5745,7 +5736,6 @@ fn shade_campfire_night_pixel(_u: f32, sx: f32, v: f32, frame: &CampfireNightFra
         }
     }
 
-    // Rising embers
     for ember in &frame.embers {
         let edx = sx - ember.sx;
         let edy = v - ember.v;
@@ -5757,7 +5747,6 @@ fn shade_campfire_night_pixel(_u: f32, sx: f32, v: f32, frame: &CampfireNightFra
         }
     }
 
-    // Meandering fireflies
     for fly in &frame.fireflies {
         let fdx = sx - fly.sx;
         let fdy = v - fly.v;
@@ -5777,7 +5766,7 @@ fn shade_campfire_night_pixel(_u: f32, sx: f32, v: f32, frame: &CampfireNightFra
 
 /// Campfire Night: silhouetted pines, flickering firelight, rising embers, and fireflies under stars.
 fn render_campfire_night_pixel(u: f32, v: f32, frame: &CampfireNightFrame) -> (f32, f32, f32) {
-    shade_campfire_night_pixel(u, u * frame.aspect, v, frame)
+    shade_campfire_night_pixel(u * frame.aspect, v, frame)
 }
 
 /// Stack-allocated column tables for Aurora Drift hoisting all `(u, t)` waves out of the row loop.
@@ -5936,8 +5925,6 @@ struct KoiPondTables {
 struct SolarEclipseTables {
     /// Precomputed eclipse disc, corona flare, stars, and dust motes for this frame.
     frame: SolarEclipseFrame,
-    /// Normalized horizontal pixel centers `u` across `0..width`.
-    u: [f32; MAX_AMBIENT_WIDTH],
     /// Aspect-scaled horizontal pixel centers `u * frame.aspect` across `0..width`.
     sx: [f32; MAX_AMBIENT_WIDTH],
 }
@@ -5946,8 +5933,6 @@ struct SolarEclipseTables {
 struct NeonSkylineTables {
     /// Precomputed skyline parallax offsets, traffic streaks, and rain for this frame.
     frame: NeonSkylineFrame,
-    /// Normalized horizontal pixel centers `u` across `0..width`.
-    u: [f32; MAX_AMBIENT_WIDTH],
     /// Aspect-scaled horizontal pixel centers `u * frame.aspect` across `0..width`.
     sx: [f32; MAX_AMBIENT_WIDTH],
 }
@@ -5956,8 +5941,6 @@ struct NeonSkylineTables {
 struct CampfireNightTables {
     /// Precomputed campfire flicker, stars, rising embers, and fireflies for this frame.
     frame: CampfireNightFrame,
-    /// Normalized horizontal pixel centers `u` across `0..width`.
-    u: [f32; MAX_AMBIENT_WIDTH],
     /// Aspect-scaled horizontal pixel centers `u * frame.aspect` across `0..width`.
     sx: [f32; MAX_AMBIENT_WIDTH],
 }
@@ -6210,13 +6193,10 @@ impl PreparedFrameTables {
                 let frame = SolarEclipseFrame::new(phase_ms, aspect);
                 let mut tables = SolarEclipseTables {
                     frame,
-                    u: [0.0; MAX_AMBIENT_WIDTH],
                     sx: [0.0; MAX_AMBIENT_WIDTH],
                 };
                 for x in 0..width {
-                    let u = (x as f32 + 0.5) / width_f32;
-                    tables.u[x] = u;
-                    tables.sx[x] = u * tables.frame.aspect;
+                    tables.sx[x] = ((x as f32 + 0.5) / width_f32) * tables.frame.aspect;
                 }
                 Self::SolarEclipse(tables)
             }
@@ -6224,13 +6204,10 @@ impl PreparedFrameTables {
                 let frame = NeonSkylineFrame::new(phase_ms, aspect);
                 let mut tables = NeonSkylineTables {
                     frame,
-                    u: [0.0; MAX_AMBIENT_WIDTH],
                     sx: [0.0; MAX_AMBIENT_WIDTH],
                 };
                 for x in 0..width {
-                    let u = (x as f32 + 0.5) / width_f32;
-                    tables.u[x] = u;
-                    tables.sx[x] = u * tables.frame.aspect;
+                    tables.sx[x] = ((x as f32 + 0.5) / width_f32) * tables.frame.aspect;
                 }
                 Self::NeonSkyline(tables)
             }
@@ -6238,13 +6215,10 @@ impl PreparedFrameTables {
                 let frame = CampfireNightFrame::new(phase_ms, aspect);
                 let mut tables = CampfireNightTables {
                     frame,
-                    u: [0.0; MAX_AMBIENT_WIDTH],
                     sx: [0.0; MAX_AMBIENT_WIDTH],
                 };
                 for x in 0..width {
-                    let u = (x as f32 + 0.5) / width_f32;
-                    tables.u[x] = u;
-                    tables.sx[x] = u * tables.frame.aspect;
+                    tables.sx[x] = ((x as f32 + 0.5) / width_f32) * tables.frame.aspect;
                 }
                 Self::CampfireNight(tables)
             }
@@ -7252,7 +7226,7 @@ fn synthesize_solar_eclipse_row(
 ) {
     let frame = &tables.frame;
     for x in 0..width {
-        let rgb = shade_solar_eclipse_pixel(tables.u[x], tables.sx[x], v, frame);
+        let rgb = shade_solar_eclipse_pixel(tables.sx[x], v, frame);
         row.r[x] = rgb.0;
         row.g[x] = rgb.1;
         row.b[x] = rgb.2;
@@ -7268,7 +7242,7 @@ fn synthesize_neon_skyline_row(
 ) {
     let frame = &tables.frame;
     for x in 0..width {
-        let rgb = shade_neon_skyline_pixel(tables.u[x], tables.sx[x], v, frame);
+        let rgb = shade_neon_skyline_pixel(tables.sx[x], v, frame);
         row.r[x] = rgb.0;
         row.g[x] = rgb.1;
         row.b[x] = rgb.2;
@@ -7284,7 +7258,7 @@ fn synthesize_campfire_night_row(
 ) {
     let frame = &tables.frame;
     for x in 0..width {
-        let rgb = shade_campfire_night_pixel(tables.u[x], tables.sx[x], v, frame);
+        let rgb = shade_campfire_night_pixel(tables.sx[x], v, frame);
         row.r[x] = rgb.0;
         row.g[x] = rgb.1;
         row.b[x] = rgb.2;
