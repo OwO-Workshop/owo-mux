@@ -853,13 +853,13 @@ fn runtime_fallback_context_percent_defers_to_osc_and_footer_and_clears_on_idle_
         .session_backend_mut()
         .push_output(session_id, b"\x1b[2J\x1b[Hready\r\n".to_vec())?;
     runtime.pump_events_at(2_100)?;
-    assert!(!runtime.has_primary_context_telemetry(session_id));
+    assert!(runtime.has_primary_context_telemetry(session_id));
     assert_eq!(
         runtime
             .controller()
             .session(session_id)
             .map(|session| session.telemetry.context_used_percent),
-        Some(Some(36))
+        Some(Some(51))
     );
 
     runtime
@@ -1002,4 +1002,87 @@ fn merge_session_telemetry_preserves_rich_fields_per_field_and_formats_usd() {
         .as_deref(),
         Some("$12.05")
     );
+}
+
+#[test]
+fn runtime_preserves_last_good_footer_context_across_transient_overlays_and_clears_on_signal_0()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("codex".into(), None)?;
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"codex \xe2\x94\x82 ctx 44% \xe2\x94\x82 2 subagents\r\n".to_vec(),
+    )?;
+    runtime.pump_events_at(1_000)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.telemetry.clone()),
+        Some(SessionTelemetry {
+            context_used_percent: Some(44),
+            active_subagents: Some(2),
+            ..SessionTelemetry::default()
+        })
+    );
+
+    // Transient modal/menu hides the statusline while the agent process is still running.
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"\x1b[2J\x1b[HSelect a model:\r\n> gpt-5.3-codex\r\n".to_vec(),
+    )?;
+    runtime.pump_events_at(1_000 + TELEMETRY_POLL_INTERVAL_MS)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.telemetry.clone()),
+        Some(SessionTelemetry {
+            context_used_percent: Some(44),
+            active_subagents: None,
+            ..SessionTelemetry::default()
+        })
+    );
+
+    // Partial footer update (subagents visible without ctx%) retains last-good ctx%.
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"\x1b[2J\x1b[Hcodex \xe2\x94\x82 3 subagents\r\n".to_vec(),
+    )?;
+    runtime.pump_events_at(1_000 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.telemetry.clone()),
+        Some(SessionTelemetry {
+            context_used_percent: Some(44),
+            active_subagents: Some(3),
+            ..SessionTelemetry::default()
+        })
+    );
+
+    // Exiting the agent to an idle shell (Signal 0) immediately clears telemetry.
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: false,
+        }),
+    )?;
+    runtime.pump_events_at(3_000)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.telemetry.clone()),
+        Some(SessionTelemetry::default())
+    );
+    Ok(())
 }

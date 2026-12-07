@@ -2844,12 +2844,18 @@ impl AgentContextSnapshot {
     }
 }
 
+/// Maximum percentage-point delta tolerated between Tier-1 `context_used_percent` and Tier-2
+/// `AgentContextSnapshot::context_percent()` before suppressing `context_tokens` as stale.
+/// Allows minor baseline-token rounding differences (e.g., Codex `BASELINE_TOKENS = 12_000`).
+const STRUCTURED_CONTEXT_PERCENT_TOLERANCE: u8 = 5;
+
 /// Merges Tier-1 (`primary` OSC/statusline) telemetry with an optional Tier-2 structured store
 /// `AgentContextSnapshot` field by field (`RULE-027`).
 ///
 /// Tier-1 fields always win when present; Tier-2 fills any missing `model_label`, `effort_label`,
-/// `context_used_percent`, `context_window`, or `context_tokens` (suppressing mismatched `context_tokens`
-/// only when Tier-1 reports a different `context_used_percent` than the structured store).
+/// `context_used_percent`, `context_window`, or `context_tokens` (suppressing `context_tokens` only
+/// when Tier-2 also reports a `context_percent()` that materially disagrees with Tier-1 beyond
+/// `STRUCTURED_CONTEXT_PERCENT_TOLERANCE`).
 pub fn merge_session_telemetry_with_structured(
     primary: SessionTelemetry,
     structured: Option<&AgentContextSnapshot>,
@@ -2858,10 +2864,14 @@ pub fn merge_session_telemetry_with_structured(
         return primary;
     };
     let mut fallback = snapshot.to_session_telemetry();
-    // Tokens ride along only when the store's own % matches; an unknown window can't prove the same session.
-    if let Some(primary_pct) = primary.context_used_percent
-        && snapshot.context_percent() != Some(primary_pct.min(100))
-    {
+    let suppress_tokens = match (primary.context_used_percent, snapshot.context_percent()) {
+        (Some(primary_pct), Some(snap_pct)) => {
+            snap_pct.abs_diff(primary_pct.min(100)) > STRUCTURED_CONTEXT_PERCENT_TOLERANCE
+        }
+        (Some(_), None) => snapshot.context_tokens == 0,
+        (None, _) => false,
+    };
+    if suppress_tokens {
         fallback.context_tokens = None;
     }
     merge_session_telemetry(primary, fallback)
