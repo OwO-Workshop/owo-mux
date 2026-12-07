@@ -400,14 +400,15 @@ EOF
         "codesign [--force] [--deep] [--options] [runtime] [--timestamp] [--sign] [Developer ID Application: Test (TEAM123)]"
         "codesign [--verify] [--deep] [--strict]"
         "codesign [-d] [--entitlements] [-] [--xml] [--]"
+        "xcrun [notarytool] [submit]"
+        "xcrun [stapler] [staple]"
+        "xcrun [stapler] [validate]"
+        "spctl [--assess] [--type] [execute] [--verbose=2]"
         "codesign [--force] [--timestamp] [--sign] [Developer ID Application: Test (TEAM123)]"
         "codesign [--verify] [--deep] [--strict]"
         "xcrun [notarytool] [submit]"
         "xcrun [stapler] [staple]"
-        "xcrun [stapler] [staple]"
         "xcrun [stapler] [validate]"
-        "xcrun [stapler] [validate]"
-        "spctl [--assess] [--type] [execute] [--verbose=2]"
         "spctl [--assess] [--type] [open] [--context] [context:primary-signature] [--verbose=2]"
     )
     local actual_lines=()
@@ -418,9 +419,12 @@ EOF
     for line_num in "${!expected_ordered[@]}"; do
         assert_contains "${actual_lines[${line_num}]}" "${expected_ordered[${line_num}]}" "ordered call #$((line_num + 1))"
     done
-    assert_contains "${actual_lines[5]}" "[--key] [${fake_key}] [--key-id] [KEY123] [--issuer] [ISSUER123] [--wait] [--output-format] [json]" "notarytool API key flags"
-    assert_contains "${actual_lines[6]}" "OwO-Mux-1.0.0-arm64.dmg]" "staple dmg"
-    assert_contains "${actual_lines[7]}" "OwO Mux.app]" "staple app"
+    assert_contains "${actual_lines[3]}" "OwO Mux.app.zip]" "notarize app zip before DMG"
+    assert_contains "${actual_lines[3]}" "[--key] [${fake_key}] [--key-id] [KEY123] [--issuer] [ISSUER123] [--wait] [--output-format] [json]" "app notarytool API key flags"
+    assert_contains "${actual_lines[4]}" "OwO Mux.app]" "staple app before DMG"
+    assert_contains "${actual_lines[9]}" "OwO-Mux-1.0.0-arm64.dmg]" "notarize dmg"
+    assert_contains "${actual_lines[9]}" "[--key] [${fake_key}] [--key-id] [KEY123] [--issuer] [ISSUER123] [--wait] [--output-format] [json]" "dmg notarytool API key flags"
+    assert_contains "${actual_lines[10]}" "OwO-Mux-1.0.0-arm64.dmg]" "staple dmg"
     assert_file_exists "${dir}/out1/OwO-Mux-1.0.0-arm64.dmg"
     (cd "${dir}/out1" && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
 
@@ -507,7 +511,7 @@ EOF
     assert_file_exists "${dir}/out/OwO-Mux-${expected_version}-arm64.dmg"
     local utility_pri
     utility_pri="$(taskpolicy -c utility sh -c 'ps -o pri= -p $$' | tr -d ' ')"
-    assert_contains "$(cat "${cargo_log}")" "cargo build --release --bin owo-mux|JOBS=4|PRI=${utility_pri}" "default build invoked cargo at utility QoS with a job cap"
+    assert_contains "$(cat "${cargo_log}")" "cargo build --release --locked --bin owo-mux|JOBS=4|PRI=${utility_pri}" "default build invoked cargo --locked at utility QoS with a job cap"
 
     # Reject invalid version, leading-dash version, empty option value, and regular-file --out-dir
     local dummy_bin="${dir}/owo-mux"

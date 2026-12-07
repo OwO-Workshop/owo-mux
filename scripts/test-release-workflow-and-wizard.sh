@@ -152,7 +152,8 @@ for job_id, job in jobs.items():
 all_runs = "\n".join(s.get("run") or "" for s in steps)
 
 # Verify CI and script test gates.
-assert "./scripts/ci.sh check" in all_runs, "missing ./scripts/ci.sh check step"
+assert "cargo clippy --workspace --all-targets --locked -- -D warnings" in all_runs, "missing locked clippy step"
+assert "cargo test --workspace --locked" in all_runs, "missing locked cargo test step"
 assert "./scripts/test-ship-and-update.sh" in all_runs, "missing ./scripts/test-ship-and-update.sh"
 assert "./scripts/test-package-dmg.sh" in all_runs, "missing ./scripts/test-package-dmg.sh"
 assert "./scripts/test-release-workflow-and-wizard.sh" in all_runs, "missing ./scripts/test-release-workflow-and-wizard.sh"
@@ -337,7 +338,6 @@ PY
     )
     assert_contains "$(cat "${gh_out}")" "signed_mode=true" "tag push sets signed_mode=true"
     assert_contains "$(cat "${gh_out}")" "release_version=v0.1.0" "tag push preserves tag in release_version"
-    assert_contains "$(cat "${gh_out}")" "semver_version=0.1.0" "tag push strips v in semver_version"
     assert_contains "$(cat "${gh_out}")" "dmg_name=OwO-Mux-0.1.0-arm64.dmg" "tag push emits canonical DMG filename"
     assert_contains "$(cat "${gh_out}")" "artifact_name=OwO-Mux-0.1.0-arm64" "tag push emits canonical artifact name"
 }
@@ -418,6 +418,11 @@ PY
     for step_script in "${steps_dir}"/*.sh; do
         /bin/bash -n "${step_script}"
     done
+
+    # Execute the extracted ADR-0002 privacy leak gate directly against the repo to guard against self-matching.
+    local leak_script="${steps_dir}/ci-privacy-leak-gate-01.sh"
+    assert_file_exists "${leak_script}"
+    (cd "${REPO_ROOT}" && /bin/bash "${leak_script}" >/dev/null)
 }
 
 test_wizard_script_syntax_executable_and_secret_parity() {

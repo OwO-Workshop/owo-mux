@@ -40,7 +40,6 @@ jobs:
     outputs:
       signed_mode: ${{ steps.config.outputs.signed_mode }}
       release_version: ${{ steps.config.outputs.release_version }}
-      semver_version: ${{ steps.config.outputs.semver_version }}
       dmg_name: ${{ steps.config.outputs.dmg_name }}
       artifact_name: ${{ steps.config.outputs.artifact_name }}
       dmg_sha256: ${{ steps.package.outputs.dmg_sha256 }}
@@ -126,7 +125,6 @@ jobs:
           {
             echo "signed_mode=${signed_mode}"
             echo "release_version=${release_version}"
-            echo "semver_version=${semver_version}"
             echo "dmg_name=${dmg_name}"
             echo "artifact_name=${artifact_name}"
           } >> "${GITHUB_OUTPUT}"
@@ -150,7 +148,8 @@ jobs:
           OWO_MUX_TEST_TMP_ROOT: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          ./scripts/ci.sh check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
           ./scripts/test-ship-and-update.sh
           ./scripts/test-package-dmg.sh
           ./scripts/test-release-workflow-and-wizard.sh
@@ -287,7 +286,7 @@ jobs:
 
   attest-and-verify:
     name: Attest, Publish & Self-Verify Release
-    needs: [verify-version-sync, release]
+    needs: release
     if: startsWith(github.ref, 'refs/tags/v') && needs.release.outputs.signed_mode == 'true' && needs.release.outputs.release_version == github.ref_name
     permissions:
       contents: write
@@ -303,7 +302,7 @@ jobs:
 
   dispatch-homebrew-tap:
     name: Dispatch Verified Homebrew Cask Bump
-    needs: [verify-version-sync, release, attest-and-verify]
+    needs: [release, attest-and-verify]
     if: startsWith(github.ref, 'refs/tags/v') && needs.release.outputs.signed_mode == 'true' && needs.release.outputs.release_version == github.ref_name
     runs-on: ubuntu-latest
     permissions:

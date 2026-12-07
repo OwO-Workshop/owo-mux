@@ -330,7 +330,7 @@ if [[ "${HOST_ARCH}" != "arm64" ]]; then
 fi
 
 if [[ "${NO_BUILD}" -eq 0 ]]; then
-    build_args=(build --release)
+    build_args=(build --release --locked)
     if [[ -n "${CARGO_TARGET_TRIPLE}" ]]; then
         build_args+=(--target "${CARGO_TARGET_TRIPLE}")
     fi
@@ -389,6 +389,29 @@ cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/${EXECUTABLE_NAME}"
 chmod 0755 "${APP_BUNDLE}/Contents/MacOS/${EXECUTABLE_NAME}"
 xattr -cr "${APP_BUNDLE}"
 
+notarize_artifact() {
+    local artifact_path="$1"
+    local result_json="$2"
+    local notary_auth_args=()
+    if [[ "${NOTARY_AUTH_MODE}" == "keychain-profile" ]]; then
+        notary_auth_args=(--keychain-profile "${NOTARY_PROFILE}")
+    else
+        notary_auth_args=(--key "${NOTARY_KEY_PATH}" --key-id "${NOTARY_KEY_ID}" --issuer "${NOTARY_ISSUER_ID}")
+    fi
+
+    "${XCRUN_BIN}" notarytool submit "${artifact_path}" "${notary_auth_args[@]}" --wait --output-format json >"${result_json}"
+    local notary_status notary_id
+    notary_status="$(plutil -extract status raw "${result_json}" 2>/dev/null || true)"
+    notary_id="$(plutil -extract id raw "${result_json}" 2>/dev/null || true)"
+    if [[ "${notary_status}" != "Accepted" ]]; then
+        echo "error: Apple notarization did not return Accepted for ${artifact_path} (status=${notary_status:-unknown}, id=${notary_id:-unknown})" >&2
+        if [[ -n "${notary_id}" ]]; then
+            "${XCRUN_BIN}" notarytool log "${notary_id}" "${notary_auth_args[@]}" >&2 || true
+        fi
+        exit 1
+    fi
+}
+
 if [[ "${SIGNED_MODE}" -eq 1 ]]; then
     "${CODESIGN_BIN}" --force --deep --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
 else
@@ -396,6 +419,17 @@ else
 fi
 "${CODESIGN_BIN}" --verify --deep --strict "${APP_BUNDLE}"
 lint_zero_network_entitlements "${APP_BUNDLE}"
+
+# Notarize and staple the .app BEFORE copying it into the DMG so the bundled .app passes stapler validate inside the DMG.
+if [[ "${SIGNED_MODE}" -eq 1 ]]; then
+    APP_NOTARY_ZIP="${WORK_DIR}/${APP_NAME}.app.zip"
+    ditto -c -k --keepParent "${APP_BUNDLE}" "${APP_NOTARY_ZIP}"
+    notarize_artifact "${APP_NOTARY_ZIP}" "${WORK_DIR}/notary-app-result.json"
+    rm -f "${APP_NOTARY_ZIP}"
+    "${XCRUN_BIN}" stapler staple "${APP_BUNDLE}"
+    "${XCRUN_BIN}" stapler validate "${APP_BUNDLE}"
+    "${SPCTL_BIN}" --assess --type execute --verbose=2 "${APP_BUNDLE}"
+fi
 
 mkdir -p "${DMG_SRC}/.background"
 ditto "${APP_BUNDLE}" "${DMG_SRC}/${APP_NAME}.app"
@@ -540,30 +574,10 @@ if [[ "${SIGNED_MODE}" -eq 1 ]]; then
     "${CODESIGN_BIN}" --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG_STAGE}"
     "${CODESIGN_BIN}" --verify --deep --strict "${DMG_STAGE}"
 
-    notary_auth_args=()
-    if [[ "${NOTARY_AUTH_MODE}" == "keychain-profile" ]]; then
-        notary_auth_args=(--keychain-profile "${NOTARY_PROFILE}")
-    else
-        notary_auth_args=(--key "${NOTARY_KEY_PATH}" --key-id "${NOTARY_KEY_ID}" --issuer "${NOTARY_ISSUER_ID}")
-    fi
-
-    NOTARY_JSON="${WORK_DIR}/notary-result.json"
-    "${XCRUN_BIN}" notarytool submit "${DMG_STAGE}" "${notary_auth_args[@]}" --wait --output-format json >"${NOTARY_JSON}"
-    notary_status="$(plutil -extract status raw "${NOTARY_JSON}" 2>/dev/null || true)"
-    notary_id="$(plutil -extract id raw "${NOTARY_JSON}" 2>/dev/null || true)"
-    if [[ "${notary_status}" != "Accepted" ]]; then
-        echo "error: Apple notarization did not return Accepted (status=${notary_status:-unknown}, id=${notary_id:-unknown})" >&2
-        if [[ -n "${notary_id}" ]]; then
-            "${XCRUN_BIN}" notarytool log "${notary_id}" "${notary_auth_args[@]}" >&2 || true
-        fi
-        exit 1
-    fi
+    notarize_artifact "${DMG_STAGE}" "${WORK_DIR}/notary-dmg-result.json"
 
     "${XCRUN_BIN}" stapler staple "${DMG_STAGE}"
-    "${XCRUN_BIN}" stapler staple "${APP_BUNDLE}"
     "${XCRUN_BIN}" stapler validate "${DMG_STAGE}"
-    "${XCRUN_BIN}" stapler validate "${APP_BUNDLE}"
-    "${SPCTL_BIN}" --assess --type execute --verbose=2 "${APP_BUNDLE}"
     "${SPCTL_BIN}" --assess --type open --context context:primary-signature --verbose=2 "${DMG_STAGE}"
 fi
 
