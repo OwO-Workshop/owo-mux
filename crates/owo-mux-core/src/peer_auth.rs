@@ -17,6 +17,8 @@ use std::os::unix::net::UnixStream;
 use std::ptr;
 #[cfg(target_os = "macos")]
 use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
 
 /// Darwin `audit_token_t` (`unsigned int val[8]`, 32 bytes).
 pub type AuditToken = [u32; 8];
@@ -44,8 +46,6 @@ pub struct PeerCodeSigningIdentity {
 pub struct VerifiedPeerCredentials {
     /// Verified peer effective UID (guaranteed equal to `geteuid()`).
     pub uid: u32,
-    /// Peer effective GID from `getpeereid(3)`.
-    pub gid: u32,
     /// Peer process ID from `LOCAL_PEERPID`, when available.
     pub pid: Option<u32>,
     /// Kernel-supplied 32-byte `audit_token_t` from `LOCAL_PEERTOKEN`.
@@ -105,12 +105,23 @@ pub fn validate_peer_code_signing(
     if !peer_identity.is_valid {
         return Err("rejected peer with invalid or untrusted code signature".into());
     }
-    if !self_identity.is_adhoc
-        && let Some(self_team) = self_identity
+    if peer_identity
+        .signing_identifier
+        .as_deref()
+        .is_none_or(str::is_empty)
+    {
+        return Err("rejected unsigned peer without kSecCodeInfoIdentifier".into());
+    }
+    if !self_identity.is_adhoc {
+        let Some(self_team) = self_identity
             .team_identifier
             .as_deref()
             .filter(|team| !team.is_empty())
-    {
+        else {
+            return Err(
+                "current signed process lacks a Developer ID team identifier (fail-closed)".into(),
+            );
+        };
         if peer_identity.is_adhoc {
             return Err(format!(
                 "rejected ad-hoc peer against Developer ID build (expected team {self_team})"
@@ -126,14 +137,6 @@ pub fn validate_peer_code_signing(
                 peer_team
             ));
         }
-        return Ok(());
-    }
-    if peer_identity
-        .signing_identifier
-        .as_deref()
-        .is_none_or(str::is_empty)
-    {
-        return Err("rejected unsigned peer without kSecCodeInfoIdentifier".into());
     }
     Ok(())
 }
@@ -156,7 +159,9 @@ mod macos {
     const K_CF_NUMBER_SINT64_TYPE: isize = 4;
     const MAX_CF_STRING_BYTES: usize = 1024;
     const MAX_VERIFIED_TOKEN_CACHE_ENTRIES: usize = 64;
+    const VERIFIED_TOKEN_CACHE_TTL: Duration = Duration::from_secs(30);
 
+    /// Opaque FFI placeholder for CoreFoundation dictionary callback tables.
     #[repr(C)]
     struct CfDictionaryCallBacksOpaque {
         _private: [u8; 0],
@@ -231,13 +236,16 @@ mod macos {
         ) -> i32;
     }
 
+    /// RAII guard calling `CFRelease` on retained CoreFoundation/Security references.
     struct OwnedCfRef(*const c_void);
 
     impl OwnedCfRef {
+        /// Wraps a non-null retained CoreFoundation/Security pointer.
         fn new(ptr: *const c_void) -> Option<Self> {
             if ptr.is_null() { None } else { Some(Self(ptr)) }
         }
 
+        /// Returns the underlying retained pointer without transferring ownership.
         fn as_ptr(&self) -> *const c_void {
             self.0
         }
@@ -305,7 +313,11 @@ mod macos {
         if ok == 0 {
             return None;
         }
-        u32::try_from(val).ok()
+        if let Ok(unsigned) = u32::try_from(val) {
+            Some(unsigned)
+        } else {
+            i32::try_from(val).ok().map(i32::cast_unsigned)
+        }
     }
 
     /// Validates a live `SecCodeRef` offline (`kSecCSNoNetworkAccess`) and extracts its static
@@ -358,7 +370,13 @@ mod macos {
         };
         let signing_identifier = cf_string_to_rust(id_ptr);
         let team_identifier = cf_string_to_rust(team_ptr);
-        let flags = cf_number_to_u32(flags_ptr).unwrap_or(0);
+        let flags = if flags_ptr.is_null() {
+            0
+        } else {
+            cf_number_to_u32(flags_ptr).ok_or_else(|| {
+                "Security.framework returned invalid kSecCodeInfoFlags CFNumber".to_string()
+            })?
+        };
         let is_adhoc = (flags & K_SEC_CODE_SIGNATURE_ADHOC) != 0;
 
         Ok(PeerCodeSigningIdentity {
@@ -389,13 +407,17 @@ mod macos {
             .clone()
     }
 
-    fn verified_token_cache() -> &'static Mutex<Vec<(AuditToken, PeerCodeSigningIdentity)>> {
-        static CACHE: OnceLock<Mutex<Vec<(AuditToken, PeerCodeSigningIdentity)>>> = OnceLock::new();
+    /// Returns the bounded TTL cache of recently validated `(AuditToken, PeerCodeSigningIdentity)` pairs.
+    fn verified_token_cache() -> &'static Mutex<Vec<(AuditToken, Instant, PeerCodeSigningIdentity)>>
+    {
+        static CACHE: OnceLock<Mutex<Vec<(AuditToken, Instant, PeerCodeSigningIdentity)>>> =
+            OnceLock::new();
         CACHE.get_or_init(|| Mutex::new(Vec::new()))
     }
 
     /// Resolves and validates a peer process's `Security.framework` identity from its 32-byte
-    /// `audit_token_t` (`kSecGuestAttributeAudit`), caching only valid `(pid, pidversion)` tokens.
+    /// `audit_token_t` (`kSecGuestAttributeAudit`), caching only valid `(pid, pidversion)` tokens
+    /// for `VERIFIED_TOKEN_CACHE_TTL`.
     ///
     /// SAFETY: `audit_token` is a 32-byte `[u32; 8]` copied into `CFDataCreate`; `CFDictionaryCreate`
     /// uses static CoreFoundation callback tables and immutable `kSecGuestAttributeAudit`; every
@@ -403,8 +425,11 @@ mod macos {
     pub fn inspect_peer_code_signing_by_audit_token(
         audit_token: &AuditToken,
     ) -> Result<PeerCodeSigningIdentity, String> {
+        let now = Instant::now();
         if let Ok(cache) = verified_token_cache().lock()
-            && let Some((_, cached)) = cache.iter().find(|(token, _)| token == audit_token)
+            && let Some((_, verified_at, cached)) =
+                cache.iter().find(|(token, _, _)| token == audit_token)
+            && now.saturating_duration_since(*verified_at) <= VERIFIED_TOKEN_CACHE_TTL
         {
             return Ok(cached.clone());
         }
@@ -455,10 +480,16 @@ mod macos {
         if identity.is_valid
             && let Ok(mut cache) = verified_token_cache().lock()
         {
-            if cache.len() >= MAX_VERIFIED_TOKEN_CACHE_ENTRIES {
-                cache.remove(0);
+            let verified_at = Instant::now();
+            if let Some(existing) = cache.iter_mut().find(|(token, _, _)| token == audit_token) {
+                existing.1 = verified_at;
+                existing.2 = identity.clone();
+            } else {
+                if cache.len() >= MAX_VERIFIED_TOKEN_CACHE_ENTRIES {
+                    cache.remove(0);
+                }
+                cache.push((*audit_token, verified_at, identity.clone()));
             }
-            cache.push((*audit_token, identity.clone()));
         }
         Ok(identity)
     }
@@ -551,7 +582,6 @@ mod macos {
 
         Ok(VerifiedPeerCredentials {
             uid: peer_uid,
-            gid: peer_gid,
             pid,
             audit_token,
             code_signing: peer_identity,
@@ -559,32 +589,11 @@ mod macos {
     }
 }
 
-/// Queries the raw macOS `LOCAL_PEERTOKEN` (`audit_token_t`) from an `AF_UNIX` descriptor.
 #[cfg(target_os = "macos")]
-pub fn query_peer_audit_token_raw_fd(fd: RawFd) -> Result<AuditToken, String> {
-    macos::query_peer_audit_token_raw_fd(fd)
-}
-
-/// Queries the current process's macOS `Security.framework` code-signing identity (cached).
-#[cfg(target_os = "macos")]
-pub fn self_code_signing_identity() -> Result<PeerCodeSigningIdentity, String> {
-    macos::self_code_signing_identity()
-}
-
-/// Resolves a peer process's `Security.framework` code-signing identity from its `audit_token_t`.
-#[cfg(target_os = "macos")]
-pub fn inspect_peer_code_signing_by_audit_token(
-    audit_token: &AuditToken,
-) -> Result<PeerCodeSigningIdentity, String> {
-    macos::inspect_peer_code_signing_by_audit_token(audit_token)
-}
-
-/// Verifies `getpeereid()` effective UID, `LOCAL_PEERTOKEN` `audit_token_t` consistency, and
-/// `Security.framework` code-signing identity on a raw Unix socket file descriptor.
-#[cfg(target_os = "macos")]
-pub fn verify_peer_credentials_raw_fd(fd: RawFd) -> Result<VerifiedPeerCredentials, String> {
-    macos::verify_peer_credentials_raw_fd(fd)
-}
+pub use macos::{
+    inspect_peer_code_signing_by_audit_token, query_peer_audit_token_raw_fd,
+    verify_peer_credentials_raw_fd,
+};
 
 /// Non-macOS fail-closed stub for raw-FD peer credential verification.
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -679,6 +688,14 @@ mod tests {
             ..dev_self
         };
         assert!(validate_peer_code_signing(&invalid_self, &adhoc_peer).is_err());
+
+        let signed_without_team = PeerCodeSigningIdentity {
+            signing_identifier: Some("dev.constdecimalserrno.owo-mux".into()),
+            team_identifier: None,
+            is_adhoc: false,
+            is_valid: true,
+        };
+        assert!(validate_peer_code_signing(&signed_without_team, &same_team_peer).is_err());
     }
 
     #[cfg(target_os = "macos")]

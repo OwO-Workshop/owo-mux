@@ -1561,8 +1561,6 @@ pub fn check_speak_peer_euid(peer_euid: u32, expected_euid: u32) -> Result<(), S
     Ok(())
 }
 
-/// Verifies the connected Unix socket peer's effective UID matches `geteuid()` via macOS `getpeereid(3)`.
-///
 /// Verifies the connected `OwO Speak` socket peer's effective UID (`getpeereid(3)`),
 /// `LOCAL_PEERTOKEN` `audit_token_t`, and `Security.framework` code-signing identity.
 #[cfg(unix)]
@@ -1603,7 +1601,7 @@ impl UnixSpeakBridgeClient {
     }
 
     /// Validates `socket_path` (`lstat` non-symlink, Unix socket, owner UID, exact `0600`, safe parent dir),
-    /// connects with `getpeereid()` auth and `500 ms` timeout, and reads a bounded `<= 1 MiB` response.
+    /// connects with `getpeereid()` + `LOCAL_PEERTOKEN` auth and `500 ms` timeout, and reads a bounded `<= 1 MiB` response.
     fn send_json_request(&self, payload_line: &str) -> Result<JsonValue, SpeakBridgeError> {
         #[cfg(not(unix))]
         {
@@ -1666,7 +1664,6 @@ impl UnixSpeakBridgeClient {
         };
 
         let total_budget = Duration::from_millis(SPEAK_SOCKET_IO_TIMEOUT_MS);
-        let deadline = Instant::now() + total_budget;
         stream
             .set_read_timeout(Some(total_budget))
             .map_err(|err| SpeakBridgeError::Io(format!("set read timeout: {err}")))?;
@@ -1675,6 +1672,8 @@ impl UnixSpeakBridgeClient {
             .map_err(|err| SpeakBridgeError::Io(format!("set write timeout: {err}")))?;
 
         verify_speak_peer_euid(&stream)?;
+
+        let deadline = Instant::now() + total_budget;
 
         stream
             .write_all(payload_line.as_bytes())

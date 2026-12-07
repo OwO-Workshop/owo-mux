@@ -317,10 +317,7 @@ pub use palette::{
     parse_palette_query, rank_palette_items,
 };
 #[cfg(target_os = "macos")]
-pub use peer_auth::{
-    inspect_peer_code_signing_by_audit_token, query_peer_audit_token_raw_fd,
-    self_code_signing_identity,
-};
+pub use peer_auth::{inspect_peer_code_signing_by_audit_token, query_peer_audit_token_raw_fd};
 #[cfg(unix)]
 pub use peer_auth::{verify_peer_credentials, verify_peer_credentials_raw_fd};
 pub use peer_auth::{
