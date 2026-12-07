@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::bridges::SpeakTabMode;
 use crate::host_config::{default_owo_config_dir, load_theme_preset_from_config_dir};
 use crate::icon_packs::IconPackId;
 use crate::json::{JsonValue, parse_json};
-use crate::session_persistence::{SidebarMode, write_text_file_atomic};
+use crate::session_persistence::{
+    SidebarMode, legacy_app_support_fallback_path, read_regular_text_file_if_exists,
+    write_text_file_atomic,
+};
 use crate::terminal_settings::{
     TerminalSettings, parse_terminal_settings_json_map, terminal_settings_to_json_map,
 };
@@ -16,6 +17,9 @@ use crate::theme::{ThemePreset, format_hex_rgb_color, parse_hex_rgb_color};
 
 /// Relative path under `$HOME` for the persisted application settings file on macOS.
 pub const DEFAULT_SETTINGS_RELATIVE_PATH: &str =
+    "Library/Application Support/owo/mux/settings.json";
+/// Legacy 1-release fallback relative path under `$HOME` for `settings.json`.
+pub const LEGACY_SETTINGS_RELATIVE_PATH: &str =
     "Library/Application Support/owo-mux/settings.json";
 /// Current schema version written to and accepted from `settings.json`.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
@@ -952,17 +956,24 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
     })
 }
 
-/// Loads and parses `settings.json`, returning `Ok(None)` when the file does not exist (`PROG-074`).
+/// Loads and parses `settings.json` from `path`, falling back for 1 release to
+/// `~/Library/Application Support/owo-mux/settings.json` when `path` is canonical and absent (`PROG-074`).
 pub fn load_app_settings(path: &Path) -> Result<Option<AppSettings>, SettingsPersistenceError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(SettingsPersistenceError::io(
-                format!("read {}", path.display()),
-                &err,
-            ));
-        }
+    match load_app_settings_exact(path)? {
+        Some(settings) => Ok(Some(settings)),
+        None => match legacy_app_support_fallback_path(path) {
+            Some(legacy_path) => load_app_settings_exact(&legacy_path),
+            None => Ok(None),
+        },
+    }
+}
+
+/// Loads and parses `settings.json` from an exact `path`, rejecting symlinks and non-regular files.
+fn load_app_settings_exact(path: &Path) -> Result<Option<AppSettings>, SettingsPersistenceError> {
+    let Some(raw) = read_regular_text_file_if_exists(path, "settings.json")
+        .map_err(|(context, err)| SettingsPersistenceError::io(context, &err))?
+    else {
+        return Ok(None);
     };
     parse_app_settings(&raw).map(Some)
 }
@@ -971,25 +982,30 @@ pub fn load_app_settings(path: &Path) -> Result<Option<AppSettings>, SettingsPer
 fn infer_owo_config_dir_for_settings_path(settings_path: &Path) -> Option<PathBuf> {
     if let Ok(env_home) = std::env::var("HOME") {
         let trimmed = env_home.trim();
-        if !trimmed.is_empty() && default_settings_path(Path::new(trimmed)) == settings_path {
-            return default_owo_config_dir();
+        if !trimmed.is_empty() {
+            let home = Path::new(trimmed);
+            if default_settings_path(home) == settings_path
+                || home.join(LEGACY_SETTINGS_RELATIVE_PATH) == settings_path
+            {
+                return default_owo_config_dir();
+            }
         }
     }
-    let rel_components = Path::new(DEFAULT_SETTINGS_RELATIVE_PATH)
-        .components()
-        .count();
-    if settings_path.ends_with(DEFAULT_SETTINGS_RELATIVE_PATH) {
-        let mut base = settings_path;
-        for _ in 0..rel_components {
-            base = base.parent()?;
-        }
-        if base.is_absolute()
-            && base != Path::new("/")
-            && !base
-                .components()
-                .any(|component| matches!(component, Component::ParentDir))
-        {
-            return Some(base.join(".config").join("owo"));
+    for rel_path in [DEFAULT_SETTINGS_RELATIVE_PATH, LEGACY_SETTINGS_RELATIVE_PATH] {
+        let rel_components = Path::new(rel_path).components().count();
+        if settings_path.ends_with(rel_path) {
+            let mut base = settings_path;
+            for _ in 0..rel_components {
+                base = base.parent()?;
+            }
+            if base.is_absolute()
+                && base != Path::new("/")
+                && !base
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir))
+            {
+                return Some(base.join(".config").join("owo"));
+            }
         }
     }
     None
@@ -1022,7 +1038,7 @@ pub fn load_app_settings_or_default_with_config_dir(
 
 /// Loads `settings.json` with graceful fallback to `AppSettings::default()` on missing or corrupt files (`PROG-074`).
 ///
-/// When `path` targets a standard `<home>/Library/Application Support/owo-mux/settings.json` location,
+/// When `path` targets a standard `<home>/Library/Application Support/owo/mux/settings.json` location,
 /// also honors `[theme].preset` from `~/.config/owo/owo.toml` (`$OWO_CONFIG_DIR` / `$XDG_CONFIG_HOME/owo`)
 /// with graceful fallback to `mux.toml`, `settings.json`, and `ThemePreset::OwoBrass`.
 pub fn load_app_settings_or_default(

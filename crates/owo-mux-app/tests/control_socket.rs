@@ -6941,3 +6941,87 @@ fn ctl_session_register_app_surface_parses_and_enforces_mutual_exclusion() -> Te
 
     Ok(())
 }
+
+#[test]
+fn control_socket_enforces_0700_owo_and_mux_dirs_0600_socket_and_1_release_client_fallback()
+-> TestResult {
+    use owo_mux_app::control_socket::probe_control_socket_health_with_fallback;
+    use owo_mux_core::{
+        HealthStatus, default_app_control_socket_path, legacy_app_control_socket_path,
+    };
+
+    let home = PathBuf::from(format!("/tmp/om-m-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let canonical_sock = default_app_control_socket_path(&home);
+    let legacy_sock = legacy_app_control_socket_path(&home);
+
+    let legacy_listener =
+        UnixControlListener::bind(legacy_sock.clone(), McpPolicy::default(), |_command| {
+            Ok(JsonValue::String("from-legacy".into()))
+        })?;
+
+    let health_fallback =
+        probe_control_socket_health_with_fallback(&canonical_sock, Some(&legacy_sock));
+    assert_eq!(health_fallback.status, HealthStatus::Ok);
+    assert_eq!(
+        health_fallback.socket_path,
+        legacy_sock.display().to_string()
+    );
+
+    let mut fallback_client =
+        UnixControlClient::with_fallback(canonical_sock.clone(), Some(legacy_sock.clone()));
+    let ctl_reply = fallback_client.execute_ctl(ControlCommand::GetState)?;
+    assert_eq!(ctl_reply, JsonValue::String("from-legacy".into()));
+
+    let owo_dir = home.join("Library/Application Support/owo");
+    fs::create_dir_all(&owo_dir)?;
+    fs::set_permissions(&owo_dir, fs::Permissions::from_mode(0o755))?;
+
+    let canonical_listener =
+        UnixControlListener::bind(canonical_sock.clone(), McpPolicy::default(), |_command| {
+            Ok(JsonValue::String("from-canonical".into()))
+        })?;
+
+    let mux_dir = owo_dir.join("mux");
+    assert_eq!(
+        fs::symlink_metadata(&owo_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&mux_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&canonical_sock)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    let health_canonical =
+        probe_control_socket_health_with_fallback(&canonical_sock, Some(&legacy_sock));
+    assert_eq!(health_canonical.status, HealthStatus::Ok);
+    assert_eq!(
+        health_canonical.socket_path,
+        canonical_sock.display().to_string()
+    );
+    let ctl_canonical = fallback_client.execute_ctl(ControlCommand::GetState)?;
+    assert_eq!(ctl_canonical, JsonValue::String("from-canonical".into()));
+
+    drop(canonical_listener);
+    drop(legacy_listener);
+
+    let _ = fs::remove_dir_all(&owo_dir);
+    let decoy = home.join("decoy");
+    fs::create_dir_all(&decoy)?;
+    std::os::unix::fs::symlink(&decoy, &owo_dir)?;
+    let symlink_bind =
+        UnixControlListener::bind(canonical_sock.clone(), McpPolicy::default(), |_command| {
+            Ok(JsonValue::Null)
+        });
+    assert!(matches!(
+        symlink_bind,
+        Err(ControlError::UnsafeSocketPath { .. })
+    ));
+
+    let _ = fs::remove_dir_all(&home);
+    Ok(())
+}

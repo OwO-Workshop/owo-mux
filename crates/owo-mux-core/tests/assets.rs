@@ -240,11 +240,41 @@ fn slug_validation_accepts_boundaries_and_rejects_traversal_and_reserved_names()
         );
     }
 
-    let expected = PathBuf::from("/workspace/home/Library/Application Support/owo-mux/assets");
+    let expected = PathBuf::from("/workspace/home/Library/Application Support/owo/mux/assets");
     assert_eq!(
         default_assets_dir(&PathBuf::from("/workspace/home")),
         expected
     );
+
+    let home = fresh_temp_assets_dir("migrate-home")?;
+    let canonical_assets = default_assets_dir(&home);
+    let legacy_assets = home.join(owo_mux_core::LEGACY_ASSETS_DIR_RELATIVE_PATH);
+    let mut legacy_reg = AssetRegistry::load_from_dir(&legacy_assets)?;
+    legacy_reg.save_palette(CustomPaletteAsset {
+        id: "legacy_brass".into(),
+        label: "Legacy Brass".into(),
+        colors: ThemeColors::from_preset(ThemePreset::Nord),
+    })?;
+    legacy_reg.save_selections(&ActiveAssetSelections {
+        palette_id: Some("legacy_brass".into()),
+        workspace_buddy_id: None,
+        workspace_pack_id: None,
+    })?;
+
+    let canonical_reg = AssetRegistry::load_from_dir(&canonical_assets)?;
+    assert!(canonical_reg.palette("legacy_brass").is_some());
+    assert_eq!(canonical_reg.root_dir(), Some(canonical_assets.as_path()));
+    let selections = AssetRegistry::load_selections(&canonical_assets)?;
+    assert_eq!(selections.palette_id.as_deref(), Some("legacy_brass"));
+
+    canonical_reg.save_selections(&ActiveAssetSelections {
+        palette_id: Some("legacy_brass".into()),
+        workspace_buddy_id: None,
+        workspace_pack_id: None,
+    })?;
+    let reloaded_after_selections = AssetRegistry::load_from_dir(&canonical_assets)?;
+    assert!(reloaded_after_selections.palette("legacy_brass").is_some());
+    let _ = fs::remove_dir_all(&home);
     Ok(())
 }
 

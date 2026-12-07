@@ -1481,3 +1481,28 @@ fn simulation_presets_render_animated_non_blank_non_stalling_frames_in_bgra_and_
         }
     }
 }
+
+#[test]
+fn ambient_state_falls_back_to_legacy_owo_mux_and_migrates_with_0700_0600() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new("ambient-migrate")?;
+    let canonical = default_ambient_state_path(home.path());
+    let legacy = home.path().join(owo_mux_core::LEGACY_AMBIENT_STATE_RELATIVE_PATH);
+
+    let legacy_state = AmbientSliverState::new(true, AmbientPreset::LavaFlow);
+    save_ambient_state_atomic(&legacy, &legacy_state)?;
+
+    assert_eq!(load_ambient_state(&canonical)?, Some(legacy_state));
+
+    let migrated_state = AmbientSliverState::new(false, AmbientPreset::Space);
+    save_ambient_state_atomic(&canonical, &migrated_state)?;
+
+    let owo_dir = home.path().join("Library/Application Support/owo");
+    let mux_dir = owo_dir.join("mux");
+    assert_eq!(fs::symlink_metadata(&owo_dir)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::symlink_metadata(&mux_dir)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::symlink_metadata(&canonical)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(load_ambient_state(&canonical)?, Some(migrated_state));
+    Ok(())
+}

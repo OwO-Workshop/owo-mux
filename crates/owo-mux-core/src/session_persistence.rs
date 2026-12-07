@@ -25,6 +25,9 @@ use crate::tickets::decode_working_directory_path;
 
 /// Relative path under `$HOME` for the persisted open-session state file on macOS.
 pub const DEFAULT_SESSIONS_STATE_RELATIVE_PATH: &str =
+    "Library/Application Support/owo/mux/sessions.json";
+/// Legacy 1-release fallback relative path under `$HOME` for `sessions.json`.
+pub const LEGACY_SESSIONS_STATE_RELATIVE_PATH: &str =
     "Library/Application Support/owo-mux/sessions.json";
 /// Current schema version written to and accepted from `sessions.json`.
 pub const SESSIONS_SCHEMA_VERSION: u32 = 1;
@@ -425,8 +428,101 @@ pub fn parse_sessions_state(
     })
 }
 
-/// Loads and parses `sessions.json`, rejecting symlinks, non-regular files, and oversized payloads, and returning `Ok(None)` when the file does not exist (`PROG-074`).
+/// Derives the 1-release legacy fallback path (`.../Library/Application Support/owo-mux/...`)
+/// when `canonical_path` targets the canonical `.../Library/Application Support/owo/mux` hierarchy.
+///
+/// Returns `None` for arbitrary or test paths outside `Library/Application Support/owo/mux`.
+pub fn legacy_app_support_fallback_path(canonical_path: &Path) -> Option<PathBuf> {
+    let components: Vec<std::path::Component<'_>> = canonical_path.components().collect();
+    let needle = ["Library", "Application Support", "owo", "mux"];
+    if components.len() < needle.len() {
+        return None;
+    }
+    let match_start = (0..=components.len() - needle.len()).rev().find(|&start| {
+        needle.iter().enumerate().all(|(offset, expected)| {
+            matches!(
+                components[start + offset],
+                std::path::Component::Normal(part) if part == std::ffi::OsStr::new(expected)
+            )
+        })
+    })?;
+
+    let mut fallback = PathBuf::new();
+    for component in &components[..match_start + 2] {
+        fallback.push(component.as_os_str());
+    }
+    fallback.push("owo-mux");
+    for component in &components[match_start + needle.len()..] {
+        fallback.push(component.as_os_str());
+    }
+    Some(fallback)
+}
+
+/// Reads a regular non-symlink UTF-8 text file at `path`, returning `Ok(None)` when absent.
+pub(crate) fn read_regular_text_file_if_exists(
+    path: &Path,
+    label: &str,
+) -> Result<Option<String>, (String, std::io::Error)> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err((format!("stat {}", path.display()), err)),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err((
+            format!("open {}", path.display()),
+            std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("{label} must be a regular file, not a symlink"),
+            ),
+        ));
+    }
+
+    let mut open_options = OpenOptions::new();
+    open_options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        open_options.custom_flags(MACOS_O_NOFOLLOW | MACOS_O_NONBLOCK);
+    }
+    let mut file = match open_options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err((format!("open {}", path.display()), err)),
+    };
+    let opened_meta = file
+        .metadata()
+        .map_err(|err| (format!("fstat {}", path.display()), err))?;
+    if !opened_meta.file_type().is_file() {
+        return Err((
+            format!("fstat {}", path.display()),
+            std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("{label} must be a regular file"),
+            ),
+        ));
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .map_err(|err| (format!("read {}", path.display()), err))?;
+    Ok(Some(contents))
+}
+
+/// Loads and parses `sessions.json` from `path`, falling back for 1 release to
+/// `~/Library/Application Support/owo-mux/sessions.json` when `path` is canonical and absent (`PROG-074`).
 pub fn load_sessions_state(
+    path: &Path,
+) -> Result<Option<PersistedSessionsState>, SessionPersistenceError> {
+    match load_sessions_state_exact(path)? {
+        Some(state) => Ok(Some(state)),
+        None => match legacy_app_support_fallback_path(path) {
+            Some(legacy_path) => load_sessions_state_exact(&legacy_path),
+            None => Ok(None),
+        },
+    }
+}
+
+/// Loads and parses `sessions.json` from an exact `path`, rejecting symlinks, non-regular files, and oversized payloads.
+fn load_sessions_state_exact(
     path: &Path,
 ) -> Result<Option<PersistedSessionsState>, SessionPersistenceError> {
     let meta = match fs::symlink_metadata(path) {
@@ -503,38 +599,118 @@ pub fn load_sessions_state(
     parse_sessions_state(&raw).map(Some)
 }
 
-/// Creates missing ancestors and creates `parent` atomically with `0o700` on Unix (eliminating any `0o755` window or symlink-following `chmod`).
-fn ensure_private_parent_dir(parent: &Path) -> Result<(), (String, std::io::Error)> {
-    if let Some(grandparent) = parent.parent()
-        && !grandparent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(grandparent)
-            .map_err(|err| (format!("create {}", grandparent.display()), err))?;
-    }
+/// Creates `dir` with `0o700` on Unix or validates an existing non-symlink directory, tightening to `0o700` when `tighten_existing` is true.
+fn create_or_tighten_private_dir(
+    dir: &Path,
+    tighten_existing: bool,
+    skip_shared: bool,
+) -> Result<(), (String, std::io::Error)> {
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
         builder.mode(PRIVATE_DIR_MODE);
     }
-    match builder.create(parent) {
+    match builder.create(dir) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            let meta = fs::symlink_metadata(parent)
-                .map_err(|meta_err| (format!("stat {}", parent.display()), meta_err))?;
-            if meta.file_type().is_dir() {
-                Ok(())
-            } else {
-                Err((
-                    format!("create {}", parent.display()),
+            let meta = fs::symlink_metadata(dir)
+                .map_err(|meta_err| (format!("stat {}", dir.display()), meta_err))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err((
+                    format!("create {}", dir.display()),
                     std::io::Error::new(
-                        ErrorKind::AlreadyExists,
+                        ErrorKind::InvalidInput,
                         "parent path exists and is not a real directory",
                     ),
-                ))
+                ));
             }
+            #[cfg(unix)]
+            if tighten_existing {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode();
+                let is_shared_sticky = skip_shared && (mode & 0o1000) != 0;
+                let is_user_home = skip_shared
+                    && std::env::var_os("HOME").is_some_and(|home| Path::new(&home) == dir);
+                if !is_shared_sticky && !is_user_home && (mode & 0o777) != PRIVATE_DIR_MODE {
+                    fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
+                        .map_err(|perm_err| (format!("chmod 0700 {}", dir.display()), perm_err))?;
+                }
+            }
+            Ok(())
         }
-        Err(err) => Err((format!("create {}", parent.display()), err)),
+        Err(err) => Err((format!("create {}", dir.display()), err)),
     }
+}
+
+/// Ensures `dir` exists as a non-symlink directory, enforcing `0o700` on `owo`, `owo/mux`, and every
+/// private descendant under `.../Library/Application Support/owo/...` without modifying `Application Support`
+/// or pre-existing non-OwO directories (such as `~/.claude`).
+pub fn ensure_private_directory(dir: &Path) -> Result<(), (String, std::io::Error)> {
+    ensure_private_directory_inner(dir, false)
+}
+
+/// Like `ensure_private_directory`, also tightening pre-existing dedicated non-OwO directories (such as custom
+/// control socket parent directories) to `0o700` while skipping shared sticky directories and `$HOME`.
+pub fn ensure_private_directory_strict(dir: &Path) -> Result<(), (String, std::io::Error)> {
+    ensure_private_directory_inner(dir, true)
+}
+
+fn ensure_private_directory_inner(
+    dir: &Path,
+    tighten_non_owo_existing: bool,
+) -> Result<(), (String, std::io::Error)> {
+    let components: Vec<std::path::Component<'_>> = dir.components().collect();
+    if components
+        .iter()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err((
+            format!("validate {}", dir.display()),
+            std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "private directory path must not contain `..` traversal",
+            ),
+        ));
+    }
+    let owo_needle = ["Library", "Application Support", "owo"];
+    let owo_start = (components.len() >= owo_needle.len())
+        .then(|| {
+            (0..=components.len() - owo_needle.len())
+                .rev()
+                .find(|&start| {
+                    owo_needle.iter().enumerate().all(|(offset, expected)| {
+                        matches!(
+                            components[start + offset],
+                            std::path::Component::Normal(part) if part == std::ffi::OsStr::new(expected)
+                        )
+                    })
+                })
+        })
+        .flatten();
+
+    if let Some(match_start) = owo_start {
+        let mut cursor = PathBuf::new();
+        for component in &components[..match_start + 2] {
+            cursor.push(component.as_os_str());
+        }
+        if !cursor.as_os_str().is_empty() {
+            fs::create_dir_all(&cursor)
+                .map_err(|err| (format!("create {}", cursor.display()), err))?;
+        }
+        for component in &components[match_start + 2..] {
+            cursor.push(component.as_os_str());
+            create_or_tighten_private_dir(&cursor, true, false)?;
+        }
+        return Ok(());
+    }
+
+    if let Some(grandparent) = dir.parent()
+        && !grandparent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(grandparent)
+            .map_err(|err| (format!("create {}", grandparent.display()), err))?;
+    }
+    create_or_tighten_private_dir(dir, tighten_non_owo_existing, true)
 }
 
 /// Writes raw `payload` bytes atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
@@ -561,7 +737,7 @@ pub(crate) fn write_bytes_file_atomic(
                 std::io::Error::new(ErrorKind::InvalidInput, "path has no valid file name"),
             )
         })?;
-    ensure_private_parent_dir(parent)?;
+    ensure_private_directory(parent)?;
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
             return Err((

@@ -1,7 +1,5 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::assets::{
@@ -9,10 +7,15 @@ use crate::assets::{
     CustomAmbientSpec, validate_custom_ambient_id,
 };
 use crate::json::{JsonValue, parse_json};
-use crate::session_persistence::write_text_file_atomic;
+use crate::session_persistence::{
+    legacy_app_support_fallback_path, read_regular_text_file_if_exists, write_text_file_atomic,
+};
 
 /// Relative path under `$HOME` for the persisted ambient sliver state file on macOS.
 pub const DEFAULT_AMBIENT_STATE_RELATIVE_PATH: &str =
+    "Library/Application Support/owo/mux/ambient.json";
+/// Legacy 1-release fallback relative path under `$HOME` for `ambient.json`.
+pub const LEGACY_AMBIENT_STATE_RELATIVE_PATH: &str =
     "Library/Application Support/owo-mux/ambient.json";
 /// Current schema version written to and accepted from `ambient.json`.
 pub const AMBIENT_SCHEMA_VERSION: u32 = 1;
@@ -603,19 +606,28 @@ pub fn parse_ambient_state(input: &str) -> Result<AmbientSliverState, AmbientPer
     Ok(AmbientSliverState::new(visible, preset).with_custom_ambient_id(custom_ambient_id))
 }
 
-/// Loads and parses `ambient.json`, returning `Ok(None)` when the file does not exist (`PROG-074`).
+/// Loads and parses `ambient.json` from `path`, falling back for 1 release to
+/// `~/Library/Application Support/owo-mux/ambient.json` when `path` is canonical and absent (`PROG-074`).
 pub fn load_ambient_state(
     path: &Path,
 ) -> Result<Option<AmbientSliverState>, AmbientPersistenceError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(AmbientPersistenceError::io(
-                format!("read {}", path.display()),
-                &err,
-            ));
-        }
+    match load_ambient_state_exact(path)? {
+        Some(state) => Ok(Some(state)),
+        None => match legacy_app_support_fallback_path(path) {
+            Some(legacy_path) => load_ambient_state_exact(&legacy_path),
+            None => Ok(None),
+        },
+    }
+}
+
+/// Loads and parses `ambient.json` from an exact `path`, rejecting symlinks and non-regular files.
+fn load_ambient_state_exact(
+    path: &Path,
+) -> Result<Option<AmbientSliverState>, AmbientPersistenceError> {
+    let Some(raw) = read_regular_text_file_if_exists(path, "ambient.json")
+        .map_err(|(context, err)| AmbientPersistenceError::io(context, &err))?
+    else {
+        return Ok(None);
     };
     parse_ambient_state(&raw).map(Some)
 }

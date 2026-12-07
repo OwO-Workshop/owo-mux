@@ -1,6 +1,6 @@
 # OwO Mux CLI Control & Health Reference
 
-OwO Mux exposes a native, machine-readable CLI (`owo-mux health` and `owo-mux ctl`) over its user-only `0o600` Unix domain socket (`~/Library/Application Support/owo-mux/control.sock`). Every subcommand writes a single compact JSON object to `stdout` and returns deterministic exit codes so `3-key Claude`, shell automation, and Tier 4 `/agent-fuzzing` agents can inspect and drive the entire cockpit without AppleScript or simulated clicks (`PROG-008`, `PROG-010`, `PROG-012`, `PROG-013`).
+OwO Mux exposes a native, machine-readable CLI (`owo-mux health` and `owo-mux ctl`) over its user-only `0o600` Unix domain socket (`~/Library/Application Support/owo/mux/control.sock`). Every subcommand writes a single compact JSON object to `stdout` and returns deterministic exit codes so `3-key Claude`, shell automation, and Tier 4 `/agent-fuzzing` agents can inspect and drive the entire cockpit without AppleScript or simulated clicks (`PROG-008`, `PROG-010`, `PROG-012`, `PROG-013`).
 
 ## Socket, Config & Security Policy
 
@@ -10,7 +10,7 @@ Socket paths resolve in priority order:
 
 1. Explicit CLI flag `--socket <path>` (accepted anywhere after `ctl`, `health`, or `mcp`).
 2. `[mcp].socket_path` in `~/.config/owo/mux.toml` (`~/` expansion supported).
-3. Default macOS path: `~/Library/Application Support/owo-mux/control.sock`.
+3. Default macOS path: `~/Library/Application Support/owo/mux/control.sock` (clients probe the canonical path first and fall back to legacy `~/Library/Application Support/owo-mux/control.sock` for 1 release).
 
 All socket paths must fit macOS's 103-byte `sun_path` limit, must be direct non-symlink Unix domain sockets, and must carry user-only `0o600` permissions (refusing group/other-accessible sockets fail-closed).
 
@@ -25,7 +25,7 @@ label = "Local"
 # Cross-session MCP orchestrate tools stay disabled fail-closed by default.
 allow_orchestrate = false
 # Optional custom 0o600 control socket path (<= 103 bytes):
-# socket_path = "~/Library/Application Support/owo-mux/control.sock"
+# socket_path = "~/Library/Application Support/owo/mux/control.sock"
 ```
 
 ### Channel & Capability Separation (`ADR-0004`)
@@ -73,7 +73,7 @@ Returns a single read-only JSON snapshot with a closed `status` enum (`ok`, `ui_
   "allow_orchestrate": false,
   "heartbeat_age_ms": 12,
   "pid": 48210,
-  "socket_path": "~/Library/Application Support/owo-mux/control.sock",
+  "socket_path": "~/Library/Application Support/owo/mux/control.sock",
   "status": "ok",
   "ui_hang_count": 0,
   "version": "0.1.0"
@@ -343,7 +343,7 @@ owo-mux ctl theme set <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|mo
 
 ### 4b. Modular Local Custom Assets (`customize` tier)
 
-Custom palettes, declarative procedural ambients, and multi-state Buddy sprites are persisted atomically under `~/Library/Application Support/owo-mux/assets/`. Palette, ambient and Buddy sprite create/delete reply as soon as the live registry changes; a background writer then does the disk write, so a disk failure is logged rather than returned:
+Custom palettes, declarative procedural ambients, and multi-state Buddy sprites are persisted atomically under `~/Library/Application Support/owo/mux/assets/`. Palette, ambient and Buddy sprite create/delete reply as soon as the live registry changes; a background writer then does the disk write, so a disk failure is logged rather than returned:
 
 - `assets/palettes/<id>.json` — Saved 20-token custom color palettes
 - `assets/ambients/<id>.json` — Declarative procedural ambient specs (gradient stops, `wave`/`nebula`/`caustic` layers, `drift`/`swim`/`float` particle groups, periodic `streak`/`burst` events)

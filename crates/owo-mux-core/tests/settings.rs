@@ -56,7 +56,7 @@ fn defaults_paths_and_theme_preset_metadata_match_contract() {
     let home = Path::new("/home/user");
     assert_eq!(
         DEFAULT_SETTINGS_RELATIVE_PATH,
-        "Library/Application Support/owo-mux/settings.json"
+        "Library/Application Support/owo/mux/settings.json"
     );
     assert_eq!(
         default_settings_path(home),
@@ -1119,5 +1119,54 @@ fn debug_mode_defaults_off_round_trips_and_gates_idle_timers() -> TestResult {
         debug_overlay_next_deadline_ms(true, 50, u64::MAX - 10),
         Some(u64::MAX)
     );
+    Ok(())
+}
+
+#[test]
+fn settings_falls_back_to_legacy_owo_mux_and_migrates_with_0700_0600() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new("settings-migrate")?;
+    let canonical = default_settings_path(home.path());
+    let legacy = home
+        .path()
+        .join(owo_mux_core::LEGACY_SETTINGS_RELATIVE_PATH);
+
+    let legacy_settings = AppSettings {
+        debug_mode: true,
+        confirm_close_session: false,
+        ..AppSettings::default()
+    };
+    save_app_settings_atomic(&legacy, &legacy_settings)?;
+
+    let loaded_legacy = load_app_settings(&canonical)?.ok_or("expected legacy fallback")?;
+    assert!(loaded_legacy.debug_mode);
+    assert!(!loaded_legacy.confirm_close_session);
+
+    let updated = AppSettings {
+        debug_mode: false,
+        confirm_close_session: true,
+        ..AppSettings::default()
+    };
+    save_app_settings_atomic(&canonical, &updated)?;
+
+    let owo_dir = home.path().join("Library/Application Support/owo");
+    let mux_dir = owo_dir.join("mux");
+    assert_eq!(
+        fs::symlink_metadata(&owo_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&mux_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&canonical)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    let loaded_canonical = load_app_settings(&canonical)?.ok_or("expected canonical settings")?;
+    assert!(!loaded_canonical.debug_mode);
+    assert!(loaded_canonical.confirm_close_session);
     Ok(())
 }

@@ -74,7 +74,7 @@ fn default_sessions_state_path_uses_application_support_directory() {
     let path = default_sessions_state_path(Path::new("/home/user"));
     assert_eq!(
         path,
-        PathBuf::from("/home/user/Library/Application Support/owo-mux/sessions.json")
+        PathBuf::from("/home/user/Library/Application Support/owo/mux/sessions.json")
     );
 }
 
@@ -1634,5 +1634,104 @@ fn webview_sessions_persist_round_trip_and_drop_invalid_targets()
     )?;
     assert_eq!(invalid_built_in.sessions.len(), 1);
     assert_eq!(invalid_built_in.sessions[0].title, "keep");
+    Ok(())
+}
+
+#[test]
+fn sessions_state_enforces_0700_owo_and_mux_dirs_0600_file_and_legacy_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = std::env::temp_dir().join(format!(
+        "owo-mux-sessions-migrate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&home);
+    let canonical = default_sessions_state_path(&home);
+    let legacy = home.join(owo_mux_core::LEGACY_SESSIONS_STATE_RELATIVE_PATH);
+
+    let legacy_state = PersistedSessionsState {
+        sessions: vec![PersistedSession {
+            host_id: HostId::new("local"),
+            title: "Legacy Session".into(),
+            user_named: true,
+            working_directory: Some("/tmp".into()),
+            linked_ticket_id: None,
+            buddy_species: Some(BuddySpecies::Pincer),
+            buddy_icon: None,
+            custom_buddy_id: None,
+            buddy_note: None,
+            active: true,
+            tmux_pane_id: None,
+            folder_id: None,
+            agent_profile: None,
+            webview: None,
+            built_in_webview: None,
+        }],
+        ..PersistedSessionsState::default()
+    };
+    save_sessions_state_atomic(&legacy, &legacy_state)?;
+
+    assert!(!canonical.exists());
+    let loaded_from_legacy = load_sessions_state(&canonical)?;
+    assert_eq!(loaded_from_legacy, Some(legacy_state));
+
+    let owo_dir = home.join("Library/Application Support/owo");
+    fs::create_dir_all(&owo_dir)?;
+    fs::set_permissions(&owo_dir, fs::Permissions::from_mode(0o755))?;
+
+    let migrated_state = PersistedSessionsState {
+        sessions: vec![PersistedSession {
+            host_id: HostId::new("local"),
+            title: "Canonical Session".into(),
+            user_named: true,
+            working_directory: Some("/tmp".into()),
+            linked_ticket_id: None,
+            buddy_species: Some(BuddySpecies::Neko),
+            buddy_icon: None,
+            custom_buddy_id: None,
+            buddy_note: None,
+            active: true,
+            tmux_pane_id: None,
+            folder_id: None,
+            agent_profile: None,
+            webview: None,
+            built_in_webview: None,
+        }],
+        ..PersistedSessionsState::default()
+    };
+    save_sessions_state_atomic(&canonical, &migrated_state)?;
+
+    let mux_dir = owo_dir.join("mux");
+    assert_eq!(
+        fs::symlink_metadata(&owo_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&mux_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&canonical)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    assert_eq!(load_sessions_state(&canonical)?, Some(migrated_state));
+
+    let symlink_home = home.join("symlink-home");
+    let app_support = symlink_home.join("Library/Application Support");
+    fs::create_dir_all(&app_support)?;
+    let decoy = symlink_home.join("decoy");
+    fs::create_dir_all(&decoy)?;
+    std::os::unix::fs::symlink(&decoy, app_support.join("owo"))?;
+    let symlink_canonical = default_sessions_state_path(&symlink_home);
+    assert!(
+        save_sessions_state_atomic(&symlink_canonical, &PersistedSessionsState::default()).is_err()
+    );
+
+    let _ = fs::remove_dir_all(&home);
     Ok(())
 }

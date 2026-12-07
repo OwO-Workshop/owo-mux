@@ -100,6 +100,9 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MCP_SERVER_NAME: &str = "owo-mux";
 /// Relative path under `$HOME` for the user-only `0o600` macOS control Unix domain socket.
 pub const DEFAULT_CONTROL_SOCKET_RELATIVE_PATH: &str =
+    "Library/Application Support/owo/mux/control.sock";
+/// Legacy 1-release fallback relative path under `$HOME` for `control.sock`.
+pub const LEGACY_CONTROL_SOCKET_RELATIVE_PATH: &str =
     "Library/Application Support/owo-mux/control.sock";
 /// Maximum byte length of a Unix socket path that fits macOS's 104-byte `sockaddr_un.sun_path` with NUL terminator.
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
@@ -550,6 +553,23 @@ impl McpConfig {
         validate_unix_socket_path(&path)?;
         Ok(path)
     }
+
+    /// Resolves the primary control socket path and an optional 1-release legacy fallback path.
+    ///
+    /// Explicit CLI `--socket` or `[mcp].socket_path` overrides never fall back to the legacy path.
+    pub fn resolve_socket_path_with_fallback(
+        &self,
+        cli_override: Option<&Path>,
+    ) -> Result<(PathBuf, Option<PathBuf>), ControlError> {
+        let primary = self.resolve_socket_path(cli_override)?;
+        let fallback = if cli_override.is_none() && self.socket_path.is_none() {
+            crate::session_persistence::legacy_app_support_fallback_path(&primary)
+                .filter(|candidate| validate_unix_socket_path(candidate).is_ok())
+        } else {
+            None
+        };
+        Ok((primary, fallback))
+    }
 }
 
 /// Reads `$HOME` from the environment, failing with `UnsafeSocketPath` if unset or blank.
@@ -584,6 +604,11 @@ fn expand_tilde_path(path: &Path) -> Result<PathBuf, ControlError> {
 /// Computes the canonical macOS Application Support control socket path under `home_dir`.
 pub fn default_app_control_socket_path(home_dir: &Path) -> PathBuf {
     home_dir.join(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH)
+}
+
+/// Computes the legacy 1-release fallback control socket path under `home_dir`.
+pub fn legacy_app_control_socket_path(home_dir: &Path) -> PathBuf {
+    home_dir.join(LEGACY_CONTROL_SOCKET_RELATIVE_PATH)
 }
 
 /// Validates that `path` is non-empty, NUL-free, and fits macOS's `sun_path` ceiling (`MAX_UNIX_SOCKET_PATH_BYTES`).

@@ -169,7 +169,7 @@ cargo bench
 
 ## Opt-In MCP Customization Server
 
-OwO Mux never edits your agent configs or injects system prompts automatically. While running, the desktop app listens on a user-only `0o600` Unix domain socket (`~/Library/Application Support/owo-mux/control.sock`).
+OwO Mux never edits your agent configs or injects system prompts automatically. While running, the desktop app listens on a user-only `0o600` Unix domain socket (`~/Library/Application Support/owo/mux/control.sock`, with 1-release client fallback to `~/Library/Application Support/owo-mux/control.sock`).
 
 To let an agent customize Panels, open URL or local HTML/WASM Artifacts, tweak themes, update Buddies, or inspect/focus Sessions and Tickets, add `owo-mux mcp` as an optional adapter in that agent's MCP config:
 

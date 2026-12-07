@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::buddies::{BuddyStateController, parse_species_name};
@@ -10,10 +8,16 @@ use crate::domain::{BuddySpecies, HostId, SessionId, TicketId};
 use crate::icon_packs::BuddyIconId;
 use crate::json::{JsonValue, parse_json};
 use crate::palette::{score_text_fields, tokenize_query_lower};
-use crate::session_persistence::{PersistedSession, write_text_file_atomic};
+use crate::session_persistence::{
+    PersistedSession, legacy_app_support_fallback_path, read_regular_text_file_if_exists,
+    write_text_file_atomic,
+};
 
 /// Relative path under `$HOME` for the persisted closed-session history file on macOS (`PROG-051`).
 pub const DEFAULT_SESSION_HISTORY_RELATIVE_PATH: &str =
+    "Library/Application Support/owo/mux/session-history.json";
+/// Legacy 1-release fallback relative path under `$HOME` for `session-history.json`.
+pub const LEGACY_SESSION_HISTORY_RELATIVE_PATH: &str =
     "Library/Application Support/owo-mux/session-history.json";
 /// Current schema version written to and accepted from `session-history.json` (`PROG-051`).
 pub const SESSION_HISTORY_SCHEMA_VERSION: u32 = 1;
@@ -293,17 +297,24 @@ pub fn parse_session_history(input: &str) -> Result<SessionHistory, SessionHisto
     Ok(SessionHistory::from_entries(entries))
 }
 
-/// Loads and parses `session-history.json`, returning `Ok(None)` when the file does not exist (`PROG-074`).
+/// Loads and parses `session-history.json` from `path`, falling back for 1 release to
+/// `~/Library/Application Support/owo-mux/session-history.json` when `path` is canonical and absent (`PROG-074`).
 pub fn load_session_history(path: &Path) -> Result<Option<SessionHistory>, SessionHistoryError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(SessionHistoryError::io(
-                format!("read {}", path.display()),
-                &err,
-            ));
-        }
+    match load_session_history_exact(path)? {
+        Some(history) => Ok(Some(history)),
+        None => match legacy_app_support_fallback_path(path) {
+            Some(legacy_path) => load_session_history_exact(&legacy_path),
+            None => Ok(None),
+        },
+    }
+}
+
+/// Loads and parses `session-history.json` from an exact `path`, rejecting symlinks and non-regular files.
+fn load_session_history_exact(path: &Path) -> Result<Option<SessionHistory>, SessionHistoryError> {
+    let Some(raw) = read_regular_text_file_if_exists(path, "session-history.json")
+        .map_err(|(context, err)| SessionHistoryError::io(context, &err))?
+    else {
+        return Ok(None);
     };
     parse_session_history(&raw).map(Some)
 }
