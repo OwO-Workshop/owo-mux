@@ -29,7 +29,7 @@ fn sample_ticket(repo: &RepoSlug, number: u64, title: &str) -> TicketRecord {
 }
 
 #[test]
-fn builtin_agent_registry_ships_all_eight_validated_profiles() -> Result<(), CoreError> {
+fn builtin_agent_registry_ships_all_nine_validated_profiles() -> Result<(), CoreError> {
     assert_eq!(DEFAULT_AGENT_FALLBACK, "zsh");
     assert_eq!(DEFAULT_DISPATCH_AGENT, "zsh");
     assert_eq!(
@@ -607,6 +607,20 @@ fn grok_builtin_profile_and_status_line_overlay_respect_existing_config() -> Res
         }),
         None,
         "inline [ui] status_line key must not be overwritten"
+    );
+    assert_eq!(
+        grok_status_line_config_overlay(None, None, home, None, |_| {
+            Ok("[ui]\nstatus_line.type = \"disabled\"\n".to_string())
+        }),
+        None,
+        "dotted [ui] status_line.* key must not be overwritten"
+    );
+    assert_eq!(
+        grok_status_line_config_overlay(None, None, home, None, |_| {
+            Ok("ui.status_line.type = \"disabled\"\n".to_string())
+        }),
+        None,
+        "top-level dotted ui.status_line.* key must not be overwritten"
     );
     assert_eq!(
         grok_status_line_config_overlay(None, None, home, None, |_| {

@@ -131,8 +131,6 @@ const CODEX_MAX_WALK_DEPTH: usize = 4;
 const CLAUDE_PROJECTS_RELATIVE_PATH: &str = ".claude/projects";
 /// Relative directory under `$HOME` storing Gemini CLI per-project chat JSON logs (`PROG-051`).
 const GEMINI_TMP_RELATIVE_PATH: &str = ".gemini/tmp";
-/// Relative directory under `$HOME` storing Grok Build per-workspace session directories (`PROG-051`).
-const GROK_SESSIONS_RELATIVE_PATH: &str = ".grok/sessions";
 /// Upper bound in bytes accepted when reading a Grok Build `summary.json` file (`64 KiB`) (`PROG-051`).
 const MAX_GROK_SUMMARY_FILE_BYTES: u64 = 64 * 1024;
 /// Known Grok Build 1M-token context window (`grok-4.3`, `grok-4.20`).
@@ -2404,7 +2402,7 @@ for _,fp in files[:4]:
 fn remote_grok_context_shell_snippet(active_cwd: &str) -> String {
     let quoted_cwd = shell_single_quote(active_cwd);
     let python_script = format!(
-        r#"import json,os,sys,urllib.parse
+        r#"import json,math,os,sys,urllib.parse
 cwd=os.path.expanduser(sys.argv[1]).rstrip("/") or "/"
 try: canon_cwd=os.path.realpath(cwd)
 except OSError: canon_cwd=cwd
@@ -2441,9 +2439,9 @@ sessions.sort(reverse=True)
 for _,sd,sp,up in sessions[:4]:
     summary_model=None
     try:
-        st=os.stat(sp)
-        if st.st_size<={MAX_GROK_SUMMARY_FILE_BYTES}:
-            with open(sp,"r",encoding="utf-8") as f: sm=json.load(f)
+        with open(sp,"rb") as f: raw_s=f.read({MAX_GROK_SUMMARY_FILE_BYTES}+1)
+        if len(raw_s)<={MAX_GROK_SUMMARY_FILE_BYTES}:
+            sm=json.loads(raw_s.decode("utf-8","ignore"))
             if isinstance(sm,dict):
                 for k in ("current_model_id","model_id","model"):
                     v=sm.get(k)
@@ -2474,8 +2472,12 @@ for _,sd,sp,up in sessions[:4]:
             out_u={{}}
             for k in ("promptTokens","completionTokens","totalTokens","cacheReadTokens","cacheWriteTokens","prompt_tokens","completion_tokens","total_tokens","cache_read_tokens","cache_write_tokens"):
                 v=u.get(k)
-                if isinstance(v,(int,float)) and not isinstance(v,bool): out_u[k]=int(v)
-            if not out_u: continue
+                if isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) and v>=0: out_u[k]=int(v)
+            pt=out_u.get("promptTokens",out_u.get("prompt_tokens",0))
+            cr=out_u.get("cacheReadTokens",out_u.get("cache_read_tokens",0))
+            cw=out_u.get("cacheWriteTokens",out_u.get("cache_write_tokens",0))
+            has_tot=("totalTokens" in out_u) or ("total_tokens" in out_u)
+            if not (pt>0 or cr>0 or cw>0 or has_tot): continue
             tm=cand.get("model") if isinstance(cand.get("model"),str) and cand.get("model").strip() else None
             turn_obj={{"sessionUpdate":"turn_completed","usage":out_u}}
             if tm: turn_obj["model"]=tm.strip()
@@ -5972,6 +5974,13 @@ pub fn load_gemini_cli_session_context_from_home(
     None
 }
 
+/// Returns `true` when `lower` starts with `prefix` and the following byte (if any) is not an ASCII digit.
+fn matches_model_version_prefix(lower: &str, prefix: &str) -> bool {
+    lower
+        .strip_prefix(prefix)
+        .is_some_and(|rest| !rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+}
+
 /// Maps a known Grok Build model identifier to its context window in tokens (`0` when unknown) (`#486`).
 ///
 /// Known windows: `grok-4.3` / `grok-4.20` -> `1_000_000`, `grok-4.5` / `grok-4.6` / `grok-4.7` -> `500_000`,
@@ -5981,51 +5990,27 @@ pub fn grok_context_window_for_model(model: Option<&str>) -> u64 {
         return 0;
     };
     let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("grok-4.3")
-        || lower.starts_with("grok-4-3")
-        || lower.starts_with("grok-4.20")
-        || lower.starts_with("grok-4-20")
+    if ["grok-4.3", "grok-4-3", "grok-4.20", "grok-4-20"]
+        .iter()
+        .any(|prefix| matches_model_version_prefix(&lower, prefix))
     {
         return GROK_CONTEXT_WINDOW_1M;
     }
-    if lower.starts_with("grok-4.5")
-        || lower.starts_with("grok-4-5")
-        || lower.starts_with("grok-4.6")
-        || lower.starts_with("grok-4-6")
-        || lower.starts_with("grok-4.7")
-        || lower.starts_with("grok-4-7")
+    if [
+        "grok-4.5", "grok-4-5", "grok-4.6", "grok-4-6", "grok-4.7", "grok-4-7",
+    ]
+    .iter()
+    .any(|prefix| matches_model_version_prefix(&lower, prefix))
     {
         return GROK_CONTEXT_WINDOW_500K;
     }
-    if lower.starts_with("grok-build-0.1") || lower.starts_with("grok-build-0-1") {
+    if ["grok-build-0.1", "grok-build-0-1"]
+        .iter()
+        .any(|prefix| matches_model_version_prefix(&lower, prefix))
+    {
         return GROK_CONTEXT_WINDOW_256K;
     }
     0
-}
-
-/// Formats a raw Grok Build model identifier into a concise status bar label (e.g., `"grok-4.3"` -> `"Grok 4.3"`).
-pub fn format_grok_model_label(raw_model: &str) -> String {
-    let trimmed = raw_model.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let parts: Vec<String> = trimmed
-        .split('-')
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) if first.is_ascii_alphabetic() => {
-                    let mut titled = String::with_capacity(part.len());
-                    titled.push(first.to_ascii_uppercase());
-                    titled.push_str(chars.as_str());
-                    titled
-                }
-                _ => part.to_string(),
-            }
-        })
-        .collect();
-    parts.join(" ")
 }
 
 /// Extracts `current_model_id` (or `model_id` / `model`) from a Grok Build `summary.json` document.
@@ -6098,17 +6083,20 @@ fn build_grok_context_snapshot(
     raw_model: Option<String>,
 ) -> AgentContextSnapshot {
     let context_window = grok_context_window_for_model(raw_model.as_deref());
-    let model_label = raw_model
+    let (model_label, effort_label) = match raw_model
         .as_deref()
-        .map(format_grok_model_label)
-        .filter(|label| !label.is_empty());
+        .and_then(split_agent_model_label_and_effort)
+    {
+        Some((label, eff)) => (Some(label), eff),
+        None => (None, None),
+    };
     AgentContextSnapshot {
         context_used_percent: compute_context_percent(context_tokens, context_window),
         context_tokens,
         context_window,
         formatted_tokens: format_compact_tokens(context_tokens),
         model_label,
-        effort_label: None,
+        effort_label,
         raw_model,
     }
 }
@@ -6157,41 +6145,8 @@ fn parse_grok_remote_context(raw: &str) -> Option<AgentContextSnapshot> {
     ))
 }
 
-/// Decodes percent-encoded UTF-8 sequences (e.g., `%2FUsers%2Falice%2Frepo` -> `/Users/alice/repo`).
-fn percent_decode_path(encoded: &str) -> String {
-    let bytes = encoded.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%'
-            && idx + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                hex_nibble(bytes[idx + 1]),
-                hex_nibble(bytes[idx + 2]),
-            )
-        {
-            out.push((hi << 4) | lo);
-            idx += 3;
-            continue;
-        }
-        out.push(bytes[idx]);
-        idx += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Converts one ASCII hex digit into its `0..=15` nibble value.
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Reads the newest Grok Build session under `$GROK_HOME/sessions/<url-encoded-cwd>/<uuid>/`
-/// (default `home_dir/.grok/sessions/`) matching `cwd` (symlink-safe) (`#486`).
+/// (default `home_dir/.grok/sessions/`) matching `cwd` (symlink-safe, bounded reads) (`#486`).
 pub fn load_grok_session_context_from_home(
     home_dir: &Path,
     grok_home_env: Option<&str>,
@@ -6205,11 +6160,7 @@ pub fn load_grok_session_context_from_home(
         .ok()
         .and_then(|path| path.to_str().map(ToString::to_string));
     let canonical_norm = canonical_cwd.as_deref().map(normalize_workspace_path_key);
-    let sessions_root = grok_home_env
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .map(|raw| PathBuf::from(raw).join("sessions"))
-        .unwrap_or_else(|| home_dir.join(GROK_SESSIONS_RELATIVE_PATH));
+    let sessions_root = crate::agents::resolve_grok_home_dir(home_dir, grok_home_env).join("sessions");
     if !sessions_root.is_dir() {
         return None;
     }
@@ -6225,7 +6176,8 @@ pub fn load_grok_session_context_from_home(
         let Some(encoded_name) = ws_entry.file_name().to_str().map(ToString::to_string) else {
             continue;
         };
-        let decoded = percent_decode_path(&encoded_name);
+        let decoded = crate::artifacts::percent_decode_path(&encoded_name, &encoded_name)
+            .unwrap_or(encoded_name);
         if !workspace_paths_match(&decoded, normalized_cwd, canonical_norm) {
             continue;
         }
@@ -6255,10 +6207,16 @@ pub fn load_grok_session_context_from_home(
     session_dirs.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     for (_, session_dir) in session_dirs.into_iter().take(4) {
-        let summary_text = fs::metadata(session_dir.join("summary.json"))
+        let summary_text = File::open(session_dir.join("summary.json"))
             .ok()
-            .filter(|meta| meta.is_file() && meta.len() <= MAX_GROK_SUMMARY_FILE_BYTES)
-            .and_then(|_| fs::read_to_string(session_dir.join("summary.json")).ok());
+            .and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(MAX_GROK_SUMMARY_FILE_BYTES.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                ((bytes.len() as u64) <= MAX_GROK_SUMMARY_FILE_BYTES)
+                    .then(|| String::from_utf8_lossy(&bytes).into_owned())
+            });
         let Some(updates_tail) =
             read_file_tail_bounded(&session_dir.join("updates.jsonl"), AGY_TRANSCRIPT_TAIL_BYTES)
         else {

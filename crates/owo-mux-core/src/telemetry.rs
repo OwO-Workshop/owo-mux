@@ -253,10 +253,9 @@ fn parse_token_ratio_line(lower: &str, statusline_row: bool) -> Option<(u8, u64,
         if !statusline_row && !standalone {
             continue;
         }
-        let rounded_pct = ((used_tokens.saturating_mul(100))
-            .saturating_add(window_tokens / 2)
-            / window_tokens)
-            .min(u64::from(MAX_PERCENT_VALUE)) as u8;
+        let rounded_pct = (((u128::from(used_tokens) * 100) + (u128::from(window_tokens) / 2))
+            / u128::from(window_tokens))
+            .min(u128::from(MAX_PERCENT_VALUE)) as u8;
         return Some((rounded_pct, used_tokens, window_tokens));
     }
     None
@@ -269,43 +268,16 @@ fn parse_compact_token_before_slash(lower: &str, slash_idx: usize) -> Option<(u6
     while end > 0 && matches!(bytes[end - 1], b' ' | b'\t') {
         end -= 1;
     }
-    if end == 0 {
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'.') {
+        start -= 1;
+    }
+    if start == end || !has_valid_number_left_boundary(bytes, start) {
         return None;
     }
-    let (unit_scale, num_end) = match bytes[end - 1] {
-        b'k' => (1_000u64, end - 1),
-        b'm' => (1_000_000u64, end - 1),
-        _ => (1u64, end),
-    };
-    let mut cursor = num_end;
-    while cursor > 0 && bytes[cursor - 1].is_ascii_digit() {
-        cursor -= 1;
-    }
-    if cursor == num_end {
-        return None;
-    }
-    let (whole_start, whole_end, frac_str) = if cursor > 0 && bytes[cursor - 1] == b'.' {
-        let frac_start = cursor;
-        let mut whole_cursor = cursor - 1;
-        while whole_cursor > 0 && bytes[whole_cursor - 1].is_ascii_digit() {
-            whole_cursor -= 1;
-        }
-        if whole_cursor == cursor - 1 {
-            return None;
-        }
-        (
-            whole_cursor,
-            cursor - 1,
-            Some(&lower[frac_start..num_end]),
-        )
-    } else {
-        (cursor, num_end, None)
-    };
-    if !has_valid_number_left_boundary(bytes, whole_start) {
-        return None;
-    }
-    let tokens = scale_decimal_tokens(&lower[whole_start..whole_end], frac_str, unit_scale)?;
-    Some((tokens, whole_start))
+    let slice = &lower[start..end];
+    let (tokens, consumed) = parse_compact_token_at_start(slice, false)?;
+    (consumed == slice.len()).then_some((tokens, start))
 }
 
 /// Parses `<N>[.<M>](k|m)` starting at byte 0 of `input`, returning `(tokens, bytes_consumed)`.
@@ -338,7 +310,7 @@ fn parse_compact_token_at_start(input: &str, require_unit: bool) -> Option<(u64,
         _ if !require_unit => (1u64, idx),
         _ => return None,
     };
-    if !has_right_word_boundary(bytes, consumed) {
+    if !has_right_word_boundary(bytes, consumed) || bytes.get(consumed) == Some(&b'/') {
         return None;
     }
     let tokens = scale_decimal_tokens(whole_str, frac_str, unit_scale)?;

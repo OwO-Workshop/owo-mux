@@ -1151,6 +1151,7 @@ fn footer_token_ratio_parser_extracts_grok_context_percent_and_rejects_noise() {
     for noise in [
         "step 3 / 10 · running tests",
         "https://example.com/18k/1.0M",
+        "grok-4.3 · 18k/1.0M/foo",
         "+ grok-4.3 · 18k / 1.0M",
         "transferred 18k / 1.0M bytes in log line",
     ] {

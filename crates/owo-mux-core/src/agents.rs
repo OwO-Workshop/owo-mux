@@ -655,7 +655,7 @@ impl AgentRegistry {
 /// and the list of agent executables discovered on `PATH`.
 ///
 /// Picks `configured` when non-empty; otherwise picks the first installed built-in coding agent
-/// in canonical order (`agy`, `claude`, `codex`, `opencode`, `goose`, `crush`, `aider`);
+/// in canonical order (`agy`, `claude`, `codex`, `grok`, `opencode`, `goose`, `crush`, `aider`);
 /// falls back to `DEFAULT_AGENT_FALLBACK` (`"zsh"`).
 pub fn resolve_default_agent(configured: Option<&str>, installed_on_path: &[&str]) -> String {
     if let Some(explicit) = configured.map(str::trim).filter(|value| !value.is_empty()) {
@@ -1151,6 +1151,20 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
     ]
 }
 
+/// Resolves `$GROK_HOME` (expanding leading `~/`) or defaults to `<home>/.grok`.
+pub(crate) fn resolve_grok_home_dir(home: &Path, grok_home_env: Option<&str>) -> PathBuf {
+    let Some(raw) = grok_home_env.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return home.join(".grok");
+    };
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
 /// Returns `Some(GROK_STATUS_LINE_CONFIG_OVERLAY)` when launching Grok Build without an existing
 /// `GROK_CONFIG` / `GROK_CONFIG_PATH` override and without a user-configured `[ui.status_line]` in
 /// `$GROK_HOME/config.toml` (default `~/.grok/config.toml`) (`#486`).
@@ -1166,11 +1180,7 @@ pub fn grok_status_line_config_overlay(
     {
         return None;
     }
-    let grok_home = grok_home_env
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".grok"));
+    let grok_home = resolve_grok_home_dir(home, grok_home_env);
     let config_path = grok_home.join("config.toml");
     match read_config(&config_path) {
         Ok(raw) if toml_declares_grok_status_line(&raw) => None,
@@ -1180,9 +1190,11 @@ pub fn grok_status_line_config_overlay(
     }
 }
 
-/// Returns `true` when a Grok Build `config.toml` declares a `[ui.status_line]` table or `status_line` key under `[ui]`.
+/// Returns `true` when a Grok Build `config.toml` declares `[ui.status_line]`, `status_line` / `status_line.*`
+/// under `[ui]`, or top-level dotted `ui.status_line` / `ui.status_line.*`.
 fn toml_declares_grok_status_line(raw: &str) -> bool {
     let mut in_ui_table = false;
+    let mut in_root = true;
     for line in raw.lines() {
         let stripped = strip_toml_comment(line).trim();
         if stripped.is_empty() {
@@ -1200,15 +1212,22 @@ fn toml_declares_grok_status_line(raw: &str) -> bool {
                 {
                     return true;
                 }
+                in_root = false;
                 in_ui_table = normalized.eq_ignore_ascii_case("ui");
             }
             continue;
         }
-        if in_ui_table
-            && let Some((key, _)) = split_toml_key_value(stripped)
-            && key.trim().trim_matches(['"', '\'']) == "status_line"
-        {
-            return true;
+        if let Some((raw_key, _)) = split_toml_key_value(stripped) {
+            let key: String = raw_key
+                .chars()
+                .filter(|ch| !ch.is_ascii_whitespace() && !matches!(ch, '"' | '\''))
+                .collect();
+            if in_ui_table && (key == "status_line" || key.starts_with("status_line.")) {
+                return true;
+            }
+            if in_root && (key == "ui.status_line" || key.starts_with("ui.status_line.")) {
+                return true;
+            }
         }
     }
     false

@@ -258,7 +258,21 @@ pub fn run_agent_wrapper(args: &[String]) -> io::Error {
             existing_cfg_path.as_deref(),
             Path::new(&home),
             grok_home.as_deref(),
-            |path: &Path| fs::read_to_string(path),
+            |path: &Path| {
+                const MAX_GROK_CONFIG_BYTES: u64 = 64 * 1024;
+                let file = fs::File::open(path)?;
+                let mut bytes = Vec::new();
+                file.take(MAX_GROK_CONFIG_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if (bytes.len() as u64) > MAX_GROK_CONFIG_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "grok config.toml exceeds size cap",
+                    ));
+                }
+                String::from_utf8(bytes)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+            },
         ) {
             cmd.env("GROK_CONFIG", overlay);
         }

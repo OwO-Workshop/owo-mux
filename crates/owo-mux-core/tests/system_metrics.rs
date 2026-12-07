@@ -3879,10 +3879,9 @@ fn codex_per_pane_binding_extracts_resume_uuid_lsof_fd_and_isolates_parallel_pan
 fn grok_model_windows_session_parser_remote_probe_and_status_bar_projection() -> TestResult {
     use owo_mux_core::{
         DetectedAgentKind, QuotaProvider, SessionTelemetry, StatusBarInput, StatusBarSettings,
-        UsageCacheState, build_remote_usage_cache_script_for_agent, format_grok_model_label,
-        grok_context_window_for_model, load_grok_session_context_from_home,
-        parse_collected_usage_and_context_output, parse_grok_session_files,
-        project_status_bar_for_agent, quota_provider_for_agent,
+        UsageCacheState, build_remote_usage_cache_script_for_agent, grok_context_window_for_model,
+        load_grok_session_context_from_home, parse_collected_usage_and_context_output,
+        parse_grok_session_files, project_status_bar_for_agent, quota_provider_for_agent,
     };
 
     assert_eq!(
@@ -3899,11 +3898,9 @@ fn grok_model_windows_session_parser_remote_probe_and_status_bar_projection() ->
         grok_context_window_for_model(Some("grok-build-0.1")),
         256_000
     );
+    assert_eq!(grok_context_window_for_model(Some("grok-4.30")), 0);
     assert_eq!(grok_context_window_for_model(Some("grok-unknown")), 0);
     assert_eq!(grok_context_window_for_model(None), 0);
-
-    assert_eq!(format_grok_model_label("grok-4.3"), "Grok 4.3");
-    assert_eq!(format_grok_model_label("grok-build-0.1"), "Grok Build 0.1");
 
     let summary_json = r#"{"current_model_id":"grok-4.3","updated_at":"2026-12-07T12:00:00Z"}"#;
     let updates_jsonl = "\
@@ -4010,6 +4007,30 @@ fn grok_model_windows_session_parser_remote_probe_and_status_bar_projection() ->
     assert_eq!(
         grok_full.plain_text(),
         "Grok 4.3 · ctx 18% 180k · ⚡ 2 · CPU -- · RAM -- · Disk --"
+    );
+
+    let grok_tokens_only = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings,
+            telemetry: SessionTelemetry {
+                model_label: Some("Grok Future".into()),
+                context_tokens: Some(42_000),
+                ..SessionTelemetry::default()
+            },
+            usage: &UsageCacheState::Missing,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::Grok,
+        None,
+        None,
+    )
+    .ok_or("expected grok tokens-only view")?;
+    assert_eq!(
+        grok_tokens_only.plain_text(),
+        "Grok Future · ctx 42k · CPU -- · RAM -- · Disk --"
     );
 
     let grok_no_ctx = project_status_bar_for_agent(
