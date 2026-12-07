@@ -17,7 +17,8 @@ use owo_mux_core::{
     days_since_epoch_to_civil_date, expand_tilde_path_with_home,
     extract_agy_conversation_id_from_ps_tree, extract_claude_session_id_from_ps_tree,
     is_valid_civil_date, load_agy_session_context_from_home,
-    load_agy_session_context_from_home_with_conversation, load_claude_session_context_from_home,
+    load_agy_session_context_from_home_with_conversation, load_claude_context_from_transcript_path,
+    load_claude_hook_telemetry_from_home, load_claude_session_context_from_home,
     load_claude_transcript_tail_from_home, load_codex_session_telemetry_from_home,
     load_gemini_cli_session_context_from_home, load_usage_cache_from_env,
     parse_agy_usage_pools_json, parse_collected_metrics_output_with_agy,
@@ -109,6 +110,8 @@ pub struct AgentProbeTarget {
     pub agent: DetectedAgentKind,
     /// Active working directory of the session.
     pub cwd: String,
+    /// Optional local OwO Mux session numeric ID (`OWO_MUX_SESSION_ID`) for structured Claude hook/statusLine lookup.
+    pub owo_session_id: Option<u64>,
     /// Optional local pane shell PID (`tmux #{pane_pid}`) for per-pane `--conversation=<UUID>` argv inspection.
     pub pane_pid: Option<u32>,
     /// Optional validated `tmux` pane identifier (for example `"%17"`) for remote SSH per-pane argv inspection.
@@ -724,10 +727,26 @@ pub(crate) fn read_local_claude_transcript_tail(target: &AgentProbeTarget) -> Op
     let home = std::env::var("HOME")
         .ok()
         .filter(|home| !home.trim().is_empty())?;
+    let home_path = Path::new(&home);
+    let hook_state = target
+        .owo_session_id
+        .and_then(|id| load_claude_hook_telemetry_from_home(home_path, id));
+    if let Some(session_id) = hook_state
+        .as_ref()
+        .and_then(|state| state.claude_session_id.as_deref())
+        && let Some(tail) = load_claude_transcript_tail_from_home(
+            home_path,
+            target.cwd.trim(),
+            session_id,
+            CLAUDE_COPY_TRANSCRIPT_TAIL_BYTES,
+        )
+    {
+        return Some(tail);
+    }
     let session_id =
         resolve_local_pane_session_id(target.pane_pid, extract_claude_session_id_from_ps_tree)?;
     load_claude_transcript_tail_from_home(
-        Path::new(&home),
+        home_path,
         target.cwd.trim(),
         &session_id,
         CLAUDE_COPY_TRANSCRIPT_TAIL_BYTES,
@@ -784,14 +803,34 @@ pub(crate) fn read_local_agent_context_and_codex_quota(
             (codex.context, usage)
         }
         DetectedAgentKind::ClaudeCode => {
-            let session_id = resolve_local_pane_session_id(
-                target.pane_pid,
-                extract_claude_session_id_from_ps_tree,
-            );
-            (
-                load_claude_session_context_from_home(home_path, cwd, session_id.as_deref()),
-                None,
-            )
+            let hook_state = target
+                .owo_session_id
+                .and_then(|id| load_claude_hook_telemetry_from_home(home_path, id));
+            let claude_usage = hook_state
+                .as_ref()
+                .and_then(|state| state.to_usage_metrics(now_epoch_secs));
+            let ctx = hook_state
+                .as_ref()
+                .and_then(|state| state.context.clone())
+                .or_else(|| {
+                    hook_state
+                        .as_ref()
+                        .and_then(|state| state.transcript_path.as_deref())
+                        .and_then(load_claude_context_from_transcript_path)
+                })
+                .or_else(|| {
+                    let session_id = hook_state
+                        .as_ref()
+                        .and_then(|state| state.claude_session_id.clone())
+                        .or_else(|| {
+                            resolve_local_pane_session_id(
+                                target.pane_pid,
+                                extract_claude_session_id_from_ps_tree,
+                            )
+                        });
+                    load_claude_session_context_from_home(home_path, cwd, session_id.as_deref())
+                });
+            (ctx, claude_usage)
         }
         DetectedAgentKind::GeminiCli => (
             load_gemini_cli_session_context_from_home(home_path, cwd),
@@ -814,7 +853,7 @@ pub fn collect_provider_usage_and_agent_context_for_host(
     let now_epoch_secs = current_epoch_secs();
     match target {
         MetricsHostTarget::Local { host_id } => {
-            let (agent_context, codex_usage) = agent_target
+            let (agent_context, structured_usage) = agent_target
                 .map(|probe| read_local_agent_context_and_codex_quota(probe, now_epoch_secs))
                 .unwrap_or((None, None));
             let quota = if !collect_usage {
@@ -822,13 +861,26 @@ pub fn collect_provider_usage_and_agent_context_for_host(
             } else {
                 match provider {
                     QuotaProvider::Claude => {
-                        ProviderQuotaResult::Claude(read_local_usage_cache(explicit_override))
+                        let cache_state = read_local_usage_cache(explicit_override);
+                        let effective = match (cache_state, structured_usage) {
+                            (UsageCacheState::Available(cached), Some(live))
+                                if live.epoch_secs > cached.epoch_secs =>
+                            {
+                                UsageCacheState::Available(live)
+                            }
+                            (UsageCacheState::Available(cached), _) => {
+                                UsageCacheState::Available(cached)
+                            }
+                            (_, Some(live)) => UsageCacheState::Available(live),
+                            (other, None) => other,
+                        };
+                        ProviderQuotaResult::Claude(effective)
                     }
                     QuotaProvider::Antigravity => ProviderQuotaResult::Antigravity(
                         collect_local_agy_quota(host_id, now_epoch_secs),
                     ),
                     QuotaProvider::Codex => ProviderQuotaResult::Codex(
-                        codex_usage.map_or(UsageCacheState::Missing, UsageCacheState::Available),
+                        structured_usage.map_or(UsageCacheState::Missing, UsageCacheState::Available),
                     ),
                     QuotaProvider::None => ProviderQuotaResult::None,
                 }

@@ -12,8 +12,10 @@ use crate::domain::{HostId, SessionTelemetry};
 use crate::error::CoreError;
 use crate::input::shell_single_quote;
 use crate::json::{JsonValue, parse_json};
+use crate::session_persistence::{ensure_private_directory, write_text_file_atomic};
 use crate::settings::StatusBarSettings;
 use crate::telemetry::merge_session_telemetry;
+use crate::terminal::ProgramStatusState;
 use crate::terminal_bridge::{
     OWO_TOKEN_ALERT_HEX, OWO_TOKEN_HAPPY_HEX, OWO_TOKEN_IDLE_HEX, OWO_TOKEN_WORKING_HEX,
 };
@@ -2154,16 +2156,76 @@ if last_info is not None or last_rl is not None:
 }
 
 /// Builds a remote POSIX shell fragment emitting `===CLAUDE_CONTEXT===` with strictly numeric
-/// last-assistant `message.usage` and `message.model` from `~/.claude/projects/<encoded-cwd>/*.jsonl`.
-fn remote_claude_context_shell_snippet(active_cwd: &str) -> String {
+/// last-assistant `message.usage` and `message.model` from `~/.claude/projects/<encoded-cwd>/*.jsonl`,
+/// inspecting `tmux_pane_id`'s `ps` tree for a shallowest `--session-id <UUID>` before falling back
+/// to the newest `.jsonl` for `active_cwd`.
+fn remote_claude_context_shell_snippet_with_pane(
+    active_cwd: &str,
+    tmux_pane_id: Option<&str>,
+    tmux_socket: Option<&str>,
+) -> String {
     let quoted_cwd = shell_single_quote(active_cwd);
+    let valid_pane = tmux_pane_id
+        .map(str::trim)
+        .filter(|pane| validate_pane_id(pane).is_ok())
+        .unwrap_or("");
+    let valid_socket = tmux_socket
+        .map(str::trim)
+        .filter(|sock| is_safe_tmux_socket_name(sock))
+        .unwrap_or("");
+    let quoted_pane = shell_single_quote(valid_pane);
+    let quoted_socket = shell_single_quote(valid_socket);
     let python_script = format!(
-        r#"import json,os,sys
+        r##"import json,os,subprocess,sys
 cwd=os.path.expanduser(sys.argv[1]).rstrip("/") or "/"
+pane=sys.argv[2] if len(sys.argv)>2 else ""
+sock=sys.argv[3] if len(sys.argv)>3 else ""
 try: canon_cwd=os.path.realpath(cwd)
 except OSError: canon_cwd=cwd
 base=os.path.join(os.path.expanduser("~"),".claude","projects")
 if not os.path.isdir(base): sys.exit(0)
+hexchars=set("0123456789abcdefABCDEF")
+def valid_uuid(v):
+    return {AGY_CONVERSATION_UUID_MIN_LEN}<=len(v)<={AGY_CONVERSATION_UUID_MAX_LEN} and all(c in hexchars or c=="-" for c in v) and any(c in hexchars for c in v)
+def strip_q(v):
+    sq=chr(39); dq=chr(34)
+    if len(v)>=2 and ((v[0]==sq and v[-1]==sq) or (v[0]==dq and v[-1]==dq)): return v[1:-1]
+    return v
+def argv_sid(args):
+    toks=args.split(); i=0
+    while i<len(toks):
+        t=toks[i]
+        if t.startswith("--session-id="):
+            cand=strip_q(t[13:])
+            if valid_uuid(cand): return cand
+        elif t=="--session-id" and i+1<len(toks):
+            cand=strip_q(toks[i+1])
+            if valid_uuid(cand): return cand
+        i+=1
+    return None
+sid=None
+if pane:
+    try:
+        cmd=["tmux"]+((["-L",sock]) if sock else [])+["display-message","-p","-t",pane,"#{{pane_pid}}"]
+        pid_s=subprocess.check_output(cmd,stderr=subprocess.DEVNULL,timeout=2).decode("utf-8","replace").strip()
+        root_pid=int(pid_s)
+        ps_out=subprocess.check_output(["ps","-axo","pid=,ppid=,args="],stderr=subprocess.DEVNULL,timeout=2).decode("utf-8","replace")
+        children={{}}; args_map={{}}
+        for ln in ps_out.splitlines():
+            parts=ln.strip().split(None,2)
+            if len(parts)<3: continue
+            try: p,pp=int(parts[0]),int(parts[1])
+            except ValueError: continue
+            args_map[p]=parts[2]; children.setdefault(pp,[]).append(p)
+        q=[root_pid]; seen=set()
+        while q and sid is None:
+            cur=q.pop(0)
+            if cur in seen: continue
+            seen.add(cur)
+            hit=argv_sid(args_map.get(cur,""))
+            if hit: sid=hit; break
+            q.extend(children.get(cur,[]))
+    except Exception: pass
 def enc_all(p): return "".join(c if (c.isalnum() or c=="-") else "-" for c in p)
 def enc_slash(p): return p.replace("/","-")
 cand_dirs=[]
@@ -2171,17 +2233,24 @@ for p in (cwd,canon_cwd):
     for d in (enc_all(p),enc_slash(p)):
         full=os.path.join(base,d)
         if os.path.isdir(full) and full not in cand_dirs: cand_dirs.append(full)
-files=[]
-for d in cand_dirs:
-    try:
-        for n in os.listdir(d):
-            if n.endswith(".jsonl"):
-                fp=os.path.join(d,n)
-                try: files.append((os.path.getmtime(fp),fp))
-                except OSError: pass
-    except OSError: pass
-files.sort(reverse=True)
-for _,fp in files[:4]:
+target_files=[]
+if sid:
+    for d in cand_dirs:
+        fp=os.path.join(d,sid+".jsonl")
+        if os.path.isfile(fp): target_files.append(fp)
+else:
+    files=[]
+    for d in cand_dirs:
+        try:
+            for n in os.listdir(d):
+                if n.endswith(".jsonl"):
+                    fp=os.path.join(d,n)
+                    try: files.append((os.path.getmtime(fp),fp))
+                    except OSError: pass
+        except OSError: pass
+    files.sort(reverse=True)
+    target_files=[fp for _,fp in files[:4]]
+for fp in target_files:
     try:
         with open(fp,"rb") as f:
             f.seek(0,2); sz=f.tell()
@@ -2205,10 +2274,10 @@ for _,fp in files[:4]:
         if not cu: continue
         out_msg={{"usage":cu}}
         if isinstance(m,str): out_msg["model"]=m
-        print(json.dumps({{"type":"assistant","message":out_msg}})); sys.exit(0)"#
+        print(json.dumps({{"type":"assistant","message":out_msg}})); sys.exit(0)"##
     );
     format!(
-        "echo '{REMOTE_METRICS_SECTION_CLAUDE_CONTEXT}'; python3 -c '{python_script}' {quoted_cwd} 2>/dev/null || true"
+        "echo '{REMOTE_METRICS_SECTION_CLAUDE_CONTEXT}'; python3 -c '{python_script}' {quoted_cwd} {quoted_pane} {quoted_socket} 2>/dev/null || true"
     )
 }
 
@@ -2370,7 +2439,11 @@ pub fn build_remote_usage_cache_script_for_agent(
             }
             if let Some(cwd) = clean_cwd {
                 script.push_str("; ");
-                script.push_str(&remote_claude_context_shell_snippet(cwd));
+                script.push_str(&remote_claude_context_shell_snippet_with_pane(
+                    cwd,
+                    tmux_pane_id,
+                    tmux_socket,
+                ));
             }
         }
         DetectedAgentKind::GeminiAntigravity => {
@@ -3394,6 +3467,35 @@ fn parse_model_major_minor(suffix: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// Returns the model context window size in tokens for a Claude Code transcript `model` identifier
+/// when no runtime `context_window_size` is provided (`#484`).
+///
+/// `[1m]` and Claude Opus/Sonnet 4.6+ / 5+ default to `1_000_000`; earlier `claude-*` models
+/// (3.x, 4.0, 4.5, Haiku) default to `200_000`; missing or unrecognized non-Claude models return `0`.
+pub fn claude_context_window_for_model(model: Option<&str>) -> u64 {
+    let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return 0;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("[1m]") {
+        return AGY_CONTEXT_WINDOW_CLAUDE_1M;
+    }
+    if let Some(version_suffix) = lower
+        .strip_prefix("claude-opus-")
+        .or_else(|| lower.strip_prefix("claude-sonnet-"))
+        && let Some((major, minor)) = parse_model_major_minor(version_suffix)
+    {
+        if major >= 5 || (major == 4 && minor >= 6) {
+            return AGY_CONTEXT_WINDOW_CLAUDE_1M;
+        }
+        return AGY_CONTEXT_WINDOW_CLAUDE_200K;
+    }
+    if lower.starts_with("claude-") {
+        return AGY_CONTEXT_WINDOW_CLAUDE_200K;
+    }
+    0
+}
+
 /// Returns the model context window size in tokens for an `agy` transcript `model` identifier.
 pub fn agy_context_window_for_model(model: Option<&str>) -> u64 {
     let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
@@ -4189,8 +4291,8 @@ pub fn load_codex_session_telemetry_from_home(
 
 /// Parses the trailing slice of a Claude Code project JSONL log bottom-up for the latest non-sidechain
 /// assistant turn carrying numeric `message.usage` (`input_tokens + cache_creation_input_tokens +
-/// cache_read_input_tokens`) and `message.model`. `context_window` is `0` (unknown): the status bar shows
-/// `ctx --` with the token count unless Claude's own statusline reports the percentage.
+/// cache_read_input_tokens`) and `message.model`. Infers `context_window` from `message.model` via
+/// `claude_context_window_for_model` when no runtime `context_window_size` is provided (`#484`).
 pub fn parse_claude_transcript_tail(jsonl_tail: &str) -> Option<AgentContextSnapshot> {
     for line in jsonl_tail.lines().rev() {
         let trimmed = line.trim();
@@ -4238,8 +4340,7 @@ pub fn parse_claude_transcript_tail(jsonl_tail: &str) -> Option<AgentContextSnap
             .unwrap_or(0)
             .saturating_add(cache_creation)
             .saturating_add(cache_read);
-        // Claude picks its window at runtime and the transcript never records it, so it stays unknown (`0`).
-        let context_window = 0;
+        let context_window = claude_context_window_for_model(raw_model);
         let (model_label, effort_label) =
             match raw_model.and_then(split_agent_model_label_and_effort) {
                 Some((label, eff)) => (Some(label), eff),
@@ -4256,6 +4357,654 @@ pub fn parse_claude_transcript_tail(jsonl_tail: &str) -> Option<AgentContextSnap
         });
     }
     None
+}
+
+/// Relative directory under `$HOME` storing per-session structured telemetry written by
+/// Claude Code `statusLine` and lifecycle hooks (`0o700` dir, `0o600` atomic JSON files, `#484`).
+pub const CLAUDE_TELEMETRY_RELATIVE_DIR: &str =
+    "Library/Application Support/owo/mux/claude-telemetry";
+/// Maximum active subagent IDs tracked in `ClaudeHookTelemetryState` (`PROG-051`).
+const MAX_TRACKED_CLAUDE_SUBAGENT_IDS: usize = 64;
+/// Maximum byte size accepted when reading a per-session Claude telemetry JSON file (`RULE-027`).
+const MAX_CLAUDE_TELEMETRY_FILE_BYTES: u64 = 64 * 1024;
+
+/// Structured per-session state persisted by Claude Code's `statusLine` command and lifecycle hooks (`#484`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ClaudeHookTelemetryState {
+    /// Monotonic write sequence incremented on every hook or statusLine update.
+    pub seq: u64,
+    /// Wall-clock epoch milliseconds when this state was last updated.
+    pub updated_at_ms: u64,
+    /// Authoritative Claude Code session UUID (updates cleanly on `/clear` and `/resume`).
+    pub claude_session_id: Option<String>,
+    /// Authoritative Claude Code JSONL transcript path reported by hooks or `statusLine`.
+    pub transcript_path: Option<String>,
+    /// Latest Layer-1 lifecycle state (`"working"`, `"blocked"`, `"idle"`, `"done"`).
+    pub lifecycle_state: Option<String>,
+    /// Exact count of currently active Claude subagents (`SubagentStart` / `SubagentStop`).
+    pub active_subagents: u16,
+    /// Bounded set of active subagent IDs when Claude supplies `agent_id`.
+    pub active_subagent_ids: Vec<String>,
+    /// Structured context occupancy from `statusLine`, when reported.
+    pub context: Option<AgentContextSnapshot>,
+    /// Optional 5-hour rate limit utilization percentage from `statusLine.rate_limits.five_hour`.
+    pub five_hour_used_percent: Option<f32>,
+    /// Optional 5-hour rate limit reset timestamp (Unix epoch seconds).
+    pub five_hour_resets_at: Option<i64>,
+    /// Optional 7-day rate limit utilization percentage from `statusLine.rate_limits.seven_day`.
+    pub seven_day_used_percent: Option<f32>,
+    /// Optional 7-day rate limit reset timestamp (Unix epoch seconds).
+    pub seven_day_resets_at: Option<i64>,
+}
+
+/// Validates and parses an `OWO_MUX_SESSION_ID` environment value into a non-zero `u64` (`RULE-027`).
+pub fn parse_owo_mux_session_id_env(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|&id| id > 0)
+}
+
+/// Returns the per-session Claude telemetry JSON path under `home_dir` for `owo_session_id`.
+pub fn claude_telemetry_session_path(home_dir: &Path, owo_session_id: u64) -> PathBuf {
+    home_dir
+        .join(CLAUDE_TELEMETRY_RELATIVE_DIR)
+        .join(format!("session-{owo_session_id}.json"))
+}
+
+/// Extracts a Unix epoch timestamp in seconds from either a numeric JSON field or an RFC-3339 string.
+fn parse_json_epoch_secs(value: &JsonValue) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.round() as i64)
+        })
+        .or_else(|| value.as_str().and_then(parse_rfc3339_utc_epoch))
+}
+
+/// Extracts a clean path string free of control characters and empty whitespace.
+fn sanitize_claude_transcript_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+impl ClaudeHookTelemetryState {
+    /// Maps `lifecycle_state` into the Layer-1 `ProgramStatusState` consumed by `SessionStateDetector`.
+    pub fn lifecycle_program_status_state(&self) -> Option<ProgramStatusState> {
+        match self.lifecycle_state.as_deref()? {
+            "working" => Some(ProgramStatusState::Working),
+            "blocked" => Some(ProgramStatusState::Blocked),
+            "idle" => Some(ProgramStatusState::Idle),
+            "done" => Some(ProgramStatusState::Done),
+            _ => None,
+        }
+    }
+
+    /// Projects this state into a Layer-1 `SessionTelemetry` update (context + exact `active_subagents`).
+    pub fn to_session_telemetry(&self) -> SessionTelemetry {
+        let mut telemetry = self
+            .context
+            .as_ref()
+            .map(AgentContextSnapshot::to_session_telemetry)
+            .unwrap_or_default();
+        telemetry.active_subagents = Some(self.active_subagents);
+        telemetry
+    }
+
+    /// Projects `rate_limits` reported by Claude's `statusLine` into `AgentUsageMetrics` relative to `now_epoch_secs`.
+    pub fn to_usage_metrics(&self, now_epoch_secs: i64) -> Option<AgentUsageMetrics> {
+        if self.five_hour_used_percent.is_none() && self.seven_day_used_percent.is_none() {
+            return None;
+        }
+        let (five_hour_percent, five_hour_reset, five_hour_disabled) =
+            match self.five_hour_used_percent {
+                Some(pct) => (
+                    pct.clamp(0.0, 100.0),
+                    format_reset_countdown(self.five_hour_resets_at, now_epoch_secs),
+                    false,
+                ),
+                None => (0.0, String::new(), true),
+            };
+        let (seven_day_percent, seven_day_reset, seven_day_reset_epoch) =
+            match self.seven_day_used_percent {
+                Some(pct) => (
+                    pct.clamp(0.0, 100.0),
+                    format_reset_countdown(self.seven_day_resets_at, now_epoch_secs),
+                    self.seven_day_resets_at,
+                ),
+                None => (0.0, String::new(), None),
+            };
+        let pace_percent = compute_weekly_pace_percent(
+            f64::from(seven_day_percent),
+            seven_day_reset_epoch,
+            now_epoch_secs,
+        );
+        Some(AgentUsageMetrics {
+            epoch_secs: now_epoch_secs,
+            five_hour_percent,
+            five_hour_reset,
+            seven_day_percent,
+            seven_day_reset,
+            pace_percent,
+            five_hour_disabled,
+        })
+    }
+
+    /// Applies a Claude Code `statusLine` stdin JSON payload onto `self`, updating `session_id`,
+    /// `transcript_path`, `context` (`model`, `used_percentage`, `context_window_size`, `current_usage`),
+    /// and `rate_limits`. Returns `true` when `raw_json` parsed as a JSON object.
+    pub fn apply_claude_status_line_json(&mut self, raw_json: &str, now_ms: u64) -> bool {
+        let Ok(root) = parse_json(raw_json.trim()) else {
+            return false;
+        };
+        if root.as_object().is_none() {
+            return false;
+        }
+        self.apply_session_identity(&root);
+
+        let raw_model_id = root
+            .get("model")
+            .and_then(|m| {
+                m.get("id")
+                    .and_then(JsonValue::as_str)
+                    .or_else(|| m.as_str())
+                    .or_else(|| m.get("display_name").and_then(JsonValue::as_str))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let display_model = root
+            .get("model")
+            .and_then(|m| m.get("display_name"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effort_from_root = root
+            .get("effort")
+            .and_then(|e| e.get("level").and_then(JsonValue::as_str).or_else(|| e.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
+        if let Some(cw) = root.get("context_window") {
+            let used_pct = cw
+                .get("used_percentage")
+                .and_then(JsonValue::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v.round().clamp(0.0, 100.0) as u8);
+            let explicit_window = cw
+                .get("context_window_size")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let context_window = if explicit_window > 0 {
+                explicit_window
+            } else {
+                claude_context_window_for_model(raw_model_id)
+            };
+            let current_usage_tokens = cw.get("current_usage").and_then(|u| {
+                let input = u.get("input_tokens").and_then(JsonValue::as_u64);
+                let cache_create = u
+                    .get("cache_creation_input_tokens")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0);
+                let cache_read = u
+                    .get("cache_read_input_tokens")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0);
+                if input.is_none() && cache_create == 0 && cache_read == 0 {
+                    None
+                } else {
+                    Some(
+                        input
+                            .unwrap_or(0)
+                            .saturating_add(cache_create)
+                            .saturating_add(cache_read),
+                    )
+                }
+            });
+            let total_tokens = current_usage_tokens.or_else(|| {
+                cw.get("total_input_tokens")
+                    .and_then(JsonValue::as_u64)
+                    .filter(|&t| t > 0)
+            });
+
+            if used_pct.is_some() || total_tokens.is_some() {
+                let context_tokens = total_tokens.unwrap_or(0);
+                let context_used_percent = used_pct
+                    .unwrap_or_else(|| compute_context_percent(context_tokens, context_window));
+                let (model_label, parsed_effort) =
+                    match raw_model_id.and_then(split_agent_model_label_and_effort) {
+                        Some((label, eff)) => (Some(label), eff),
+                        None => (display_model.map(ToString::to_string), None),
+                    };
+                self.context = Some(AgentContextSnapshot {
+                    context_used_percent,
+                    context_tokens,
+                    context_window,
+                    formatted_tokens: if context_tokens > 0 {
+                        format_compact_tokens(context_tokens)
+                    } else {
+                        String::new()
+                    },
+                    model_label,
+                    effort_label: effort_from_root.or(parsed_effort),
+                    raw_model: raw_model_id.map(ToString::to_string),
+                });
+            }
+        }
+
+        if let Some(rl) = root.get("rate_limits") {
+            if let Some(five) = rl.get("five_hour") {
+                if let Some(pct) = five
+                    .get("used_percentage")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|v| v.is_finite())
+                {
+                    self.five_hour_used_percent = Some((pct as f32).clamp(0.0, 100.0));
+                }
+                if let Some(reset) = five.get("resets_at").and_then(parse_json_epoch_secs) {
+                    self.five_hour_resets_at = Some(reset);
+                }
+            }
+            if let Some(seven) = rl.get("seven_day") {
+                if let Some(pct) = seven
+                    .get("used_percentage")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|v| v.is_finite())
+                {
+                    self.seven_day_used_percent = Some((pct as f32).clamp(0.0, 100.0));
+                }
+                if let Some(reset) = seven.get("resets_at").and_then(parse_json_epoch_secs) {
+                    self.seven_day_resets_at = Some(reset);
+                }
+            }
+        }
+
+        self.seq = self.seq.saturating_add(1);
+        self.updated_at_ms = now_ms;
+        true
+    }
+
+    /// Applies one Claude Code lifecycle hook event (`SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+    /// `PostToolUse`, `SubagentStart`, `SubagentStop`, `Notification`, `Stop`) onto `self`.
+    pub fn apply_claude_lifecycle_hook_json(
+        &mut self,
+        event: &str,
+        raw_json: &str,
+        now_ms: u64,
+    ) -> bool {
+        let parsed = parse_json(raw_json.trim()).ok();
+        if let Some(root) = parsed.as_ref() {
+            self.apply_session_identity(root);
+        }
+        let agent_id = parsed
+            .as_ref()
+            .and_then(|r| r.get("agent_id"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128);
+
+        match event {
+            "SessionStart" => {
+                let source = parsed
+                    .as_ref()
+                    .and_then(|r| r.get("source"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim);
+                if matches!(source, Some("clear" | "resume")) {
+                    self.active_subagents = 0;
+                    self.active_subagent_ids.clear();
+                    self.context = None;
+                }
+                self.lifecycle_state = Some("idle".to_string());
+            }
+            "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => {
+                self.lifecycle_state = Some("working".to_string());
+            }
+            "SubagentStart" => {
+                if let Some(id) = agent_id {
+                    if !self.active_subagent_ids.iter().any(|existing| existing == id)
+                        && self.active_subagent_ids.len() < MAX_TRACKED_CLAUDE_SUBAGENT_IDS
+                    {
+                        self.active_subagent_ids.push(id.to_string());
+                    }
+                    self.active_subagents = self
+                        .active_subagent_ids
+                        .len()
+                        .try_into()
+                        .unwrap_or(u16::MAX);
+                } else {
+                    self.active_subagents = self.active_subagents.saturating_add(1);
+                }
+                self.lifecycle_state = Some("working".to_string());
+            }
+            "SubagentStop" => {
+                if let Some(id) = agent_id {
+                    if let Some(pos) = self
+                        .active_subagent_ids
+                        .iter()
+                        .position(|existing| existing == id)
+                    {
+                        self.active_subagent_ids.remove(pos);
+                        self.active_subagents = self
+                            .active_subagent_ids
+                            .len()
+                            .try_into()
+                            .unwrap_or(u16::MAX);
+                    } else {
+                        self.active_subagents = self.active_subagents.saturating_sub(1);
+                    }
+                } else {
+                    self.active_subagents = self.active_subagents.saturating_sub(1);
+                }
+            }
+            "Notification" => {
+                let kind = parsed
+                    .as_ref()
+                    .and_then(|r| r.get("notification_type"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim);
+                match kind {
+                    Some("idle_prompt") => self.lifecycle_state = Some("idle".to_string()),
+                    Some("auth_success") => {}
+                    _ => self.lifecycle_state = Some("blocked".to_string()),
+                }
+            }
+            "Stop" => {
+                self.active_subagents = 0;
+                self.active_subagent_ids.clear();
+                self.lifecycle_state = Some("done".to_string());
+            }
+            _ => return false,
+        }
+
+        self.seq = self.seq.saturating_add(1);
+        self.updated_at_ms = now_ms;
+        true
+    }
+
+    /// Updates `claude_session_id` and `transcript_path` from a hook or statusLine JSON object,
+    /// resetting stale context/subagents whenever Claude switches to a new conversation UUID (`/clear`, `/resume`).
+    fn apply_session_identity(&mut self, root: &JsonValue) {
+        if let Some(sid) = root
+            .get("session_id")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_agy_conversation_uuid(s))
+            && self.claude_session_id.as_deref() != Some(sid)
+        {
+            if self.claude_session_id.is_some() {
+                self.active_subagents = 0;
+                self.active_subagent_ids.clear();
+                self.context = None;
+            }
+            self.claude_session_id = Some(sid.to_string());
+        }
+        if let Some(path) = root
+            .get("transcript_path")
+            .and_then(JsonValue::as_str)
+            .and_then(sanitize_claude_transcript_path)
+        {
+            self.transcript_path = Some(path);
+        }
+    }
+
+    /// Serializes this state as a compact JSON string for atomic per-session storage.
+    pub fn to_json_string(&self) -> String {
+        let mut map = BTreeMap::new();
+        map.insert("seq".to_string(), JsonValue::Integer(self.seq as i64));
+        map.insert(
+            "updated_at_ms".to_string(),
+            JsonValue::Integer(self.updated_at_ms as i64),
+        );
+        if let Some(sid) = &self.claude_session_id {
+            map.insert(
+                "claude_session_id".to_string(),
+                JsonValue::String(sid.clone()),
+            );
+        }
+        if let Some(path) = &self.transcript_path {
+            map.insert(
+                "transcript_path".to_string(),
+                JsonValue::String(path.clone()),
+            );
+        }
+        if let Some(state) = &self.lifecycle_state {
+            map.insert(
+                "lifecycle_state".to_string(),
+                JsonValue::String(state.clone()),
+            );
+        }
+        map.insert(
+            "active_subagents".to_string(),
+            JsonValue::Integer(i64::from(self.active_subagents)),
+        );
+        if !self.active_subagent_ids.is_empty() {
+            map.insert(
+                "active_subagent_ids".to_string(),
+                JsonValue::Array(
+                    self.active_subagent_ids
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::String)
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(ctx) = &self.context {
+            let mut ctx_map = BTreeMap::new();
+            ctx_map.insert(
+                "context_used_percent".to_string(),
+                JsonValue::Integer(i64::from(ctx.context_used_percent)),
+            );
+            ctx_map.insert(
+                "context_tokens".to_string(),
+                JsonValue::Integer(ctx.context_tokens as i64),
+            );
+            ctx_map.insert(
+                "context_window".to_string(),
+                JsonValue::Integer(ctx.context_window as i64),
+            );
+            if let Some(label) = &ctx.model_label {
+                ctx_map.insert("model_label".to_string(), JsonValue::String(label.clone()));
+            }
+            if let Some(effort) = &ctx.effort_label {
+                ctx_map.insert(
+                    "effort_label".to_string(),
+                    JsonValue::String(effort.clone()),
+                );
+            }
+            if let Some(raw_model) = &ctx.raw_model {
+                ctx_map.insert(
+                    "raw_model".to_string(),
+                    JsonValue::String(raw_model.clone()),
+                );
+            }
+            map.insert("context".to_string(), JsonValue::Object(ctx_map));
+        }
+        if let Some(pct) = self.five_hour_used_percent {
+            map.insert(
+                "five_hour_used_percent".to_string(),
+                JsonValue::Float(f64::from(pct)),
+            );
+        }
+        if let Some(ts) = self.five_hour_resets_at {
+            map.insert("five_hour_resets_at".to_string(), JsonValue::Integer(ts));
+        }
+        if let Some(pct) = self.seven_day_used_percent {
+            map.insert(
+                "seven_day_used_percent".to_string(),
+                JsonValue::Float(f64::from(pct)),
+            );
+        }
+        if let Some(ts) = self.seven_day_resets_at {
+            map.insert("seven_day_resets_at".to_string(), JsonValue::Integer(ts));
+        }
+        JsonValue::Object(map).to_json_string()
+    }
+
+    /// Parses a persisted per-session JSON file back into `ClaudeHookTelemetryState`.
+    pub fn from_json_str(raw: &str) -> Option<Self> {
+        let root = parse_json(raw.trim()).ok()?;
+        root.as_object()?;
+        let context = root.get("context").and_then(|c| {
+            c.as_object()?;
+            let context_tokens = c
+                .get("context_tokens")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let context_window = c
+                .get("context_window")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let context_used_percent = c
+                .get("context_used_percent")
+                .and_then(JsonValue::as_u64)
+                .map(|v| v.min(100) as u8)
+                .unwrap_or_else(|| compute_context_percent(context_tokens, context_window));
+            Some(AgentContextSnapshot {
+                context_used_percent,
+                context_tokens,
+                context_window,
+                formatted_tokens: if context_tokens > 0 {
+                    format_compact_tokens(context_tokens)
+                } else {
+                    String::new()
+                },
+                model_label: c
+                    .get("model_label")
+                    .and_then(JsonValue::as_str)
+                    .map(ToString::to_string),
+                effort_label: c
+                    .get("effort_label")
+                    .and_then(JsonValue::as_str)
+                    .map(ToString::to_string),
+                raw_model: c
+                    .get("raw_model")
+                    .and_then(JsonValue::as_str)
+                    .map(ToString::to_string),
+            })
+        });
+        let active_subagent_ids = root
+            .get("active_subagent_ids")
+            .and_then(JsonValue::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(JsonValue::as_str)
+                    .take(MAX_TRACKED_CLAUDE_SUBAGENT_IDS)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            seq: root.get("seq").and_then(JsonValue::as_u64).unwrap_or(0),
+            updated_at_ms: root
+                .get("updated_at_ms")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            claude_session_id: root
+                .get("claude_session_id")
+                .and_then(JsonValue::as_str)
+                .filter(|s| is_valid_agy_conversation_uuid(s))
+                .map(ToString::to_string),
+            transcript_path: root
+                .get("transcript_path")
+                .and_then(JsonValue::as_str)
+                .and_then(sanitize_claude_transcript_path),
+            lifecycle_state: root
+                .get("lifecycle_state")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string),
+            active_subagents: root
+                .get("active_subagents")
+                .and_then(JsonValue::as_u64)
+                .map(|n| n.min(u64::from(u16::MAX)) as u16)
+                .unwrap_or(0),
+            active_subagent_ids,
+            context,
+            five_hour_used_percent: root
+                .get("five_hour_used_percent")
+                .and_then(JsonValue::as_f64)
+                .filter(|v| v.is_finite())
+                .map(|v| (v as f32).clamp(0.0, 100.0)),
+            five_hour_resets_at: root
+                .get("five_hour_resets_at")
+                .and_then(JsonValue::as_i64),
+            seven_day_used_percent: root
+                .get("seven_day_used_percent")
+                .and_then(JsonValue::as_f64)
+                .filter(|v| v.is_finite())
+                .map(|v| (v as f32).clamp(0.0, 100.0)),
+            seven_day_resets_at: root
+                .get("seven_day_resets_at")
+                .and_then(JsonValue::as_i64),
+        })
+    }
+}
+
+/// Reads `session-<owo_session_id>.json` from `home_dir` if present, regular, and within size bounds.
+pub fn load_claude_hook_telemetry_from_home(
+    home_dir: &Path,
+    owo_session_id: u64,
+) -> Option<ClaudeHookTelemetryState> {
+    let path = claude_telemetry_session_path(home_dir, owo_session_id);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_CLAUDE_TELEMETRY_FILE_BYTES
+    {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    ClaudeHookTelemetryState::from_json_str(&raw)
+}
+
+/// Atomically saves `state` to `session-<owo_session_id>.json` inside a `0o700` private directory.
+pub fn save_claude_hook_telemetry_to_home(
+    home_dir: &Path,
+    owo_session_id: u64,
+    state: &ClaudeHookTelemetryState,
+) -> Result<(), CoreError> {
+    let dir = home_dir.join(CLAUDE_TELEMETRY_RELATIVE_DIR);
+    ensure_private_directory(&dir).map_err(|(ctx, err)| {
+        CoreError::backend("create claude telemetry dir", format!("{ctx}: {err}"))
+    })?;
+    let path = claude_telemetry_session_path(home_dir, owo_session_id);
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(CoreError::backend(
+            "write claude telemetry",
+            "refusing to overwrite symlink or non-regular telemetry file",
+        ));
+    }
+    write_text_file_atomic(&path, &state.to_json_string()).map_err(|(ctx, err)| {
+        CoreError::backend("write claude telemetry", format!("{ctx}: {err}"))
+    })
+}
+
+/// Removes `session-<owo_session_id>.json` when a local Session closes, ignoring `NotFound`.
+pub fn remove_claude_hook_telemetry_from_home(home_dir: &Path, owo_session_id: u64) {
+    let path = claude_telemetry_session_path(home_dir, owo_session_id);
+    let _ = fs::remove_file(path);
+}
+
+/// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of an explicit Claude transcript file path
+/// reported by Claude Code hooks or `statusLine`, refusing symlinks and non-`.jsonl` paths.
+pub fn load_claude_context_from_transcript_path(transcript_path: &str) -> Option<AgentContextSnapshot> {
+    let path = Path::new(transcript_path);
+    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+        return None;
+    }
+    let tail = read_file_tail_bounded(path, AGY_TRANSCRIPT_TAIL_BYTES)?;
+    parse_claude_transcript_tail(&tail)
 }
 
 /// Encodes a POSIX workspace path into Claude Code's `~/.claude/projects/<encoded-cwd>` directory slug.

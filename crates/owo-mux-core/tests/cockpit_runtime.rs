@@ -1372,8 +1372,9 @@ fn normalize_terminal_session_title_cleans_controls_spinners_truncates_and_rejec
     );
     assert_eq!(
         normalize_terminal_session_title("✳ Claude Code").as_deref(),
-        Some("✳ Claude Code")
+        Some("Claude Code")
     );
+    assert_eq!(normalize_terminal_session_title("✳  "), None);
     assert_eq!(
         normalize_terminal_session_title("✦ Antigravity").as_deref(),
         Some("✦ Antigravity")
@@ -2884,5 +2885,64 @@ fn adopted_pty_session_prioritizes_explicit_status_over_pty_heuristics_and_auto_
     assert!(standalone.is_external_app());
     assert!(!standalone.is_adopted_external_app());
 
+    Ok(())
+}
+
+#[test]
+fn runtime_apply_layer1_agent_telemetry_drives_status_and_subagents() -> Result<(), CoreError> {
+    use owo_mux_core::{ProgramStatusState, SessionTelemetry};
+
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("claude".into(), None)?;
+
+    assert!(runtime.apply_layer1_agent_telemetry(
+        session_id,
+        Some(ProgramStatusState::Working),
+        Some(SessionTelemetry {
+            context_used_percent: Some(28),
+            active_subagents: Some(2),
+            ..SessionTelemetry::default()
+        }),
+        1_000,
+    )?);
+    let session = runtime
+        .controller()
+        .session(session_id)
+        .ok_or(CoreError::UnknownSession(session_id))?;
+    assert_eq!(session.status, SessionStatus::Running);
+    assert_eq!(session.telemetry.context_used_percent, Some(28));
+    assert_eq!(session.telemetry.active_subagents, Some(2));
+
+    assert!(runtime.apply_layer1_agent_telemetry(
+        session_id,
+        Some(ProgramStatusState::Blocked),
+        None,
+        1_200,
+    )?);
+    assert_eq!(
+        runtime.controller().session(session_id).map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+
+    assert!(runtime.apply_layer1_agent_telemetry(
+        session_id,
+        Some(ProgramStatusState::Done),
+        Some(SessionTelemetry {
+            active_subagents: Some(0),
+            ..SessionTelemetry::default()
+        }),
+        1_400,
+    )?);
+    assert_eq!(
+        runtime.controller().session(session_id).map(|s| s.status),
+        Some(SessionStatus::Stopped)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .and_then(|s| s.telemetry.active_subagents),
+        Some(0)
+    );
     Ok(())
 }

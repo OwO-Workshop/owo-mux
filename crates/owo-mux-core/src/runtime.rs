@@ -54,9 +54,9 @@ const ASCII_NUL: u8 = 0x00;
 const ASCII_BEL: u8 = 0x07;
 /// Maximum character count accepted for a Session title so Sidebar rows stay bounded (`PROG-051`).
 pub const MAX_SESSION_TITLE_CHARS: usize = 128;
-/// Transient braille spinner glyphs stripped from the start of live terminal titles (`PROG-051`).
-const TRANSIENT_TITLE_BRAILLE_SPINNERS: [char; 10] =
-    ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+/// Transient braille spinner frames and Claude Code's idle `✳` prefix stripped from the start of live terminal titles (`PROG-051`).
+const TRANSIENT_TITLE_BRAILLE_SPINNERS: [char; 11] =
+    ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '✳'];
 /// Lowercase DNS/mDNS hostname suffixes treated as bare default `tmux #{pane_title}` hostnames (`PROG-051`).
 const BARE_HOSTNAME_SUFFIXES: [&str; 6] = [
     ".local",
@@ -2602,6 +2602,40 @@ where
         self.sync_session_telemetry(session_id, now_ms)
     }
 
+    /// Applies an authoritative Layer 1 lifecycle state and/or structured telemetry update
+    /// (for example from Claude Code lifecycle hooks and `statusLine` telemetry) to `session_id`.
+    ///
+    /// Returns `true` when Session status or telemetry changed.
+    pub fn apply_layer1_agent_telemetry(
+        &mut self,
+        session_id: SessionId,
+        program_state: Option<crate::terminal::ProgramStatusState>,
+        telemetry: Option<SessionTelemetry>,
+        now_ms: u64,
+    ) -> Result<bool, CoreError> {
+        if self.controller.session(session_id).is_none() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        if let Some(update) = telemetry {
+            changed |= self.apply_osc_telemetry(session_id, update, now_ms)?;
+        }
+        if let Some(state) = program_state {
+            self.idle_shell_sessions.remove(&session_id);
+            if let Some(detector) = self.detectors.get_mut(&session_id) {
+                let event = TerminalEvent::ProgramStatus(crate::terminal::ProgramStatusEvent {
+                    state,
+                    kind: None,
+                    progress: None,
+                    message: None,
+                });
+                let next_status = detector.on_terminal_event(&event, now_ms);
+                changed |= self.sync_session_status(session_id, next_status)?;
+            }
+        }
+        Ok(changed)
+    }
+
     /// Writes `session_id`'s resolved `DetectedAgentKind` into `CockpitController` when changed; returns `true` when updated.
     fn sync_session_detected_agent(
         &mut self,
@@ -3023,9 +3057,9 @@ fn ignore_unknown_session(result: Result<(), CoreError>) -> Result<(), CoreError
 /// Normalizes a live terminal title (`OSC 0/2` or `tmux #{pane_title}`) for display as a Session title.
 ///
 /// Maps line breaks and tabs to spaces, strips other control characters, trims surrounding
-/// whitespace, strips leading transient braille spinner frames (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) plus following
-/// whitespace, truncates safely on a Unicode scalar boundary to `MAX_SESSION_TITLE_CHARS`, and
-/// returns `None` when nothing non-blank remains.
+/// whitespace, strips leading transient braille spinner frames (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) and Claude Code's
+/// `✳` idle prefix plus following whitespace, truncates safely on a Unicode scalar boundary to
+/// `MAX_SESSION_TITLE_CHARS`, and returns `None` when nothing non-blank remains.
 pub fn normalize_terminal_session_title(raw: &str) -> Option<String> {
     let mut cleaned = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
