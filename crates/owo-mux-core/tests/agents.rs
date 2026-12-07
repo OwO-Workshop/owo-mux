@@ -560,7 +560,7 @@ fn grok_builtin_profile_and_status_line_overlay_respect_existing_config() -> Res
         vec!["Fix #486".to_string()]
     );
 
-    let home = Path::new("/Users/alice");
+    let home = Path::new("/Users/example");
     let not_found = |_p: &Path| Err(io::Error::new(io::ErrorKind::NotFound, "missing"));
     assert_eq!(
         grok_status_line_config_overlay(None, None, home, None, not_found),

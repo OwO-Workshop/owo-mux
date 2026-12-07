@@ -3955,7 +3955,7 @@ fn grok_model_windows_session_parser_remote_probe_and_status_bar_projection() ->
     // Remote SSH script & parser for ===GROK_CONTEXT===.
     let script = build_remote_usage_cache_script_for_agent(
         DetectedAgentKind::Grok,
-        Some("/Users/alice/repo"),
+        Some("/Users/example/repo"),
         None,
         None,
         true,
