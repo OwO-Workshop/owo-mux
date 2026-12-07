@@ -29,13 +29,13 @@ fn sample_ticket(repo: &RepoSlug, number: u64, title: &str) -> TicketRecord {
 }
 
 #[test]
-fn builtin_agent_registry_ships_all_eight_validated_profiles() -> Result<(), CoreError> {
+fn builtin_agent_registry_ships_all_nine_validated_profiles() -> Result<(), CoreError> {
     assert_eq!(DEFAULT_AGENT_FALLBACK, "zsh");
     assert_eq!(DEFAULT_DISPATCH_AGENT, "zsh");
     assert_eq!(
         BUILTIN_AGENT_IDS,
         [
-            "agy", "claude", "codex", "opencode", "goose", "crush", "aider", "zsh"
+            "agy", "claude", "codex", "grok", "opencode", "goose", "crush", "aider", "zsh"
         ]
     );
 
@@ -537,4 +537,97 @@ fn formats_random_bytes_as_a_v4_session_uuid() {
         format_uuid_v4([0; 16]),
         "00000000-0000-4000-8000-000000000000"
     );
+}
+
+#[test]
+fn grok_builtin_profile_and_status_line_overlay_respect_existing_config() -> Result<(), CoreError> {
+    use std::io;
+    use std::path::Path;
+    use owo_mux_core::{GROK_STATUS_LINE_CONFIG_OVERLAY, grok_status_line_config_overlay};
+
+    let registry = AgentRegistry::builtin();
+    let grok = registry
+        .get("grok")
+        .ok_or_else(|| CoreError::backend("test", "missing built-in grok profile"))?;
+    assert_eq!(grok.command, "grok");
+    assert_eq!(grok.skip_permissions_flag.as_deref(), Some("--yolo"));
+    assert_eq!(
+        grok.telemetry_keywords,
+        vec!["grok".to_string(), "grok-build".to_string()]
+    );
+    assert_eq!(
+        registry.build_invocation("grok", "Fix #486"),
+        vec!["Fix #486".to_string()]
+    );
+
+    let home = Path::new("/Users/example");
+    let not_found = |_p: &Path| Err(io::Error::new(io::ErrorKind::NotFound, "missing"));
+    assert_eq!(
+        grok_status_line_config_overlay(None, None, home, None, not_found),
+        Some(GROK_STATUS_LINE_CONFIG_OVERLAY)
+    );
+    assert_eq!(
+        grok_status_line_config_overlay(
+            Some(r#"{"ui":{}}"#),
+            None,
+            home,
+            None,
+            not_found
+        ),
+        None,
+        "preset GROK_CONFIG must not be overwritten"
+    );
+    assert_eq!(
+        grok_status_line_config_overlay(
+            None,
+            Some("/tmp/custom.json"),
+            home,
+            None,
+            not_found
+        ),
+        None,
+        "preset GROK_CONFIG_PATH must not be overwritten"
+    );
+    assert_eq!(
+        grok_status_line_config_overlay(None, None, home, None, |_| {
+            Ok("[ui]\ntheme = \"dark\"\n".to_string())
+        }),
+        Some(GROK_STATUS_LINE_CONFIG_OVERLAY)
+    );
+    assert_eq!(
+        grok_status_line_config_overlay(None, None, home, None, |_| {
+            Ok("[ui.status_line]\ntype = \"disabled\"\n".to_string())
+        }),
+        None,
+        "explicit [ui.status_line] table must not be overwritten"
+    );
+    assert_eq!(
+        grok_status_line_config_overlay(None, None, home, None, |_| {
+            Ok("[ui]\nstatus_line = { type = \"command\", command = \"~/s.sh\" }\n".to_string())
+        }),
+        None,
+        "inline [ui] status_line key must not be overwritten"
+    );
+    assert_eq!(
+        grok_status_line_config_overlay(None, None, home, None, |_| {
+            Ok("[ui]\nstatus_line.type = \"disabled\"\n".to_string())
+        }),
+        None,
+        "dotted [ui] status_line.* key must not be overwritten"
+    );
+    assert_eq!(
+        grok_status_line_config_overlay(None, None, home, None, |_| {
+            Ok("ui.status_line.type = \"disabled\"\n".to_string())
+        }),
+        None,
+        "top-level dotted ui.status_line.* key must not be overwritten"
+    );
+    assert_eq!(
+        grok_status_line_config_overlay(None, None, home, None, |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        }),
+        None,
+        "unreadable config.toml must fail closed without overwriting"
+    );
+    Ok(())
 }

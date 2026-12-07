@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_mux_core::{
     AgentRegistry, CoreError, OWO_MUX_SESSION_ID_ENV, current_epoch_ms, ensure_private_directory,
-    find_real_agent_binary, format_uuid_v4, parse_owo_mux_session_id_env,
-    resolve_harness_status_line_script, shell_single_quote, update_claude_hook_telemetry_in_home,
+    find_real_agent_binary, format_uuid_v4, grok_status_line_config_overlay,
+    parse_owo_mux_session_id_env, resolve_harness_status_line_script, shell_single_quote,
+    update_claude_hook_telemetry_in_home,
 };
 
 /// Shim root relative to `$HOME`.
@@ -34,8 +35,8 @@ const MAX_CLAUDE_HOOK_STDIN_BYTES: u64 = 256 * 1024;
 const USER_ZDOTDIR_ENV: &str = "OWO_MUX_USER_ZDOTDIR";
 /// Statusline command the one-click toast writes into settings, under the shim root.
 const STATUS_LINE_LAUNCHER: &str = "owo-statusline";
-/// Agents with a `StatusLineHook` that get a PATH wrapper.
-const WRAPPED_AGENTS: [&str; 2] = ["claude", "agy"];
+/// Agents with a `StatusLineHook` or runtime config overlay that get a PATH wrapper.
+const WRAPPED_AGENTS: [&str; 3] = ["claude", "agy", "grok"];
 
 /// Sources the user's `$OWO_MUX_USER_ZDOTDIR/<file>` with `ZDOTDIR` pointing at the user's dir, like VS Code's
 /// shell integration, so `.zshenv` / `.zprofile` behave exactly as without OwO.
@@ -244,7 +245,39 @@ pub fn run_agent_wrapper(args: &[String]) -> io::Error {
         None => agent_args.to_vec(),
     };
     let args = apply_local_session_id(&agents, agent, args);
-    Command::new(real).args(args).exec()
+    let mut cmd = Command::new(real);
+    cmd.args(args);
+    if agent == "grok"
+        && let Some(home) = std::env::var_os("HOME").filter(|raw| !raw.is_empty())
+    {
+        let existing_cfg = std::env::var("GROK_CONFIG").ok();
+        let existing_cfg_path = std::env::var("GROK_CONFIG_PATH").ok();
+        let grok_home = std::env::var("GROK_HOME").ok();
+        if let Some(overlay) = grok_status_line_config_overlay(
+            existing_cfg.as_deref(),
+            existing_cfg_path.as_deref(),
+            Path::new(&home),
+            grok_home.as_deref(),
+            |path: &Path| {
+                const MAX_GROK_CONFIG_BYTES: u64 = 64 * 1024;
+                let file = fs::File::open(path)?;
+                let mut bytes = Vec::new();
+                file.take(MAX_GROK_CONFIG_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if (bytes.len() as u64) > MAX_GROK_CONFIG_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "grok config.toml exceeds size cap",
+                    ));
+                }
+                String::from_utf8(bytes)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+            },
+        ) {
+            cmd.env("GROK_CONFIG", overlay);
+        }
+    }
+    cmd.exec()
 }
 
 /// Prepends a fresh `--session-id <uuid>` for a local launch of a profile that binds one (`claude`),

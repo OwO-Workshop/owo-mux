@@ -1117,3 +1117,48 @@ fn footer_percent_suffix_does_not_confuse_5h_or_7d_quota_left_with_context_perce
         Some(65)
     );
 }
+
+#[test]
+fn footer_token_ratio_parser_extracts_grok_context_percent_and_rejects_noise() {
+    use owo_mux_core::{DetectedAgentKind, parse_footer_telemetry_and_agent};
+
+    let grok_1m = vec!["grok-4.3 · 18k / 1.0M · ~/repo".to_string()];
+    let parsed_1m = parse_footer_telemetry_and_agent(&grok_1m);
+    assert_eq!(parsed_1m.detected_agent, Some(DetectedAgentKind::Grok));
+    assert_eq!(parsed_1m.telemetry.context_used_percent, Some(2));
+    assert_eq!(parsed_1m.telemetry.context_tokens, Some(18_000));
+    assert_eq!(parsed_1m.telemetry.context_window, Some(1_000_000));
+
+    let grok_500k = vec!["grok-4.5 │ 250k / 500k │ ~/repo".to_string()];
+    let parsed_500k = parse_footer_telemetry(&grok_500k);
+    assert_eq!(parsed_500k.context_used_percent, Some(50));
+    assert_eq!(parsed_500k.context_tokens, Some(250_000));
+    assert_eq!(parsed_500k.context_window, Some(500_000));
+
+    let decimal_k = vec!["grok-build-0.1 · 12.8k / 256k".to_string()];
+    let parsed_dec = parse_footer_telemetry(&decimal_k);
+    assert_eq!(parsed_dec.context_used_percent, Some(5));
+    assert_eq!(parsed_dec.context_tokens, Some(12_800));
+    assert_eq!(parsed_dec.context_window, Some(256_000));
+
+    let standalone = vec!["64k / 256k".to_string()];
+    let parsed_standalone = parse_footer_telemetry(&standalone);
+    assert_eq!(parsed_standalone.context_used_percent, Some(25));
+    assert_eq!(parsed_standalone.context_tokens, Some(64_000));
+    assert_eq!(parsed_standalone.context_window, Some(256_000));
+
+    // Step counters, URLs, diffs, and plain prose must not false-trigger.
+    for noise in [
+        "step 3 / 10 · running tests",
+        "https://example.com/18k/1.0M",
+        "grok-4.3 · 18k/1.0M/foo",
+        "+ grok-4.3 · 18k / 1.0M",
+        "transferred 18k / 1.0M bytes in log line",
+    ] {
+        let parsed = parse_footer_telemetry(&[noise.to_string()]);
+        assert_eq!(
+            parsed.context_used_percent, None,
+            "unexpected token-ratio match on `{noise}`"
+        );
+    }
+}

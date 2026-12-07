@@ -18,6 +18,8 @@ pub enum DetectedAgentKind {
     GeminiCli,
     /// OpenAI Codex CLI session.
     Codex,
+    /// xAI Grok Build (`grok` / `grok-build`) CLI session.
+    Grok,
     /// Open-source CLI coding agent session (`opencode`, `goose`, `aider`).
     OpenCli,
     /// Plain interactive shell or unrecognized non-agent foreground process.
@@ -26,12 +28,13 @@ pub enum DetectedAgentKind {
 }
 
 impl DetectedAgentKind {
-    /// Ordered roster of all 6 Pack 2 `"Agent (Auto)"` icons.
-    pub const ALL: [Self; 6] = [
+    /// Ordered roster of all 7 Pack 2 `"Agent (Auto)"` icons.
+    pub const ALL: [Self; 7] = [
         Self::ClaudeCode,
         Self::GeminiAntigravity,
         Self::GeminiCli,
         Self::Codex,
+        Self::Grok,
         Self::OpenCli,
         Self::Shell,
     ];
@@ -43,8 +46,9 @@ impl DetectedAgentKind {
             Self::GeminiAntigravity => 1,
             Self::GeminiCli => 2,
             Self::Codex => 3,
-            Self::OpenCli => 4,
-            Self::Shell => 5,
+            Self::Grok => 4,
+            Self::OpenCli => 5,
+            Self::Shell => 6,
         }
     }
 
@@ -61,6 +65,7 @@ impl DetectedAgentKind {
             Self::GeminiAntigravity => "gemini_antigravity",
             Self::GeminiCli => "gemini_cli",
             Self::Codex => "codex",
+            Self::Grok => "grok",
             Self::OpenCli => "open_cli",
             Self::Shell => "shell",
         }
@@ -73,6 +78,7 @@ impl DetectedAgentKind {
             Self::GeminiAntigravity => "Antigravity",
             Self::GeminiCli => "Gemini CLI",
             Self::Codex => "Codex",
+            Self::Grok => "Grok",
             Self::OpenCli => "Open CLI",
             Self::Shell => "Shell",
         }
@@ -90,6 +96,7 @@ impl DetectedAgentKind {
             }
             "gemini_cli" | "gemini" => return Ok(Self::GeminiCli),
             "codex" | "openai" => return Ok(Self::Codex),
+            "grok" | "grok_build" | "grok-build" | "xai" => return Ok(Self::Grok),
             "open_cli" | "opencode" | "goose" | "aider" => return Ok(Self::OpenCli),
             "shell" | "terminal" => return Ok(Self::Shell),
             _ => {}
@@ -100,6 +107,7 @@ impl DetectedAgentKind {
             "geminiantigravity" | "antigravity" | "agy" => Ok(Self::GeminiAntigravity),
             "geminicli" | "gemini" => Ok(Self::GeminiCli),
             "codex" | "openai" => Ok(Self::Codex),
+            "grok" | "grokbuild" | "xai" => Ok(Self::Grok),
             "opencli" | "openagent" | "opencode" | "goose" | "aider" => Ok(Self::OpenCli),
             "shell" | "terminal" | "terminalbuddy" => Ok(Self::Shell),
             _ => Err(BuddyError::UnknownIconId(raw.trim().to_string())),
@@ -157,6 +165,11 @@ pub fn classify_foreground_command(command: &str) -> CommandClassification {
     if normalized == "codex" || normalized.starts_with("codex-") {
         return CommandClassification::Agent(DetectedAgentKind::Codex);
     }
+    if matches!(normalized.as_str(), "grok" | "grok-build" | "grok_build")
+        || normalized.starts_with("grok-build-")
+    {
+        return CommandClassification::Agent(DetectedAgentKind::Grok);
+    }
     if matches!(normalized.as_str(), "opencode" | "goose" | "aider")
         || normalized.starts_with("opencode-")
         || normalized.starts_with("goose-")
@@ -177,6 +190,8 @@ const TITLE_TOKEN_RULES: &[(&str, bool, DetectedAgentKind)] = &[
     ("gemini", true, DetectedAgentKind::GeminiCli),
     ("codex-cli", true, DetectedAgentKind::Codex),
     ("codex", true, DetectedAgentKind::Codex),
+    ("grok-build", true, DetectedAgentKind::Grok),
+    ("grok", true, DetectedAgentKind::Grok),
     ("opencode", true, DetectedAgentKind::OpenCli),
     ("goose", true, DetectedAgentKind::OpenCli),
     ("aider", true, DetectedAgentKind::OpenCli),
@@ -208,6 +223,9 @@ const FOOTER_TOKEN_RULES: &[(&str, bool, DetectedAgentKind)] = &[
     ("o4", true, DetectedAgentKind::Codex),
     ("codex-", false, DetectedAgentKind::Codex),
     ("gpt-", false, DetectedAgentKind::Codex),
+    ("grok-build", true, DetectedAgentKind::Grok),
+    ("grok", true, DetectedAgentKind::Grok),
+    ("grok-", false, DetectedAgentKind::Grok),
     ("opencode", true, DetectedAgentKind::OpenCli),
     ("goose", true, DetectedAgentKind::OpenCli),
     ("aider", true, DetectedAgentKind::OpenCli),

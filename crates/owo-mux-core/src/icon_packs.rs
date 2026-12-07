@@ -31,6 +31,7 @@ const AGENT_ICONS: [BuddyIconId; DetectedAgentKind::ALL.len()] = [
     BuddyIconId::Agent(DetectedAgentKind::GeminiAntigravity),
     BuddyIconId::Agent(DetectedAgentKind::GeminiCli),
     BuddyIconId::Agent(DetectedAgentKind::Codex),
+    BuddyIconId::Agent(DetectedAgentKind::Grok),
     BuddyIconId::Agent(DetectedAgentKind::OpenCli),
     BuddyIconId::Agent(DetectedAgentKind::Shell),
 ];

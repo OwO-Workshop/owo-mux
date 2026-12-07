@@ -29,10 +29,14 @@ pub const BASE_SCRUBBED_PARENT_ENV_VARS: [&str; 4] = [
     "ITERM_SESSION_ID",
 ];
 
-/// Deterministic ordering of the 8 built-in declarative agent profiles shipped by `AgentRegistry`.
-pub const BUILTIN_AGENT_IDS: [&str; 8] = [
-    "agy", "claude", "codex", "opencode", "goose", "crush", "aider", "zsh",
+/// Deterministic ordering of the 9 built-in declarative agent profiles shipped by `AgentRegistry`.
+pub const BUILTIN_AGENT_IDS: [&str; 9] = [
+    "agy", "claude", "codex", "grok", "opencode", "goose", "crush", "aider", "zsh",
 ];
+
+/// Inline `GROK_CONFIG` JSON overlay enabling Grok Build's built-in status line when unset (`#486`).
+pub const GROK_STATUS_LINE_CONFIG_OVERLAY: &str =
+    r#"{"ui":{"status_line":{"type":"builtin","items":["cwd","model","context"]}}}"#;
 
 /// Maximum character length of an `[agents.<id>]` identifier (64 bytes fits concise profile names
 /// and UI launcher pills cleanly while rejecting oversized untrusted keys, `PROG-051`).
@@ -167,7 +171,7 @@ impl AgentProfile {
 /// Validated registry of built-in and user-configured `[agents.<id>]` dispatch profiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRegistry {
-    /// Ordered list of validated profiles: the 8 built-ins in canonical order followed by sorted custom profiles.
+    /// Ordered list of validated profiles: the 9 built-ins in canonical order followed by sorted custom profiles.
     profiles: Vec<AgentProfile>,
 }
 
@@ -178,8 +182,8 @@ impl Default for AgentRegistry {
 }
 
 impl AgentRegistry {
-    /// Returns the registry seeded with all 8 validated built-in agent profiles
-    /// (`agy`, `claude`, `codex`, `opencode`, `goose`, `crush`, `aider`, `zsh`).
+    /// Returns the registry seeded with all 9 validated built-in agent profiles
+    /// (`agy`, `claude`, `codex`, `grok`, `opencode`, `goose`, `crush`, `aider`, `zsh`).
     pub fn builtin() -> Self {
         Self {
             profiles: builtin_agent_profiles(),
@@ -651,7 +655,7 @@ impl AgentRegistry {
 /// and the list of agent executables discovered on `PATH`.
 ///
 /// Picks `configured` when non-empty; otherwise picks the first installed built-in coding agent
-/// in canonical order (`agy`, `claude`, `codex`, `opencode`, `goose`, `crush`, `aider`);
+/// in canonical order (`agy`, `claude`, `codex`, `grok`, `opencode`, `goose`, `crush`, `aider`);
 /// falls back to `DEFAULT_AGENT_FALLBACK` (`"zsh"`).
 pub fn resolve_default_agent(configured: Option<&str>, installed_on_path: &[&str]) -> String {
     if let Some(explicit) = configured.map(str::trim).filter(|value| !value.is_empty()) {
@@ -1018,7 +1022,7 @@ impl AgentProfileDraft {
     }
 }
 
-/// Constructs the 8 built-in declarative agent profiles in `BUILTIN_AGENT_IDS` order.
+/// Constructs the 9 built-in declarative agent profiles in `BUILTIN_AGENT_IDS` order.
 fn builtin_agent_profiles() -> Vec<AgentProfile> {
     vec![
         AgentProfile {
@@ -1080,6 +1084,16 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             session_id_flag: None,
         },
         AgentProfile {
+            id: "grok".to_string(),
+            command: "grok".to_string(),
+            prompt_args: vec![PROMPT_PLACEHOLDER.to_string()],
+            skip_permissions_flag: Some("--yolo".to_string()),
+            scrub_env: Vec::new(),
+            telemetry_keywords: vec!["grok".to_string(), "grok-build".to_string()],
+            status_line: None,
+            session_id_flag: None,
+        },
+        AgentProfile {
             id: "opencode".to_string(),
             command: "opencode".to_string(),
             prompt_args: vec!["--prompt".to_string(), PROMPT_PLACEHOLDER.to_string()],
@@ -1135,6 +1149,88 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             session_id_flag: None,
         },
     ]
+}
+
+/// Resolves `$GROK_HOME` (expanding leading `~/`) or defaults to `<home>/.grok`.
+pub(crate) fn resolve_grok_home_dir(home: &Path, grok_home_env: Option<&str>) -> PathBuf {
+    let Some(raw) = grok_home_env.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return home.join(".grok");
+    };
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+/// Returns `Some(GROK_STATUS_LINE_CONFIG_OVERLAY)` when launching Grok Build without an existing
+/// `GROK_CONFIG` / `GROK_CONFIG_PATH` override and without a user-configured `[ui.status_line]` in
+/// `$GROK_HOME/config.toml` (default `~/.grok/config.toml`) (`#486`).
+pub fn grok_status_line_config_overlay(
+    existing_grok_config: Option<&str>,
+    existing_grok_config_path: Option<&str>,
+    home: &Path,
+    grok_home_env: Option<&str>,
+    read_config: impl Fn(&Path) -> io::Result<String>,
+) -> Option<&'static str> {
+    if existing_grok_config.is_some_and(|raw| !raw.trim().is_empty())
+        || existing_grok_config_path.is_some_and(|raw| !raw.trim().is_empty())
+    {
+        return None;
+    }
+    let grok_home = resolve_grok_home_dir(home, grok_home_env);
+    let config_path = grok_home.join("config.toml");
+    match read_config(&config_path) {
+        Ok(raw) if toml_declares_grok_status_line(&raw) => None,
+        Ok(_) => Some(GROK_STATUS_LINE_CONFIG_OVERLAY),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(GROK_STATUS_LINE_CONFIG_OVERLAY),
+        Err(_) => None,
+    }
+}
+
+/// Returns `true` when a Grok Build `config.toml` declares `[ui.status_line]`, `status_line` / `status_line.*`
+/// under `[ui]`, or top-level dotted `ui.status_line` / `ui.status_line.*`.
+fn toml_declares_grok_status_line(raw: &str) -> bool {
+    let mut in_ui_table = false;
+    let mut in_root = true;
+    for line in raw.lines() {
+        let stripped = strip_toml_comment(line).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if let Some(after_open) = stripped.strip_prefix('[') {
+            if let Some(section) = after_open.strip_suffix(']') {
+                let normalized: String = section
+                    .chars()
+                    .filter(|ch| !ch.is_ascii_whitespace())
+                    .collect();
+                if normalized.eq_ignore_ascii_case("ui.status_line")
+                    || normalized.eq_ignore_ascii_case("ui.\"status_line\"")
+                    || normalized.eq_ignore_ascii_case("ui.'status_line'")
+                {
+                    return true;
+                }
+                in_root = false;
+                in_ui_table = normalized.eq_ignore_ascii_case("ui");
+            }
+            continue;
+        }
+        if let Some((raw_key, _)) = split_toml_key_value(stripped) {
+            let key: String = raw_key
+                .chars()
+                .filter(|ch| !ch.is_ascii_whitespace() && !matches!(ch, '"' | '\''))
+                .collect();
+            if in_ui_table && (key == "status_line" || key.starts_with("status_line.")) {
+                return true;
+            }
+            if in_root && (key == "ui.status_line" || key.starts_with("ui.status_line.")) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Formats 16 random bytes as an RFC 4122 version-4 UUID string (version and variant bits forced).
