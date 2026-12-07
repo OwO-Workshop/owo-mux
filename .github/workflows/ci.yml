@@ -114,4 +114,5 @@ jobs:
           set -euo pipefail
           ./scripts/test-ship-and-update.sh
           ./scripts/test-package-dmg.sh
+          ./scripts/test-uninstall.sh
           ./scripts/test-release-workflow-and-wizard.sh
