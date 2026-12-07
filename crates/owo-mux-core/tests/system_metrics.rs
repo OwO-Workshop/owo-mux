@@ -2762,6 +2762,25 @@ fn projects_tailored_per_agent_statusline_layouts_and_per_field_telemetry_merge(
         Some("GPT-5.3 Codex")
     );
 
+    let zero_tokens_unknown_window = AgentContextSnapshot {
+        context_used_percent: 0,
+        context_tokens: 0,
+        context_window: 0,
+        formatted_tokens: "0".into(),
+        model_label: Some("GPT-5.3 Codex".into()),
+        effort_label: None,
+        raw_model: Some("gpt-5.3-codex".into()),
+    };
+    let merged_zero_unknown_window = merge_session_telemetry_with_structured(
+        SessionTelemetry {
+            context_used_percent: Some(33),
+            ..SessionTelemetry::default()
+        },
+        Some(&zero_tokens_unknown_window),
+    );
+    assert_eq!(merged_zero_unknown_window.context_used_percent, Some(33));
+    assert_eq!(merged_zero_unknown_window.context_tokens, None);
+
     let claude_view = project_status_bar_for_agent(
         &StatusBarInput {
             settings,

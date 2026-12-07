@@ -1051,6 +1051,24 @@ fn runtime_preserves_last_good_footer_context_across_transient_overlays_and_clea
         })
     );
 
+    // Partial footer update (subagents visible without ctx%) retains last-good ctx%.
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"\x1b[2J\x1b[Hcodex \xe2\x94\x82 3 subagents\r\n".to_vec(),
+    )?;
+    runtime.pump_events_at(1_000 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.telemetry.clone()),
+        Some(SessionTelemetry {
+            context_used_percent: Some(44),
+            active_subagents: Some(3),
+            ..SessionTelemetry::default()
+        })
+    );
+
     // Exiting the agent to an idle shell (Signal 0) immediately clears telemetry.
     runtime.session_backend_mut().set_liveness(
         session_id,

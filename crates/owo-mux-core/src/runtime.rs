@@ -2680,17 +2680,16 @@ where
             &tail_lines,
             &self.extra_telemetry_keywords,
         );
-        if scan.telemetry.is_empty() {
-            // Retain last-good context/model metadata across transient TUI overlays while the agent
-            // is active (Signal 0 / OSC 133;D clears it via `clear_session_telemetry`), but clear
-            // `active_subagents` so idle prompts settle cleanly when subagent rows disappear.
-            if let Some(existing) = self.footer_telemetry.get_mut(&session_id) {
-                existing.active_subagents = None;
-                if existing.is_empty() {
-                    self.footer_telemetry.remove(&session_id);
-                }
+        if let Some(mut existing) = self.footer_telemetry.remove(&session_id) {
+            // Always drop live `active_subagents` from the prior scan so idle prompts settle cleanly
+            // when subagent rows disappear, while preserving last-good context/model metadata across
+            // transient TUI overlays and partial footer redraws (Signal 0 / OSC 133;D clears via `clear_session_telemetry`).
+            existing.active_subagents = None;
+            let merged = merge_session_telemetry(scan.telemetry, existing);
+            if !merged.is_empty() {
+                self.footer_telemetry.insert(session_id, merged);
             }
-        } else {
+        } else if !scan.telemetry.is_empty() {
             self.footer_telemetry.insert(session_id, scan.telemetry);
         }
         let telemetry_changed = self.sync_session_telemetry(session_id, now_ms)?;

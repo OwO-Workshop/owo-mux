@@ -2864,10 +2864,14 @@ pub fn merge_session_telemetry_with_structured(
         return primary;
     };
     let mut fallback = snapshot.to_session_telemetry();
-    if let (Some(primary_pct), Some(snap_pct)) =
-        (primary.context_used_percent, snapshot.context_percent())
-        && snap_pct.abs_diff(primary_pct.min(100)) > STRUCTURED_CONTEXT_PERCENT_TOLERANCE
-    {
+    let suppress_tokens = match (primary.context_used_percent, snapshot.context_percent()) {
+        (Some(primary_pct), Some(snap_pct)) => {
+            snap_pct.abs_diff(primary_pct.min(100)) > STRUCTURED_CONTEXT_PERCENT_TOLERANCE
+        }
+        (Some(_), None) => snapshot.context_tokens == 0,
+        (None, _) => false,
+    };
+    if suppress_tokens {
         fallback.context_tokens = None;
     }
     merge_session_telemetry(primary, fallback)
