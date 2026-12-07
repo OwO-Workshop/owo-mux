@@ -314,7 +314,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 50);
+    assert_eq!(tool_names.len(), 51);
     for expected in [
         "owo_mux_get_state",
         "owo_mux_get_settings",
@@ -352,6 +352,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "owo_mux_set_buddy_species",
         "owo_mux_set_buddy_sprite",
         "owo_mux_set_buddy_note",
+        "owo_mux_rename_session",
         "owo_mux_list_sessions",
         "owo_mux_get_session_status",
         "owo_mux_register_external_app_session",
@@ -410,7 +411,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 66);
+    assert_eq!(opt_in_names.len(), 67);
     for orchestrate_tool in [
         "owo_mux_create_session",
         "owo_mux_dispatch_ticket",
@@ -7201,6 +7202,7 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
     let snapshot = ActivePtyPidSnapshot {
         root_pids: HashSet::from([1000, 1001, 1002]),
         session_by_root_pid: HashMap::from([(1001, s1), (1002, s2)]),
+        helper_session_ids: HashSet::new(),
     };
     let tdev_map = HashMap::from([(0x1000_0001_u32, 1001_u32), (0x1000_0002_u32, 1002_u32)]);
     let (origin_s1, owner_s1) =
@@ -8480,6 +8482,312 @@ fn pillar5_prompt_user_stages_micro_approval_cards_and_fails_closed_on_cancel() 
     )?;
     assert_eq!(
         off_call
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn helper_pty_origin_classification_isolates_helper_from_normal_pty_siblings() {
+    use owo_mux_core::{ActivePtyPidSnapshot, ControlPeerOrigin, classify_peer_origin_with_session};
+
+    let helper_session = SessionId::new(10);
+    let normal_session = SessionId::new(11);
+    let mut snapshot = ActivePtyPidSnapshot {
+        root_pids: HashSet::from([1010, 1011]),
+        session_by_root_pid: HashMap::from([(1010, helper_session), (1011, normal_session)]),
+        helper_session_ids: HashSet::from([helper_session]),
+    };
+    let tdev_to_root_pid = HashMap::from([(555, 1010), (556, 1011)]);
+    let parents = HashMap::from([
+        (2010, 1010),
+        (2011, 1011),
+        (3000, 1),
+    ]);
+
+    assert_eq!(
+        classify_peer_origin_with_session(2010, None, &snapshot, &tdev_to_root_pid, |pid| {
+            parents.get(&pid).copied()
+        }),
+        (
+            ControlPeerOrigin::HelperPty {
+                peer_pid: 2010,
+                pty_pid: 1010,
+                session_id: helper_session,
+            },
+            Some(helper_session),
+        )
+    );
+    assert_eq!(
+        classify_peer_origin_with_session(9999, Some(555), &snapshot, &tdev_to_root_pid, |_| None),
+        (
+            ControlPeerOrigin::HelperPty {
+                peer_pid: 9999,
+                pty_pid: 1010,
+                session_id: helper_session,
+            },
+            Some(helper_session),
+        )
+    );
+    assert_eq!(
+        classify_peer_origin_with_session(2011, None, &snapshot, &tdev_to_root_pid, |pid| {
+            parents.get(&pid).copied()
+        }),
+        (
+            ControlPeerOrigin::InsidePty {
+                peer_pid: 2011,
+                pty_pid: 1011,
+            },
+            Some(normal_session),
+        )
+    );
+    assert_eq!(
+        classify_peer_origin_with_session(3000, None, &snapshot, &tdev_to_root_pid, |pid| {
+            parents.get(&pid).copied()
+        }),
+        (ControlPeerOrigin::External, None)
+    );
+
+    snapshot.helper_session_ids.clear();
+    assert_eq!(
+        classify_peer_origin_with_session(2010, None, &snapshot, &tdev_to_root_pid, |pid| {
+            parents.get(&pid).copied()
+        }),
+        (
+            ControlPeerOrigin::InsidePty {
+                peer_pid: 2010,
+                pty_pid: 1010,
+            },
+            Some(helper_session),
+        )
+    );
+}
+
+#[test]
+fn helper_pty_routes_orchestrate_through_micro_approval_while_normal_pty_stays_denied()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Mutex;
+    use owo_mux_core::{
+        ControlPeerOrigin, McpApprovalQueue, McpPolicyTier,
+        handle_control_socket_line_with_approvals,
+    };
+
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let helper_id = SessionId::new(1);
+    let helper_origin = ControlPeerOrigin::HelperPty {
+        peer_pid: 4200,
+        pty_pid: 4100,
+        session_id: helper_id,
+    };
+    let normal_origin = ControlPeerOrigin::InsidePty {
+        peer_pid: 5200,
+        pty_pid: 5100,
+    };
+    let default_policy = McpPolicy::default();
+    let approvals = Mutex::new(McpApprovalQueue::new());
+    let mut staged_cards = Vec::new();
+
+    // 1. Normal coding-agent PTY remains strictly blocked (capability_denied) on tools/call and ctl/call.
+    let normal_tools_reply = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"owo_mux_create_session","arguments":{"title":"rogue"}}}"#,
+        default_policy,
+        normal_origin,
+        Some(SessionId::new(2)),
+        &approvals,
+        |card| staged_cards.push(card.id.clone()),
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    assert_eq!(
+        normal_tools_reply
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED),
+        "normal coding-agent PTY must remain fail-closed on tools/call create_session"
+    );
+    let normal_ctl_reply = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":2,"method":"ctl/call","params":{"name":"owo_mux_send_keys","arguments":{"session_id":1,"text":"ls"}}}"#,
+        default_policy,
+        normal_origin,
+        Some(SessionId::new(2)),
+        &approvals,
+        |card| staged_cards.push(card.id.clone()),
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    assert_eq!(
+        normal_ctl_reply
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED),
+        "normal coding-agent PTY must remain fail-closed on ctl/call send_keys"
+    );
+    assert!(staged_cards.is_empty());
+
+    // 2. Helper PTY sees orchestrate & customize tools in tools/list.
+    let helper_list = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+        default_policy,
+        helper_origin,
+        Some(helper_id),
+        &approvals,
+        |_| {},
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    let helper_tools: Vec<&str> = helper_list
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing helper tools list")?
+        .iter()
+        .filter_map(|t| t.get("name").and_then(JsonValue::as_str))
+        .collect();
+    assert!(helper_tools.contains(&"owo_mux_create_session"));
+    assert!(helper_tools.contains(&"owo_mux_rename_session"));
+    assert!(helper_tools.contains(&"owo_mux_open_ui_surface"));
+    assert!(helper_tools.contains(&"owo_mux_set_theme"));
+
+    // 3. Helper PTY calling create_session stages a Pillar 5 Micro-Approval Card instead of capability_denied.
+    let helper_create_reply = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"owo_mux_create_session","arguments":{"title":"worker-1"}}}"#,
+        default_policy,
+        helper_origin,
+        Some(helper_id),
+        &approvals,
+        |card| staged_cards.push(card.id.clone()),
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    assert_eq!(
+        helper_create_reply
+            .get("result")
+            .and_then(|r| r.get("status"))
+            .and_then(JsonValue::as_str),
+        Some("prompt_user_required")
+    );
+    assert_eq!(staged_cards.len(), 1);
+
+    // 4. Helper PTY calling ctl/call create_session also routes through Micro-Approval staging.
+    let helper_ctl_create_reply = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":5,"method":"ctl/call","params":{"name":"owo_mux_create_session","arguments":{"title":"worker-2"}}}"#,
+        default_policy,
+        helper_origin,
+        Some(helper_id),
+        &approvals,
+        |card| staged_cards.push(card.id.clone()),
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    assert_eq!(
+        helper_ctl_create_reply
+            .get("result")
+            .and_then(|r| r.get("status"))
+            .and_then(JsonValue::as_str),
+        Some("prompt_user_required")
+    );
+    assert_eq!(staged_cards.len(), 2);
+
+    // 5. Helper PTY customize actions (rename_session, open_ui_surface speak, set_theme midnight) execute directly.
+    let rename_reply = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"owo_mux_rename_session","arguments":{"session_id":1,"title":"Agent Alpha"}}}"#,
+        default_policy,
+        helper_origin,
+        Some(helper_id),
+        &approvals,
+        |_| {},
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    assert_eq!(
+        rename_reply
+            .get("result")
+            .and_then(|r| r.get("title"))
+            .and_then(JsonValue::as_str),
+        Some("Agent Alpha")
+    );
+
+    let theme_reply = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"owo_mux_set_theme","arguments":{"preset":"midnight"}}}"#,
+        default_policy,
+        helper_origin,
+        Some(helper_id),
+        &approvals,
+        |_| {},
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    assert!(theme_reply.get("result").is_some());
+
+    // 6. With allow_orchestrate=true & deny_pty_descendants=true, Helper PTY executes create_session directly
+    //    while normal InsidePty is STILL blocked by deny_pty_descendants=true.
+    let orch_policy = McpPolicy::with_orchestrate(true);
+    let helper_direct = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"owo_mux_create_session","arguments":{"title":"worker-direct"}}}"#,
+        orch_policy,
+        helper_origin,
+        Some(helper_id),
+        &approvals,
+        |_| {},
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    assert!(helper_direct.get("result").and_then(|r| r.get("session_id")).is_some());
+
+    let normal_still_blocked = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"owo_mux_create_session","arguments":{"title":"rogue-direct"}}}"#,
+        orch_policy,
+        normal_origin,
+        Some(SessionId::new(2)),
+        &approvals,
+        |_| {},
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    assert_eq!(
+        normal_still_blocked
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    // 7. Helper PTY still respects McpPolicyTier::Off and ReadOnly fail-closed.
+    let off_reply = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"owo_mux_get_state","arguments":{}}}"#,
+        McpPolicy::with_tier(McpPolicyTier::Off, true),
+        helper_origin,
+        Some(helper_id),
+        &approvals,
+        |_| {},
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    assert_eq!(
+        off_reply
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+    let ro_reply = parse_json(&handle_control_socket_line_with_approvals(
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"owo_mux_create_session","arguments":{"title":"blocked"}}}"#,
+        McpPolicy::with_tier(McpPolicyTier::ReadOnly, true),
+        helper_origin,
+        Some(helper_id),
+        &approvals,
+        |_| {},
+        || JsonValue::Null,
+        |cmd| sim.execute(cmd),
+    ))?;
+    assert_eq!(
+        ro_reply
             .get("error")
             .and_then(|e| e.get("code"))
             .and_then(JsonValue::as_i64),

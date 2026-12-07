@@ -626,6 +626,15 @@ where
             .set_session_agent_profile(session_id, agent_profile)
     }
 
+    /// Marks or clears `session_id` as the dedicated OwO Helper session.
+    pub fn set_session_helper(
+        &mut self,
+        session_id: SessionId,
+        is_helper: bool,
+    ) -> Result<(), CoreError> {
+        self.controller.set_session_helper(session_id, is_helper)
+    }
+
     /// Creates a new expanded Sidebar folder with a validated name.
     pub fn create_folder(
         &mut self,

@@ -83,6 +83,7 @@ impl SessionHistoryEntry {
             agent_profile: None,
             webview: None,
             built_in_webview: None,
+            is_helper: false,
         }
     }
 }

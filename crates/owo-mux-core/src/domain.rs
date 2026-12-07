@@ -564,6 +564,8 @@ pub struct Session {
     pub webview: Option<OwOUiWebViewTarget>,
     /// Built-in in-app `owo-mux://` surface this Session shows in a `WKWebView` instead of a PTY (`None` for other Sessions).
     pub built_in_webview: Option<MuxBuiltInSurface>,
+    /// True when this Session is the dedicated OwO Helper session with purple chrome and trusted MCP routing.
+    pub is_helper: bool,
 }
 
 impl Session {

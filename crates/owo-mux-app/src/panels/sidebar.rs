@@ -85,6 +85,22 @@ const CONDENSED_MENU_BUTTON_SIZE_PX: f32 = 30.0;
 const GROUP_INTO_FOLDER_BADGE_LABEL: &str = "Group into folder";
 /// Compact overlay badge copy shown on an Expanded Folder header while hovering it as an `IntoFolder` drop target.
 const MOVE_INTO_FOLDER_BADGE_LABEL: &str = "Move into folder";
+/// Distinct purple accent color identifying the `+ helper` launch pill and active OwO Helper sessions.
+const HELPER_ACCENT_PURPLE: u32 = 0x009B_6BFF;
+/// Hover purple accent color for the `+ helper` launch button.
+const HELPER_ACCENT_PURPLE_HOVER: u32 = 0x00B0_88FF;
+/// Soft purple glow alpha byte (~40%) applied around OwO Helper session rows and condensed tiles.
+const HELPER_GLOW_ALPHA: u8 = 0x66;
+/// Blur radius in logical pixels of the purple halo glow on OwO Helper session chrome.
+const HELPER_GLOW_BLUR_PX: f32 = 8.0;
+/// Subtle background tint factor blended with `HELPER_ACCENT_PURPLE` for idle OwO Helper rows.
+const HELPER_BG_TINT_ALPHA: f32 = 0.14;
+/// Stronger background tint factor blended with `HELPER_ACCENT_PURPLE` for the active OwO Helper row.
+const HELPER_ACTIVE_BG_TINT_ALPHA: f32 = 0.24;
+/// Button label for the persistent OwO Helper quick-launch / focus pill in the Expanded Sidebar.
+const HELPER_LAUNCH_LABEL: &str = "+ helper";
+/// Compact pill label shown on the OwO Helper session row in the Expanded Sidebar.
+const HELPER_BADGE_LABEL: &str = "HELPER";
 
 /// Entity clicked to open the floating Left Sessions Sidebar context menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1297,6 +1313,57 @@ const fn resolve_session_item_palette(
     }
 }
 
+/// Applies the distinct purple OwO Helper chrome (purple border + subtle purple tint) when `is_helper` is `true`,
+/// while keeping `Error` and `NeedsAttention` border cues highest priority (`RULE-027`).
+fn apply_helper_session_palette(
+    palette: SessionItemPalette,
+    is_helper: bool,
+    is_active: bool,
+    unread_attention: bool,
+    status: SessionStatus,
+) -> SessionItemPalette {
+    if !is_helper {
+        return palette;
+    }
+    let has_urgent_border =
+        matches!(status, SessionStatus::Error | SessionStatus::NeedsAttention) || unread_attention;
+    let border_color = if has_urgent_border {
+        palette.border_color
+    } else {
+        Some(HELPER_ACCENT_PURPLE)
+    };
+    let tint_alpha = if is_active {
+        HELPER_ACTIVE_BG_TINT_ALPHA
+    } else {
+        HELPER_BG_TINT_ALPHA
+    };
+    let bg_color = theme::blend_rgb(palette.bg_color, HELPER_ACCENT_PURPLE, tint_alpha);
+    SessionItemPalette {
+        border_color,
+        bg_color,
+    }
+}
+
+/// Builds the soft purple glow shadow around an OwO Helper session row or Condensed tile.
+fn helper_session_glow_shadow() -> Vec<BoxShadow> {
+    let glow_rgba = (HELPER_ACCENT_PURPLE << 8) | u32::from(HELPER_GLOW_ALPHA);
+    vec![BoxShadow {
+        color: rgba(glow_rgba).into(),
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(HELPER_GLOW_BLUR_PX),
+        spread_radius: px(0.5),
+    }]
+}
+
+/// Formats the hover tooltip for the `+ helper` button depending on whether a helper session is already running.
+const fn helper_launch_tooltip(has_running_helper: bool) -> &'static str {
+    if has_running_helper {
+        "Focus OwO Helper session"
+    } else {
+        "Launch OwO Helper session (/owo + OwO MCPs)"
+    }
+}
+
 /// Formats the compact right-hand Sidebar active-subagent text (`"⚡ <N>"`), returning `None` when no subagents are active (`RULE-027`).
 fn format_sidebar_subagent_badge(active_subagents: Option<u16>) -> Option<String> {
     active_subagents
@@ -2059,19 +2126,25 @@ fn render_condensed_sidebar_panel(
             active_drop_target,
             Some(SidebarDropTarget::GroupWithSession(target_id)) if *target_id == session_id
         );
-        let palette = apply_attention_breathing_palette(
-            resolve_session_item_palette(
-                is_active,
+        let palette = apply_helper_session_palette(
+            apply_attention_breathing_palette(
+                resolve_session_item_palette(
+                    is_active,
+                    session.unread_attention,
+                    session.status,
+                    is_picker_target,
+                    colors,
+                ),
+                session_id.raw(),
                 session.unread_attention,
                 session.status,
-                is_picker_target,
+                now_ms,
                 colors,
             ),
-            session_id.raw(),
+            session.is_helper,
+            is_active,
             session.unread_attention,
             session.status,
-            now_ms,
-            colors,
         );
         let effective_border = if is_group_target {
             Some(colors.accent_primary)
@@ -2141,6 +2214,9 @@ fn render_condensed_sidebar_panel(
             })
             .when(!is_group_target, |el| el.border_2())
             .bg(rgb(effective_bg))
+            .when(session.is_helper && !is_group_target, |el| {
+                el.shadow(helper_session_glow_shadow())
+            })
             .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
             .when(!is_group_target, |el| {
                 el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
@@ -2467,8 +2543,10 @@ fn render_condensed_sidebar_panel(
                 .border_b_1()
                 .border_color(rgb(colors.border_subtle))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap_1()
                 .child(
                     div()
                         .id("condensed-new-session-button")
@@ -2499,6 +2577,42 @@ fn render_condensed_sidebar_panel(
                             }),
                         )
                         .child("+"),
+                )
+                .child(
+                    div()
+                        .id("condensed-helper-session-button")
+                        .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(rgb(HELPER_ACCENT_PURPLE))
+                        .border_1()
+                        .border_color(rgb(HELPER_ACCENT_PURPLE))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(HELPER_ACCENT_PURPLE_HOVER))
+                                .border_color(rgb(HELPER_ACCENT_PURPLE_HOVER))
+                        })
+                        .tooltip(simple_tooltip_builder(
+                            helper_launch_tooltip(controller.helper_session_id().is_some()),
+                            colors,
+                        ))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::contrasting_foreground_for_bg(
+                            HELPER_ACCENT_PURPLE,
+                        )))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.focus_or_spawn_helper_session(window, cx);
+                            }),
+                        )
+                        .child("\u{2726}"),
                 ),
         )
         .child(session_list)
@@ -2649,19 +2763,25 @@ pub(crate) fn render_sidebar_panel(
             Some(SidebarDropTarget::GroupWithSession(target_id)) if *target_id == session_id
         );
 
-        let palette = apply_attention_breathing_palette(
-            resolve_session_item_palette(
-                is_active,
+        let palette = apply_helper_session_palette(
+            apply_attention_breathing_palette(
+                resolve_session_item_palette(
+                    is_active,
+                    session.unread_attention,
+                    session.status,
+                    false,
+                    colors,
+                ),
+                session_id.raw(),
                 session.unread_attention,
                 session.status,
-                false,
+                now_ms,
                 colors,
             ),
-            session_id.raw(),
+            session.is_helper,
+            is_active,
             session.unread_attention,
             session.status,
-            now_ms,
-            colors,
         );
         let row_border_color = if is_group_target {
             colors.accent_primary
@@ -2775,6 +2895,9 @@ pub(crate) fn render_sidebar_panel(
             .when(!is_group_target, |el| el.border_2())
             .border_color(rgb(row_border_color))
             .bg(rgb(row_bg_hex))
+            .when(session.is_helper && !is_group_target, |el| {
+                el.shadow(helper_session_glow_shadow())
+            })
             .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
             .when(!is_group_target, |el| {
                 el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
@@ -2834,6 +2957,27 @@ pub(crate) fn render_sidebar_panel(
                     .items_center()
                     .gap_1()
                     .flex_shrink_0()
+                    .when(session.is_helper, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "sidebar-helper-badge-{}",
+                                    session_id.raw()
+                                )))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px_1()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(HELPER_ACCENT_PURPLE))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::contrasting_foreground_for_bg(
+                                    HELPER_ACCENT_PURPLE,
+                                )))
+                                .child(HELPER_BADGE_LABEL),
+                        )
+                    })
                     .when_some(subagent_badge, |el, badge_label| {
                         el.child(
                             div()
@@ -3320,6 +3464,41 @@ pub(crate) fn render_sidebar_panel(
                     }),
                 )
                 .child("+"),
+        )
+        .child(
+            div()
+                .id("new-helper-session-button")
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .bg(rgb(HELPER_ACCENT_PURPLE))
+                .border_1()
+                .border_color(rgb(HELPER_ACCENT_PURPLE))
+                .hover(|style| {
+                    style
+                        .bg(rgb(HELPER_ACCENT_PURPLE_HOVER))
+                        .border_color(rgb(HELPER_ACCENT_PURPLE_HOVER))
+                })
+                .tooltip(simple_tooltip_builder(
+                    helper_launch_tooltip(controller.helper_session_id().is_some()),
+                    colors,
+                ))
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::contrasting_foreground_for_bg(
+                    HELPER_ACCENT_PURPLE,
+                )))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.focus_or_spawn_helper_session(window, cx);
+                    }),
+                )
+                .child(HELPER_LAUNCH_LABEL),
         )
         .child(host_carousel_row);
 
@@ -5126,5 +5305,64 @@ mod tests {
             "Drop targets must use a 3 px accent_primary border"
         );
         Ok(())
+    }
+
+    #[test]
+    fn helper_session_palette_and_launch_button_use_distinct_purple_identity() {
+        let colors = ThemeColors::from_preset(ThemePreset::Midnight);
+        let base_idle = super::resolve_session_item_palette(
+            false,
+            false,
+            SessionStatus::Running,
+            false,
+            colors,
+        );
+        let helper_idle = super::apply_helper_session_palette(
+            base_idle,
+            true,
+            false,
+            false,
+            SessionStatus::Running,
+        );
+        assert_eq!(helper_idle.border_color, Some(super::HELPER_ACCENT_PURPLE));
+        assert_ne!(helper_idle.bg_color, base_idle.bg_color);
+
+        let non_helper = super::apply_helper_session_palette(
+            base_idle,
+            false,
+            false,
+            false,
+            SessionStatus::Running,
+        );
+        assert_eq!(non_helper, base_idle);
+
+        let base_error = super::resolve_session_item_palette(
+            true,
+            false,
+            SessionStatus::Error,
+            false,
+            colors,
+        );
+        let helper_error = super::apply_helper_session_palette(
+            base_error,
+            true,
+            true,
+            false,
+            SessionStatus::Error,
+        );
+        assert_eq!(
+            helper_error.border_color,
+            Some(colors.status_error),
+            "error status border must stay highest priority on helper sessions"
+        );
+
+        assert_eq!(super::HELPER_LAUNCH_LABEL, "+ helper");
+        assert_eq!(super::HELPER_BADGE_LABEL, "HELPER");
+        assert_eq!(
+            super::helper_launch_tooltip(false),
+            "Launch OwO Helper session (/owo + OwO MCPs)"
+        );
+        assert_eq!(super::helper_launch_tooltip(true), "Focus OwO Helper session");
+        assert_eq!(super::helper_session_glow_shadow().len(), 1);
     }
 }

@@ -493,7 +493,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(50)
+            Some(51)
         );
         assert_eq!(
             responses[3]
@@ -597,7 +597,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(66)
+            Some(67)
         );
         assert_eq!(
             responses[1]
@@ -637,7 +637,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(66)
+            Some(67)
         );
         assert_eq!(
             responses[1]
@@ -6604,6 +6604,7 @@ fn adopt_and_release_app_cli_parsing_and_live_socket_peer_ownership() -> TestRes
             Some(ActivePtyPidSnapshot {
                 root_pids: HashSet::from([current_pid]),
                 session_by_root_pid: HashMap::from([(current_pid, s1)]),
+                helper_session_ids: std::collections::HashSet::new(),
             })
         }),
         None,
@@ -7082,6 +7083,7 @@ fn control_socket_pillar5_wire_names_prompt_user_approval_staging_and_policy_fil
             Some(owo_mux_core::ActivePtyPidSnapshot {
                 root_pids: HashSet::new(),
                 session_by_root_pid: std::collections::HashMap::new(),
+                helper_session_ids: std::collections::HashSet::new(),
             })
         }),
         None,
@@ -7196,6 +7198,130 @@ fn control_socket_pillar5_wire_names_prompt_user_approval_staging_and_policy_fil
             .and_then(|r| r.get("status"))
             .and_then(JsonValue::as_str),
         Some("denied")
+    );
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn control_socket_helper_pty_stages_approval_while_normal_pty_remains_blocked()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::{HashMap, HashSet};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+
+    use owo_mux_core::{
+        ActivePtyPidSnapshot, JSONRPC_CAPABILITY_DENIED, JsonValue, McpPolicy, SessionId,
+        UiHeartbeat, parse_json,
+    };
+
+    let current_pid = std::process::id();
+    let helper_id = SessionId::new(42);
+    let helper_active = Arc::new(Mutex::new(true));
+    let helper_active_provider = Arc::clone(&helper_active);
+    let pty_sessions: owo_mux_app::control_socket::PtySessionPidProvider = Arc::new(move || {
+        let is_helper = *helper_active_provider.lock().ok()?;
+        let mut helper_session_ids = HashSet::new();
+        if is_helper {
+            helper_session_ids.insert(helper_id);
+        }
+        Some(ActivePtyPidSnapshot {
+            root_pids: HashSet::from([current_pid]),
+            session_by_root_pid: HashMap::from([(current_pid, helper_id)]),
+            helper_session_ids,
+        })
+    });
+
+    let staged_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let staged_ids_cb = Arc::clone(&staged_ids);
+    let on_staged: owo_mux_app::control_socket::ApprovalStagedCallback = Arc::new(move |card| {
+        if let Ok(mut guard) = staged_ids_cb.lock() {
+            guard.push(card.id.clone());
+        }
+    });
+
+    let tmp = ShortTempDir::new("helper-pty")?;
+    let sock = tmp.path().join("control.sock");
+    let _listener = UnixControlListener::bind_with_approvals(
+        sock.clone(),
+        McpPolicy::default(),
+        Arc::new(UiHeartbeat::new_now()),
+        pty_sessions,
+        None,
+        Some(on_staged),
+        |cmd| Ok(JsonValue::String(cmd.mcp_tool_name())),
+    )?;
+
+    // 1. As the verified OwO Helper PTY, create_session stages a Pillar 5 Micro-Approval Card.
+    let mut stream = UnixStream::connect(&sock)?;
+    writeln!(
+        stream,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"owo_mux_create_session","arguments":{{"title":"agent-1"}}}}}}"#
+    )?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let helper_resp = parse_json(&line)?;
+    assert_eq!(
+        helper_resp
+            .get("result")
+            .and_then(|r| r.get("status"))
+            .and_then(JsonValue::as_str),
+        Some("prompt_user_required")
+    );
+    assert_eq!(
+        staged_ids.lock().map_err(|_| "poisoned")?.len(),
+        1
+    );
+
+    // 2. As the verified OwO Helper PTY, UnixControlClient::probe_server_stages_orchestrate()
+    //    returns true so `owo-mux mcp` stdio advertises orchestrate tools and stages approvals.
+    let helper_client = UnixControlClient::new(sock.clone());
+    assert!(
+        helper_client.probe_server_stages_orchestrate(),
+        "Helper PTY MCP stdio probe must detect orchestrate staging support"
+    );
+
+    // 3. As the verified OwO Helper PTY, customize-tier rename_session executes directly.
+    line.clear();
+    writeln!(
+        stream,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"owo_mux_rename_session","arguments":{{"session_id":1,"title":"Worker 1"}}}}}}"#
+    )?;
+    stream.flush()?;
+    reader.read_line(&mut line)?;
+    let rename_resp = parse_json(&line)?;
+    assert_eq!(
+        rename_resp.get("result").and_then(JsonValue::as_str),
+        Some("owo_mux_rename_session")
+    );
+    drop(stream);
+
+    // 4. Once the same PID belongs to a normal (non-helper) PTY, probe returns false and create_session fails closed.
+    *helper_active.lock().map_err(|_| "poisoned")? = false;
+    assert!(
+        !helper_client.probe_server_stages_orchestrate(),
+        "normal PTY MCP stdio probe must stay fail-closed"
+    );
+    let mut normal_stream = UnixStream::connect(&sock)?;
+    writeln!(
+        normal_stream,
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"owo_mux_create_session","arguments":{{"title":"rogue"}}}}}}"#
+    )?;
+    normal_stream.flush()?;
+    let mut normal_reader = BufReader::new(normal_stream);
+    line.clear();
+    normal_reader.read_line(&mut line)?;
+    let normal_resp = parse_json(&line)?;
+    assert_eq!(
+        normal_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
     );
 
     Ok(())

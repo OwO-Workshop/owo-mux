@@ -99,6 +99,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 agent_profile: None,
                 webview: None,
                 built_in_webview: None,
+                is_helper: false,
             },
             PersistedSession {
                 host_id: HostId::new("devbox"),
@@ -116,6 +117,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 agent_profile: None,
                 webview: None,
                 built_in_webview: None,
+                is_helper: false,
             },
         ],
         folders: Vec::new(),
@@ -157,6 +159,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             agent_profile: None,
             webview: None,
             built_in_webview: None,
+            is_helper: false,
         }],
         folders: Vec::new(),
         sidebar_mode: SidebarMode::Expanded,
@@ -182,6 +185,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             agent_profile: None,
             webview: None,
             built_in_webview: None,
+            is_helper: false,
         }],
         folders: Vec::new(),
         sidebar_mode: SidebarMode::Condensed,
@@ -309,6 +313,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             agent_profile: None,
             webview: None,
             built_in_webview: None,
+            is_helper: false,
         },
         PersistedSession {
             host_id: HostId::new("devbox"),
@@ -326,6 +331,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             agent_profile: None,
             webview: None,
             built_in_webview: None,
+            is_helper: false,
         },
     ];
 
@@ -434,6 +440,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
         agent_profile: None,
         webview: None,
         built_in_webview: None,
+        is_helper: false,
     };
     apply_restored_session_metadata(&mut runtime, &mut buddies, s1, &standalone)?;
     assert_eq!(buddies.species_override(s1), Some(BuddySpecies::Spark));
@@ -457,6 +464,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
         agent_profile: None,
         webview: None,
         built_in_webview: None,
+        is_helper: false,
     };
     apply_restored_session_metadata(&mut runtime, &mut buddies, s2, &hand_edited)?;
     assert_eq!(buddies.species_override(s2), Some(BuddySpecies::Hex));
@@ -689,6 +697,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         agent_profile: None,
         webview: None,
         built_in_webview: None,
+        is_helper: false,
     };
     let pending_mini_mid = PersistedSession {
         host_id: devbox_id.clone(),
@@ -706,6 +715,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         agent_profile: None,
         webview: None,
         built_in_webview: None,
+        is_helper: false,
     };
 
     let local_slot1 = runtime.adopt_session(&local, "Local Slot 1".into(), None)?;
@@ -842,6 +852,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
                 agent_profile: None,
                 webview: None,
                 built_in_webview: None,
+                is_helper: false,
             },
         )],
         &HashMap::new(),
@@ -1072,6 +1083,7 @@ fn sessions_state_persists_folders_backward_compatibly_and_normalizes_dangling_f
         agent_profile: None,
         webview: None,
         built_in_webview: None,
+        is_helper: false,
     }];
 
     let captured =
@@ -1147,6 +1159,7 @@ fn reordered_folders_round_trip_through_sessions_json_and_remote_adoption()
             agent_profile: None,
             webview: None,
             built_in_webview: None,
+            is_helper: false,
         },
     )];
     let live_saved_slots = HashMap::from([(s_local, 0usize)]);
@@ -1305,6 +1318,7 @@ fn restart_round_trip_persists_empty_folders_agent_profiles_cwds_ordering_and_mi
         agent_profile: Some("agy".into()),
         webview: None,
         built_in_webview: None,
+        is_helper: false,
     }];
 
     let captured =
@@ -1670,6 +1684,7 @@ fn sessions_state_enforces_0700_owo_and_mux_dirs_0600_file_and_legacy_fallback()
             agent_profile: None,
             webview: None,
             built_in_webview: None,
+            is_helper: false,
         }],
         ..PersistedSessionsState::default()
     };
@@ -1700,6 +1715,7 @@ fn sessions_state_enforces_0700_owo_and_mux_dirs_0600_file_and_legacy_fallback()
             agent_profile: None,
             webview: None,
             built_in_webview: None,
+            is_helper: false,
         }],
         ..PersistedSessionsState::default()
     };
@@ -1733,5 +1749,63 @@ fn sessions_state_enforces_0700_owo_and_mux_dirs_0600_file_and_legacy_fallback()
     );
 
     let _ = fs::remove_dir_all(&home);
+    Ok(())
+}
+
+#[test]
+fn session_persistence_round_trips_is_helper_and_defaults_missing_field_to_false()
+-> Result<(), Box<dyn std::error::Error>> {
+    let state = PersistedSessionsState {
+        sessions: vec![
+            PersistedSession {
+                host_id: HostId::new("local"),
+                title: "OwO Helper".into(),
+                user_named: true,
+                working_directory: None,
+                linked_ticket_id: None,
+                buddy_species: None,
+                buddy_icon: None,
+                custom_buddy_id: None,
+                buddy_note: None,
+                active: true,
+                tmux_pane_id: None,
+                folder_id: None,
+                agent_profile: Some("claude".into()),
+                webview: None,
+                built_in_webview: None,
+                is_helper: true,
+            },
+            PersistedSession {
+                host_id: HostId::new("local"),
+                title: "worker".into(),
+                user_named: false,
+                working_directory: None,
+                linked_ticket_id: None,
+                buddy_species: None,
+                buddy_icon: None,
+                custom_buddy_id: None,
+                buddy_note: None,
+                active: false,
+                tmux_pane_id: None,
+                folder_id: None,
+                agent_profile: None,
+                webview: None,
+                built_in_webview: None,
+                is_helper: false,
+            },
+        ],
+        ..PersistedSessionsState::default()
+    };
+
+    let serialized = serialize_sessions_state(&state);
+    assert!(serialized.contains("\"is_helper\":true"));
+    let parsed = parse_sessions_state(&serialized)?;
+    assert_eq!(parsed, state);
+
+    let legacy_json = r#"{"version":1,"sidebar_mode":"expanded","sessions":[{"host_id":"local","title":"legacy","working_directory":null,"linked_ticket_id":null,"buddy_species":null,"buddy_icon":null,"buddy_note":null,"active":true,"tmux_pane_id":null,"folder_id":null}]}"#;
+    let legacy_parsed = parse_sessions_state(legacy_json)?;
+    assert_eq!(legacy_parsed.sessions.len(), 1);
+    assert!(!legacy_parsed.sessions[0].is_helper);
+
     Ok(())
 }

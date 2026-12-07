@@ -4749,6 +4749,7 @@ impl UnixControlListener {
             Some(ActivePtyPidSnapshot {
                 root_pids,
                 session_by_root_pid: HashMap::new(),
+                helper_session_ids: HashSet::new(),
             })
         });
         Self::bind_with_heartbeat_pty_sessions_and_stage_hub(
@@ -5775,6 +5776,42 @@ impl UnixControlClient {
         }
     }
 
+    /// Probes the live `control.sock` listener's `tools/list` to check whether this peer (verified via
+    /// kernel `LOCAL_PEERPID`, such as an OwO Helper PTY) is authorized to stage orchestrate tools.
+    /// Fails closed (`false`) if the socket is unavailable or does not advertise `owo_mux_create_session`.
+    pub fn probe_server_stages_orchestrate(&self) -> bool {
+        let Ok((mut stream, _)) = self.connect_stream() else {
+            return false;
+        };
+        if stream.set_read_timeout(Some(HEALTH_PROBE_TIMEOUT)).is_err()
+            || stream
+                .set_write_timeout(Some(HEALTH_PROBE_TIMEOUT))
+                .is_err()
+        {
+            return false;
+        }
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        if writeln!(stream, "{request}").is_err() || stream.flush().is_err() {
+            return false;
+        }
+        let mut reader = BufReader::new(stream);
+        let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_CONTROL_MESSAGE_BYTES) else {
+            return false;
+        };
+        let Ok(parsed) = parse_json(line.trim()) else {
+            return false;
+        };
+        parsed
+            .get("result")
+            .and_then(|res| res.get("tools"))
+            .and_then(JsonValue::as_array)
+            .is_some_and(|tools| {
+                tools.iter().any(|tool| {
+                    tool.get("name").and_then(JsonValue::as_str) == Some("owo_mux_create_session")
+                })
+            })
+    }
+
     /// Executes a validated `ControlCommand` over the native `ctl/call` CLI channel on `control.sock`.
     pub fn execute_ctl(&mut self, command: ControlCommand) -> Result<JsonValue, ControlError> {
         if let ControlCommand::CaptureScreenshot {
@@ -6674,25 +6711,30 @@ pub fn run_mcp_stdio(
         Some(path) => McpConfig::load_required_from_path(&path)?,
         None => McpConfig::load_default()?,
     };
-    let policy = McpPolicy::from_policy_file(
+    let mut policy = McpPolicy::from_policy_file(
         &policy_outcome,
         allow_orchestrate_flag,
         config.allow_orchestrate,
     );
     let (socket_path, fallback_path) =
         config.resolve_socket_path_with_fallback(socket_path_override.as_deref())?;
+    let client = UnixControlClient::with_fallback(socket_path, fallback_path);
+    if matches!(
+        policy.tier,
+        owo_mux_core::McpPolicyTier::Allow | owo_mux_core::McpPolicyTier::PromptUser
+    ) && !policy.allow_orchestrate
+        && !policy.prompt_user_staging
+        && client.probe_server_stages_orchestrate()
+    {
+        policy.prompt_user_staging = true;
+    }
 
     let stdin = io::stdin();
     let stdout = io::stdout();
     let reader = BufReader::new(stdin.lock());
     let writer = stdout.lock();
 
-    run_mcp_io(
-        reader,
-        writer,
-        policy,
-        UnixControlClient::with_fallback(socket_path, fallback_path),
-    )
+    run_mcp_io(reader, writer, policy, client)
 }
 
 /// Runs the newline-delimited MCP JSON-RPC 2.0 loop over arbitrary `BufRead` / `Write` streams.

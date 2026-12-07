@@ -609,6 +609,7 @@ impl CockpitController {
             webview: None,
             built_in_webview: None,
             user_named: false,
+            is_helper: false,
         });
         self.buddies.push(Buddy {
             id: buddy_id,
@@ -773,6 +774,7 @@ impl CockpitController {
             webview: None,
             built_in_webview: None,
             user_named: false,
+            is_helper: false,
         });
         self.buddies.push(Buddy {
             id: buddy_id,
@@ -1288,6 +1290,38 @@ impl CockpitController {
             .ok_or(CoreError::UnknownSession(session_id))?;
         session.agent_profile = normalized;
         Ok(())
+    }
+
+    /// Marks or clears `session_id` as the dedicated OwO Helper session.
+    pub fn set_session_helper(
+        &mut self,
+        session_id: SessionId,
+        is_helper: bool,
+    ) -> Result<(), CoreError> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        session.is_helper = is_helper;
+        Ok(())
+    }
+
+    /// Returns the first non-stopped OwO Helper Session identifier, if one is currently active.
+    pub fn helper_session_id(&self) -> Option<SessionId> {
+        self.sessions
+            .iter()
+            .find(|session| session.is_helper && session.status != SessionStatus::Stopped)
+            .map(|session| session.id)
+    }
+
+    /// Returns the set of all non-stopped OwO Helper Session identifiers for `LOCAL_PEERPID` peer authorization.
+    pub fn helper_session_ids(&self) -> HashSet<SessionId> {
+        self.sessions
+            .iter()
+            .filter(|session| session.is_helper && session.status != SessionStatus::Stopped)
+            .map(|session| session.id)
+            .collect()
     }
 
     /// Returns the number of Sessions waiting on unread attention.

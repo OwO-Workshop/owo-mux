@@ -458,6 +458,7 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_degrades_legacy_entries_c
             agent_profile: None,
             webview: None,
             built_in_webview: None,
+            is_helper: false,
         }],
         folders: Vec::new(),
         sidebar_mode: owo_mux_core::SidebarMode::Expanded,

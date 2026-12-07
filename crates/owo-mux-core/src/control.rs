@@ -409,6 +409,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "set_buddy_species"
         | "set_buddy_sprite"
         | "set_buddy_note"
+        | "rename_session"
         | "register_external_app_session"
         | "release_external_app_session"
         | "set_session_status"
@@ -2316,6 +2317,13 @@ pub enum ControlCommand {
         /// Target Session ID to close, or `None` to close the currently active Session.
         session_id: Option<SessionId>,
     },
+    /// Renames an existing Session to a non-empty user-chosen title (`user_named = true`).
+    RenameSession {
+        /// Target Session ID to rename.
+        session_id: SessionId,
+        /// New display title for the Session.
+        title: String,
+    },
     /// Dispatches an open Ticket into a fresh git worktree Session on the chosen Host.
     DispatchTicket {
         /// Target Ticket ID (`owner/repo#number`) to dispatch.
@@ -2404,6 +2412,7 @@ impl ControlCommand {
             | Self::SetTicketFilter { .. }
             | Self::SetBuddySprite { .. }
             | Self::SetBuddyNote { .. }
+            | Self::RenameSession { .. }
             | Self::RegisterExternalAppSession { .. }
             | Self::ReleaseExternalAppSession { .. }
             | Self::SetSessionStatus { .. }
@@ -2471,6 +2480,7 @@ impl ControlCommand {
             Self::SetKeepAlivePopover { .. } => "set_keep_alive_popover",
             Self::SetBuddySprite { .. } => "set_buddy_sprite",
             Self::SetBuddyNote { .. } => "set_buddy_note",
+            Self::RenameSession { .. } => "rename_session",
             Self::CreatePalette { .. } => "create_palette",
             Self::ListPalettes => "list_palettes",
             Self::DeletePalette { .. } => "delete_palette",
@@ -3694,6 +3704,36 @@ impl ControlCommand {
                 };
                 Ok(Self::SetBuddyNote { session_id, note })
             }
+            "rename_session" => {
+                reject_unknown_keys(name, args, &["session_id", "title"])?;
+                let session_id = require_session_id(name, args)?;
+                let raw_title = match args.get("title") {
+                    Some(JsonValue::String(text)) => text,
+                    _ => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`title` must be a non-empty string".into(),
+                        });
+                    }
+                };
+                if raw_title.chars().any(char::is_control) {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "`title` cannot contain control characters".into(),
+                    });
+                }
+                let trimmed = raw_title.trim();
+                if trimmed.is_empty() {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "`title` cannot be empty or whitespace-only".into(),
+                    });
+                }
+                Ok(Self::RenameSession {
+                    session_id,
+                    title: trimmed.to_string(),
+                })
+            }
             "list_sessions" => {
                 reject_unknown_keys(name, args, &["host_id", "status"])?;
                 let host_id = optional_non_empty_string(name, args, "host_id")?.map(HostId::new);
@@ -4646,6 +4686,10 @@ impl ControlCommand {
                     Some(text) => map.insert("note".into(), JsonValue::String(text.clone())),
                     None => map.insert("note".into(), JsonValue::Null),
                 };
+            }
+            Self::RenameSession { session_id, title } => {
+                map.insert("session_id".into(), session_id_to_json(*session_id));
+                map.insert("title".into(), JsonValue::String(title.clone()));
             }
             Self::ListSessions { host_id, status } => {
                 if let Some(host_id) = host_id {
@@ -7272,6 +7316,7 @@ pub fn serialize_session_payload(
         "unread_attention".into(),
         JsonValue::Bool(session.unread_attention),
     );
+    obj.insert("is_helper".into(), JsonValue::Bool(session.is_helper));
     obj.insert(
         "active".into(),
         JsonValue::Bool(active_session_id == Some(session.id)),
@@ -7926,6 +7971,7 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
             | "focus_next_attention"
             | "create_session"
             | "close_session"
+            | "rename_session"
             | "send_keys"
             | "read_terminal"
             | "list_panels"
@@ -7976,6 +8022,15 @@ pub enum ControlPeerOrigin {
         /// Matching OwO Mux PTY root process ID found in the peer's ancestry chain.
         pty_pid: u32,
     },
+    /// Peer is an active OwO Helper PTY child process or descends from one (verified via `LOCAL_PEERPID` / controlling TTY).
+    HelperPty {
+        /// Connecting peer process ID reported by macOS `LOCAL_PEERPID`.
+        peer_pid: u32,
+        /// Matching OwO Helper PTY root process ID found in the peer's ancestry chain.
+        pty_pid: u32,
+        /// Owning OwO Helper `SessionId` verified against `ActivePtyPidSnapshot.helper_session_ids`.
+        session_id: SessionId,
+    },
     /// Peer process ID or ancestry chain could not be verified, so `ctl/call` fails closed.
     Unverified,
 }
@@ -7983,7 +8038,37 @@ pub enum ControlPeerOrigin {
 impl ControlPeerOrigin {
     /// Returns `true` when `ctl/call` must enforce `McpPolicy` fail-closed on orchestrate-tier mutations.
     pub const fn enforces_orchestrate_policy(self) -> bool {
-        !matches!(self, Self::External)
+        matches!(self, Self::InsidePty { .. } | Self::Unverified)
+    }
+
+    /// Returns `true` when the peer was verified as descending from an active OwO Helper PTY session.
+    pub const fn is_helper_pty(self) -> bool {
+        matches!(self, Self::HelperPty { .. })
+    }
+}
+
+/// Computes the effective `McpPolicy` for a connecting `control.sock` peer.
+///
+/// Normal PTYs (`InsidePty`), `External`, and `Unverified` peers keep `policy` unchanged.
+/// Verified `HelperPty` peers respect `McpPolicyTier::Off` and `ReadOnly` fail-closed, but under
+/// `Allow` or `PromptUser` bypass `deny_pty_descendants` and enable `prompt_user_staging` so
+/// orchestrate calls route through Pillar 5 Micro-Approval Cards instead of dead-ending with `capability_denied`.
+const fn effective_policy_for_peer(
+    policy: McpPolicy,
+    peer_origin: ControlPeerOrigin,
+) -> McpPolicy {
+    if !peer_origin.is_helper_pty() {
+        return policy;
+    }
+    match policy.tier {
+        McpPolicyTier::Off | McpPolicyTier::ReadOnly => policy,
+        McpPolicyTier::Allow | McpPolicyTier::PromptUser => McpPolicy {
+            tier: policy.tier,
+            allow_orchestrate: policy.allow_orchestrate,
+            deny_pty_descendants: false,
+            verify_peer_token: policy.verify_peer_token,
+            prompt_user_staging: true,
+        },
     }
 }
 
@@ -8045,6 +8130,29 @@ pub struct ActivePtyPidSnapshot {
     pub root_pids: HashSet<u32>,
     /// Mapping from each attached Session's local PTY/pane root PID to its owning `SessionId`.
     pub session_by_root_pid: HashMap<u32, SessionId>,
+    /// Active OwO Helper `SessionId`s permitted to route trusted helper MCP/ctl orchestration via Micro-Approval Cards.
+    pub helper_session_ids: HashSet<SessionId>,
+}
+
+/// Resolves a verified PTY `(peer_pid, pty_pid)` pair into `HelperPty` when its owning `SessionId`
+/// is present in `snapshot.helper_session_ids`, or fail-closed `InsidePty` otherwise.
+fn resolve_pty_origin(
+    peer_pid: u32,
+    pty_pid: u32,
+    snapshot: &ActivePtyPidSnapshot,
+) -> (ControlPeerOrigin, Option<SessionId>) {
+    let owner = snapshot.session_by_root_pid.get(&pty_pid).copied();
+    let origin = match owner {
+        Some(session_id) if snapshot.helper_session_ids.contains(&session_id) => {
+            ControlPeerOrigin::HelperPty {
+                peer_pid,
+                pty_pid,
+                session_id,
+            }
+        }
+        _ => ControlPeerOrigin::InsidePty { peer_pid, pty_pid },
+    };
+    (origin, owner)
 }
 
 /// Classifies `peer_pid` using both parent-PID ancestry and controlling-TTY device matching while
@@ -8067,37 +8175,33 @@ where
         && tdev != u32::MAX
         && let Some(&matched_root_pid) = tdev_to_root_pid.get(&tdev)
     {
-        let owner = snapshot.session_by_root_pid.get(&matched_root_pid).copied();
-        return (
-            ControlPeerOrigin::InsidePty {
-                peer_pid,
-                pty_pid: matched_root_pid,
-            },
-            owner,
-        );
+        return resolve_pty_origin(peer_pid, matched_root_pid, snapshot);
     }
     let origin = classify_peer_origin(peer_pid, &snapshot.root_pids, parent_pid_lookup);
-    let owner = match origin {
+    match origin {
         ControlPeerOrigin::InsidePty { pty_pid, .. } => {
-            snapshot.session_by_root_pid.get(&pty_pid).copied()
+            resolve_pty_origin(peer_pid, pty_pid, snapshot)
         }
-        ControlPeerOrigin::External | ControlPeerOrigin::Unverified => None,
-    };
-    (origin, owner)
+        ControlPeerOrigin::HelperPty { session_id, .. } => (origin, Some(session_id)),
+        ControlPeerOrigin::External | ControlPeerOrigin::Unverified => (origin, None),
+    }
 }
 
 /// Enforces fail-closed session-ownership authorization for external-app adoption, status updates,
 /// and release commands invoked from inside a PTY or unverified peer (`RULE-025`, `PROG-064`).
 ///
-/// External peers may target any existing Session. PTY peers (`ControlPeerOrigin::InsidePty`) may
-/// only adopt, update status on, or release their own local PTY Session; cross-session targets and
-/// unverified peers are rejected with `ControlError::CapabilityDenied`.
+/// External peers and verified OwO Helper PTYs may target any existing Session. Normal PTY peers
+/// (`ControlPeerOrigin::InsidePty`) may only adopt, update status on, or release their own local
+/// PTY Session; cross-session targets and unverified peers are rejected with `ControlError::CapabilityDenied`.
 pub fn authorize_command_for_peer(
     command: &ControlCommand,
     peer_origin: ControlPeerOrigin,
     peer_session_id: Option<SessionId>,
 ) -> Result<(), ControlError> {
-    if matches!(peer_origin, ControlPeerOrigin::External) {
+    if matches!(
+        peer_origin,
+        ControlPeerOrigin::External | ControlPeerOrigin::HelperPty { .. }
+    ) {
         return Ok(());
     }
     let (target_session_id, action_verb) = match command {
@@ -8123,7 +8227,9 @@ pub fn authorize_command_for_peer(
                 "permission denied: PTY peer may only {action_verb} its own session (peer pid {peer_pid}, pty root pid {pty_pid} is not mapped to {target_session_id})"
             ),
         },
-        ControlPeerOrigin::Unverified | ControlPeerOrigin::External => format!(
+        ControlPeerOrigin::Unverified
+        | ControlPeerOrigin::External
+        | ControlPeerOrigin::HelperPty { .. } => format!(
             "permission denied: peer process ownership could not be verified to {action_verb} {target_session_id} (fail-closed)"
         ),
     };
@@ -8179,6 +8285,9 @@ fn parse_and_authorize_ctl_call(
     if !is_ctl_tool_name(tool_name) {
         return Err(ControlError::UnknownTool(tool_name.to_string()));
     }
+    if peer_origin.is_helper_pty() {
+        let _ = policy.evaluate_tool_name(tool_name)?;
+    }
     if peer_origin.enforces_orchestrate_policy()
         && let Some(tier) = tool_tier_by_name(tool_name)
         && tier == CapabilityTier::Orchestrate
@@ -8210,7 +8319,9 @@ fn ctl_orchestrate_denied_error(
         ControlPeerOrigin::InsidePty { peer_pid, pty_pid } => format!(
             "ctl/call `{tool_name}` rejected from inside OwO Mux PTY (peer pid {peer_pid}, pty root pid {pty_pid}): orchestrate tier is disabled by default; run from an external terminal or opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/owo/mux.toml`"
         ),
-        ControlPeerOrigin::Unverified | ControlPeerOrigin::External => format!(
+        ControlPeerOrigin::Unverified
+        | ControlPeerOrigin::External
+        | ControlPeerOrigin::HelperPty { .. } => format!(
             "ctl/call `{tool_name}` rejected because peer process ancestry could not be verified (fail-closed): orchestrate tier is disabled by default; opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/owo/mux.toml`"
         ),
     };
@@ -8952,6 +9063,7 @@ fn handle_control_socket_line_inner(
     };
     let response_id = envelope.id.unwrap_or(JsonValue::Null);
 
+    let effective_policy = effective_policy_for_peer(policy, peer_origin);
     match envelope.method.as_str() {
         "ping" => jsonrpc_result_line(response_id, JsonValue::Object(BTreeMap::new())),
         "health" => match health {
@@ -8962,18 +9074,23 @@ fn handle_control_socket_line_inner(
                 "unsupported control socket method `health`",
             ),
         },
-        "tools/list" => jsonrpc_result_line(response_id, build_tools_list_result(policy)),
+        "tools/list" => jsonrpc_result_line(response_id, build_tools_list_result(effective_policy)),
         "tools/call" => {
-            let (command, decision) = match parse_and_evaluate_tool_call(&envelope.params, policy) {
-                Ok(evaluated) => evaluated,
-                Err(err) => {
-                    return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
-                }
-            };
+            let (command, decision) =
+                match parse_and_evaluate_tool_call(&envelope.params, effective_policy) {
+                    Ok(evaluated) => evaluated,
+                    Err(err) => {
+                        return jsonrpc_error_line(
+                            response_id,
+                            err.jsonrpc_code(),
+                            &err.to_string(),
+                        );
+                    }
+                };
             if let Err(err) = authorize_command_for_peer(&command, peer_origin, peer_session_id) {
                 return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
             }
-            if policy.deny_pty_descendants
+            if effective_policy.deny_pty_descendants
                 && peer_origin.enforces_orchestrate_policy()
                 && command.tier() == CapabilityTier::Orchestrate
                 && decision == McpPolicyDecision::Allow
@@ -8986,35 +9103,12 @@ fn handle_control_socket_line_inner(
                 return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
             }
             if decision == McpPolicyDecision::PromptUser {
-                let Some(queue_mutex) = approvals else {
-                    let err = ControlError::CapabilityDenied {
-                        tool: command.mcp_tool_name(),
-                        tier: command.tier(),
-                        reason: "prompt-user approval staging is unavailable on this listener (fail-closed)".into(),
-                    };
-                    return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
-                };
-                let staged = match queue_mutex.lock() {
-                    Ok(mut queue) => queue.stage_command(command),
-                    Err(_) => {
-                        return jsonrpc_error_line(
-                            response_id,
-                            JSONRPC_INTERNAL_ERROR,
-                            "approval queue lock poisoned",
-                        );
-                    }
-                };
-                return match staged {
-                    Ok(card) => {
-                        if let Some(callback) = on_card_staged {
-                            callback(&card);
-                        }
-                        jsonrpc_result_line(response_id, card.to_prompt_user_payload())
-                    }
-                    Err(err) => {
-                        jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string())
-                    }
-                };
+                return stage_prompt_user_response(
+                    response_id,
+                    command,
+                    approvals,
+                    on_card_staged,
+                );
             }
             match command {
                 ControlCommand::GetApproval { approval_id } => {
@@ -9059,15 +9153,52 @@ fn handle_control_socket_line_inner(
             }
         }
         "ctl/call" => {
-            let command = match parse_and_authorize_ctl_call(&envelope.params, policy, peer_origin)
-            {
-                Ok(cmd) => cmd,
-                Err(err) => {
-                    return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
-                }
-            };
+            let command =
+                match parse_and_authorize_ctl_call(&envelope.params, effective_policy, peer_origin)
+                {
+                    Ok(cmd) => cmd,
+                    Err(err) => {
+                        return jsonrpc_error_line(
+                            response_id,
+                            err.jsonrpc_code(),
+                            &err.to_string(),
+                        );
+                    }
+                };
             if let Err(err) = authorize_command_for_peer(&command, peer_origin, peer_session_id) {
                 return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+            }
+            if peer_origin.is_helper_pty() {
+                match effective_policy.evaluate_command(&command) {
+                    Ok(McpPolicyDecision::Allow) => {}
+                    Ok(McpPolicyDecision::PromptUser) => {
+                        return stage_prompt_user_response(
+                            response_id,
+                            command,
+                            approvals,
+                            on_card_staged,
+                        );
+                    }
+                    Ok(McpPolicyDecision::Deny) => {
+                        let err = ControlError::CapabilityDenied {
+                            tool: command.mcp_tool_name(),
+                            tier: command.tier(),
+                            reason: "denied by active mcp-policy.toml".into(),
+                        };
+                        return jsonrpc_error_line(
+                            response_id,
+                            err.jsonrpc_code(),
+                            &err.to_string(),
+                        );
+                    }
+                    Err(err) => {
+                        return jsonrpc_error_line(
+                            response_id,
+                            err.jsonrpc_code(),
+                            &err.to_string(),
+                        );
+                    }
+                }
             }
             match dispatch(command) {
                 Ok(payload) => jsonrpc_result_line(response_id, payload),
@@ -9079,6 +9210,44 @@ fn handle_control_socket_line_inner(
             JSONRPC_METHOD_NOT_FOUND,
             &format!("unsupported control socket method `{other}`"),
         ),
+    }
+}
+
+/// Stages a `prompt-user` Pillar 5 Micro-Approval Card into `approvals` and notifies `on_card_staged`,
+/// failing closed with `ControlError::CapabilityDenied` if no approval queue is attached.
+fn stage_prompt_user_response(
+    response_id: JsonValue,
+    command: ControlCommand,
+    approvals: Option<&Mutex<McpApprovalQueue>>,
+    on_card_staged: Option<&mut dyn FnMut(&StagedApprovalCard)>,
+) -> String {
+    let Some(queue_mutex) = approvals else {
+        let err = ControlError::CapabilityDenied {
+            tool: command.mcp_tool_name(),
+            tier: command.tier(),
+            reason: "prompt-user approval staging is unavailable on this listener (fail-closed)"
+                .into(),
+        };
+        return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+    };
+    let staged = match queue_mutex.lock() {
+        Ok(mut queue) => queue.stage_command(command),
+        Err(_) => {
+            return jsonrpc_error_line(
+                response_id,
+                JSONRPC_INTERNAL_ERROR,
+                "approval queue lock poisoned",
+            );
+        }
+    };
+    match staged {
+        Ok(card) => {
+            if let Some(callback) = on_card_staged {
+                callback(&card);
+            }
+            jsonrpc_result_line(response_id, card.to_prompt_user_payload())
+        }
+        Err(err) => jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string()),
     }
 }
 
@@ -10131,6 +10300,25 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     ),
                 ],
                 &["session_id"],
+            ),
+        ),
+        tool_descriptor(
+            "rename_session",
+            "Rename an existing Session to a custom user-visible title.",
+            json_object_schema(
+                &[
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
+                    (
+                        "title",
+                        SchemaType::Scalar("string"),
+                        "New non-empty Session display title",
+                    ),
+                ],
+                &["session_id", "title"],
             ),
         ),
         tool_descriptor(
@@ -12970,6 +13158,13 @@ impl ControlServer for SimControlServer {
                     },
                 );
                 out.insert("activated".into(), JsonValue::Bool(activate));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::RenameSession { session_id, title } => {
+                self.runtime.rename_session(session_id, title.clone())?;
+                let mut out = BTreeMap::new();
+                out.insert("session_id".into(), session_id_to_json(session_id));
+                out.insert("title".into(), JsonValue::String(title));
                 Ok(JsonValue::Object(out))
             }
             ControlCommand::CloseSession { session_id } => {
