@@ -107,6 +107,8 @@ const REMOTE_METRICS_SECTION_CODEX_TELEMETRY: &str = "===CODEX_TELEMETRY===";
 const REMOTE_METRICS_SECTION_CLAUDE_CONTEXT: &str = "===CLAUDE_CONTEXT===";
 /// Delimiter marking the direct Gemini CLI chat JSON fallback context section.
 const REMOTE_METRICS_SECTION_GEMINI_CONTEXT: &str = "===GEMINI_CONTEXT===";
+/// Delimiter marking the direct Grok Build (`~/.grok/sessions`) fallback context section.
+const REMOTE_METRICS_SECTION_GROK_CONTEXT: &str = "===GROK_CONTEXT===";
 /// Sentinel emitted in the remote `===USAGE===` section when neither cache path exists.
 const REMOTE_USAGE_MISSING_SENTINEL: &str = "__OWO_MUX_USAGE_MISSING__";
 /// Minimum character length accepted for an `agy` `--conversation=<UUID>` identifier (`PROG-051`).
@@ -129,6 +131,16 @@ const CODEX_MAX_WALK_DEPTH: usize = 4;
 const CLAUDE_PROJECTS_RELATIVE_PATH: &str = ".claude/projects";
 /// Relative directory under `$HOME` storing Gemini CLI per-project chat JSON logs (`PROG-051`).
 const GEMINI_TMP_RELATIVE_PATH: &str = ".gemini/tmp";
+/// Relative directory under `$HOME` storing Grok Build per-workspace session directories (`PROG-051`).
+const GROK_SESSIONS_RELATIVE_PATH: &str = ".grok/sessions";
+/// Upper bound in bytes accepted when reading a Grok Build `summary.json` file (`64 KiB`) (`PROG-051`).
+const MAX_GROK_SUMMARY_FILE_BYTES: u64 = 64 * 1024;
+/// Known Grok Build 1M-token context window (`grok-4.3`, `grok-4.20`).
+const GROK_CONTEXT_WINDOW_1M: u64 = 1_000_000;
+/// Known Grok Build 500k-token context window (`grok-4.5`, `grok-4.6`, `grok-4.7`).
+const GROK_CONTEXT_WINDOW_500K: u64 = 500_000;
+/// Known Grok Build 256k-token context window (`grok-build-0.1`).
+const GROK_CONTEXT_WINDOW_256K: u64 = 256_000;
 /// Upper bound in bytes accepted when reading a Gemini CLI chat JSON document (`4 MiB`) (`PROG-051`).
 const MAX_GEMINI_CHAT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Minimum cooldown in seconds between `agy usage --json` fallback polls per Host so 10 s / 1 s UI timers never spam quota RPCs (`PROG-051`).
@@ -380,9 +392,10 @@ pub const fn quota_provider_for_agent(agent: DetectedAgentKind) -> QuotaProvider
         DetectedAgentKind::ClaudeCode => QuotaProvider::Claude,
         DetectedAgentKind::GeminiAntigravity => QuotaProvider::Antigravity,
         DetectedAgentKind::Codex => QuotaProvider::Codex,
-        DetectedAgentKind::GeminiCli | DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => {
-            QuotaProvider::None
-        }
+        DetectedAgentKind::GeminiCli
+        | DetectedAgentKind::Grok
+        | DetectedAgentKind::OpenCli
+        | DetectedAgentKind::Shell => QuotaProvider::None,
     }
 }
 
@@ -1580,6 +1593,7 @@ pub fn project_status_bar_with_context_and_pool(
 /// - `ClaudeCode`: `Model·effort · ctx % tok · ⚡ sub · 5h · 7d · pace`
 /// - `GeminiAntigravity`: `Model·effort · ctx % tok · ⚡ sub · Gem/3P · 5h (or dim 5h off) · 7d · pace`
 /// - `Codex`: `Model · ctx % tok · ⚡ sub · 5h · 7d · pace` (omits `plan n/a` when rate limits are absent)
+/// - `Grok`: `Model · ctx % tok · ⚡ sub` (omits `ctx --` when unavailable and omits Claude/Codex plan quota badges)
 /// - `GeminiCli`: `Model · ctx -- tok · ⚡ sub` (logs report no window; no subscription plan quota)
 /// - `OpenCli`: `Model · ctx % tok · ⚡ sub · $cost` (no subscription plan quota)
 /// - `Shell`: quiet bar (`CPU · RAM · Disk` pill only, plus `⚡ sub` if explicitly > 0)
@@ -1649,13 +1663,25 @@ pub fn project_status_bar_for_agent(
                 });
             }
             None => {
-                segments.push(StatusBarSegment {
-                    kind: StatusBarSegmentKind::ContextWindow,
-                    prefix: "ctx".to_string(),
-                    value: "--".to_string(),
-                    suffix: input.telemetry.context_tokens.map(format_compact_tokens),
-                    tone: StatusBarTone::Dim,
-                });
+                if agent_kind == DetectedAgentKind::Grok {
+                    if let Some(tok) = input.telemetry.context_tokens.map(format_compact_tokens) {
+                        segments.push(StatusBarSegment {
+                            kind: StatusBarSegmentKind::ContextWindow,
+                            prefix: "ctx".to_string(),
+                            value: tok,
+                            suffix: None,
+                            tone: StatusBarTone::Neutral,
+                        });
+                    }
+                } else {
+                    segments.push(StatusBarSegment {
+                        kind: StatusBarSegmentKind::ContextWindow,
+                        prefix: "ctx".to_string(),
+                        value: "--".to_string(),
+                        suffix: input.telemetry.context_tokens.map(format_compact_tokens),
+                        tone: StatusBarTone::Dim,
+                    });
+                }
             }
         }
     }
@@ -2373,6 +2399,98 @@ for _,fp in files[:4]:
     )
 }
 
+/// Builds a remote POSIX shell fragment emitting `===GROK_CONTEXT===` with strictly numeric
+/// last-turn `turn_completed` usage and `model` from `$GROK_HOME/sessions/<url-encoded-cwd>/<uuid>/`.
+fn remote_grok_context_shell_snippet(active_cwd: &str) -> String {
+    let quoted_cwd = shell_single_quote(active_cwd);
+    let python_script = format!(
+        r#"import json,os,sys,urllib.parse
+cwd=os.path.expanduser(sys.argv[1]).rstrip("/") or "/"
+try: canon_cwd=os.path.realpath(cwd)
+except OSError: canon_cwd=cwd
+gh=os.environ.get("GROK_HOME","").strip()
+base=os.path.join(os.path.expanduser(gh) if gh else os.path.join(os.path.expanduser("~"),".grok"),"sessions")
+if not os.path.isdir(base): sys.exit(0)
+ws_dirs=[]
+try: entries=os.listdir(base)
+except OSError: entries=[]
+for name in entries:
+    d=os.path.join(base,name)
+    if not os.path.isdir(d): continue
+    dec=urllib.parse.unquote(name).rstrip("/") or "/"
+    matched=(dec==cwd or dec==canon_cwd)
+    if not matched:
+        try: matched=os.path.realpath(dec)==canon_cwd
+        except OSError: pass
+    if matched: ws_dirs.append(d)
+sessions=[]
+for wd in ws_dirs:
+    try:
+        for sid in os.listdir(wd):
+            sd=os.path.join(wd,sid)
+            if not os.path.isdir(sd): continue
+            up=os.path.join(sd,"updates.jsonl")
+            sp=os.path.join(sd,"summary.json")
+            mt=0.0
+            for p in (up,sp):
+                try: mt=max(mt,os.stat(p).st_mtime)
+                except OSError: pass
+            if mt>0.0: sessions.append((mt,sd,sp,up))
+    except OSError: pass
+sessions.sort(reverse=True)
+for _,sd,sp,up in sessions[:4]:
+    summary_model=None
+    try:
+        st=os.stat(sp)
+        if st.st_size<={MAX_GROK_SUMMARY_FILE_BYTES}:
+            with open(sp,"r",encoding="utf-8") as f: sm=json.load(f)
+            if isinstance(sm,dict):
+                for k in ("current_model_id","model_id","model"):
+                    v=sm.get(k)
+                    if isinstance(v,str) and v.strip():
+                        summary_model=v.strip(); break
+    except Exception: pass
+    turn_obj=None
+    try:
+        with open(up,"rb") as f:
+            f.seek(0,os.SEEK_END)
+            sz=f.tell()
+            f.seek(max(0,sz-{AGY_TRANSCRIPT_TAIL_BYTES}))
+            tail=f.read().decode("utf-8","ignore")
+        for line in reversed(tail.splitlines()):
+            line=line.strip()
+            if not line.startswith("{{"): continue
+            try: obj=json.loads(line)
+            except Exception: continue
+            if not isinstance(obj,dict): continue
+            cand=obj
+            if isinstance(obj.get("params"),dict) and isinstance(obj["params"].get("update"),dict):
+                cand=obj["params"]["update"]
+            elif isinstance(obj.get("update"),dict):
+                cand=obj["update"]
+            if cand.get("sessionUpdate")!="turn_completed" and cand.get("type")!="turn_completed": continue
+            u=cand.get("usage")
+            if not isinstance(u,dict): continue
+            out_u={{}}
+            for k in ("promptTokens","completionTokens","totalTokens","cacheReadTokens","cacheWriteTokens","prompt_tokens","completion_tokens","total_tokens","cache_read_tokens","cache_write_tokens"):
+                v=u.get(k)
+                if isinstance(v,(int,float)) and not isinstance(v,bool): out_u[k]=int(v)
+            if not out_u: continue
+            tm=cand.get("model") if isinstance(cand.get("model"),str) and cand.get("model").strip() else None
+            turn_obj={{"sessionUpdate":"turn_completed","usage":out_u}}
+            if tm: turn_obj["model"]=tm.strip()
+            break
+    except Exception: pass
+    if turn_obj is not None:
+        out={{"turn":turn_obj}}
+        if summary_model: out["current_model_id"]=summary_model
+        print(json.dumps(out)); sys.exit(0)"#
+    );
+    format!(
+        "echo '{REMOTE_METRICS_SECTION_GROK_CONTEXT}'; python3 -c '{python_script}' {quoted_cwd} 2>/dev/null || true"
+    )
+}
+
 /// Shared POSIX shell fragment unconditionally emitting `===AGY_USAGE===` via `agy usage --json`.
 fn remote_agy_usage_unconditional_shell_snippet() -> String {
     format!(
@@ -2493,6 +2611,12 @@ pub fn build_remote_usage_cache_script_for_agent(
                 script.push_str(&remote_gemini_cli_context_shell_snippet(cwd));
             }
         }
+        DetectedAgentKind::Grok => {
+            if let Some(cwd) = clean_cwd {
+                script.push_str("; ");
+                script.push_str(&remote_grok_context_shell_snippet(cwd));
+            }
+        }
         DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => {}
     }
     script
@@ -2554,6 +2678,8 @@ pub struct RemoteUsageProbeResult {
     pub claude_context: Option<AgentContextSnapshot>,
     /// Parsed Gemini CLI chat JSON fallback context from `===GEMINI_CONTEXT===`, when available.
     pub gemini_context: Option<AgentContextSnapshot>,
+    /// Parsed Grok Build session transcript fallback context from `===GROK_CONTEXT===`, when available.
+    pub grok_context: Option<AgentContextSnapshot>,
 }
 
 /// Parsed output of a remote `⌘S` System Monitor probe including optional `===AGY_USAGE===` fallback data.
@@ -2600,6 +2726,9 @@ pub fn parse_collected_usage_and_context_output(
     let gemini_context = sections
         .get(REMOTE_METRICS_SECTION_GEMINI_CONTEXT)
         .and_then(|body| parse_gemini_cli_chat_usage(body));
+    let grok_context = sections
+        .get(REMOTE_METRICS_SECTION_GROK_CONTEXT)
+        .and_then(|body| parse_grok_remote_context(body));
     RemoteUsageProbeResult {
         usage_cache,
         epoch_secs,
@@ -2610,6 +2739,7 @@ pub fn parse_collected_usage_and_context_output(
         codex_telemetry,
         claude_context,
         gemini_context,
+        grok_context,
     }
 }
 
@@ -2726,6 +2856,7 @@ fn split_delimited_sections(raw: &str) -> BTreeMap<&str, String> {
             REMOTE_METRICS_SECTION_CODEX_TELEMETRY => Some(REMOTE_METRICS_SECTION_CODEX_TELEMETRY),
             REMOTE_METRICS_SECTION_CLAUDE_CONTEXT => Some(REMOTE_METRICS_SECTION_CLAUDE_CONTEXT),
             REMOTE_METRICS_SECTION_GEMINI_CONTEXT => Some(REMOTE_METRICS_SECTION_GEMINI_CONTEXT),
+            REMOTE_METRICS_SECTION_GROK_CONTEXT => Some(REMOTE_METRICS_SECTION_GROK_CONTEXT),
             _ => None,
         };
         if let Some(header) = matched_header {
@@ -5835,6 +5966,305 @@ pub fn load_gemini_cli_session_context_from_home(
         }
         let text = String::from_utf8_lossy(&bytes);
         if let Some(parsed) = parse_gemini_cli_chat_usage(&text) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+/// Maps a known Grok Build model identifier to its context window in tokens (`0` when unknown) (`#486`).
+///
+/// Known windows: `grok-4.3` / `grok-4.20` -> `1_000_000`, `grok-4.5` / `grok-4.6` / `grok-4.7` -> `500_000`,
+/// `grok-build-0.1` -> `256_000`.
+pub fn grok_context_window_for_model(model: Option<&str>) -> u64 {
+    let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return 0;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("grok-4.3")
+        || lower.starts_with("grok-4-3")
+        || lower.starts_with("grok-4.20")
+        || lower.starts_with("grok-4-20")
+    {
+        return GROK_CONTEXT_WINDOW_1M;
+    }
+    if lower.starts_with("grok-4.5")
+        || lower.starts_with("grok-4-5")
+        || lower.starts_with("grok-4.6")
+        || lower.starts_with("grok-4-6")
+        || lower.starts_with("grok-4.7")
+        || lower.starts_with("grok-4-7")
+    {
+        return GROK_CONTEXT_WINDOW_500K;
+    }
+    if lower.starts_with("grok-build-0.1") || lower.starts_with("grok-build-0-1") {
+        return GROK_CONTEXT_WINDOW_256K;
+    }
+    0
+}
+
+/// Formats a raw Grok Build model identifier into a concise status bar label (e.g., `"grok-4.3"` -> `"Grok 4.3"`).
+pub fn format_grok_model_label(raw_model: &str) -> String {
+    let trimmed = raw_model.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = trimmed
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) if first.is_ascii_alphabetic() => {
+                    let mut titled = String::with_capacity(part.len());
+                    titled.push(first.to_ascii_uppercase());
+                    titled.push_str(chars.as_str());
+                    titled
+                }
+                _ => part.to_string(),
+            }
+        })
+        .collect();
+    parts.join(" ")
+}
+
+/// Extracts `current_model_id` (or `model_id` / `model`) from a Grok Build `summary.json` document.
+fn parse_grok_summary_model(summary_json: &str) -> Option<String> {
+    let root = parse_json(summary_json).ok()?;
+    for key in ["current_model_id", "model_id", "model"] {
+        if let Some(model) = root
+            .get(key)
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            return Some(model.to_string());
+        }
+    }
+    None
+}
+
+/// Extracts `(context_tokens, optional_model)` from a single Grok Build `turn_completed` JSON object.
+fn extract_grok_turn_usage(root: &JsonValue) -> Option<(u64, Option<String>)> {
+    let candidate = root
+        .get("params")
+        .and_then(|params| params.get("update"))
+        .or_else(|| root.get("update"))
+        .unwrap_or(root);
+    let event_kind = candidate
+        .get("sessionUpdate")
+        .or_else(|| candidate.get("type"))
+        .and_then(JsonValue::as_str)?;
+    if event_kind != "turn_completed" {
+        return None;
+    }
+    let usage = candidate.get("usage")?;
+    let prompt_tokens = usage
+        .get("promptTokens")
+        .or_else(|| usage.get("prompt_tokens"))
+        .and_then(JsonValue::as_u64);
+    let total_tokens = usage
+        .get("totalTokens")
+        .or_else(|| usage.get("total_tokens"))
+        .and_then(JsonValue::as_u64);
+    let cache_read = usage
+        .get("cacheReadTokens")
+        .or_else(|| usage.get("cache_read_tokens"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let cache_write = usage
+        .get("cacheWriteTokens")
+        .or_else(|| usage.get("cache_write_tokens"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+
+    let context_tokens = match prompt_tokens {
+        Some(tokens) if tokens > 0 => tokens,
+        _ if cache_read > 0 || cache_write > 0 => cache_read.saturating_add(cache_write),
+        _ => total_tokens?,
+    };
+    let model = candidate
+        .get("model")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(ToString::to_string);
+    Some((context_tokens, model))
+}
+
+/// Builds an `AgentContextSnapshot` from Grok Build `context_tokens` and optional `raw_model`.
+fn build_grok_context_snapshot(
+    context_tokens: u64,
+    raw_model: Option<String>,
+) -> AgentContextSnapshot {
+    let context_window = grok_context_window_for_model(raw_model.as_deref());
+    let model_label = raw_model
+        .as_deref()
+        .map(format_grok_model_label)
+        .filter(|label| !label.is_empty());
+    AgentContextSnapshot {
+        context_used_percent: compute_context_percent(context_tokens, context_window),
+        context_tokens,
+        context_window,
+        formatted_tokens: format_compact_tokens(context_tokens),
+        model_label,
+        effort_label: None,
+        raw_model,
+    }
+}
+
+/// Parses Grok Build `summary.json` (optional) and trailing `updates.jsonl` lines for the latest
+/// `turn_completed` usage and model metadata (`#486`).
+pub fn parse_grok_session_files(
+    summary_json: Option<&str>,
+    updates_jsonl_tail: &str,
+) -> Option<AgentContextSnapshot> {
+    let summary_model = summary_json.and_then(parse_grok_summary_model);
+    for line in updates_jsonl_tail.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(root) = parse_json(trimmed) else {
+            continue;
+        };
+        if let Some((context_tokens, turn_model)) = extract_grok_turn_usage(&root) {
+            let effective_model = turn_model.or(summary_model);
+            return Some(build_grok_context_snapshot(context_tokens, effective_model));
+        }
+    }
+    None
+}
+
+/// Parses the compact JSON payload emitted by `remote_grok_context_shell_snippet` under `===GROK_CONTEXT===`.
+fn parse_grok_remote_context(raw: &str) -> Option<AgentContextSnapshot> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let root = parse_json(trimmed).ok()?;
+    let summary_model = root
+        .get("current_model_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(ToString::to_string);
+    let turn = root.get("turn")?;
+    let (context_tokens, turn_model) = extract_grok_turn_usage(turn)?;
+    Some(build_grok_context_snapshot(
+        context_tokens,
+        turn_model.or(summary_model),
+    ))
+}
+
+/// Decodes percent-encoded UTF-8 sequences (e.g., `%2FUsers%2Falice%2Frepo` -> `/Users/alice/repo`).
+fn percent_decode_path(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                hex_nibble(bytes[idx + 1]),
+                hex_nibble(bytes[idx + 2]),
+            )
+        {
+            out.push((hi << 4) | lo);
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Converts one ASCII hex digit into its `0..=15` nibble value.
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Reads the newest Grok Build session under `$GROK_HOME/sessions/<url-encoded-cwd>/<uuid>/`
+/// (default `home_dir/.grok/sessions/`) matching `cwd` (symlink-safe) (`#486`).
+pub fn load_grok_session_context_from_home(
+    home_dir: &Path,
+    grok_home_env: Option<&str>,
+    cwd: &str,
+) -> Option<AgentContextSnapshot> {
+    let normalized_cwd = normalize_workspace_path_key(cwd);
+    if normalized_cwd.is_empty() {
+        return None;
+    }
+    let canonical_cwd = fs::canonicalize(normalized_cwd)
+        .ok()
+        .and_then(|path| path.to_str().map(ToString::to_string));
+    let canonical_norm = canonical_cwd.as_deref().map(normalize_workspace_path_key);
+    let sessions_root = grok_home_env
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| PathBuf::from(raw).join("sessions"))
+        .unwrap_or_else(|| home_dir.join(GROK_SESSIONS_RELATIVE_PATH));
+    if !sessions_root.is_dir() {
+        return None;
+    }
+
+    let Ok(ws_entries) = fs::read_dir(&sessions_root) else {
+        return None;
+    };
+    let mut session_dirs: Vec<(Option<SystemTime>, PathBuf)> = Vec::new();
+    for ws_entry in ws_entries.flatten() {
+        if !ws_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let Some(encoded_name) = ws_entry.file_name().to_str().map(ToString::to_string) else {
+            continue;
+        };
+        let decoded = percent_decode_path(&encoded_name);
+        if !workspace_paths_match(&decoded, normalized_cwd, canonical_norm) {
+            continue;
+        }
+        let Ok(uuid_entries) = fs::read_dir(ws_entry.path()) else {
+            continue;
+        };
+        for uuid_entry in uuid_entries.flatten() {
+            if !uuid_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let session_dir = uuid_entry.path();
+            let updates_mtime = fs::metadata(session_dir.join("updates.jsonl"))
+                .ok()
+                .and_then(|m| m.modified().ok());
+            let summary_mtime = fs::metadata(session_dir.join("summary.json"))
+                .ok()
+                .and_then(|m| m.modified().ok());
+            let newest = match (updates_mtime, summary_mtime) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if newest.is_some() {
+                session_dirs.push((newest, session_dir));
+            }
+        }
+    }
+    session_dirs.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    for (_, session_dir) in session_dirs.into_iter().take(4) {
+        let summary_text = fs::metadata(session_dir.join("summary.json"))
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() <= MAX_GROK_SUMMARY_FILE_BYTES)
+            .and_then(|_| fs::read_to_string(session_dir.join("summary.json")).ok());
+        let Some(updates_tail) =
+            read_file_tail_bounded(&session_dir.join("updates.jsonl"), AGY_TRANSCRIPT_TAIL_BYTES)
+        else {
+            continue;
+        };
+        if let Some(parsed) = parse_grok_session_files(summary_text.as_deref(), &updates_tail) {
             return Some(parsed);
         }
     }

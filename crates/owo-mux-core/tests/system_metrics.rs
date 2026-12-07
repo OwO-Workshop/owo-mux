@@ -3874,3 +3874,168 @@ fn codex_per_pane_binding_extracts_resume_uuid_lsof_fd_and_isolates_parallel_pan
     fs::remove_dir_all(&root)?;
     Ok(())
 }
+
+#[test]
+fn grok_model_windows_session_parser_remote_probe_and_status_bar_projection() -> TestResult {
+    use owo_mux_core::{
+        DetectedAgentKind, QuotaProvider, SessionTelemetry, StatusBarInput, StatusBarSettings,
+        UsageCacheState, build_remote_usage_cache_script_for_agent, format_grok_model_label,
+        grok_context_window_for_model, load_grok_session_context_from_home,
+        parse_collected_usage_and_context_output, parse_grok_session_files,
+        project_status_bar_for_agent, quota_provider_for_agent,
+    };
+
+    assert_eq!(
+        quota_provider_for_agent(DetectedAgentKind::Grok),
+        QuotaProvider::None
+    );
+
+    assert_eq!(grok_context_window_for_model(Some("grok-4.3")), 1_000_000);
+    assert_eq!(grok_context_window_for_model(Some("grok-4.20")), 1_000_000);
+    assert_eq!(grok_context_window_for_model(Some("grok-4.5")), 500_000);
+    assert_eq!(grok_context_window_for_model(Some("grok-4.6")), 500_000);
+    assert_eq!(grok_context_window_for_model(Some("grok-4.7")), 500_000);
+    assert_eq!(
+        grok_context_window_for_model(Some("grok-build-0.1")),
+        256_000
+    );
+    assert_eq!(grok_context_window_for_model(Some("grok-unknown")), 0);
+    assert_eq!(grok_context_window_for_model(None), 0);
+
+    assert_eq!(format_grok_model_label("grok-4.3"), "Grok 4.3");
+    assert_eq!(format_grok_model_label("grok-build-0.1"), "Grok Build 0.1");
+
+    let summary_json = r#"{"current_model_id":"grok-4.3","updated_at":"2026-12-07T12:00:00Z"}"#;
+    let updates_jsonl = "\
+{\"sessionUpdate\":\"message_chunk\",\"text\":\"hello\"}\n\
+{\"sessionUpdate\":\"turn_completed\",\"usage\":{\"promptTokens\":180000,\"completionTokens\":2400,\"totalTokens\":182400,\"cacheReadTokens\":50000,\"cacheWriteTokens\":10000}}\n";
+    let parsed = parse_grok_session_files(Some(summary_json), updates_jsonl)
+        .ok_or("expected parsed grok session")?;
+    assert_eq!(parsed.context_tokens, 180_000);
+    assert_eq!(parsed.context_window, 1_000_000);
+    assert_eq!(parsed.context_percent(), Some(18));
+    assert_eq!(parsed.model_label.as_deref(), Some("Grok 4.3"));
+    assert_eq!(parsed.raw_model.as_deref(), Some("grok-4.3"));
+
+    // Nested ACP params.update shape with explicit turn model overrides summary model.
+    let nested_updates = r#"{"params":{"update":{"sessionUpdate":"turn_completed","model":"grok-4.5","usage":{"promptTokens":125000,"totalTokens":130000}}}}"#;
+    let parsed_nested = parse_grok_session_files(Some(summary_json), nested_updates)
+        .ok_or("expected nested grok session")?;
+    assert_eq!(parsed_nested.context_window, 500_000);
+    assert_eq!(parsed_nested.context_percent(), Some(25));
+    assert_eq!(parsed_nested.model_label.as_deref(), Some("Grok 4.5"));
+
+    // Local directory loader with URL-encoded cwd under custom GROK_HOME.
+    let root = std::env::temp_dir().join(format!(
+        "owo-mux-grok-session-loader-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let repo_dir = root.join("work/my-repo");
+    fs::create_dir_all(&repo_dir)?;
+    let encoded_cwd = repo_dir
+        .to_string_lossy()
+        .replace('/', "%2F");
+    let grok_home = root.join("custom-grok-home");
+    let session_dir = grok_home
+        .join("sessions")
+        .join(&encoded_cwd)
+        .join("11111111-2222-4333-8444-555555555555");
+    fs::create_dir_all(&session_dir)?;
+    fs::write(session_dir.join("summary.json"), summary_json)?;
+    fs::write(session_dir.join("updates.jsonl"), updates_jsonl)?;
+
+    let loaded = load_grok_session_context_from_home(
+        &root,
+        Some(&grok_home.to_string_lossy()),
+        &repo_dir.to_string_lossy(),
+    )
+    .ok_or("expected loaded grok session")?;
+    assert_eq!(loaded.context_tokens, 180_000);
+    assert_eq!(loaded.context_percent(), Some(18));
+    assert_eq!(loaded.model_label.as_deref(), Some("Grok 4.3"));
+
+    // Remote SSH script & parser for ===GROK_CONTEXT===.
+    let script = build_remote_usage_cache_script_for_agent(
+        DetectedAgentKind::Grok,
+        Some("/Users/alice/repo"),
+        None,
+        None,
+        true,
+        false,
+    );
+    assert!(script.contains("===GROK_CONTEXT==="));
+    assert!(!script.contains("===USAGE==="));
+    let remote_out = "===EPOCH===\n1700000000\n===GROK_CONTEXT===\n{\"current_model_id\":\"grok-4.20\",\"turn\":{\"sessionUpdate\":\"turn_completed\",\"usage\":{\"promptTokens\":300000,\"totalTokens\":305000}}}\n";
+    let remote_parsed = parse_collected_usage_and_context_output(remote_out, 1);
+    let remote_ctx = remote_parsed
+        .grok_context
+        .ok_or("expected remote grok_context")?;
+    assert_eq!(remote_ctx.context_percent(), Some(30));
+    assert_eq!(remote_ctx.context_tokens, 300_000);
+    assert_eq!(remote_ctx.model_label.as_deref(), Some("Grok 4.20"));
+
+    // Status bar projection: full telemetry, tokens-only, and empty (omits ctx -- and plan quota).
+    let settings = StatusBarSettings::default();
+    let fresh_usage = UsageCacheState::Available(AgentUsageMetrics {
+        epoch_secs: 1_000,
+        five_hour_percent: 22.0,
+        five_hour_reset: "3h".into(),
+        seven_day_percent: 45.0,
+        seven_day_reset: "5d".into(),
+        pace_percent: 4,
+        five_hour_disabled: false,
+    });
+    let grok_full = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings,
+            telemetry: SessionTelemetry {
+                model_label: Some("Grok 4.3".into()),
+                context_used_percent: Some(18),
+                context_tokens: Some(180_000),
+                active_subagents: Some(2),
+                ..SessionTelemetry::default()
+            },
+            usage: &fresh_usage,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::Grok,
+        None,
+        Some("Gem"),
+    )
+    .ok_or("expected grok status bar view")?;
+    assert_eq!(
+        grok_full.plain_text(),
+        "Grok 4.3 · ctx 18% 180k · ⚡ 2 · CPU -- · RAM -- · Disk --"
+    );
+
+    let grok_no_ctx = project_status_bar_for_agent(
+        &StatusBarInput {
+            settings,
+            telemetry: SessionTelemetry {
+                model_label: Some("Grok 4.3".into()),
+                ..SessionTelemetry::default()
+            },
+            usage: &UsageCacheState::Missing,
+            now_epoch_secs: 1_010,
+            keep_alive_enabled: false,
+            active_host_label: None,
+            system_metrics: None,
+        },
+        DetectedAgentKind::Grok,
+        None,
+        None,
+    )
+    .ok_or("expected grok view without placeholder")?;
+    assert_eq!(
+        grok_no_ctx.plain_text(),
+        "Grok 4.3 · CPU -- · RAM -- · Disk --",
+        "Grok must omit ctx -- and plan n/a placeholders when unavailable"
+    );
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}

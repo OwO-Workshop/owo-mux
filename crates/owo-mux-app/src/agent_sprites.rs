@@ -163,6 +163,7 @@ pub fn render_agent_buddy_bgra(
         DetectedAgentKind::GeminiAntigravity => render_gemini_star_bgra(pose, frame, false),
         DetectedAgentKind::GeminiCli => render_gemini_star_bgra(pose, frame, true),
         DetectedAgentKind::Codex => render_codex_knot_bgra(pose, frame),
+        DetectedAgentKind::Grok => render_grok_slash_bgra(pose, frame),
         DetectedAgentKind::OpenCli => render_open_cli_buddy_bgra(pose, frame),
         DetectedAgentKind::Shell => render_shell_buddy_bgra(pose, frame),
     }
@@ -691,6 +692,81 @@ fn render_codex_knot_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
             r = lerp(r, WHITE_COLOR[0], hub_cov * 0.85);
             g = lerp(g, WHITE_COLOR[1], hub_cov * 0.85);
             b = lerp(b, WHITE_COLOR[2], hub_cov * 0.85);
+        }
+
+        r *= badge.luma_scale;
+        g *= badge.luma_scale;
+        b *= badge.luma_scale;
+
+        let body_r = lerp(ink_dim[0], r, fill_cov);
+        let body_g = lerp(ink_dim[1], g, fill_cov);
+        let body_b = lerp(ink_dim[2], b, fill_cov);
+        composite_over(
+            out_r, out_g, out_b, out_a, body_r, body_g, body_b, outer_cov,
+        );
+    })
+}
+
+/// Renders the xAI Grok Build orbital slash mark (`Grok`: dark obsidian disc with silver ring and bright diagonal slash).
+fn render_grok_slash_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
+    const GROK_CORE: [f32; 3] = [34.0 / 255.0, 38.0 / 255.0, 48.0 / 255.0];
+    const GROK_SILVER: [f32; 3] = [212.0 / 255.0, 220.0 / 255.0, 234.0 / 255.0];
+    const GROK_GLOW: [f32; 3] = [248.0 / 255.0, 250.0 / 255.0, 1.0];
+
+    let phase = (frame as f32 / FRAME_COUNT_F32) * TAU;
+    let sin_p = phase.sin();
+    let cos_p = phase.cos();
+    let badge = pose_badge_params(pose, frame);
+
+    let (dx, dy) = match pose {
+        BuddyPose::Typing => (0.0, sin_p * 1.5),
+        BuddyPose::Waving => (0.0, SDF_WAVING_DY[frame]),
+        BuddyPose::Snoozing => (0.0, 2.0 + sin_p * 0.8),
+        BuddyPose::Alarmed => (SDF_ALARMED_DX[frame], SDF_ALARMED_DY[frame]),
+    };
+    let cx = CANVAS_CENTER_PX + dx;
+    let cy = CANVAS_CENTER_PX + 2.0 + dy;
+
+    let ink_dim = [
+        INK_COLOR[0] * badge.luma_scale,
+        INK_COLOR[1] * badge.luma_scale,
+        INK_COLOR[2] * badge.luma_scale,
+    ];
+
+    render_bgra64_with_badge(pose, badge, |_, _, fx, fy, out_r, out_g, out_b, out_a| {
+        let lx = fx - cx;
+        let ly = fy - cy;
+        if lx.abs() > CODEX_BBOX_HALF_EXTENT_PX || ly.abs() > CODEX_BBOX_HALF_EXTENT_PX {
+            return;
+        }
+
+        let disc_d = sd_circle(lx, ly, 16.5);
+        let slash_d = sd_segment(lx, ly, -12.5, 13.5, 13.5, -13.5) - 2.3;
+        let shape_d = disc_d.min(slash_d);
+        let outer_cov = aa_coverage(shape_d - OUTLINE_WIDTH_PX);
+        if outer_cov <= 0.0 {
+            return;
+        }
+        let fill_cov = aa_coverage(shape_d);
+
+        let beam = ((lx * cos_p + ly * sin_p) * 0.06 + 0.5).clamp(0.0, 1.0);
+        let mut r = lerp(GROK_CORE[0], GROK_SILVER[0], beam * 0.22);
+        let mut g = lerp(GROK_CORE[1], GROK_SILVER[1], beam * 0.22);
+        let mut b = lerp(GROK_CORE[2], GROK_SILVER[2], beam * 0.22);
+
+        let ring_d = (sd_circle(lx, ly, 11.2)).abs() - 2.1;
+        let ring_cov = aa_coverage(ring_d) * aa_coverage(disc_d);
+        if ring_cov > 0.0 {
+            r = lerp(r, GROK_SILVER[0], ring_cov * 0.9);
+            g = lerp(g, GROK_SILVER[1], ring_cov * 0.9);
+            b = lerp(b, GROK_SILVER[2], ring_cov * 0.9);
+        }
+
+        let slash_cov = aa_coverage(slash_d);
+        if slash_cov > 0.0 {
+            r = lerp(r, GROK_GLOW[0], slash_cov);
+            g = lerp(g, GROK_GLOW[1], slash_cov);
+            b = lerp(b, GROK_GLOW[2], slash_cov);
         }
 
         r *= badge.luma_scale;

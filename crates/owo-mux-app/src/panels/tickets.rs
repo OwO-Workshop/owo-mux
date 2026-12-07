@@ -3012,7 +3012,8 @@ prompt_args = ["--work", "{prompt}"]
         assert_eq!(
             pill_ids,
             vec![
-                "agy", "claude", "codex", "opencode", "goose", "crush", "aider", "zsh", "mybot"
+                "agy", "claude", "codex", "grok", "opencode", "goose", "crush", "aider", "zsh",
+                "mybot"
             ]
         );
         let mybot_pill = pills

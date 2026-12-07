@@ -23,7 +23,8 @@ use owo_mux_core::{
     load_claude_hook_telemetry_from_home, load_claude_session_context_from_home,
     load_claude_transcript_tail_from_home, load_codex_session_telemetry_from_home_with_session,
     load_codex_session_telemetry_from_rollout_path,
-    load_gemini_cli_session_context_from_home, load_usage_cache_from_env,
+    load_gemini_cli_session_context_from_home, load_grok_session_context_from_home,
+    load_usage_cache_from_env,
     parse_agy_usage_pools_json, parse_collected_metrics_output_with_agy,
     parse_collected_usage_and_context_output, parse_daily_audit_log, parse_df_storage,
     parse_ps_memory_by_process, parse_remote_daily_audit_output, parse_top_cpu_usage,
@@ -886,6 +887,13 @@ pub(crate) fn read_local_agent_context_and_codex_quota(
             load_gemini_cli_session_context_from_home(home_path, cwd),
             None,
         ),
+        DetectedAgentKind::Grok => {
+            let grok_home = std::env::var("GROK_HOME").ok();
+            (
+                load_grok_session_context_from_home(home_path, grok_home.as_deref(), cwd),
+                None,
+            )
+        }
         DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => (None, None),
     }
 }
@@ -962,6 +970,7 @@ pub fn collect_provider_usage_and_agent_context_for_host(
                         | DetectedAgentKind::Codex
                         | DetectedAgentKind::ClaudeCode
                         | DetectedAgentKind::GeminiCli
+                        | DetectedAgentKind::Grok
                 );
             if !want_agy_usage && !want_claude_usage && !want_codex_usage && !want_context {
                 return Ok((ProviderQuotaResult::None, now_epoch_secs, None));
@@ -1000,6 +1009,7 @@ pub fn collect_provider_usage_and_agent_context_for_host(
                     .and_then(|t| t.context.clone()),
                 DetectedAgentKind::ClaudeCode => probe.claude_context,
                 DetectedAgentKind::GeminiCli => probe.gemini_context,
+                DetectedAgentKind::Grok => probe.grok_context,
                 DetectedAgentKind::OpenCli | DetectedAgentKind::Shell => None,
             };
             let quota = if !collect_usage {

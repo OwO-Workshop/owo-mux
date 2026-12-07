@@ -8955,7 +8955,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Returns `true` when `agent` has a structured local/remote store reader (`agy`, `codex`, `claude`, `gemini`).
+    /// Returns `true` when `agent` has a structured local/remote store reader (`agy`, `codex`, `claude`, `gemini`, `grok`).
     const fn supports_structured_context_probe(agent: DetectedAgentKind) -> bool {
         matches!(
             agent,
@@ -8963,6 +8963,7 @@ impl CockpitShell {
                 | DetectedAgentKind::Codex
                 | DetectedAgentKind::ClaudeCode
                 | DetectedAgentKind::GeminiCli
+                | DetectedAgentKind::Grok
         )
     }
 

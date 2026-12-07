@@ -26,6 +26,8 @@ const STATUSLINE_KEYWORDS: &[&str] = &[
     "context",
     "claude",
     "codex",
+    "grok",
+    "grok-build",
     "agy",
     "antigravity",
     "opencode",
@@ -168,6 +170,21 @@ pub fn parse_footer_telemetry_and_agent_with_keywords(
             result.telemetry.context_used_percent =
                 parse_context_used_percent_line(&lower, statusline_row);
         }
+        if (result.telemetry.context_used_percent.is_none()
+            || result.telemetry.context_tokens.is_none())
+            && let Some((ratio_pct, used_tokens, window_tokens)) =
+                parse_token_ratio_line(&lower, statusline_row)
+        {
+            if result.telemetry.context_used_percent.is_none() {
+                result.telemetry.context_used_percent = Some(ratio_pct);
+            }
+            if result.telemetry.context_tokens.is_none() {
+                result.telemetry.context_tokens = Some(used_tokens);
+            }
+            if result.telemetry.context_window.is_none() {
+                result.telemetry.context_window = Some(window_tokens);
+            }
+        }
         if explicit_subagents.is_none() {
             explicit_subagents = parse_active_subagents_line(&lower, statusline_row);
         }
@@ -204,6 +221,149 @@ fn parse_context_used_percent_line(lower: &str, statusline_row: bool) -> Option<
         return Some(percent);
     }
     parse_percent_suffix_line(lower, statusline_row)
+}
+
+/// Parses `<used>[k|m] / <window>(k|m)` token ratios (e.g., Grok Build's `18k / 1.0M` or `120k / 500k`)
+/// on statusline rows or standalone ratio lines, returning `(used_percent, used_tokens, window_tokens)`.
+fn parse_token_ratio_line(lower: &str, statusline_row: bool) -> Option<(u8, u64, u64)> {
+    if is_diff_or_code_comment_line(lower) {
+        return None;
+    }
+    let bytes = lower.as_bytes();
+    for (slash_idx, _) in lower.match_indices('/') {
+        // Reject filesystem paths and URLs like `foo/bar` or `https://...` by requiring no adjacent `/`.
+        if (slash_idx > 0 && bytes[slash_idx - 1] == b'/')
+            || bytes.get(slash_idx + 1) == Some(&b'/')
+        {
+            continue;
+        }
+        let Some((used_tokens, lhs_start)) = parse_compact_token_before_slash(lower, slash_idx)
+        else {
+            continue;
+        };
+        let rhs_start = skip_ascii_spaces(bytes, slash_idx + 1);
+        let Some((window_tokens, rhs_end)) = parse_compact_token_at_start(&lower[rhs_start..], true)
+        else {
+            continue;
+        };
+        if window_tokens == 0 || used_tokens > window_tokens.saturating_mul(2) {
+            continue;
+        }
+        let standalone = lhs_start == 0 && lower[rhs_start + rhs_end..].trim().is_empty();
+        if !statusline_row && !standalone {
+            continue;
+        }
+        let rounded_pct = ((used_tokens.saturating_mul(100))
+            .saturating_add(window_tokens / 2)
+            / window_tokens)
+            .min(u64::from(MAX_PERCENT_VALUE)) as u8;
+        return Some((rounded_pct, used_tokens, window_tokens));
+    }
+    None
+}
+
+/// Parses `<N>[.<M>][k|m]` immediately preceding `/` at `slash_idx`, returning `(tokens, start_byte)`.
+fn parse_compact_token_before_slash(lower: &str, slash_idx: usize) -> Option<(u64, usize)> {
+    let bytes = lower.as_bytes();
+    let mut end = slash_idx;
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    let (unit_scale, num_end) = match bytes[end - 1] {
+        b'k' => (1_000u64, end - 1),
+        b'm' => (1_000_000u64, end - 1),
+        _ => (1u64, end),
+    };
+    let mut cursor = num_end;
+    while cursor > 0 && bytes[cursor - 1].is_ascii_digit() {
+        cursor -= 1;
+    }
+    if cursor == num_end {
+        return None;
+    }
+    let (whole_start, whole_end, frac_str) = if cursor > 0 && bytes[cursor - 1] == b'.' {
+        let frac_start = cursor;
+        let mut whole_cursor = cursor - 1;
+        while whole_cursor > 0 && bytes[whole_cursor - 1].is_ascii_digit() {
+            whole_cursor -= 1;
+        }
+        if whole_cursor == cursor - 1 {
+            return None;
+        }
+        (
+            whole_cursor,
+            cursor - 1,
+            Some(&lower[frac_start..num_end]),
+        )
+    } else {
+        (cursor, num_end, None)
+    };
+    if !has_valid_number_left_boundary(bytes, whole_start) {
+        return None;
+    }
+    let tokens = scale_decimal_tokens(&lower[whole_start..whole_end], frac_str, unit_scale)?;
+    Some((tokens, whole_start))
+}
+
+/// Parses `<N>[.<M>](k|m)` starting at byte 0 of `input`, returning `(tokens, bytes_consumed)`.
+fn parse_compact_token_at_start(input: &str, require_unit: bool) -> Option<(u64, usize)> {
+    let bytes = input.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == 0 {
+        return None;
+    }
+    let whole_str = &input[..idx];
+    let mut frac_str: Option<&str> = None;
+    if bytes.get(idx) == Some(&b'.') {
+        let frac_start = idx + 1;
+        let mut frac_end = frac_start;
+        while frac_end < bytes.len() && bytes[frac_end].is_ascii_digit() {
+            frac_end += 1;
+        }
+        if frac_end == frac_start {
+            return None;
+        }
+        frac_str = Some(&input[frac_start..frac_end]);
+        idx = frac_end;
+    }
+    let (unit_scale, consumed) = match bytes.get(idx) {
+        Some(b'k') => (1_000u64, idx + 1),
+        Some(b'm') => (1_000_000u64, idx + 1),
+        _ if !require_unit => (1u64, idx),
+        _ => return None,
+    };
+    if !has_right_word_boundary(bytes, consumed) {
+        return None;
+    }
+    let tokens = scale_decimal_tokens(whole_str, frac_str, unit_scale)?;
+    Some((tokens, consumed))
+}
+
+/// Converts `<whole>[.<frac>] * unit_scale` into an integer token count without floating-point drift.
+fn scale_decimal_tokens(whole_str: &str, frac_str: Option<&str>, unit_scale: u64) -> Option<u64> {
+    let whole = whole_str.parse::<u64>().ok()?;
+    let mut total = whole.checked_mul(unit_scale)?;
+    if let Some(frac) = frac_str {
+        if unit_scale == 1 {
+            return None;
+        }
+        let mut place = unit_scale / 10;
+        for byte in frac.bytes() {
+            if place == 0 {
+                break;
+            }
+            let digit = u64::from(byte.checked_sub(b'0')?);
+            total = total.checked_add(digit.checked_mul(place)?)?;
+            place /= 10;
+        }
+    }
+    Some(total)
 }
 
 /// Matches `ctx <N>%`, `ctx: <N>%`, `ctx <N.M>%`, and `context: <N>%` (inverting to `100 - N` when followed by `left`),

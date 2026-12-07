@@ -40,6 +40,7 @@ fn pack3_agent_registry_wire_ids_dense_indices_and_context_resolution() -> TestR
             DetectedAgentKind::GeminiAntigravity,
             DetectedAgentKind::GeminiCli,
             DetectedAgentKind::Codex,
+            DetectedAgentKind::Grok,
             DetectedAgentKind::OpenCli,
             DetectedAgentKind::Shell,
         ]
@@ -91,6 +92,32 @@ fn pack3_agent_registry_wire_ids_dense_indices_and_context_resolution() -> TestR
     assert_eq!(
         BuddyIconId::Agent(DetectedAgentKind::OpenCli).wire_id(),
         "agent:open_cli"
+    );
+    assert_eq!(
+        BuddyIconId::Agent(DetectedAgentKind::Grok).wire_id(),
+        "agent:grok"
+    );
+    assert_eq!(DetectedAgentKind::parse("grok"), Ok(DetectedAgentKind::Grok));
+    assert_eq!(
+        DetectedAgentKind::parse("grok-build"),
+        Ok(DetectedAgentKind::Grok)
+    );
+    assert_eq!(
+        classify_foreground_command("grok"),
+        CommandClassification::Agent(DetectedAgentKind::Grok)
+    );
+    assert_eq!(
+        classify_foreground_command("/opt/homebrew/bin/grok-build"),
+        CommandClassification::Agent(DetectedAgentKind::Grok)
+    );
+    assert_eq!(
+        classify_title("Grok Build — owo-mux"),
+        Some(DetectedAgentKind::Grok)
+    );
+    assert_eq!(
+        parse_footer_telemetry_and_agent(&["grok-4.3 · 18k / 1.0M · ~/repo".to_string()])
+            .detected_agent,
+        Some(DetectedAgentKind::Grok)
     );
     assert_eq!(
         BuddyIconId::parse_wire_id("agent:opencode"),
