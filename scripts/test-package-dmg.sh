@@ -121,6 +121,13 @@ test_info_plist_valid_and_required_keys() {
     assert_eq "$(plist_value "${plist}" LSApplicationCategoryType)" "public.app-category.developer-tools" "LSApplicationCategoryType"
     assert_eq "$(plist_value "${plist}" LSMinimumSystemVersion)" "13.0" "LSMinimumSystemVersion"
     assert_eq "$(plist_value "${plist}" NSHighResolutionCapable)" "true" "NSHighResolutionCapable"
+    assert_eq "$(plist_value "${plist}" OwOComponent:product_id)" "mux" "OwOComponent.product_id"
+    assert_eq "$(plist_value "${plist}" OwOComponent:schema_version)" "1" "OwOComponent.schema_version"
+    assert_eq "$(plist_value "${plist}" OwOComponent:socket_path)" \~"/Library/Application Support/owo/mux/control.sock" "OwOComponent.socket_path"
+    assert_eq "$(plist_value "${plist}" OwOComponent:capabilities:0)" "terminal-mux" "OwOComponent.capabilities[0]"
+    assert_eq "$(plist_value "${plist}" OwOComponent:capabilities:1)" "webview-host" "OwOComponent.capabilities[1]"
+    assert_eq "$(plist_value "${plist}" OwOComponent:capabilities:2)" "control-rpc" "OwOComponent.capabilities[2]"
+    assert_eq "$(plist_value "${plist}" OwOComponent:capabilities:3)" "external-app-dock" "OwOComponent.capabilities[3]"
 }
 
 test_icon_swift_generates_iconset_backgrounds_and_logo() {
@@ -234,6 +241,8 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
     assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleIdentifier)" "dev.constdecimalserrno.owo-mux" "bundle id"
     assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleShortVersionString)" "0.2.3" "short version strips leading v"
     assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleVersion)" "0.2.3" "bundle version strips leading v"
+    assert_eq "$(plist_value "${app}/Contents/Info.plist" OwOComponent:product_id)" "mux" "packaged OwOComponent.product_id"
+    assert_eq "$(plist_value "${app}/Contents/Info.plist" OwOComponent:schema_version)" "1" "packaged OwOComponent.schema_version"
 
     local icns_magic
     icns_magic="$(head -c 4 "${app}/Contents/Resources/AppIcon.icns")"
@@ -390,6 +399,7 @@ EOF
     local expected_ordered=(
         "codesign [--force] [--deep] [--options] [runtime] [--timestamp] [--sign] [Developer ID Application: Test (TEAM123)]"
         "codesign [--verify] [--deep] [--strict]"
+        "codesign [-d] [--entitlements] [-] [--xml] [--]"
         "codesign [--force] [--timestamp] [--sign] [Developer ID Application: Test (TEAM123)]"
         "codesign [--verify] [--deep] [--strict]"
         "xcrun [notarytool] [submit]"
@@ -408,9 +418,9 @@ EOF
     for line_num in "${!expected_ordered[@]}"; do
         assert_contains "${actual_lines[${line_num}]}" "${expected_ordered[${line_num}]}" "ordered call #$((line_num + 1))"
     done
-    assert_contains "${actual_lines[4]}" "[--key] [${fake_key}] [--key-id] [KEY123] [--issuer] [ISSUER123] [--wait] [--output-format] [json]" "notarytool API key flags"
-    assert_contains "${actual_lines[5]}" "OwOMux-1.0.0-arm64.dmg]" "staple dmg"
-    assert_contains "${actual_lines[6]}" "OwO Mux.app]" "staple app"
+    assert_contains "${actual_lines[5]}" "[--key] [${fake_key}] [--key-id] [KEY123] [--issuer] [ISSUER123] [--wait] [--output-format] [json]" "notarytool API key flags"
+    assert_contains "${actual_lines[6]}" "OwOMux-1.0.0-arm64.dmg]" "staple dmg"
+    assert_contains "${actual_lines[7]}" "OwO Mux.app]" "staple app"
     assert_file_exists "${dir}/out1/OwOMux-1.0.0-arm64.dmg"
     (cd "${dir}/out1" && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
 
@@ -527,6 +537,128 @@ EOF
     assert_eq "${status}" "1" "regular file --out-dir exit code"
 }
 
+make_dummy_app_bundle() {
+    local app_path="$1"
+    mkdir -p "${app_path}/Contents/MacOS"
+    cp "${REPO_ROOT}/packaging/Info.plist" "${app_path}/Contents/Info.plist"
+    cp /usr/bin/true "${app_path}/Contents/MacOS/owo-mux"
+    chmod 0755 "${app_path}/Contents/MacOS/owo-mux"
+}
+
+test_zero_network_entitlements_lint() {
+    local dir="$1"
+
+    # Case 1: Real ad-hoc signed bundle with zero entitlements passes lint
+    local clean_app="${dir}/Clean.app"
+    make_dummy_app_bundle "${clean_app}"
+    codesign --force --sign - "${clean_app}" >/dev/null 2>&1
+    "${REPO_ROOT}/scripts/package-dmg.sh" --lint-entitlements "${clean_app}" >/dev/null
+
+    # Case 2: Real bundle carrying com.apple.security.network.client is rejected
+    local client_app="${dir}/NetClient.app"
+    local client_ent="${dir}/net-client.entitlements"
+    make_dummy_app_bundle "${client_app}"
+    cat > "${client_ent}" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.network.client</key>
+	<true/>
+</dict>
+</plist>
+EOF
+    codesign --force --sign - --entitlements "${client_ent}" "${client_app}" >/dev/null 2>&1
+    local status=0 err_file="${dir}/client.err"
+    "${REPO_ROOT}/scripts/package-dmg.sh" --lint-entitlements "${client_app}" >/dev/null 2>"${err_file}" || status=$?
+    assert_eq "${status}" "1" "network.client bundle exit code"
+    assert_contains "$(cat "${err_file}")" "com.apple.security.network.client" "network.client error message"
+
+    # Case 3: Real bundle carrying com.apple.security.network.server is rejected
+    local server_app="${dir}/NetServer.app"
+    local server_ent="${dir}/net-server.entitlements"
+    make_dummy_app_bundle "${server_app}"
+    cat > "${server_ent}" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.network.server</key>
+	<true/>
+</dict>
+</plist>
+EOF
+    codesign --force --sign - --entitlements "${server_ent}" "${server_app}" >/dev/null 2>&1
+    status=0
+    local server_err="${dir}/server.err"
+    "${REPO_ROOT}/scripts/package-dmg.sh" --lint-entitlements "${server_app}" >/dev/null 2>"${server_err}" || status=$?
+    assert_eq "${status}" "1" "network.server bundle exit code"
+    assert_contains "$(cat "${server_err}")" "com.apple.security.network.server" "network.server error message"
+
+    # Case 4: Missing bundle path fails closed
+    status=0
+    "${REPO_ROOT}/scripts/package-dmg.sh" --lint-entitlements "${dir}/DoesNotExist.app" >/dev/null 2>&1 || status=$?
+    assert_eq "${status}" "1" "missing bundle path exit code"
+
+    # Case 5: End-to-end package-dmg.sh fails closed when codesign -d reports network.client
+    local dummy_bin="${dir}/owo-mux"
+    local mock_bin="${dir}/mock-bin"
+    mkdir -p "${mock_bin}"
+    cp /usr/bin/true "${dummy_bin}"
+    chmod 0755 "${dummy_bin}"
+    cat > "${mock_bin}/codesign" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-d" ]]; then
+    if [[ "${MOCK_CODESIGN_DUMP_FAIL:-0}" == "1" ]]; then
+        echo "codesign: mock dump failure" >&2
+        exit 1
+    fi
+    cat <<'XML'
+<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.network.client</key><true/></dict></plist>
+XML
+    exit 0
+fi
+exit 0
+EOF
+    chmod 0755 "${mock_bin}/codesign"
+
+    status=0
+    local e2e_err="${dir}/e2e-net.err"
+    CI=true \
+    OWO_MUX_TMPDIR="${dir}/tmp-e2e1" \
+    OWO_MUX_CODESIGN_BIN="${mock_bin}/codesign" \
+        "${REPO_ROOT}/scripts/package-dmg.sh" \
+            --no-build \
+            --bin "${dummy_bin}" \
+            --version "0.2.4" \
+            --out-dir "${dir}/out-e2e1" >/dev/null 2>"${e2e_err}" || status=$?
+    assert_eq "${status}" "1" "e2e package-dmg network.client exit code"
+    assert_contains "$(cat "${e2e_err}")" "com.apple.security.network.client" "e2e network.client error message"
+    if [[ -e "${dir}/out-e2e1/OwOMux-0.2.4-arm64.dmg" ]]; then
+        echo "  expected no DMG published when entitlements lint fails" >&2
+        return 1
+    fi
+
+    # Case 6: End-to-end package-dmg.sh fails closed when codesign -d exits non-zero
+    status=0
+    local dump_err="${dir}/e2e-dump-fail.err"
+    CI=true \
+    MOCK_CODESIGN_DUMP_FAIL="1" \
+    OWO_MUX_TMPDIR="${dir}/tmp-e2e2" \
+    OWO_MUX_CODESIGN_BIN="${mock_bin}/codesign" \
+        "${REPO_ROOT}/scripts/package-dmg.sh" \
+            --no-build \
+            --bin "${dummy_bin}" \
+            --version "0.2.5" \
+            --out-dir "${dir}/out-e2e2" >/dev/null 2>"${dump_err}" || status=$?
+    assert_eq "${status}" "1" "e2e codesign dump failure exit code"
+    assert_contains "$(cat "${dump_err}")" "mock dump failure" "e2e codesign dump failure surfaces stderr"
+    if [[ -e "${dir}/out-e2e2/OwOMux-0.2.5-arm64.dmg" ]]; then
+        echo "  expected no DMG published when codesign dump fails" >&2
+        return 1
+    fi
+}
+
 if [[ "${1:-}" == "--run-single" ]]; then
     test_name="$2"
     workdir="$3"
@@ -551,6 +683,7 @@ run_test test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums
 run_test test_package_dmg_require_signing_fails_closed
 run_test test_package_dmg_signed_mode_invokes_codesign_notary_stapler_spctl
 run_test test_package_dmg_default_build_and_cli_validation
+run_test test_zero_network_entitlements_lint
 
 printf '\nSummary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
 if [[ "${FAIL_COUNT}" -ne 0 ]]; then

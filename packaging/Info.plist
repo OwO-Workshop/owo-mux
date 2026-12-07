@@ -24,5 +24,21 @@
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>OwOComponent</key>
+	<dict>
+		<key>product_id</key>
+		<string>mux</string>
+		<key>schema_version</key>
+		<integer>1</integer>
+		<key>socket_path</key>
+		<string>~/Library/Application Support/owo/mux/control.sock</string>
+		<key>capabilities</key>
+		<array>
+			<string>terminal-mux</string>
+			<string>webview-host</string>
+			<string>control-rpc</string>
+			<string>external-app-dock</string>
+		</array>
+	</dict>
 </dict>
 </plist>

@@ -24,14 +24,16 @@ usage() {
     cat >&2 <<USAGE
 Usage:
   $0 [--version <ver>] [--out-dir <dir>] [--bin <path>] [--no-build] [--require-signing]
+  $0 --lint-entitlements <app-bundle>
 
 Options:
-  --version <ver>    Release version string (default: workspace.package.version from Cargo.toml)
-  --out-dir <dir>    Output directory for .app, .dmg, and SHA256SUMS.txt (default: <repo>/dist)
-  --bin <path>       Use an already-built owo-mux binary (implies skipping cargo build)
-  --no-build         Skip cargo build and package an existing binary (--bin or release target)
-  --require-signing  Fail closed unless Developer ID identity and notarization credentials are configured
-  -h, --help         Print this help message
+  --version <ver>              Release version string (default: workspace.package.version from Cargo.toml)
+  --out-dir <dir>              Output directory for .app, .dmg, and SHA256SUMS.txt (default: <repo>/dist)
+  --bin <path>                 Use an already-built owo-mux binary (implies skipping cargo build)
+  --no-build                   Skip cargo build and package an existing binary (--bin or release target)
+  --require-signing            Fail closed unless Developer ID identity and notarization credentials are configured
+  --lint-entitlements <bundle> Verify an .app bundle holds zero network entitlements and exit
+  -h, --help                   Print this help message
 USAGE
 }
 
@@ -54,6 +56,7 @@ OUT_DIR=""
 BIN_PATH=""
 NO_BUILD=0
 REQUIRE_SIGNING=0
+LINT_ENTITLEMENTS_TARGET=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -81,6 +84,11 @@ while [[ $# -gt 0 ]]; do
             REQUIRE_SIGNING=1
             shift
             ;;
+        --lint-entitlements)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --lint-entitlements requires a non-empty value" >&2; usage; exit 2; }
+            LINT_ENTITLEMENTS_TARGET="$2"
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -92,6 +100,47 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+CODESIGN_BIN="${OWO_MUX_CODESIGN_BIN:-codesign}"
+
+need_cmd() {
+    local cmd="$1"
+    if [[ "${cmd}" == */* ]]; then
+        [[ -x "${cmd}" ]] || { echo "error: required executable not found: ${cmd}" >&2; exit 1; }
+    else
+        command -v "${cmd}" >/dev/null 2>&1 || { echo "error: required command not found in PATH: ${cmd}" >&2; exit 1; }
+    fi
+}
+
+lint_zero_network_entitlements() {
+    local target="$1"
+    if [[ ! -d "${target}" ]]; then
+        echo "error: entitlements lint target bundle not found: ${target}" >&2
+        return 1
+    fi
+
+    local ent_xml=""
+    if ! ent_xml="$("${CODESIGN_BIN}" -d --entitlements - --xml -- "${target}" 2>&1)"; then
+        echo "error: codesign entitlements inspection failed for ${target}: ${ent_xml}" >&2
+        return 1
+    fi
+
+    local forbidden
+    for forbidden in \
+        "com.apple.security.network.client" \
+        "com.apple.security.network.server"; do
+        if [[ "${ent_xml}" == *"<key>${forbidden}</key>"* ]]; then
+            echo "error: forbidden Zone B1 network entitlement '${forbidden}' found in ${target}" >&2
+            return 1
+        fi
+    done
+}
+
+if [[ -n "${LINT_ENTITLEMENTS_TARGET}" ]]; then
+    need_cmd "${CODESIGN_BIN}"
+    lint_zero_network_entitlements "${LINT_ENTITLEMENTS_TARGET}"
+    exit 0
+fi
 
 SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
@@ -161,19 +210,9 @@ else
     TMP_ROOT="/tmp"
 fi
 
-CODESIGN_BIN="${OWO_MUX_CODESIGN_BIN:-codesign}"
 XCRUN_BIN="${OWO_MUX_XCRUN_BIN:-xcrun}"
 SPCTL_BIN="${OWO_MUX_SPCTL_BIN:-spctl}"
 CREATE_DMG_BIN="${OWO_MUX_CREATE_DMG_BIN:-create-dmg}"
-
-need_cmd() {
-    local cmd="$1"
-    if [[ "${cmd}" == */* ]]; then
-        [[ -x "${cmd}" ]] || { echo "error: required executable not found: ${cmd}" >&2; exit 1; }
-    else
-        command -v "${cmd}" >/dev/null 2>&1 || { echo "error: required command not found in PATH: ${cmd}" >&2; exit 1; }
-    fi
-}
 
 for cmd in swift iconutil tiffutil hdiutil "${CODESIGN_BIN}" plutil shasum xattr ditto; do
     need_cmd "${cmd}"
@@ -356,6 +395,7 @@ else
     "${CODESIGN_BIN}" --force --sign - "${APP_BUNDLE}"
 fi
 "${CODESIGN_BIN}" --verify --deep --strict "${APP_BUNDLE}"
+lint_zero_network_entitlements "${APP_BUNDLE}"
 
 mkdir -p "${DMG_SRC}/.background"
 ditto "${APP_BUNDLE}" "${DMG_SRC}/${APP_NAME}.app"
