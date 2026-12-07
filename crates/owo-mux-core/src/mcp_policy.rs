@@ -311,6 +311,11 @@ pub fn parse_mcp_policy_toml(content: &str) -> Result<McpPolicyFile, String> {
             }
             section = header.to_string();
             if section == "services.mux" {
+                if seen_mux_section {
+                    return Err(format!(
+                        "mcp-policy.toml line {line_no}: duplicate `[services.mux]` section"
+                    ));
+                }
                 seen_mux_section = true;
             }
             continue;
@@ -440,7 +445,14 @@ pub fn parse_mcp_policy_toml(content: &str) -> Result<McpPolicyFile, String> {
                     ));
                 }
             },
-            _ => {}
+            "services" | "profiles" => {
+                return Err(format!(
+                    "mcp-policy.toml line {line_no}: unexpected key `{key}` directly under `[{section}]` (use subtables)"
+                ));
+            }
+            _ => {
+                validate_foreign_policy_entry(key, val, line_no)?;
+            }
         }
     }
 
@@ -509,6 +521,33 @@ fn parse_policy_tier_value(raw: &str, key: &str, line_no: usize) -> Result<McpPo
             "mcp-policy.toml line {line_no}: invalid `{key}` value `{text}` (expected off, read-only, prompt-user, or allow)"
         )
     })
+}
+
+/// Validates key and basic TOML value syntax in non-mux sections so malformed TOML fails closed.
+fn validate_foreign_policy_entry(key: &str, val: &str, line_no: usize) -> Result<(), String> {
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "mcp-policy.toml line {line_no}: invalid key `{key}`"
+        ));
+    }
+    if val == "true" || val == "false" || val.parse::<i64>().is_ok() {
+        return Ok(());
+    }
+    if val.starts_with('"') {
+        parse_toml_string(val, key, line_no).map_err(|_| {
+            format!("mcp-policy.toml line {line_no}: malformed string value for `{key}`")
+        })?;
+        return Ok(());
+    }
+    if val.starts_with('[') && val.ends_with(']') {
+        return Ok(());
+    }
+    Err(format!(
+        "mcp-policy.toml line {line_no}: malformed TOML value `{val}` for `{key}`"
+    ))
 }
 
 /// Parses a strict TOML boolean literal (`true` or `false`).
@@ -641,34 +680,18 @@ impl StagedApprovalCard {
 
     /// Serializes the canonical Pillar 5 `prompt_user_required` MCP tool response payload.
     pub fn to_prompt_user_payload(&self) -> JsonValue {
-        let mut map = BTreeMap::new();
-        map.insert(
-            "status".into(),
-            JsonValue::String("prompt_user_required".into()),
-        );
-        map.insert("approval_id".into(), JsonValue::String(self.id.clone()));
-        map.insert("ui_surface".into(), JsonValue::String("approve".into()));
-        map.insert(
-            "ui_uri".into(),
-            JsonValue::String("owo-ui://approve/".into()),
-        );
-        map.insert(
-            "ui_command".into(),
-            JsonValue::String("owo ui approve".into()),
-        );
-        map.insert("can_agent_self_approve".into(), JsonValue::Bool(false));
-        map.insert("card".into(), self.to_json());
-        JsonValue::Object(map)
+        self.to_envelope_payload("prompt_user_required")
     }
 
     /// Serializes the read-only status payload returned by `owo_mux_get_approval`.
     pub fn to_status_payload(&self) -> JsonValue {
+        self.to_envelope_payload(self.status.as_str())
+    }
+
+    fn to_envelope_payload(&self, status: &str) -> JsonValue {
         let mut map = BTreeMap::new();
         map.insert("approval_id".into(), JsonValue::String(self.id.clone()));
-        map.insert(
-            "status".into(),
-            JsonValue::String(self.status.as_str().into()),
-        );
+        map.insert("status".into(), JsonValue::String(status.into()));
         map.insert("ui_surface".into(), JsonValue::String("approve".into()));
         map.insert(
             "ui_uri".into(),
@@ -729,6 +752,9 @@ impl McpApprovalQueue {
         command: ControlCommand,
         now_ms: u64,
     ) -> Result<StagedApprovalCard, ControlError> {
+        if let ControlCommand::RequestOrchestrate { reason } = command {
+            return self.stage_enable_orchestrate_at(reason, now_ms);
+        }
         self.expire_stale(now_ms);
         self.ensure_pending_capacity()?;
         let id = next_approval_id(now_ms);
@@ -761,13 +787,7 @@ impl McpApprovalQueue {
             expires_at_epoch_ms: now_ms.saturating_add(APPROVAL_TTL_MS),
             result_message: None,
         };
-        let action = match command {
-            ControlCommand::RequestOrchestrate { reason } => {
-                StagedApprovalAction::EnableOrchestrate { reason }
-            }
-            other => StagedApprovalAction::ExecuteCommand(other),
-        };
-        self.insert_record(id, card.clone(), action);
+        self.insert_record(id, card.clone(), StagedApprovalAction::ExecuteCommand(command));
         Ok(card)
     }
 

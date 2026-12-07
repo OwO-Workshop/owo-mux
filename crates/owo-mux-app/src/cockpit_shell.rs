@@ -23090,11 +23090,13 @@ fn start_control_socket_listener(
         if let Ok(target) = OwOUiWebViewTarget::new(OwOUiSurface::Approve, None) {
             let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
             let timed_out = Arc::new(AtomicBool::new(false));
-            let _ = approve_tx.send(PendingControlRequest {
+            if let Err(err) = approve_tx.send(PendingControlRequest {
                 command: ControlCommand::OpenUiSurface { target },
                 reply: reply_tx,
                 timed_out,
-            });
+            }) {
+                eprintln!("owo-mux failed to enqueue approve surface request: {err}");
+            }
             approve_wakeup.signal();
         }
     });

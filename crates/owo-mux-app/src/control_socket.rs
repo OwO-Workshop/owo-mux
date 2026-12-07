@@ -6707,7 +6707,7 @@ where
     W: Write,
     S: ControlServer,
 {
-    let mut server = McpServer::new(policy, backend);
+    let mut server = McpServer::with_remote_approvals(policy, backend);
     loop {
         match read_bounded_line(&mut reader, MAX_CONTROL_MESSAGE_BYTES) {
             Ok(Some(line)) => {

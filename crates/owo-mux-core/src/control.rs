@@ -498,16 +498,11 @@ impl McpPolicy {
         }
     }
 
-    /// Returns a copy of `self` with `prompt_user_staging` set to `enabled`.
-    pub const fn with_prompt_user_staging(mut self, enabled: bool) -> Self {
-        self.prompt_user_staging = enabled;
-        self
-    }
-
     /// Resolves the effective `McpPolicy` from `~/.config/owo/mcp-policy.toml`, CLI flags, and `mux.toml`.
     ///
-    /// Any malformed, symlinked, or insecurely permissioned `mcp-policy.toml` fails closed to
-    /// `McpPolicyTier::Off` regardless of CLI or `mux.toml` flags.
+    /// When `mcp-policy.toml` is present and valid, its `[services.mux].allow_orchestrate` takes
+    /// precedence over legacy `mux.toml`. Any malformed, symlinked, or insecurely permissioned
+    /// `mcp-policy.toml` fails closed to `McpPolicyTier::Off` regardless of CLI or `mux.toml` flags.
     pub fn from_policy_file(
         outcome: &McpPolicyLoadOutcome,
         cli_allow_orchestrate: bool,
@@ -518,9 +513,7 @@ impl McpPolicy {
                 let allow_orch = match file.mux_mode {
                     McpPolicyTier::Off | McpPolicyTier::ReadOnly => false,
                     McpPolicyTier::PromptUser | McpPolicyTier::Allow => {
-                        file.allow_orchestrate
-                            || cli_allow_orchestrate
-                            || mux_toml_allow_orchestrate
+                        file.allow_orchestrate || cli_allow_orchestrate
                     }
                 };
                 Self {
@@ -561,8 +554,17 @@ impl McpPolicy {
             },
             McpPolicyTier::PromptUser => match tier {
                 CapabilityTier::Read => McpPolicyDecision::Allow,
-                CapabilityTier::Customize | CapabilityTier::Orchestrate => {
+                CapabilityTier::Customize => {
                     if self.prompt_user_staging {
+                        McpPolicyDecision::PromptUser
+                    } else {
+                        McpPolicyDecision::Deny
+                    }
+                }
+                CapabilityTier::Orchestrate => {
+                    if self.allow_orchestrate {
+                        McpPolicyDecision::Allow
+                    } else if self.prompt_user_staging {
                         McpPolicyDecision::PromptUser
                     } else {
                         McpPolicyDecision::Deny
@@ -629,12 +631,6 @@ impl McpPolicy {
         let decision = self.evaluate_tier(tier);
         if decision == McpPolicyDecision::Deny {
             return Err(self.denied_error(command.tool_name(), tier));
-        }
-        if matches!(command, ControlCommand::RequestOrchestrate { .. })
-            && !self.allow_orchestrate
-            && self.prompt_user_staging
-        {
-            return Ok(McpPolicyDecision::PromptUser);
         }
         Ok(decision)
     }
@@ -8185,12 +8181,16 @@ fn parse_and_authorize_ctl_call(
     }
     if peer_origin.enforces_orchestrate_policy()
         && let Some(tier) = tool_tier_by_name(tool_name)
-        && !policy.allows(tier)
+        && tier == CapabilityTier::Orchestrate
+        && !policy.allow_orchestrate
     {
         return Err(ctl_orchestrate_denied_error(tool_name, tier, peer_origin));
     }
     let command = ControlCommand::from_tool_call(tool_name, &arguments)?;
-    if peer_origin.enforces_orchestrate_policy() && !policy.allows(command.tier()) {
+    if peer_origin.enforces_orchestrate_policy()
+        && command.tier() == CapabilityTier::Orchestrate
+        && !policy.allow_orchestrate
+    {
         return Err(ctl_orchestrate_denied_error(
             command.tool_name(),
             command.tier(),
@@ -8251,8 +8251,10 @@ pub struct McpServer<S: ControlServer> {
     policy: McpPolicy,
     /// Underlying `ControlServer` adapter executing validated `ControlCommand`s.
     backend: S,
-    /// Bounded queue of staged `prompt-user` Micro-Approval Cards (resolved strictly by human UI).
+    /// Bounded queue of staged `prompt-user` Micro-Approval Cards for in-process callers/tests.
     approvals: McpApprovalQueue,
+    /// When `true`, forwards `prompt-user`, `get_approval`, and `request_orchestrate` to `backend` (`control.sock`).
+    forward_approvals_to_backend: bool,
 }
 
 impl<S: ControlServer> McpServer<S> {
@@ -8262,6 +8264,18 @@ impl<S: ControlServer> McpServer<S> {
             policy,
             backend,
             approvals: McpApprovalQueue::new(),
+            forward_approvals_to_backend: false,
+        }
+    }
+
+    /// Creates an MCP protocol handler that forwards `prompt-user` staging and approval status
+    /// queries to the remote `ControlServer` (`control.sock`) so the desktop app owns the queue.
+    pub fn with_remote_approvals(policy: McpPolicy, backend: S) -> Self {
+        Self {
+            policy,
+            backend,
+            approvals: McpApprovalQueue::new(),
+            forward_approvals_to_backend: true,
         }
     }
 
@@ -8355,14 +8369,8 @@ impl<S: ControlServer> McpServer<S> {
                             ));
                         }
                     };
-                if decision == McpPolicyDecision::PromptUser {
-                    let staged = match command {
-                        ControlCommand::RequestOrchestrate { reason } => self
-                            .approvals
-                            .stage_enable_orchestrate_at(reason, current_epoch_ms()),
-                        other => self.approvals.stage_command(other),
-                    };
-                    return match staged {
+                if decision == McpPolicyDecision::PromptUser && !self.forward_approvals_to_backend {
+                    return match self.approvals.stage_command(command) {
                         Ok(card) => Some(jsonrpc_result_line(
                             response_id,
                             wrap_mcp_tool_success(card.to_prompt_user_payload()),
@@ -8373,73 +8381,69 @@ impl<S: ControlServer> McpServer<S> {
                         )),
                     };
                 }
-                match command {
-                    ControlCommand::GetApproval { approval_id } => {
-                        match self.approvals.get_at(&approval_id, current_epoch_ms()) {
-                            Some(card) => Some(jsonrpc_result_line(
-                                response_id,
-                                wrap_mcp_tool_success(card.to_status_payload()),
-                            )),
-                            None => Some(jsonrpc_result_line(
-                                response_id,
-                                wrap_mcp_tool_error(&format!(
-                                    "approval card `{approval_id}` not found"
+                if !self.forward_approvals_to_backend {
+                    match command {
+                        ControlCommand::GetApproval { approval_id } => {
+                            return match self.approvals.get_at(&approval_id, current_epoch_ms()) {
+                                Some(card) => Some(jsonrpc_result_line(
+                                    response_id,
+                                    wrap_mcp_tool_success(card.to_status_payload()),
                                 )),
-                            )),
+                                None => Some(jsonrpc_result_line(
+                                    response_id,
+                                    wrap_mcp_tool_error(&format!(
+                                        "approval card `{approval_id}` not found"
+                                    )),
+                                )),
+                            };
                         }
-                    }
-                    ControlCommand::RequestOrchestrate { reason } => {
-                        if self.policy.allow_orchestrate {
+                        ControlCommand::RequestOrchestrate { .. } => {
                             let mut out = BTreeMap::new();
                             out.insert("allow_orchestrate".into(), JsonValue::Bool(true));
                             out.insert(
                                 "status".into(),
                                 JsonValue::String("already_enabled".into()),
                             );
-                            Some(jsonrpc_result_line(
+                            return Some(jsonrpc_result_line(
                                 response_id,
                                 wrap_mcp_tool_success(JsonValue::Object(out)),
-                            ))
-                        } else {
-                            match self
-                                .approvals
-                                .stage_enable_orchestrate_at(reason, current_epoch_ms())
-                            {
-                                Ok(card) => Some(jsonrpc_result_line(
-                                    response_id,
-                                    wrap_mcp_tool_success(card.to_prompt_user_payload()),
-                                )),
-                                Err(err) => Some(jsonrpc_result_line(
-                                    response_id,
-                                    wrap_mcp_tool_error(&err.to_string()),
-                                )),
-                            }
+                            ));
+                        }
+                        other => {
+                            return self.dispatch_mcp_command(response_id, other);
                         }
                     }
-                    other => match self.backend.execute(other) {
-                        Ok(payload) => Some(jsonrpc_result_line(
-                            response_id,
-                            wrap_mcp_tool_success(payload),
-                        )),
-                        Err(
-                            err @ (ControlError::CapabilityDenied { .. }
-                            | ControlError::InvalidParams { .. }),
-                        ) => Some(jsonrpc_error_line(
-                            response_id,
-                            err.jsonrpc_code(),
-                            &err.to_string(),
-                        )),
-                        Err(err) => Some(jsonrpc_result_line(
-                            response_id,
-                            wrap_mcp_tool_error(&err.to_string()),
-                        )),
-                    },
                 }
+                self.dispatch_mcp_command(response_id, command)
             }
             other => Some(jsonrpc_error_line(
                 response_id,
                 JSONRPC_METHOD_NOT_FOUND,
                 &format!("unknown JSON-RPC method `{other}`"),
+            )),
+        }
+    }
+
+    fn dispatch_mcp_command(
+        &mut self,
+        response_id: JsonValue,
+        command: ControlCommand,
+    ) -> Option<String> {
+        match self.backend.execute(command) {
+            Ok(payload) => Some(jsonrpc_result_line(
+                response_id,
+                wrap_mcp_tool_success(payload),
+            )),
+            Err(
+                err @ (ControlError::CapabilityDenied { .. } | ControlError::InvalidParams { .. }),
+            ) => Some(jsonrpc_error_line(
+                response_id,
+                err.jsonrpc_code(),
+                &err.to_string(),
+            )),
+            Err(err) => Some(jsonrpc_result_line(
+                response_id,
+                wrap_mcp_tool_error(&err.to_string()),
             )),
         }
     }
@@ -8969,6 +8973,18 @@ fn handle_control_socket_line_inner(
             if let Err(err) = authorize_command_for_peer(&command, peer_origin, peer_session_id) {
                 return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
             }
+            if policy.deny_pty_descendants
+                && peer_origin.enforces_orchestrate_policy()
+                && command.tier() == CapabilityTier::Orchestrate
+                && decision == McpPolicyDecision::Allow
+            {
+                let err = ctl_orchestrate_denied_error(
+                    &command.mcp_tool_name(),
+                    command.tier(),
+                    peer_origin,
+                );
+                return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+            }
             if decision == McpPolicyDecision::PromptUser {
                 let Some(queue_mutex) = approvals else {
                     let err = ControlError::CapabilityDenied {
@@ -8979,12 +8995,7 @@ fn handle_control_socket_line_inner(
                     return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
                 };
                 let staged = match queue_mutex.lock() {
-                    Ok(mut queue) => match command {
-                        ControlCommand::RequestOrchestrate { reason } => {
-                            queue.stage_enable_orchestrate_at(reason, current_epoch_ms())
-                        }
-                        other => queue.stage_command(other),
-                    },
+                    Ok(mut queue) => queue.stage_command(command),
                     Err(_) => {
                         return jsonrpc_error_line(
                             response_id,
@@ -9033,45 +9044,11 @@ fn handle_control_socket_line_inner(
                         ),
                     }
                 }
-                ControlCommand::RequestOrchestrate { reason } => {
-                    if policy.allow_orchestrate {
-                        let mut out = BTreeMap::new();
-                        out.insert("allow_orchestrate".into(), JsonValue::Bool(true));
-                        out.insert("status".into(), JsonValue::String("already_enabled".into()));
-                        jsonrpc_result_line(response_id, JsonValue::Object(out))
-                    } else if let Some(queue_mutex) = approvals {
-                        let staged = match queue_mutex.lock() {
-                            Ok(mut queue) => {
-                                queue.stage_enable_orchestrate_at(reason, current_epoch_ms())
-                            }
-                            Err(_) => {
-                                return jsonrpc_error_line(
-                                    response_id,
-                                    JSONRPC_INTERNAL_ERROR,
-                                    "approval queue lock poisoned",
-                                );
-                            }
-                        };
-                        match staged {
-                            Ok(card) => {
-                                if let Some(callback) = on_card_staged {
-                                    callback(&card);
-                                }
-                                jsonrpc_result_line(response_id, card.to_prompt_user_payload())
-                            }
-                            Err(err) => jsonrpc_error_line(
-                                response_id,
-                                err.jsonrpc_code(),
-                                &err.to_string(),
-                            ),
-                        }
-                    } else {
-                        jsonrpc_error_line(
-                            response_id,
-                            JSONRPC_CAPABILITY_DENIED,
-                            "prompt-user approval staging is unavailable on this listener (fail-closed)",
-                        )
-                    }
+                ControlCommand::RequestOrchestrate { .. } => {
+                    let mut out = BTreeMap::new();
+                    out.insert("allow_orchestrate".into(), JsonValue::Bool(true));
+                    out.insert("status".into(), JsonValue::String("already_enabled".into()));
+                    jsonrpc_result_line(response_id, JsonValue::Object(out))
                 }
                 other => match dispatch(other) {
                     Ok(payload) => jsonrpc_result_line(response_id, payload),
@@ -9237,7 +9214,12 @@ pub fn parse_control_watch_stage_request(
 /// Encodes a JSON-RPC 2.0 call request line targeting `method` with `command`'s wire parameters (`RULE-027`).
 fn encode_control_method_request(method: &str, id: i64, command: &ControlCommand) -> String {
     let mut params = BTreeMap::new();
-    params.insert("name".into(), JsonValue::String(command.tool_name().into()));
+    let wire_name = if method == "tools/call" {
+        command.mcp_tool_name()
+    } else {
+        command.tool_name().into()
+    };
+    params.insert("name".into(), JsonValue::String(wire_name));
     params.insert("arguments".into(), command.to_wire_params());
 
     let mut req = BTreeMap::new();

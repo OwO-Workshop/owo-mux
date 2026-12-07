@@ -8278,6 +8278,9 @@ require_approval_for_writes = true
         "schema_version = 1\ndefault_action = \"off\"\nimmutable_via_mcp = false\n",
         "schema_version = 1\ndefault_action = \"allow\"\n[services.mux]\nallow_orchestrate = true\n",
         "schema_version = 1\ndefault_action = \"off\"\n[services.mux]\nmode = \"allow\"\nunknown_key = true\n",
+        "schema_version = 1\ndefault_action = \"off\"\n[services]\nmux.mode = \"off\"\n",
+        "schema_version = 1\ndefault_action = \"off\"\n[services.mux]\nmode = \"allow\"\n[services.mux]\nmode = \"off\"\n",
+        "schema_version = 1\ndefault_action = \"off\"\n[services.control]\nmode = \"unterminated\n",
         "not valid toml line without equals",
     ] {
         assert!(
@@ -8285,6 +8288,53 @@ require_approval_for_writes = true
             "malformed policy must fail closed: {malformed}"
         );
     }
+
+    let policy_no_orch = McpPolicy::from_policy_file(&loaded, false, true);
+    assert!(
+        !policy_no_orch.allow_orchestrate,
+        "mcp-policy.toml allow_orchestrate = false must take precedence over legacy mux.toml"
+    );
+
+    let off_policy = McpPolicy::with_tier(owo_mux_core::McpPolicyTier::Off, false);
+    let ctl_read_resp = owo_mux_core::parse_json(
+        &owo_mux_core::handle_control_socket_line_with_health_and_origin(
+            r#"{"jsonrpc":"2.0","id":10,"method":"ctl/call","params":{"name":"get_state","arguments":{}}}"#,
+            off_policy,
+            ControlPeerOrigin::InsidePty {
+                peer_pid: 4242,
+                pty_pid: 4200,
+            },
+            || JsonValue::Object(BTreeMap::new()),
+            |_cmd| Ok(JsonValue::Bool(true)),
+        ),
+    )?;
+    assert_eq!(
+        ctl_read_resp.get("result").and_then(JsonValue::as_bool),
+        Some(true),
+        "ctl/call Read from inside PTY must stay allowed even when MCP policy is off"
+    );
+
+    let orch_policy = McpPolicy::with_tier(owo_mux_core::McpPolicyTier::Allow, true);
+    let pty_orch_resp = owo_mux_core::parse_json(
+        &owo_mux_core::handle_control_socket_line_with_health_and_origin(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"owo_mux_create_session","arguments":{"title":"pty-blocked"}}}"#,
+            orch_policy,
+            ControlPeerOrigin::InsidePty {
+                peer_pid: 4242,
+                pty_pid: 4200,
+            },
+            || JsonValue::Object(BTreeMap::new()),
+            |_cmd| Ok(JsonValue::Bool(true)),
+        ),
+    )?;
+    assert_eq!(
+        pty_orch_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED),
+        "deny_pty_descendants=true must block orchestrate tools/call from inside a Mux PTY"
+    );
 
     let _ = fs::remove_dir_all(&tmp_dir);
     Ok(())
