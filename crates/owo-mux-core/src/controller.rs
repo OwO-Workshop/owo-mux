@@ -673,12 +673,13 @@ impl CockpitController {
         Ok((session_id, true))
     }
 
-    /// Registers or idempotently updates a generic external desktop app Session on `host_id`.
+    /// Registers or idempotently updates a generic external desktop app or headless `owo ui` surface Session on `host_id`.
     ///
     /// Upsert matching checks `pid` (when `Some`), else `bundle_id` (when `Some`), else `app_name`
-    /// (when `Some`). Optional `folder` matches an existing folder by ID or case-insensitive name,
-    /// creating a new folder if none matches. Preserves existing active focus when another Session
-    /// is already active so background registration never steals keyboard focus.
+    /// (when `Some`), else `(surface, title)` (when `surface` is `Some`). Optional `folder` matches
+    /// an existing folder by ID or case-insensitive name, creating a new folder if none matches.
+    /// Preserves existing active focus when another Session is already active so background
+    /// registration never steals keyboard focus.
     pub fn register_external_app_session(
         &mut self,
         host_id: &HostId,
@@ -705,7 +706,8 @@ impl CockpitController {
             None => None,
         };
 
-        let matched_index = self.find_matching_external_app_session(&validated_target);
+        let matched_index =
+            self.find_matching_external_app_session(&validated_target, trimmed_title);
         let resolved_folder_id = match normalized_folder {
             Some(folder_name_or_id) => Some(self.resolve_or_create_folder_id(&folder_name_or_id)?),
             None => None,
@@ -725,6 +727,9 @@ impl CockpitController {
                 }
                 if validated_target.app_name.is_some() {
                     existing.app_name = validated_target.app_name;
+                }
+                if validated_target.surface.is_some() {
+                    existing.surface = validated_target.surface;
                 }
                 if validated_target.subtitle.is_some() {
                     existing.subtitle = validated_target.subtitle;
@@ -909,8 +914,12 @@ impl CockpitController {
         Ok(())
     }
 
-    /// Finds an existing external app Session matching `pid` (if `Some`), else `bundle_id` (if `Some`), else `app_name` (if `Some`).
-    fn find_matching_external_app_session(&self, target: &ExternalAppTarget) -> Option<usize> {
+    /// Finds an existing external app Session matching `pid` (if `Some`), else `bundle_id` (if `Some`), else `app_name` (if `Some`), else `(surface, title)` (if `surface` is `Some`).
+    fn find_matching_external_app_session(
+        &self,
+        target: &ExternalAppTarget,
+        title: &str,
+    ) -> Option<usize> {
         if let Some(pid) = target.pid
             && let Some(idx) = self.sessions.iter().position(|session| {
                 session
@@ -941,6 +950,17 @@ impl CockpitController {
                         .as_deref()
                         .is_some_and(|existing_name| existing_name.eq_ignore_ascii_case(app_name))
                 })
+            })
+        {
+            return Some(idx);
+        }
+        if let Some(surface) = target.surface.as_ref()
+            && let Some(idx) = self.sessions.iter().position(|session| {
+                session.title.eq_ignore_ascii_case(title)
+                    && session
+                        .external_app
+                        .as_ref()
+                        .is_some_and(|existing| existing.surface.as_ref() == Some(surface))
             })
         {
             return Some(idx);

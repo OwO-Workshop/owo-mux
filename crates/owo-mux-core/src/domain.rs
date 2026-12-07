@@ -2,7 +2,9 @@ use std::fmt;
 
 use crate::agent_detect::DetectedAgentKind;
 use crate::error::CoreError;
-use crate::owo_ui::{MuxBuiltInSurface, OwOUiWebViewTarget};
+use crate::owo_ui::{
+    MuxBuiltInSurface, OwOUiSurface, OwOUiWebViewTarget, validate_owo_ui_route_path,
+};
 
 /// Unique identifier for a Host (`local`, `devbox`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -334,7 +336,7 @@ pub fn validate_external_app_subtitle(raw: &str) -> Result<Option<String>, CoreE
     Ok(Some(trimmed.to_string()))
 }
 
-/// Target metadata identifying an external local desktop application tracked as a first-class Sidebar Session.
+/// Target metadata identifying an external local desktop application or headless `owo ui` surface tracked as a first-class Sidebar Session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalAppTarget {
     /// macOS bundle identifier (for example `"com.example.tool"`), when provided.
@@ -343,16 +345,86 @@ pub struct ExternalAppTarget {
     pub app_name: Option<String>,
     /// Positive OS process identifier (`> 0`), when provided.
     pub pid: Option<u32>,
+    /// Headless `owo ui` surface target (`<surface>[/<path>]`), mutually exclusive with native window targets.
+    pub surface: Option<OwOUiWebViewTarget>,
     /// Optional custom subtitle rendered under the Sidebar Session card.
     pub subtitle: Option<String>,
 }
 
 impl ExternalAppTarget {
-    /// Constructs and strictly validates an `ExternalAppTarget`, requiring at least one of `bundle_id`, `app_name`, or positive `pid`.
+    /// Parses `<surface>[/<path>]` fail-closed against the canonical 10-surface allowlist and `validate_owo_ui_route_path`.
+    pub fn parse_surface(raw: &str) -> Result<OwOUiWebViewTarget, CoreError> {
+        if raw.chars().any(char::is_control) {
+            return Err(CoreError::InvalidConfig {
+                key: "external_app.surface".into(),
+                message: "surface target cannot contain control characters".into(),
+            });
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidConfig {
+                key: "external_app.surface".into(),
+                message: "surface target cannot be empty".into(),
+            });
+        }
+        let (surface_slug, raw_path) = match trimmed.split_once('/') {
+            Some((slug, path)) => (slug, Some(path)),
+            None => (trimmed, None),
+        };
+        if surface_slug.chars().any(char::is_whitespace) {
+            return Err(CoreError::InvalidConfig {
+                key: "external_app.surface".into(),
+                message: format!(
+                    "unknown surface `{surface_slug}` (expected config, mux, speak, hardware, macros, maker, harness, install, approve, or print)"
+                ),
+            });
+        }
+        let surface =
+            OwOUiSurface::parse(surface_slug).ok_or_else(|| CoreError::InvalidConfig {
+                key: "external_app.surface".into(),
+                message: format!(
+                    "unknown surface `{surface_slug}` (expected config, mux, speak, hardware, macros, maker, harness, install, approve, or print)"
+                ),
+            })?;
+        let path = match raw_path {
+            Some(path) => Some(validate_owo_ui_route_path(path)?),
+            None => None,
+        };
+        Ok(OwOUiWebViewTarget { surface, path })
+    }
+
+    /// Formats a validated `OwOUiWebViewTarget` as its canonical `<surface>[/<path>]` wire string.
+    pub fn format_surface_spec(target: &OwOUiWebViewTarget) -> String {
+        match &target.path {
+            Some(path) => format!("{}/{path}", target.surface.as_str()),
+            None => target.surface.as_str().to_string(),
+        }
+    }
+
+    /// Constructs and strictly validates a native window `ExternalAppTarget`, requiring at least one of `bundle_id`, `app_name`, or positive `pid`.
     pub fn new(
         bundle_id: Option<String>,
         app_name: Option<String>,
         pid: Option<u32>,
+        subtitle: Option<String>,
+    ) -> Result<Self, CoreError> {
+        Self::new_with_surface(bundle_id, app_name, pid, None, subtitle)
+    }
+
+    /// Constructs and strictly validates a headless `owo ui` surface `ExternalAppTarget`.
+    pub fn from_surface(
+        surface: OwOUiWebViewTarget,
+        subtitle: Option<String>,
+    ) -> Result<Self, CoreError> {
+        Self::new_with_surface(None, None, None, Some(surface), subtitle)
+    }
+
+    /// Constructs and strictly validates an `ExternalAppTarget`, enforcing mutual exclusion between `surface` and native window targets.
+    pub fn new_with_surface(
+        bundle_id: Option<String>,
+        app_name: Option<String>,
+        pid: Option<u32>,
+        surface: Option<OwOUiWebViewTarget>,
         subtitle: Option<String>,
     ) -> Result<Self, CoreError> {
         let bundle_id = match bundle_id {
@@ -369,30 +441,60 @@ impl ExternalAppTarget {
                 message: "pid must be a positive integer".into(),
             });
         }
+        let surface = match surface {
+            Some(target) => {
+                let path = match target.path.as_deref() {
+                    Some(raw) => Some(validate_owo_ui_route_path(raw)?),
+                    None => None,
+                };
+                Some(OwOUiWebViewTarget {
+                    surface: target.surface,
+                    path,
+                })
+            }
+            None => None,
+        };
         let subtitle = match subtitle {
             Some(raw) => validate_external_app_subtitle(&raw)?,
             None => None,
         };
-        if bundle_id.is_none() && app_name.is_none() && pid.is_none() {
+        let has_native = bundle_id.is_some() || app_name.is_some() || pid.is_some();
+        if surface.is_some() && has_native {
+            return Err(CoreError::InvalidConfig {
+                key: "external_app.surface".into(),
+                message: "`surface` cannot be combined with `bundle_id`, `app_name`, or `pid`"
+                    .into(),
+            });
+        }
+        if surface.is_none() && !has_native {
             return Err(CoreError::InvalidConfig {
                 key: "external_app".into(),
-                message: "specify at least one of `bundle_id`, `app_name`, or `pid`".into(),
+                message:
+                    "specify either `surface` or at least one of `bundle_id`, `app_name`, or `pid`"
+                        .into(),
             });
         }
         Ok(Self {
             bundle_id,
             app_name,
             pid,
+            surface,
             subtitle,
         })
     }
 
+    /// Returns `true` when this target routes focus to an in-app `owo ui` webview surface rather than a native OS window.
+    pub const fn is_headless_surface(&self) -> bool {
+        self.surface.is_some()
+    }
+
     /// Re-validates all fields of this target, returning a normalized copy.
     pub fn validated(&self) -> Result<Self, CoreError> {
-        Self::new(
+        Self::new_with_surface(
             self.bundle_id.clone(),
             self.app_name.clone(),
             self.pid,
+            self.surface.clone(),
             self.subtitle.clone(),
         )
     }

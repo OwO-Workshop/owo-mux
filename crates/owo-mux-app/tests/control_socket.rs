@@ -6027,6 +6027,7 @@ fn ctl_session_external_app_flags_and_borderless_fullscreen_parse_strictly() -> 
                 bundle_id: Some("com.example.render".into()),
                 app_name: Some("Render Monitor".into()),
                 pid: Some(4242),
+                surface: None,
                 folder: Some("Companions".into()),
                 adopt_session_id: None,
             },
@@ -6511,6 +6512,7 @@ fn adopt_and_release_app_cli_parsing_and_live_socket_peer_ownership() -> TestRes
                 bundle_id: Some("com.example.docked".into()),
                 app_name: Some("Docked Tool".into()),
                 pid: Some(5150),
+                surface: None,
                 folder: None,
                 adopt_session_id: Some(SessionId::new(3)),
             },
@@ -6619,6 +6621,7 @@ fn adopt_and_release_app_cli_parsing_and_live_socket_peer_ownership() -> TestRes
         bundle_id: None,
         app_name: Some("Cross".into()),
         pid: Some(current_pid),
+        surface: None,
         folder: None,
         adopt_session_id: Some(s2),
     });
@@ -6649,6 +6652,7 @@ fn adopt_and_release_app_cli_parsing_and_live_socket_peer_ownership() -> TestRes
         bundle_id: Some("com.example.own".into()),
         app_name: Some("Own Docked".into()),
         pid: Some(current_pid),
+        surface: None,
         folder: None,
         adopt_session_id: Some(s1),
     })?;
@@ -6703,6 +6707,7 @@ fn adopt_and_release_app_cli_parsing_and_live_socket_peer_ownership() -> TestRes
         bundle_id: None,
         app_name: Some("External Tool".into()),
         pid: Some(9001),
+        surface: None,
         folder: None,
         adopt_session_id: Some(s2),
     })?;
@@ -6836,4 +6841,103 @@ fn ctl_hosts_add_rejects_yes_flag_as_unknown_argument() {
         ),
         Err(CliError::UnknownArgument { .. })
     ));
+}
+
+#[test]
+fn ctl_session_register_app_surface_parses_and_enforces_mutual_exclusion() -> TestResult {
+    use owo_mux_core::{OwOUiSurface, OwOUiWebViewTarget};
+
+    let bare = parse_cli_args(
+        [
+            "owo-mux",
+            "ctl",
+            "session",
+            "register-app",
+            "--title",
+            "Print Queue",
+            "--surface",
+            "print",
+            "--folder",
+            "Printers",
+        ]
+        .map(str::to_string),
+    )?;
+    assert_eq!(
+        bare,
+        CliCommand::Ctl {
+            command: ControlCommand::RegisterExternalAppSession {
+                title: "Print Queue".into(),
+                bundle_id: None,
+                app_name: None,
+                pid: None,
+                surface: Some(OwOUiWebViewTarget::new(OwOUiSurface::Print, None)?),
+                folder: Some("Printers".into()),
+                adopt_session_id: None,
+            },
+            socket_path: None,
+        }
+    );
+
+    let with_path = parse_cli_args(
+        [
+            "owo-mux",
+            "ctl",
+            "session",
+            "register-app",
+            "--title",
+            "Bambu X1C",
+            "--surface",
+            "print/jobs/queue_1",
+        ]
+        .map(str::to_string),
+    )?;
+    assert_eq!(
+        with_path,
+        CliCommand::Ctl {
+            command: ControlCommand::RegisterExternalAppSession {
+                title: "Bambu X1C".into(),
+                bundle_id: None,
+                app_name: None,
+                pid: None,
+                surface: Some(OwOUiWebViewTarget::new(
+                    OwOUiSurface::Print,
+                    Some("jobs/queue_1")
+                )?),
+                folder: None,
+                adopt_session_id: None,
+            },
+            socket_path: None,
+        }
+    );
+
+    for bad_args in [
+        vec!["--title", "Bad", "--surface", "unknown"],
+        vec!["--title", "Bad", "--surface", "print/"],
+        vec!["--title", "Bad", "--surface", "print/../secret"],
+        vec!["--title", "Bad", "--surface", "print", "--surface", "mux"],
+        vec!["--title", "Bad", "--surface", "print", "--pid", "4242"],
+        vec![
+            "--title",
+            "Bad",
+            "--surface",
+            "print",
+            "--bundle-id",
+            "com.example.tool",
+        ],
+        vec!["--title", "Bad", "--surface", "print", "--app-name", "Tool"],
+    ] {
+        let mut argv = vec![
+            "owo-mux".to_string(),
+            "ctl".to_string(),
+            "session".to_string(),
+            "register-app".to_string(),
+        ];
+        argv.extend(bad_args.into_iter().map(str::to_string));
+        assert!(
+            parse_cli_args(argv.clone()).is_err(),
+            "expected error for {argv:?}"
+        );
+    }
+
+    Ok(())
 }

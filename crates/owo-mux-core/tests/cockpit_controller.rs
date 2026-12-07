@@ -802,9 +802,134 @@ fn external_app_target_validation_rejects_empty_control_chars_and_shell_metachar
             bundle_id: Some("com.example.monitor".into()),
             app_name: Some("Render Monitor".into()),
             pid: Some(4242),
+            surface: None,
             subtitle: Some("idle · 60 fps".into()),
         })
     );
+}
+
+#[test]
+fn external_app_surface_target_validation_and_mutual_exclusion() -> Result<(), CoreError> {
+    use owo_mux_core::{OwOUiSurface, OwOUiWebViewTarget};
+
+    for surface in OwOUiSurface::ALL {
+        let parsed = ExternalAppTarget::parse_surface(surface.as_str())?;
+        assert_eq!(parsed, OwOUiWebViewTarget::new(surface, None)?);
+        assert_eq!(
+            ExternalAppTarget::format_surface_spec(&parsed),
+            surface.as_str()
+        );
+        let target = ExternalAppTarget::from_surface(parsed.clone(), None)?;
+        assert!(target.is_headless_surface());
+        assert_eq!(target.validated()?, target);
+    }
+
+    let with_path = ExternalAppTarget::parse_surface("print/jobs/queue_1-a")?;
+    assert_eq!(
+        with_path,
+        OwOUiWebViewTarget::new(OwOUiSurface::Print, Some("jobs/queue_1-a"))?
+    );
+    assert_eq!(
+        ExternalAppTarget::format_surface_spec(&with_path),
+        "print/jobs/queue_1-a"
+    );
+
+    for bad in [
+        "",
+        "   ",
+        "unknown",
+        "unknown/jobs",
+        "print/",
+        "print/ ",
+        "print /jobs",
+        "print/../secret",
+        "print/jobs/../other",
+        "print/jobs?foo=bar",
+        "print/jobs#frag",
+        "print/jobs\nnext",
+        "print\u{0007}",
+    ] {
+        assert!(
+            ExternalAppTarget::parse_surface(bad).is_err(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+
+    assert!(
+        ExternalAppTarget::new_with_surface(
+            Some("com.example.tool".into()),
+            None,
+            None,
+            Some(with_path.clone()),
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        ExternalAppTarget::new_with_surface(
+            None,
+            Some("Tool".into()),
+            None,
+            Some(with_path.clone()),
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        ExternalAppTarget::new_with_surface(None, None, Some(4242), Some(with_path), None).is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn register_external_app_session_upserts_by_surface_and_title_for_multi_instance_daemons()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let local = HostId::new("local");
+    let terminal_id = controller.create_session(&local, "Main Shell".into(), None)?;
+
+    let print_jobs = ExternalAppTarget::parse_surface("print/jobs")?;
+    let print_queue = ExternalAppTarget::parse_surface("print/queue")?;
+
+    let printer_a = controller.register_external_app_session(
+        &local,
+        "Bambu X1C".into(),
+        ExternalAppTarget::from_surface(print_jobs.clone(), None)?,
+        Some("Printers"),
+    )?;
+    let printer_b = controller.register_external_app_session(
+        &local,
+        "Prusa MK4".into(),
+        ExternalAppTarget::from_surface(print_jobs.clone(), None)?,
+        Some("Printers"),
+    )?;
+    assert_ne!(printer_a, printer_b);
+    assert_eq!(controller.active_session_id(), Some(terminal_id));
+
+    let upserted_a = controller.register_external_app_session(
+        &local,
+        "bambu x1c".into(),
+        ExternalAppTarget::from_surface(print_jobs, Some("Layer 12/200".into()))?,
+        Some("Printers"),
+    )?;
+    assert_eq!(upserted_a, printer_a);
+    assert_eq!(
+        controller
+            .session(printer_a)
+            .and_then(|s| s.external_app.as_ref())
+            .and_then(|t| t.subtitle.as_deref()),
+        Some("Layer 12/200")
+    );
+
+    let printer_a_queue = controller.register_external_app_session(
+        &local,
+        "Bambu X1C".into(),
+        ExternalAppTarget::from_surface(print_queue, None)?,
+        Some("Printers"),
+    )?;
+    assert_ne!(printer_a_queue, printer_a);
+    assert_eq!(controller.sessions().len(), 4);
+    Ok(())
 }
 
 #[test]

@@ -6463,7 +6463,10 @@ fn open_ui_surface_opens_webview_sessions_refocuses_existing_and_rejects_bad_inp
         }
     }
 
-    let macros = extract_tool_payload(&open(&mut server, r#"{"surface":"macros","path":"setup"}"#)?)?;
+    let macros = extract_tool_payload(&open(
+        &mut server,
+        r#"{"surface":"macros","path":"setup"}"#,
+    )?)?;
     assert_eq!(
         macros.get("uri").and_then(JsonValue::as_str),
         Some("owo-ui://macros/#/setup")
@@ -7212,6 +7215,7 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
         bundle_id: Some("com.example.app".into()),
         app_name: Some("App".into()),
         pid: Some(2001),
+        surface: None,
         folder: None,
         adopt_session_id: Some(s2),
     };
@@ -7314,6 +7318,7 @@ fn adopt_and_release_external_app_mcp_and_fail_closed_pty_peer_ownership() -> Te
         bundle_id: Some("com.example.own".into()),
         app_name: Some("Own App".into()),
         pid: Some(2001),
+        surface: None,
         folder: None,
         adopt_session_id: Some(s1),
     };
@@ -7930,5 +7935,130 @@ fn navigate_ui_session_tracker_opens_and_closes_built_in_webview_session() -> Te
         .filter(|s| s.built_in_webview == Some(owo_mux_core::MuxBuiltInSurface::SessionTracker))
         .count();
     assert_eq!(tracker_sessions_after_close, 0);
+    Ok(())
+}
+
+#[test]
+fn external_app_surface_session_mcp_upsert_validation_and_focus_routing() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let printer_a = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Bambu X1C","surface":"print/jobs","folder":"Printers"}}}"#,
+    )?)?;
+    let printer_a_id = printer_a
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing session_id for printer A")?;
+
+    let printer_b = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Prusa MK4","surface":"print/jobs","folder":"Printers"}}}"#,
+    )?)?;
+    let printer_b_id = printer_b
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing session_id for printer B")?;
+    assert_ne!(printer_a_id, printer_b_id);
+
+    let upserted_a = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Bambu X1C","surface":"print/jobs"}}}"#,
+    )?)?;
+    assert_eq!(
+        upserted_a.get("session_id").and_then(JsonValue::as_u64),
+        Some(printer_a_id)
+    );
+
+    for bad_req in [
+        r#"{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Bad","surface":"bogus"}}}"#,
+        r#"{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Bad","surface":"print/../secret"}}}"#,
+        r#"{"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Bad","surface":"print/"}}}"#,
+        r#"{"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Conflict","surface":"print","pid":4242}}}"#,
+        r#"{"jsonrpc":"2.0","id":107,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Conflict","surface":"print","bundle_id":"com.example.tool"}}}"#,
+        r#"{"jsonrpc":"2.0","id":108,"method":"tools/call","params":{"name":"register_external_app_session","arguments":{"title":"Conflict","surface":"print","app_name":"Tool"}}}"#,
+    ] {
+        let resp = call_mcp(&mut server, bad_req)?;
+        assert!(
+            resp.get("error").is_some(),
+            "expected error for invalid request {bad_req}, got {resp:?}"
+        );
+    }
+
+    let _ = extract_tool_payload(&call_mcp(
+        &mut server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":109,"method":"tools/call","params":{{"name":"set_session_status","arguments":{{"session_id":{printer_a_id},"status":"needs_attention","subtitle":"Filament runout"}}}}}}"#
+        ),
+    )?)?;
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .session(SessionId::new(printer_a_id))
+            .is_some_and(|s| s.unread_attention)
+    );
+
+    let focused_a = extract_tool_payload(&call_mcp(
+        &mut server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":110,"method":"tools/call","params":{{"name":"focus_session","arguments":{{"session_id":{printer_a_id}}}}}}}"#
+        ),
+    )?)?;
+    let webview_id = focused_a
+        .get("active_session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing active_session_id")?;
+    assert_ne!(webview_id, printer_a_id);
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .session(SessionId::new(printer_a_id))
+            .is_some_and(|s| !s.unread_attention)
+    );
+    let expected_target =
+        owo_mux_core::OwOUiWebViewTarget::new(owo_mux_core::OwOUiSurface::Print, Some("jobs"))?;
+    assert_eq!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .session(SessionId::new(webview_id))
+            .and_then(|s| s.webview.as_ref()),
+        Some(&expected_target)
+    );
+
+    let focused_b = extract_tool_payload(&call_mcp(
+        &mut server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":111,"method":"tools/call","params":{{"name":"focus_session","arguments":{{"session_id":{printer_b_id}}}}}}}"#
+        ),
+    )?)?;
+    assert_eq!(
+        focused_b
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(webview_id)
+    );
+
+    let listed = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":112,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}"#,
+    )?)?;
+    let sessions = listed
+        .get("sessions")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing sessions array")?;
+    assert!(sessions.iter().any(|s| {
+        s.get("session_id").and_then(JsonValue::as_u64) == Some(printer_a_id)
+            && s.get("external_app")
+                .and_then(|ext| ext.get("surface"))
+                .and_then(JsonValue::as_str)
+                == Some("print/jobs")
+    }));
     Ok(())
 }

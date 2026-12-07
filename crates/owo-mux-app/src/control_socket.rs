@@ -178,7 +178,7 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl sessions next-attention [--no-activate]
   owo-mux ctl sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--program <p>] [--arg <a>]... [--no-activate]
   owo-mux ctl sessions close [<id>]
-  owo-mux ctl session register-app --title <title> [--bundle-id <id>] [--app-name <name>] [--pid <pid>] [--folder <folder>] [--adopt-session <id>]
+  owo-mux ctl session register-app --title <title> [--bundle-id <id>] [--app-name <name>] [--pid <pid>] [--surface <surface>[/<path>]] [--folder <folder>] [--adopt-session <id>]
   owo-mux ctl session release-app --id <session_id>
   owo-mux ctl session set-status --id <session_id> --status <running|needs_attention|error|stopped> [--subtitle <text>]
   owo-mux ctl session stage-rect --id <session_id>
@@ -571,7 +571,7 @@ fn parse_ctl_sessions_args(
     }
 }
 
-/// Parses `owo-mux ctl session register-app --title <title> [--bundle-id <id>] [--app-name <name>] [--pid <pid>] [--folder <folder>] [--adopt-session <id>]`.
+/// Parses `owo-mux ctl session register-app --title <title> [--bundle-id <id>] [--app-name <name>] [--pid <pid>] [--surface <surface>[/<path>]] [--folder <folder>] [--adopt-session <id>]`.
 fn parse_ctl_session_register_app(
     mut cursor: std::vec::IntoIter<String>,
     mut socket_path: Option<PathBuf>,
@@ -580,6 +580,7 @@ fn parse_ctl_session_register_app(
     let mut bundle_id: Option<String> = None;
     let mut app_name: Option<String> = None;
     let mut pid: Option<u32> = None;
+    let mut surface: Option<OwOUiWebViewTarget> = None;
     let mut folder: Option<String> = None;
     let mut adopt_session_id: Option<SessionId> = None;
 
@@ -625,6 +626,16 @@ fn parse_ctl_session_register_app(
             pid = Some(parsed);
             continue;
         }
+        if let Some(value) = take_non_empty_option(&arg, "--surface", &mut cursor)? {
+            reject_duplicate_option(&surface, "--surface")?;
+            let parsed =
+                ExternalAppTarget::parse_surface(&value).map_err(|err| CliError::InvalidValue {
+                    flag: "--surface",
+                    message: err.to_string(),
+                })?;
+            surface = Some(parsed);
+            continue;
+        }
         if let Some(value) = take_non_empty_option(&arg, "--folder", &mut cursor)? {
             reject_duplicate_option(&folder, "--folder")?;
             folder = Some(value);
@@ -642,12 +653,11 @@ fn parse_ctl_session_register_app(
     }
 
     let title = title.ok_or(CliError::MissingValue("--title"))?;
-    let validated = ExternalAppTarget::new(bundle_id, app_name, pid, None).map_err(|err| {
-        CliError::InvalidValue {
+    let validated = ExternalAppTarget::new_with_surface(bundle_id, app_name, pid, surface, None)
+        .map_err(|err| CliError::InvalidValue {
             flag: "session register-app",
             message: err.to_string(),
-        }
-    })?;
+        })?;
 
     Ok(CliCommand::Ctl {
         command: ControlCommand::RegisterExternalAppSession {
@@ -655,6 +665,7 @@ fn parse_ctl_session_register_app(
             bundle_id: validated.bundle_id,
             app_name: validated.app_name,
             pid: validated.pid,
+            surface: validated.surface,
             folder,
             adopt_session_id,
         },
