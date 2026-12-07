@@ -6795,23 +6795,29 @@ impl CockpitShell {
 
     /// Handles `MouseUp(Left)` on a Sidebar Session `×` button (`#457`).
     ///
-    /// Releases before 100% run the normal single-click confirmation flow; releases at or past 100%
-    /// close immediately without prompting.
+    /// Returns `true` when an active hold for `session_id` was consumed so the caller only stops
+    /// propagation for real close-button interactions (leaving unrelated terminal drags intact).
     pub(crate) fn finish_close_session_button_release(
         &mut self,
         session_id: SessionId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         match release_close_button_hold(&mut self.close_button_hold, session_id, Instant::now()) {
-            CloseButtonHoldRelease::Ignored => {}
+            CloseButtonHoldRelease::Ignored => false,
             CloseButtonHoldRelease::ShortClick(target_id) => {
                 self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
                 self.close_session_by_id(target_id, window, cx);
+                true
             }
             CloseButtonHoldRelease::Completed(target_id) => {
-                let _ = self.close_session_inner(target_id, Some(window), true, cx);
-                cx.notify();
+                if self.runtime.controller().session(target_id).is_some() {
+                    let _ = self.close_session_inner(target_id, Some(window), true, cx);
+                    cx.notify();
+                } else {
+                    self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                }
+                true
             }
         }
     }
@@ -6837,9 +6843,13 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let can_continue = self.window_is_active
+            && window.is_window_active()
+            && !self.has_open_modal_overlay();
         match tick_close_button_hold(
             &mut self.close_button_hold,
             generation,
+            can_continue,
             |id| self.runtime.controller().session(id).is_some(),
             Instant::now(),
         ) {
@@ -6853,7 +6863,7 @@ impl CockpitShell {
                 cx.notify();
                 false
             }
-            CloseButtonHoldTick::CancelledMissing => {
+            CloseButtonHoldTick::Cancelled => {
                 self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
                 false
             }
@@ -8266,6 +8276,7 @@ impl CockpitShell {
                     };
                     self.sidebar_rename = None;
                     self.sidebar_drag = None;
+                    self.close_button_hold = None;
                     self.sidebar_context_menu = None;
                     self.buddy_picker = None;
                     self.terminal_selection.dismiss_context_menu();
@@ -15986,7 +15997,7 @@ impl CockpitShell {
             cx.notify();
             return;
         }
-        if self.cancel_close_session_button_hold(None, cx) {
+        if event.button == MouseButton::Left && self.cancel_close_session_button_hold(None, cx) {
             return;
         }
         if self.handle_sidebar_drag_mouse_up(event, window, cx) {
@@ -20948,6 +20959,9 @@ impl Render for CockpitShell {
                     if shell.sidebar_drag.take().is_some() {
                         changed = true;
                     }
+                    if shell.close_button_hold.take().is_some() {
+                        changed = true;
+                    }
                     if shell.tickets.dismiss_runbook_popover() {
                         changed = true;
                     }
@@ -20974,6 +20988,9 @@ impl Render for CockpitShell {
                         changed = true;
                     }
                     if shell.sidebar_drag.take().is_some() {
+                        changed = true;
+                    }
+                    if shell.close_button_hold.take().is_some() {
                         changed = true;
                     }
                     if shell.tickets.dismiss_runbook_popover() {
@@ -23156,7 +23173,6 @@ const CLOSE_BUTTON_HOLD_DURATION: Duration = Duration::from_millis(400);
 struct CloseButtonHoldState {
     session_id: SessionId,
     started_at: Instant,
-    duration: Duration,
     generation: u64,
 }
 
@@ -23165,21 +23181,17 @@ impl CloseButtonHoldState {
         Self {
             session_id,
             started_at,
-            duration: CLOSE_BUTTON_HOLD_DURATION,
             generation,
         }
     }
 
     fn progress_at(&self, now: Instant) -> f32 {
-        if self.duration.is_zero() {
-            return 1.0;
-        }
         let elapsed = now.saturating_duration_since(self.started_at);
-        (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0)
+        (elapsed.as_secs_f32() / CLOSE_BUTTON_HOLD_DURATION.as_secs_f32()).clamp(0.0, 1.0)
     }
 
     fn is_complete_at(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.started_at) >= self.duration
+        now.saturating_duration_since(self.started_at) >= CLOSE_BUTTON_HOLD_DURATION
     }
 }
 
@@ -23189,7 +23201,7 @@ enum CloseButtonHoldTick {
     Idle,
     Holding,
     Complete(SessionId),
-    CancelledMissing,
+    Cancelled,
 }
 
 /// Release outcome for `MouseUp(Left)` on a Sidebar Session `×` button (`#457`).
@@ -23203,6 +23215,7 @@ enum CloseButtonHoldRelease {
 fn tick_close_button_hold(
     hold: &mut Option<CloseButtonHoldState>,
     generation: u64,
+    can_continue: bool,
     session_exists: impl FnOnce(SessionId) -> bool,
     now: Instant,
 ) -> CloseButtonHoldTick {
@@ -23212,9 +23225,9 @@ fn tick_close_button_hold(
     if active.generation != generation {
         return CloseButtonHoldTick::Idle;
     }
-    if !session_exists(active.session_id) {
+    if !can_continue || !session_exists(active.session_id) {
         *hold = None;
-        return CloseButtonHoldTick::CancelledMissing;
+        return CloseButtonHoldTick::Cancelled;
     }
     if active.is_complete_at(now) {
         *hold = None;
@@ -27766,7 +27779,7 @@ command = "true"
         let start = Instant::now();
         let hold = CloseButtonHoldState::new(target_id, start, 1);
 
-        assert_eq!(hold.duration, Duration::from_millis(400));
+        assert_eq!(CLOSE_BUTTON_HOLD_DURATION, Duration::from_millis(400));
         assert!((hold.progress_at(start) - 0.0).abs() < f32::EPSILON);
         assert!(
             (hold.progress_at(start + Duration::from_millis(200)) - 0.5).abs() < 0.001
@@ -27780,10 +27793,10 @@ command = "true"
         assert!(!hold.is_complete_at(start + Duration::from_millis(399)));
         assert!(hold.is_complete_at(start + Duration::from_millis(400)));
 
-        // Tick transitions: idle, stale generation, holding, missing session, completion.
+        // Tick transitions: idle, stale generation, holding, blocked (blur/modal), missing session, completion.
         let mut active: Option<CloseButtonHoldState> = None;
         assert_eq!(
-            tick_close_button_hold(&mut active, 1, |_| true, start),
+            tick_close_button_hold(&mut active, 1, true, |_| true, start),
             CloseButtonHoldTick::Idle
         );
 
@@ -27792,6 +27805,7 @@ command = "true"
             tick_close_button_hold(
                 &mut active,
                 99,
+                true,
                 |_| true,
                 start + Duration::from_millis(500)
             ),
@@ -27803,6 +27817,7 @@ command = "true"
             tick_close_button_hold(
                 &mut active,
                 1,
+                true,
                 |id| id == target_id,
                 start + Duration::from_millis(150)
             ),
@@ -27814,10 +27829,11 @@ command = "true"
             tick_close_button_hold(
                 &mut active,
                 1,
-                |_| false,
-                start + Duration::from_millis(200)
+                false,
+                |id| id == target_id,
+                start + Duration::from_millis(450)
             ),
-            CloseButtonHoldTick::CancelledMissing
+            CloseButtonHoldTick::Cancelled
         );
         assert!(active.is_none());
 
@@ -27826,6 +27842,20 @@ command = "true"
             tick_close_button_hold(
                 &mut active,
                 1,
+                true,
+                |_| false,
+                start + Duration::from_millis(200)
+            ),
+            CloseButtonHoldTick::Cancelled
+        );
+        assert!(active.is_none());
+
+        active = Some(hold);
+        assert_eq!(
+            tick_close_button_hold(
+                &mut active,
+                1,
+                true,
                 |id| id == target_id,
                 start + Duration::from_millis(400)
             ),

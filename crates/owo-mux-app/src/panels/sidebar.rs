@@ -2745,10 +2745,12 @@ pub(crate) fn render_sidebar_panel(
             active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
         let close_hold_progress = active_close_hold
             .and_then(|(held_id, progress)| (held_id == session_id).then_some(progress));
-        let close_glyph_color = if close_hold_progress.is_some() {
-            theme::contrasting_foreground_for_bg(colors.status_error)
-        } else {
-            colors.text_muted
+        let close_glyph_color = match close_hold_progress {
+            Some(progress) if progress >= 0.5 => {
+                theme::contrasting_foreground_for_bg(colors.status_error)
+            }
+            Some(_) => colors.text_primary,
+            None => colors.text_muted,
         };
 
         let row = div()
@@ -2875,10 +2877,11 @@ pub(crate) fn render_sidebar_panel(
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |shell, _, window, cx| {
-                                    cx.stop_propagation();
-                                    shell.finish_close_session_button_release(
+                                    if shell.finish_close_session_button_release(
                                         session_id, window, cx,
-                                    );
+                                    ) {
+                                        cx.stop_propagation();
+                                    }
                                 }),
                             )
                             .on_mouse_up_out(
