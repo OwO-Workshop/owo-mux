@@ -86,7 +86,7 @@ const GROUP_INTO_FOLDER_BADGE_LABEL: &str = "Group into folder";
 /// Compact overlay badge copy shown on an Expanded Folder header while hovering it as an `IntoFolder` drop target.
 const MOVE_INTO_FOLDER_BADGE_LABEL: &str = "Move into folder";
 /// Distinct purple accent color identifying the `+ helper` launch pill and active OwO Helper sessions.
-pub(crate) const HELPER_ACCENT_PURPLE: u32 = 0x009B_6BFF;
+const HELPER_ACCENT_PURPLE: u32 = 0x009B_6BFF;
 /// Hover purple accent color for the `+ helper` launch button.
 const HELPER_ACCENT_PURPLE_HOVER: u32 = 0x00B0_88FF;
 /// Soft purple glow alpha byte (~40%) applied around OwO Helper session rows and condensed tiles.
@@ -98,9 +98,9 @@ const HELPER_BG_TINT_ALPHA: f32 = 0.14;
 /// Stronger background tint factor blended with `HELPER_ACCENT_PURPLE` for the active OwO Helper row.
 const HELPER_ACTIVE_BG_TINT_ALPHA: f32 = 0.24;
 /// Button label for the persistent OwO Helper quick-launch / focus pill in the Expanded Sidebar.
-pub(crate) const HELPER_LAUNCH_LABEL: &str = "+ helper";
+const HELPER_LAUNCH_LABEL: &str = "+ helper";
 /// Compact pill label shown on the OwO Helper session row in the Expanded Sidebar.
-pub(crate) const HELPER_BADGE_LABEL: &str = "HELPER";
+const HELPER_BADGE_LABEL: &str = "HELPER";
 
 /// Entity clicked to open the floating Left Sessions Sidebar context menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1356,7 +1356,7 @@ fn helper_session_glow_shadow() -> Vec<BoxShadow> {
 }
 
 /// Formats the hover tooltip for the `+ helper` button depending on whether a helper session is already running.
-pub(crate) const fn helper_launch_tooltip(has_running_helper: bool) -> &'static str {
+const fn helper_launch_tooltip(has_running_helper: bool) -> &'static str {
     if has_running_helper {
         "Focus OwO Helper session"
     } else {

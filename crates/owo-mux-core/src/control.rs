@@ -8053,7 +8053,7 @@ impl ControlPeerOrigin {
 /// Verified `HelperPty` peers respect `McpPolicyTier::Off` and `ReadOnly` fail-closed, but under
 /// `Allow` or `PromptUser` bypass `deny_pty_descendants` and enable `prompt_user_staging` so
 /// orchestrate calls route through Pillar 5 Micro-Approval Cards instead of dead-ending with `capability_denied`.
-pub const fn effective_policy_for_peer(
+const fn effective_policy_for_peer(
     policy: McpPolicy,
     peer_origin: ControlPeerOrigin,
 ) -> McpPolicy {
@@ -8134,6 +8134,27 @@ pub struct ActivePtyPidSnapshot {
     pub helper_session_ids: HashSet<SessionId>,
 }
 
+/// Resolves a verified PTY `(peer_pid, pty_pid)` pair into `HelperPty` when its owning `SessionId`
+/// is present in `snapshot.helper_session_ids`, or fail-closed `InsidePty` otherwise.
+fn resolve_pty_origin(
+    peer_pid: u32,
+    pty_pid: u32,
+    snapshot: &ActivePtyPidSnapshot,
+) -> (ControlPeerOrigin, Option<SessionId>) {
+    let owner = snapshot.session_by_root_pid.get(&pty_pid).copied();
+    let origin = match owner {
+        Some(session_id) if snapshot.helper_session_ids.contains(&session_id) => {
+            ControlPeerOrigin::HelperPty {
+                peer_pid,
+                pty_pid,
+                session_id,
+            }
+        }
+        _ => ControlPeerOrigin::InsidePty { peer_pid, pty_pid },
+    };
+    (origin, owner)
+}
+
 /// Classifies `peer_pid` using both parent-PID ancestry and controlling-TTY device matching while
 /// also resolving the owning `SessionId` when the peer belongs to an attached local PTY Session.
 pub fn classify_peer_origin_with_session<F>(
@@ -8154,42 +8175,16 @@ where
         && tdev != u32::MAX
         && let Some(&matched_root_pid) = tdev_to_root_pid.get(&tdev)
     {
-        let owner = snapshot.session_by_root_pid.get(&matched_root_pid).copied();
-        let origin = match owner {
-            Some(session_id) if snapshot.helper_session_ids.contains(&session_id) => {
-                ControlPeerOrigin::HelperPty {
-                    peer_pid,
-                    pty_pid: matched_root_pid,
-                    session_id,
-                }
-            }
-            _ => ControlPeerOrigin::InsidePty {
-                peer_pid,
-                pty_pid: matched_root_pid,
-            },
-        };
-        return (origin, owner);
+        return resolve_pty_origin(peer_pid, matched_root_pid, snapshot);
     }
     let origin = classify_peer_origin(peer_pid, &snapshot.root_pids, parent_pid_lookup);
-    let (classified, owner) = match origin {
+    match origin {
         ControlPeerOrigin::InsidePty { pty_pid, .. } => {
-            let owner = snapshot.session_by_root_pid.get(&pty_pid).copied();
-            let classified = match owner {
-                Some(session_id) if snapshot.helper_session_ids.contains(&session_id) => {
-                    ControlPeerOrigin::HelperPty {
-                        peer_pid,
-                        pty_pid,
-                        session_id,
-                    }
-                }
-                _ => ControlPeerOrigin::InsidePty { peer_pid, pty_pid },
-            };
-            (classified, owner)
+            resolve_pty_origin(peer_pid, pty_pid, snapshot)
         }
         ControlPeerOrigin::HelperPty { session_id, .. } => (origin, Some(session_id)),
         ControlPeerOrigin::External | ControlPeerOrigin::Unverified => (origin, None),
-    };
-    (classified, owner)
+    }
 }
 
 /// Enforces fail-closed session-ownership authorization for external-app adoption, status updates,
@@ -8289,6 +8284,9 @@ fn parse_and_authorize_ctl_call(
     let (tool_name, arguments) = extract_call_params("ctl/call", params)?;
     if !is_ctl_tool_name(tool_name) {
         return Err(ControlError::UnknownTool(tool_name.to_string()));
+    }
+    if peer_origin.is_helper_pty() {
+        let _ = policy.evaluate_tool_name(tool_name)?;
     }
     if peer_origin.enforces_orchestrate_policy()
         && let Some(tier) = tool_tier_by_name(tool_name)

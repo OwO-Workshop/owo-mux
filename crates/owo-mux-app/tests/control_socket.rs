@@ -7277,7 +7277,15 @@ fn control_socket_helper_pty_stages_approval_while_normal_pty_remains_blocked()
         1
     );
 
-    // 2. As the verified OwO Helper PTY, customize-tier rename_session executes directly.
+    // 2. As the verified OwO Helper PTY, UnixControlClient::probe_server_stages_orchestrate()
+    //    returns true so `owo-mux mcp` stdio advertises orchestrate tools and stages approvals.
+    let helper_client = UnixControlClient::new(sock.clone());
+    assert!(
+        helper_client.probe_server_stages_orchestrate(),
+        "Helper PTY MCP stdio probe must detect orchestrate staging support"
+    );
+
+    // 3. As the verified OwO Helper PTY, customize-tier rename_session executes directly.
     line.clear();
     writeln!(
         stream,
@@ -7292,8 +7300,12 @@ fn control_socket_helper_pty_stages_approval_while_normal_pty_remains_blocked()
     );
     drop(stream);
 
-    // 3. Once the same PID belongs to a normal (non-helper) PTY, create_session fails closed.
+    // 4. Once the same PID belongs to a normal (non-helper) PTY, probe returns false and create_session fails closed.
     *helper_active.lock().map_err(|_| "poisoned")? = false;
+    assert!(
+        !helper_client.probe_server_stages_orchestrate(),
+        "normal PTY MCP stdio probe must stay fail-closed"
+    );
     let mut normal_stream = UnixStream::connect(&sock)?;
     writeln!(
         normal_stream,

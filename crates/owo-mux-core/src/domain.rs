@@ -574,11 +574,6 @@ impl Session {
         self.webview.is_some() || self.built_in_webview.is_some()
     }
 
-    /// Returns `true` when this Session is the dedicated OwO Helper session.
-    pub const fn is_helper(&self) -> bool {
-        self.is_helper
-    }
-
     /// Returns `true` when this Session tracks an external local desktop application (standalone or adopted).
     pub const fn is_external_app(&self) -> bool {
         self.external_app.is_some()

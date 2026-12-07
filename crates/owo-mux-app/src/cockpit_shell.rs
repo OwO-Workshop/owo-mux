@@ -3445,6 +3445,7 @@ impl CockpitShell {
         }
         if adopted_any || pruned_any || spawned_fallback_shell {
             outcome.chrome_dirty = true;
+            self.sync_helper_session_ids();
             self.persist_sessions_now();
         }
         if self.runtime.controller().active_session_id() != active_before {
@@ -3455,6 +3456,9 @@ impl CockpitShell {
             Ok(pumped) => {
                 outcome.active_terminal_dirty |= pumped.active_terminal_dirty;
                 outcome.chrome_dirty |= pumped.chrome_dirty;
+                if pumped.chrome_dirty {
+                    self.sync_helper_session_ids();
+                }
                 outcome.background_output |= pumped.background_output;
                 outcome.pty_bytes_processed = outcome
                     .pty_bytes_processed
@@ -6635,6 +6639,19 @@ impl CockpitShell {
             spawn_command.working_directory,
         );
         if let Ok(session_id) = result {
+            let stale_helper_ids: Vec<SessionId> = self
+                .runtime
+                .controller()
+                .sessions()
+                .iter()
+                .filter(|s| s.is_helper && s.id != session_id && s.status == SessionStatus::Stopped)
+                .map(|s| s.id)
+                .collect();
+            for stale_id in stale_helper_ids {
+                if let Err(err) = self.runtime.set_session_helper(stale_id, false) {
+                    eprintln!("owo-mux failed to clear stopped OwO Helper flag: {err}");
+                }
+            }
             if let Err(err) = self.runtime.set_session_helper(session_id, true) {
                 eprintln!("owo-mux failed to mark OwO Helper session: {err}");
             }
@@ -6659,8 +6676,11 @@ impl CockpitShell {
     /// Synchronizes the shared `helper_session_ids` set read by `control.sock` `LOCAL_PEERPID` peer classification.
     fn sync_helper_session_ids(&self) {
         let active_helpers = self.runtime.controller().helper_session_ids();
-        if let Ok(mut guard) = self.helper_session_ids.lock() {
-            *guard = active_helpers;
+        match self.helper_session_ids.lock() {
+            Ok(mut guard) => *guard = active_helpers,
+            Err(_) => {
+                eprintln!("owo-mux helper_session_ids lock poisoned; peer auth will fail closed");
+            }
         }
     }
 
@@ -22220,14 +22240,25 @@ fn restore_startup_sessions(
                 .cloned()
                 .unwrap_or_else(|| Host::local(local_host_id.clone(), local_host_id.as_str()));
             let spawn_result = match entry.agent_profile.as_deref().and_then(|profile_id| {
-                resolve_agent_profile_spawn_command(
-                    agents,
-                    profile_id,
-                    dangerously_skip_permissions,
-                    resolved_dir.clone(),
-                    &local_host,
-                    &login_shell,
-                )
+                if entry.is_helper {
+                    let (resolved_id, spawn_cmd) = resolve_helper_session_spawn_command(
+                        agents,
+                        profile_id,
+                        dangerously_skip_permissions,
+                        &local_host,
+                        &login_shell,
+                    );
+                    resolved_id.map(|id| (id, spawn_cmd))
+                } else {
+                    resolve_agent_profile_spawn_command(
+                        agents,
+                        profile_id,
+                        dangerously_skip_permissions,
+                        resolved_dir.clone(),
+                        &local_host,
+                        &login_shell,
+                    )
+                }
             }) {
                 Some((_, spawn_command)) if spawn_command.program.is_some() => {
                     match runtime.spawn_session(
