@@ -2585,7 +2585,7 @@ fn claude_panes_in_one_cwd_read_their_own_session_transcript() -> TestResult {
         "unknown window must render ctx -- with tokens: {}",
         view.plain_text()
     );
-    // With no window the transcript can't be matched to the statusline %, so its tokens are not shown beside it.
+    // When the transcript has no known window (`context_percent() == None`), preserve its token count alongside the statusline %.
     let with_statusline = merge_session_telemetry_with_structured(
         owo_mux_core::SessionTelemetry {
             context_used_percent: Some(42),
@@ -2594,7 +2594,7 @@ fn claude_panes_in_one_cwd_read_their_own_session_transcript() -> TestResult {
         Some(&a),
     );
     assert_eq!(with_statusline.context_used_percent, Some(42));
-    assert_eq!(with_statusline.context_tokens, None);
+    assert_eq!(with_statusline.context_tokens, Some(10_000));
     Ok(())
 }
 
@@ -2717,6 +2717,49 @@ fn projects_tailored_per_agent_statusline_layouts_and_per_field_telemetry_merge(
     assert_eq!(
         merged_conflict.model_label.as_deref(),
         Some("Claude Opus 4.6")
+    );
+
+    let merged_within_tolerance = merge_session_telemetry_with_structured(
+        SessionTelemetry {
+            context_used_percent: Some(25),
+            ..SessionTelemetry::default()
+        },
+        Some(&structured_claude),
+    );
+    assert_eq!(merged_within_tolerance.context_used_percent, Some(25));
+    assert_eq!(merged_within_tolerance.context_tokens, Some(200_000));
+
+    let merged_just_over_tolerance = merge_session_telemetry_with_structured(
+        SessionTelemetry {
+            context_used_percent: Some(26),
+            ..SessionTelemetry::default()
+        },
+        Some(&structured_claude),
+    );
+    assert_eq!(merged_just_over_tolerance.context_used_percent, Some(26));
+    assert_eq!(merged_just_over_tolerance.context_tokens, None);
+
+    let unknown_window_snapshot = AgentContextSnapshot {
+        context_used_percent: 0,
+        context_tokens: 145_000,
+        context_window: 0,
+        formatted_tokens: "145k".into(),
+        model_label: Some("GPT-5.3 Codex".into()),
+        effort_label: None,
+        raw_model: Some("gpt-5.3-codex".into()),
+    };
+    let merged_unknown_window = merge_session_telemetry_with_structured(
+        SessionTelemetry {
+            context_used_percent: Some(33),
+            ..SessionTelemetry::default()
+        },
+        Some(&unknown_window_snapshot),
+    );
+    assert_eq!(merged_unknown_window.context_used_percent, Some(33));
+    assert_eq!(merged_unknown_window.context_tokens, Some(145_000));
+    assert_eq!(
+        merged_unknown_window.model_label.as_deref(),
+        Some("GPT-5.3 Codex")
     );
 
     let claude_view = project_status_bar_for_agent(

@@ -220,6 +220,10 @@ use owo_mux_core::{
 const UI_HEARTBEAT_IDLE_INTERVAL_MS: u64 = 2_000;
 /// Fallback poll interval in milliseconds used only if macOS event-driven power/display notification registration fails (`PROG-051`).
 const POWER_ENV_FALLBACK_POLL_INTERVAL_MS: u64 = 5_000;
+/// Minimum interval between periodic structured-context refreshes for an unfocused local agent Session.
+const UNFOCUSED_AGENT_CONTEXT_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// Maximum unfocused local agent Sessions probed per Utility-QoS status-bar tick to keep idle CPU ~0%.
+const UNFOCUSED_AGENT_CONTEXT_MAX_PER_TICK: usize = 4;
 /// Minimum non-zero sleep duration in milliseconds when scheduling the deadline timer task.
 const MIN_DEADLINE_SLEEP_MS: u64 = 1;
 /// Coalescing yield interval (~30 Hz) between occluded/background PTY burst drains so AppKit and `control.sock` stay responsive.
@@ -1140,6 +1144,8 @@ pub struct CockpitShell {
     last_system_metrics_by_host: BTreeMap<HostId, owo_mux_core::SystemMetricsSnapshot>,
     /// Per-Session cached structured agent context (`agy`, `codex`, `claude`, `gemini`) powering Tier-2 fallback telemetry.
     status_bar_agent_context_by_session: HashMap<SessionId, AgentContextSnapshot>,
+    /// Per-Session last structured-context probe timestamp used to pace periodic unfocused local refreshes.
+    status_bar_agent_context_polled_at: HashMap<SessionId, Instant>,
     /// Background 10 s Utility-QoS usage refresh task active strictly while visible, window active, and plan segments enabled (0 Hz otherwise).
     status_bar_usage_poll_task: Option<Task<()>>,
     /// Host identifier currently targeted by `status_bar_usage_poll_task`, if running.
@@ -1964,6 +1970,7 @@ impl CockpitShell {
             status_bar_usage_by_host: BTreeMap::new(),
             last_system_metrics_by_host: BTreeMap::new(),
             status_bar_agent_context_by_session: HashMap::new(),
+            status_bar_agent_context_polled_at: HashMap::new(),
             status_bar_usage_poll_task: None,
             status_bar_usage_poll_host_id: None,
             status_bar_usage_poll_provider: None,
@@ -2451,6 +2458,7 @@ impl CockpitShell {
             status_bar_usage_by_host,
             last_system_metrics_by_host: sim_system_metrics.clone(),
             status_bar_agent_context_by_session: HashMap::new(),
+            status_bar_agent_context_polled_at: HashMap::new(),
             status_bar_usage_poll_task: None,
             status_bar_usage_poll_host_id: None,
             status_bar_usage_poll_provider: None,
@@ -8982,18 +8990,7 @@ impl CockpitShell {
                     usage_override.as_deref(),
                 )?;
                 let now_epoch = current_epoch_secs();
-                let extra_contexts: Vec<(
-                    SessionId,
-                    DetectedAgentKind,
-                    String,
-                    Option<AgentContextSnapshot>,
-                )> = extra_local_targets
-                    .into_iter()
-                    .map(|(session_id, probe)| {
-                        let (ctx, _) = read_local_agent_context_and_codex_quota(&probe, now_epoch);
-                        (session_id, probe.agent, probe.cwd, ctx)
-                    })
-                    .collect();
+                let extra_contexts = probe_local_agent_contexts(extra_local_targets, now_epoch);
                 Ok::<_, CoreError>((refreshed, extra_contexts))
             })
             .await;
@@ -9015,6 +9012,11 @@ impl CockpitShell {
                 let poll_now = Instant::now();
                 shell
                     .status_bar_agent_context_by_session
+                    .retain(|session_id, _| {
+                        shell.runtime.controller().session(*session_id).is_some()
+                    });
+                shell
+                    .status_bar_agent_context_polled_at
                     .retain(|session_id, _| {
                         shell.runtime.controller().session(*session_id).is_some()
                     });
@@ -9075,6 +9077,9 @@ impl CockpitShell {
                         let mut context_changed = false;
                         let mut telemetry_changed = false;
                         if let Some((session_id, probe)) = active_agent_target {
+                            shell
+                                .status_bar_agent_context_polled_at
+                                .insert(session_id, poll_now);
                             let (ctx_changed, tel_changed) = shell.apply_polled_agent_context(
                                 session_id,
                                 probe.agent,
@@ -9085,6 +9090,9 @@ impl CockpitShell {
                             telemetry_changed |= tel_changed;
                         }
                         for (session_id, polled_agent, polled_cwd, next_ctx) in extra_contexts {
+                            shell
+                                .status_bar_agent_context_polled_at
+                                .insert(session_id, poll_now);
                             let (ctx_changed, tel_changed) = shell.apply_polled_agent_context(
                                 session_id,
                                 polled_agent,
@@ -9756,19 +9764,67 @@ impl CockpitShell {
         previous.map(summary) != Some(summary(next))
     }
 
-    /// Returns `true` strictly when the Bottom Status Bar should run its 10 s background usage/system-stats refresher (0 Hz otherwise).
+    /// Returns `true` strictly when the background status-bar/sidebar refresher should run (0 Hz when window inactive or idle).
     fn status_bar_needs_usage_polling(&self) -> bool {
-        if !self.window_is_active || !self.app_settings.status_bar.visible {
+        if !self.window_is_active {
             return false;
+        }
+        if !self.app_settings.status_bar.visible {
+            return self.has_unfocused_local_structured_context_targets();
         }
         if self.app_settings.status_bar.show_system_summary
             || self.active_structured_context_target().is_some()
+            || self.has_unfocused_local_structured_context_targets()
         {
             return true;
         }
         let target_host_id = self.active_status_bar_host_id();
         let target_provider = self.active_status_bar_quota_provider();
         self.status_bar_needs_plan_usage_polling(&target_host_id, target_provider)
+    }
+
+    /// Returns `true` when at least one unfocused local Session runs a structured-store coding agent with a known working directory.
+    fn has_unfocused_local_structured_context_targets(&self) -> bool {
+        let controller = self.runtime.controller();
+        let active_session_id = controller.active_session_id();
+        let local_host_id = self.runtime.local_host_id();
+        controller.sessions().iter().any(|session| {
+            Some(session.id) != active_session_id
+                && &session.host_id == local_host_id
+                && Self::supports_structured_context_probe(session.detected_agent)
+                && session
+                    .working_directory
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|dir| !dir.is_empty())
+        })
+    }
+
+    /// Collects up to `UNFOCUSED_AGENT_CONTEXT_MAX_PER_TICK` unfocused local agent Sessions due for a periodic structured-context refresh.
+    fn due_unfocused_local_structured_context_targets(
+        &self,
+        now: Instant,
+    ) -> Vec<(SessionId, AgentProbeTarget)> {
+        let controller = self.runtime.controller();
+        let active_session_id = controller.active_session_id();
+        let local_host_id = self.runtime.local_host_id();
+        let candidates: Vec<(SessionId, AgentProbeTarget)> = controller
+            .sessions()
+            .iter()
+            .filter(|session| {
+                Some(session.id) != active_session_id
+                    && &session.host_id == local_host_id
+                    && Self::supports_structured_context_probe(session.detected_agent)
+            })
+            .filter_map(|session| self.agent_probe_target_for_session(session.id))
+            .collect();
+        select_due_unfocused_local_agent_targets(
+            candidates,
+            &self.status_bar_agent_context_polled_at,
+            now,
+            UNFOCUSED_AGENT_CONTEXT_REFRESH_INTERVAL,
+            UNFOCUSED_AGENT_CONTEXT_MAX_PER_TICK,
+        )
     }
 
     /// Returns the Host ID of the currently active Session, falling back to the local Host when no Session is active.
@@ -9880,21 +9936,31 @@ impl CockpitShell {
                 let Ok((
                     poll_provider,
                     active_agent_target,
+                    unfocused_targets,
                     need_metrics,
                     need_usage,
                     prev_cpu_ticks,
                 )) = this.read_with(cx, |shell, _| {
                     let provider = shell.active_status_bar_quota_provider();
                     let agent_target = shell.active_structured_context_target();
+                    let unfocused =
+                        shell.due_unfocused_local_structured_context_targets(Instant::now());
                     let want_metrics = shell.status_bar_needs_system_metrics_polling()
                         && !shell.is_system_monitor_polling_host(&target_host_id);
-                    let want_usage =
-                        shell.status_bar_needs_plan_usage_polling(&target_host_id, provider);
+                    let want_usage = shell.app_settings.status_bar.visible
+                        && shell.status_bar_needs_plan_usage_polling(&target_host_id, provider);
                     let prev_ticks = shell
                         .last_system_metrics_by_host
                         .get(&target_host_id)
                         .and_then(|snap| snap.raw_cpu_ticks.clone());
-                    (provider, agent_target, want_metrics, want_usage, prev_ticks)
+                    (
+                        provider,
+                        agent_target,
+                        unfocused,
+                        want_metrics,
+                        want_usage,
+                        prev_ticks,
+                    )
                 })
                 else {
                     break;
@@ -9905,6 +9971,12 @@ impl CockpitShell {
                     snapshot: Option<owo_mux_core::SystemMetricsSnapshot>,
                     quota: Option<(ProviderQuotaResult, i64)>,
                     agent_context: Option<AgentContextSnapshot>,
+                    unfocused_contexts: Vec<(
+                        SessionId,
+                        DetectedAgentKind,
+                        String,
+                        Option<AgentContextSnapshot>,
+                    )>,
                 }
                 let result: Result<StatusBarPollOutcome, CoreError> = if need_metrics {
                     spawn_on_qos_queue(ThreadQosClass::Utility, move || {
@@ -9918,10 +9990,13 @@ impl CockpitShell {
                                 override_for_poll.as_deref(),
                             )?;
                         let epoch = snapshot.collected_at_epoch_secs;
+                        let unfocused_contexts =
+                            probe_local_agent_contexts(unfocused_targets, epoch);
                         Ok(StatusBarPollOutcome {
                             snapshot: Some(snapshot),
                             quota: need_usage.then_some((quota, epoch)),
                             agent_context,
+                            unfocused_contexts,
                         })
                     })
                     .await
@@ -9935,10 +10010,25 @@ impl CockpitShell {
                                 probe_for_poll.as_ref(),
                                 override_for_poll.as_deref(),
                             )?;
+                        let unfocused_contexts =
+                            probe_local_agent_contexts(unfocused_targets, epoch);
                         Ok(StatusBarPollOutcome {
                             snapshot: None,
                             quota: need_usage.then_some((quota, epoch)),
                             agent_context,
+                            unfocused_contexts,
+                        })
+                    })
+                    .await
+                } else if !unfocused_targets.is_empty() {
+                    spawn_on_qos_queue(ThreadQosClass::Utility, move || {
+                        let unfocused_contexts =
+                            probe_local_agent_contexts(unfocused_targets, current_epoch_secs());
+                        Ok(StatusBarPollOutcome {
+                            snapshot: None,
+                            quota: None,
+                            agent_context: None,
+                            unfocused_contexts,
                         })
                     })
                     .await
@@ -9947,6 +10037,7 @@ impl CockpitShell {
                         snapshot: None,
                         quota: None,
                         agent_context: None,
+                        unfocused_contexts: Vec::new(),
                     })
                 };
 
@@ -9967,11 +10058,17 @@ impl CockpitShell {
                         .retain(|session_id, _| {
                             shell.runtime.controller().session(*session_id).is_some()
                         });
+                    shell
+                        .status_bar_agent_context_polled_at
+                        .retain(|session_id, _| {
+                            shell.runtime.controller().session(*session_id).is_some()
+                        });
                     match result {
                         Ok(StatusBarPollOutcome {
                             snapshot: maybe_snapshot,
                             quota: maybe_quota,
                             agent_context: next_agent_context,
+                            unfocused_contexts,
                         }) => {
                             let mut metrics_changed = false;
                             if let Some(snapshot) = maybe_snapshot {
@@ -10033,11 +10130,29 @@ impl CockpitShell {
                             let mut context_changed = false;
                             let mut telemetry_changed = false;
                             if let Some((polled_session_id, probe)) = active_agent_target {
+                                shell
+                                    .status_bar_agent_context_polled_at
+                                    .insert(polled_session_id, poll_now);
                                 let (ctx_changed, tel_changed) = shell.apply_polled_agent_context(
                                     polled_session_id,
                                     probe.agent,
                                     &probe.cwd,
                                     next_agent_context,
+                                );
+                                context_changed |= ctx_changed;
+                                telemetry_changed |= tel_changed;
+                            }
+                            for (session_id, polled_agent, polled_cwd, next_ctx) in
+                                unfocused_contexts
+                            {
+                                shell
+                                    .status_bar_agent_context_polled_at
+                                    .insert(session_id, poll_now);
+                                let (ctx_changed, tel_changed) = shell.apply_polled_agent_context(
+                                    session_id,
+                                    polled_agent,
+                                    &polled_cwd,
+                                    next_ctx,
                                 );
                                 context_changed |= ctx_changed;
                                 telemetry_changed |= tel_changed;
@@ -24490,6 +24605,53 @@ fn reconcile_local_session_artifacts<S: SessionBackend, T: TerminalBackend>(
     outcome
 }
 
+/// Selects up to `max_per_tick` unfocused local agent Sessions whose structured context has never
+/// been probed or is older than `refresh_interval`, ordered unpolled/oldest-first (`RULE-024`).
+fn select_due_unfocused_local_agent_targets(
+    candidates: Vec<(SessionId, AgentProbeTarget)>,
+    last_polled_at: &HashMap<SessionId, Instant>,
+    now: Instant,
+    refresh_interval: Duration,
+    max_per_tick: usize,
+) -> Vec<(SessionId, AgentProbeTarget)> {
+    if max_per_tick == 0 {
+        return Vec::new();
+    }
+    let mut due: Vec<(Option<Instant>, SessionId, AgentProbeTarget)> = candidates
+        .into_iter()
+        .filter_map(|(session_id, probe)| {
+            let last_polled = last_polled_at.get(&session_id).copied();
+            let is_due = last_polled
+                .is_none_or(|polled_at| now.saturating_duration_since(polled_at) >= refresh_interval);
+            is_due.then_some((last_polled, session_id, probe))
+        })
+        .collect();
+    due.sort_by_key(|(last_polled, session_id, _)| (*last_polled, *session_id));
+    due.truncate(max_per_tick);
+    due.into_iter()
+        .map(|(_, session_id, probe)| (session_id, probe))
+        .collect()
+}
+
+/// Probes structured context snapshots for a batch of local agent Sessions on a background worker.
+fn probe_local_agent_contexts(
+    targets: Vec<(SessionId, AgentProbeTarget)>,
+    now_epoch: i64,
+) -> Vec<(
+    SessionId,
+    DetectedAgentKind,
+    String,
+    Option<AgentContextSnapshot>,
+)> {
+    targets
+        .into_iter()
+        .map(|(session_id, probe)| {
+            let (ctx, _) = read_local_agent_context_and_codex_quota(&probe, now_epoch);
+            (session_id, probe.agent, probe.cwd, ctx)
+        })
+        .collect()
+}
+
 /// Returns `true` only when the main window is active, no modal or Buddy picker is open, and the Artifacts drawer tab is visible (`RULE-024`, `RULE-027`).
 const fn should_allow_artifact_hover_preview(
     window_is_active: bool,
@@ -28426,6 +28588,67 @@ command = "true"
             t1 + Duration::from_secs(3),
         );
         assert_eq!(delay, Some(Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn unfocused_local_agent_context_scheduler_paces_and_caps_round_robin_batches() {
+        let now = Instant::now();
+        let interval = Duration::from_secs(30);
+        let probe = |cwd: &str| AgentProbeTarget {
+            agent: DetectedAgentKind::Codex,
+            cwd: cwd.to_string(),
+            pane_pid: None,
+            tmux_pane_id: None,
+        };
+        let candidates = vec![
+            (SessionId::new(1), probe("/repo/a")),
+            (SessionId::new(2), probe("/repo/b")),
+            (SessionId::new(3), probe("/repo/c")),
+            (SessionId::new(4), probe("/repo/d")),
+            (SessionId::new(5), probe("/repo/e")),
+        ];
+        let mut last_polled = HashMap::new();
+        last_polled.insert(SessionId::new(1), now - Duration::from_secs(10));
+        last_polled.insert(SessionId::new(2), now - Duration::from_secs(45));
+        last_polled.insert(SessionId::new(4), now - Duration::from_secs(35));
+
+        let first_batch = select_due_unfocused_local_agent_targets(
+            candidates.clone(),
+            &last_polled,
+            now,
+            interval,
+            3,
+        );
+        let first_ids: Vec<SessionId> = first_batch.iter().map(|(id, _)| *id).collect();
+        // Unpolled sessions (3, 5) go first, followed by oldest stale session (2); fresh session (1) skipped.
+        assert_eq!(
+            first_ids,
+            vec![SessionId::new(3), SessionId::new(5), SessionId::new(2)]
+        );
+
+        for id in first_ids {
+            last_polled.insert(id, now);
+        }
+        let second_batch = select_due_unfocused_local_agent_targets(
+            candidates.clone(),
+            &last_polled,
+            now + Duration::from_secs(12),
+            interval,
+            3,
+        );
+        let second_ids: Vec<SessionId> = second_batch.iter().map(|(id, _)| *id).collect();
+        // Remaining stale session (4) is picked up next; recently polled (1, 2, 3, 5) are skipped.
+        assert_eq!(second_ids, vec![SessionId::new(4)]);
+
+        last_polled.insert(SessionId::new(4), now + Duration::from_secs(12));
+        let empty_batch = select_due_unfocused_local_agent_targets(
+            candidates,
+            &last_polled,
+            now + Duration::from_secs(12),
+            interval,
+            3,
+        );
+        assert!(empty_batch.is_empty());
     }
 
     #[test]
