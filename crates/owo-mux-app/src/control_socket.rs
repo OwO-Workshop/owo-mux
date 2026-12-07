@@ -224,7 +224,7 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl addons (install | uninstall) <speak|control|hardware|harness> [--yes (required for uninstall)]
   owo-mux ctl toast send [--kind <info|attention|error|success>] --title <text> [--body <text>] [--session <id>] [--action <open_settings|configure>] [--action-label <text>]
   owo-mux ctl toast dismiss [<toast_id>]
-  owo-mux ctl ui open --surface <config|mux|speak|hardware|harness|install|approve|print> [--path <route>]
+  owo-mux ctl ui open --surface <config|mux|speak|hardware|macros|maker|harness|install|approve|print> [--path <route>]
   owo-mux ctl ui close
   owo-mux ctl ui settings (open [--tab <appearance|terminal|workspace|alerts|hosts>] | close)
   owo-mux ctl ui kanban (open | close)
@@ -4167,13 +4167,13 @@ fn parse_ctl_ui_open(
     let surface_str = raw_surface.ok_or_else(|| CliError::InvalidValue {
         flag: "--surface",
         message:
-            "missing required surface (`config|mux|speak|hardware|harness|install|approve|print`)"
+            "missing required surface (`config|mux|speak|hardware|macros|maker|harness|install|approve|print`)"
                 .into(),
     })?;
     let surface = OwOUiSurface::parse(&surface_str).ok_or_else(|| CliError::InvalidValue {
         flag: "--surface",
         message: format!(
-            "unknown surface `{surface_str}` (expected config, mux, speak, hardware, harness, install, approve, or print)"
+            "unknown surface `{surface_str}` (expected config, mux, speak, hardware, macros, maker, harness, install, approve, or print)"
         ),
     })?;
     let target = OwOUiWebViewTarget::new(surface, raw_path.as_deref()).map_err(|err| {

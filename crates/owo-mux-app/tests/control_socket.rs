@@ -5749,12 +5749,41 @@ fn ctl_ui_open_and_close_parse_strict_surface_allowlist() -> TestResult {
     };
     assert_eq!(cli(&["--surface", "print", "--path", "jobs"])?, print_jobs);
     assert_eq!(cli(&["--path", "jobs", "print"])?, print_jobs);
+
+    let macros_setup = CliCommand::Ctl {
+        command: ControlCommand::OpenUiSurface {
+            target: owo_mux_core::OwOUiWebViewTarget::new(
+                owo_mux_core::OwOUiSurface::Macros,
+                Some("setup"),
+            )?,
+        },
+        socket_path: None,
+    };
+    assert_eq!(
+        cli(&["--surface", "macros", "--path", "setup"])?,
+        macros_setup
+    );
+    assert_eq!(cli(&["macros", "--path", "setup"])?, macros_setup);
+
+    let maker_dfm = CliCommand::Ctl {
+        command: ControlCommand::OpenUiSurface {
+            target: owo_mux_core::OwOUiWebViewTarget::new(
+                owo_mux_core::OwOUiSurface::Maker,
+                Some("dfm"),
+            )?,
+        },
+        socket_path: None,
+    };
+    assert_eq!(cli(&["--surface", "maker", "--path", "dfm"])?, maker_dfm);
+    assert_eq!(cli(&["maker", "--path", "dfm"])?, maker_dfm);
+
     for bad in [
         &["--surface", "print", "--path", "../etc"][..],
         &["--surface", "print", "--path", "/jobs"],
         &["--surface", "print", "--path", "https://evil.example"],
         &["--surface", "print", "--path", "a", "--path", "b"],
         &["--surface", "bogus", "--path", "jobs"],
+        &["--surface", "studio"],
     ] {
         assert!(cli(bad).is_err(), "accepted {bad:?}");
     }

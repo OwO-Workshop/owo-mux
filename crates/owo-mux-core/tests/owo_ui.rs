@@ -49,8 +49,13 @@ impl Drop for TempDir {
 }
 
 #[test]
-fn surface_enum_roundtrips_all_eight_variants_and_rejects_unknowns() {
-    assert_eq!(OwOUiSurface::ALL.len(), 8);
+fn surface_enum_roundtrips_all_ten_variants_and_rejects_unknowns() {
+    assert_eq!(OwOUiSurface::ALL.len(), 10);
+    assert_eq!(OwOUiSurface::parse("macros"), Some(OwOUiSurface::Macros));
+    assert_eq!(OwOUiSurface::Macros.label(), "OwO Macros");
+    assert_eq!(OwOUiSurface::parse("maker"), Some(OwOUiSurface::Maker));
+    assert_eq!(OwOUiSurface::Maker.label(), "OwO Maker");
+    assert_eq!(OwOUiSurface::Hardware.label(), "OwO Hardware");
     assert_eq!(OwOUiSurface::parse("print"), Some(OwOUiSurface::Print));
     for surface in OwOUiSurface::ALL {
         assert_eq!(OwOUiSurface::parse(surface.as_str()), Some(surface));
@@ -65,6 +70,7 @@ fn surface_enum_roundtrips_all_eight_variants_and_rejects_unknowns() {
     assert_eq!(OwOUiSurface::parse(""), None);
     assert_eq!(OwOUiSurface::parse("http://example.com"), None);
     assert_eq!(OwOUiSurface::parse("admin"), None);
+    assert_eq!(OwOUiSurface::parse("studio"), None);
     assert_eq!(OwOUiSurface::parse("mux/extra"), None);
 }
 
@@ -132,11 +138,36 @@ fn webview_target_validates_route_path_and_builds_client_side_route_uri() -> Res
     let deep = OwOUiWebViewTarget::new(OwOUiSurface::Hardware, Some("setup/keys_2-a"))?;
     assert_eq!(deep.path.as_deref(), Some("setup/keys_2-a"));
     assert_eq!(deep.uri(), "owo-ui://hardware/#/setup/keys_2-a");
+    assert_eq!(deep.title(), "OwO Hardware · setup/keys_2-a");
     assert_eq!(
         parse_owo_ui_request_target(&deep.uri())?,
         (OwOUiSurface::Hardware, "/hardware".to_string())
     );
     assert_eq!(OwOUiWebViewTarget::from_json(&deep.to_json()), Some(deep));
+
+    let macros_setup = OwOUiWebViewTarget::new(OwOUiSurface::Macros, Some("setup"))?;
+    assert_eq!(macros_setup.uri(), "owo-ui://macros/#/setup");
+    assert_eq!(macros_setup.title(), "OwO Macros · setup");
+    assert_eq!(
+        parse_owo_ui_request_target(&macros_setup.uri())?,
+        (OwOUiSurface::Macros, "/macros".to_string())
+    );
+    assert_eq!(
+        OwOUiWebViewTarget::from_json(&macros_setup.to_json()),
+        Some(macros_setup)
+    );
+
+    let maker_dfm = OwOUiWebViewTarget::new(OwOUiSurface::Maker, Some("dfm"))?;
+    assert_eq!(maker_dfm.uri(), "owo-ui://maker/#/dfm");
+    assert_eq!(maker_dfm.title(), "OwO Maker · dfm");
+    assert_eq!(
+        parse_owo_ui_request_target(&maker_dfm.uri())?,
+        (OwOUiSurface::Maker, "/maker".to_string())
+    );
+    assert_eq!(
+        OwOUiWebViewTarget::from_json(&maker_dfm.to_json()),
+        Some(maker_dfm)
+    );
 
     for bad in [
         "..",
@@ -194,6 +225,14 @@ fn parse_owo_ui_request_target_maps_valid_uris_and_fails_closed_on_attacks() -> 
     assert_eq!(
         parse_owo_ui_request_target("owo-ui://hardware/#section-1")?,
         (OwOUiSurface::Hardware, "/hardware".to_string())
+    );
+    assert_eq!(
+        parse_owo_ui_request_target("owo-ui://macros/")?,
+        (OwOUiSurface::Macros, "/macros".to_string())
+    );
+    assert_eq!(
+        parse_owo_ui_request_target("owo-ui://maker/")?,
+        (OwOUiSurface::Maker, "/maker".to_string())
     );
 
     let rejected = [

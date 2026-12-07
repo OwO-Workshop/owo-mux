@@ -6462,6 +6462,63 @@ fn open_ui_surface_opens_webview_sessions_refocuses_existing_and_rejects_bad_inp
             assert_eq!(cmd, rt);
         }
     }
+
+    let macros = extract_tool_payload(&open(&mut server, r#"{"surface":"macros","path":"setup"}"#)?)?;
+    assert_eq!(
+        macros.get("uri").and_then(JsonValue::as_str),
+        Some("owo-ui://macros/#/setup")
+    );
+    assert_eq!(
+        macros
+            .get("center_view")
+            .and_then(|c| c.get("title"))
+            .and_then(JsonValue::as_str),
+        Some("OwO Macros · setup")
+    );
+
+    let maker = extract_tool_payload(&open(&mut server, r#"{"surface":"maker","path":"dfm"}"#)?)?;
+    assert_eq!(
+        maker.get("uri").and_then(JsonValue::as_str),
+        Some("owo-ui://maker/#/dfm")
+    );
+    assert_eq!(
+        maker
+            .get("center_view")
+            .and_then(|c| c.get("title"))
+            .and_then(JsonValue::as_str),
+        Some("OwO Maker · dfm")
+    );
+
+    let tools_list = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{}}"#,
+    )?;
+    let open_ui_schema = tools_list
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .and_then(|tools| {
+            tools
+                .iter()
+                .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("open_ui_surface"))
+        })
+        .and_then(|t| t.get("inputSchema"))
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.get("surface"))
+        .and_then(|s| s.get("enum"))
+        .and_then(JsonValue::as_array)
+        .ok_or("open_ui_surface schema enum missing")?;
+    let enum_values: Vec<&str> = open_ui_schema
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(
+        enum_values,
+        vec![
+            "config", "mux", "speak", "hardware", "macros", "maker", "harness", "install",
+            "approve", "print",
+        ]
+    );
     let close_rt = ControlCommand::from_tool_call(
         "close_center_view",
         &ControlCommand::CloseCenterView.to_wire_params(),

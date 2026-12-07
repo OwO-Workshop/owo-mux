@@ -3112,7 +3112,7 @@ impl ControlCommand {
                     ControlError::InvalidParams {
                         tool: name.into(),
                         message: format!(
-                            "unknown surface `{raw_surface}` (expected config, mux, speak, hardware, harness, install, approve, or print)"
+                            "unknown surface `{raw_surface}` (expected config, mux, speak, hardware, macros, maker, harness, install, approve, or print)"
                         ),
                     }
                 })?;
@@ -9204,10 +9204,10 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "surface",
                         SchemaType::StringEnum(&[
-                            "config", "mux", "speak", "hardware", "harness", "install", "approve",
-                            "print",
+                            "config", "mux", "speak", "hardware", "macros", "maker", "harness",
+                            "install", "approve", "print",
                         ]),
-                        "Allowlisted OwO UI surface slug (config|mux|speak|hardware|harness|install|approve|print)",
+                        "Allowlisted OwO UI surface slug (config|mux|speak|hardware|macros|maker|harness|install|approve|print)",
                     ),
                     (
                         "path",
