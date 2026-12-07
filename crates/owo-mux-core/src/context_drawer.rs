@@ -151,7 +151,7 @@ pub struct ContextDrawerTileInputs<'a> {
     pub dictation_busy_label: Option<&'a str>,
     /// True unless the user explicitly disabled the `OwO Control` tile (`control_tile_hidden`).
     pub control_visible: bool,
-    /// True when `OwO Control.app` is locally installed.
+    /// True when `OwO Control` (trusted `owo` CLI) is locally installed.
     pub control_installed: bool,
     /// Optional inline busy label (`"Installing…"` / `"Uninstalling…"`) while an `OwO Control` action is running.
     pub control_busy_label: Option<&'a str>,

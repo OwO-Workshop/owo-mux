@@ -85,7 +85,7 @@ const GROUP_AND_OTHER_PERMISSION_BITS: u32 = 0o077;
 /// Trusted local `owo` CLI install locations checked strictly without consulting `$PATH`.
 const TRUSTED_HOME_OWO_CLI_PATHS: [&str; 2] = [".local/bin/owo", ".cargo/bin/owo"];
 /// Trusted Homebrew absolute path checked strictly without consulting `$PATH`.
-const TRUSTED_HOMEBREW_OWO_CLI_PATH: &str = "/opt/homebrew/bin/owo";
+pub(crate) const TRUSTED_HOMEBREW_OWO_CLI_PATH: &str = "/opt/homebrew/bin/owo";
 
 /// Compile-time allowlist of `owo ui` product surfaces reachable via `owo-ui://<surface>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1127,7 +1127,7 @@ pub fn resolve_owo_cli_binary_in(
     home_dir: Option<&Path>,
     homebrew_path: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(home) = home_dir {
+    if let Some(home) = home_dir.filter(|path| path.is_absolute()) {
         for rel in TRUSTED_HOME_OWO_CLI_PATHS {
             let candidate = home.join(rel);
             if is_executable_regular_file(&candidate) {

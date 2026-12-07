@@ -110,7 +110,7 @@ pub(crate) fn is_addon_locally_installed(
         OwOAddonId::Speak => {
             detect_owo_speak_installed(home_dir, current_exe, explicit_speak_socket)
         }
-        OwOAddonId::Control => detect_owo_control_installed(home_dir, current_exe),
+        OwOAddonId::Control => detect_owo_control_installed(home_dir),
         OwOAddonId::Hardware => addon
             .macos_app_bundle_name()
             .is_some_and(|bundle| is_macos_app_installed(bundle, home_dir)),
@@ -336,12 +336,15 @@ pub(crate) fn render_control_context_panel(
                         .bg(rgb(colors.bg_surface_hover))
                         .border_color(rgb(colors.accent_primary_hover))
                 })
-                .tooltip(simple_tooltip_builder("Launch OwO Control.app", colors))
+                .tooltip(simple_tooltip_builder(
+                    "Open OwO Control (`owo ui config`) in a webview session",
+                    colors,
+                ))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|shell, _, _window, cx| {
+                    cx.listener(|shell, _, window, cx| {
                         cx.stop_propagation();
-                        shell.open_owo_control_app(cx);
+                        shell.open_owo_control_webview(Some(window), cx);
                     }),
                 )
                 .child("Open OwO Control"),

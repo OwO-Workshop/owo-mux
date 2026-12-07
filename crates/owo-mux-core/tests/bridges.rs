@@ -10,10 +10,10 @@ use owo_mux_core::{
     AddonHandoffAction, AddonLifecycleAction, AddonLifecycleCommand, AppSettings, BridgesConfig,
     CockpitController, Host, HostId, MAX_SPEAK_RESPONSE_BYTES, MAX_USAGE_CACHE_FILE_BYTES,
     OWO_TOKEN_ALERT_HEX, OWO_TOKEN_HAPPY_HEX, OWO_TOKEN_IDLE_HEX, OWO_TOKEN_WORKING_HEX,
-    OwOAddonId, PanelSlot, RightDrawerTab, RightDrawerVisibility, SPEAK_ACTIVE_FINGERPRINT_POLL_MS,
-    SPEAK_ACTIVE_FULL_POLL_MS, SPEAK_BG_FULL_POLL_MS, SPEAK_BG_PROBE_INTERVAL_MS,
-    SPEAK_SOCKET_IO_TIMEOUT_MS, SimSpeakBridge, SpeakBridgeError, SpeakBridgePort,
-    SpeakRefreshDecision, SpeakSnippet, SpeakSpeaker, SpeakStatus, SpeakTabMode,
+    OwOAddonId, OwOUiSurface, PanelSlot, RightDrawerTab, RightDrawerVisibility,
+    SPEAK_ACTIVE_FINGERPRINT_POLL_MS, SPEAK_ACTIVE_FULL_POLL_MS, SPEAK_BG_FULL_POLL_MS,
+    SPEAK_BG_PROBE_INTERVAL_MS, SPEAK_SOCKET_IO_TIMEOUT_MS, SimSpeakBridge, SpeakBridgeError,
+    SpeakBridgePort, SpeakRefreshDecision, SpeakSnippet, SpeakSpeaker, SpeakStatus, SpeakTabMode,
     SpeakTranscriptDetail, SpeakTranscriptMode, SpeakTranscriptSegment, SpeakTranscriptSummary,
     UnixSpeakBridgeClient, UsageCacheState, check_speak_peer_euid, default_speak_socket_candidates,
     detect_layout_preset, detect_owo_control_installed_in, detect_owo_speak_installed_in,
@@ -295,7 +295,7 @@ fn resolve_speak_tab_enabled_and_probe_guard_show_tile_in_auto_without_probing_w
 
 #[test]
 fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_brew() {
-    for addon in OwOAddonId::ALL {
+    for addon in [OwOAddonId::Speak, OwOAddonId::Hardware, OwOAddonId::Harness] {
         let cli_install =
             resolve_addon_lifecycle_command(addon, AddonLifecycleAction::Install, true);
         assert_eq!(cli_install.program, "owo");
@@ -306,6 +306,20 @@ fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_bre
         assert_eq!(cli_uninstall.program, "owo");
         assert_eq!(cli_uninstall.args, ["uninstall", addon.slug()]);
     }
+    assert_eq!(
+        resolve_addon_lifecycle_command(OwOAddonId::Control, AddonLifecycleAction::Install, true),
+        AddonLifecycleCommand {
+            program: "brew",
+            args: &["install", "OwO-Workshop/tap/owo"],
+        }
+    );
+    assert_eq!(
+        resolve_addon_lifecycle_command(OwOAddonId::Control, AddonLifecycleAction::Uninstall, true),
+        AddonLifecycleCommand {
+            program: "brew",
+            args: &["uninstall", "OwO-Workshop/tap/owo"],
+        }
+    );
 
     assert_eq!(
         resolve_addon_lifecycle_command(OwOAddonId::Speak, AddonLifecycleAction::Install, false),
@@ -325,7 +339,7 @@ fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_bre
         resolve_addon_lifecycle_command(OwOAddonId::Control, AddonLifecycleAction::Install, false),
         AddonLifecycleCommand {
             program: "brew",
-            args: &["install", "--cask", "owo-workshop/tap/owo-control"],
+            args: &["install", "OwO-Workshop/tap/owo"],
         }
     );
     assert_eq!(
@@ -336,14 +350,14 @@ fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_bre
         ),
         AddonLifecycleCommand {
             program: "brew",
-            args: &["uninstall", "--cask", "owo-workshop/tap/owo-control"],
+            args: &["uninstall", "OwO-Workshop/tap/owo"],
         }
     );
     assert_eq!(
         resolve_addon_lifecycle_command(OwOAddonId::Hardware, AddonLifecycleAction::Install, false),
         AddonLifecycleCommand {
             program: "brew",
-            args: &["install", "--cask", "owo-workshop/tap/owo-helper"],
+            args: &["install", "--cask", "OwO-Workshop/tap/owo-macros"],
         }
     );
     assert_eq!(
@@ -354,7 +368,7 @@ fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_bre
         ),
         AddonLifecycleCommand {
             program: "brew",
-            args: &["uninstall", "--cask", "owo-workshop/tap/owo-helper"],
+            args: &["uninstall", "--cask", "OwO-Workshop/tap/owo-macros"],
         }
     );
     assert_eq!(
@@ -389,47 +403,61 @@ fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_bre
 }
 
 #[test]
-fn detect_owo_control_installed_checks_system_user_and_portable_sibling_bundles() -> TestResult {
+fn detect_owo_control_installed_checks_only_trusted_owo_cli_binaries() -> TestResult {
     let dir = ShortSocketDir::new("ctrl")?;
-    let sys_apps = dir.path().join("Applications");
     let home = dir.path().join("home");
-    let exe_dir = dir.path().join("portable/OwO Mux.app/Contents/MacOS");
-    fs::create_dir_all(&sys_apps)?;
+    let brew_bin = dir.path().join("homebrew/bin/owo");
     fs::create_dir_all(&home)?;
-    fs::create_dir_all(&exe_dir)?;
-    let fake_exe = exe_dir.join("owo-mux");
-    fs::write(&fake_exe, b"bin")?;
 
     assert!(!detect_owo_control_installed_in(
-        Some(&sys_apps),
         Some(&home),
-        Some(&fake_exe),
+        Some(&brew_bin)
     ));
 
-    let portable_control = dir.path().join("portable/OwO Control.app");
-    fs::create_dir_all(&portable_control)?;
-    assert!(detect_owo_control_installed_in(
-        Some(&sys_apps),
+    let local_bin = home.join(".local/bin/owo");
+    fs::create_dir_all(
+        local_bin
+            .parent()
+            .ok_or("missing parent for local bin path")?,
+    )?;
+    fs::write(&local_bin, b"#!/bin/sh\n")?;
+    fs::set_permissions(&local_bin, Permissions::from_mode(0o644))?;
+    assert!(!detect_owo_control_installed_in(
         Some(&home),
-        Some(&fake_exe),
+        Some(&brew_bin)
     ));
-    fs::remove_dir_all(&portable_control)?;
 
-    let user_apps_control = home.join("Applications/OwO Control.app");
-    fs::create_dir_all(&user_apps_control)?;
+    fs::set_permissions(&local_bin, Permissions::from_mode(0o755))?;
     assert!(detect_owo_control_installed_in(
-        Some(&sys_apps),
         Some(&home),
-        Some(&fake_exe),
+        Some(&brew_bin)
     ));
-    fs::remove_dir_all(&user_apps_control)?;
+    fs::remove_file(&local_bin)?;
 
-    let sys_apps_control = sys_apps.join("OwO Control.app");
-    fs::create_dir_all(&sys_apps_control)?;
+    let cargo_bin = home.join(".cargo/bin/owo");
+    fs::create_dir_all(
+        cargo_bin
+            .parent()
+            .ok_or("missing parent for cargo bin path")?,
+    )?;
+    fs::write(&cargo_bin, b"#!/bin/sh\n")?;
+    fs::set_permissions(&cargo_bin, Permissions::from_mode(0o755))?;
     assert!(detect_owo_control_installed_in(
-        Some(&sys_apps),
         Some(&home),
-        Some(&fake_exe),
+        Some(&brew_bin)
+    ));
+    fs::remove_file(&cargo_bin)?;
+
+    fs::create_dir_all(
+        brew_bin
+            .parent()
+            .ok_or("missing parent for brew bin path")?,
+    )?;
+    fs::write(&brew_bin, b"#!/bin/sh\n")?;
+    fs::set_permissions(&brew_bin, Permissions::from_mode(0o755))?;
+    assert!(detect_owo_control_installed_in(
+        Some(&home),
+        Some(&brew_bin)
     ));
     Ok(())
 }
@@ -586,10 +614,23 @@ fn addon_id_enum_generates_strict_urls_brew_commands_and_rejects_injection() -> 
         assert!(OwOAddonId::parse(bad).is_err(), "must reject `{bad}`");
     }
 
+    assert_eq!(OwOAddonId::Control.macos_app_bundle_name(), None);
+    assert_eq!(
+        OwOAddonId::Hardware.macos_app_bundle_name(),
+        Some("OwO Macros.app")
+    );
+    assert_eq!(
+        OwOAddonId::Control.brew_install_command(),
+        "brew install OwO-Workshop/tap/owo"
+    );
+    assert_eq!(
+        OwOAddonId::Hardware.brew_install_command(),
+        "brew install --cask OwO-Workshop/tap/owo-macros"
+    );
+
     for addon in OwOAddonId::ALL {
-        let url = addon.control_install_url();
-        assert!(url.starts_with("owocontrol://install?component="));
-        assert!(url.ends_with(addon.slug()));
+        let url = addon.owo_ui_install_url();
+        assert!(url.starts_with("owo-ui://"));
         let brew = addon.brew_install_command();
         assert!(brew.starts_with("brew install "));
         assert!(!brew.contains('\n'));
@@ -600,8 +641,16 @@ fn addon_id_enum_generates_strict_urls_brew_commands_and_rejects_injection() -> 
 
     assert_eq!(
         resolve_addon_handoff(OwOAddonId::Speak, true),
-        AddonHandoffAction::OpenOwOControl {
-            url: "owocontrol://install?component=speak",
+        AddonHandoffAction::OpenOwOUiWebView {
+            surface: OwOUiSurface::Install,
+            url: "owo-ui://install/#/speak",
+        }
+    );
+    assert_eq!(
+        resolve_addon_handoff(OwOAddonId::Control, true),
+        AddonHandoffAction::OpenOwOUiWebView {
+            surface: OwOUiSurface::Config,
+            url: "owo-ui://config/",
         }
     );
     assert_eq!(
