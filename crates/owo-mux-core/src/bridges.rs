@@ -644,10 +644,10 @@ impl OwOAddonId {
     /// Compile-time `owo-ui://` webview entry URI opened when the trusted `owo` CLI is installed.
     pub const fn owo_ui_install_url(self) -> &'static str {
         match self {
-            Self::Speak => "owo-ui://install/#speak",
+            Self::Speak => "owo-ui://install/#/speak",
             Self::Control => "owo-ui://config/",
-            Self::Hardware => "owo-ui://install/#hardware",
-            Self::Harness => "owo-ui://install/#harness",
+            Self::Hardware => "owo-ui://install/#/hardware",
+            Self::Harness => "owo-ui://install/#/harness",
         }
     }
 
@@ -783,20 +783,28 @@ pub const fn resolve_addon_lifecycle_command(
     owo_cli_available: bool,
 ) -> AddonLifecycleCommand {
     if owo_cli_available {
-        let args: &'static [&'static str] = match (action, addon) {
-            (AddonLifecycleAction::Install, OwOAddonId::Speak) => &["install", "speak"],
-            (AddonLifecycleAction::Install, OwOAddonId::Control) => &["install", "control"],
-            (AddonLifecycleAction::Install, OwOAddonId::Hardware) => &["install", "hardware"],
-            (AddonLifecycleAction::Install, OwOAddonId::Harness) => &["install", "harness"],
-            (AddonLifecycleAction::Uninstall, OwOAddonId::Speak) => &["uninstall", "speak"],
-            (AddonLifecycleAction::Uninstall, OwOAddonId::Control) => &["uninstall", "control"],
-            (AddonLifecycleAction::Uninstall, OwOAddonId::Hardware) => &["uninstall", "hardware"],
-            (AddonLifecycleAction::Uninstall, OwOAddonId::Harness) => &["uninstall", "harness"],
+        let cli_args: Option<&'static [&'static str]> = match (action, addon) {
+            (AddonLifecycleAction::Install, OwOAddonId::Speak) => Some(&["install", "speak"]),
+            (AddonLifecycleAction::Install, OwOAddonId::Hardware) => Some(&["install", "hardware"]),
+            (AddonLifecycleAction::Install, OwOAddonId::Harness) => Some(&["install", "harness"]),
+            (AddonLifecycleAction::Uninstall, OwOAddonId::Speak) => Some(&["uninstall", "speak"]),
+            (AddonLifecycleAction::Uninstall, OwOAddonId::Hardware) => {
+                Some(&["uninstall", "hardware"])
+            }
+            (AddonLifecycleAction::Uninstall, OwOAddonId::Harness) => {
+                Some(&["uninstall", "harness"])
+            }
+            (
+                AddonLifecycleAction::Install | AddonLifecycleAction::Uninstall,
+                OwOAddonId::Control,
+            ) => None,
         };
-        return AddonLifecycleCommand {
-            program: "owo",
-            args,
-        };
+        if let Some(args) = cli_args {
+            return AddonLifecycleCommand {
+                program: "owo",
+                args,
+            };
+        }
     }
 
     let args: &'static [&'static str] = match (action, addon) {

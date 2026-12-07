@@ -1127,7 +1127,7 @@ pub fn resolve_owo_cli_binary_in(
     home_dir: Option<&Path>,
     homebrew_path: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(home) = home_dir {
+    if let Some(home) = home_dir.filter(|path| path.is_absolute()) {
         for rel in TRUSTED_HOME_OWO_CLI_PATHS {
             let candidate = home.join(rel);
             if is_executable_regular_file(&candidate) {

@@ -295,7 +295,7 @@ fn resolve_speak_tab_enabled_and_probe_guard_show_tile_in_auto_without_probing_w
 
 #[test]
 fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_brew() {
-    for addon in OwOAddonId::ALL {
+    for addon in [OwOAddonId::Speak, OwOAddonId::Hardware, OwOAddonId::Harness] {
         let cli_install =
             resolve_addon_lifecycle_command(addon, AddonLifecycleAction::Install, true);
         assert_eq!(cli_install.program, "owo");
@@ -306,6 +306,20 @@ fn resolve_addon_lifecycle_command_builds_strict_static_argv_for_owo_cli_and_bre
         assert_eq!(cli_uninstall.program, "owo");
         assert_eq!(cli_uninstall.args, ["uninstall", addon.slug()]);
     }
+    assert_eq!(
+        resolve_addon_lifecycle_command(OwOAddonId::Control, AddonLifecycleAction::Install, true),
+        AddonLifecycleCommand {
+            program: "brew",
+            args: &["install", "OwO-Workshop/tap/owo"],
+        }
+    );
+    assert_eq!(
+        resolve_addon_lifecycle_command(OwOAddonId::Control, AddonLifecycleAction::Uninstall, true),
+        AddonLifecycleCommand {
+            program: "brew",
+            args: &["uninstall", "OwO-Workshop/tap/owo"],
+        }
+    );
 
     assert_eq!(
         resolve_addon_lifecycle_command(OwOAddonId::Speak, AddonLifecycleAction::Install, false),
@@ -629,7 +643,7 @@ fn addon_id_enum_generates_strict_urls_brew_commands_and_rejects_injection() -> 
         resolve_addon_handoff(OwOAddonId::Speak, true),
         AddonHandoffAction::OpenOwOUiWebView {
             surface: OwOUiSurface::Install,
-            url: "owo-ui://install/#speak",
+            url: "owo-ui://install/#/speak",
         }
     );
     assert_eq!(

@@ -68,7 +68,7 @@ use owo_mux_core::{
     clamp_terminal_padding_px, clear_dismissed_remote_pane, current_epoch_ms,
     debug_hud_next_deadline_ms, decode_working_directory_path, default_ambient_state_path,
     default_assets_dir, default_session_history_path, default_sessions_state_path,
-    default_settings_path, detect_owo_control_installed, detect_owo_speak_installed,
+    default_settings_path, detect_owo_speak_installed,
     encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick, execute_get_session_status,
     execute_list_sessions, execute_read_terminal, execute_send_keys, expand_tilde_path,
     extract_logical_line_at, extract_word_at, file_url_to_html_path,
@@ -4466,8 +4466,11 @@ impl CockpitShell {
                     );
                 }
                 if self.sim_mode {
-                    self.addons_state
-                        .set_installed(addon, action == AddonLifecycleAction::Install);
+                    let installed = action == AddonLifecycleAction::Install;
+                    self.addons_state.set_installed(addon, installed);
+                    if addon == OwOAddonId::Control {
+                        self.owo_cli_installed = installed;
+                    }
                 } else {
                     self.run_addon_lifecycle_action(addon, action, cx);
                 }
@@ -10698,8 +10701,7 @@ impl CockpitShell {
 
     /// Passively checks whether the trusted `owo` CLI (`OwO Control`) is locally installed (zero network).
     fn probe_control_installed_passive(&self) -> bool {
-        let home = std::env::var("HOME").ok().map(PathBuf::from);
-        detect_owo_control_installed(home.as_deref())
+        resolve_owo_cli_binary().is_some()
     }
 
     /// Captures a metadata-only `SpeakStoreFingerprint` via `fs::symlink_metadata` (zero plaintext reads).
@@ -10802,6 +10804,9 @@ impl CockpitShell {
                 self.owo_cli_installed = control_now;
                 self.addons_state
                     .set_installed(OwOAddonId::Control, control_now);
+                if !control_now && self.active_context_override == Some(ContextPluginId::Control) {
+                    self.active_context_override = None;
+                }
                 self.notify_panels(
                     PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SIDEBAR),
                     cx,
@@ -11020,16 +11025,21 @@ impl CockpitShell {
         let task = cx.spawn(async move |this, cx| {
             let outcome = spawn_on_qos_queue(ThreadQosClass::Utility, move || {
                 let homebrew_dirs = ["/opt/homebrew/bin", "/usr/local/bin"];
-                let owo_bin = resolve_executable_path("owo", &homebrew_dirs);
+                let owo_bin = resolve_owo_cli_binary();
                 let cmd = resolve_addon_lifecycle_command(addon, action, owo_bin.is_some());
-                let resolved_program = if let Some(path) = owo_bin {
-                    path
+                let resolved_program = if cmd.program == "owo" {
+                    match owo_bin {
+                        Some(path) => path,
+                        None => {
+                            return Err("Trusted `owo` CLI binary not found.".to_string());
+                        }
+                    }
                 } else {
                     match resolve_executable_path(cmd.program, &homebrew_dirs) {
                         Some(path) => path,
                         None => {
                             return Err(
-                                "Homebrew (`brew`) not found. Install Homebrew or open Learn more for offline .dmg install."
+                                "Homebrew (`brew`) not found. Install Homebrew or open Learn more for offline install."
                                     .to_string(),
                             );
                         }
