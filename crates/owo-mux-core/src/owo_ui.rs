@@ -96,8 +96,12 @@ pub enum OwOUiSurface {
     Mux,
     /// OwO Speak dictation & vault settings surface (`owo-ui://speak/`).
     Speak,
-    /// OwO Hardware Studio surface (`owo-ui://hardware/`).
+    /// OwO Hardware surface (`owo-ui://hardware/`).
     Hardware,
+    /// OwO Macros automation surface (`owo-ui://macros/`).
+    Macros,
+    /// OwO Maker design & fabrication surface (`owo-ui://maker/`).
+    Maker,
     /// OwO Harness agent orchestration & audit surface (`owo-ui://harness/`).
     Harness,
     /// OwO Line installer surface (`owo-ui://install/`).
@@ -110,24 +114,28 @@ pub enum OwOUiSurface {
 
 impl OwOUiSurface {
     /// Canonical ordered list of every allowed `owo ui` surface.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Config,
         Self::Mux,
         Self::Speak,
         Self::Hardware,
+        Self::Macros,
+        Self::Maker,
         Self::Harness,
         Self::Install,
         Self::Approve,
         Self::Print,
     ];
 
-    /// Parses a canonical surface slug (`config|mux|speak|hardware|harness|install|approve|print`), rejecting arbitrary values.
+    /// Parses a canonical surface slug (`config|mux|speak|hardware|macros|maker|harness|install|approve|print`), rejecting arbitrary values.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "config" => Some(Self::Config),
             "mux" => Some(Self::Mux),
             "speak" => Some(Self::Speak),
             "hardware" => Some(Self::Hardware),
+            "macros" => Some(Self::Macros),
+            "maker" => Some(Self::Maker),
             "harness" => Some(Self::Harness),
             "install" => Some(Self::Install),
             "approve" => Some(Self::Approve),
@@ -143,6 +151,8 @@ impl OwOUiSurface {
             Self::Mux => "mux",
             Self::Speak => "speak",
             Self::Hardware => "hardware",
+            Self::Macros => "macros",
+            Self::Maker => "maker",
             Self::Harness => "harness",
             Self::Install => "install",
             Self::Approve => "approve",
@@ -156,7 +166,9 @@ impl OwOUiSurface {
             Self::Config => "OwO Control",
             Self::Mux => "Settings",
             Self::Speak => "OwO Speak",
-            Self::Hardware => "Hardware Studio",
+            Self::Hardware => "OwO Hardware",
+            Self::Macros => "OwO Macros",
+            Self::Maker => "OwO Maker",
             Self::Harness => "OwO Harness",
             Self::Install => "Install Products",
             Self::Approve => "Approvals",
