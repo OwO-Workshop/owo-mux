@@ -224,8 +224,10 @@ fi
 
 INFO_PLIST_TEMPLATE="${REPO_ROOT}/packaging/Info.plist"
 ICON_GENERATOR="${REPO_ROOT}/scripts/icon.swift"
+UNINSTALL_SCRIPT="${REPO_ROOT}/scripts/uninstall.sh"
 [[ -f "${INFO_PLIST_TEMPLATE}" ]] || { echo "error: missing template plist: ${INFO_PLIST_TEMPLATE}" >&2; exit 1; }
 [[ -f "${ICON_GENERATOR}" ]] || { echo "error: missing icon generator: ${ICON_GENERATOR}" >&2; exit 1; }
+[[ -f "${UNINSTALL_SCRIPT}" ]] || { echo "error: missing uninstall script: ${UNINSTALL_SCRIPT}" >&2; exit 1; }
 
 resolve_cargo_bin() {
     if [[ -n "${OWO_MUX_CARGO_BIN:-}" ]]; then
@@ -387,6 +389,8 @@ plutil -lint -s "${APP_BUNDLE}/Contents/Info.plist"
 
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/${EXECUTABLE_NAME}"
 chmod 0755 "${APP_BUNDLE}/Contents/MacOS/${EXECUTABLE_NAME}"
+cp "${UNINSTALL_SCRIPT}" "${APP_BUNDLE}/Contents/Resources/uninstall.sh"
+chmod 0755 "${APP_BUNDLE}/Contents/Resources/uninstall.sh"
 xattr -cr "${APP_BUNDLE}"
 
 notarize_artifact() {

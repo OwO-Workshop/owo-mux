@@ -233,6 +233,11 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
 
     assert_file_exists "${app}/Contents/Info.plist"
     assert_file_exists "${app}/Contents/Resources/AppIcon.icns"
+    assert_file_exists "${app}/Contents/Resources/uninstall.sh"
+    if [[ ! -x "${app}/Contents/Resources/uninstall.sh" ]]; then
+        echo "  expected bundled uninstall.sh to be executable" >&2
+        return 1
+    fi
     assert_file_exists "${app}/Contents/MacOS/owo-mux"
     assert_file_exists "${dmg}"
     assert_file_exists "${sums}"
@@ -271,6 +276,11 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
 
     assert_file_exists "${TEST_MOUNTED_VOL}/OwO Mux.app/Contents/MacOS/owo-mux"
     assert_file_exists "${TEST_MOUNTED_VOL}/OwO Mux.app/Contents/Resources/AppIcon.icns"
+    assert_file_exists "${TEST_MOUNTED_VOL}/OwO Mux.app/Contents/Resources/uninstall.sh"
+    if [[ ! -x "${TEST_MOUNTED_VOL}/OwO Mux.app/Contents/Resources/uninstall.sh" ]]; then
+        echo "  expected mounted DMG uninstall.sh to be executable" >&2
+        return 1
+    fi
     assert_file_exists "${TEST_MOUNTED_VOL}/.background/background.tiff"
     assert_file_exists "${TEST_MOUNTED_VOL}/.VolumeIcon.icns"
 

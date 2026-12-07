@@ -152,6 +152,7 @@ jobs:
           cargo test --workspace --locked
           ./scripts/test-ship-and-update.sh
           ./scripts/test-package-dmg.sh
+          ./scripts/test-uninstall.sh
           ./scripts/test-release-workflow-and-wizard.sh
 
       - name: Import Apple Developer ID certificate and notary key
