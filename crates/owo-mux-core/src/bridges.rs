@@ -2,16 +2,12 @@
 //! handoff, right-drawer tab visibility, and hardened `OwO Speak` `AF_UNIX` IPC client (`MUX-07`).
 
 use std::collections::{BTreeMap, HashSet};
-#[cfg(target_os = "macos")]
-use std::ffi::c_int;
 use std::fmt;
 use std::fs;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-#[cfg(target_os = "macos")]
-use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
@@ -1567,30 +1563,13 @@ pub fn check_speak_peer_euid(peer_euid: u32, expected_euid: u32) -> Result<(), S
 
 /// Verifies the connected Unix socket peer's effective UID matches `geteuid()` via macOS `getpeereid(3)`.
 ///
-/// Safety invariants: `fd` is a live socket descriptor owned by `stream`; `peer_uid` and `peer_gid` are aligned stack outputs.
-#[cfg(target_os = "macos")]
+/// Verifies the connected `OwO Speak` socket peer's effective UID (`getpeereid(3)`),
+/// `LOCAL_PEERTOKEN` `audit_token_t`, and `Security.framework` code-signing identity.
+#[cfg(unix)]
 fn verify_speak_peer_euid(stream: &UnixStream) -> Result<(), SpeakBridgeError> {
-    unsafe extern "C" {
-        fn getpeereid(fildes: c_int, euid: *mut u32, egid: *mut u32) -> c_int;
-    }
-    let mut peer_uid: u32 = 0;
-    let mut peer_gid: u32 = 0;
-    let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
-    if rc != 0 {
-        return Err(SpeakBridgeError::SecurityViolation(format!(
-            "getpeereid failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
-    check_speak_peer_euid(peer_uid, current_euid())
-}
-
-/// Non-macOS stub failing closed while Apple Silicon macOS enforces `getpeereid(3)`.
-#[cfg(all(unix, not(target_os = "macos")))]
-fn verify_speak_peer_euid(_stream: &UnixStream) -> Result<(), SpeakBridgeError> {
-    Err(SpeakBridgeError::SecurityViolation(
-        "peer UID verification requires macOS getpeereid".to_string(),
-    ))
+    crate::peer_auth::verify_peer_credentials(stream)
+        .map(|_| ())
+        .map_err(SpeakBridgeError::SecurityViolation)
 }
 
 /// Strips non-whitespace control characters from untrusted IPC text so terminal/UI surfaces never receive control bytes.

@@ -3,16 +3,12 @@
 //! offline themed HTML fallback renderer, and Left Sidebar `MENUS` projection.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-#[cfg(target_os = "macos")]
-use std::ffi::c_int;
 use std::fmt;
 use std::fs;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-#[cfg(target_os = "macos")]
-use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
@@ -1310,38 +1306,13 @@ pub fn validate_owo_ui_socket_path_before_connect(socket_path: &Path) -> Result<
     Ok(())
 }
 
-/// Verifies the connected Unix socket peer's effective UID matches `geteuid()` via macOS `getpeereid(3)`.
-#[cfg(target_os = "macos")]
+/// Verifies the connected Unix socket peer's effective UID (`getpeereid(3)`), `LOCAL_PEERTOKEN`
+/// `audit_token_t`, and `Security.framework` code-signing identity.
+#[cfg(unix)]
 fn verify_owo_ui_peer_euid(stream: &UnixStream) -> Result<(), CoreError> {
-    unsafe extern "C" {
-        fn getpeereid(fildes: c_int, euid: *mut u32, egid: *mut u32) -> c_int;
-    }
-    let mut peer_uid: u32 = 0;
-    let mut peer_gid: u32 = 0;
-    let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
-    if rc != 0 {
-        return Err(CoreError::backend(
-            OWO_UI_SOCKET_SECURITY_CONTEXT,
-            format!("getpeereid failed: {}", io::Error::last_os_error()),
-        ));
-    }
-    let expected_uid = current_euid();
-    if peer_uid != expected_uid {
-        return Err(CoreError::backend(
-            OWO_UI_SOCKET_SECURITY_CONTEXT,
-            format!("peer euid {peer_uid} does not match expected euid {expected_uid}"),
-        ));
-    }
-    Ok(())
-}
-
-/// Non-macOS fallback failing closed unless peer UID verification is available.
-#[cfg(all(unix, not(target_os = "macos")))]
-fn verify_owo_ui_peer_euid(_stream: &UnixStream) -> Result<(), CoreError> {
-    Err(CoreError::backend(
-        OWO_UI_SOCKET_SECURITY_CONTEXT,
-        "peer UID verification requires macOS getpeereid",
-    ))
+    crate::peer_auth::verify_peer_credentials(stream)
+        .map(|_| ())
+        .map_err(|err| CoreError::backend(OWO_UI_SOCKET_SECURITY_CONTEXT, err))
 }
 
 /// Validates and frames a bounded HTTP/1.1 `GET` or `POST` request for `owo ui serve-socket`.

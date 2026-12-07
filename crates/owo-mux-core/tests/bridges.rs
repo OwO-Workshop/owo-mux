@@ -1187,3 +1187,46 @@ fn owo_home_four_step_resolver_and_hardened_usage_tsv_reader() -> TestResult {
     assert_eq!(pace_state_token_hex(4, true), OWO_TOKEN_IDLE_HEX);
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn speak_bridge_peer_auth_enforces_local_peertoken_and_team_signing_policy() -> TestResult {
+    use owo_mux_core::{
+        AUDIT_TOKEN_EUID_INDEX, AUDIT_TOKEN_PID_INDEX, PeerCodeSigningIdentity,
+        validate_audit_token_fields, validate_peer_code_signing, verify_peer_credentials,
+    };
+    use std::os::unix::net::UnixStream;
+
+    let (stream_a, _stream_b) = UnixStream::pair()?;
+    let creds = verify_peer_credentials(&stream_a)?;
+    assert_eq!(creds.audit_token[AUDIT_TOKEN_EUID_INDEX], creds.uid);
+    assert_eq!(creds.audit_token[AUDIT_TOKEN_PID_INDEX], std::process::id());
+    assert!(creds.code_signing.is_valid);
+
+    assert!(
+        validate_audit_token_fields(&creds.audit_token, creds.uid, Some(std::process::id() + 1))
+            .is_err()
+    );
+
+    let signed_mux = PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.constdecimalserrno.owo-mux".into()),
+        team_identifier: Some("TEAMOWO123".into()),
+        is_adhoc: false,
+        is_valid: true,
+    };
+    let signed_speak = PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.constdecimalserrno.owo-speak".into()),
+        team_identifier: Some("TEAMOWO123".into()),
+        is_adhoc: false,
+        is_valid: true,
+    };
+    let adhoc_imposter = PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.constdecimalserrno.owo-speak".into()),
+        team_identifier: None,
+        is_adhoc: true,
+        is_valid: true,
+    };
+    assert!(validate_peer_code_signing(&signed_mux, &signed_speak).is_ok());
+    assert!(validate_peer_code_signing(&signed_mux, &adhoc_imposter).is_err());
+    Ok(())
+}

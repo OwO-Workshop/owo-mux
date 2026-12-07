@@ -26,6 +26,7 @@ mod mux_apps;
 mod notifications;
 mod owo_ui;
 mod palette;
+mod peer_auth;
 mod power;
 mod prompt_edit;
 mod runtime;
@@ -314,6 +315,17 @@ pub use palette::{
     build_terminal_text_palette_items, char_indices_to_byte_ranges,
     extract_terminal_snapshot_lines_from_raw, extract_terminal_snapshot_palette_lines, fuzzy_match,
     parse_palette_query, rank_palette_items,
+};
+#[cfg(target_os = "macos")]
+pub use peer_auth::{
+    inspect_peer_code_signing_by_audit_token, query_peer_audit_token_raw_fd,
+    self_code_signing_identity,
+};
+#[cfg(unix)]
+pub use peer_auth::{verify_peer_credentials, verify_peer_credentials_raw_fd};
+pub use peer_auth::{
+    AUDIT_TOKEN_EUID_INDEX, AUDIT_TOKEN_PID_INDEX, AuditToken, PeerCodeSigningIdentity,
+    VerifiedPeerCredentials, validate_audit_token_fields, validate_peer_code_signing,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use power::SimPowerAssertion;
