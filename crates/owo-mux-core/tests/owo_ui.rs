@@ -1644,3 +1644,44 @@ fn build_system_monitor_webview_snapshot_projects_telemetry_hosts_keep_alive_and
     assert!(!html.contains("innerHTML"));
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn owo_ui_peer_auth_extracts_local_peertoken_and_rejects_mismatched_tokens()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_mux_core::{
+        AUDIT_TOKEN_EUID_INDEX, AUDIT_TOKEN_PID_INDEX, PeerCodeSigningIdentity,
+        inspect_peer_code_signing_by_audit_token, validate_audit_token_fields,
+        validate_peer_code_signing, verify_peer_credentials, verify_peer_credentials_raw_fd,
+    };
+    use std::os::unix::net::UnixStream;
+
+    let (stream_a, _stream_b) = UnixStream::pair()?;
+    let creds = verify_peer_credentials(&stream_a)?;
+    assert_eq!(creds.audit_token[AUDIT_TOKEN_EUID_INDEX], creds.uid);
+    assert_eq!(creds.audit_token[AUDIT_TOKEN_PID_INDEX], std::process::id());
+    assert!(creds.code_signing.is_valid);
+
+    assert!(validate_audit_token_fields(&[0; 8], creds.uid, creds.pid).is_err());
+    assert!(
+        validate_audit_token_fields(&creds.audit_token, creds.uid.wrapping_add(1), creds.pid)
+            .is_err()
+    );
+    assert!(verify_peer_credentials_raw_fd(-1).is_err());
+    assert!(inspect_peer_code_signing_by_audit_token(&[0xDEAD_BEEF; 8]).is_err());
+
+    let signed_mux = PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.constdecimalserrno.owo-mux".into()),
+        team_identifier: Some("TEAMOWO123".into()),
+        is_adhoc: false,
+        is_valid: true,
+    };
+    let wrong_team_ui = PeerCodeSigningIdentity {
+        signing_identifier: Some("com.rogue.ui".into()),
+        team_identifier: Some("ROGUE99999".into()),
+        is_adhoc: false,
+        is_valid: true,
+    };
+    assert!(validate_peer_code_signing(&signed_mux, &wrong_team_ui).is_err());
+    Ok(())
+}

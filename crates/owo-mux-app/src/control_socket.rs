@@ -5118,36 +5118,25 @@ pub fn check_peer_euid_match(peer_uid: u32, self_uid: u32) -> Result<(), String>
     Ok(())
 }
 
-/// Verifies that the raw Unix domain socket descriptor's peer effective UID matches `geteuid()` via `getpeereid(3)`.
-///
-/// Safety invariants: `fd` is passed only to macOS `getpeereid(3)` which validates invalid descriptors
-/// and returns `-1` (`EBADF`/`ENOTSOCK`) fail-closed; `peer_uid` and `peer_gid` are aligned stack outputs.
+/// Verifies that the raw Unix domain socket descriptor's peer effective UID (`getpeereid(3)`),
+/// `LOCAL_PEERTOKEN` `audit_token_t`, and `Security.framework` code-signing identity are valid.
 #[cfg(target_os = "macos")]
 fn verify_peer_euid_raw_fd(fd: c_int) -> Result<(), String> {
-    unsafe extern "C" {
-        fn getpeereid(fildes: c_int, euid: *mut u32, egid: *mut u32) -> c_int;
-        fn geteuid() -> u32;
-    }
-    let mut peer_uid: u32 = 0;
-    let mut peer_gid: u32 = 0;
-    let rc = unsafe { getpeereid(fd, &mut peer_uid, &mut peer_gid) };
-    if rc != 0 {
-        return Err(format!("getpeereid failed: {}", io::Error::last_os_error()));
-    }
-    let self_uid = unsafe { geteuid() };
-    check_peer_euid_match(peer_uid, self_uid)
+    owo_mux_core::verify_peer_credentials_raw_fd(fd).map(|_| ())
 }
 
-/// Verifies that the Unix domain socket peer's effective UID matches this process's effective UID (`CHARTER.md` Pillar 2).
+/// Verifies that the Unix domain socket peer's effective UID, `LOCAL_PEERTOKEN` `audit_token_t`,
+/// and `Security.framework` code-signing identity match this process (`CHARTER.md` Pillar 2).
 #[cfg(target_os = "macos")]
 pub fn verify_peer_euid(stream: &UnixStream) -> Result<(), String> {
     verify_peer_euid_raw_fd(stream.as_raw_fd())
 }
 
-/// Non-macOS stub failing closed on auxiliary platforms while Apple Silicon macOS enforces `getpeereid`.
+/// Non-macOS stub failing closed on auxiliary platforms while Apple Silicon macOS enforces
+/// `getpeereid` and `LOCAL_PEERTOKEN` verification.
 #[cfg(not(target_os = "macos"))]
 pub fn verify_peer_euid(_stream: &UnixStream) -> Result<(), String> {
-    Err("peer UID verification requires macOS getpeereid".into())
+    Err("peer UID and LOCAL_PEERTOKEN verification requires macOS".into())
 }
 
 /// macOS `<sys/proc_info.h>` `struct proc_bsdinfo` returned by `proc_pidinfo(PROC_PIDTBSDINFO)`.

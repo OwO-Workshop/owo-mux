@@ -7025,3 +7025,41 @@ fn control_socket_enforces_0700_owo_and_mux_dirs_0600_socket_and_1_release_clien
     let _ = fs::remove_dir_all(&home);
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn control_socket_peer_verification_checks_local_peertoken_and_rejects_untrusted_code_signing()
+-> TestResult {
+    use owo_mux_core::{
+        AUDIT_TOKEN_EUID_INDEX, AUDIT_TOKEN_PID_INDEX, PeerCodeSigningIdentity,
+        inspect_peer_code_signing_by_audit_token, validate_audit_token_fields,
+        validate_peer_code_signing, verify_peer_credentials, verify_peer_credentials_raw_fd,
+    };
+
+    let (stream_a, _stream_b) = UnixStream::pair()?;
+    verify_peer_euid(&stream_a)
+        .map_err(|err| format!("expected same-UID + LOCAL_PEERTOKEN pair to pass: {err}"))?;
+    let creds = verify_peer_credentials(&stream_a)?;
+    assert_eq!(creds.audit_token[AUDIT_TOKEN_EUID_INDEX], creds.uid);
+    assert_eq!(creds.audit_token[AUDIT_TOKEN_PID_INDEX], std::process::id());
+    assert!(creds.code_signing.is_valid);
+
+    assert!(verify_peer_credentials_raw_fd(-1).is_err());
+    assert!(validate_audit_token_fields(&[0; 8], creds.uid, creds.pid).is_err());
+    assert!(inspect_peer_code_signing_by_audit_token(&[0xDEAD_BEEF; 8]).is_err());
+
+    let signed_mux = PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.constdecimalserrno.owo-mux".into()),
+        team_identifier: Some("TEAMOWO123".into()),
+        is_adhoc: false,
+        is_valid: true,
+    };
+    let untrusted_peer = PeerCodeSigningIdentity {
+        signing_identifier: Some("com.untrusted.caller".into()),
+        team_identifier: Some("OTHER99999".into()),
+        is_adhoc: false,
+        is_valid: true,
+    };
+    assert!(validate_peer_code_signing(&signed_mux, &untrusted_peer).is_err());
+    Ok(())
+}
