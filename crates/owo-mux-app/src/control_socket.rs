@@ -10,9 +10,9 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::TryRecvError;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -24,26 +24,28 @@ use owo_mux_core::{
     JsonValue, LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_CURSOR_OPACITY_PERCENT,
     MAX_MINIMUM_CONTRAST_TENTHS, MAX_MOUSE_SCROLL_MULTIPLIER, MAX_SCROLLBACK_LIMIT_BYTES,
     MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, MAX_TERMINAL_LINE_HEIGHT_PERCENT,
-    MAX_TERMINAL_PADDING_PX, MIN_CURSOR_OPACITY_PERCENT, MIN_MINIMUM_CONTRAST_TENTHS,
-    MIN_MOUSE_SCROLL_MULTIPLIER, MIN_TERMINAL_LINE_HEIGHT_PERCENT, MIN_TERMINAL_PADDING_PX,
-    McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, OwOUiSurface, OwOUiWebViewTarget,
-    PopoverAction, RepoSlug, RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus,
-    SettingsTab, SidebarMode, SpeakTabMode, StatusBarSettingsUpdate, TerminalClipboardWritePolicy,
+    MAX_TERMINAL_PADDING_PX, MCP_POLICY_FILENAME, MIN_CURSOR_OPACITY_PERCENT,
+    MIN_MINIMUM_CONTRAST_TENTHS, MIN_MOUSE_SCROLL_MULTIPLIER, MIN_TERMINAL_LINE_HEIGHT_PERCENT,
+    MIN_TERMINAL_PADDING_PX, McpApprovalQueue, McpConfig, McpPolicy, McpPolicyLoadOutcome,
+    McpServer, NotificationSettingsUpdate, OwOUiSurface, OwOUiWebViewTarget, PopoverAction,
+    RepoSlug, RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus, SettingsTab, SidebarMode,
+    SpeakTabMode, StagedApprovalCard, StatusBarSettingsUpdate, TerminalClipboardWritePolicy,
     TerminalCursorStyle, TerminalPalettePreset, TerminalSettingsUpdate, ThemeOverrides,
     ThemePreset, TicketId, TicketState, ToastActionRequest, ToastId, ToastKind, UiHeartbeat,
     UiNavigationTarget, classify_peer_origin_with_session, current_epoch_ms,
     decode_control_health_response, decode_control_socket_response, encode_control_ctl_request,
     encode_control_health_request, encode_control_socket_request,
     encode_control_watch_stage_request, ensure_private_directory_strict, expand_tilde_path,
+    handle_control_socket_line_with_approvals,
     handle_control_socket_line_with_health_origin_and_session, is_valid_agent_command,
-    jsonrpc_error_line, parse_ambient_or_custom_arg, parse_attention_color_spec,
-    parse_control_watch_stage_request, parse_default_sidebar_mode_arg, parse_hex_rgb_color,
-    parse_json, parse_one_based_index_str, parse_panel_slot, parse_right_drawer_tab_arg,
-    parse_session_id_str, parse_session_status, parse_sidebar_mode_arg,
-    parse_terminal_font_size_f64, parse_terminal_key_name, parse_terminal_settings_update_strict,
-    parse_theme_or_custom_palette_arg, parse_ticket_filter, parse_ticket_state,
-    parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64, session_id_to_json,
-    validate_asset_id, validate_custom_ambient_id, validate_custom_palette_id,
+    jsonrpc_error_line, load_default_mcp_policy, load_mcp_policy_from_path,
+    parse_ambient_or_custom_arg, parse_attention_color_spec, parse_control_watch_stage_request,
+    parse_default_sidebar_mode_arg, parse_hex_rgb_color, parse_json, parse_one_based_index_str,
+    parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str, parse_session_status,
+    parse_sidebar_mode_arg, parse_terminal_font_size_f64, parse_terminal_key_name,
+    parse_terminal_settings_update_strict, parse_theme_or_custom_palette_arg, parse_ticket_filter,
+    parse_ticket_state, parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64,
+    session_id_to_json, validate_asset_id, validate_custom_ambient_id, validate_custom_palette_id,
     validate_external_app_subtitle, validate_font_family, validate_mux_app_id,
     validate_unix_socket_path, validate_wasm_panel_id,
 };
@@ -4642,6 +4644,9 @@ const EXPECTED_PROC_BSDINFO_BYTES: usize = 136;
 #[cfg(target_os = "macos")]
 const MACOS_MAXCOMLEN: usize = 16;
 
+/// Optional callback invoked when a `prompt-user` Micro-Approval Card is staged over `control.sock`.
+pub type ApprovalStagedCallback = Arc<dyn Fn(&StagedApprovalCard) + Send + Sync>;
+
 /// Running `0o600` Unix domain socket server hosted by the GPUI desktop app (and integration tests).
 ///
 /// Uses a blocking `UnixListener::accept` loop (zero idle battery wakeups), enforces server-side
@@ -4657,6 +4662,8 @@ pub struct UnixControlListener {
     shutdown: Arc<AtomicBool>,
     /// Optional zero-polling stage-rect pub/sub hub backing `ctl/watch_stage` streams.
     stage_hub: Option<Arc<StageRectHub>>,
+    /// Shared queue of staged Pillar 5 `prompt-user` Micro-Approval Cards.
+    approvals: Arc<Mutex<McpApprovalQueue>>,
     /// Background thread running the blocking `UnixListener::accept` loop until `Drop`.
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -4768,6 +4775,33 @@ impl UnixControlListener {
     where
         F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
     {
+        Self::bind_with_approvals(
+            socket_path,
+            policy,
+            heartbeat,
+            pty_sessions,
+            stage_hub,
+            None,
+            dispatcher,
+        )
+    }
+
+    /// Binds a user-only `0o600` Unix domain socket with `UiHeartbeat`, session-aware `pty_sessions`
+    /// isolation, an optional `StageRectHub`, and an optional `on_card_staged` callback invoked when
+    /// Pillar 5 `prompt-user` decisions stage a Micro-Approval Card.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_with_approvals<F>(
+        socket_path: PathBuf,
+        policy: McpPolicy,
+        heartbeat: Arc<UiHeartbeat>,
+        pty_sessions: PtySessionPidProvider,
+        stage_hub: Option<Arc<StageRectHub>>,
+        on_card_staged: Option<ApprovalStagedCallback>,
+        dispatcher: F,
+    ) -> Result<Self, ControlError>
+    where
+        F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
+    {
         validate_unix_socket_path(&socket_path)?;
         ensure_existing_path_not_unsafe(&socket_path)?;
         prepare_socket_directory(&socket_path)?;
@@ -4809,10 +4843,12 @@ impl UnixControlListener {
         let shutdown = Arc::new(AtomicBool::new(false));
         let active_clients = Arc::new(AtomicUsize::new(0));
         let health_overflow_clients = Arc::new(AtomicUsize::new(0));
+        let approvals = Arc::new(Mutex::new(McpApprovalQueue::new()));
         let dispatch_arc: DispatchFn = Arc::new(dispatcher);
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_socket_path = Arc::new(socket_path.clone());
         let thread_stage_hub = stage_hub.clone();
+        let thread_approvals = Arc::clone(&approvals);
 
         let accept_thread = thread::Builder::new()
             .name("owo-mux-control-sock".into())
@@ -4824,6 +4860,8 @@ impl UnixControlListener {
                     heartbeat,
                     pty_sessions,
                     thread_stage_hub,
+                    thread_approvals,
+                    on_card_staged,
                     dispatch_arc,
                     thread_shutdown,
                     active_clients,
@@ -4843,8 +4881,14 @@ impl UnixControlListener {
             bound_identity,
             shutdown,
             stage_hub,
+            approvals,
             accept_thread: Some(accept_thread),
         })
+    }
+
+    /// Returns a shared handle to the listener's Pillar 5 `McpApprovalQueue`.
+    pub fn approvals(&self) -> Arc<Mutex<McpApprovalQueue>> {
+        Arc::clone(&self.approvals)
     }
 }
 
@@ -5014,6 +5058,8 @@ fn accept_loop(
     heartbeat: Arc<UiHeartbeat>,
     pty_sessions: PtySessionPidProvider,
     stage_hub: Option<Arc<StageRectHub>>,
+    approvals: Arc<Mutex<McpApprovalQueue>>,
+    on_card_staged: Option<ApprovalStagedCallback>,
     dispatcher: DispatchFn,
     shutdown: Arc<AtomicBool>,
     active_clients: Arc<AtomicUsize>,
@@ -5039,6 +5085,8 @@ fn accept_loop(
                     let client_socket_path = Arc::clone(&socket_path);
                     let client_heartbeat = Arc::clone(&heartbeat);
                     let client_stage_hub = stage_hub.clone();
+                    let client_approvals = Arc::clone(&approvals);
+                    let client_on_card_staged = on_card_staged.clone();
                     let client_shutdown = Arc::clone(&shutdown);
                     let spawn_result = thread::Builder::new()
                         .name("owo-mux-control-client".into())
@@ -5053,6 +5101,8 @@ fn accept_loop(
                                 client_socket_path,
                                 client_heartbeat,
                                 client_stage_hub,
+                                client_approvals,
+                                client_on_card_staged,
                                 client_shutdown,
                                 client_dispatch,
                             );
@@ -5576,6 +5626,8 @@ fn handle_client_stream(
     socket_path: Arc<PathBuf>,
     heartbeat: Arc<UiHeartbeat>,
     stage_hub: Option<Arc<StageRectHub>>,
+    approvals: Arc<Mutex<McpApprovalQueue>>,
+    on_card_staged: Option<ApprovalStagedCallback>,
     shutdown: Arc<AtomicBool>,
     dispatcher: DispatchFn,
 ) {
@@ -5622,11 +5674,17 @@ fn handle_client_stream(
                     }
                     break;
                 }
-                let response = handle_control_socket_line_with_health_origin_and_session(
+                let response = handle_control_socket_line_with_approvals(
                     &line,
                     policy,
                     peer_origin,
                     peer_session_id,
+                    &approvals,
+                    |card| {
+                        if let Some(callback) = &on_card_staged {
+                            callback(card);
+                        }
+                    },
                     || {
                         heartbeat
                             .snapshot_now(
@@ -6602,11 +6660,25 @@ pub fn run_mcp_stdio(
     socket_path_override: Option<PathBuf>,
     config_path_override: Option<PathBuf>,
 ) -> Result<(), ControlError> {
+    let policy_outcome = match &config_path_override {
+        Some(path) => path
+            .parent()
+            .map(|dir| load_mcp_policy_from_path(&dir.join(MCP_POLICY_FILENAME)))
+            .unwrap_or(McpPolicyLoadOutcome::Missing),
+        None => load_default_mcp_policy(),
+    };
+    if let McpPolicyLoadOutcome::FailedClosed { reason } = &policy_outcome {
+        eprintln!("owo-mux mcp policy failed closed to off: {reason}");
+    }
     let config = match config_path_override {
         Some(path) => McpConfig::load_required_from_path(&path)?,
         None => McpConfig::load_default()?,
     };
-    let policy = McpPolicy::with_orchestrate(allow_orchestrate_flag || config.allow_orchestrate);
+    let policy = McpPolicy::from_policy_file(
+        &policy_outcome,
+        allow_orchestrate_flag,
+        config.allow_orchestrate,
+    );
     let (socket_path, fallback_path) =
         config.resolve_socket_path_with_fallback(socket_path_override.as_deref())?;
 
@@ -6635,7 +6707,7 @@ where
     W: Write,
     S: ControlServer,
 {
-    let mut server = McpServer::new(policy, backend);
+    let mut server = McpServer::with_remote_approvals(policy, backend);
     loop {
         match read_bounded_line(&mut reader, MAX_CONTROL_MESSAGE_BYTES) {
             Ok(Some(line)) => {

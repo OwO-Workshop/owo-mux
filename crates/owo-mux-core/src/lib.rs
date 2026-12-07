@@ -22,6 +22,7 @@ mod icon_packs;
 mod input;
 mod json;
 mod markdown_copy;
+mod mcp_policy;
 mod mux_apps;
 mod notifications;
 mod owo_ui;
@@ -63,13 +64,12 @@ pub use ambient::{
     AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AMBIENT_PHASE_SPEED,
     AMBIENT_SCHEMA_VERSION, AMBIENT_TARGET_FPS, AmbientCategory, AmbientPersistenceError,
     AmbientPreset, AmbientSliverState, DEFAULT_AMBIENT_STATE_RELATIVE_PATH,
-    LEGACY_AMBIENT_STATE_RELATIVE_PATH, MAX_AMBIENT_HEIGHT,
-    MAX_AMBIENT_WIDTH, default_ambient_state_path, fast_sin, load_ambient_state,
-    parse_ambient_state, render_ambient_frame, render_ambient_frame_bgra,
-    render_ambient_frame_scalar_reference, render_ambient_nv12_planes, render_ambient_pixel,
-    render_custom_ambient_frame, render_custom_ambient_frame_bgra,
-    render_custom_ambient_nv12_planes, render_custom_ambient_pixel, save_ambient_state_atomic,
-    serialize_ambient_state,
+    LEGACY_AMBIENT_STATE_RELATIVE_PATH, MAX_AMBIENT_HEIGHT, MAX_AMBIENT_WIDTH,
+    default_ambient_state_path, fast_sin, load_ambient_state, parse_ambient_state,
+    render_ambient_frame, render_ambient_frame_bgra, render_ambient_frame_scalar_reference,
+    render_ambient_nv12_planes, render_ambient_pixel, render_custom_ambient_frame,
+    render_custom_ambient_frame_bgra, render_custom_ambient_nv12_planes,
+    render_custom_ambient_pixel, save_ambient_state_atomic, serialize_ambient_state,
 };
 pub use artifact_discovery::{
     ArtifactStreamScanner, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
@@ -93,17 +93,18 @@ pub use assets::{
     AmbientPeriodicEventSpec, AssetCategory, AssetError, AssetFileChange, AssetRegistry,
     CustomAmbientSpec, CustomBuddyAsset, CustomBuddyFrameData, CustomBuddyFrameInput,
     CustomBuddyState, CustomPaletteAsset, DEFAULT_ASSETS_DIR_RELATIVE_PATH,
-    LEGACY_ASSETS_DIR_RELATIVE_PATH, LOCAL_PACK_BUDDY_PREFIX, LocalBuddyPackAsset, LocalBuddyPackCharacterAsset,
-    MAX_AMBIENT_GRADIENT_STOPS, MAX_AMBIENT_JSON_BYTES, MAX_AMBIENT_PARTICLE_GROUPS,
-    MAX_AMBIENT_PARTICLES_PER_GROUP, MAX_AMBIENT_PERIODIC_EVENTS, MAX_AMBIENT_WAVE_LAYERS,
-    MAX_ASSET_DESCRIPTION_CHARS, MAX_ASSET_ID_LEN, MAX_ASSET_LABEL_CHARS, MAX_ASSETS_PER_CATEGORY,
-    MAX_BUDDY_FRAME_FILE_BYTES, MAX_BUDDY_FRAMES_PER_STATE, MAX_BUDDY_MANIFEST_JSON_BYTES,
-    MAX_CHARACTERS_PER_PACK, MAX_LOCAL_BUDDY_PACKS, MAX_PACK_FRAMES_PER_POSE,
-    MAX_PACK_MANIFEST_JSON_BYTES, MAX_PACK_STRIP_DIM, MAX_PACK_STRIP_PNG_BYTES,
-    MAX_PALETTE_JSON_BYTES, MAX_PIXEL_GRID_DIM, MAX_SELECTIONS_JSON_BYTES, apply_chroma_key_rgba,
-    default_assets_dir, default_label_from_slug, local_pack_character_id,
-    parse_local_pack_character_id, resolve_asset_label, slice_strip_pose_frames, validate_asset_id,
-    validate_buddy_selection_id, validate_custom_ambient_id, validate_custom_palette_id,
+    LEGACY_ASSETS_DIR_RELATIVE_PATH, LOCAL_PACK_BUDDY_PREFIX, LocalBuddyPackAsset,
+    LocalBuddyPackCharacterAsset, MAX_AMBIENT_GRADIENT_STOPS, MAX_AMBIENT_JSON_BYTES,
+    MAX_AMBIENT_PARTICLE_GROUPS, MAX_AMBIENT_PARTICLES_PER_GROUP, MAX_AMBIENT_PERIODIC_EVENTS,
+    MAX_AMBIENT_WAVE_LAYERS, MAX_ASSET_DESCRIPTION_CHARS, MAX_ASSET_ID_LEN, MAX_ASSET_LABEL_CHARS,
+    MAX_ASSETS_PER_CATEGORY, MAX_BUDDY_FRAME_FILE_BYTES, MAX_BUDDY_FRAMES_PER_STATE,
+    MAX_BUDDY_MANIFEST_JSON_BYTES, MAX_CHARACTERS_PER_PACK, MAX_LOCAL_BUDDY_PACKS,
+    MAX_PACK_FRAMES_PER_POSE, MAX_PACK_MANIFEST_JSON_BYTES, MAX_PACK_STRIP_DIM,
+    MAX_PACK_STRIP_PNG_BYTES, MAX_PALETTE_JSON_BYTES, MAX_PIXEL_GRID_DIM,
+    MAX_SELECTIONS_JSON_BYTES, apply_chroma_key_rgba, default_assets_dir, default_label_from_slug,
+    local_pack_character_id, parse_local_pack_character_id, resolve_asset_label,
+    slice_strip_pose_frames, validate_asset_id, validate_buddy_selection_id,
+    validate_custom_ambient_id, validate_custom_palette_id,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use bridges::SimSpeakBridge;
@@ -114,17 +115,16 @@ pub use bridges::{
     COMPAT_SPEAK_SOCKET_RELATIVE_PATH, COMPAT_SPEAK_SUPPORT_RELATIVE_PATH,
     DEFAULT_SPEAK_LIST_LIMIT, MAX_SPEAK_LIST_LIMIT, MAX_SPEAK_RESPONSE_BYTES, MAX_SPEAK_SNIPPETS,
     MAX_SPEAK_TRANSCRIPT_ID_CHARS, OWO_SPEAK_APP_BUNDLE_NAME, OwOAddonId, RightDrawerVisibility,
-    SPEAK_ACTIVE_FINGERPRINT_POLL_MS,
-    SPEAK_ACTIVE_FULL_POLL_MS, SPEAK_BG_FULL_POLL_MS, SPEAK_BG_PROBE_INTERVAL_MS,
-    SPEAK_CONFIG_RELATIVE_PATH, SPEAK_SNIPPETS_CONFIG_RELATIVE_PATH, SPEAK_SOCKET_IO_TIMEOUT_MS,
-    SpeakBridgeError, SpeakBridgePort, SpeakFileStamp, SpeakRefreshDecision, SpeakSnippet,
-    SpeakSpeaker, SpeakStatus, SpeakStoreFingerprint, SpeakTabMode, SpeakTranscriptDetail,
-    SpeakTranscriptMode, SpeakTranscriptPage, SpeakTranscriptSegment, SpeakTranscriptSummary,
-    UnixSpeakBridgeClient, check_speak_peer_euid, default_speak_socket_candidates,
-    detect_owo_control_installed, detect_owo_control_installed_in, detect_owo_speak_installed,
-    detect_owo_speak_installed_in, evaluate_speak_refresh_tick, format_speak_duration,
-    format_speak_timestamp_ms, is_macos_app_installed, probe_speak_store_fingerprint,
-    resolve_addon_handoff, resolve_addon_lifecycle_command,
+    SPEAK_ACTIVE_FINGERPRINT_POLL_MS, SPEAK_ACTIVE_FULL_POLL_MS, SPEAK_BG_FULL_POLL_MS,
+    SPEAK_BG_PROBE_INTERVAL_MS, SPEAK_CONFIG_RELATIVE_PATH, SPEAK_SNIPPETS_CONFIG_RELATIVE_PATH,
+    SPEAK_SOCKET_IO_TIMEOUT_MS, SpeakBridgeError, SpeakBridgePort, SpeakFileStamp,
+    SpeakRefreshDecision, SpeakSnippet, SpeakSpeaker, SpeakStatus, SpeakStoreFingerprint,
+    SpeakTabMode, SpeakTranscriptDetail, SpeakTranscriptMode, SpeakTranscriptPage,
+    SpeakTranscriptSegment, SpeakTranscriptSummary, UnixSpeakBridgeClient, check_speak_peer_euid,
+    default_speak_socket_candidates, detect_owo_control_installed, detect_owo_control_installed_in,
+    detect_owo_speak_installed, detect_owo_speak_installed_in, evaluate_speak_refresh_tick,
+    format_speak_duration, format_speak_timestamp_ms, is_macos_app_installed,
+    probe_speak_store_fingerprint, resolve_addon_handoff, resolve_addon_lifecycle_command,
     resolve_speak_socket_candidates, resolve_speak_tab_enabled,
     sanitize_speak_terminal_insert_text, should_probe_speak_bridge, show_addons_plus_button,
     speak_next_deadline_ms, validate_speak_transcript_id, visible_right_drawer_tabs,
@@ -154,29 +154,30 @@ pub use control::{
     HealthStatus, HostConnectionStatus, JSONRPC_CAPABILITY_DENIED, JSONRPC_EXECUTION_ERROR,
     JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
     JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, LEGACY_CONTROL_SOCKET_RELATIVE_PATH,
-    LayoutPreset, MAX_CONTROL_MESSAGE_BYTES,
-    MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, MAX_PROCESS_ANCESTRY_DEPTH, MAX_SEND_KEY_EVENTS,
-    MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES, MAX_WASM_PANEL_ID_LEN, MCP_PROTOCOL_VERSION,
-    MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, PopoverAction,
+    LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
+    MAX_PROCESS_ANCESTRY_DEPTH, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES,
+    MAX_UNIX_SOCKET_PATH_BYTES, MAX_WASM_PANEL_ID_LEN, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
+    MCP_TOOL_PREFIX, McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, PopoverAction,
     RegisteredWasmPanel, ScreenshotWindow, SettingsStateSnapshot, StageRectSnapshot,
     StatusBarSettingsUpdate, TicketsStateSnapshot, ToastActionRequest, UiHeartbeat,
     UiNavigationTarget, UiStateSnapshot, WindowsStateSnapshot, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, artifact_kind_wire_name,
-    authorize_command_for_peer, classify_peer_origin, classify_peer_origin_with_session,
-    classify_peer_origin_with_tty, current_epoch_ms, decode_control_health_response,
-    decode_control_socket_response, default_app_control_socket_path, detect_layout_preset,
-    encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
+    authorize_command_for_peer, built_in_surface_session_ids, canonical_mcp_tool_name,
+    classify_peer_origin, classify_peer_origin_with_session, classify_peer_origin_with_tty,
+    current_epoch_ms, decode_control_health_response, decode_control_socket_response,
+    default_app_control_socket_path, detect_layout_preset, encode_control_ctl_request,
+    encode_control_health_request, encode_control_socket_request,
     encode_control_watch_stage_request, evaluate_ui_heartbeat, execute_get_session_status,
     execute_list_sessions, execute_read_terminal, execute_send_keys, execute_set_theme,
-    handle_control_socket_line, handle_control_socket_line_with_health,
-    handle_control_socket_line_with_health_and_origin,
+    handle_control_socket_line, handle_control_socket_line_with_approvals,
+    handle_control_socket_line_with_health, handle_control_socket_line_with_health_and_origin,
     handle_control_socket_line_with_health_origin_and_session, handle_removed_keep_alive_popover,
-    built_in_surface_session_ids, is_built_in_surface_active, jsonrpc_error_line,
-    legacy_app_control_socket_path, mux_settings_session_ids, mux_settings_ui_state,
-    open_artifact_in_browser_response, open_ui_surface_response, parse_ambient_or_custom_arg,
-    parse_ambient_preset_arg, parse_attention_color_spec, parse_control_watch_stage_request,
-    parse_default_sidebar_mode_arg, parse_mcp_config, parse_one_based_index_str, parse_panel_slot,
-    parse_right_drawer_tab_arg, parse_session_id_str, parse_session_status, parse_sidebar_mode_arg,
+    is_built_in_surface_active, jsonrpc_error_line, legacy_app_control_socket_path,
+    mux_settings_session_ids, mux_settings_ui_state, open_artifact_in_browser_response,
+    open_ui_surface_response, parse_ambient_or_custom_arg, parse_ambient_preset_arg,
+    parse_attention_color_spec, parse_control_watch_stage_request, parse_default_sidebar_mode_arg,
+    parse_mcp_config, parse_one_based_index_str, parse_panel_slot, parse_right_drawer_tab_arg,
+    parse_session_id_str, parse_session_status, parse_sidebar_mode_arg,
     parse_terminal_font_size_f64, parse_terminal_key_name, parse_terminal_settings_update_strict,
     parse_theme_or_custom_palette_arg, parse_ticket_filter, parse_ticket_state,
     parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64, plan_mux_settings_open,
@@ -191,7 +192,7 @@ pub use control::{
     serialize_send_toast_payload, serialize_session_payload, serialize_settings_state_payload,
     serialize_terminal_themes_payload, serialize_tickets_payload, serialize_tickets_state_payload,
     serialize_ui_state_payload, serialize_windows_state_payload, session_id_to_json,
-    tool_tier_by_name, validate_unix_socket_path, validate_wasm_panel_id,
+    strip_mcp_tool_prefix, tool_tier_by_name, validate_unix_socket_path, validate_wasm_panel_id,
 };
 pub use controller::{CockpitController, ExternalAppReleaseOutcome};
 pub use daily_audit::{
@@ -267,6 +268,13 @@ pub use markdown_copy::{
     claude_transcript_markdown_for_selection, has_markdown_structure, render_to_markdown,
     selection_to_markdown,
 };
+pub use mcp_policy::{
+    APPROVAL_TTL_MS, ApprovalDecision, ApprovalStatus, MAX_MCP_POLICY_BYTES, MAX_PENDING_APPROVALS,
+    MCP_POLICY_FILENAME, McpApprovalQueue, McpPolicyDecision, McpPolicyFile, McpPolicyLoadOutcome,
+    McpPolicyTier, ResolvedApproval, StagedApprovalAction, StagedApprovalCard,
+    default_mcp_policy_path, is_valid_approval_id, load_default_mcp_policy,
+    load_mcp_policy_from_path, parse_mcp_policy_toml,
+};
 pub use mux_apps::{
     ConfiguredMuxApp, MAX_MUX_APP_ARG_BYTES, MAX_MUX_APP_ARGS, MAX_MUX_APP_COMMAND_BYTES,
     MAX_MUX_APP_ID_LEN, MAX_MUX_APP_TITLE_CHARS, MAX_MUX_APPS_CONFIG_BYTES,
@@ -286,24 +294,22 @@ pub use notifications::{
 pub use owo_ui::validate_owo_ui_socket_path_before_connect;
 pub use owo_ui::{
     AmbientSnapshotInput, AmbientWebViewAction, BuiltInWebViewMessage, CenterStageView,
-    CustomAmbientSummary, KanbanSnapshotInput, KanbanWebViewAction,
-    MAX_BUILTIN_ACTION_NAME_BYTES, MAX_BUILTIN_WEBVIEW_IPC_BYTES, MuxBuiltInSurface,
-    OWO_ARTIFACT_SCHEME, OWO_MUX_BUILT_IN_CSP, OWO_MUX_SCHEME, OWO_UI_MAX_POST_BODY_BYTES,
-    OWO_UI_MAX_RESPONSE_BYTES, OWO_UI_SCHEME, OWO_UI_SOCKET_IO_TIMEOUT_MS,
-    OWO_UI_SOCKET_RELATIVE_PATH, OWO_UI_SOCKET_SECURITY_CONTEXT,
+    CustomAmbientSummary, KanbanSnapshotInput, KanbanWebViewAction, MAX_BUILTIN_ACTION_NAME_BYTES,
+    MAX_BUILTIN_WEBVIEW_IPC_BYTES, MuxBuiltInSurface, OWO_ARTIFACT_SCHEME, OWO_MUX_BUILT_IN_CSP,
+    OWO_MUX_SCHEME, OWO_UI_MAX_POST_BODY_BYTES, OWO_UI_MAX_RESPONSE_BYTES, OWO_UI_SCHEME,
+    OWO_UI_SOCKET_IO_TIMEOUT_MS, OWO_UI_SOCKET_RELATIVE_PATH, OWO_UI_SOCKET_SECURITY_CONTEXT,
     OWO_UI_SOCKET_UNAVAILABLE_CONTEXT, OWO_UI_STRICT_CSP, OpenCenterTabList, OwOUiHttpResponse,
     OwOUiSurface, OwOUiWebViewTarget, SessionTrackerSnapshotInput, SessionTrackerWebViewAction,
     SidebarMenuItem, SidebarMenuTarget, SystemMonitorHostSummary, SystemMonitorSnapshotInput,
     SystemMonitorWebViewAction, build_ambient_webview_snapshot, build_kanban_webview_snapshot,
     build_owo_artifact_uri, build_session_tracker_webview_snapshot, build_sidebar_app_menu_items,
     build_sidebar_menu_items, build_system_monitor_webview_snapshot, center_view_for_session,
-    default_owo_ui_socket_path,
-    default_owo_ui_socket_path_from, encode_built_in_webview_update_script,
-    fetch_owo_ui_unix_socket, format_owo_ui_http_request, is_owo_ui_socket_unavailable_error,
-    parse_owo_artifact_request_path, parse_owo_mux_request_surface, parse_owo_ui_http_response,
-    parse_owo_ui_request_target, render_built_in_surface_html, render_owo_ui_offline_fallback_html,
-    resolve_owo_cli_binary, resolve_owo_cli_binary_in, resolve_scoped_artifact_file,
-    validate_owo_ui_route_path,
+    default_owo_ui_socket_path, default_owo_ui_socket_path_from,
+    encode_built_in_webview_update_script, fetch_owo_ui_unix_socket, format_owo_ui_http_request,
+    is_owo_ui_socket_unavailable_error, parse_owo_artifact_request_path,
+    parse_owo_mux_request_surface, parse_owo_ui_http_response, parse_owo_ui_request_target,
+    render_built_in_surface_html, render_owo_ui_offline_fallback_html, resolve_owo_cli_binary,
+    resolve_owo_cli_binary_in, resolve_scoped_artifact_file, validate_owo_ui_route_path,
 };
 pub use palette::{
     DEFAULT_MAX_PALETTE_RESULTS, FuzzyMatch, MAX_PALETTE_QUERY_CHARS,
@@ -316,14 +322,14 @@ pub use palette::{
     extract_terminal_snapshot_lines_from_raw, extract_terminal_snapshot_palette_lines, fuzzy_match,
     parse_palette_query, rank_palette_items,
 };
-#[cfg(target_os = "macos")]
-pub use peer_auth::{inspect_peer_code_signing_by_audit_token, query_peer_audit_token_raw_fd};
-#[cfg(unix)]
-pub use peer_auth::{verify_peer_credentials, verify_peer_credentials_raw_fd};
 pub use peer_auth::{
     AUDIT_TOKEN_EUID_INDEX, AUDIT_TOKEN_PID_INDEX, AuditToken, PeerCodeSigningIdentity,
     VerifiedPeerCredentials, validate_audit_token_fields, validate_peer_code_signing,
 };
+#[cfg(target_os = "macos")]
+pub use peer_auth::{inspect_peer_code_signing_by_audit_token, query_peer_audit_token_raw_fd};
+#[cfg(unix)]
+pub use peer_auth::{verify_peer_credentials, verify_peer_credentials_raw_fd};
 #[cfg(any(test, feature = "sim"))]
 pub use power::SimPowerAssertion;
 pub use power::{
@@ -359,9 +365,9 @@ pub use session_backend::{
 };
 pub use session_history::{
     DEFAULT_SESSION_HISTORY_RELATIVE_PATH, LEGACY_SESSION_HISTORY_RELATIVE_PATH,
-    MAX_SESSION_HISTORY_ENTRIES, RankedSessionTrackerItem,
-    SESSION_HISTORY_SCHEMA_VERSION, SessionHistory, SessionHistoryEntry, SessionHistoryError,
-    SessionTrackerAction, SessionTrackerItem, SessionTrackerSection, UnattachedPaneItem,
+    MAX_SESSION_HISTORY_ENTRIES, RankedSessionTrackerItem, SESSION_HISTORY_SCHEMA_VERSION,
+    SessionHistory, SessionHistoryEntry, SessionHistoryError, SessionTrackerAction,
+    SessionTrackerItem, SessionTrackerSection, UnattachedPaneItem,
     capture_closed_session_history_entry, default_session_history_path,
     format_history_entry_subtitle, format_relative_closed_age, format_unattached_pane_subtitle,
     load_session_history, parse_session_history, rank_session_tracker_items,
@@ -385,14 +391,13 @@ pub use settings::{
     AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DEFAULT_TERMINAL_FONT_SIZE_PX,
     DEFAULT_TERMINAL_LINE_HEIGHT_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode,
     LEGACY_SETTINGS_RELATIVE_PATH, MAX_TERMINAL_FONT_SIZE_PX, MAX_TOAST_AUTO_DISMISS_SECS,
-    MIN_TERMINAL_FONT_SIZE_PX,
-    MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings, SETTINGS_SCHEMA_VERSION,
-    SettingsPersistenceError, StatusBarSettings, TERMINAL_FONT_SIZE_STEP_PX,
-    clamp_terminal_font_size_px, clamp_toast_auto_dismiss_secs, debug_overlay_next_deadline_ms,
-    default_settings_path, load_app_settings, load_app_settings_or_default,
-    load_app_settings_or_default_with_config_dir, parse_app_settings, save_app_settings_atomic,
-    serialize_app_settings, step_terminal_font_size_px, step_toast_auto_dismiss_secs,
-    terminal_line_height_for_font_size,
+    MIN_TERMINAL_FONT_SIZE_PX, MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings,
+    SETTINGS_SCHEMA_VERSION, SettingsPersistenceError, StatusBarSettings,
+    TERMINAL_FONT_SIZE_STEP_PX, clamp_terminal_font_size_px, clamp_toast_auto_dismiss_secs,
+    debug_overlay_next_deadline_ms, default_settings_path, load_app_settings,
+    load_app_settings_or_default, load_app_settings_or_default_with_config_dir, parse_app_settings,
+    save_app_settings_atomic, serialize_app_settings, step_terminal_font_size_px,
+    step_toast_auto_dismiss_secs, terminal_line_height_for_font_size,
 };
 pub use state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, FOCUS_REDRAW_SUPPRESSION_MS, IDLE_PROMPT_ENTER_GRACE_MS,
@@ -432,10 +437,9 @@ pub use system_metrics::{
     parse_macos_swap_usage, parse_ps_memory_by_process, parse_rfc3339_utc_epoch,
     parse_top_cpu_usage, parse_usage_tsv, project_status_bar, project_status_bar_folder_name,
     project_status_bar_for_agent, project_status_bar_with_context,
-    project_status_bar_with_context_and_pool,
-    quota_provider_for_agent, resolve_agy_conversation_id_from_map,
-    resolve_agy_conversation_ids_from_map, resolve_owo_home_from_env,
-    select_agy_quota_pool_for_model, usage_cache_candidate_paths,
+    project_status_bar_with_context_and_pool, quota_provider_for_agent,
+    resolve_agy_conversation_id_from_map, resolve_agy_conversation_ids_from_map,
+    resolve_owo_home_from_env, select_agy_quota_pool_for_model, usage_cache_candidate_paths,
     usage_cache_candidate_paths_with_env, usage_percent,
 };
 pub use telemetry::{
