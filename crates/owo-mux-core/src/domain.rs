@@ -564,12 +564,19 @@ pub struct Session {
     pub webview: Option<OwOUiWebViewTarget>,
     /// Built-in in-app `owo-mux://` surface this Session shows in a `WKWebView` instead of a PTY (`None` for other Sessions).
     pub built_in_webview: Option<MuxBuiltInSurface>,
+    /// True when this Session is the dedicated OwO Helper session with purple chrome and trusted MCP routing.
+    pub is_helper: bool,
 }
 
 impl Session {
     /// Returns `true` when this Session is a webview Session (`owo-ui://` or built-in `owo-mux://`) with no PTY behind it.
     pub const fn is_webview(&self) -> bool {
         self.webview.is_some() || self.built_in_webview.is_some()
+    }
+
+    /// Returns `true` when this Session is the dedicated OwO Helper session.
+    pub const fn is_helper(&self) -> bool {
+        self.is_helper
     }
 
     /// Returns `true` when this Session tracks an external local desktop application (standalone or adopted).

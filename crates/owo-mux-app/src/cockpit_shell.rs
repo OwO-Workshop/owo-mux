@@ -1082,6 +1082,8 @@ pub struct CockpitShell {
     control_rx: Option<mpsc::Receiver<PendingControlRequest>>,
     /// Owned `0o600` Unix control socket listener; dropped on shutdown to stop accepting and unlink `control.sock`.
     _control_listener: Option<UnixControlListener>,
+    /// Shared set of active OwO Helper `SessionId`s read by `control.sock` `LOCAL_PEERPID` ancestry verification.
+    helper_session_ids: Arc<Mutex<HashSet<SessionId>>>,
     /// Shared zero-polling stage-rect pub/sub hub backing `stage-rect` and `watch-stage`.
     stage_rect_hub: Arc<macos_window::StageRectHub>,
     /// Live macOS `NSWorkspace` / `NSWindow` notification observers pushing updates to `stage_rect_hub`.
@@ -1713,10 +1715,19 @@ impl CockpitShell {
             built_in_ipc_wakeup.signal();
         }));
 
+        let helper_session_ids = Arc::new(Mutex::new(runtime.controller().helper_session_ids()));
+        let raw_pty_sessions = runtime.session_backend().active_pty_sessions_provider();
+        let helper_ids_for_socket = Arc::clone(&helper_session_ids);
+        let pty_sessions: crate::control_socket::PtySessionPidProvider = Arc::new(move || {
+            let mut snapshot = raw_pty_sessions()?;
+            let helpers = helper_ids_for_socket.lock().ok()?;
+            snapshot.helper_session_ids = helpers.clone();
+            Some(snapshot)
+        });
         let (control_rx, control_listener, control_error) = start_control_socket_listener(
             &options,
             Arc::clone(&ui_heartbeat),
-            runtime.session_backend().active_pty_sessions_provider(),
+            pty_sessions,
             Some(Arc::clone(&stage_rect_hub)),
             control_wakeup_signal,
         );
@@ -1924,6 +1935,7 @@ impl CockpitShell {
             ui_heartbeat,
             control_rx,
             _control_listener: control_listener,
+            helper_session_ids,
             stage_rect_hub,
             _stage_workspace_observer: stage_workspace_observer,
             _window_bounds_subscription: Some(window_bounds_subscription),
@@ -2410,6 +2422,7 @@ impl CockpitShell {
             ui_heartbeat,
             control_rx: None,
             _control_listener: None,
+            helper_session_ids: Arc::new(Mutex::new(HashSet::new())),
             stage_rect_hub: sim_stage_rect_hub,
             _stage_workspace_observer: None,
             _window_bounds_subscription: None,
@@ -5927,6 +5940,25 @@ impl CockpitShell {
                     Err(err) => (Err(ControlError::Core(err)), false),
                 }
             }
+            ControlCommand::RenameSession { session_id, title } => {
+                match self.runtime.rename_session(session_id, title.clone()) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        self.snapshot_dirty = true;
+                        self.persist_sessions_now();
+                        let mut out = BTreeMap::new();
+                        out.insert(
+                            "session_id".into(),
+                            JsonValue::Integer(
+                                i64::try_from(session_id.raw()).unwrap_or(i64::MAX),
+                            ),
+                        );
+                        out.insert("title".into(), JsonValue::String(title));
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Core(err)), false),
+                }
+            }
             ControlCommand::CloseSession { session_id } => {
                 let target_id = match resolve_target_session_id(
                     self.runtime.controller(),
@@ -6562,6 +6594,76 @@ impl CockpitShell {
         self.finish_session_spawn(result, window, cx);
     }
 
+    /// Focuses the active OwO Helper session if one is already running, or spawns a persistent local
+    /// `"OwO Helper"` session launching the resolved default agent with `/owo` (or a local login shell fallback).
+    pub(crate) fn focus_or_spawn_helper_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(helper_id) = self.runtime.controller().helper_session_id() {
+            self.focus_session_by_id(helper_id, window, cx);
+            return;
+        }
+        let local_host_id = self.runtime.local_host_id().clone();
+        let Some(local_host) = self
+            .runtime
+            .controller()
+            .hosts()
+            .iter()
+            .find(|host| host.id == local_host_id)
+            .cloned()
+        else {
+            self.last_error = Some(format!("unknown local host `{local_host_id}`"));
+            cx.notify();
+            return;
+        };
+        let default_agent = self.tickets.resolved_default_agent();
+        let login_shell = LocalPtySessionBackend::default_login_shell();
+        let (profile_id, spawn_command) = resolve_helper_session_spawn_command(
+            &self.tickets.config.agents,
+            &default_agent,
+            self.app_settings.dangerously_skip_permissions,
+            &local_host,
+            &login_shell,
+        );
+        let result = self.runtime.spawn_session(
+            &local_host_id,
+            "OwO Helper".to_string(),
+            spawn_command.program,
+            spawn_command.args,
+            spawn_command.working_directory,
+        );
+        if let Ok(session_id) = result {
+            if let Err(err) = self.runtime.set_session_helper(session_id, true) {
+                eprintln!("owo-mux failed to mark OwO Helper session: {err}");
+            }
+            if let Err(err) = self
+                .runtime
+                .rename_session(session_id, "OwO Helper".to_string())
+            {
+                eprintln!("owo-mux failed to lock OwO Helper session title: {err}");
+            }
+            if let Some(canonical_profile_id) = profile_id
+                && let Err(err) = self
+                    .runtime
+                    .set_session_agent_profile(session_id, Some(canonical_profile_id))
+            {
+                eprintln!("owo-mux failed to record agent profile for OwO Helper session: {err}");
+            }
+            self.sync_helper_session_ids();
+        }
+        self.finish_session_spawn(result, window, cx);
+    }
+
+    /// Synchronizes the shared `helper_session_ids` set read by `control.sock` `LOCAL_PEERPID` peer classification.
+    fn sync_helper_session_ids(&self) {
+        let active_helpers = self.runtime.controller().helper_session_ids();
+        if let Ok(mut guard) = self.helper_session_ids.lock() {
+            *guard = active_helpers;
+        }
+    }
+
     /// Completes UI bookkeeping after a Session spawn attempt, advancing the label counter and focusing the terminal on success or surfacing `last_error`.
     fn finish_session_spawn(
         &mut self,
@@ -7099,6 +7201,7 @@ impl CockpitShell {
 
     /// Publishes the live Session registry and active selection into `stage_rect_hub` for zero-polling `watch-stage` subscribers.
     fn sync_stage_rect_sessions(&self) {
+        self.sync_helper_session_ids();
         let controller = self.runtime.controller();
         self.stage_rect_hub.update_sessions(
             controller.active_session_id(),
@@ -21935,6 +22038,53 @@ fn resolve_agent_profile_spawn_command(
     Some((profile.id.clone(), spawn))
 }
 
+/// Resolves the local spawn command for the dedicated OwO Helper session, launching the resolved
+/// coding agent profile with `/owo` pre-loaded (or falling back to an interactive local login shell
+/// when only `zsh` / no prompt-capable coding agent is available).
+fn resolve_helper_session_spawn_command(
+    agents: &AgentRegistry,
+    profile_id: &str,
+    dangerously_skip_permissions: bool,
+    host: &Host,
+    login_shell: &str,
+) -> (Option<String>, DispatchSpawnCommand) {
+    let Some(profile) = agents.resolve_profile(profile_id) else {
+        return (
+            None,
+            DispatchSpawnCommand {
+                program: None,
+                args: Vec::new(),
+                working_directory: None,
+            },
+        );
+    };
+    if profile.id.eq_ignore_ascii_case("zsh") {
+        return (
+            Some(profile.id.clone()),
+            DispatchSpawnCommand {
+                program: None,
+                args: Vec::new(),
+                working_directory: None,
+            },
+        );
+    }
+    let prompt_args: Vec<String> = profile
+        .prompt_args
+        .iter()
+        .map(|arg| arg.replace("{prompt}", "/owo"))
+        .collect();
+    let args =
+        agents.apply_skip_permissions_flag(&profile.id, prompt_args, dangerously_skip_permissions);
+    let args = if matches!(host.kind, HostKind::Local) {
+        let args = apply_local_harness_status_line(agents, &profile.id, args, None);
+        apply_local_session_id(agents, &profile.id, args)
+    } else {
+        args
+    };
+    let spawn = build_agent_spawn_command(&profile.command, &args, None, host, login_shell);
+    (Some(profile.id.clone()), spawn)
+}
+
 /// Restores persisted local Sessions and queues remote/local-tmux metadata for adoption, deferring fallback
 /// shell spawning whenever saved remote Sessions or adopting remote Hosts are pending.
 /// A restored active webview Session gets focus back after the fallback shell, which steals it on spawn.
@@ -24664,6 +24814,7 @@ mod tests {
                     agent_profile: None,
                     webview: None,
                     built_in_webview: None,
+                    is_helper: false,
                 },
             ),
             (
@@ -24684,6 +24835,7 @@ mod tests {
                     agent_profile: None,
                     webview: None,
                     built_in_webview: None,
+                    is_helper: false,
                 },
             ),
         ];
@@ -24997,6 +25149,7 @@ mod tests {
                     agent_profile: None,
                     webview: None,
                     built_in_webview: None,
+                    is_helper: false,
                 },
                 PersistedSession {
                     host_id: HostId::new("local"),
@@ -25014,6 +25167,7 @@ mod tests {
                     agent_profile: None,
                     webview: None,
                     built_in_webview: None,
+                    is_helper: false,
                 },
             ],
             folders: Vec::new(),
@@ -25215,6 +25369,7 @@ mod tests {
                 agent_profile: None,
                 webview: None,
                 built_in_webview: None,
+                is_helper: false,
             }],
             folders: Vec::new(),
             sidebar_mode: SidebarMode::Expanded,
@@ -25245,6 +25400,7 @@ mod tests {
                     agent_profile: None,
                     webview: None,
                     built_in_webview: None,
+                    is_helper: false,
                 },
                 remote_only.sessions[0].clone(),
             ],
@@ -25314,6 +25470,7 @@ mod tests {
                     agent_profile: None,
                     webview: None,
                     built_in_webview: None,
+                    is_helper: false,
                 },
                 PersistedSession {
                     host_id: mini.clone(),
@@ -25331,6 +25488,7 @@ mod tests {
                     agent_profile: None,
                     webview: None,
                     built_in_webview: None,
+                    is_helper: false,
                 },
             ],
             folders: Vec::new(),
@@ -26688,6 +26846,7 @@ mod tests {
                 agent_profile: None,
                 webview: None,
                 built_in_webview: None,
+                is_helper: false,
             },
         )];
 
@@ -27525,6 +27684,7 @@ command = "true"
                     agent_profile: Some("echo_agent".into()),
                     webview: None,
                     built_in_webview: None,
+                    is_helper: false,
                 },
                 PersistedSession {
                     host_id: local_id.clone(),
@@ -27542,6 +27702,7 @@ command = "true"
                     agent_profile: Some("removed_agent".into()),
                     webview: None,
                     built_in_webview: None,
+                    is_helper: false,
                 },
             ],
             folders: vec![
@@ -27631,6 +27792,7 @@ command = "true"
                 agent_profile: None,
                 webview: Some(target),
                 built_in_webview: None,
+                is_helper: false,
             };
         let mux = OwOUiWebViewTarget::new(OwOUiSurface::Mux, None)?;
         let jobs = OwOUiWebViewTarget::new(OwOUiSurface::Print, Some("jobs"))?;
@@ -27749,6 +27911,7 @@ command = "true"
                     agent_profile: None,
                     webview: None,
                     built_in_webview: None,
+                    is_helper: false,
                 },
             ),
             (
@@ -27769,6 +27932,7 @@ command = "true"
                     agent_profile: None,
                     webview: None,
                     built_in_webview: None,
+                    is_helper: false,
                 },
             ),
         ];
@@ -28945,5 +29109,36 @@ command = "true"
         assert!(!OWO_CLI_BREW_INSTALL_COMMAND.ends_with('\r'));
 
         Ok(())
+    }
+
+    #[test]
+    fn resolve_helper_session_spawn_command_loads_owo_skill_or_falls_back_to_shell() {
+        let agents = AgentRegistry::builtin();
+        let local_host = Host::local(HostId::new("local"), "Local");
+
+        let (claude_id, claude_spawn) =
+            resolve_helper_session_spawn_command(&agents, "claude", false, &local_host, "/bin/zsh");
+        assert_eq!(claude_id.as_deref(), Some("claude"));
+        assert!(claude_spawn.program.is_some());
+        assert!(
+            claude_spawn.args.iter().any(|arg| arg.contains("/owo")),
+            "claude helper spawn must pass /owo prompt: {:?}",
+            claude_spawn.args
+        );
+
+        let (agy_id, agy_spawn) =
+            resolve_helper_session_spawn_command(&agents, "agy", false, &local_host, "/bin/zsh");
+        assert_eq!(agy_id.as_deref(), Some("agy"));
+        assert!(
+            agy_spawn.args.iter().any(|arg| arg.contains("/owo")),
+            "agy helper spawn must pass /owo prompt: {:?}",
+            agy_spawn.args
+        );
+
+        let (zsh_id, zsh_spawn) =
+            resolve_helper_session_spawn_command(&agents, "zsh", false, &local_host, "/bin/zsh");
+        assert_eq!(zsh_id.as_deref(), Some("zsh"));
+        assert!(zsh_spawn.program.is_none());
+        assert!(zsh_spawn.args.is_empty());
     }
 }

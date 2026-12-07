@@ -88,6 +88,8 @@ pub struct PersistedSession {
     pub webview: Option<OwOUiWebViewTarget>,
     /// Built-in `owo-mux://` surface for a webview Session, restored without a PTY (`None` for other Sessions).
     pub built_in_webview: Option<MuxBuiltInSurface>,
+    /// Whether this Session is the dedicated OwO Helper session.
+    pub is_helper: bool,
 }
 
 /// Display mode of the Left Sessions Sidebar (`Expanded` 264 px or `Condensed` 60 px icon rail).
@@ -949,6 +951,7 @@ where
                 agent_profile: session.agent_profile.clone(),
                 webview: session.webview.clone(),
                 built_in_webview: session.built_in_webview,
+                is_helper: session.is_helper,
             },
         ));
     }
@@ -1089,6 +1092,10 @@ where
         runtime.rename_session(session_id, persisted.title.clone())?;
     }
 
+    if persisted.is_helper {
+        runtime.set_session_helper(session_id, true)?;
+    }
+
     Ok(())
 }
 
@@ -1130,6 +1137,9 @@ fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
     map.insert("active".into(), JsonValue::Bool(session.active));
     if session.user_named {
         map.insert("user_named".into(), JsonValue::Bool(true));
+    }
+    if session.is_helper {
+        map.insert("is_helper".into(), JsonValue::Bool(true));
     }
     map.insert(
         "tmux_pane_id".into(),
@@ -1368,6 +1378,16 @@ fn parse_persisted_session(
         }
     };
 
+    let is_helper = match map.get("is_helper") {
+        None => false,
+        Some(JsonValue::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(SessionPersistenceError::Parse(format!(
+                "sessions[{index}].is_helper must be a boolean"
+            )));
+        }
+    };
+
     Ok(PersistedSession {
         host_id: HostId::new(host_id),
         title,
@@ -1384,6 +1404,7 @@ fn parse_persisted_session(
         agent_profile,
         webview,
         built_in_webview,
+        is_helper,
     })
 }
 

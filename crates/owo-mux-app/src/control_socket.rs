@@ -4749,6 +4749,7 @@ impl UnixControlListener {
             Some(ActivePtyPidSnapshot {
                 root_pids,
                 session_by_root_pid: HashMap::new(),
+                helper_session_ids: HashSet::new(),
             })
         });
         Self::bind_with_heartbeat_pty_sessions_and_stage_hub(
