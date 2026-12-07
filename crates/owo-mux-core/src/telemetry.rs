@@ -291,10 +291,11 @@ fn parse_context_left_colon_percent(lower: &str) -> Option<u8> {
     None
 }
 
-/// Matches `<N>% context used` / `<N>% context left`, plus bare `<N>% used` / `<N>% left` on statusline rows.
+/// Matches `<N>% context used` / `<N>% context left`, plus bare `<N>% used` / `<N>% left` on statusline rows
+/// (excluding quota-window percentages like `5h 80% left` / `7d 60% left`).
 fn parse_percent_suffix_line(lower: &str, statusline_row: bool) -> Option<u8> {
     for (percent_index, _) in lower.match_indices('%') {
-        let Some(percent) = parse_percent_before_sign(lower, percent_index) else {
+        let Some((percent, number_start)) = parse_percent_before_sign(lower, percent_index) else {
             continue;
         };
         let after_percent = lower[percent_index + 1..].trim_start();
@@ -308,7 +309,7 @@ fn parse_percent_suffix_line(lower: &str, statusline_row: bool) -> Option<u8> {
                 _ => continue,
             }
         }
-        if statusline_row {
+        if statusline_row && !is_preceded_by_quota_window_label(lower, number_start) {
             match first_word {
                 "used" => return Some(percent),
                 "left" => return invert_left_percent(percent),
@@ -317,6 +318,22 @@ fn parse_percent_suffix_line(lower: &str, statusline_row: bool) -> Option<u8> {
         }
     }
     None
+}
+
+/// Returns `true` when the token immediately before `number_start` (ignoring spaces and an optional `:`)
+/// is a rolling quota/plan window label such as `5h`, `7d`, `5hr`, `weekly`, `quota`, `plan`, or `limit`.
+fn is_preceded_by_quota_window_label(lower: &str, number_start: usize) -> bool {
+    let prefix = lower[..number_start].trim_end();
+    let prefix = prefix.strip_suffix(':').map_or(prefix, str::trim_end);
+    let bytes = prefix.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'-') {
+        start -= 1;
+    }
+    matches!(
+        &prefix[start..],
+        "5h" | "7d" | "5hr" | "5-hour" | "weekly" | "quota" | "plan" | "limit"
+    )
 }
 
 /// Returns `true` when `lower` begins with a unified-diff marker or source code comment prefix.
@@ -329,7 +346,7 @@ fn is_diff_or_code_comment_line(lower: &str) -> bool {
 }
 
 /// Returns `true` when `lower` carries TUI box/chrome delimiters or built-in/configured agent statusline keywords alongside separators.
-fn is_statusline_row(lower: &str, extra_keywords: &[String]) -> bool {
+pub(crate) fn is_statusline_row(lower: &str, extra_keywords: &[String]) -> bool {
     if is_diff_or_code_comment_line(lower) {
         return false;
     }
@@ -511,8 +528,8 @@ fn parse_percent_at_start(input: &str) -> Option<(u8, usize)> {
     Some((rounded, index + 1))
 }
 
-/// Parses `<N>[.<M>]` immediately preceding `%` at `percent_index`, validating left token boundaries.
-fn parse_percent_before_sign(lower: &str, percent_index: usize) -> Option<u8> {
+/// Parses `<N>[.<M>]` immediately preceding `%` at `percent_index`, returning `(percent, number_start)`.
+fn parse_percent_before_sign(lower: &str, percent_index: usize) -> Option<(u8, usize)> {
     let bytes = lower.as_bytes();
     let mut cursor = percent_index;
     while cursor > 0 && bytes[cursor - 1].is_ascii_digit() {
@@ -544,6 +561,7 @@ fn parse_percent_before_sign(lower: &str, percent_index: usize) -> Option<u8> {
         return None;
     }
     round_percentage(&lower[whole_start..whole_end], fraction_digits)
+        .map(|percent| (percent, whole_start))
 }
 
 /// Converts integer and optional fractional digit slices in `0.0..=100.0` to a half-up rounded `u8`.

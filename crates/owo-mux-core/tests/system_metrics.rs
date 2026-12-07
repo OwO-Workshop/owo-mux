@@ -2286,7 +2286,8 @@ fn parses_codex_rollout_tail_and_loads_from_home_with_last_token_usage_and_rate_
     let ctx = parsed.context.as_ref().ok_or("expected codex context")?;
     assert_eq!(ctx.context_tokens, 65_200);
     assert_eq!(ctx.context_window, 258_400);
-    assert_eq!(ctx.context_used_percent, 25);
+    // Matches codex-rs BASELINE_TOKENS = 12_000: (65_200 - 12_000) / (258_400 - 12_000) = 21.59% -> 22%.
+    assert_eq!(ctx.context_used_percent, 22);
     assert_eq!(ctx.formatted_tokens, "65k");
     assert_eq!(ctx.model_label.as_deref(), Some("GPT 5.3 Codex"));
     assert_eq!(ctx.effort_label.as_deref(), Some("high"));
@@ -2300,15 +2301,17 @@ fn parses_codex_rollout_tail_and_loads_from_home_with_last_token_usage_and_rate_
     assert!((usage.seven_day_percent - 24.6).abs() < 0.05);
     assert_eq!(usage.seven_day_reset, "6d");
 
-    let input_plus_cached_only = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"cached_input_tokens":40000},"model_context_window":200000}}}"#;
-    let parsed_no_total = parse_codex_rollout_tail(input_plus_cached_only)
+    // In OpenAI's API, cached_input_tokens is a subset of input_tokens: fallback uses input + output, never input + cached.
+    let input_and_cached_no_total = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":50000,"cached_input_tokens":40000,"output_tokens":1200},"model_context_window":200000}}}"#;
+    let parsed_no_total = parse_codex_rollout_tail(input_and_cached_no_total)
         .ok_or("expected codex telemetry without total_tokens")?;
     let ctx2 = parsed_no_total
         .context
         .as_ref()
         .ok_or("expected context without total_tokens")?;
-    assert_eq!(ctx2.context_tokens, 50_000);
-    assert_eq!(ctx2.context_used_percent, 25);
+    assert_eq!(ctx2.context_tokens, 51_200);
+    // (51_200 - 12_000) / (200_000 - 12_000) = 20.85% -> 21%.
+    assert_eq!(ctx2.context_used_percent, 21);
     assert!(parsed_no_total.to_usage_metrics(now_epoch).is_none());
 
     assert!(parse_codex_rollout_tail("").is_none());
@@ -2332,7 +2335,8 @@ fn parses_codex_rollout_tail_and_loads_from_home_with_last_token_usage_and_rate_
     let loaded = load_codex_session_telemetry_from_home(&root, &repo_dir.to_string_lossy())
         .ok_or("expected codex session loaded from home")?;
     let loaded_ctx = loaded.context.as_ref().ok_or("expected loaded codex ctx")?;
-    assert_eq!(loaded_ctx.context_used_percent, 20);
+    // (51_680 - 12_000) / (258_400 - 12_000) = 16.10% -> 16%.
+    assert_eq!(loaded_ctx.context_used_percent, 16);
     assert_eq!(loaded_ctx.formatted_tokens, "52k");
     assert!(loaded.to_usage_metrics(now_epoch).is_some());
 
@@ -2414,7 +2418,8 @@ fn codex_context_window_comes_only_from_its_own_model_context_window() -> TestRe
         .and_then(|t| t.context)
         .ok_or("expected codex context with window")?;
     assert_eq!(ctx.context_window, 400_000);
-    assert_eq!(ctx.context_percent(), Some(25));
+    // (100_000 - 12_000) / (400_000 - 12_000) = 22.68% -> 23%.
+    assert_eq!(ctx.context_percent(), Some(23));
 
     let without_window = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":100000}}}}"#;
     let ctx_unknown = parse_codex_rollout_tail(without_window)
@@ -3085,7 +3090,8 @@ fn executes_remote_agent_scripts_for_codex_claude_gemini_and_agy_without_prose_l
         .codex_telemetry
         .ok_or("expected parsed remote codex telemetry")?;
     let codex_ctx = codex_tel.context.as_ref().ok_or("expected codex context")?;
-    assert_eq!(codex_ctx.context_used_percent, 25);
+    // (64_600 - 12_000) / (258_400 - 12_000) = 21.35% -> 21%.
+    assert_eq!(codex_ctx.context_used_percent, 21);
     assert_eq!(codex_ctx.formatted_tokens, "65k");
     assert_eq!(codex_ctx.model_label.as_deref(), Some("GPT 5.3 Codex"));
     assert!(codex_tel.to_usage_metrics(1_796_350_000).is_some());
@@ -3602,4 +3608,234 @@ fn remote_claude_context_script_passes_tmux_pane_id_and_inspects_ps_tree() {
     assert!(script.contains("'owo-mux-test'"));
     assert!(script.contains("--session-id"));
     assert!(script.contains("ps"));
+}
+
+#[test]
+fn codex_rollout_handles_baseline_tokens_compaction_large_head_and_widened_tail() -> TestResult {
+    use owo_mux_core::{load_codex_session_telemetry_from_home, parse_codex_rollout_tail};
+
+    // Baseline tokens: <= 12_000 reports 0% used when window > 12_000.
+    let fresh_jsonl = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":11500},"model_context_window":258400}}}"#;
+    let fresh = parse_codex_rollout_tail(fresh_jsonl)
+        .and_then(|t| t.context)
+        .ok_or("expected fresh codex context")?;
+    assert_eq!(fresh.context_used_percent, 0);
+
+    // context_compacted after the last token_count invalidates stale pre-compaction tokens but preserves rate_limits.
+    let compacted_jsonl = concat!(
+        r#"{"type":"turn_context","payload":{"model":"gpt-5.4","effort":"high"}}"#,
+        "\n",
+        r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":220000},"model_context_window":258400},"rate_limits":{"primary":{"used_percent":40.0,"resets_at":2099000000}}}}"#,
+        "\n",
+        r#"{"type":"event_msg","payload":{"type":"context_compacted"}}"#,
+        "\n",
+    );
+    let after_compact =
+        parse_codex_rollout_tail(compacted_jsonl).ok_or("expected rate_limits after compaction")?;
+    assert!(
+        after_compact.context.is_none(),
+        "pre-compaction last_token_usage must be treated as stale"
+    );
+    assert!(after_compact.primary_rate_limit.is_some());
+
+    // A newer token_count after context_compacted is accepted normally.
+    let post_compact_jsonl = format!(
+        "{compacted_jsonl}{}",
+        r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":36640},"model_context_window":258400}}}"#
+    );
+    let post_compact = parse_codex_rollout_tail(&post_compact_jsonl)
+        .and_then(|t| t.context)
+        .ok_or("expected post-compaction context")?;
+    assert_eq!(post_compact.context_tokens, 36_640);
+    // (36_640 - 12_000) / (258_400 - 12_000) = 10.0%
+    assert_eq!(post_compact.context_used_percent, 10);
+
+    // Large session_meta (> 4 KiB base_instructions) + large function_call_output (> 64 KiB) still resolve.
+    let root = std::env::temp_dir().join(format!(
+        "owo-mux-codex-large-scan-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let repo_dir = root.join("workspace/large");
+    let sessions_dir = root.join(".codex/sessions/2026/12/07");
+    fs::create_dir_all(&repo_dir)?;
+    fs::create_dir_all(&sessions_dir)?;
+    let big_instructions = "x".repeat(12_000);
+    let big_tool_output = "y".repeat(90_000);
+    let rollout_path = sessions_dir.join("rollout-2026-12-07T10-00-00-0194b1a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b.jsonl");
+    fs::write(
+        &rollout_path,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"0194b1a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b\",\"base_instructions\":\"{big_instructions}\",\"cwd\":{},\"model\":\"gpt-5.4\"}}}}\n\
+{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":61280,\"cached_input_tokens\":40000,\"output_tokens\":0}},\"model_context_window\":258400}}}}}}\n\
+{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"output\":\"{big_tool_output}\"}}}}\n",
+            JsonValue::String(repo_dir.to_string_lossy().into_owned()).to_json_string()
+        ),
+    )?;
+
+    let loaded = load_codex_session_telemetry_from_home(&root, &repo_dir.to_string_lossy())
+        .ok_or("expected codex session with >4 KiB head and >64 KiB tool output to load")?;
+    let ctx = loaded.context.as_ref().ok_or("expected loaded context")?;
+    assert_eq!(ctx.context_tokens, 61_280);
+    // (61_280 - 12_000) / (258_400 - 12_000) = 20.0%
+    assert_eq!(ctx.context_used_percent, 20);
+    assert_eq!(ctx.model_label.as_deref(), Some("GPT 5.4"));
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn remote_codex_script_tracks_mid_session_model_effort_reasoning_fallback_and_compaction()
+-> TestResult {
+    use std::process::Command;
+
+    use owo_mux_core::{
+        DetectedAgentKind, build_remote_usage_cache_script_for_agent,
+        parse_collected_usage_and_context_output,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "owo-mux-remote-codex-override-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let repo_dir = root.join("repo");
+    let codex_dir = root.join(".codex/sessions/2026/12/07");
+    fs::create_dir_all(&repo_dir)?;
+    fs::create_dir_all(&codex_dir)?;
+    let repo_str = repo_dir.to_string_lossy().into_owned();
+
+    fs::write(
+        codex_dir.join("rollout-2026-12-07T11-00-00-override.jsonl"),
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{},\"model\":\"gpt-5.3-codex\",\"effort\":\"low\"}}}}\n\
+{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-5.4\",\"collaboration_mode\":{{\"settings\":{{\"reasoning_effort\":\"xhigh\"}}}}}}}}\n\
+{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":61280,\"cached_input_tokens\":30000,\"total_tokens\":61280}},\"model_context_window\":258400}},\"rate_limits\":{{\"primary\":{{\"used_percent\":12.0,\"resets_at\":2099000000}}}}}}}}\n",
+            JsonValue::String(repo_str.clone()).to_json_string()
+        ),
+    )?;
+
+    let script = build_remote_usage_cache_script_for_agent(
+        DetectedAgentKind::Codex,
+        Some(&repo_str),
+        None,
+        None,
+        true,
+        false,
+    );
+    let output = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&script)
+        .env("HOME", &root)
+        .env("PATH", "/usr/bin:/bin")
+        .output()?;
+    assert!(output.status.success(), "sh failed: {:?}", output);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let parsed = parse_collected_usage_and_context_output(&stdout, 1_796_350_000);
+    let tel = parsed
+        .codex_telemetry
+        .ok_or("expected remote codex telemetry")?;
+    let ctx = tel.context.as_ref().ok_or("expected remote codex context")?;
+    assert_eq!(ctx.raw_model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(ctx.model_label.as_deref(), Some("GPT 5.4"));
+    assert_eq!(ctx.effort_label.as_deref(), Some("xhigh"));
+    assert_eq!(ctx.context_used_percent, 20);
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn codex_per_pane_binding_extracts_resume_uuid_lsof_fd_and_isolates_parallel_panes() -> TestResult {
+    use owo_mux_core::{
+        collect_ps_tree_pids, extract_codex_rollout_path_from_lsof,
+        extract_codex_session_id_from_ps_tree,
+        load_codex_session_telemetry_from_home_with_session,
+        load_codex_session_telemetry_from_rollout_path,
+    };
+
+    let sid_a = "0194b1a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b";
+    let sid_b = "0194b1a2-3c4d-7e5f-8a9b-ffffffffffff";
+    let ps_output = format!(
+        "  100    1 -zsh\n\
+  101  100 /opt/homebrew/bin/codex resume --full-auto {sid_a}\n\
+  102  101 /bin/sh -c git commit -m 'codex resume {sid_b}'\n\
+  200    1 -zsh\n\
+  201  200 node /usr/local/bin/codex resume {sid_b}\n"
+    );
+    assert_eq!(
+        extract_codex_session_id_from_ps_tree(&ps_output, 100).as_deref(),
+        Some(sid_a)
+    );
+    assert_eq!(
+        extract_codex_session_id_from_ps_tree(&ps_output, 200).as_deref(),
+        Some(sid_b)
+    );
+    assert_eq!(collect_ps_tree_pids(&ps_output, 100), vec![100, 101, 102]);
+
+    let lsof_out = format!(
+        "p101\nf3\nn/dev/ttys001\nf12\nn/Users/me/.codex/sessions/2026/12/07/rollout-2026-12-07T10-00-00-{sid_a}.jsonl\n"
+    );
+    assert_eq!(
+        extract_codex_rollout_path_from_lsof(&lsof_out),
+        Some(std::path::PathBuf::from(format!(
+            "/Users/me/.codex/sessions/2026/12/07/rollout-2026-12-07T10-00-00-{sid_a}.jsonl"
+        )))
+    );
+
+    let root = std::env::temp_dir().join(format!(
+        "owo-mux-codex-per-pane-binding-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let repo_dir = root.join("workspace/shared");
+    let sessions_dir = root.join(".codex/sessions/2026/12/07");
+    fs::create_dir_all(&repo_dir)?;
+    fs::create_dir_all(&sessions_dir)?;
+    let cwd_json = JsonValue::String(repo_dir.to_string_lossy().into_owned()).to_json_string();
+    let rollout_a = sessions_dir.join(format!("rollout-2026-12-07T09-00-00-{sid_a}.jsonl"));
+    let rollout_b = sessions_dir.join(format!("rollout-2026-12-07T10-00-00-{sid_b}.jsonl"));
+    fs::write(
+        &rollout_a,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sid_a}\",\"cwd\":{cwd_json},\"model\":\"o3\"}}}}\n\
+{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"total_tokens\":30000}},\"model_context_window\":200000}}}}}}\n"
+        ),
+    )?;
+    fs::write(
+        &rollout_b,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sid_b}\",\"cwd\":{cwd_json},\"model\":\"gpt-5.4\"}}}}\n\
+{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"total_tokens\":90000}},\"model_context_window\":200000}}}}}}\n"
+        ),
+    )?;
+
+    // Direct FD binding reads rollout_a even if rollout_b is newer.
+    let direct_a = load_codex_session_telemetry_from_rollout_path(&rollout_a)
+        .and_then(|t| t.context)
+        .ok_or("expected direct rollout_a")?;
+    assert_eq!(direct_a.context_tokens, 30_000);
+
+    // Explicit resume UUID binding selects rollout_a despite shared cwd.
+    let by_sid_a = load_codex_session_telemetry_from_home_with_session(
+        &root,
+        &repo_dir.to_string_lossy(),
+        Some(sid_a),
+    )
+    .and_then(|t| t.context)
+    .ok_or("expected rollout_a by session id")?;
+    assert_eq!(by_sid_a.context_tokens, 30_000);
+
+    let by_sid_b = load_codex_session_telemetry_from_home_with_session(
+        &root,
+        &repo_dir.to_string_lossy(),
+        Some(sid_b),
+    )
+    .and_then(|t| t.context)
+    .ok_or("expected rollout_b by session id")?;
+    assert_eq!(by_sid_b.context_tokens, 90_000);
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
 }

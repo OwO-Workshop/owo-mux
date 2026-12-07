@@ -116,7 +116,11 @@ const AGY_CONVERSATION_UUID_MAX_LEN: usize = 64;
 /// Relative directory under `$HOME` storing Codex CLI rollout JSONL logs (`PROG-051`).
 const CODEX_SESSIONS_RELATIVE_PATH: &str = ".codex/sessions";
 /// Bounded leading bytes inspected from a Codex rollout file to match `session_meta.payload.cwd` (`PROG-051`).
-const CODEX_HEAD_SCAN_BYTES: usize = 4_096;
+const CODEX_HEAD_SCAN_BYTES: usize = 65_536;
+/// Upper bound in bytes when widening a Codex rollout tail scan past large `function_call_output` lines (`PROG-051`).
+const CODEX_ROLLOUT_MAX_TAIL_BYTES: usize = 512 * 1024;
+/// Baseline system-prompt token offset subtracted by `codex-rs` when computing remaining/used context % (`PROG-051`).
+const CODEX_BASELINE_TOKENS: u64 = 12_000;
 /// Maximum number of most recently modified Codex rollout files inspected per probe (`PROG-051`).
 const CODEX_MAX_RECENT_ROLLOUTS: usize = 12;
 /// Maximum directory depth walked beneath `~/.codex/sessions` (`YYYY/MM/DD/rollout-*.jsonl`) (`PROG-051`).
@@ -2080,6 +2084,14 @@ def match_cwd(val):
     if nv==cwd or nv==canon_cwd: return True
     try: return os.path.realpath(nv)==canon_cwd
     except OSError: return False
+def get_effort(pay):
+    ef=pay.get("effort")
+    if isinstance(ef,str) and ef.strip(): return ef.strip().lower()
+    cm=pay.get("collaboration_mode")
+    st=cm.get("settings") if isinstance(cm,dict) else None
+    re=st.get("reasoning_effort") if isinstance(st,dict) else None
+    if isinstance(re,str) and re.strip(): return re.strip().lower()
+    return None
 target=None; head_model=None; head_effort=None
 for _,p in files[:{CODEX_MAX_RECENT_ROLLOUTS}]:
     try:
@@ -2094,51 +2106,61 @@ for _,p in files[:{CODEX_MAX_RECENT_ROLLOUTS}]:
         pay=obj.get("payload") if isinstance(obj.get("payload"),dict) else obj
         if isinstance(pay,dict):
             if match_cwd(pay.get("cwd")): matched=True
-            if isinstance(pay.get("model"),str) and hm is None: hm=pay.get("model")
-            if isinstance(pay.get("effort"),str) and he is None: he=pay.get("effort")
+            if isinstance(pay.get("model"),str) and pay["model"].strip() and hm is None: hm=pay["model"].strip()
+            if he is None: he=get_effort(pay)
     if matched:
         target=p; head_model=hm; head_effort=he; break
 if not target: sys.exit(0)
-try:
-    with open(target,"rb") as f:
-        f.seek(0,2); sz=f.tell()
-        f.seek(max(0,sz-{AGY_TRANSCRIPT_TAIL_BYTES}))
-        tail=f.read().decode("utf-8","replace")
+try: sz=os.path.getsize(target)
 except OSError: sys.exit(0)
-last_info=None; last_rl=None; model=head_model; effort=head_effort
-for ln in reversed(tail.splitlines()):
-    s=ln.strip()
-    if not s.startswith("{{"): continue
-    try: obj=json.loads(s)
-    except Exception: continue
-    t=obj.get("type"); pay=obj.get("payload") if isinstance(obj.get("payload"),dict) else obj
-    if not isinstance(pay,dict): continue
-    pt=pay.get("type")
-    if t in ("turn_context","session_meta"):
-        if model is None and isinstance(pay.get("model"),str): model=pay.get("model")
-        if effort is None and isinstance(pay.get("effort"),str): effort=pay.get("effort")
-    if pt=="token_count" or t=="token_count":
-        info=pay.get("info")
-        if last_info is None and isinstance(info,dict) and isinstance(info.get("last_token_usage"),dict):
-            ltu=info["last_token_usage"]
-            clean_ltu={{k:int(ltu[k]) for k in ("input_tokens","cached_input_tokens","output_tokens","total_tokens") if isinstance(ltu.get(k),(int,float)) and not isinstance(ltu.get(k),bool)}}
-            if clean_ltu:
-                last_info={{"last_token_usage":clean_ltu}}
-                cw=info.get("model_context_window")
-                if isinstance(cw,(int,float)) and not isinstance(cw,bool): last_info["model_context_window"]=int(cw)
-        rl=pay.get("rate_limits")
-        if last_rl is None and isinstance(rl,dict):
-            clean_rl={{}}
-            for wk in ("primary","secondary"):
-                w=rl.get(wk)
-                if isinstance(w,dict) and isinstance(w.get("used_percent"),(int,float)) and not isinstance(w.get("used_percent"),bool):
-                    cw={{"used_percent":float(w["used_percent"])}}
-                    ra=w.get("resets_at")
-                    if isinstance(ra,(int,float)) and not isinstance(ra,bool): cw["resets_at"]=int(ra)
-                    elif isinstance(ra,str): cw["resets_at"]=ra
-                    clean_rl[wk]=cw
-            if clean_rl: last_rl=clean_rl
-    if last_info is not None and last_rl is not None and model is not None: break
+last_info=None; last_rl=None; model=None; effort=None; compacted=False
+win={AGY_TRANSCRIPT_TAIL_BYTES}
+while True:
+    try:
+        with open(target,"rb") as f:
+            f.seek(max(0,sz-win))
+            tail=f.read().decode("utf-8","replace")
+    except OSError: sys.exit(0)
+    last_info=None; last_rl=None; model=None; effort=None; compacted=False
+    for ln in reversed(tail.splitlines()):
+        s=ln.strip()
+        if not s.startswith("{{"): continue
+        try: obj=json.loads(s)
+        except Exception: continue
+        t=obj.get("type"); pay=obj.get("payload") if isinstance(obj.get("payload"),dict) else obj
+        if not isinstance(pay,dict): continue
+        pt=pay.get("type")
+        if pt=="context_compacted" or t in ("context_compacted","compacted"):
+            if last_info is None: compacted=True
+        if t in ("turn_context","session_meta"):
+            if model is None and isinstance(pay.get("model"),str) and pay["model"].strip(): model=pay["model"].strip()
+            if effort is None: effort=get_effort(pay)
+        if pt=="token_count" or t=="token_count":
+            info=pay.get("info")
+            if last_info is None and not compacted and isinstance(info,dict) and isinstance(info.get("last_token_usage"),dict):
+                ltu=info["last_token_usage"]
+                clean_ltu={{k:int(ltu[k]) for k in ("input_tokens","cached_input_tokens","output_tokens","total_tokens") if isinstance(ltu.get(k),(int,float)) and not isinstance(ltu.get(k),bool)}}
+                if clean_ltu:
+                    last_info={{"last_token_usage":clean_ltu}}
+                    cw=info.get("model_context_window")
+                    if isinstance(cw,(int,float)) and not isinstance(cw,bool): last_info["model_context_window"]=int(cw)
+            rl=pay.get("rate_limits")
+            if last_rl is None and isinstance(rl,dict):
+                clean_rl={{}}
+                for wk in ("primary","secondary"):
+                    w=rl.get(wk)
+                    if isinstance(w,dict) and isinstance(w.get("used_percent"),(int,float)) and not isinstance(w.get("used_percent"),bool):
+                        cw={{"used_percent":float(w["used_percent"])}}
+                        ra=w.get("resets_at")
+                        if isinstance(ra,(int,float)) and not isinstance(ra,bool): cw["resets_at"]=int(ra)
+                        elif isinstance(ra,str): cw["resets_at"]=ra
+                        clean_rl[wk]=cw
+                if clean_rl: last_rl=clean_rl
+        if (last_info is not None or compacted) and last_rl is not None and model is not None and effort is not None: break
+    if last_info is not None or last_rl is not None or sz<=win or win>={CODEX_ROLLOUT_MAX_TAIL_BYTES}: break
+    win=min(win*2,{CODEX_ROLLOUT_MAX_TAIL_BYTES})
+if model is None: model=head_model
+if effort is None: effort=head_effort
 if model or effort:
     meta={{}}
     if model: meta["model"]=model
@@ -3735,13 +3757,107 @@ pub fn extract_claude_session_id_from_ps_tree(ps_output: &str, root_pid: u32) ->
     .next()
 }
 
-/// Walks `root_pid` and its descendants breadth-first in `ps -axo pid=,ppid=,args=` output, returning every id
-/// `extract` finds, shallowest first.
-fn extract_from_ps_tree(
-    ps_output: &str,
-    root_pid: u32,
-    extract: impl Fn(&str) -> Option<String>,
-) -> Vec<String> {
+/// Returns `true` when `token` names the Codex CLI executable (`codex` or `codex-cli`, with optional path).
+fn is_codex_executable_token(token: &str) -> bool {
+    let base = strip_matching_quotes(token)
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(token)
+        .trim_start_matches('-');
+    base.eq_ignore_ascii_case("codex") || base.eq_ignore_ascii_case("codex-cli")
+}
+
+/// Extracts a validated session UUID from a `codex resume <UUID>` command line, rejecting flags and non-Codex commands.
+fn extract_codex_session_id_from_argv(argv: &str) -> Option<String> {
+    let tokens: Vec<&str> = argv.split_whitespace().collect();
+    let codex_pos = tokens.iter().position(|tok| is_codex_executable_token(tok))?;
+    let mut has_only_wrappers = true;
+    for &prefix in &tokens[..codex_pos] {
+        let base = strip_matching_quotes(prefix)
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(prefix);
+        if !matches!(base, "env" | "node" | "npx" | "bun" | "deno") && !prefix.contains('=') {
+            has_only_wrappers = false;
+            break;
+        }
+    }
+    if !has_only_wrappers {
+        return None;
+    }
+    let resume_offset = tokens[codex_pos + 1..]
+        .iter()
+        .position(|&tok| tok == "resume")?;
+    for &tok in &tokens[codex_pos + 1 + resume_offset + 1..] {
+        if tok.starts_with('-') {
+            continue;
+        }
+        let candidate = strip_matching_quotes(tok);
+        if is_valid_agy_conversation_uuid(candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// Extracts a validated `codex resume <UUID>` session id from `root_pid` or its descendants in
+/// `ps -axo pid=,ppid=,args=` output (shallowest match wins).
+pub fn extract_codex_session_id_from_ps_tree(ps_output: &str, root_pid: u32) -> Option<String> {
+    extract_from_ps_tree(ps_output, root_pid, extract_codex_session_id_from_argv)
+        .into_iter()
+        .next()
+}
+
+/// Collects `root_pid` and all descendant PIDs from `ps -axo pid=,ppid=,args=` output breadth-first.
+pub fn collect_ps_tree_pids(ps_output: &str, root_pid: u32) -> Vec<u32> {
+    let (children_by_ppid, args_by_pid) = parse_ps_tree(ps_output);
+    if !args_by_pid.contains_key(&root_pid) && !children_by_ppid.contains_key(&root_pid) {
+        return Vec::new();
+    }
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    let mut pids = Vec::new();
+    queue.push_back(root_pid);
+    while let Some(pid) = queue.pop_front() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        pids.push(pid);
+        if let Some(children) = children_by_ppid.get(&pid) {
+            for &child in children {
+                if !visited.contains(&child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    pids
+}
+
+/// Extracts the first open Codex `rollout-*.jsonl` path under `.codex` from `lsof -Fn` output.
+pub fn extract_codex_rollout_path_from_lsof(lsof_output: &str) -> Option<PathBuf> {
+    for line in lsof_output.lines() {
+        let Some(raw_path) = line.strip_prefix('n') else {
+            continue;
+        };
+        let path = Path::new(raw_path.trim());
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("rollout-")
+            && name.ends_with(".jsonl")
+            && path
+                .components()
+                .any(|comp| comp.as_os_str() == ".codex")
+        {
+            return Some(path.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Parses `ps -axo pid=,ppid=,args=` into `(children_by_ppid, args_by_pid)` maps.
+fn parse_ps_tree(ps_output: &str) -> (BTreeMap<u32, Vec<u32>>, BTreeMap<u32, &str>) {
     let mut children_by_ppid: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut args_by_pid: BTreeMap<u32, &str> = BTreeMap::new();
 
@@ -3770,6 +3886,17 @@ fn extract_from_ps_tree(
         args_by_pid.insert(pid, args);
         children_by_ppid.entry(ppid).or_default().push(pid);
     }
+    (children_by_ppid, args_by_pid)
+}
+
+/// Walks `root_pid` and its descendants breadth-first in `ps -axo pid=,ppid=,args=` output, returning every id
+/// `extract` finds, shallowest first.
+fn extract_from_ps_tree(
+    ps_output: &str,
+    root_pid: u32,
+    extract: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let (children_by_ppid, args_by_pid) = parse_ps_tree(ps_output);
 
     let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
@@ -3979,6 +4106,41 @@ fn compute_context_percent(tokens: u64, window: u64) -> u8 {
         .clamp(0.0, 100.0) as u8
 }
 
+/// Computes rounded Codex context occupancy percentage (`0..=100`) matching `codex-rs`
+/// (`BASELINE_TOKENS = 12_000` when `window > 12_000`).
+fn compute_codex_context_percent(tokens: u64, window: u64) -> u8 {
+    if window == 0 {
+        return 0;
+    }
+    if window <= CODEX_BASELINE_TOKENS {
+        return compute_context_percent(tokens, window);
+    }
+    let effective_window = window - CODEX_BASELINE_TOKENS;
+    let used = tokens.saturating_sub(CODEX_BASELINE_TOKENS);
+    let remaining = effective_window.saturating_sub(used);
+    let remaining_pct = ((remaining as f64 / effective_window as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+    100u8.saturating_sub(remaining_pct)
+}
+
+/// Extracts Codex reasoning effort from `payload.effort` or `payload.collaboration_mode.settings.reasoning_effort`.
+fn extract_codex_effort_from_payload(payload: &JsonValue) -> Option<String> {
+    payload
+        .get("effort")
+        .and_then(JsonValue::as_str)
+        .or_else(|| {
+            payload
+                .get("collaboration_mode")
+                .and_then(|cm| cm.get("settings"))
+                .and_then(|s| s.get("reasoning_effort"))
+                .and_then(JsonValue::as_str)
+        })
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
 /// Parses an integer Unix epoch or RFC-3339 string `resets_at` field from Codex rate-limit JSON.
 fn parse_codex_resets_at(value: Option<&JsonValue>) -> Option<i64> {
     let val = value?;
@@ -4002,11 +4164,15 @@ fn parse_codex_rate_limit_window(value: Option<&JsonValue>) -> Option<CodexRateL
 /// Parses the trailing slice of a Codex CLI `rollout-*.jsonl` log for strictly numeric last-turn
 /// context occupancy (`info.last_token_usage`, never cumulative `total_token_usage`), `model_context_window`,
 /// `rate_limits.primary`/`secondary`, and `model`/`effort` metadata.
+///
+/// Treats pre-compaction `last_token_usage` as stale if a `context_compacted` / `compacted` event appears
+/// after the last `token_count`.
 pub fn parse_codex_rollout_tail(jsonl_tail: &str) -> Option<CodexSessionTelemetry> {
     let mut raw_model: Option<String> = None;
     let mut explicit_effort: Option<String> = None;
     let mut last_tokens: Option<u64> = None;
     let mut context_window: Option<u64> = None;
+    let mut compacted_after_last_tokens = false;
     let mut primary_rate_limit: Option<CodexRateLimitWindow> = None;
     let mut secondary_rate_limit: Option<CodexRateLimitWindow> = None;
 
@@ -4022,6 +4188,13 @@ pub fn parse_codex_rollout_tail(jsonl_tail: &str) -> Option<CodexSessionTelemetr
         let payload = root.get("payload").unwrap_or(&root);
         let payload_type = payload.get("type").and_then(JsonValue::as_str);
 
+        if (payload_type == Some("context_compacted")
+            || matches!(top_type, Some("context_compacted" | "compacted")))
+            && last_tokens.is_none()
+        {
+            compacted_after_last_tokens = true;
+        }
+
         if matches!(top_type, Some("turn_context" | "session_meta")) {
             if raw_model.is_none()
                 && let Some(model) = payload
@@ -4033,29 +4206,24 @@ pub fn parse_codex_rollout_tail(jsonl_tail: &str) -> Option<CodexSessionTelemetr
                 raw_model = Some(model.to_string());
             }
             if explicit_effort.is_none()
-                && let Some(effort) = payload
-                    .get("effort")
-                    .and_then(JsonValue::as_str)
-                    .or_else(|| {
-                        payload
-                            .get("collaboration_mode")
-                            .and_then(|cm| cm.get("settings"))
-                            .and_then(|s| s.get("reasoning_effort"))
-                            .and_then(JsonValue::as_str)
-                    })
-                    .map(str::trim)
-                    .filter(|e| !e.is_empty())
+                && let Some(effort) = extract_codex_effort_from_payload(payload)
             {
-                explicit_effort = Some(effort.to_ascii_lowercase());
+                explicit_effort = Some(effort);
             }
         }
 
         if payload_type == Some("token_count") || top_type == Some("token_count") {
             if last_tokens.is_none()
+                && !compacted_after_last_tokens
                 && let Some(info) = payload.get("info")
                 && let Some(last_usage) = info.get("last_token_usage")
             {
+                // In OpenAI's API, `cached_input_tokens` is a subset of `input_tokens`; never add them.
                 let input = last_usage.get("input_tokens").and_then(JsonValue::as_u64);
+                let output = last_usage
+                    .get("output_tokens")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0);
                 let cached = last_usage
                     .get("cached_input_tokens")
                     .and_then(JsonValue::as_u64)
@@ -4064,8 +4232,8 @@ pub fn parse_codex_rollout_tail(jsonl_tail: &str) -> Option<CodexSessionTelemetr
                 let occupied = match total {
                     Some(t) if t > 0 => Some(t),
                     _ => input
-                        .map(|inp| inp.saturating_add(cached))
-                        .or_else(|| (cached > 0).then_some(cached))
+                        .map(|inp| inp.saturating_add(output))
+                        .or_else(|| (cached > 0).then_some(cached.saturating_add(output)))
                         .or(total),
                 };
                 if let Some(tokens) = occupied {
@@ -4107,7 +4275,7 @@ pub fn parse_codex_rollout_tail(jsonl_tail: &str) -> Option<CodexSessionTelemetr
         // Codex's window comes only from its own log; missing means unknown (`0`), never an assumed default.
         let window = context_window.unwrap_or(0);
         AgentContextSnapshot {
-            context_used_percent: compute_context_percent(tokens, window),
+            context_used_percent: compute_codex_context_percent(tokens, window),
             context_tokens: tokens,
             context_window: window,
             formatted_tokens: format_compact_tokens(tokens),
@@ -4177,12 +4345,167 @@ fn workspace_paths_match(
     false
 }
 
-/// Reads the newest Codex CLI `rollout-*.jsonl` under `home_dir/.codex/sessions` matching `cwd`
-/// (symlink-safe), extracting strictly numeric context occupancy and 5h/7d rate limits.
-pub fn load_codex_session_telemetry_from_home(
+/// Parsed metadata extracted from the leading `CODEX_HEAD_SCAN_BYTES` of a Codex rollout file.
+struct CodexRolloutHeadMeta {
+    session_id: Option<String>,
+    cwd: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+/// Reads up to `CODEX_HEAD_SCAN_BYTES` from `path` to extract `session_meta` `id`, `cwd`, `model`, and `effort`.
+fn read_codex_rollout_head_meta(path: &Path) -> Option<CodexRolloutHeadMeta> {
+    let file = File::open(path).ok()?;
+    let mut head_bytes = Vec::with_capacity(CODEX_HEAD_SCAN_BYTES);
+    file.take(CODEX_HEAD_SCAN_BYTES as u64)
+        .read_to_end(&mut head_bytes)
+        .ok()?;
+    let head_text = String::from_utf8_lossy(&head_bytes);
+    let mut meta = CodexRolloutHeadMeta {
+        session_id: None,
+        cwd: None,
+        model: None,
+        effort: None,
+    };
+    for line in head_text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(obj) = parse_json(trimmed) else {
+            continue;
+        };
+        let payload = obj.get("payload").unwrap_or(&obj);
+        if meta.session_id.is_none()
+            && let Some(id) = payload
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            meta.session_id = Some(id.to_string());
+        }
+        if meta.cwd.is_none()
+            && let Some(entry_cwd) = payload
+                .get("cwd")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            meta.cwd = Some(entry_cwd.to_string());
+        }
+        if meta.model.is_none()
+            && let Some(model) = payload
+                .get("model")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+        {
+            meta.model = Some(model.to_string());
+        }
+        if meta.effort.is_none() {
+            meta.effort = extract_codex_effort_from_payload(payload);
+        }
+    }
+    Some(meta)
+}
+
+/// Parses a Codex rollout file's tail, stepping from `AGY_TRANSCRIPT_TAIL_BYTES` (64 KiB) up to
+/// `CODEX_ROLLOUT_MAX_TAIL_BYTES` (512 KiB) when a large tool output pushes `token_count` past 64 KiB.
+fn load_codex_rollout_with_head_fallback(
+    path: &Path,
+    head_model: Option<String>,
+    head_effort: Option<String>,
+) -> Option<CodexSessionTelemetry> {
+    let file_len = fs::metadata(path).ok()?.len();
+    let mut window = AGY_TRANSCRIPT_TAIL_BYTES;
+    let mut parsed = None;
+    loop {
+        let tail_text = read_file_tail_bounded(path, window)?;
+        if let Some(found) = parse_codex_rollout_tail(&tail_text) {
+            parsed = Some(found);
+            break;
+        }
+        if file_len <= window as u64 || window >= CODEX_ROLLOUT_MAX_TAIL_BYTES {
+            break;
+        }
+        window = (window * 2).min(CODEX_ROLLOUT_MAX_TAIL_BYTES);
+    }
+    let mut parsed = parsed?;
+    if parsed.model.is_none() && head_model.is_some() {
+        parsed.model = head_model.clone();
+        if let Some(ctx) = parsed.context.as_mut() {
+            if let Some((label, eff)) = head_model
+                .as_deref()
+                .and_then(split_agent_model_label_and_effort)
+            {
+                ctx.model_label = Some(label);
+                if ctx.effort_label.is_none() {
+                    ctx.effort_label = head_effort.clone().or(eff);
+                }
+            }
+            ctx.raw_model = head_model;
+        }
+    } else if let Some(ctx) = parsed.context.as_mut()
+        && ctx.effort_label.is_none()
+        && head_effort.is_some()
+    {
+        ctx.effort_label = head_effort;
+    }
+    Some(parsed)
+}
+
+/// Reads structured context and rate-limit telemetry directly from a specific Codex `rollout-*.jsonl` path
+/// (for example, an open rollout FD detected for a local Codex pane).
+pub fn load_codex_session_telemetry_from_rollout_path(
+    path: &Path,
+) -> Option<CodexSessionTelemetry> {
+    let head = read_codex_rollout_head_meta(path)?;
+    load_codex_rollout_with_head_fallback(path, head.model, head.effort)
+}
+
+/// Reads Codex CLI `rollout-*.jsonl` telemetry under `home_dir/.codex/sessions`, preferring an explicit
+/// per-pane `explicit_session_id` (from `codex resume <uuid>`) before falling back to the newest rollout
+/// matching `cwd` (symlink-safe).
+pub fn load_codex_session_telemetry_from_home_with_session(
     home_dir: &Path,
     cwd: &str,
+    explicit_session_id: Option<&str>,
 ) -> Option<CodexSessionTelemetry> {
+    let sessions_dir = home_dir.join(CODEX_SESSIONS_RELATIVE_PATH);
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    let mut files = Vec::new();
+    collect_codex_rollout_files(&sessions_dir, 0, &mut files);
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    if let Some(sid) = explicit_session_id
+        .map(str::trim)
+        .filter(|s| is_valid_agy_conversation_uuid(s))
+    {
+        let suffix = format!("-{sid}.jsonl");
+        if let Some((_, path)) = files.iter().find(|(_, p)| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.ends_with(&suffix))
+        }) && let Some(parsed) = load_codex_session_telemetry_from_rollout_path(path)
+        {
+            return Some(parsed);
+        }
+        for (_, path) in files.iter().take(CODEX_MAX_RECENT_ROLLOUTS) {
+            let Some(head) = read_codex_rollout_head_meta(path) else {
+                continue;
+            };
+            if head.session_id.as_deref() == Some(sid)
+                && let Some(parsed) =
+                    load_codex_rollout_with_head_fallback(path, head.model, head.effort)
+            {
+                return Some(parsed);
+            }
+        }
+    }
+
     let normalized_cwd = normalize_workspace_path_key(cwd);
     if normalized_cwd.is_empty() {
         return None;
@@ -4192,89 +4515,33 @@ pub fn load_codex_session_telemetry_from_home(
         .and_then(|path| path.to_str().map(ToString::to_string));
     let canonical_norm = canonical_cwd.as_deref().map(normalize_workspace_path_key);
 
-    let sessions_dir = home_dir.join(CODEX_SESSIONS_RELATIVE_PATH);
-    if !sessions_dir.is_dir() {
-        return None;
-    }
-    let mut files = Vec::new();
-    collect_codex_rollout_files(&sessions_dir, 0, &mut files);
-    files.sort_by_key(|a| std::cmp::Reverse(a.0));
-
     for (_, path) in files.into_iter().take(CODEX_MAX_RECENT_ROLLOUTS) {
-        let Ok(file) = File::open(&path) else {
+        let Some(head) = read_codex_rollout_head_meta(&path) else {
             continue;
         };
-        let mut head_bytes = Vec::with_capacity(CODEX_HEAD_SCAN_BYTES);
-        if file
-            .take(CODEX_HEAD_SCAN_BYTES as u64)
-            .read_to_end(&mut head_bytes)
-            .is_err()
-        {
-            continue;
-        }
-        let head_text = String::from_utf8_lossy(&head_bytes);
-        let mut matched = false;
-        let mut head_model: Option<String> = None;
-        let mut head_effort: Option<String> = None;
-        for line in head_text.lines() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with('{') {
-                continue;
-            }
-            let Ok(obj) = parse_json(trimmed) else {
-                continue;
-            };
-            let payload = obj.get("payload").unwrap_or(&obj);
-            if let Some(entry_cwd) = payload.get("cwd").and_then(JsonValue::as_str)
-                && workspace_paths_match(entry_cwd, normalized_cwd, canonical_norm)
-            {
-                matched = true;
-            }
-            if head_model.is_none()
-                && let Some(model) = payload
-                    .get("model")
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty())
-            {
-                head_model = Some(model.to_string());
-            }
-            if head_effort.is_none()
-                && let Some(effort) = payload
-                    .get("effort")
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|e| !e.is_empty())
-            {
-                head_effort = Some(effort.to_ascii_lowercase());
-            }
-        }
+        let matched = head
+            .cwd
+            .as_deref()
+            .is_some_and(|entry_cwd| workspace_paths_match(entry_cwd, normalized_cwd, canonical_norm));
         if !matched {
             continue;
         }
-        let Some(tail_text) = read_file_tail_bounded(&path, AGY_TRANSCRIPT_TAIL_BYTES) else {
-            continue;
-        };
-        if let Some(mut parsed) = parse_codex_rollout_tail(&tail_text) {
-            if parsed.model.is_none() && head_model.is_some() {
-                parsed.model = head_model.clone();
-                if let Some(ctx) = parsed.context.as_mut() {
-                    if let Some((label, eff)) = head_model
-                        .as_deref()
-                        .and_then(split_agent_model_label_and_effort)
-                    {
-                        ctx.model_label = Some(label);
-                        if ctx.effort_label.is_none() {
-                            ctx.effort_label = head_effort.or(eff);
-                        }
-                    }
-                    ctx.raw_model = head_model;
-                }
-            }
+        if let Some(parsed) =
+            load_codex_rollout_with_head_fallback(&path, head.model, head.effort)
+        {
             return Some(parsed);
         }
     }
     None
+}
+
+/// Reads the newest Codex CLI `rollout-*.jsonl` under `home_dir/.codex/sessions` matching `cwd`
+/// (symlink-safe), extracting strictly numeric context occupancy and 5h/7d rate limits.
+pub fn load_codex_session_telemetry_from_home(
+    home_dir: &Path,
+    cwd: &str,
+) -> Option<CodexSessionTelemetry> {
+    load_codex_session_telemetry_from_home_with_session(home_dir, cwd, None)
 }
 
 /// Parses the trailing slice of a Claude Code project JSONL log bottom-up for the latest non-sidechain

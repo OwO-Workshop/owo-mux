@@ -13,13 +13,15 @@ use owo_mux_core::{
     UsageCacheState, audit_log_candidate_slugs, build_remote_daily_audit_script,
     build_remote_daily_audit_script_for_cwd, build_remote_metrics_collection_script_with_agy_mode,
     build_remote_usage_cache_script_for_agent, build_remote_usage_cache_script_for_provider,
-    build_ssh_multiplexed_command_args, compute_cpu_metrics, current_epoch_ms,
+    build_ssh_multiplexed_command_args, collect_ps_tree_pids, compute_cpu_metrics, current_epoch_ms,
     days_since_epoch_to_civil_date, expand_tilde_path_with_home,
     extract_agy_conversation_id_from_ps_tree, extract_claude_session_id_from_ps_tree,
+    extract_codex_rollout_path_from_lsof, extract_codex_session_id_from_ps_tree,
     is_valid_civil_date, load_agy_session_context_from_home,
     load_agy_session_context_from_home_with_conversation, load_claude_context_from_transcript_path,
     load_claude_hook_telemetry_from_home, load_claude_session_context_from_home,
-    load_claude_transcript_tail_from_home, load_codex_session_telemetry_from_home,
+    load_claude_transcript_tail_from_home, load_codex_session_telemetry_from_home_with_session,
+    load_codex_session_telemetry_from_rollout_path,
     load_gemini_cli_session_context_from_home, load_usage_cache_from_env,
     parse_agy_usage_pools_json, parse_collected_metrics_output_with_agy,
     parse_collected_usage_and_context_output, parse_daily_audit_log, parse_df_storage,
@@ -764,6 +766,31 @@ fn resolve_local_pane_session_id(
     extract_from_ps_tree(&ps_output, pid)
 }
 
+/// Resolves a local Codex pane's bound rollout path (via open `rollout-*.jsonl` FD in `lsof`) and
+/// optional `codex resume <UUID>` session id from its `ps` subtree.
+fn resolve_local_codex_pane_binding(pane_pid: Option<u32>) -> (Option<PathBuf>, Option<String>) {
+    let Some(pid) = pane_pid.filter(|&id| id > 0) else {
+        return (None, None);
+    };
+    let Some(ps_output) = run_local_command("ps", &["-axo", "pid=,ppid=,args="]) else {
+        return (None, None);
+    };
+    let session_id = extract_codex_session_id_from_ps_tree(&ps_output, pid);
+    let pids = collect_ps_tree_pids(&ps_output, pid);
+    let rollout_path = if pids.is_empty() {
+        None
+    } else {
+        let pid_arg = pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        run_local_command("lsof", &["-Fn", "-p", &pid_arg])
+            .and_then(|out| extract_codex_rollout_path_from_lsof(&out))
+    };
+    (rollout_path, session_id)
+}
+
 /// Reads local structured read-only context telemetry (and Codex 5h/7d rate limits) for `target`
 /// under `$HOME` on the current E-core utility thread (`RULE-027`).
 pub(crate) fn read_local_agent_context_and_codex_quota(
@@ -796,7 +823,18 @@ pub(crate) fn read_local_agent_context_and_codex_quota(
             (ctx, None)
         }
         DetectedAgentKind::Codex => {
-            let Some(codex) = load_codex_session_telemetry_from_home(home_path, cwd) else {
+            let (bound_rollout, explicit_sid) = resolve_local_codex_pane_binding(target.pane_pid);
+            let codex = bound_rollout
+                .as_deref()
+                .and_then(load_codex_session_telemetry_from_rollout_path)
+                .or_else(|| {
+                    load_codex_session_telemetry_from_home_with_session(
+                        home_path,
+                        cwd,
+                        explicit_sid.as_deref(),
+                    )
+                });
+            let Some(codex) = codex else {
                 return (None, None);
             };
             let usage = codex.to_usage_metrics(now_epoch_secs);

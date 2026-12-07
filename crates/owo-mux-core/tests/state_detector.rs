@@ -1787,3 +1787,74 @@ fn claude_spinner_row_recognizes_multi_word_and_hyphenated_status_verbs() {
         );
     }
 }
+
+#[test]
+fn codex_borderless_composer_above_codex_statusline_settles_to_stopped_in_2s()
+-> Result<(), CoreError> {
+    let to_lines = |slice: &[&str]| -> Vec<String> { slice.iter().map(|s| (*s).into()).collect() };
+
+    // Idle Codex composer with placeholder/draft and Codex statusline below (no horizontal rules).
+    for lines in [
+        &[
+            "Done editing crates/owo-mux-core/src/telemetry.rs.",
+            "",
+            "› Write tests for @filename",
+            "  gpt-5.4 high · 95% left · ~/owo-mux",
+        ][..],
+        &[
+            "› Multi-line draft",
+            "  continued here",
+            "  ? for shortcuts",
+            "  o3 high · 84% left · ~/owo-mux",
+        ][..],
+        &[
+            "› Ask Codex to do anything",
+            "gpt-5.3-codex · 100% left · ~/owo-mux",
+        ][..],
+    ] {
+        assert_eq!(
+            SessionStateDetector::classify_viewport_activity(&to_lines(lines)),
+            ViewportActivity::IdlePrompt,
+            "expected borderless Codex composer to classify as IdlePrompt: {lines:?}"
+        );
+    }
+
+    // Old `› prompt` followed by non-indented assistant prose must NOT classify as an idle composer.
+    let stale_scrollback = to_lines(&[
+        "› Explain this file",
+        "Here is an explanation of the file.",
+        "gpt-5.4 high · 95% left · ~/owo-mux",
+    ]);
+    assert_eq!(
+        SessionStateDetector::classify_viewport_activity(&stale_scrollback),
+        ViewportActivity::Unknown
+    );
+
+    // End-to-end runtime settle: Codex settles to Stopped in IDLE_PROMPT_SETTLE_MS (2s), not 45s.
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("codex".into(), None)?;
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    let screen = concat!(
+        "\x1b[2J\x1b[H",
+        "Finished updating telemetry.\r\n",
+        "\r\n",
+        "› Ask Codex to do anything\r\n",
+        "  gpt-5.4 high · 92% left · ~/owo-mux\r\n"
+    );
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, screen.as_bytes().to_vec())?;
+    let _ = runtime.pump_events_at(1_000)?;
+    let _ = runtime.pump_events_at(1_000 + IDLE_PROMPT_SETTLE_MS + 500)?;
+    assert_eq!(
+        runtime.controller().session(session_id).map(|s| s.status),
+        Some(SessionStatus::Stopped),
+        "idle borderless Codex pane must settle to Stopped within IDLE_PROMPT_SETTLE_MS"
+    );
+    Ok(())
+}
