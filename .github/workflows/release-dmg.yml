@@ -226,6 +226,12 @@ jobs:
           [[ -f "${GITHUB_WORKSPACE}/dist/SHA256SUMS.txt" ]] || { echo "error: missing SHA256SUMS.txt" >&2; exit 1; }
           (cd "${GITHUB_WORKSPACE}/dist" && shasum -a 256 -c SHA256SUMS.txt)
 
+      - name: Lint zero-network entitlements
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/package-dmg.sh --lint-entitlements "${GITHUB_WORKSPACE}/dist/OwO Mux.app"
+
       - name: Clean up ephemeral signing material
         if: always()
         shell: bash
