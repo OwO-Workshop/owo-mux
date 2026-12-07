@@ -28,6 +28,7 @@ use crate::host_config::{
     OwoMuxConfig, read_default_config_with_fallback, warn_legacy_config_once,
 };
 use crate::json::{JsonValue, parse_json};
+use crate::owo_ui::{OwOUiSurface, TRUSTED_HOMEBREW_OWO_CLI_PATH, resolve_owo_cli_binary_in};
 use crate::tickets::{parse_toml_key, parse_toml_string, split_toml_key_value, strip_toml_comment};
 
 /// Canonical relative path under `$HOME` for `OwO Speak`'s opt-in `control.sock` (`owo-spec/products/owo-speak.md`).
@@ -61,10 +62,6 @@ const POSIX_MODE_MASK: u32 = 0o7777;
 /// Group/other write bits forbidden on `control.sock`'s parent directory (`owo-spec/policies/security.md` §3).
 #[cfg(unix)]
 const GROUP_AND_OTHER_WRITE_BITS: u32 = 0o022;
-/// Canonical macOS bundle identifier for `OwO Control.app`.
-pub const OWO_CONTROL_BUNDLE_ID: &str = "dev.constdecimalserrno.owo-control";
-/// Canonical macOS application bundle filename for `OwO Control.app`.
-pub const OWO_CONTROL_APP_BUNDLE_NAME: &str = "OwO Control.app";
 /// Canonical macOS application bundle filename for `OwO Speak.app`.
 pub const OWO_SPEAK_APP_BUNDLE_NAME: &str = "OwO Speak.app";
 /// Canonical relative app-support directory under `$HOME` for `OwO Speak`.
@@ -556,9 +553,9 @@ fn validate_bridge_path_value(key: &str, raw: &str) -> Result<(), CoreError> {
 pub enum OwOAddonId {
     /// Local zero-network voice dictation and encrypted meeting transcripts (`OwO Speak.app`).
     Speak,
-    /// Native macOS settings hub, standalone `owo mcp`, and 3-Zone installer (`OwO Control.app`).
+    /// Unified `owo` CLI settings hub (`owo ui`), standalone `owo mcp`, and 3-Zone installer (`Formula/owo.rb`).
     Control,
-    /// Desk companion hardware helper and F13 session hop (`OwO Helper.app` / `OwO Hardware`).
+    /// Desk companion hardware bridge and F13 session hop (`OwO Macros.app` / `OwO Hardware`).
     Hardware,
     /// Pull-only ticket runbook skills, rules, and passive `OwO Monitor` usage cache (`$OWO_HOME`).
     Harness,
@@ -584,7 +581,7 @@ impl OwOAddonId {
         }
     }
 
-    /// Canonical lowercase wire slug embedded in `owocontrol://install?component=<slug>`.
+    /// Canonical lowercase wire slug identifying this first-party add-on.
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Speak => "speak",
@@ -630,19 +627,27 @@ impl OwOAddonId {
     pub const fn macos_app_bundle_name(self) -> Option<&'static str> {
         match self {
             Self::Speak => Some("OwO Speak.app"),
-            Self::Control => Some(OWO_CONTROL_APP_BUNDLE_NAME),
-            Self::Hardware => Some("OwO Helper.app"),
+            Self::Control => None,
+            Self::Hardware => Some("OwO Macros.app"),
             Self::Harness => None,
         }
     }
 
-    /// Compile-time `owocontrol://install?component=<enum>` deep link when `OwO Control.app` is installed.
-    pub const fn control_install_url(self) -> &'static str {
+    /// Canonical `owo ui` webview surface opened when the trusted `owo` CLI is installed locally.
+    pub const fn owo_ui_handoff_surface(self) -> OwOUiSurface {
         match self {
-            Self::Speak => "owocontrol://install?component=speak",
-            Self::Control => "owocontrol://install?component=control",
-            Self::Hardware => "owocontrol://install?component=hardware",
-            Self::Harness => "owocontrol://install?component=harness",
+            Self::Control => OwOUiSurface::Config,
+            Self::Speak | Self::Hardware | Self::Harness => OwOUiSurface::Install,
+        }
+    }
+
+    /// Compile-time `owo-ui://` webview entry URI opened when the trusted `owo` CLI is installed.
+    pub const fn owo_ui_install_url(self) -> &'static str {
+        match self {
+            Self::Speak => "owo-ui://install/#speak",
+            Self::Control => "owo-ui://config/",
+            Self::Hardware => "owo-ui://install/#hardware",
+            Self::Harness => "owo-ui://install/#harness",
         }
     }
 
@@ -650,8 +655,8 @@ impl OwOAddonId {
     pub const fn brew_install_command(self) -> &'static str {
         match self {
             Self::Speak => "brew install --cask owo-workshop/tap/owo-speak",
-            Self::Control => "brew install --cask owo-workshop/tap/owo-control",
-            Self::Hardware => "brew install --cask owo-workshop/tap/owo-helper",
+            Self::Control => "brew install OwO-Workshop/tap/owo",
+            Self::Hardware => "brew install --cask OwO-Workshop/tap/owo-macros",
             Self::Harness => "brew install owo-workshop/tap/owo-harness",
         }
     }
@@ -663,10 +668,10 @@ impl OwOAddonId {
                 "Air-gap import: verify OwO-Speak-arm64.dmg against SHA256SUMS.txt (`shasum -a 256 -c SHA256SUMS.txt` & `spctl -a -vv`), drag OwO Speak.app to /Applications, or run `owo install --from-file owo-speak.owo-pkg`."
             }
             Self::Control => {
-                "Air-gap import: verify OwO-Control-arm64.dmg against SHA256SUMS.txt (`shasum -a 256 -c SHA256SUMS.txt` & `spctl -a -vv`) and drag OwO Control.app to /Applications."
+                "Air-gap import: verify the owo-arm64 bottle (`Formula/owo.rb`) against SHA256SUMS.txt (`shasum -a 256 -c SHA256SUMS.txt`) and install `owo` into `~/.local/bin/owo` or `/opt/homebrew/bin/owo`."
             }
             Self::Hardware => {
-                "Air-gap import: verify OwO-Helper-arm64.dmg against SHA256SUMS.txt (`shasum -a 256 -c SHA256SUMS.txt` & `spctl -a -vv`), drag OwO Helper.app to /Applications, or run `owo install --from-file owo-hardware.owo-pkg`."
+                "Air-gap import: verify OwO-Macros-arm64.dmg against SHA256SUMS.txt (`shasum -a 256 -c SHA256SUMS.txt` & `spctl -a -vv`), drag OwO Macros.app to /Applications, or run `owo install --from-file owo-macros.owo-pkg`."
             }
             Self::Harness => {
                 "Air-gap import: unpack verified owo-harness.owo-pkg (or local git bundle) into `$OWO_HOME/harness` (`~/.owo/harness`) and run `shasum -a 256 -c SHA256SUMS.txt`."
@@ -678,12 +683,14 @@ impl OwOAddonId {
 /// Zero-network install handoff outcome chosen when clicking `"Install…"` on an uninstalled add-on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddonHandoffAction {
-    /// `OwO Control.app` is installed locally: open strictly typed `owocontrol://install?component=<enum>`.
-    OpenOwOControl {
-        /// Compile-time validated URL scheme string.
+    /// Trusted `owo` CLI is installed locally: open the `owo-ui://` Mux webview session.
+    OpenOwOUiWebView {
+        /// Allowlisted `owo ui` surface (`Install` or `Config`).
+        surface: OwOUiSurface,
+        /// Compile-time validated `owo-ui://` entry URI.
         url: &'static str,
     },
-    /// `OwO Control.app` is absent: show local zero-network sheet with pre-typed PTY `brew` action, copy, and air-gap steps.
+    /// Trusted `owo` CLI is absent: show local zero-network sheet with pre-typed PTY `brew` action, copy, and air-gap steps.
     LocalInstallSheet {
         /// Target first-party add-on.
         addon: OwOAddonId,
@@ -694,14 +701,15 @@ pub enum AddonHandoffAction {
     },
 }
 
-/// Resolves the zero-network install handoff for `addon` based on whether `OwO Control.app` is locally installed.
+/// Resolves the zero-network install handoff for `addon` based on whether the trusted `owo` CLI is locally installed.
 pub const fn resolve_addon_handoff(
     addon: OwOAddonId,
-    owo_control_installed: bool,
+    owo_cli_installed: bool,
 ) -> AddonHandoffAction {
-    if owo_control_installed {
-        AddonHandoffAction::OpenOwOControl {
-            url: addon.control_install_url(),
+    if owo_cli_installed {
+        AddonHandoffAction::OpenOwOUiWebView {
+            surface: addon.owo_ui_handoff_surface(),
+            url: addon.owo_ui_install_url(),
         }
     } else {
         AddonHandoffAction::LocalInstallSheet {
@@ -796,10 +804,10 @@ pub const fn resolve_addon_lifecycle_command(
             &["install", "--cask", "owo-workshop/tap/owo-speak"]
         }
         (AddonLifecycleAction::Install, OwOAddonId::Control) => {
-            &["install", "--cask", "owo-workshop/tap/owo-control"]
+            &["install", "OwO-Workshop/tap/owo"]
         }
         (AddonLifecycleAction::Install, OwOAddonId::Hardware) => {
-            &["install", "--cask", "owo-workshop/tap/owo-helper"]
+            &["install", "--cask", "OwO-Workshop/tap/owo-macros"]
         }
         (AddonLifecycleAction::Install, OwOAddonId::Harness) => {
             &["install", "owo-workshop/tap/owo-harness"]
@@ -808,10 +816,10 @@ pub const fn resolve_addon_lifecycle_command(
             &["uninstall", "--cask", "owo-workshop/tap/owo-speak"]
         }
         (AddonLifecycleAction::Uninstall, OwOAddonId::Control) => {
-            &["uninstall", "--cask", "owo-workshop/tap/owo-control"]
+            &["uninstall", "OwO-Workshop/tap/owo"]
         }
         (AddonLifecycleAction::Uninstall, OwOAddonId::Hardware) => {
-            &["uninstall", "--cask", "owo-workshop/tap/owo-helper"]
+            &["uninstall", "--cask", "OwO-Workshop/tap/owo-macros"]
         }
         (AddonLifecycleAction::Uninstall, OwOAddonId::Harness) => {
             &["uninstall", "owo-workshop/tap/owo-harness"]
@@ -831,51 +839,17 @@ pub fn is_macos_app_installed(app_bundle_name: &str, home_dir: Option<&Path>) ->
     home_dir.is_some_and(|home| home.join("Applications").join(app_bundle_name).is_dir())
 }
 
-/// Passively checks whether `OwO Control.app` (`dev.constdecimalserrno.owo-control`) is installed locally.
-pub fn is_owo_control_installed(home_dir: Option<&Path>) -> bool {
-    is_macos_app_installed(OWO_CONTROL_APP_BUNDLE_NAME, home_dir)
-}
-
-/// Passively detects whether `OwO Control.app` is installed locally with an injectable system Applications directory for deterministic tests (zero network).
+/// Passively detects whether the trusted `owo` CLI (`OwO Control`) is installed locally with an injectable Homebrew path for deterministic tests (zero network, never `$PATH`).
 pub fn detect_owo_control_installed_in(
-    system_applications_dir: Option<&Path>,
     home_dir: Option<&Path>,
-    current_exe: Option<&Path>,
+    homebrew_owo_path: Option<&Path>,
 ) -> bool {
-    if let Some(home) = home_dir
-        && home
-            .join("Applications")
-            .join(OWO_CONTROL_APP_BUNDLE_NAME)
-            .is_dir()
-    {
-        return true;
-    }
-
-    if let Some(apps_dir) = system_applications_dir
-        && apps_dir.join(OWO_CONTROL_APP_BUNDLE_NAME).is_dir()
-    {
-        return true;
-    }
-
-    if let Some(exe) = current_exe {
-        let mut cursor = exe.parent();
-        for _ in 0..SPEAK_BUNDLE_ANCESTOR_SEARCH_DEPTH {
-            let Some(dir) = cursor else {
-                break;
-            };
-            if dir.join(OWO_CONTROL_APP_BUNDLE_NAME).is_dir() {
-                return true;
-            }
-            cursor = dir.parent();
-        }
-    }
-
-    false
+    resolve_owo_cli_binary_in(home_dir, homebrew_owo_path).is_some()
 }
 
-/// Passively detects whether `OwO Control.app` is installed locally (zero network).
-pub fn detect_owo_control_installed(home_dir: Option<&Path>, current_exe: Option<&Path>) -> bool {
-    detect_owo_control_installed_in(Some(Path::new("/Applications")), home_dir, current_exe)
+/// Passively detects whether the trusted `owo` CLI (`OwO Control`) is installed locally (zero network, never `$PATH`).
+pub fn detect_owo_control_installed(home_dir: Option<&Path>) -> bool {
+    detect_owo_control_installed_in(home_dir, Some(Path::new(TRUSTED_HOMEBREW_OWO_CLI_PATH)))
 }
 
 /// Returns `true` when `path` exists as a non-symlink non-directory entry (socket/file) via `symlink_metadata`.

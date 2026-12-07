@@ -10696,11 +10696,10 @@ impl CockpitShell {
         )
     }
 
-    /// Passively checks whether `OwO Control.app` is locally installed (zero network).
+    /// Passively checks whether the trusted `owo` CLI (`OwO Control`) is locally installed (zero network).
     fn probe_control_installed_passive(&self) -> bool {
         let home = std::env::var("HOME").ok().map(PathBuf::from);
-        let current_exe = std::env::current_exe().ok();
-        detect_owo_control_installed(home.as_deref(), current_exe.as_deref())
+        detect_owo_control_installed(home.as_deref())
     }
 
     /// Captures a metadata-only `SpeakStoreFingerprint` via `fs::symlink_metadata` (zero plaintext reads).
@@ -10797,10 +10796,16 @@ impl CockpitShell {
             let speak_now = self.probe_speak_installed_passive();
             self.reconcile_speak_installed(speak_now, cx);
             let control_now = self.probe_control_installed_passive();
-            if self.addons_state.is_installed(OwOAddonId::Control) != control_now {
+            if self.addons_state.is_installed(OwOAddonId::Control) != control_now
+                || self.owo_cli_installed != control_now
+            {
+                self.owo_cli_installed = control_now;
                 self.addons_state
                     .set_installed(OwOAddonId::Control, control_now);
-                self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+                self.notify_panels(
+                    PanelDirtyMask::RIGHT_DRAWER.union(PanelDirtyMask::SIDEBAR),
+                    cx,
+                );
             }
         }
 
@@ -10848,7 +10853,7 @@ impl CockpitShell {
     }
 
     /// Returns `true` when the `OwO Control` Context Tile is visible in the flush top tile grid
-    /// (only when locally installed and not hidden, since standalone `OwO Control.app` is retired).
+    /// (only when the trusted `owo` CLI is locally installed and not hidden).
     const fn effective_control_tile_visible(&self) -> bool {
         !self.app_settings.control_tile_hidden
             && self.addons_state.is_installed(OwOAddonId::Control)
@@ -10966,50 +10971,25 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Launches `OwO Control.app` via explicit argv on an Apple Silicon E-core worker.
-    pub(crate) fn open_owo_control_app(&mut self, cx: &mut Context<Self>) {
-        if self.sim_mode {
-            return;
-        }
+    /// Opens `OwO Control` (`owo ui config`) as a zero-network `owo-ui://config/` Mux webview session.
+    pub(crate) fn open_owo_control_webview(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.addons_state.set_last_error(OwOAddonId::Control, None);
-        cx.spawn(async move |this, cx| {
-            let outcome = spawn_on_qos_queue(ThreadQosClass::Utility, || {
-                let output = std::process::Command::new("/usr/bin/open")
-                    .args(["-a", "OwO Control"])
-                    .output()
-                    .map_err(|err| format!("failed to launch OwO Control: {err}"))?;
-                if output.status.success() {
-                    Ok(())
-                } else {
-                    Err(sanitize_lifecycle_error_output(
-                        &output.stderr,
-                        &output.stdout,
-                        "OwO Control failed to open",
-                    ))
-                }
-            })
-            .await;
-
-            let _ = this.update(cx, |shell, cx| {
-                match outcome {
-                    Ok(()) => {
-                        shell.push_toast(
-                            ToastRequest::new(ToastKind::Info, "Opened OwO Control"),
-                            cx,
-                        );
-                    }
-                    Err(msg) => {
-                        shell
-                            .addons_state
-                            .set_last_error(OwOAddonId::Control, Some(msg.clone()));
-                        shell.push_toast(ToastRequest::new(ToastKind::Error, msg), cx);
-                    }
-                }
-                shell.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        let target = OwOUiWebViewTarget {
+            surface: OwOUiSurface::Config,
+            path: None,
+        };
+        if let Err(err) = self.open_ui_webview_session(target, window, cx) {
+            let msg = format!("failed to open OwO Control (`owo ui config`): {err}");
+            self.addons_state
+                .set_last_error(OwOAddonId::Control, Some(msg.clone()));
+            self.push_toast(ToastRequest::new(ToastKind::Error, msg), cx);
+        }
+        self.notify_panels(PanelDirtyMask::RIGHT_DRAWER, cx);
+        cx.notify();
     }
 
     /// Executes automatic background `Install` or `Uninstall` for `addon` on Apple Silicon E-cores (`ThreadQosClass::Utility`)

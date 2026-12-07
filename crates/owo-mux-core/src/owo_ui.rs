@@ -85,7 +85,7 @@ const GROUP_AND_OTHER_PERMISSION_BITS: u32 = 0o077;
 /// Trusted local `owo` CLI install locations checked strictly without consulting `$PATH`.
 const TRUSTED_HOME_OWO_CLI_PATHS: [&str; 2] = [".local/bin/owo", ".cargo/bin/owo"];
 /// Trusted Homebrew absolute path checked strictly without consulting `$PATH`.
-const TRUSTED_HOMEBREW_OWO_CLI_PATH: &str = "/opt/homebrew/bin/owo";
+pub(crate) const TRUSTED_HOMEBREW_OWO_CLI_PATH: &str = "/opt/homebrew/bin/owo";
 
 /// Compile-time allowlist of `owo ui` product surfaces reachable via `owo-ui://<surface>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

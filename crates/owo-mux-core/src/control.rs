@@ -7730,7 +7730,7 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
 /// Classification of a `control.sock` peer's process ancestry relative to OwO Mux's own PTY sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlPeerOrigin {
-    /// Peer was verified outside all active OwO Mux PTY process trees (e.g., external terminal or `OwO Helper.app`).
+    /// Peer was verified outside all active OwO Mux PTY process trees (e.g., external terminal or `OwO Macros.app`).
     External,
     /// Peer is an active OwO Mux PTY child process or descends from one.
     InsidePty {
