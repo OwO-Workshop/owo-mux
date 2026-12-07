@@ -1975,7 +1975,7 @@ pub enum ControlCommand {
         /// Target Session ID to query.
         session_id: SessionId,
     },
-    /// Registers or idempotently updates a generic external desktop app Session, or adopts an existing PTY Session in-place.
+    /// Registers or idempotently updates a generic external desktop app or headless `owo ui` surface Session, or adopts an existing PTY Session in-place.
     RegisterExternalAppSession {
         /// Display title rendered on the Sidebar Session card.
         title: String,
@@ -1985,6 +1985,8 @@ pub enum ControlCommand {
         app_name: Option<String>,
         /// Optional positive OS process identifier (`> 0`).
         pid: Option<u32>,
+        /// Optional headless `owo ui` surface target (`<surface>[/<path>]`), mutually exclusive with native targets.
+        surface: Option<OwOUiWebViewTarget>,
         /// Optional Sidebar folder ID or display name (created if absent).
         folder: Option<String>,
         /// Optional existing Session ID to adopt in-place instead of creating a new Sidebar row.
@@ -3475,6 +3477,7 @@ impl ControlCommand {
                         "bundle_id",
                         "app_name",
                         "pid",
+                        "surface",
                         "folder",
                         "adopt_session_id",
                     ],
@@ -3505,23 +3508,32 @@ impl ControlCommand {
                         });
                     }
                 };
+                let surface = match optional_non_empty_string(name, args, "surface")? {
+                    Some(raw) => Some(ExternalAppTarget::parse_surface(&raw).map_err(|err| {
+                        ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        }
+                    })?),
+                    None => None,
+                };
                 let folder = optional_non_empty_string(name, args, "folder")?;
                 let adopt_session_id = match args.get("adopt_session_id") {
                     None | Some(JsonValue::Null) => None,
                     Some(value) => Some(parse_session_id_json_value(name, value)?),
                 };
                 let target =
-                    ExternalAppTarget::new(bundle_id, app_name, pid, None).map_err(|err| {
-                        ControlError::InvalidParams {
+                    ExternalAppTarget::new_with_surface(bundle_id, app_name, pid, surface, None)
+                        .map_err(|err| ControlError::InvalidParams {
                             tool: name.into(),
                             message: err.to_string(),
-                        }
-                    })?;
+                        })?;
                 Ok(Self::RegisterExternalAppSession {
                     title,
                     bundle_id: target.bundle_id,
                     app_name: target.app_name,
                     pid: target.pid,
+                    surface: target.surface,
                     folder,
                     adopt_session_id,
                 })
@@ -4396,6 +4408,7 @@ impl ControlCommand {
                 bundle_id,
                 app_name,
                 pid,
+                surface,
                 folder,
                 adopt_session_id,
             } => {
@@ -4408,6 +4421,12 @@ impl ControlCommand {
                 }
                 if let Some(pid) = pid {
                     map.insert("pid".into(), JsonValue::Integer(i64::from(*pid)));
+                }
+                if let Some(surface) = surface {
+                    map.insert(
+                        "surface".into(),
+                        JsonValue::String(ExternalAppTarget::format_surface_spec(surface)),
+                    );
                 }
                 if let Some(folder) = folder {
                     map.insert("folder".into(), JsonValue::String(folder.clone()));
@@ -7047,6 +7066,12 @@ pub fn serialize_session_payload(
                     },
                 );
                 ext.insert(
+                    "surface".into(),
+                    target.surface.as_ref().map_or(JsonValue::Null, |surface| {
+                        JsonValue::String(ExternalAppTarget::format_surface_spec(surface))
+                    }),
+                );
+                ext.insert(
                     "subtitle".into(),
                     optional_str_to_json(target.subtitle.as_deref()),
                 );
@@ -9642,6 +9667,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "Optional positive OS process identifier",
                     ),
                     (
+                        "surface",
+                        SchemaType::Scalar("string"),
+                        "Optional headless owo ui surface target (<surface>[/<path>], mutually exclusive with bundle_id/app_name/pid)",
+                    ),
+                    (
                         "folder",
                         SchemaType::Scalar("string"),
                         "Optional Sidebar folder name or ID (created if absent)",
@@ -10658,8 +10688,10 @@ impl SimControlServer {
             is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban);
         let ambient_picker_open =
             is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient);
-        let session_tracker_open =
-            is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::SessionTracker);
+        let session_tracker_open = is_built_in_surface_active(
+            self.runtime.controller(),
+            MuxBuiltInSurface::SessionTracker,
+        );
         UiStateSnapshot {
             settings_open,
             settings_tab,
@@ -11996,16 +12028,16 @@ impl ControlServer for SimControlServer {
                 bundle_id,
                 app_name,
                 pid,
+                surface,
                 folder,
                 adopt_session_id,
             } => {
                 let target =
-                    ExternalAppTarget::new(bundle_id, app_name, pid, None).map_err(|err| {
-                        ControlError::InvalidParams {
+                    ExternalAppTarget::new_with_surface(bundle_id, app_name, pid, surface, None)
+                        .map_err(|err| ControlError::InvalidParams {
                             tool: "register_external_app_session".into(),
                             message: err.to_string(),
-                        }
-                    })?;
+                        })?;
                 let (session_id, adopted) = match adopt_session_id {
                     Some(target_id) => (
                         self.runtime.adopt_external_app_session(
@@ -12117,7 +12149,7 @@ impl ControlServer for SimControlServer {
                 ))
             }
             ControlCommand::FocusSession { target, activate } => {
-                let focused_id = match target {
+                let mut focused_id = match target {
                     FocusTarget::SessionId(session_id) => {
                         self.runtime.focus_session(session_id)?;
                         session_id
@@ -12126,6 +12158,16 @@ impl ControlServer for SimControlServer {
                         self.runtime.focus_session_by_number(one_based_index)?
                     }
                 };
+                if let Some(surface_target) = self
+                    .runtime
+                    .controller()
+                    .session(focused_id)
+                    .and_then(|session| session.external_app.as_ref())
+                    .and_then(|ext| ext.surface.clone())
+                {
+                    let (webview_id, _) = self.runtime.open_webview_session(surface_target)?;
+                    focused_id = webview_id;
+                }
                 if activate {
                     // saturating_add - clamp sim activation telemetry counter at u64::MAX (`PROG-072`).
                     self.window_activations = self.window_activations.saturating_add(1);
@@ -12158,7 +12200,18 @@ impl ControlServer for SimControlServer {
                 ))
             }
             ControlCommand::FocusNextAttention { activate } => {
-                let focused_id = self.runtime.focus_next_attention_session();
+                let mut focused_id = self.runtime.focus_next_attention_session();
+                if let Some(id) = focused_id
+                    && let Some(surface_target) = self
+                        .runtime
+                        .controller()
+                        .session(id)
+                        .and_then(|session| session.external_app.as_ref())
+                        .and_then(|ext| ext.surface.clone())
+                {
+                    let (webview_id, _) = self.runtime.open_webview_session(surface_target)?;
+                    focused_id = Some(webview_id);
+                }
                 if focused_id.is_some() && activate {
                     self.record_window_activation();
                 }

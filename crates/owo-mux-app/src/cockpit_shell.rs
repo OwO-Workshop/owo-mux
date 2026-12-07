@@ -5272,10 +5272,13 @@ impl CockpitShell {
                 bundle_id,
                 app_name,
                 pid,
+                surface,
                 folder,
                 adopt_session_id,
             } => {
-                let target = match ExternalAppTarget::new(bundle_id, app_name, pid, None) {
+                let target = match ExternalAppTarget::new_with_surface(
+                    bundle_id, app_name, pid, surface, None,
+                ) {
                     Ok(valid) => valid,
                     Err(err) => {
                         return (
@@ -5458,13 +5461,16 @@ impl CockpitShell {
                         session.id
                     }
                 };
-                let is_external_app = self
+                let external_app = self
                     .runtime
                     .controller()
                     .session(resolved_id)
-                    .is_some_and(|session| session.is_external_app());
+                    .and_then(|session| session.external_app.as_ref());
+                let surface_target = external_app.and_then(|ext| ext.surface.clone());
+                let is_native_external_app =
+                    external_app.is_some_and(|ext| !ext.is_headless_surface());
                 if activate
-                    && !is_external_app
+                    && !is_native_external_app
                     && let Err(err) = self.ensure_window_activatable(cx)
                 {
                     return (Err(err), false);
@@ -5473,6 +5479,36 @@ impl CockpitShell {
                 self.runtime.set_timestamp_ms(self.elapsed_ms());
                 if let Err(err) = self.runtime.focus_session(resolved_id) {
                     return (Err(ControlError::Core(err)), false);
+                }
+                if let Some(surface_target) = surface_target {
+                    self.pending_terminal_focus = true;
+                    self.terminal_selection.clear();
+                    let active_id = match self.open_external_app_surface_target(
+                        resolved_id,
+                        surface_target,
+                        None,
+                        cx,
+                    ) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            self.finish_session_focus_change(
+                                previous_active != Some(resolved_id),
+                                None,
+                                false,
+                                cx,
+                            );
+                            self.last_error = Some(err.to_string());
+                            return (Err(ControlError::Core(err)), true);
+                        }
+                    };
+                    if activate && let Err(err) = self.activate_foreground_window(cx) {
+                        return (Err(err), true);
+                    }
+                    let mut out = BTreeMap::new();
+                    out.insert("focused".into(), JsonValue::Bool(true));
+                    out.insert("active_session_id".into(), session_id_to_json(active_id));
+                    out.insert("activated".into(), JsonValue::Bool(activate));
+                    return (Ok(JsonValue::Object(out)), true);
                 }
                 let transition = self.finish_control_focus_transition(
                     previous_active != Some(resolved_id),
@@ -5559,15 +5595,42 @@ impl CockpitShell {
                 }
                 let previous_active = self.runtime.controller().active_session_id();
                 self.runtime.set_timestamp_ms(self.elapsed_ms());
-                let focused_id = self.runtime.focus_next_attention_session();
-                if let Some(id) = focused_id
-                    && let Err(err) = self.finish_control_focus_transition(
+                let mut focused_id = self.runtime.focus_next_attention_session();
+                if let Some(id) = focused_id {
+                    if let Some(surface_target) = self
+                        .runtime
+                        .controller()
+                        .session(id)
+                        .and_then(|session| session.external_app.as_ref())
+                        .and_then(|ext| ext.surface.clone())
+                    {
+                        self.pending_terminal_focus = true;
+                        self.terminal_selection.clear();
+                        match self.open_external_app_surface_target(id, surface_target, None, cx) {
+                            Ok(active_id) => {
+                                focused_id = Some(active_id);
+                                if activate && let Err(err) = self.activate_foreground_window(cx) {
+                                    return (Err(err), true);
+                                }
+                            }
+                            Err(err) => {
+                                self.finish_session_focus_change(
+                                    previous_active != Some(id),
+                                    None,
+                                    false,
+                                    cx,
+                                );
+                                self.last_error = Some(err.to_string());
+                                return (Err(ControlError::Core(err)), true);
+                            }
+                        }
+                    } else if let Err(err) = self.finish_control_focus_transition(
                         previous_active != Some(id),
                         activate,
                         cx,
-                    )
-                {
-                    return (Err(err), true);
+                    ) {
+                        return (Err(err), true);
+                    }
                 }
                 let payload = serialize_attention_result(
                     self.runtime.controller(),
@@ -6997,6 +7060,27 @@ impl CockpitShell {
             self.sidebar_context_menu = None;
             self.buddy_picker = None;
             self.last_error = Some(err.to_string());
+        } else if let Some(surface_target) = self
+            .runtime
+            .controller()
+            .session(session_id)
+            .and_then(|session| session.external_app.as_ref())
+            .and_then(|ext| ext.surface.clone())
+        {
+            if let Err(err) = self.open_external_app_surface_target(
+                session_id,
+                surface_target,
+                Some(window),
+                cx,
+            ) {
+                self.finish_session_focus_change(
+                    previous_active != Some(session_id),
+                    Some(window),
+                    false,
+                    cx,
+                );
+                self.last_error = Some(err.to_string());
+            }
         } else {
             self.finish_session_focus_change(
                 previous_active != Some(session_id),
@@ -7050,6 +7134,7 @@ impl CockpitShell {
             .controller()
             .session(session_id)
             .and_then(|session| session.external_app.clone())
+            .filter(|target| !target.is_headless_surface())
         else {
             return;
         };
@@ -10378,12 +10463,35 @@ impl CockpitShell {
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Some(target_id) = self.runtime.focus_next_attention_session() {
-            self.finish_session_focus_change(
-                previous_active != Some(target_id),
-                Some(window),
-                true,
-                cx,
-            );
+            if let Some(surface_target) = self
+                .runtime
+                .controller()
+                .session(target_id)
+                .and_then(|session| session.external_app.as_ref())
+                .and_then(|ext| ext.surface.clone())
+            {
+                if let Err(err) = self.open_external_app_surface_target(
+                    target_id,
+                    surface_target,
+                    Some(window),
+                    cx,
+                ) {
+                    self.finish_session_focus_change(
+                        previous_active != Some(target_id),
+                        Some(window),
+                        false,
+                        cx,
+                    );
+                    self.last_error = Some(err.to_string());
+                }
+            } else {
+                self.finish_session_focus_change(
+                    previous_active != Some(target_id),
+                    Some(window),
+                    true,
+                    cx,
+                );
+            }
             cx.notify();
         }
     }
@@ -13312,6 +13420,51 @@ impl CockpitShell {
         Ok((session_id, created))
     }
 
+    /// Routes a headless `--surface` external app focus to its `owo-ui://` webview session, or
+    /// opens a local PTY pre-typed with `brew install OwO-Workshop/tap/owo` when `owo` is absent.
+    fn open_external_app_surface_target(
+        &mut self,
+        source_session_id: SessionId,
+        target: OwOUiWebViewTarget,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<SessionId, CoreError> {
+        if self.toasts.dismiss_for_session(source_session_id) {
+            self.reschedule_deadline_timer(cx);
+        }
+        if !self.owo_cli_installed && !self.sim_mode {
+            self.owo_cli_installed = resolve_owo_cli_binary().is_some();
+        }
+        match resolve_external_app_surface_focus_route(target, self.owo_cli_installed) {
+            ExternalAppSurfaceFocusRoute::OpenWebView(webview_target) => self
+                .open_ui_webview_session(webview_target, window, cx)
+                .map(|(session_id, _)| session_id),
+            ExternalAppSurfaceFocusRoute::PretypeBrewInstall(command) => {
+                let host_id = self.runtime.local_host_id().clone();
+                self.runtime.set_timestamp_ms(self.elapsed_ms());
+                let install_session_id = self.runtime.spawn_session(
+                    &host_id,
+                    "Install OwO CLI".to_string(),
+                    None,
+                    Vec::new(),
+                    None,
+                )?;
+                let input_result = self
+                    .runtime
+                    .send_raw_input(install_session_id, command.as_bytes());
+                self.finish_session_focus_change(true, window, false, cx);
+                self.notify_panels(
+                    PanelDirtyMask::SIDEBAR
+                        .union(PanelDirtyMask::TERMINAL)
+                        .union(PanelDirtyMask::SHELL_CHROME),
+                    cx,
+                );
+                input_result?;
+                Ok(install_session_id)
+            }
+        }
+    }
+
     /// Focuses the built-in `owo-mux://` webview Session for `surface`, creating it when none is open;
     /// returns the Session and whether it was created.
     pub(crate) fn open_built_in_webview_session(
@@ -13632,6 +13785,25 @@ impl CockpitShell {
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Err(err) = self.runtime.focus_session(session_id) {
             self.last_error = Some(err.to_string());
+        } else if let Some(surface_target) = self
+            .runtime
+            .controller()
+            .session(session_id)
+            .and_then(|session| session.external_app.as_ref())
+            .and_then(|ext| ext.surface.clone())
+        {
+            if let Err(err) =
+                self.open_external_app_surface_target(session_id, surface_target, None, cx)
+            {
+                self.finish_session_focus_change(
+                    previous_active != Some(session_id),
+                    None,
+                    false,
+                    cx,
+                );
+                self.last_error = Some(err.to_string());
+            }
+            self.pending_terminal_focus = true;
         } else {
             self.finish_session_focus_change(previous_active != Some(session_id), None, true, cx);
             self.pending_terminal_focus = true;
@@ -17270,6 +17442,10 @@ impl CockpitShell {
                             .external_app
                             .as_ref()
                             .and_then(|target| target.subtitle.clone()),
+                        session
+                            .external_app
+                            .as_ref()
+                            .and_then(|target| target.surface.clone()),
                     )
                 })
         });
@@ -17386,7 +17562,7 @@ impl CockpitShell {
                 shell.handle_scroll_wheel(event, cx);
             }))
             .child(
-                if let Some((ext_session_id, ext_title, ext_status, ext_subtitle)) =
+                if let Some((ext_session_id, ext_title, ext_status, ext_subtitle, ext_surface)) =
                     active_external_app
                 {
                     let shell_for_bounds = cx.entity().clone();
@@ -17412,6 +17588,11 @@ impl CockpitShell {
                         SessionStatus::NeedsAttention => colors.status_attention,
                         SessionStatus::Error => colors.status_error,
                         SessionStatus::Stopped => colors.text_muted,
+                    };
+                    let focus_button_label = if ext_surface.is_some() {
+                        "Open Surface"
+                    } else {
+                        "Focus App"
                     };
                     div()
                         .id("external-app-stage-placeholder")
@@ -17466,13 +17647,26 @@ impl CockpitShell {
                                 .text_color(rgb(colors.text_primary))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |shell, _, _window, cx| {
+                                    cx.listener(move |shell, _, window, cx| {
                                         cx.stop_propagation();
-                                        shell.activate_external_app_for_session(ext_session_id);
+                                        if let Some(surface_target) = ext_surface.clone() {
+                                            if let Err(err) = shell
+                                                .open_external_app_surface_target(
+                                                    ext_session_id,
+                                                    surface_target,
+                                                    Some(window),
+                                                    cx,
+                                                )
+                                            {
+                                                shell.last_error = Some(err.to_string());
+                                            }
+                                        } else {
+                                            shell.activate_external_app_for_session(ext_session_id);
+                                        }
                                         cx.notify();
                                     }),
                                 )
-                                .child("Focus App"),
+                                .child(focus_button_label),
                         )
                 } else if has_active_session {
                     div()
@@ -22463,6 +22657,30 @@ enum FocusActivationAction {
     ActivateExternalApp(SessionId),
 }
 
+/// Exact `brew install` command pre-typed (never auto-executed) when `owo` is absent on surface focus.
+const OWO_CLI_BREW_INSTALL_COMMAND: &str = "brew install OwO-Workshop/tap/owo";
+
+/// Resolved routing outcome when focusing a `--surface`-targeted external app Session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExternalAppSurfaceFocusRoute {
+    /// Open or focus the corresponding `owo-ui://` webview Session.
+    OpenWebView(OwOUiWebViewTarget),
+    /// `owo` CLI is absent: open a local PTY pre-typed with the `brew install` command.
+    PretypeBrewInstall(&'static str),
+}
+
+/// Resolves whether focusing a `--surface`-targeted external app opens its webview or falls back to pre-typed `brew install`.
+fn resolve_external_app_surface_focus_route(
+    target: OwOUiWebViewTarget,
+    owo_cli_installed: bool,
+) -> ExternalAppSurfaceFocusRoute {
+    if owo_cli_installed {
+        ExternalAppSurfaceFocusRoute::OpenWebView(target)
+    } else {
+        ExternalAppSurfaceFocusRoute::PretypeBrewInstall(OWO_CLI_BREW_INSTALL_COMMAND)
+    }
+}
+
 /// Resolves whether a focus transition should leave OS focus alone, raise OwO Mux, or raise the active external app.
 fn resolve_focus_activation_action(
     controller: &CockpitController,
@@ -22475,7 +22693,8 @@ fn resolve_focus_activation_action(
         Some(active_id)
             if controller
                 .session(active_id)
-                .is_some_and(owo_mux_core::Session::is_external_app) =>
+                .and_then(|session| session.external_app.as_ref())
+                .is_some_and(|target| !target.is_headless_surface()) =>
         {
             FocusActivationAction::ActivateExternalApp(active_id)
         }
@@ -28620,6 +28839,7 @@ command = "true"
             bundle_id: Some("net.runelite.launcher".into()),
             app_name: Some("RuneLite".into()),
             pid: None,
+            surface: None,
             subtitle: None,
         };
         let ext_id = runtime.register_external_app_session("OSRS".into(), ext_target, None)?;
@@ -28679,6 +28899,48 @@ command = "true"
             resolve_close_fallback_activation_action(runtime.controller(), true, false),
             None
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn headless_surface_external_app_focus_routing_and_activation_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let size = TerminalSize::new(120, 24, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(HostId::new("local"), "Local"),
+            SimSessionBackend::new(),
+            size,
+            |sz| Ok(SimTerminalBackend::new(sz)),
+        );
+
+        let print_jobs = owo_mux_core::ExternalAppTarget::parse_surface("print/jobs")?;
+        let surface_ext_id = runtime.register_external_app_session(
+            "Bambu X1C".into(),
+            owo_mux_core::ExternalAppTarget::from_surface(print_jobs.clone(), None)?,
+            None,
+        )?;
+        runtime.focus_session(surface_ext_id)?;
+
+        assert_eq!(
+            resolve_focus_activation_action(runtime.controller(), true),
+            FocusActivationAction::ActivateOwOMuxWindow
+        );
+        assert_eq!(
+            resolve_focus_activation_action(runtime.controller(), false),
+            FocusActivationAction::None
+        );
+
+        assert_eq!(
+            resolve_external_app_surface_focus_route(print_jobs.clone(), true),
+            ExternalAppSurfaceFocusRoute::OpenWebView(print_jobs.clone())
+        );
+        assert_eq!(
+            resolve_external_app_surface_focus_route(print_jobs, false),
+            ExternalAppSurfaceFocusRoute::PretypeBrewInstall("brew install OwO-Workshop/tap/owo")
+        );
+        assert!(!OWO_CLI_BREW_INSTALL_COMMAND.ends_with('\n'));
+        assert!(!OWO_CLI_BREW_INSTALL_COMMAND.ends_with('\r'));
 
         Ok(())
     }
