@@ -5461,18 +5461,14 @@ impl CockpitShell {
                         session.id
                     }
                 };
-                let surface_target = self
+                let external_app = self
                     .runtime
                     .controller()
                     .session(resolved_id)
-                    .and_then(|session| session.external_app.as_ref())
-                    .and_then(|ext| ext.surface.clone());
-                let is_native_external_app = self
-                    .runtime
-                    .controller()
-                    .session(resolved_id)
-                    .and_then(|session| session.external_app.as_ref())
-                    .is_some_and(|ext| !ext.is_headless_surface());
+                    .and_then(|session| session.external_app.as_ref());
+                let surface_target = external_app.and_then(|ext| ext.surface.clone());
+                let is_native_external_app =
+                    external_app.is_some_and(|ext| !ext.is_headless_surface());
                 if activate
                     && !is_native_external_app
                     && let Err(err) = self.ensure_window_activatable(cx)
@@ -5485,11 +5481,26 @@ impl CockpitShell {
                     return (Err(ControlError::Core(err)), false);
                 }
                 if let Some(surface_target) = surface_target {
-                    let active_id =
-                        match self.open_external_app_surface_target(surface_target, None, cx) {
-                            Ok(id) => id,
-                            Err(err) => return (Err(ControlError::Core(err)), true),
-                        };
+                    self.pending_terminal_focus = true;
+                    self.terminal_selection.clear();
+                    let active_id = match self.open_external_app_surface_target(
+                        resolved_id,
+                        surface_target,
+                        None,
+                        cx,
+                    ) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            self.finish_session_focus_change(
+                                previous_active != Some(resolved_id),
+                                None,
+                                false,
+                                cx,
+                            );
+                            self.last_error = Some(err.to_string());
+                            return (Err(ControlError::Core(err)), true);
+                        }
+                    };
                     if activate && let Err(err) = self.activate_foreground_window(cx) {
                         return (Err(err), true);
                     }
@@ -5584,15 +5595,42 @@ impl CockpitShell {
                 }
                 let previous_active = self.runtime.controller().active_session_id();
                 self.runtime.set_timestamp_ms(self.elapsed_ms());
-                let focused_id = self.runtime.focus_next_attention_session();
-                if let Some(id) = focused_id
-                    && let Err(err) = self.finish_control_focus_transition(
+                let mut focused_id = self.runtime.focus_next_attention_session();
+                if let Some(id) = focused_id {
+                    if let Some(surface_target) = self
+                        .runtime
+                        .controller()
+                        .session(id)
+                        .and_then(|session| session.external_app.as_ref())
+                        .and_then(|ext| ext.surface.clone())
+                    {
+                        self.pending_terminal_focus = true;
+                        self.terminal_selection.clear();
+                        match self.open_external_app_surface_target(id, surface_target, None, cx) {
+                            Ok(active_id) => {
+                                focused_id = Some(active_id);
+                                if activate && let Err(err) = self.activate_foreground_window(cx) {
+                                    return (Err(err), true);
+                                }
+                            }
+                            Err(err) => {
+                                self.finish_session_focus_change(
+                                    previous_active != Some(id),
+                                    None,
+                                    false,
+                                    cx,
+                                );
+                                self.last_error = Some(err.to_string());
+                                return (Err(ControlError::Core(err)), true);
+                            }
+                        }
+                    } else if let Err(err) = self.finish_control_focus_transition(
                         previous_active != Some(id),
                         activate,
                         cx,
-                    )
-                {
-                    return (Err(err), true);
+                    ) {
+                        return (Err(err), true);
+                    }
                 }
                 let payload = serialize_attention_result(
                     self.runtime.controller(),
@@ -7029,9 +7067,18 @@ impl CockpitShell {
             .and_then(|session| session.external_app.as_ref())
             .and_then(|ext| ext.surface.clone())
         {
-            if let Err(err) =
-                self.open_external_app_surface_target(surface_target, Some(window), cx)
-            {
+            if let Err(err) = self.open_external_app_surface_target(
+                session_id,
+                surface_target,
+                Some(window),
+                cx,
+            ) {
+                self.finish_session_focus_change(
+                    previous_active != Some(session_id),
+                    Some(window),
+                    false,
+                    cx,
+                );
                 self.last_error = Some(err.to_string());
             }
         } else {
@@ -10416,12 +10463,35 @@ impl CockpitShell {
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Some(target_id) = self.runtime.focus_next_attention_session() {
-            self.finish_session_focus_change(
-                previous_active != Some(target_id),
-                Some(window),
-                true,
-                cx,
-            );
+            if let Some(surface_target) = self
+                .runtime
+                .controller()
+                .session(target_id)
+                .and_then(|session| session.external_app.as_ref())
+                .and_then(|ext| ext.surface.clone())
+            {
+                if let Err(err) = self.open_external_app_surface_target(
+                    target_id,
+                    surface_target,
+                    Some(window),
+                    cx,
+                ) {
+                    self.finish_session_focus_change(
+                        previous_active != Some(target_id),
+                        Some(window),
+                        false,
+                        cx,
+                    );
+                    self.last_error = Some(err.to_string());
+                }
+            } else {
+                self.finish_session_focus_change(
+                    previous_active != Some(target_id),
+                    Some(window),
+                    true,
+                    cx,
+                );
+            }
             cx.notify();
         }
     }
@@ -13354,10 +13424,14 @@ impl CockpitShell {
     /// opens a local PTY pre-typed with `brew install OwO-Workshop/tap/owo` when `owo` is absent.
     fn open_external_app_surface_target(
         &mut self,
+        source_session_id: SessionId,
         target: OwOUiWebViewTarget,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Result<SessionId, CoreError> {
+        if self.toasts.dismiss_for_session(source_session_id) {
+            self.reschedule_deadline_timer(cx);
+        }
         if !self.owo_cli_installed && !self.sim_mode {
             self.owo_cli_installed = resolve_owo_cli_binary().is_some();
         }
@@ -13375,8 +13449,9 @@ impl CockpitShell {
                     Vec::new(),
                     None,
                 )?;
-                self.runtime
-                    .send_raw_input(install_session_id, command.as_bytes())?;
+                let input_result = self
+                    .runtime
+                    .send_raw_input(install_session_id, command.as_bytes());
                 self.finish_session_focus_change(true, window, false, cx);
                 self.notify_panels(
                     PanelDirtyMask::SIDEBAR
@@ -13384,6 +13459,7 @@ impl CockpitShell {
                         .union(PanelDirtyMask::SHELL_CHROME),
                     cx,
                 );
+                input_result?;
                 Ok(install_session_id)
             }
         }
@@ -13716,7 +13792,15 @@ impl CockpitShell {
             .and_then(|session| session.external_app.as_ref())
             .and_then(|ext| ext.surface.clone())
         {
-            if let Err(err) = self.open_external_app_surface_target(surface_target, None, cx) {
+            if let Err(err) =
+                self.open_external_app_surface_target(session_id, surface_target, None, cx)
+            {
+                self.finish_session_focus_change(
+                    previous_active != Some(session_id),
+                    None,
+                    false,
+                    cx,
+                );
                 self.last_error = Some(err.to_string());
             }
             self.pending_terminal_focus = true;
@@ -17568,6 +17652,7 @@ impl CockpitShell {
                                         if let Some(surface_target) = ext_surface.clone() {
                                             if let Err(err) = shell
                                                 .open_external_app_surface_target(
+                                                    ext_session_id,
                                                     surface_target,
                                                     Some(window),
                                                     cx,

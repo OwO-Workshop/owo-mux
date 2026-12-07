@@ -12200,7 +12200,18 @@ impl ControlServer for SimControlServer {
                 ))
             }
             ControlCommand::FocusNextAttention { activate } => {
-                let focused_id = self.runtime.focus_next_attention_session();
+                let mut focused_id = self.runtime.focus_next_attention_session();
+                if let Some(id) = focused_id
+                    && let Some(surface_target) = self
+                        .runtime
+                        .controller()
+                        .session(id)
+                        .and_then(|session| session.external_app.as_ref())
+                        .and_then(|ext| ext.surface.clone())
+                {
+                    let (webview_id, _) = self.runtime.open_webview_session(surface_target)?;
+                    focused_id = Some(webview_id);
+                }
                 if focused_id.is_some() && activate {
                     self.record_window_activation();
                 }

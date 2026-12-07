@@ -8045,6 +8045,35 @@ fn external_app_surface_session_mcp_upsert_validation_and_focus_routing() -> Tes
         Some(webview_id)
     );
 
+    let _ = extract_tool_payload(&call_mcp(
+        &mut server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":112,"method":"tools/call","params":{{"name":"set_session_status","arguments":{{"session_id":{printer_a_id},"status":"running"}}}}}}"#
+        ),
+    )?)?;
+    let _ = extract_tool_payload(&call_mcp(
+        &mut server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":113,"method":"tools/call","params":{{"name":"set_session_status","arguments":{{"session_id":{printer_b_id},"status":"needs_attention","subtitle":"Bed thermal alert"}}}}}}"#
+        ),
+    )?)?;
+    let jumped = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":114,"method":"tools/call","params":{"name":"focus_next_attention","arguments":{}}}"#,
+    )?)?;
+    assert_eq!(
+        jumped.get("active_session_id").and_then(JsonValue::as_u64),
+        Some(webview_id)
+    );
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .session(SessionId::new(printer_b_id))
+            .is_some_and(|s| !s.unread_attention)
+    );
+
     let listed = extract_tool_payload(&call_mcp(
         &mut server,
         r#"{"jsonrpc":"2.0","id":112,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}"#,

@@ -371,16 +371,10 @@ impl ExternalAppTarget {
             Some((slug, path)) => (slug, Some(path)),
             None => (trimmed, None),
         };
-        if surface_slug.chars().any(char::is_whitespace) {
-            return Err(CoreError::InvalidConfig {
-                key: "external_app.surface".into(),
-                message: format!(
-                    "unknown surface `{surface_slug}` (expected config, mux, speak, hardware, macros, maker, harness, install, approve, or print)"
-                ),
-            });
-        }
-        let surface =
-            OwOUiSurface::parse(surface_slug).ok_or_else(|| CoreError::InvalidConfig {
+        let surface = (!surface_slug.chars().any(char::is_whitespace))
+            .then(|| OwOUiSurface::parse(surface_slug))
+            .flatten()
+            .ok_or_else(|| CoreError::InvalidConfig {
                 key: "external_app.surface".into(),
                 message: format!(
                     "unknown surface `{surface_slug}` (expected config, mux, speak, hardware, macros, maker, harness, install, approve, or print)"
