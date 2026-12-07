@@ -422,7 +422,8 @@ pub use system_metrics::{
     build_remote_usage_cache_script_with_options, claude_context_window_for_model,
     claude_telemetry_session_path, classify_load_level, classify_pace_mood,
     classify_status_bar_context_tone, classify_status_bar_pace_tone, classify_status_bar_plan_tone,
-    compute_cpu_metrics, extract_agy_conversation_id_from_argv,
+    clear_claude_hook_telemetry_dir_in_home, compute_cpu_metrics,
+    extract_agy_conversation_id_from_argv,
     extract_agy_conversation_id_from_ps_tree, extract_claude_session_id_from_ps_tree,
     format_agy_model_label, format_bytes, format_compact_tokens, format_duration_compact,
     format_reset_countdown, format_status_bar_pace,
@@ -444,7 +445,8 @@ pub use system_metrics::{
     remove_claude_hook_telemetry_from_home, resolve_agy_conversation_id_from_map,
     resolve_agy_conversation_ids_from_map, resolve_owo_home_from_env,
     save_claude_hook_telemetry_to_home, select_agy_quota_pool_for_model,
-    usage_cache_candidate_paths, usage_cache_candidate_paths_with_env, usage_percent,
+    update_claude_hook_telemetry_in_home, usage_cache_candidate_paths,
+    usage_cache_candidate_paths_with_env, usage_percent,
 };
 pub use telemetry::{
     FOOTER_TELEMETRY_TAIL_ROWS, FooterScanResult, TELEMETRY_POLL_INTERVAL_MS,

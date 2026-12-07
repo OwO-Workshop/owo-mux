@@ -16,9 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_mux_core::{
     AgentRegistry, CoreError, OWO_MUX_SESSION_ID_ENV, current_epoch_ms, ensure_private_directory,
-    find_real_agent_binary, format_uuid_v4, load_claude_hook_telemetry_from_home,
-    parse_owo_mux_session_id_env, resolve_harness_status_line_script,
-    save_claude_hook_telemetry_to_home, shell_single_quote,
+    find_real_agent_binary, format_uuid_v4, parse_owo_mux_session_id_env,
+    resolve_harness_status_line_script, shell_single_quote, update_claude_hook_telemetry_in_home,
 };
 
 /// Shim root relative to `$HOME`.
@@ -303,18 +302,23 @@ pub(crate) fn apply_harness_status_line(
 /// Reads bounded stdin bytes for Claude hook / statusLine subcommands (`RULE-027`).
 fn read_bounded_stdin() -> Vec<u8> {
     let mut buf = Vec::new();
-    let _ = io::stdin()
+    if let Err(err) = io::stdin()
         .take(MAX_CLAUDE_HOOK_STDIN_BYTES)
-        .read_to_end(&mut buf);
+        .read_to_end(&mut buf)
+    {
+        eprintln!("owo-mux claude hook stdin read failed: {err}");
+    }
     buf
 }
 
-/// Persists a Claude Code lifecycle hook event for `owo_session_id` under `home`.
+/// Persists a Claude Code lifecycle hook event for `owo_session_id` under `home` using a locked
+/// read-modify-write so concurrent hooks never drop updates.
 pub(crate) fn handle_claude_hook_event(home: &Path, owo_session_id: u64, event: &str, stdin: &str) {
-    let mut state = load_claude_hook_telemetry_from_home(home, owo_session_id).unwrap_or_default();
     let now_ms = current_epoch_ms();
-    if state.apply_claude_lifecycle_hook_json(event, stdin, now_ms) {
-        let _ = save_claude_hook_telemetry_to_home(home, owo_session_id, &state);
+    if let Err(err) = update_claude_hook_telemetry_in_home(home, owo_session_id, |state| {
+        state.apply_claude_lifecycle_hook_json(event, stdin, now_ms)
+    }) {
+        eprintln!("owo-mux claude-hook telemetry update failed: {err}");
     }
 }
 
@@ -350,13 +354,14 @@ pub fn run_claude_statusline() {
             .ok()
             .and_then(|raw| parse_owo_mux_session_id_env(&raw)),
     ) {
-        let home_path = Path::new(home_os);
-        let mut state =
-            load_claude_hook_telemetry_from_home(home_path, session_id).unwrap_or_default();
         let now_ms = current_epoch_ms();
         let stdin_str = String::from_utf8_lossy(&stdin_bytes);
-        if state.apply_claude_status_line_json(&stdin_str, now_ms) {
-            let _ = save_claude_hook_telemetry_to_home(home_path, session_id, &state);
+        if let Err(err) =
+            update_claude_hook_telemetry_in_home(Path::new(home_os), session_id, |state| {
+                state.apply_claude_status_line_json(&stdin_str, now_ms)
+            })
+        {
+            eprintln!("owo-mux claude-statusline telemetry update failed: {err}");
         }
     }
     if let Some(home_os) = home {
@@ -369,10 +374,15 @@ pub fn run_claude_statusline() {
                 .stderr(Stdio::null())
                 .spawn()
         {
-            if let Some(mut child_stdin) = child.stdin.take() {
-                let _ = child_stdin.write_all(&stdin_bytes);
+            if let Some(mut child_stdin) = child.stdin.take()
+                && let Err(err) = child_stdin.write_all(&stdin_bytes)
+                && err.kind() != io::ErrorKind::BrokenPipe
+            {
+                eprintln!("owo-mux claude-statusline child write failed: {err}");
             }
-            let _ = child.wait();
+            if let Err(err) = child.wait() {
+                eprintln!("owo-mux claude-statusline child wait failed: {err}");
+            }
         }
     }
 }

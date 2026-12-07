@@ -2605,18 +2605,39 @@ where
     /// Applies an authoritative Layer 1 lifecycle state and/or structured telemetry update
     /// (for example from Claude Code lifecycle hooks and `statusLine` telemetry) to `session_id`.
     ///
+    /// When `clear_context` is `true` (e.g., after `/clear` or `/resume`), stale context occupancy
+    /// fields are cleared from Layer 1, Layer 2, and Layer 3 caches before merging `telemetry`.
     /// Returns `true` when Session status or telemetry changed.
     pub fn apply_layer1_agent_telemetry(
         &mut self,
         session_id: SessionId,
         program_state: Option<crate::terminal::ProgramStatusState>,
         telemetry: Option<SessionTelemetry>,
+        clear_context: bool,
         now_ms: u64,
     ) -> Result<bool, CoreError> {
         if self.controller.session(session_id).is_none() {
             return Ok(false);
         }
         let mut changed = false;
+        if clear_context {
+            self.fallback_context_percent.remove(&session_id);
+            if let Some(osc) = self.osc_telemetry.get_mut(&session_id) {
+                osc.context_used_percent = None;
+                osc.context_tokens = None;
+                osc.context_window = None;
+                osc.model_label = None;
+                osc.effort_label = None;
+            }
+            if let Some(footer) = self.footer_telemetry.get_mut(&session_id) {
+                footer.context_used_percent = None;
+                footer.context_tokens = None;
+                footer.context_window = None;
+                footer.model_label = None;
+                footer.effort_label = None;
+            }
+            changed |= self.sync_session_telemetry(session_id, now_ms)?;
+        }
         if let Some(update) = telemetry {
             changed |= self.apply_osc_telemetry(session_id, update, now_ms)?;
         }

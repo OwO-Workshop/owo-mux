@@ -3465,18 +3465,106 @@ fn claude_hook_telemetry_tracks_status_line_lifecycle_subagents_and_session_swit
     let usage = state
         .to_usage_metrics(1_700_000_000)
         .ok_or("expected usage metrics")?;
+    assert_eq!(usage.epoch_secs, 1); // derived from rate_limits_updated_at_ms (1_400 ms), never now_epoch_secs
     assert!((usage.five_hour_percent - 25.0).abs() < 0.01);
     assert!((usage.seven_day_percent - 40.0).abs() < 0.01);
 
-    // Disk persistence round-trip in private directory.
+    // statusLine updates advance `seq` without advancing `lifecycle_seq`, preventing stale state replay.
+    let prev_lifecycle_seq = state.lifecycle_seq;
+    let prev_seq = state.seq;
+    assert!(state.apply_claude_status_line_json(
+        r#"{"context_window":{"used_percentage":38.0,"context_window_size":1000000}}"#,
+        1_450,
+    ));
+    assert!(state.seq > prev_seq);
+    assert_eq!(state.lifecycle_seq, prev_lifecycle_seq);
+
+    // PreToolUse / PostToolUse / Notification variants & SubagentStop underflow safety.
+    assert!(state.apply_claude_lifecycle_hook_json("PreToolUse", "{}", 1_460));
+    assert_eq!(
+        state.lifecycle_program_status_state(),
+        Some(ProgramStatusState::Working)
+    );
+    assert!(state.apply_claude_lifecycle_hook_json("PostToolUse", "{}", 1_465));
+    assert_eq!(
+        state.lifecycle_program_status_state(),
+        Some(ProgramStatusState::Working)
+    );
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "Notification",
+        r#"{"notification_type":"auth_success"}"#,
+        1_470,
+    ));
+    assert_eq!(
+        state.lifecycle_program_status_state(),
+        Some(ProgramStatusState::Working)
+    );
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "Notification",
+        r#"{"notification_type":"idle_prompt"}"#,
+        1_475,
+    ));
+    assert_eq!(
+        state.lifecycle_program_status_state(),
+        Some(ProgramStatusState::Idle)
+    );
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "SubagentStop",
+        r#"{"agent_id":"sub-b"}"#,
+        1_480,
+    ));
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "SubagentStop",
+        r#"{"agent_id":"unknown"}"#,
+        1_485,
+    ));
+    assert_eq!(state.active_subagents, 0);
+
+    // Locked disk persistence + startup sweep round-trip in private directory.
     let home = std::env::temp_dir().join(format!("owo-mux-claude-hook-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
     save_claude_hook_telemetry_to_home(&home, 77, &state)?;
     let loaded = load_claude_hook_telemetry_from_home(&home, 77)
         .ok_or("expected saved claude hook telemetry")?;
     assert_eq!(loaded, state);
-    remove_claude_hook_telemetry_from_home(&home, 77);
+    assert!(owo_mux_core::update_claude_hook_telemetry_in_home(&home, 77, |s| {
+        s.apply_claude_lifecycle_hook_json("SubagentStart", r#"{"agent_id":"locked-1"}"#, 1_490)
+    })?);
+    let locked_loaded = load_claude_hook_telemetry_from_home(&home, 77)
+        .ok_or("expected locked claude hook telemetry")?;
+    assert_eq!(locked_loaded.active_subagents, 1);
+    owo_mux_core::clear_claude_hook_telemetry_dir_in_home(&home);
     assert!(load_claude_hook_telemetry_from_home(&home, 77).is_none());
+
+    // Transcript path safety: rejects relative paths, non-.jsonl, and symlinks.
+    let real_jsonl = home.join("real.jsonl");
+    fs::create_dir_all(&home)?;
+    fs::write(
+        &real_jsonl,
+        r#"{"type":"assistant","message":{"model":"claude-opus-4-6","usage":{"input_tokens":100000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+    )?;
+    assert_eq!(
+        owo_mux_core::load_claude_context_from_transcript_path(&real_jsonl.to_string_lossy())
+            .and_then(|c| c.context_percent()),
+        Some(10)
+    );
+    assert!(owo_mux_core::load_claude_context_from_transcript_path("relative.jsonl").is_none());
+    let non_jsonl = home.join("notes.txt");
+    fs::write(&non_jsonl, "{}")?;
+    assert!(
+        owo_mux_core::load_claude_context_from_transcript_path(&non_jsonl.to_string_lossy())
+            .is_none()
+    );
+    #[cfg(unix)]
+    {
+        let link_jsonl = home.join("link.jsonl");
+        std::os::unix::fs::symlink(&real_jsonl, &link_jsonl)?;
+        assert!(
+            owo_mux_core::load_claude_context_from_transcript_path(&link_jsonl.to_string_lossy())
+                .is_none()
+        );
+    }
+    remove_claude_hook_telemetry_from_home(&home, 77);
     let _ = fs::remove_dir_all(&home);
 
     // `/clear` switches session_id and clears stale context & subagents.

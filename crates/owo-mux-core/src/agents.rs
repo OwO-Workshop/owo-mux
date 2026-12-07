@@ -104,6 +104,42 @@ pub struct StatusLineHook {
     pub passthrough_subcommands: Vec<String>,
 }
 
+impl StatusLineHook {
+    /// Returns `true` when `args` start with a passthrough subcommand or already supply `settings_flag`.
+    fn is_blocked_by_args(&self, args: &[String]) -> bool {
+        let flag_with_value = format!("{}=", self.settings_flag);
+        let passthrough = args
+            .first()
+            .is_some_and(|first| self.passthrough_subcommands.contains(first));
+        passthrough
+            || args
+                .iter()
+                .any(|arg| arg == &self.settings_flag || arg.starts_with(&flag_with_value))
+    }
+
+    /// Returns `true` when any user or project settings file already declares a `statusLine` or cannot be read/parsed.
+    fn has_declared_or_unknown_status_line(
+        &self,
+        home: &Path,
+        cwd: Option<&Path>,
+        read_settings: impl Fn(&Path) -> io::Result<String>,
+    ) -> bool {
+        let user_files = self.user_settings_files.iter().map(|rel| home.join(rel));
+        let project_files = cwd.into_iter().flat_map(|dir| {
+            self.project_settings_files
+                .iter()
+                .map(move |rel| dir.join(rel))
+        });
+        user_files
+            .chain(project_files)
+            .any(|path| match read_settings(&path) {
+                Ok(raw) => settings_json_declares_status_line(&raw) != Some(false),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            })
+    }
+}
+
 /// Returns whether a settings JSON document declares a non-empty `statusLine.command`; `None` when it is not a JSON object.
 fn settings_json_declares_status_line(raw: &str) -> Option<bool> {
     let parsed = parse_json(raw).ok()?;
@@ -383,32 +419,9 @@ impl AgentRegistry {
         let Some(hook) = self.status_line_hook(agent_id_or_cmd) else {
             return args;
         };
-        let flag_with_value = format!("{}=", hook.settings_flag);
-        let passthrough = args
-            .first()
-            .is_some_and(|first| hook.passthrough_subcommands.contains(first));
-        if passthrough
-            || args
-                .iter()
-                .any(|arg| arg == &hook.settings_flag || arg.starts_with(&flag_with_value))
+        if hook.is_blocked_by_args(&args)
+            || hook.has_declared_or_unknown_status_line(home, cwd, read_settings)
         {
-            return args;
-        }
-        let user_files = hook.user_settings_files.iter().map(|rel| home.join(rel));
-        let project_files = cwd.into_iter().flat_map(|dir| {
-            hook.project_settings_files
-                .iter()
-                .map(move |rel| dir.join(rel))
-        });
-        let declared_or_unknown =
-            user_files
-                .chain(project_files)
-                .any(|path| match read_settings(&path) {
-                    Ok(raw) => settings_json_declares_status_line(&raw) != Some(false),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-                    Err(_) => true,
-                });
-        if declared_or_unknown {
             return args;
         }
         let settings = JsonValue::Object(BTreeMap::from([("statusLine".to_string(), status_line)]));
@@ -459,32 +472,11 @@ impl AgentRegistry {
         let Some(exe_str) = owo_mux_exe.to_str().filter(|s| !s.is_empty()) else {
             return args;
         };
-        let flag_with_value = format!("{}=", hook.settings_flag);
-        let passthrough = args
-            .first()
-            .is_some_and(|first| hook.passthrough_subcommands.contains(first));
-        if passthrough
-            || args
-                .iter()
-                .any(|arg| arg == &hook.settings_flag || arg.starts_with(&flag_with_value))
-        {
+        if hook.is_blocked_by_args(&args) {
             return args;
         }
-
-        let user_files = hook.user_settings_files.iter().map(|rel| home.join(rel));
-        let project_files = cwd.into_iter().flat_map(|dir| {
-            hook.project_settings_files
-                .iter()
-                .map(move |rel| dir.join(rel))
-        });
         let declared_or_unknown =
-            user_files
-                .chain(project_files)
-                .any(|path| match read_settings(&path) {
-                    Ok(raw) => settings_json_declares_status_line(&raw) != Some(false),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-                    Err(_) => true,
-                });
+            hook.has_declared_or_unknown_status_line(home, cwd, read_settings);
 
         let quoted_exe = shell_single_quote(exe_str);
         let mut settings_map = BTreeMap::new();

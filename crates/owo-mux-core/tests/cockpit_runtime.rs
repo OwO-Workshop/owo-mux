@@ -2903,6 +2903,7 @@ fn runtime_apply_layer1_agent_telemetry_drives_status_and_subagents() -> Result<
             active_subagents: Some(2),
             ..SessionTelemetry::default()
         }),
+        false,
         1_000,
     )?);
     let session = runtime
@@ -2917,6 +2918,7 @@ fn runtime_apply_layer1_agent_telemetry_drives_status_and_subagents() -> Result<
         session_id,
         Some(ProgramStatusState::Blocked),
         None,
+        false,
         1_200,
     )?);
     assert_eq!(
@@ -2924,6 +2926,7 @@ fn runtime_apply_layer1_agent_telemetry_drives_status_and_subagents() -> Result<
         Some(SessionStatus::NeedsAttention)
     );
 
+    // `/clear` with `clear_context = true` removes stale context_used_percent cleanly.
     assert!(runtime.apply_layer1_agent_telemetry(
         session_id,
         Some(ProgramStatusState::Done),
@@ -2931,18 +2934,15 @@ fn runtime_apply_layer1_agent_telemetry_drives_status_and_subagents() -> Result<
             active_subagents: Some(0),
             ..SessionTelemetry::default()
         }),
+        true,
         1_400,
     )?);
-    assert_eq!(
-        runtime.controller().session(session_id).map(|s| s.status),
-        Some(SessionStatus::Stopped)
-    );
-    assert_eq!(
-        runtime
-            .controller()
-            .session(session_id)
-            .and_then(|s| s.telemetry.active_subagents),
-        Some(0)
-    );
+    let cleared = runtime
+        .controller()
+        .session(session_id)
+        .ok_or(CoreError::UnknownSession(session_id))?;
+    assert_eq!(cleared.status, SessionStatus::Stopped);
+    assert_eq!(cleared.telemetry.active_subagents, Some(0));
+    assert_eq!(cleared.telemetry.context_used_percent, None);
     Ok(())
 }

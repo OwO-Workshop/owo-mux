@@ -3501,27 +3501,15 @@ pub fn agy_context_window_for_model(model: Option<&str>) -> u64 {
     let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
         return AGY_CONTEXT_WINDOW_DEFAULT;
     };
-    let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("gemini-") {
+    if raw.to_ascii_lowercase().starts_with("gemini-") {
         return AGY_CONTEXT_WINDOW_DEFAULT;
     }
-    if lower.contains("[1m]") {
-        return AGY_CONTEXT_WINDOW_CLAUDE_1M;
+    let claude_window = claude_context_window_for_model(Some(raw));
+    if claude_window > 0 {
+        claude_window
+    } else {
+        AGY_CONTEXT_WINDOW_DEFAULT
     }
-    if let Some(version_suffix) = lower
-        .strip_prefix("claude-opus-")
-        .or_else(|| lower.strip_prefix("claude-sonnet-"))
-        && let Some((major, minor)) = parse_model_major_minor(version_suffix)
-    {
-        if major >= 5 || (major == 4 && minor >= 6) {
-            return AGY_CONTEXT_WINDOW_CLAUDE_1M;
-        }
-        return AGY_CONTEXT_WINDOW_CLAUDE_200K;
-    }
-    if lower.starts_with("claude-") {
-        return AGY_CONTEXT_WINDOW_CLAUDE_200K;
-    }
-    AGY_CONTEXT_WINDOW_DEFAULT
 }
 
 /// Formats a token count per `statusline/README.md` (`<1000` raw, rounded `k`, 1-decimal `M`).
@@ -4373,8 +4361,13 @@ const MAX_CLAUDE_TELEMETRY_FILE_BYTES: u64 = 64 * 1024;
 pub struct ClaudeHookTelemetryState {
     /// Monotonic write sequence incremented on every hook or statusLine update.
     pub seq: u64,
+    /// Monotonic sequence incremented strictly on lifecycle hook transitions (never on `statusLine` ticks),
+    /// preventing periodic `statusLine` refreshes from replaying stale `lifecycle_state`.
+    pub lifecycle_seq: u64,
     /// Wall-clock epoch milliseconds when this state was last updated.
     pub updated_at_ms: u64,
+    /// Wall-clock epoch milliseconds when `rate_limits` were last updated by `statusLine`.
+    pub rate_limits_updated_at_ms: Option<u64>,
     /// Authoritative Claude Code session UUID (updates cleanly on `/clear` and `/resume`).
     pub claude_session_id: Option<String>,
     /// Authoritative Claude Code JSONL transcript path reported by hooks or `statusLine`.
@@ -4486,8 +4479,13 @@ impl ClaudeHookTelemetryState {
             seven_day_reset_epoch,
             now_epoch_secs,
         );
+        let recorded_epoch_secs = self
+            .rate_limits_updated_at_ms
+            .or((self.updated_at_ms > 0).then_some(self.updated_at_ms))
+            .map(|ms| (ms / 1_000) as i64)
+            .unwrap_or(0);
         Some(AgentUsageMetrics {
-            epoch_secs: now_epoch_secs,
+            epoch_secs: recorded_epoch_secs,
             five_hour_percent,
             five_hour_reset,
             seven_day_percent,
@@ -4568,14 +4566,8 @@ impl ClaudeHookTelemetryState {
                     )
                 }
             });
-            let total_tokens = current_usage_tokens.or_else(|| {
-                cw.get("total_input_tokens")
-                    .and_then(JsonValue::as_u64)
-                    .filter(|&t| t > 0)
-            });
-
-            if used_pct.is_some() || total_tokens.is_some() {
-                let context_tokens = total_tokens.unwrap_or(0);
+            if used_pct.is_some() || current_usage_tokens.is_some() {
+                let context_tokens = current_usage_tokens.unwrap_or(0);
                 let context_used_percent = used_pct
                     .unwrap_or_else(|| compute_context_percent(context_tokens, context_window));
                 let (model_label, parsed_effort) =
@@ -4600,6 +4592,7 @@ impl ClaudeHookTelemetryState {
         }
 
         if let Some(rl) = root.get("rate_limits") {
+            let mut rate_limit_updated = false;
             if let Some(five) = rl.get("five_hour") {
                 if let Some(pct) = five
                     .get("used_percentage")
@@ -4607,9 +4600,11 @@ impl ClaudeHookTelemetryState {
                     .filter(|v| v.is_finite())
                 {
                     self.five_hour_used_percent = Some((pct as f32).clamp(0.0, 100.0));
+                    rate_limit_updated = true;
                 }
                 if let Some(reset) = five.get("resets_at").and_then(parse_json_epoch_secs) {
                     self.five_hour_resets_at = Some(reset);
+                    rate_limit_updated = true;
                 }
             }
             if let Some(seven) = rl.get("seven_day") {
@@ -4619,10 +4614,15 @@ impl ClaudeHookTelemetryState {
                     .filter(|v| v.is_finite())
                 {
                     self.seven_day_used_percent = Some((pct as f32).clamp(0.0, 100.0));
+                    rate_limit_updated = true;
                 }
                 if let Some(reset) = seven.get("resets_at").and_then(parse_json_epoch_secs) {
                     self.seven_day_resets_at = Some(reset);
+                    rate_limit_updated = true;
                 }
+            }
+            if rate_limit_updated {
+                self.rate_limits_updated_at_ms = Some(now_ms);
             }
         }
 
@@ -4725,6 +4725,7 @@ impl ClaudeHookTelemetryState {
         }
 
         self.seq = self.seq.saturating_add(1);
+        self.lifecycle_seq = self.lifecycle_seq.saturating_add(1);
         self.updated_at_ms = now_ms;
         true
     }
@@ -4760,9 +4761,19 @@ impl ClaudeHookTelemetryState {
         let mut map = BTreeMap::new();
         map.insert("seq".to_string(), JsonValue::Integer(self.seq as i64));
         map.insert(
+            "lifecycle_seq".to_string(),
+            JsonValue::Integer(self.lifecycle_seq as i64),
+        );
+        map.insert(
             "updated_at_ms".to_string(),
             JsonValue::Integer(self.updated_at_ms as i64),
         );
+        if let Some(ts) = self.rate_limits_updated_at_ms {
+            map.insert(
+                "rate_limits_updated_at_ms".to_string(),
+                JsonValue::Integer(ts as i64),
+            );
+        }
         if let Some(sid) = &self.claude_session_id {
             map.insert(
                 "claude_session_id".to_string(),
@@ -4905,10 +4916,17 @@ impl ClaudeHookTelemetryState {
             .unwrap_or_default();
         Some(Self {
             seq: root.get("seq").and_then(JsonValue::as_u64).unwrap_or(0),
+            lifecycle_seq: root
+                .get("lifecycle_seq")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
             updated_at_ms: root
                 .get("updated_at_ms")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
+            rate_limits_updated_at_ms: root
+                .get("rate_limits_updated_at_ms")
+                .and_then(JsonValue::as_u64),
             claude_session_id: root
                 .get("claude_session_id")
                 .and_then(JsonValue::as_str)
@@ -4990,20 +5008,116 @@ pub fn save_claude_hook_telemetry_to_home(
     })
 }
 
-/// Removes `session-<owo_session_id>.json` when a local Session closes, ignoring `NotFound`.
+/// Atomically updates `session-<owo_session_id>.json` under an exclusive advisory file lock
+/// (`session-<owo_session_id>.lock`) so concurrent Claude hooks and `statusLine` invocations
+/// never race or drop subagent/lifecycle updates (`#484`).
+pub fn update_claude_hook_telemetry_in_home(
+    home_dir: &Path,
+    owo_session_id: u64,
+    mutate: impl FnOnce(&mut ClaudeHookTelemetryState) -> bool,
+) -> Result<bool, CoreError> {
+    let dir = home_dir.join(CLAUDE_TELEMETRY_RELATIVE_DIR);
+    ensure_private_directory(&dir).map_err(|(ctx, err)| {
+        CoreError::backend("create claude telemetry dir", format!("{ctx}: {err}"))
+    })?;
+    let lock_path = dir.join(format!("session-{owo_session_id}.lock"));
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(CoreError::backend(
+            "lock claude telemetry",
+            "refusing to open symlink or non-regular lock file",
+        ));
+    }
+    let mut lock_opts = OpenOptions::new();
+    lock_opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+    }
+    let lock_file = lock_opts
+        .open(&lock_path)
+        .map_err(|err| CoreError::backend("open claude telemetry lock", err.to_string()))?;
+    lock_file
+        .lock()
+        .map_err(|err| CoreError::backend("lock claude telemetry", err.to_string()))?;
+
+    let mut state = load_claude_hook_telemetry_from_home(home_dir, owo_session_id).unwrap_or_default();
+    let changed = mutate(&mut state);
+    if changed {
+        save_claude_hook_telemetry_to_home(home_dir, owo_session_id, &state)?;
+    }
+    Ok(changed)
+}
+
+/// Removes `session-<owo_session_id>.json` and its lock file when a local Session closes.
 pub fn remove_claude_hook_telemetry_from_home(home_dir: &Path, owo_session_id: u64) {
-    let path = claude_telemetry_session_path(home_dir, owo_session_id);
-    let _ = fs::remove_file(path);
+    let json_path = claude_telemetry_session_path(home_dir, owo_session_id);
+    let lock_path = home_dir
+        .join(CLAUDE_TELEMETRY_RELATIVE_DIR)
+        .join(format!("session-{owo_session_id}.lock"));
+    for path in [json_path, lock_path] {
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != ErrorKind::NotFound
+        {
+            eprintln!("owo-mux failed to remove {}: {err}", path.display());
+        }
+    }
+}
+
+/// Sweeps stale `session-*.json` and `session-*.lock` files from `CLAUDE_TELEMETRY_RELATIVE_DIR`
+/// on startup so recycled `SessionId`s from a previous run never inherit stale telemetry (`#484`).
+pub fn clear_claude_hook_telemetry_dir_in_home(home_dir: &Path) {
+    let dir = home_dir.join(CLAUDE_TELEMETRY_RELATIVE_DIR);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with("session-")
+            && (name_str.ends_with(".json") || name_str.ends_with(".lock"))
+            && entry.file_type().is_ok_and(|ft| ft.is_file())
+            && let Err(err) = fs::remove_file(entry.path())
+            && err.kind() != ErrorKind::NotFound
+        {
+            eprintln!("owo-mux failed to sweep stale telemetry {name_str}: {err}");
+        }
+    }
 }
 
 /// Reads the trailing `AGY_TRANSCRIPT_TAIL_BYTES` of an explicit Claude transcript file path
-/// reported by Claude Code hooks or `statusLine`, refusing symlinks and non-`.jsonl` paths.
+/// reported by Claude Code hooks or `statusLine`, requiring an absolute regular `.jsonl` file
+/// and refusing symlinks and non-regular files (FIFOs/devices) (`RULE-027`).
 pub fn load_claude_context_from_transcript_path(transcript_path: &str) -> Option<AgentContextSnapshot> {
     let path = Path::new(transcript_path);
-    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+    if !path.is_absolute() || path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
         return None;
     }
-    let tail = read_file_tail_bounded(path, AGY_TRANSCRIPT_TAIL_BYTES)?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(target_os = "macos")]
+    open_opts.custom_flags(MACOS_O_NOFOLLOW | MACOS_O_NONBLOCK);
+    let mut file = open_opts.open(path).ok()?;
+    let file_meta = file.metadata().ok()?;
+    if !file_meta.file_type().is_file() {
+        return None;
+    }
+    let len = file_meta.len();
+    let max_bytes = AGY_TRANSCRIPT_TAIL_BYTES as u64;
+    if len > max_bytes {
+        file.seek(SeekFrom::Start(len - max_bytes)).ok()?;
+    }
+    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let tail = String::from_utf8_lossy(&buf);
     parse_claude_transcript_tail(&tail)
 }
 
