@@ -80,7 +80,7 @@ validate_base_dir() {
         exit 1
     fi
     case "${p}" in
-        *$'\n'*|*$'\r'*)
+        *[[:cntrl:]]*)
             printf 'error: %s contains control characters\n' "${label}" >&2
             exit 1
             ;;
@@ -197,7 +197,7 @@ remove_cli_entry() {
 
     if [[ -L "${target}" ]]; then
         local link_dest
-        link_dest="$(readlink "${target}" 2>/dev/null || true)"
+        link_dest="$(readlink -- "${target}" 2>/dev/null || true)"
         if [[ "${require_owo_target}" -eq 1 ]]; then
             case "${link_dest}" in
                 *"${APP_NAME}.app"*|*"${EXECUTABLE_NAME}"*) ;;
@@ -233,23 +233,25 @@ stop_app_and_daemon() {
         return 0
     fi
 
-    if command -v pgrep >/dev/null 2>&1 && pgrep -x "${EXECUTABLE_NAME}" >/dev/null 2>&1; then
+    local uid_val
+    uid_val="$(id -u)"
+    if command -v pgrep >/dev/null 2>&1 && pgrep -u "${uid_val}" -x "${EXECUTABLE_NAME}" >/dev/null 2>&1; then
         if command -v osascript >/dev/null 2>&1; then
             osascript -e "tell application id \"${BUNDLE_ID}\" to quit" >/dev/null 2>&1 || true
         fi
         local i=0
         while [[ "${i}" -lt 5 ]]; do
-            if ! pgrep -x "${EXECUTABLE_NAME}" >/dev/null 2>&1; then
+            if ! pgrep -u "${uid_val}" -x "${EXECUTABLE_NAME}" >/dev/null 2>&1; then
                 break
             fi
             sleep 1
             i=$((i + 1))
         done
-        if pgrep -x "${EXECUTABLE_NAME}" >/dev/null 2>&1 && command -v pkill >/dev/null 2>&1; then
-            pkill -TERM -x "${EXECUTABLE_NAME}" >/dev/null 2>&1 || true
+        if pgrep -u "${uid_val}" -x "${EXECUTABLE_NAME}" >/dev/null 2>&1 && command -v pkill >/dev/null 2>&1; then
+            pkill -TERM -u "${uid_val}" -x "${EXECUTABLE_NAME}" >/dev/null 2>&1 || true
             sleep 1
-            if pgrep -x "${EXECUTABLE_NAME}" >/dev/null 2>&1; then
-                pkill -KILL -x "${EXECUTABLE_NAME}" >/dev/null 2>&1 || true
+            if pgrep -u "${uid_val}" -x "${EXECUTABLE_NAME}" >/dev/null 2>&1; then
+                pkill -KILL -u "${uid_val}" -x "${EXECUTABLE_NAME}" >/dev/null 2>&1 || true
             fi
         fi
     fi
@@ -289,9 +291,14 @@ shred_keychain_keys() {
         if [[ "${rc}" -eq 44 ]]; then
             break
         fi
-        printf 'warning: security delete-generic-password exited with status %d\n' "${rc}" >&2
+        printf 'error: security delete-generic-password failed with status %d\n' "${rc}" >&2
+        SAFETY_ERRORS=$((SAFETY_ERRORS + 1))
         break
     done
+    if [[ "${deleted}" -ge "${KEYCHAIN_MAX_ITEMS}" ]]; then
+        printf 'error: reached Keychain deletion cap (%d items); re-run to finish crypto-shred\n' "${KEYCHAIN_MAX_ITEMS}" >&2
+        SAFETY_ERRORS=$((SAFETY_ERRORS + 1))
+    fi
 }
 
 reset_tcc_permissions() {
@@ -351,12 +358,12 @@ OWO_SUPPORT_DIR="${HOME_DIR}/Library/Application Support/owo"
 MUX_SUPPORT_DIR="${OWO_SUPPORT_DIR}/mux"
 LEGACY_SUPPORT_DIR="${HOME_DIR}/Library/Application Support/owo-mux"
 
-remove_file_safe "${MUX_SUPPORT_DIR}/control.sock" 1 "${OWO_SUPPORT_DIR}" "${MUX_SUPPORT_DIR}"
+remove_file_safe "${MUX_SUPPORT_DIR}/control.sock" 1 "${HOME_DIR}/Library/Application Support" "${OWO_SUPPORT_DIR}" "${MUX_SUPPORT_DIR}"
 remove_file_safe "${LEGACY_SUPPORT_DIR}/control.sock" 0 "${HOME_DIR}/Library/Application Support" "${LEGACY_SUPPORT_DIR}"
-remove_file_safe "${MUX_SUPPORT_DIR}/lid-sleep-disabled.marker" 0 "${OWO_SUPPORT_DIR}" "${MUX_SUPPORT_DIR}"
+remove_file_safe "${MUX_SUPPORT_DIR}/lid-sleep-disabled.marker" 0 "${HOME_DIR}/Library/Application Support" "${OWO_SUPPORT_DIR}" "${MUX_SUPPORT_DIR}"
 
 if [[ -n "${DARWIN_TEMP_DIR}" ]]; then
-    remove_dir_safe "${DARWIN_TEMP_DIR}/owo-ssh" 1
+    remove_dir_safe "${DARWIN_TEMP_DIR}/owo-ssh" 1 "${DARWIN_TEMP_DIR}"
 fi
 
 remove_dir_safe "${HOME_DIR}/Library/Caches/owo-mux" 1 "${HOME_DIR}/Library/Caches"

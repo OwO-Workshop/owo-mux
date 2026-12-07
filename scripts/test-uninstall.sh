@@ -89,6 +89,7 @@ setup_sandbox() {
 
     mkdir -p \
         "${fake_home}/Library/Application Support/owo/mux" \
+        "${fake_home}/Library/Application Support/owo/speak" \
         "${fake_home}/Library/Application Support/owo-mux" \
         "${fake_home}/Library/Caches/owo-mux/screenshots" \
         "${fake_home}/Library/Caches/dev.constdecimalserrno.owo-mux" \
@@ -126,6 +127,11 @@ setup_sandbox() {
     printf '[ui]\n' > "${fake_home}/.config/owo/mux.toml"
     printf 'prefs' > "${fake_home}/Library/Preferences/dev.constdecimalserrno.owo-mux.plist"
     printf 'state' > "${fake_home}/Library/Saved Application State/dev.constdecimalserrno.owo-mux.savedState/window.plist"
+
+    # Populate sibling OwO product files that MUST survive even --purge-data
+    printf 'vault' > "${fake_home}/Library/Application Support/owo/speak/vault.owoe"
+    printf '[global]\n' > "${fake_home}/.config/owo/owo.toml"
+    printf 'default = "off"\n' > "${fake_home}/.config/owo/mcp-policy.toml"
 
     # Mock macOS system tools so tests never touch host Keychain, launchd, TCC, or running apps
     cat > "${mock_bin}/pgrep" <<EOF
@@ -253,9 +259,9 @@ test_dry_run_tier2_prints_crypto_shred_order_without_modifying_system() {
 
     # Verify Keychain crypto-shred is listed BEFORE data dir removal
     local kc_line data_line tcc_line
-    kc_line="$(printf '%s\n' "${out}" | grep -n 'security delete-generic-password' | head -n 1 | cut -d: -f1)"
-    data_line="$(printf '%s\n' "${out}" | grep -n 'remove directory: .*/Library/Application Support/owo/mux$' | head -n 1 | cut -d: -f1)"
-    tcc_line="$(printf '%s\n' "${out}" | grep -n 'tccutil reset All dev.constdecimalserrno.owo-mux' | head -n 1 | cut -d: -f1)"
+    kc_line="$(printf '%s\n' "${out}" | awk '/security delete-generic-password/ { print NR; exit }')"
+    data_line="$(printf '%s\n' "${out}" | awk '/remove directory: .*\/Library\/Application Support\/owo\/mux$/ { print NR; exit }')"
+    tcc_line="$(printf '%s\n' "${out}" | awk '/tccutil reset All dev\.constdecimalserrno\.owo-mux/ { print NR; exit }')"
     if [[ -z "${kc_line}" || -z "${data_line}" || -z "${tcc_line}" ]]; then
         printf '  missing expected tier-2 ordering lines (kc=%q data=%q tcc=%q)\n' "${kc_line}" "${data_line}" "${tcc_line}" >&2
         return 1
@@ -288,6 +294,11 @@ test_tier1_yes_removes_runtime_and_preserves_user_data() {
     assert_not_exists "${dir}/home/Library/Application Support/owo-mux/control.sock"
     assert_not_exists "${dir}/home/Library/Application Support/owo/mux/lid-sleep-disabled.marker"
     assert_not_exists "${dir}/darwin-tmp/owo-ssh"
+
+    # Sibling OwO products and shared config MUST remain untouched
+    assert_exists "${dir}/home/Library/Application Support/owo/speak/vault.owoe"
+    assert_exists "${dir}/home/.config/owo/owo.toml"
+    assert_exists "${dir}/home/.config/owo/mcp-policy.toml"
     assert_not_exists "${dir}/home/Library/Caches/owo-mux"
     assert_not_exists "${dir}/home/Library/Caches/dev.constdecimalserrno.owo-mux"
 
@@ -321,6 +332,11 @@ test_tier2_purge_data_yes_crypto_shreds_and_removes_all_data() {
     assert_not_exists "${dir}/home/Library/Saved Application State/dev.constdecimalserrno.owo-mux.savedState"
     assert_not_exists "${dir}/darwin-tmp/owo-ssh"
 
+    # Sibling OwO products and shared config MUST remain untouched
+    assert_exists "${dir}/home/Library/Application Support/owo/speak/vault.owoe"
+    assert_exists "${dir}/home/.config/owo/owo.toml"
+    assert_exists "${dir}/home/.config/owo/mcp-policy.toml"
+
     local calls
     calls="$(cat "${dir}/calls.log")"
     assert_contains "${calls}" "security delete-generic-password -s dev.constdecimalserrno.owo-mux" "shredded Keychain"
@@ -349,20 +365,20 @@ test_symlink_and_path_traversal_safety() {
     mkdir -p "${victim_dir}"
     printf 'precious' > "${victim_dir}/keep.txt"
     printf 'precious-sock' > "${victim_dir}/control.sock"
-    rm -rf "${dir}/home/Library/Application Support/owo/mux"
+    rm -rf -- "${dir}/home/Library/Application Support/owo/mux"
     ln -s "${victim_dir}" "${dir}/home/Library/Application Support/owo/mux"
 
     # Case 2: Symlink planted at ~/.config/owo/mux.toml pointing to victim file
     local victim_file="${dir}/victim.txt"
     printf 'precious-config' > "${victim_file}"
-    rm -f "${dir}/home/.config/owo/mux.toml"
+    rm -f -- "${dir}/home/.config/owo/mux.toml"
     ln -s "${victim_file}" "${dir}/home/.config/owo/mux.toml"
 
     # Case 3: Symlink planted at $DARWIN_USER_TEMP_DIR/owo-ssh pointing to victim ssh dir
     local victim_ssh="${dir}/victim-ssh"
     mkdir -p "${victim_ssh}"
     printf 'precious-ssh' > "${victim_ssh}/key"
-    rm -rf "${dir}/darwin-tmp/owo-ssh"
+    rm -rf -- "${dir}/darwin-tmp/owo-ssh"
     ln -s "${victim_ssh}" "${dir}/darwin-tmp/owo-ssh"
 
     local status=0
