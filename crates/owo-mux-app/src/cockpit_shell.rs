@@ -20,27 +20,26 @@ use gpui::{
 use owo_mux_core::{
     AMBIENT_TARGET_FPS, ActiveAssetSelections, ActiveRepoResolution, AddonLifecycleAction,
     AgentContextSnapshot, AgentRegistry, AgyQuotaSnapshot, AmbientPreset, AmbientSliverState,
-    AmbientSnapshotInput, AmbientWebViewAction,
-    AppSettings, ArtifactError, ArtifactOpenRoute, ArtifactResolver, ArtifactStateSnapshot,
-    ArtifactTarget, AssetFileChange, AssetRegistry, AttentionColorUpdate, BridgesConfig,
-    BuddyIconId, BuddySpriteCommand, BuiltInWebViewMessage, ClickCursorTrigger, CockpitController,
-    CockpitRuntime, CockpitStateSnapshot, ConfiguredMuxApp, ContextDrawerWasmPluginSummary,
-    ContextPluginId, ControlCommand, ControlError, CoreError, CustomAmbientSummary,
-    CustomBuddyCharacter, CycleDirection,
-    DAILY_AUDIT_REFRESH_INTERVAL_MS, DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS,
-    DEBUG_MODE_REQUIRED_ERROR, DEFAULT_AGENT_FALLBACK, DEFAULT_SPEAK_LIST_LIMIT,
-    DEFAULT_TERMINAL_FONT_SIZE_PX, DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode,
-    DetectedAgentKind, DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot,
-    DispatchPlan, DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, ExternalAppTarget,
-    FocusTarget, FrameTimingRingBuffer, Host, HostConnectionStatus, HostId, HostKind, IconPackId,
-    JsonValue, KeepAliveController, KeyModifiers, LayoutPreset, LocalBuddyPack,
-    LocalBuddyPackAsset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
-    MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION, MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig,
-    McpPolicy, MuxBuiltInSurface, NotificationSettingsUpdate, OwOAddonId, OwOUiSurface,
-    OwOUiWebViewTarget, OwoMuxConfig, PaletteActionKind, PaletteArtifactAction, PaletteCategory,
-    PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot,
-    PersistedSession, PersistedSessionsState, PowerAssertion, PowerSource, PtyThroughputTracker,
-    PumpOutcome, QuotaProvider, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact,
+    AmbientSnapshotInput, AmbientWebViewAction, AppSettings, ArtifactError, ArtifactOpenRoute,
+    ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetFileChange, AssetRegistry,
+    AttentionColorUpdate, BridgesConfig, BuddyIconId, BuddySpriteCommand, BuiltInWebViewMessage,
+    ClickCursorTrigger, CockpitController, CockpitRuntime, CockpitStateSnapshot, ConfiguredMuxApp,
+    ContextDrawerWasmPluginSummary, ContextPluginId, ControlCommand, ControlError, CoreError,
+    CustomAmbientSummary, CustomBuddyCharacter, CycleDirection, DAILY_AUDIT_REFRESH_INTERVAL_MS,
+    DEBUG_HUD_BAR_COUNT, DEBUG_HUD_REFRESH_INTERVAL_MS, DEBUG_MODE_REQUIRED_ERROR,
+    DEFAULT_AGENT_FALLBACK, DEFAULT_SPEAK_LIST_LIMIT, DEFAULT_TERMINAL_FONT_SIZE_PX,
+    DebugBenchmarkSuiteReport, DebugHudSnapshot, DefaultSidebarMode, DetectedAgentKind,
+    DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan,
+    DispatchRequest, EasterEggClickOutcome, EasterEggClickTracker, ExternalAppTarget, FocusTarget,
+    FrameTimingRingBuffer, Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue,
+    KeepAliveController, KeyModifiers, LayoutPreset, LocalBuddyPack, LocalBuddyPackAsset,
+    MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, MAX_TERMINAL_SNAPSHOT_LINES_PER_SESSION,
+    MAX_TERMINAL_SNAPSHOT_TOTAL_ITEMS, McpConfig, McpPolicy, McpPolicyLoadOutcome,
+    MuxBuiltInSurface, NotificationSettingsUpdate, OwOAddonId, OwOUiSurface, OwOUiWebViewTarget,
+    OwoMuxConfig, PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem,
+    PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot, PersistedSession,
+    PersistedSessionsState, PowerAssertion, PowerSource, PtyThroughputTracker, PumpOutcome,
+    QuotaProvider, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, ResolvedArtifact,
     RightDrawerTab, SPEAK_BG_PROBE_INTERVAL_MS, STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
     SYSTEM_MONITOR_POLL_INTERVAL_MS, ScreenshotWindow, SessionBackend, SessionHistory,
     SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
@@ -60,33 +59,31 @@ use owo_mux_core::{
     add_remote_host_to_config_path_with_legacy, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
     artifact_kind_wire_name, build_ambient_webview_snapshot, build_attach_pane_palette_item,
-    build_daily_audit_nudge_prompt,
-    build_reopen_session_palette_item, build_sidebar_app_menu_items, build_sidebar_menu_items,
-    build_terminal_text_palette_items, build_ticket_dispatch_prompt,
-    capture_closed_session_history_entry, capture_persisted_sessions_preserving_order,
-    center_view_for_session, clamp_mouse_scroll_multiplier, clamp_terminal_font_size_px,
-    clamp_terminal_padding_px, clear_dismissed_remote_pane, current_epoch_ms,
-    debug_hud_next_deadline_ms, decode_working_directory_path, default_ambient_state_path,
-    default_assets_dir, default_session_history_path, default_sessions_state_path,
-    default_settings_path, detect_owo_speak_installed,
-    encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick, execute_get_session_status,
-    execute_list_sessions, execute_read_terminal, execute_send_keys, expand_tilde_path,
-    extract_logical_line_at, extract_word_at, file_url_to_html_path,
+    build_daily_audit_nudge_prompt, build_reopen_session_palette_item,
+    build_sidebar_app_menu_items, build_sidebar_menu_items, build_terminal_text_palette_items,
+    build_ticket_dispatch_prompt, capture_closed_session_history_entry,
+    capture_persisted_sessions_preserving_order, center_view_for_session,
+    clamp_mouse_scroll_multiplier, clamp_terminal_font_size_px, clamp_terminal_padding_px,
+    clear_dismissed_remote_pane, current_epoch_ms, debug_hud_next_deadline_ms,
+    decode_working_directory_path, default_ambient_state_path, default_assets_dir,
+    default_session_history_path, default_sessions_state_path, default_settings_path,
+    detect_owo_speak_installed, encode_primary_screen_cmd_shortcut, evaluate_speak_refresh_tick,
+    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
     find_matching_session_for_configured_app, format_dropped_paths, format_shell_path,
     group_tickets, handle_removed_keep_alive_popover, is_safe_openable_url, is_ticket_sync_stale,
     is_unsafe_paste, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
-    load_default_configured_mux_apps, load_session_history, load_sessions_state,
-    match_configured_repo_for_dir, merge_repo_ticket_records,
+    load_default_configured_mux_apps, load_default_mcp_policy, load_session_history,
+    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
     merge_session_telemetry_with_structured, normalize_html_artifact_path,
     open_artifact_in_browser_response, open_ui_surface_response, parse_local_pack_character_id,
     persisted_adoption_target_index, plan_worktree_dispatch_with_registry,
     probe_speak_store_fingerprint, project_status_bar_audit_pill, project_status_bar_folder_name,
-    project_status_bar_for_agent,
-    quota_provider_for_agent, record_dismissed_remote_pane, remove_remote_host_from_config_path,
-    remove_remote_host_from_config_path_with_legacy, resolve_active_context_plugin,
-    resolve_active_session_repo, resolve_addon_lifecycle_command, resolve_and_parse_ghostty_import,
-    resolve_cmd_hover_link, resolve_launch_invocation, resolve_owo_cli_binary,
-    resolve_relative_artifact_path, resolve_restored_working_directory,
+    project_status_bar_for_agent, quota_provider_for_agent, record_dismissed_remote_pane,
+    remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
+    resolve_active_context_plugin, resolve_active_session_repo, resolve_addon_lifecycle_command,
+    resolve_and_parse_ghostty_import, resolve_cmd_hover_link, resolve_launch_invocation,
+    resolve_owo_cli_binary, resolve_relative_artifact_path, resolve_restored_working_directory,
     resolve_session_tracker_action, resolve_smart_copy_target, resolve_speak_tab_enabled,
     resolve_target_session_id, sanitize_speak_terminal_insert_text,
     select_agy_quota_pool_for_model, serialize_ambient_state, serialize_ambients_list_payload,
@@ -109,9 +106,8 @@ use owo_mux_core::{
     SessionTrackerWebViewAction, SystemMonitorHostSummary, SystemMonitorSnapshotInput,
     SystemMonitorWebViewAction, build_kanban_webview_snapshot,
     build_session_tracker_webview_snapshot, build_system_monitor_webview_snapshot,
-    built_in_surface_session_ids,
-    is_built_in_surface_active, mux_settings_session_ids, mux_settings_ui_state,
-    plan_mux_settings_open,
+    built_in_surface_session_ids, is_built_in_surface_active, mux_settings_session_ids,
+    mux_settings_ui_state, plan_mux_settings_open,
 };
 
 use crate::agent_shim::{apply_harness_status_line, status_line_launcher};
@@ -154,19 +150,17 @@ use crate::panels::{
     AddonLifecycleState, AmbientSliverHost, ArtifactHoverPreviewState, ArtifactListProps,
     ArtifactPanelHost, ArtifactPreviewKey, ArtifactPreviewProps, BuddiesSliverState,
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CenterStageWebViewHost,
-    CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome,
-    PREVIEW_HOVER_DEBOUNCE_MS, PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps,
-    RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState,
-    SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget, SidebarItemSpan,
-    SpeakFilterTab, SystemMonitorState, TicketsPanelState,
-    TranscriptsPanelState, active_builtin_icon_for_session, apply_buddy_picker_sprite,
-    artifact_row_subtitle, compute_artifact_preview_layout, detect_completed_tickets,
-    detect_installed_agents, drop_slot_to_target_index, error_should_offer_configure_hosts,
-    filter_valid_artifacts, project_panel_tickets_status_bar, render_ambient_sliver,
-    render_buddy_character_picker, render_center_column_product_logo_overlay,
-    render_center_stage_webview_panel, render_command_palette, render_debug_hud_left_overlay,
-    render_debug_hud_right_overlay, render_right_drawer, render_runbook_step_popover,
-    render_sidebar_panel, render_status_bar,
+    CommandPaletteState, DEFAULT_NEW_FOLDER_NAME, HoverLeaveOutcome, PREVIEW_HOVER_DEBOUNCE_MS,
+    PREVIEW_HOVER_LEAVE_GRACE_MS, RightDrawerProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX,
+    SessionDragReorderState, SidebarContextMenuTarget, SidebarDragSource, SidebarDropTarget,
+    SidebarItemSpan, SpeakFilterTab, SystemMonitorState, TicketsPanelState, TranscriptsPanelState,
+    active_builtin_icon_for_session, apply_buddy_picker_sprite, artifact_row_subtitle,
+    compute_artifact_preview_layout, detect_completed_tickets, detect_installed_agents,
+    drop_slot_to_target_index, error_should_offer_configure_hosts, filter_valid_artifacts,
+    project_panel_tickets_status_bar, render_ambient_sliver, render_buddy_character_picker,
+    render_center_column_product_logo_overlay, render_center_stage_webview_panel,
+    render_command_palette, render_debug_hud_left_overlay, render_debug_hud_right_overlay,
+    render_right_drawer, render_runbook_step_popover, render_sidebar_panel, render_status_bar,
     render_toast_overlay, sanitize_lifecycle_error_output, select_buddy_picker_custom_tab,
     select_buddy_picker_local_pack, select_buddy_picker_pack,
     toggle_buddy_character_picker_with_local_pack, uses_link_card_preview,
@@ -1710,10 +1704,8 @@ impl CockpitShell {
         let terminal_drop_bridge = Arc::new(macos_window::TerminalDropBridge::new(
             control_wakeup_signal.clone(),
         ));
-        let terminal_drop_observer = macos_window::TerminalDropObserver::attach(
-            window,
-            Arc::clone(&terminal_drop_bridge),
-        );
+        let terminal_drop_observer =
+            macos_window::TerminalDropObserver::attach(window, Arc::clone(&terminal_drop_bridge));
 
         let mut center_webview = CenterStageWebViewHost::new(theme_colors, false);
         let built_in_ipc_wakeup = control_wakeup_signal.clone();
@@ -3012,16 +3004,16 @@ impl CockpitShell {
             };
             let audit_refresh_deadline =
                 if !self.sim_mode && self.app_settings.status_bar.allows_audit_button() {
-                self.active_daily_audit_target()
-                    .and_then(|(_, _, _, key)| self.daily_audit_by_key.get(&key))
-                    .map(|cached| {
-                        cached
-                            .fetched_at_ms
-                            .saturating_add(DAILY_AUDIT_REFRESH_INTERVAL_MS)
-                    })
-            } else {
-                None
-            };
+                    self.active_daily_audit_target()
+                        .and_then(|(_, _, _, key)| self.daily_audit_by_key.get(&key))
+                        .map(|cached| {
+                            cached
+                                .fetched_at_ms
+                                .saturating_add(DAILY_AUDIT_REFRESH_INTERVAL_MS)
+                        })
+                } else {
+                    None
+                };
             [
                 sidebar_deadline,
                 status_bar_deadline,
@@ -5984,6 +5976,20 @@ impl CockpitShell {
             ControlCommand::ReadTerminal { session_id } => {
                 (execute_read_terminal(&mut self.runtime, session_id), false)
             }
+            ControlCommand::RequestOrchestrate { .. } => (
+                Err(ControlError::CapabilityDenied {
+                    tool: owo_mux_core::canonical_mcp_tool_name("request_orchestrate"),
+                    tier: owo_mux_core::CapabilityTier::Orchestrate,
+                    reason: "request_orchestrate must be staged via a Micro-Approval Card".into(),
+                }),
+                false,
+            ),
+            ControlCommand::GetApproval { approval_id } => (
+                Err(ControlError::ExecutionFailed(format!(
+                    "approval card `{approval_id}` is managed by control_socket"
+                ))),
+                false,
+            ),
             ControlCommand::DispatchTicket { .. }
             | ControlCommand::ConfirmTicketLauncher
             | ControlCommand::Quit => (
@@ -6673,13 +6679,13 @@ impl CockpitShell {
         {
             self.notify_panels(PanelDirtyMask::AMBIENT, cx);
         }
-        let was_system_monitor = self
-            .runtime
-            .controller()
-            .session(session_id)
-            .is_some_and(|session| {
-                session.built_in_webview == Some(MuxBuiltInSurface::SystemMonitor)
-            });
+        let was_system_monitor =
+            self.runtime
+                .controller()
+                .session(session_id)
+                .is_some_and(|session| {
+                    session.built_in_webview == Some(MuxBuiltInSurface::SystemMonitor)
+                });
         let local_host_id = self.runtime.local_host_id().clone();
         let closed_history_entry = capture_closed_session_history_entry(
             self.runtime.controller(),
@@ -6909,9 +6915,8 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let can_continue = self.window_is_active
-            && window.is_window_active()
-            && !self.has_open_modal_overlay();
+        let can_continue =
+            self.window_is_active && window.is_window_active() && !self.has_open_modal_overlay();
         match tick_close_button_hold(
             &mut self.close_button_hold,
             generation,
@@ -7070,12 +7075,9 @@ impl CockpitShell {
             .and_then(|session| session.external_app.as_ref())
             .and_then(|ext| ext.surface.clone())
         {
-            if let Err(err) = self.open_external_app_surface_target(
-                session_id,
-                surface_target,
-                Some(window),
-                cx,
-            ) {
+            if let Err(err) =
+                self.open_external_app_surface_target(session_id, surface_target, Some(window), cx)
+            {
                 self.finish_session_focus_change(
                     previous_active != Some(session_id),
                     Some(window),
@@ -7925,8 +7927,10 @@ impl CockpitShell {
             is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Kanban);
         let ambient_picker_open =
             is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::Ambient);
-        let session_tracker_open =
-            is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::SessionTracker);
+        let session_tracker_open = is_built_in_surface_active(
+            self.runtime.controller(),
+            MuxBuiltInSurface::SessionTracker,
+        );
         UiStateSnapshot {
             settings_open,
             settings_tab,
@@ -14139,12 +14143,7 @@ impl CockpitShell {
         let previous_active = self.runtime.controller().active_session_id();
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         self.runtime.focus_session(session_id)?;
-        self.finish_session_focus_change(
-            previous_active != Some(session_id),
-            window,
-            false,
-            cx,
-        );
+        self.finish_session_focus_change(previous_active != Some(session_id), window, false, cx);
         self.reschedule_deadline_timer(cx);
         self.notify_panels(
             PanelDirtyMask::SIDEBAR
@@ -14420,26 +14419,26 @@ impl CockpitShell {
         let request_for_cache = resolved_request.clone();
         let cache_for_task = Arc::clone(&cache);
         cx.spawn(async move |this, cx| {
-            let (fetched_artifact, publish_result) =
-                spawn_on_qos_queue(ThreadQosClass::Utility, move || {
-                    match fetch_remote_artifact(
-                        &resolved_request,
-                        &remote_host_configs,
-                        &cache_for_task,
-                    ) {
-                        Ok(fetched) => {
-                            let publish = publish_html_artifact_gist(
-                                &SystemGhRunner::new(),
-                                &fetched.local_path,
-                                &title,
-                            )
-                            .map_err(|err| err.to_string());
-                            (Some(fetched), publish)
-                        }
-                        Err(err) => (None, Err(err.to_string())),
+            let (fetched_artifact, publish_result) = spawn_on_qos_queue(
+                ThreadQosClass::Utility,
+                move || match fetch_remote_artifact(
+                    &resolved_request,
+                    &remote_host_configs,
+                    &cache_for_task,
+                ) {
+                    Ok(fetched) => {
+                        let publish = publish_html_artifact_gist(
+                            &SystemGhRunner::new(),
+                            &fetched.local_path,
+                            &title,
+                        )
+                        .map_err(|err| err.to_string());
+                        (Some(fetched), publish)
                     }
-                })
-                .await;
+                    Err(err) => (None, Err(err.to_string())),
+                },
+            )
+            .await;
 
             let _ = this.update(cx, |shell, cx| {
                 if let Some(fetched) = fetched_artifact {
@@ -18227,8 +18226,7 @@ impl CockpitShell {
 
     /// Returns `true` while any full-window modal overlay is open and native `WKWebView`s must stay occluded.
     pub(crate) fn has_open_modal_overlay(&self) -> bool {
-        self.command_palette.is_some()
-            || self.close_confirm_modal.is_some()
+        self.command_palette.is_some() || self.close_confirm_modal.is_some()
     }
 
     /// Pauses the native ambient bar and hides/restores the docked Artifact `WKWebView`
@@ -18292,10 +18290,7 @@ impl CockpitShell {
         if self.close_confirm_modal.is_some() {
             return;
         }
-        if is_built_in_surface_active(
-            self.runtime.controller(),
-            MuxBuiltInSurface::SystemMonitor,
-        ) {
+        if is_built_in_surface_active(self.runtime.controller(), MuxBuiltInSurface::SystemMonitor) {
             self.close_system_monitor(window, cx);
         } else {
             self.open_system_monitor(window, cx);
@@ -19713,8 +19708,9 @@ impl CockpitShell {
                     self.reopen_session_from_history(entry, None, cx);
                     true
                 } else {
-                    self.last_error =
-                        Some(format!("Session history entry `{title}` is no longer available"));
+                    self.last_error = Some(format!(
+                        "Session history entry `{title}` is no longer available"
+                    ));
                     let _ = self.push_built_in_webview_snapshot_if_active(true);
                     true
                 }
@@ -19817,11 +19813,7 @@ impl CockpitShell {
     }
 
     /// Removes one closed Session entry from `session-history.json` and refreshes any active Session Tracker WebView Session.
-    fn delete_session_history_entry(
-        &mut self,
-        entry: SessionHistoryEntry,
-        cx: &mut Context<Self>,
-    ) {
+    fn delete_session_history_entry(&mut self, entry: SessionHistoryEntry, cx: &mut Context<Self>) {
         if self.session_history.remove_entry(&entry) {
             self.persist_session_history_now();
             self.refresh_open_session_tracker();
@@ -23082,15 +23074,38 @@ fn start_control_socket_listener(
         Ok(path) => path,
         Err(err) => return (None, None, Some(err.to_string())),
     };
-    let policy = McpPolicy::with_orchestrate(options.allow_orchestrate || config.allow_orchestrate);
+    let policy_outcome = load_default_mcp_policy();
+    if let McpPolicyLoadOutcome::FailedClosed { reason } = &policy_outcome {
+        eprintln!("owo-mux mcp policy failed closed to off: {reason}");
+    }
+    let policy = McpPolicy::from_policy_file(
+        &policy_outcome,
+        options.allow_orchestrate,
+        config.allow_orchestrate,
+    );
     let (tx, rx) = mpsc::channel::<PendingControlRequest>();
+    let approve_tx = tx.clone();
+    let approve_wakeup = control_wakeup.clone();
+    let on_card_staged: crate::control_socket::ApprovalStagedCallback = Arc::new(move |_card| {
+        if let Ok(target) = OwOUiWebViewTarget::new(OwOUiSurface::Approve, None) {
+            let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let _ = approve_tx.send(PendingControlRequest {
+                command: ControlCommand::OpenUiSurface { target },
+                reply: reply_tx,
+                timed_out,
+            });
+            approve_wakeup.signal();
+        }
+    });
 
-    match UnixControlListener::bind_with_heartbeat_pty_sessions_and_stage_hub(
+    match UnixControlListener::bind_with_approvals(
         socket_path,
         policy,
         ui_heartbeat,
         pty_sessions,
         stage_hub,
+        Some(on_card_staged),
         move |command| {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let timed_out = Arc::new(AtomicBool::new(false));
@@ -26234,7 +26249,8 @@ mod tests {
     }
 
     #[test]
-    fn floating_picker_key_handler_dismisses_on_escape_blocks_pty_typing_and_passes_cmd_shortcuts() {
+    fn floating_picker_key_handler_dismisses_on_escape_blocks_pty_typing_and_passes_cmd_shortcuts()
+    {
         let plain = key_modifiers(false, false, false, false);
         let cmd_only = key_modifiers(true, false, false, false);
         let cmd_shift = key_modifiers(true, false, false, true);
@@ -27990,15 +28006,9 @@ command = "true"
 
         assert_eq!(CLOSE_BUTTON_HOLD_DURATION, Duration::from_millis(400));
         assert!((hold.progress_at(start) - 0.0).abs() < f32::EPSILON);
-        assert!(
-            (hold.progress_at(start + Duration::from_millis(200)) - 0.5).abs() < 0.001
-        );
-        assert!(
-            (hold.progress_at(start + Duration::from_millis(400)) - 1.0).abs() < f32::EPSILON
-        );
-        assert!(
-            (hold.progress_at(start + Duration::from_millis(650)) - 1.0).abs() < f32::EPSILON
-        );
+        assert!((hold.progress_at(start + Duration::from_millis(200)) - 0.5).abs() < 0.001);
+        assert!((hold.progress_at(start + Duration::from_millis(400)) - 1.0).abs() < f32::EPSILON);
+        assert!((hold.progress_at(start + Duration::from_millis(650)) - 1.0).abs() < f32::EPSILON);
         assert!(!hold.is_complete_at(start + Duration::from_millis(399)));
         assert!(hold.is_complete_at(start + Duration::from_millis(400)));
 

@@ -7063,3 +7063,140 @@ fn control_socket_peer_verification_checks_local_peertoken_and_rejects_untrusted
     assert!(validate_peer_code_signing(&signed_mux, &untrusted_peer).is_err());
     Ok(())
 }
+
+#[test]
+fn control_socket_pillar5_wire_names_prompt_user_approval_staging_and_policy_file() -> TestResult {
+    let tmp = ShortTempDir::new("pillar5-sock")?;
+    let sock_path = tmp.path().join("control.sock");
+    let sim = Arc::new(Mutex::new(SimControlServer::new_with_local_session()?));
+    let sim_for_listener = Arc::clone(&sim);
+    let staged_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let staged_ids_cb = Arc::clone(&staged_ids);
+
+    let policy = McpPolicy::with_tier(owo_mux_core::McpPolicyTier::Allow, false);
+    let listener = UnixControlListener::bind_with_approvals(
+        sock_path.clone(),
+        policy,
+        Arc::new(UiHeartbeat::new_now()),
+        Arc::new(|| {
+            Some(owo_mux_core::ActivePtyPidSnapshot {
+                root_pids: HashSet::new(),
+                session_by_root_pid: std::collections::HashMap::new(),
+            })
+        }),
+        None,
+        Some(Arc::new(move |card| {
+            if let Ok(mut ids) = staged_ids_cb.lock() {
+                ids.push(card.id.clone());
+            }
+        })),
+        move |cmd| {
+            let mut guard = sim_for_listener
+                .lock()
+                .map_err(|_| ControlError::ExecutionFailed("sim lock poisoned".into()))?;
+            guard.execute(cmd)
+        },
+    )?;
+
+    let mut stream = UnixStream::connect(&sock_path)?;
+    writeln!(
+        stream,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}"#
+    )?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let list_json = parse_json(&line)?;
+    let tool_names: Vec<&str> = list_json
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing tools array")?
+        .iter()
+        .filter_map(|t| t.get("name").and_then(JsonValue::as_str))
+        .collect();
+    assert!(tool_names.contains(&"owo_mux_get_state"));
+    assert!(tool_names.contains(&"owo_mux_request_orchestrate"));
+    assert!(tool_names.contains(&"owo_mux_get_approval"));
+    assert!(tool_names.iter().all(|n| n.starts_with("owo_mux_")));
+
+    line.clear();
+    writeln!(
+        stream,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"owo_mux_send_keys","arguments":{{"session_id":1,"text":"echo hello","enter":true}}}}}}"#
+    )?;
+    stream.flush()?;
+    reader.read_line(&mut line)?;
+    let staged_json = parse_json(&line)?;
+    let staged_result = staged_json
+        .get("result")
+        .ok_or("expected staged prompt_user_required result")?;
+    assert_eq!(
+        staged_result.get("status").and_then(JsonValue::as_str),
+        Some("prompt_user_required")
+    );
+    assert_eq!(
+        staged_result
+            .get("can_agent_self_approve")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let approval_id = staged_result
+        .get("approval_id")
+        .and_then(JsonValue::as_str)
+        .ok_or("missing approval_id")?
+        .to_string();
+    assert_eq!(
+        staged_ids
+            .lock()
+            .map_err(|_| "staged_ids lock poisoned")?
+            .as_slice(),
+        std::slice::from_ref(&approval_id)
+    );
+
+    line.clear();
+    writeln!(
+        stream,
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"owo_mux_get_approval","arguments":{{"approval_id":"{approval_id}"}}}}}}"#
+    )?;
+    stream.flush()?;
+    reader.read_line(&mut line)?;
+    let polled_json = parse_json(&line)?;
+    assert_eq!(
+        polled_json
+            .get("result")
+            .and_then(|r| r.get("status"))
+            .and_then(JsonValue::as_str),
+        Some("pending")
+    );
+
+    let queue_arc = listener.approvals();
+    let denied = queue_arc
+        .lock()
+        .map_err(|_| "approvals lock poisoned")?
+        .resolve_at(
+            &approval_id,
+            owo_mux_core::ApprovalDecision::Deny,
+            owo_mux_core::current_epoch_ms(),
+        )?;
+    assert!(denied.approved_action.is_none());
+
+    line.clear();
+    writeln!(
+        stream,
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"owo_mux_get_approval","arguments":{{"approval_id":"{approval_id}"}}}}}}"#
+    )?;
+    stream.flush()?;
+    reader.read_line(&mut line)?;
+    let denied_json = parse_json(&line)?;
+    assert_eq!(
+        denied_json
+            .get("result")
+            .and_then(|r| r.get("status"))
+            .and_then(JsonValue::as_str),
+        Some("denied")
+    );
+
+    Ok(())
+}

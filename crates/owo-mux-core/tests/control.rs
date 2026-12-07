@@ -316,56 +316,56 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
 
     assert_eq!(tool_names.len(), 50);
     for expected in [
-        "get_state",
-        "get_settings",
-        "update_settings",
-        "list_terminal_themes",
-        "import_ghostty_config",
-        "send_toast",
-        "dismiss_toasts",
-        "navigate_ui",
-        "toggle_debug_hud",
-        "run_debug_benchmark",
-        "list_panels",
-        "toggle_panel",
-        "reset_layout",
-        "open_artifact",
-        "close_artifact",
-        "open_ui_surface",
-        "close_center_view",
-        "register_wasm_panel",
-        "reload_panel",
-        "set_layout",
-        "set_theme",
-        "create_palette",
-        "list_palettes",
-        "delete_palette",
-        "create_ambient",
-        "list_ambients",
-        "delete_ambient",
-        "create_buddy_sprite",
-        "list_buddy_sprites",
-        "delete_buddy_sprite",
-        "get_keep_alive_status",
-        "toggle_keep_alive",
-        "set_keep_alive_popover",
-        "set_buddy_species",
-        "set_buddy_sprite",
-        "set_buddy_note",
-        "list_sessions",
-        "get_session_status",
-        "register_external_app_session",
-        "release_external_app_session",
-        "set_session_status",
-        "get_session_stage_rect",
-        "list_configured_apps",
-        "focus_session",
-        "cycle_session",
-        "focus_next_attention",
-        "activate",
-        "list_tickets",
-        "set_ticket_filter",
-        "focus_ticket",
+        "owo_mux_get_state",
+        "owo_mux_get_settings",
+        "owo_mux_update_settings",
+        "owo_mux_list_terminal_themes",
+        "owo_mux_import_ghostty_config",
+        "owo_mux_send_toast",
+        "owo_mux_dismiss_toasts",
+        "owo_mux_navigate_ui",
+        "owo_mux_toggle_debug_hud",
+        "owo_mux_run_debug_benchmark",
+        "owo_mux_list_panels",
+        "owo_mux_toggle_panel",
+        "owo_mux_reset_layout",
+        "owo_mux_open_artifact",
+        "owo_mux_close_artifact",
+        "owo_mux_open_ui_surface",
+        "owo_mux_close_center_view",
+        "owo_mux_register_wasm_panel",
+        "owo_mux_reload_panel",
+        "owo_mux_set_layout",
+        "owo_mux_set_theme",
+        "owo_mux_create_palette",
+        "owo_mux_list_palettes",
+        "owo_mux_delete_palette",
+        "owo_mux_create_ambient",
+        "owo_mux_list_ambients",
+        "owo_mux_delete_ambient",
+        "owo_mux_create_buddy_sprite",
+        "owo_mux_list_buddy_sprites",
+        "owo_mux_delete_buddy_sprite",
+        "owo_mux_get_keep_alive_status",
+        "owo_mux_toggle_keep_alive",
+        "owo_mux_set_keep_alive_popover",
+        "owo_mux_set_buddy_species",
+        "owo_mux_set_buddy_sprite",
+        "owo_mux_set_buddy_note",
+        "owo_mux_list_sessions",
+        "owo_mux_get_session_status",
+        "owo_mux_register_external_app_session",
+        "owo_mux_release_external_app_session",
+        "owo_mux_set_session_status",
+        "owo_mux_get_session_stage_rect",
+        "owo_mux_list_configured_apps",
+        "owo_mux_focus_session",
+        "owo_mux_cycle_session",
+        "owo_mux_focus_next_attention",
+        "owo_mux_activate",
+        "owo_mux_list_tickets",
+        "owo_mux_set_ticket_filter",
+        "owo_mux_focus_ticket",
     ] {
         assert!(
             tool_names.contains(&expected),
@@ -373,22 +373,22 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         );
     }
     for forbidden in [
-        "create_session",
-        "dispatch_ticket",
-        "open_ticket_launcher",
-        "select_launcher_host",
-        "select_launcher_agent",
-        "confirm_ticket_launcher",
-        "cancel_ticket_launcher",
-        "send_keys",
-        "close_session",
-        "read_terminal",
-        "capture_screenshot",
-        "launch_configured_app",
-        "add_remote_host",
-        "remove_remote_host",
-        "manage_addon",
-        "quit",
+        "owo_mux_create_session",
+        "owo_mux_dispatch_ticket",
+        "owo_mux_open_ticket_launcher",
+        "owo_mux_select_launcher_host",
+        "owo_mux_select_launcher_agent",
+        "owo_mux_confirm_ticket_launcher",
+        "owo_mux_cancel_ticket_launcher",
+        "owo_mux_send_keys",
+        "owo_mux_close_session",
+        "owo_mux_read_terminal",
+        "owo_mux_capture_screenshot",
+        "owo_mux_launch_configured_app",
+        "owo_mux_add_remote_host",
+        "owo_mux_remove_remote_host",
+        "owo_mux_manage_addon",
+        "owo_mux_quit",
     ] {
         assert!(
             !tool_names.contains(&forbidden),
@@ -412,21 +412,21 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .collect();
     assert_eq!(opt_in_names.len(), 66);
     for orchestrate_tool in [
-        "create_session",
-        "dispatch_ticket",
-        "open_ticket_launcher",
-        "select_launcher_host",
-        "select_launcher_agent",
-        "confirm_ticket_launcher",
-        "cancel_ticket_launcher",
-        "send_keys",
-        "close_session",
-        "read_terminal",
-        "capture_screenshot",
-        "add_remote_host",
-        "remove_remote_host",
-        "manage_addon",
-        "quit",
+        "owo_mux_create_session",
+        "owo_mux_dispatch_ticket",
+        "owo_mux_open_ticket_launcher",
+        "owo_mux_select_launcher_host",
+        "owo_mux_select_launcher_agent",
+        "owo_mux_confirm_ticket_launcher",
+        "owo_mux_cancel_ticket_launcher",
+        "owo_mux_send_keys",
+        "owo_mux_close_session",
+        "owo_mux_read_terminal",
+        "owo_mux_capture_screenshot",
+        "owo_mux_add_remote_host",
+        "owo_mux_remove_remote_host",
+        "owo_mux_manage_addon",
+        "owo_mux_quit",
     ] {
         assert!(opt_in_names.contains(&orchestrate_tool));
     }
@@ -1205,7 +1205,7 @@ fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> T
         .ok_or("missing tools")?;
     let create_tool = tools
         .iter()
-        .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("create_session"))
+        .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("owo_mux_create_session"))
         .ok_or("missing create_session")?;
     assert_eq!(
         create_tool
@@ -1219,7 +1219,7 @@ fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> T
     );
     let note_tool = tools
         .iter()
-        .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("set_buddy_note"))
+        .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("owo_mux_set_buddy_note"))
         .ok_or("missing set_buddy_note")?;
     assert_eq!(
         note_tool
@@ -5118,9 +5118,10 @@ fn custom_asset_mcp_tools_are_customize_tier_and_support_full_crud_and_activatio
         .filter_map(|item| item.get("name").and_then(JsonValue::as_str))
         .collect();
     for tool_name in asset_tools {
+        let canonical = owo_mux_core::canonical_mcp_tool_name(tool_name);
         assert!(
-            tool_names.contains(&tool_name),
-            "default customize-tier tools/list must advertise {tool_name}"
+            tool_names.contains(&canonical.as_str()),
+            "default customize-tier tools/list must advertise {canonical}"
         );
     }
 
@@ -6524,9 +6525,9 @@ fn open_ui_surface_opens_webview_sessions_refocuses_existing_and_rejects_bad_inp
         .and_then(|r| r.get("tools"))
         .and_then(JsonValue::as_array)
         .and_then(|tools| {
-            tools
-                .iter()
-                .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("open_ui_surface"))
+            tools.iter().find(|t| {
+                t.get("name").and_then(JsonValue::as_str) == Some("owo_mux_open_ui_surface")
+            })
         })
         .and_then(|t| t.get("inputSchema"))
         .and_then(|s| s.get("properties"))
@@ -6660,7 +6661,7 @@ fn mcp_debug_mode_defaults_off_toggles_in_customize_tier_and_exposes_in_get_stat
         .ok_or("missing tools array in tools/list")?;
     let update_tool = tools
         .iter()
-        .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("update_settings"))
+        .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("owo_mux_update_settings"))
         .ok_or("missing update_settings tool descriptor")?;
     let debug_prop = update_tool
         .get("inputSchema")
@@ -6858,13 +6859,11 @@ fn mcp_debug_hud_and_benchmark_gate_fail_closed_and_track_state() -> TestResult 
     assert!(
         tools
             .iter()
-            .any(|t| t.get("name").and_then(JsonValue::as_str) == Some("toggle_debug_hud"))
+            .any(|t| t.get("name").and_then(JsonValue::as_str) == Some("owo_mux_toggle_debug_hud"))
     );
-    assert!(
-        tools
-            .iter()
-            .any(|t| t.get("name").and_then(JsonValue::as_str) == Some("run_debug_benchmark"))
-    );
+    assert!(tools.iter().any(|t| {
+        t.get("name").and_then(JsonValue::as_str) == Some("owo_mux_run_debug_benchmark")
+    }));
 
     Ok(())
 }
@@ -8112,5 +8111,330 @@ fn external_app_surface_session_mcp_upsert_validation_and_focus_routing() -> Tes
                 .and_then(JsonValue::as_str)
                 == Some("print/jobs")
     }));
+    Ok(())
+}
+
+#[test]
+fn pillar5_canonical_owo_mux_wire_names_and_backwards_compat_aliases() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
+
+    let list_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    )?;
+    let tools = list_resp
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing tools array")?;
+    assert!(!tools.is_empty());
+    for tool in tools {
+        let name = tool
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing tool name")?;
+        assert!(
+            name.starts_with(owo_mux_core::MCP_TOOL_PREFIX),
+            "every advertised MCP wire name must start with owo_mux_: got {name}"
+        );
+    }
+
+    let canonical_state = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"owo_mux_get_state","arguments":{}}}"#,
+    )?)?;
+    assert!(canonical_state.get("sessions").is_some());
+
+    let legacy_state = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_state","arguments":{}}}"#,
+    )?)?;
+    assert!(legacy_state.get("sessions").is_some());
+
+    let socket_list = owo_mux_core::parse_json(&owo_mux_core::handle_control_socket_line(
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+        McpPolicy::default(),
+        |_cmd| Err(ControlError::ExecutionFailed("should not dispatch".into())),
+    ))?;
+    let socket_tools = socket_list
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing control.sock tools/list array")?;
+    assert!(socket_tools.iter().all(|t| {
+        t.get("name")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|n| n.starts_with("owo_mux_"))
+    }));
+
+    Ok(())
+}
+
+#[test]
+fn pillar5_mcp_policy_toml_fail_closed_parsing_and_permission_checks() -> TestResult {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "owo-mux-policy-test-{}",
+        owo_mux_core::current_epoch_ms()
+    ));
+    fs::create_dir_all(&tmp_dir)?;
+
+    let missing_path = tmp_dir.join("does-not-exist.toml");
+    assert_eq!(
+        owo_mux_core::load_mcp_policy_from_path(&missing_path),
+        owo_mux_core::McpPolicyLoadOutcome::Missing
+    );
+
+    let policy_path = tmp_dir.join("mcp-policy.toml");
+    let valid_toml = "\
+schema_version = 1
+default_action = \"off\"
+fail_closed_on_invalid = true
+immutable_via_mcp = true
+
+[services.mux]
+mode = \"prompt-user\"
+allow_orchestrate = false
+deny_pty_descendants = true
+verify_peer_token = true
+
+[services.control]
+mode = \"prompt-user\"
+require_approval_for_writes = true
+";
+    fs::write(&policy_path, valid_toml)?;
+    #[cfg(unix)]
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600))?;
+
+    let loaded = owo_mux_core::load_mcp_policy_from_path(&policy_path);
+    match &loaded {
+        owo_mux_core::McpPolicyLoadOutcome::Loaded(file) => {
+            assert_eq!(file.schema_version, 1);
+            assert_eq!(file.default_action, owo_mux_core::McpPolicyTier::Off);
+            assert_eq!(file.mux_mode, owo_mux_core::McpPolicyTier::PromptUser);
+            assert!(!file.allow_orchestrate);
+            assert!(file.deny_pty_descendants);
+            assert!(file.verify_peer_token);
+        }
+        other => return Err(format!("expected Loaded, got {other:?}").into()),
+    }
+
+    let effective = McpPolicy::from_policy_file(&loaded, false, false);
+    assert_eq!(effective.tier, owo_mux_core::McpPolicyTier::PromptUser);
+    assert!(effective.prompt_user_staging);
+    assert_eq!(
+        effective.evaluate_tier(CapabilityTier::Read),
+        owo_mux_core::McpPolicyDecision::Allow
+    );
+    assert_eq!(
+        effective.evaluate_tier(CapabilityTier::Customize),
+        owo_mux_core::McpPolicyDecision::PromptUser
+    );
+    assert_eq!(
+        effective.evaluate_tier(CapabilityTier::Orchestrate),
+        owo_mux_core::McpPolicyDecision::PromptUser
+    );
+
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644))?;
+        let bad_mode = owo_mux_core::load_mcp_policy_from_path(&policy_path);
+        assert!(
+            matches!(
+                bad_mode,
+                owo_mux_core::McpPolicyLoadOutcome::FailedClosed { .. }
+            ),
+            "0644 mcp-policy.toml must fail closed"
+        );
+        let failed_policy = McpPolicy::from_policy_file(&bad_mode, true, true);
+        assert_eq!(failed_policy.tier, owo_mux_core::McpPolicyTier::Off);
+        assert!(!failed_policy.allow_orchestrate);
+        assert_eq!(
+            failed_policy.evaluate_tier(CapabilityTier::Read),
+            owo_mux_core::McpPolicyDecision::Deny
+        );
+
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600))?;
+        let link_path = tmp_dir.join("symlink-policy.toml");
+        std::os::unix::fs::symlink(&policy_path, &link_path)?;
+        let symlink_outcome = owo_mux_core::load_mcp_policy_from_path(&link_path);
+        assert!(
+            matches!(
+                symlink_outcome,
+                owo_mux_core::McpPolicyLoadOutcome::FailedClosed { .. }
+            ),
+            "symlinked mcp-policy.toml must fail closed"
+        );
+    }
+
+    for malformed in [
+        "schema_version = 2\ndefault_action = \"off\"\n",
+        "schema_version = 1\ndefault_action = \"invalid\"\n",
+        "schema_version = 1\ndefault_action = \"off\"\nfail_closed_on_invalid = false\n",
+        "schema_version = 1\ndefault_action = \"off\"\nimmutable_via_mcp = false\n",
+        "schema_version = 1\ndefault_action = \"allow\"\n[services.mux]\nallow_orchestrate = true\n",
+        "schema_version = 1\ndefault_action = \"off\"\n[services.mux]\nmode = \"allow\"\nunknown_key = true\n",
+        "not valid toml line without equals",
+    ] {
+        assert!(
+            owo_mux_core::parse_mcp_policy_toml(malformed).is_err(),
+            "malformed policy must fail closed: {malformed}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+#[test]
+fn pillar5_prompt_user_stages_micro_approval_cards_and_fails_closed_on_cancel() -> TestResult {
+    let sim = SimControlServer::new_with_local_session()?;
+    let policy = McpPolicy::with_tier(owo_mux_core::McpPolicyTier::Allow, false);
+    let mut server = McpServer::new(policy, sim);
+
+    let list_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    )?;
+    let tool_names: Vec<&str> = list_resp
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing tools")?
+        .iter()
+        .filter_map(|t| t.get("name").and_then(JsonValue::as_str))
+        .collect();
+    assert!(tool_names.contains(&"owo_mux_request_orchestrate"));
+    assert!(tool_names.contains(&"owo_mux_get_approval"));
+    assert!(tool_names.contains(&"owo_mux_create_session"));
+
+    let staged_send = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"owo_mux_send_keys","arguments":{"session_id":1,"text":"echo hi","enter":true}}}"#,
+    )?)?;
+    assert_eq!(
+        staged_send.get("status").and_then(JsonValue::as_str),
+        Some("prompt_user_required")
+    );
+    assert_eq!(
+        staged_send
+            .get("can_agent_self_approve")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        staged_send.get("ui_surface").and_then(JsonValue::as_str),
+        Some("approve")
+    );
+    let send_approval_id = staged_send
+        .get("approval_id")
+        .and_then(JsonValue::as_str)
+        .ok_or("missing approval_id")?
+        .to_string();
+
+    let polled = extract_tool_payload(&call_mcp(
+        &mut server,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"owo_mux_get_approval","arguments":{{"approval_id":"{send_approval_id}"}}}}}}"#
+        ),
+    )?)?;
+    assert_eq!(
+        polled.get("status").and_then(JsonValue::as_str),
+        Some("pending")
+    );
+    assert_eq!(
+        polled
+            .get("can_agent_self_approve")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let denied =
+        server.resolve_approval(&send_approval_id, owo_mux_core::ApprovalDecision::Deny)?;
+    assert!(denied.is_none());
+    assert!(
+        server
+            .resolve_approval(&send_approval_id, owo_mux_core::ApprovalDecision::Approve)
+            .is_err()
+    );
+
+    let staged_orch = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"owo_mux_request_orchestrate","arguments":{"reason":"Run parallel worker pane"}}}"#,
+    )?)?;
+    assert_eq!(
+        staged_orch.get("status").and_then(JsonValue::as_str),
+        Some("prompt_user_required")
+    );
+    let orch_approval_id = staged_orch
+        .get("approval_id")
+        .and_then(JsonValue::as_str)
+        .ok_or("missing orch approval_id")?
+        .to_string();
+    assert!(!server.policy().allow_orchestrate);
+
+    let approved =
+        server.resolve_approval(&orch_approval_id, owo_mux_core::ApprovalDecision::Approve)?;
+    assert!(approved.is_some());
+    assert!(server.policy().allow_orchestrate);
+
+    let direct_create = extract_tool_payload(&call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"owo_mux_create_session","arguments":{"title":"approved-worker"}}}"#,
+    )?)?;
+    assert!(direct_create.get("session_id").is_some());
+
+    let mut read_only_server = McpServer::new(
+        McpPolicy::with_tier(owo_mux_core::McpPolicyTier::ReadOnly, true),
+        SimControlServer::new_with_local_session()?,
+    );
+    let ro_list = call_mcp(
+        &mut read_only_server,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#,
+    )?;
+    let ro_names: Vec<&str> = ro_list
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing ro tools")?
+        .iter()
+        .filter_map(|t| t.get("name").and_then(JsonValue::as_str))
+        .collect();
+    assert!(ro_names.contains(&"owo_mux_get_state"));
+    assert!(!ro_names.contains(&"owo_mux_set_theme"));
+    assert!(!ro_names.contains(&"owo_mux_create_session"));
+
+    let mut off_server = McpServer::new(
+        McpPolicy::with_tier(owo_mux_core::McpPolicyTier::Off, true),
+        SimControlServer::new_with_local_session()?,
+    );
+    let off_list = call_mcp(
+        &mut off_server,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#,
+    )?;
+    assert_eq!(
+        off_list
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(0)
+    );
+    let off_call = call_mcp(
+        &mut off_server,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"owo_mux_get_state","arguments":{}}}"#,
+    )?;
+    assert_eq!(
+        off_call
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
     Ok(())
 }
