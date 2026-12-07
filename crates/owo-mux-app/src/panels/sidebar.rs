@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, FontWeight, ImageSource,
     MouseButton, SharedString, Window, canvas, div, img, point, prelude::*, pulsating_between, px,
-    rgb, rgba,
+    relative, rgb, rgba,
 };
 use owo_mux_core::{
     CockpitController, ContextUsageLevel, Host, HostId, HostKind, PanelSlot, Session, SessionId,
@@ -2542,6 +2542,7 @@ pub(crate) fn render_sidebar_panel(
     active_rename: Option<&InlineSidebarRename>,
     active_picker_session_id: Option<SessionId>,
     active_drag: Option<&SessionDragReorderState>,
+    active_close_hold: Option<(SessionId, f32)>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
     right_drawer_hidden: bool,
     now_ms: u64,
@@ -2742,6 +2743,15 @@ pub(crate) fn render_sidebar_panel(
 
         let is_dragged_item =
             active_visual_drag.is_some_and(|drag| drag.is_dragging_session(session_id));
+        let close_hold_progress = active_close_hold
+            .and_then(|(held_id, progress)| (held_id == session_id).then_some(progress));
+        let close_glyph_color = match close_hold_progress {
+            Some(progress) if progress >= 0.5 => {
+                theme::contrasting_foreground_for_bg(colors.status_error)
+            }
+            Some(_) => colors.text_primary,
+            None => colors.text_muted,
+        };
 
         let row = div()
             .id(SharedString::from(format!(
@@ -2841,23 +2851,62 @@ pub(crate) fn render_sidebar_panel(
                                 "close-session-{}",
                                 session_id.raw()
                             )))
+                            .relative()
+                            .overflow_hidden()
                             .px_1()
                             .rounded_sm()
                             .text_xs()
-                            .text_color(rgb(colors.text_muted))
-                            .hover(|style| {
-                                style
-                                    .bg(rgb(colors.bg_surface))
-                                    .text_color(rgb(colors.text_primary))
+                            .text_color(rgb(close_glyph_color))
+                            .when(close_hold_progress.is_some(), |el| {
+                                el.bg(rgb(colors.bg_surface))
+                            })
+                            .when(close_hold_progress.is_none(), |el| {
+                                el.hover(|style| {
+                                    style
+                                        .bg(rgb(colors.bg_surface))
+                                        .text_color(rgb(colors.text_primary))
+                                })
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |shell, _, window, cx| {
                                     cx.stop_propagation();
-                                    shell.close_session_by_id(session_id, window, cx);
+                                    shell.begin_close_session_button_press(session_id, window, cx);
                                 }),
                             )
-                            .child("×"),
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, window, cx| {
+                                    if shell.finish_close_session_button_release(
+                                        session_id, window, cx,
+                                    ) {
+                                        cx.stop_propagation();
+                                    }
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, _window, cx| {
+                                    shell.cancel_close_session_button_hold(Some(session_id), cx);
+                                }),
+                            )
+                            .on_hover(cx.listener(move |shell, hovered: &bool, _window, cx| {
+                                if !hovered {
+                                    shell.cancel_close_session_button_hold(Some(session_id), cx);
+                                }
+                            }))
+                            .when_some(close_hold_progress, |el, progress| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .bottom_0()
+                                        .h(relative(progress))
+                                        .bg(rgb(colors.status_error)),
+                                )
+                            })
+                            .child(div().relative().child("×")),
                     ),
             )
             .when(is_group_target, |el| {

@@ -1126,6 +1126,10 @@ pub struct CockpitShell {
     selected_kanban_ticket_id: Option<TicketId>,
     /// Pending interactive Session close confirmation dialog, present only while awaiting user Cancel/Confirm.
     close_confirm_modal: Option<CloseSessionConfirmModal>,
+    /// Active press-and-hold state on a Sidebar Session `×` button (`#457`), present only while held.
+    close_button_hold: Option<CloseButtonHoldState>,
+    /// Monotonic generation counter invalidating stale `on_next_frame` callbacks for `close_button_hold`.
+    close_button_hold_generation: u64,
     /// `true` while the multi-line paste prompt is open; the macOS sheet opens a tick later, so without it a quick double Cmd+V pastes twice.
     paste_confirm_pending: bool,
     /// Live per-Host telemetry state for the built-in `owo-mux://system-monitor` WebView Session.
@@ -1573,6 +1577,7 @@ impl CockpitShell {
                 shell.close_command_palette_on_blur();
                 shell.terminal_selection.end_interaction();
                 shell.sidebar_drag = None;
+                shell.close_button_hold = None;
                 shell.sidebar_context_menu = None;
                 shell.buddy_picker = None;
                 shell.tickets.dismiss_runbook_popover();
@@ -1946,6 +1951,8 @@ impl CockpitShell {
             command_palette: None,
             selected_kanban_ticket_id: None,
             close_confirm_modal: None,
+            close_button_hold: None,
+            close_button_hold_generation: 0,
             paste_confirm_pending: false,
             system_monitor: None,
             system_monitor_poll_task: None,
@@ -2220,7 +2227,11 @@ impl CockpitShell {
         let (power_env_wakeup_signal, _power_env_wakeup_rx) = wakeup_channel();
 
         let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
-            shell.window_is_active = window.is_window_active();
+            let is_active = window.is_window_active();
+            shell.window_is_active = is_active;
+            if !is_active {
+                shell.close_button_hold = None;
+            }
             cx.notify();
         });
 
@@ -2426,6 +2437,8 @@ impl CockpitShell {
             command_palette: None,
             selected_kanban_ticket_id: None,
             close_confirm_modal: None,
+            close_button_hold: None,
+            close_button_hold_generation: 0,
             paste_confirm_pending: false,
             system_monitor: None,
             system_monitor_poll_task: None,
@@ -6575,6 +6588,7 @@ impl CockpitShell {
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
         self.sidebar_drag = None;
+        self.close_button_hold = None;
         self.dismiss_artifact_hover_preview_internal();
         let cleared_confirm =
             clear_close_confirm_for_session(&mut self.close_confirm_modal, session_id);
@@ -6708,6 +6722,7 @@ impl CockpitShell {
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
         self.sidebar_drag = None;
+        self.close_button_hold = None;
         self.terminal_selection.dismiss_context_menu();
         self.hovered_terminal_link = None;
         self.tickets.dismiss_runbook_popover();
@@ -6746,6 +6761,112 @@ impl CockpitShell {
                 cx.notify();
             }
             InteractiveCloseDecision::IgnoreMissing => {}
+        }
+    }
+
+    /// Handles `MouseDown(Left)` on a Sidebar Session `×` button (`#457`).
+    ///
+    /// Closes immediately when `confirm_close_session` is disabled; otherwise starts a 400 ms hold
+    /// that fills the button and closes immediately upon completion without opening the modal.
+    pub(crate) fn begin_close_session_button_press(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.app_settings.confirm_close_session {
+            self.close_button_hold = None;
+            self.close_session_by_id(session_id, window, cx);
+            return;
+        }
+        if self.runtime.controller().session(session_id).is_none() {
+            return;
+        }
+        self.close_button_hold_generation = self.close_button_hold_generation.wrapping_add(1);
+        let generation = self.close_button_hold_generation;
+        self.close_button_hold = Some(CloseButtonHoldState::new(
+            session_id,
+            Instant::now(),
+            generation,
+        ));
+        self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+        arm_close_button_hold_frame(window, cx.entity().downgrade(), generation);
+    }
+
+    /// Handles `MouseUp(Left)` on a Sidebar Session `×` button (`#457`).
+    ///
+    /// Returns `true` when an active hold for `session_id` was consumed so the caller only stops
+    /// propagation for real close-button interactions (leaving unrelated terminal drags intact).
+    pub(crate) fn finish_close_session_button_release(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match release_close_button_hold(&mut self.close_button_hold, session_id, Instant::now()) {
+            CloseButtonHoldRelease::Ignored => false,
+            CloseButtonHoldRelease::ShortClick(target_id) => {
+                self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                self.close_session_by_id(target_id, window, cx);
+                true
+            }
+            CloseButtonHoldRelease::Completed(target_id) => {
+                if self.runtime.controller().session(target_id).is_some() {
+                    let _ = self.close_session_inner(target_id, Some(window), true, cx);
+                    cx.notify();
+                } else {
+                    self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                }
+                true
+            }
+        }
+    }
+
+    /// Cancels an active Sidebar `×` hold without closing or opening the confirmation modal (`#457`).
+    pub(crate) fn cancel_close_session_button_hold(
+        &mut self,
+        session_id: Option<SessionId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if cancel_close_button_hold(&mut self.close_button_hold, session_id) {
+            self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advances an active Sidebar `×` hold by one display frame; returns `true` while another frame is needed.
+    fn close_button_hold_frame(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let can_continue = self.window_is_active
+            && window.is_window_active()
+            && !self.has_open_modal_overlay();
+        match tick_close_button_hold(
+            &mut self.close_button_hold,
+            generation,
+            can_continue,
+            |id| self.runtime.controller().session(id).is_some(),
+            Instant::now(),
+        ) {
+            CloseButtonHoldTick::Idle => false,
+            CloseButtonHoldTick::Holding => {
+                self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                true
+            }
+            CloseButtonHoldTick::Complete(session_id) => {
+                let _ = self.close_session_inner(session_id, Some(window), true, cx);
+                cx.notify();
+                false
+            }
+            CloseButtonHoldTick::Cancelled => {
+                self.notify_panels(PanelDirtyMask::SIDEBAR, cx);
+                false
+            }
         }
     }
 
@@ -7376,6 +7497,7 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.sidebar_drag = None;
+        self.close_button_hold = None;
         self.terminal_selection.dismiss_context_menu();
         self.hovered_terminal_link = None;
         self.tickets.dismiss_runbook_popover();
@@ -8154,6 +8276,7 @@ impl CockpitShell {
                     };
                     self.sidebar_rename = None;
                     self.sidebar_drag = None;
+                    self.close_button_hold = None;
                     self.sidebar_context_menu = None;
                     self.buddy_picker = None;
                     self.terminal_selection.dismiss_context_menu();
@@ -10313,6 +10436,7 @@ impl CockpitShell {
             &mut self.sidebar_context_menu,
         );
         self.sidebar_drag = None;
+        self.close_button_hold = None;
         self.terminal_selection.dismiss_context_menu();
         self.artifact_panel.invalidate_bounds();
         self.persist_sessions_now();
@@ -15873,6 +15997,9 @@ impl CockpitShell {
             cx.notify();
             return;
         }
+        if event.button == MouseButton::Left && self.cancel_close_session_button_hold(None, cx) {
+            return;
+        }
         if self.handle_sidebar_drag_mouse_up(event, window, cx) {
             return;
         }
@@ -19891,6 +20018,10 @@ impl CockpitShell {
             .sidebar_drag
             .as_ref()
             .filter(|drag| is_sidebar_drag_valid(controller, drag));
+        let active_close_hold = self
+            .close_button_hold
+            .filter(|hold| controller.session(hold.session_id).is_some())
+            .map(|hold| (hold.session_id, hold.progress_at(Instant::now())));
         let menu_items = build_sidebar_menu_items(
             self.center_webview.open_tabs(),
             self.center_webview.active_view(),
@@ -19909,6 +20040,7 @@ impl CockpitShell {
             active_sidebar_rename,
             active_buddy_picker_session_id,
             active_sidebar_drag,
+            active_close_hold,
             &self.sidebar_item_spans,
             right_drawer_hidden,
             now_ms,
@@ -20827,6 +20959,9 @@ impl Render for CockpitShell {
                     if shell.sidebar_drag.take().is_some() {
                         changed = true;
                     }
+                    if shell.close_button_hold.take().is_some() {
+                        changed = true;
+                    }
                     if shell.tickets.dismiss_runbook_popover() {
                         changed = true;
                     }
@@ -20853,6 +20988,9 @@ impl Render for CockpitShell {
                         changed = true;
                     }
                     if shell.sidebar_drag.take().is_some() {
+                        changed = true;
+                    }
+                    if shell.close_button_hold.take().is_some() {
                         changed = true;
                     }
                     if shell.tickets.dismiss_runbook_popover() {
@@ -23025,6 +23163,131 @@ fn drag_autoscroll_tick(lines: isize, since_last: Option<Duration>) -> DragAutos
             dirty: scroll_dirty_mask(false),
         }
     }
+}
+
+/// Hold duration required on a Sidebar Session `×` button to bypass close confirmation (`#457`).
+const CLOSE_BUTTON_HOLD_DURATION: Duration = Duration::from_millis(400);
+
+/// Active press-and-hold state on a Sidebar Session `×` button (`#457`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CloseButtonHoldState {
+    session_id: SessionId,
+    started_at: Instant,
+    generation: u64,
+}
+
+impl CloseButtonHoldState {
+    fn new(session_id: SessionId, started_at: Instant, generation: u64) -> Self {
+        Self {
+            session_id,
+            started_at,
+            generation,
+        }
+    }
+
+    fn progress_at(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        (elapsed.as_secs_f32() / CLOSE_BUTTON_HOLD_DURATION.as_secs_f32()).clamp(0.0, 1.0)
+    }
+
+    fn is_complete_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= CLOSE_BUTTON_HOLD_DURATION
+    }
+}
+
+/// Frame-tick outcome for an active Sidebar `×` press-and-hold gesture (`#457`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseButtonHoldTick {
+    Idle,
+    Holding,
+    Complete(SessionId),
+    Cancelled,
+}
+
+/// Release outcome for `MouseUp(Left)` on a Sidebar Session `×` button (`#457`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseButtonHoldRelease {
+    Ignored,
+    ShortClick(SessionId),
+    Completed(SessionId),
+}
+
+fn tick_close_button_hold(
+    hold: &mut Option<CloseButtonHoldState>,
+    generation: u64,
+    can_continue: bool,
+    session_exists: impl FnOnce(SessionId) -> bool,
+    now: Instant,
+) -> CloseButtonHoldTick {
+    let Some(active) = *hold else {
+        return CloseButtonHoldTick::Idle;
+    };
+    if active.generation != generation {
+        return CloseButtonHoldTick::Idle;
+    }
+    if !can_continue || !session_exists(active.session_id) {
+        *hold = None;
+        return CloseButtonHoldTick::Cancelled;
+    }
+    if active.is_complete_at(now) {
+        *hold = None;
+        return CloseButtonHoldTick::Complete(active.session_id);
+    }
+    CloseButtonHoldTick::Holding
+}
+
+fn release_close_button_hold(
+    hold: &mut Option<CloseButtonHoldState>,
+    session_id: SessionId,
+    now: Instant,
+) -> CloseButtonHoldRelease {
+    let Some(active) = *hold else {
+        return CloseButtonHoldRelease::Ignored;
+    };
+    if active.session_id != session_id {
+        return CloseButtonHoldRelease::Ignored;
+    }
+    *hold = None;
+    if active.is_complete_at(now) {
+        CloseButtonHoldRelease::Completed(session_id)
+    } else {
+        CloseButtonHoldRelease::ShortClick(session_id)
+    }
+}
+
+fn cancel_close_button_hold(
+    hold: &mut Option<CloseButtonHoldState>,
+    session_id: Option<SessionId>,
+) -> bool {
+    match (*hold, session_id) {
+        (Some(active), Some(target)) if active.session_id == target => {
+            *hold = None;
+            true
+        }
+        (Some(_), None) => {
+            *hold = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Arms one `CVDisplayLink`-aligned frame for an active Sidebar `×` hold, re-arming strictly while held (0 Hz idle).
+fn arm_close_button_hold_frame(
+    window: &mut Window,
+    entity: gpui::WeakEntity<CockpitShell>,
+    generation: u64,
+) {
+    window.on_next_frame(move |window, cx| {
+        if matches!(
+            entity.update(cx, |shell, cx| {
+                shell.close_button_hold_frame(generation, window, cx)
+            }),
+            Ok(true)
+        ) {
+            arm_close_button_hold_frame(window, entity, generation);
+        }
+    });
 }
 
 /// Arms one `CVDisplayLink`-aligned frame of selection-drag autoscroll, re-arming while the shell asks for more.
@@ -27507,6 +27770,135 @@ command = "true"
             target_id
         ));
         assert!(stale_pending.is_none());
+    }
+
+    #[test]
+    fn close_button_hold_progress_tick_release_and_cancel_transitions() {
+        let target_id = SessionId::new(7);
+        let other_id = SessionId::new(8);
+        let start = Instant::now();
+        let hold = CloseButtonHoldState::new(target_id, start, 1);
+
+        assert_eq!(CLOSE_BUTTON_HOLD_DURATION, Duration::from_millis(400));
+        assert!((hold.progress_at(start) - 0.0).abs() < f32::EPSILON);
+        assert!(
+            (hold.progress_at(start + Duration::from_millis(200)) - 0.5).abs() < 0.001
+        );
+        assert!(
+            (hold.progress_at(start + Duration::from_millis(400)) - 1.0).abs() < f32::EPSILON
+        );
+        assert!(
+            (hold.progress_at(start + Duration::from_millis(650)) - 1.0).abs() < f32::EPSILON
+        );
+        assert!(!hold.is_complete_at(start + Duration::from_millis(399)));
+        assert!(hold.is_complete_at(start + Duration::from_millis(400)));
+
+        // Tick transitions: idle, stale generation, holding, blocked (blur/modal), missing session, completion.
+        let mut active: Option<CloseButtonHoldState> = None;
+        assert_eq!(
+            tick_close_button_hold(&mut active, 1, true, |_| true, start),
+            CloseButtonHoldTick::Idle
+        );
+
+        active = Some(hold);
+        assert_eq!(
+            tick_close_button_hold(
+                &mut active,
+                99,
+                true,
+                |_| true,
+                start + Duration::from_millis(500)
+            ),
+            CloseButtonHoldTick::Idle
+        );
+        assert_eq!(active, Some(hold));
+
+        assert_eq!(
+            tick_close_button_hold(
+                &mut active,
+                1,
+                true,
+                |id| id == target_id,
+                start + Duration::from_millis(150)
+            ),
+            CloseButtonHoldTick::Holding
+        );
+        assert_eq!(active, Some(hold));
+
+        assert_eq!(
+            tick_close_button_hold(
+                &mut active,
+                1,
+                false,
+                |id| id == target_id,
+                start + Duration::from_millis(450)
+            ),
+            CloseButtonHoldTick::Cancelled
+        );
+        assert!(active.is_none());
+
+        active = Some(hold);
+        assert_eq!(
+            tick_close_button_hold(
+                &mut active,
+                1,
+                true,
+                |_| false,
+                start + Duration::from_millis(200)
+            ),
+            CloseButtonHoldTick::Cancelled
+        );
+        assert!(active.is_none());
+
+        active = Some(hold);
+        assert_eq!(
+            tick_close_button_hold(
+                &mut active,
+                1,
+                true,
+                |id| id == target_id,
+                start + Duration::from_millis(400)
+            ),
+            CloseButtonHoldTick::Complete(target_id)
+        );
+        assert!(active.is_none());
+
+        // Release transitions: ignored when empty/mismatched, short click < 400ms, completed >= 400ms.
+        assert_eq!(
+            release_close_button_hold(&mut active, target_id, start),
+            CloseButtonHoldRelease::Ignored
+        );
+
+        active = Some(hold);
+        assert_eq!(
+            release_close_button_hold(&mut active, other_id, start + Duration::from_millis(100)),
+            CloseButtonHoldRelease::Ignored
+        );
+        assert_eq!(active, Some(hold));
+
+        assert_eq!(
+            release_close_button_hold(&mut active, target_id, start + Duration::from_millis(120)),
+            CloseButtonHoldRelease::ShortClick(target_id)
+        );
+        assert!(active.is_none());
+
+        active = Some(hold);
+        assert_eq!(
+            release_close_button_hold(&mut active, target_id, start + Duration::from_millis(400)),
+            CloseButtonHoldRelease::Completed(target_id)
+        );
+        assert!(active.is_none());
+
+        // Cancel transitions: empty, targeted mismatch, targeted match, unconditional.
+        assert!(!cancel_close_button_hold(&mut active, None));
+        active = Some(hold);
+        assert!(!cancel_close_button_hold(&mut active, Some(other_id)));
+        assert_eq!(active, Some(hold));
+        assert!(cancel_close_button_hold(&mut active, Some(target_id)));
+        assert!(active.is_none());
+        active = Some(hold);
+        assert!(cancel_close_button_hold(&mut active, None));
+        assert!(active.is_none());
     }
 
     #[test]
