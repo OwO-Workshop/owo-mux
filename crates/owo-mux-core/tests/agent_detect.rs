@@ -385,6 +385,32 @@ fn footer_statusline_piggyback_detects_agents_strictly_on_statusline_rows_withou
     let o4_scan = parse_footer_telemetry_and_agent(&o4_pipe_lines);
     assert_eq!(o4_scan.detected_agent, Some(DetectedAgentKind::Codex));
 
+    for codex_o_series in [
+        "o3 high · 84% left · ~/owo-mux",
+        "o3-pro · 70% left · ~/owo-mux",
+        "o4 · 90% left · ~/owo-mux",
+    ] {
+        let scan = parse_footer_telemetry_and_agent(&[codex_o_series.into()]);
+        assert_eq!(
+            scan.detected_agent,
+            Some(DetectedAgentKind::Codex),
+            "expected Codex detection for {codex_o_series:?}"
+        );
+    }
+
+    // Compiler flags (`-O3`), paths (`/o3/`), and identifiers (`o3.rs`) must NOT trigger Codex.
+    for non_codex in [
+        "cargo build -O3 · main",
+        "~/src/o3/mod.rs │ git status",
+        "o4_helper.rs │ 12 lines",
+    ] {
+        let scan = parse_footer_telemetry_and_agent(&[non_codex.into()]);
+        assert_eq!(
+            scan.detected_agent, None,
+            "expected no false positive for {non_codex:?}"
+        );
+    }
+
     let prose_doc_lines = vec![
         "Run claude, gemini, agy, or codex in your terminal.".into(),
         "Claude Code uses Opus 4.6 and Sonnet 4.6; Codex uses gpt-5.4.".into(),

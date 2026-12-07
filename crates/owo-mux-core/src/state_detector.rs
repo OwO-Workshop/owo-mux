@@ -1752,9 +1752,10 @@ fn is_bare_tui_prompt_line(trimmed: &str) -> bool {
     BARE_TUI_PROMPT_GLYPHS.contains(&inner)
 }
 
-/// Returns `true` when `lines[index]` is a coding-agent input box: a bare prompt glyph, or one holding a
-/// placeholder or unsent draft (`❯ Try "…"`) between horizontal rules, as Claude Code draws it. A multi-line or
-/// wrapped draft's indented continuation rows sit between the prompt row and the closing rule.
+/// Returns `true` when `lines[index]` is a coding-agent input box: a bare prompt glyph, one holding a
+/// placeholder or unsent draft (`❯ Try "…"`) between horizontal rules (as Claude Code draws it), or a
+/// borderless Codex composer (`› <placeholder or draft>`) directly above a Codex statusline row. A multi-line
+/// or wrapped draft's indented continuation rows sit between the prompt row and the closing rule or statusline.
 /// shortcut: a draft taller than the 14-row footer tail pushes its `❯` row out of view and reads Unknown; key on the closing rule and footer if that matters.
 /// Rules are only the heavy box glyphs Claude draws, so ASCII `---` around a `> quote` never reads as an input box.
 fn is_tui_input_prompt_line(lines: &[String], index: usize) -> bool {
@@ -1774,9 +1775,46 @@ fn is_tui_input_prompt_line(lines: &[String], index: usize) -> bool {
     };
     let has_content = |line: &&String| !line.trim().is_empty();
     let ends_draft = |line: &&String| has_content(line) && !line.starts_with(char::is_whitespace);
-    holds_text
+    if holds_text
         && is_rule(lines[..index].iter().rev().find(has_content))
         && is_rule(lines[index + 1..].iter().find(ends_draft))
+    {
+        return true;
+    }
+    trimmed
+        .strip_prefix('›')
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        && has_codex_statusline_below(&lines[index + 1..])
+}
+
+/// Returns `true` when `line` is a Codex CLI statusline row (`is_statusline_row` + Codex footer token).
+fn is_codex_statusline_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    crate::telemetry::is_statusline_row(&lower, &[])
+        && crate::agent_detect::classify_statusline_footer_line(&lower)
+            == Some(crate::agent_detect::DetectedAgentKind::Codex)
+}
+
+/// Returns `true` when a Codex statusline row appears below a borderless `› <text>` composer without
+/// intervening non-indented prose rows (allowing blank lines, wrapped continuations, and `?` shortcut hints).
+fn has_codex_statusline_below(below: &[String]) -> bool {
+    for line in below {
+        if is_codex_statusline_row(line) {
+            return true;
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && !line.starts_with(char::is_whitespace)
+            && !trimmed.starts_with('?')
+        {
+            return false;
+        }
+    }
+    false
 }
 
 /// Returns `true` when `trimmed` is an idle POSIX shell prompt ending with `%` or `$`.

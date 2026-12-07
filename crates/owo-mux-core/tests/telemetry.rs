@@ -1086,3 +1086,34 @@ fn runtime_preserves_last_good_footer_context_across_transient_overlays_and_clea
     );
     Ok(())
 }
+
+#[test]
+fn footer_percent_suffix_does_not_confuse_5h_or_7d_quota_left_with_context_percent() {
+    let quota_only = vec!["gpt-5.4 high · 5h 80% left · 7d 60% left · ~/code".to_string()];
+    assert_eq!(
+        parse_footer_telemetry(&quota_only).context_used_percent,
+        None,
+        "5h/7d quota % left must not be misread as context %"
+    );
+
+    let quota_colon_only = vec!["codex │ 5h: 75% left │ 7d: 40% used │ ~/code".to_string()];
+    assert_eq!(
+        parse_footer_telemetry(&quota_colon_only).context_used_percent,
+        None
+    );
+
+    let quota_then_context =
+        vec!["gpt-5.4 high · 5h 80% left · 7d 60% left · 42% left · ~/code".to_string()];
+    assert_eq!(
+        parse_footer_telemetry(&quota_then_context).context_used_percent,
+        Some(58),
+        "bare context % left after 5h/7d quota tokens must still parse"
+    );
+
+    let quota_then_explicit_context =
+        vec!["gpt-5.4 · 5h 80% left · 35% context left".to_string()];
+    assert_eq!(
+        parse_footer_telemetry(&quota_then_explicit_context).context_used_percent,
+        Some(65)
+    );
+}
