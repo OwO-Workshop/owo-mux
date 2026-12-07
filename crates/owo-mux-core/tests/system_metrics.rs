@@ -2352,9 +2352,8 @@ fn parses_claude_transcript_tail_and_loads_from_home_for_200k_and_1m_models() ->
 "#;
     let parsed_1m = parse_claude_transcript_tail(jsonl_1m).ok_or("expected claude 1m context")?;
     assert_eq!(parsed_1m.context_tokens, 200_000);
-    // The transcript never says which window Claude chose at runtime, so it stays unknown.
-    assert_eq!(parsed_1m.context_window, 0);
-    assert_eq!(parsed_1m.context_percent(), None);
+    assert_eq!(parsed_1m.context_window, 1_000_000);
+    assert_eq!(parsed_1m.context_percent(), Some(20));
     assert_eq!(parsed_1m.formatted_tokens, "200k");
     assert_eq!(parsed_1m.model_label.as_deref(), Some("Claude Opus 4.6"));
 
@@ -2362,8 +2361,8 @@ fn parses_claude_transcript_tail_and_loads_from_home_for_200k_and_1m_models() ->
     let parsed_200k =
         parse_claude_transcript_tail(jsonl_200k).ok_or("expected claude 200k context")?;
     assert_eq!(parsed_200k.context_tokens, 100_000);
-    assert_eq!(parsed_200k.context_window, 0);
-    assert_eq!(parsed_200k.context_percent(), None);
+    assert_eq!(parsed_200k.context_window, 200_000);
+    assert_eq!(parsed_200k.context_percent(), Some(50));
     assert_eq!(parsed_200k.formatted_tokens, "100k");
     assert_eq!(
         parsed_200k.model_label.as_deref(),
@@ -2581,17 +2580,20 @@ fn claude_panes_in_one_cwd_read_their_own_session_transcript() -> TestResult {
     .ok_or("expected claude view")?;
     assert!(
         view.plain_text()
-            .starts_with("Claude Opus 4.6 · ctx -- 10k"),
-        "unknown window must render ctx -- with tokens: {}",
+            .starts_with("Claude Opus 4.6 · ctx 1% 10k"),
+        "inferred 1M window must render ctx 1% with tokens: {}",
         view.plain_text()
     );
-    // When the transcript has no known window (`context_percent() == None`), preserve its token count alongside the statusline %.
+    // When a transcript has no known window (`context_percent() == None`), preserve its token count alongside the statusline %.
+    let mut unknown_window_snapshot = a.clone();
+    unknown_window_snapshot.context_window = 0;
+    unknown_window_snapshot.context_used_percent = 0;
     let with_statusline = merge_session_telemetry_with_structured(
         owo_mux_core::SessionTelemetry {
             context_used_percent: Some(42),
             ..Default::default()
         },
-        Some(&a),
+        Some(&unknown_window_snapshot),
     );
     assert_eq!(with_statusline.context_used_percent, Some(42));
     assert_eq!(with_statusline.context_tokens, Some(10_000));
@@ -3101,7 +3103,7 @@ fn executes_remote_agent_scripts_for_codex_claude_gemini_and_agy_without_prose_l
     let claude_ctx = claude_parsed
         .claude_context
         .ok_or("expected parsed remote claude context")?;
-    assert_eq!(claude_ctx.context_percent(), None);
+    assert_eq!(claude_ctx.context_percent(), Some(20));
     assert_eq!(claude_ctx.formatted_tokens, "200k");
     assert_eq!(claude_ctx.model_label.as_deref(), Some("Claude Opus 4.6"));
 
@@ -3341,4 +3343,263 @@ fn status_bar_folder_name_extracts_basename_and_respects_toggle() -> TestResult 
     );
 
     Ok(())
+}
+
+#[test]
+fn claude_context_window_infers_1m_and_200k_models_and_returns_zero_for_unknown() {
+    use owo_mux_core::claude_context_window_for_model;
+
+    assert_eq!(
+        claude_context_window_for_model(Some("claude-opus-4-6")),
+        1_000_000
+    );
+    assert_eq!(
+        claude_context_window_for_model(Some("claude-sonnet-4-6")),
+        1_000_000
+    );
+    assert_eq!(
+        claude_context_window_for_model(Some("claude-opus-4-7-high")),
+        1_000_000
+    );
+    assert_eq!(
+        claude_context_window_for_model(Some("claude-sonnet-4-5[1m]")),
+        1_000_000
+    );
+    assert_eq!(
+        claude_context_window_for_model(Some("claude-sonnet-4-5-20250929")),
+        200_000
+    );
+    assert_eq!(
+        claude_context_window_for_model(Some("claude-opus-4-0")),
+        200_000
+    );
+    assert_eq!(
+        claude_context_window_for_model(Some("claude-3-7-sonnet")),
+        200_000
+    );
+    assert_eq!(
+        claude_context_window_for_model(Some("claude-haiku-4-5")),
+        200_000
+    );
+    assert_eq!(claude_context_window_for_model(None), 0);
+    assert_eq!(claude_context_window_for_model(Some("unknown-model")), 0);
+}
+
+#[test]
+fn claude_hook_telemetry_tracks_status_line_lifecycle_subagents_and_session_switches() -> TestResult
+{
+    use owo_mux_core::{
+        ClaudeHookTelemetryState, ProgramStatusState, load_claude_hook_telemetry_from_home,
+        parse_owo_mux_session_id_env, remove_claude_hook_telemetry_from_home,
+        save_claude_hook_telemetry_to_home,
+    };
+
+    assert_eq!(parse_owo_mux_session_id_env("42"), Some(42));
+    assert_eq!(parse_owo_mux_session_id_env("0"), None);
+    assert_eq!(parse_owo_mux_session_id_env("../42"), None);
+
+    let sid_1 = "11111111-1111-4111-8111-111111111111";
+    let sid_2 = "22222222-2222-4222-8222-222222222222";
+    let mut state = ClaudeHookTelemetryState::default();
+
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "SessionStart",
+        &format!(r#"{{"session_id":"{sid_1}","transcript_path":"/tmp/{sid_1}.jsonl","source":"startup"}}"#),
+        1_000,
+    ));
+    assert_eq!(state.claude_session_id.as_deref(), Some(sid_1));
+    assert_eq!(
+        state.lifecycle_program_status_state(),
+        Some(ProgramStatusState::Idle)
+    );
+
+    assert!(state.apply_claude_lifecycle_hook_json("UserPromptSubmit", "{}", 1_100));
+    assert_eq!(
+        state.lifecycle_program_status_state(),
+        Some(ProgramStatusState::Working)
+    );
+
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "SubagentStart",
+        r#"{"agent_id":"sub-a"}"#,
+        1_200,
+    ));
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "SubagentStart",
+        r#"{"agent_id":"sub-b"}"#,
+        1_250,
+    ));
+    assert_eq!(state.active_subagents, 2);
+
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "SubagentStop",
+        r#"{"agent_id":"sub-a"}"#,
+        1_300,
+    ));
+    assert_eq!(state.active_subagents, 1);
+
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "Notification",
+        r#"{"notification_type":"permission_prompt"}"#,
+        1_350,
+    ));
+    assert_eq!(
+        state.lifecycle_program_status_state(),
+        Some(ProgramStatusState::Blocked)
+    );
+
+    assert!(state.apply_claude_status_line_json(
+        &format!(
+            r#"{{"session_id":"{sid_1}","transcript_path":"/tmp/{sid_1}.jsonl","model":{{"id":"claude-opus-4-6","display_name":"Opus 4.6"}},"effort":{{"level":"high"}},"context_window":{{"used_percentage":37.4,"context_window_size":1000000,"current_usage":{{"input_tokens":4000,"cache_creation_input_tokens":10000,"cache_read_input_tokens":360000}}}},"rate_limits":{{"five_hour":{{"used_percentage":25.0,"resets_at":1700003600}},"seven_day":{{"used_percentage":40.0,"resets_at":1700500000}}}}}}"#
+        ),
+        1_400,
+    ));
+    let ctx = state.context.as_ref().ok_or("expected statusLine context")?;
+    assert_eq!(ctx.context_used_percent, 37);
+    assert_eq!(ctx.context_percent(), Some(37));
+    assert_eq!(ctx.context_tokens, 374_000);
+    assert_eq!(ctx.context_window, 1_000_000);
+    assert_eq!(ctx.model_label.as_deref(), Some("Claude Opus 4.6"));
+    assert_eq!(ctx.effort_label.as_deref(), Some("high"));
+
+    let usage = state
+        .to_usage_metrics(1_700_000_000)
+        .ok_or("expected usage metrics")?;
+    assert_eq!(usage.epoch_secs, 1); // derived from rate_limits_updated_at_ms (1_400 ms), never now_epoch_secs
+    assert!((usage.five_hour_percent - 25.0).abs() < 0.01);
+    assert!((usage.seven_day_percent - 40.0).abs() < 0.01);
+
+    // statusLine updates advance `seq` without advancing `lifecycle_seq`, preventing stale state replay.
+    let prev_lifecycle_seq = state.lifecycle_seq;
+    let prev_seq = state.seq;
+    assert!(state.apply_claude_status_line_json(
+        r#"{"context_window":{"used_percentage":38.0,"context_window_size":1000000}}"#,
+        1_450,
+    ));
+    assert!(state.seq > prev_seq);
+    assert_eq!(state.lifecycle_seq, prev_lifecycle_seq);
+
+    // PreToolUse / PostToolUse / Notification variants & SubagentStop underflow safety.
+    assert!(state.apply_claude_lifecycle_hook_json("PreToolUse", "{}", 1_460));
+    assert_eq!(
+        state.lifecycle_program_status_state(),
+        Some(ProgramStatusState::Working)
+    );
+    assert!(state.apply_claude_lifecycle_hook_json("PostToolUse", "{}", 1_465));
+    assert_eq!(
+        state.lifecycle_program_status_state(),
+        Some(ProgramStatusState::Working)
+    );
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "Notification",
+        r#"{"notification_type":"auth_success"}"#,
+        1_470,
+    ));
+    assert_eq!(
+        state.lifecycle_program_status_state(),
+        Some(ProgramStatusState::Working)
+    );
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "Notification",
+        r#"{"notification_type":"idle_prompt"}"#,
+        1_475,
+    ));
+    assert_eq!(
+        state.lifecycle_program_status_state(),
+        Some(ProgramStatusState::Idle)
+    );
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "SubagentStop",
+        r#"{"agent_id":"sub-b"}"#,
+        1_480,
+    ));
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "SubagentStop",
+        r#"{"agent_id":"unknown"}"#,
+        1_485,
+    ));
+    assert_eq!(state.active_subagents, 0);
+
+    // Locked disk persistence + startup sweep round-trip in private directory.
+    let home = std::env::temp_dir().join(format!("owo-mux-claude-hook-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    save_claude_hook_telemetry_to_home(&home, 77, &state)?;
+    let loaded = load_claude_hook_telemetry_from_home(&home, 77)
+        .ok_or("expected saved claude hook telemetry")?;
+    assert_eq!(loaded, state);
+    assert!(owo_mux_core::update_claude_hook_telemetry_in_home(&home, 77, |s| {
+        s.apply_claude_lifecycle_hook_json("SubagentStart", r#"{"agent_id":"locked-1"}"#, 1_490)
+    })?);
+    let locked_loaded = load_claude_hook_telemetry_from_home(&home, 77)
+        .ok_or("expected locked claude hook telemetry")?;
+    assert_eq!(locked_loaded.active_subagents, 1);
+    owo_mux_core::clear_claude_hook_telemetry_dir_in_home(&home);
+    assert!(load_claude_hook_telemetry_from_home(&home, 77).is_none());
+
+    // Transcript path safety: rejects relative paths, non-.jsonl, and symlinks.
+    let real_jsonl = home.join("real.jsonl");
+    fs::create_dir_all(&home)?;
+    fs::write(
+        &real_jsonl,
+        r#"{"type":"assistant","message":{"model":"claude-opus-4-6","usage":{"input_tokens":100000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+    )?;
+    assert_eq!(
+        owo_mux_core::load_claude_context_from_transcript_path(&real_jsonl.to_string_lossy())
+            .and_then(|c| c.context_percent()),
+        Some(10)
+    );
+    assert!(owo_mux_core::load_claude_context_from_transcript_path("relative.jsonl").is_none());
+    let non_jsonl = home.join("notes.txt");
+    fs::write(&non_jsonl, "{}")?;
+    assert!(
+        owo_mux_core::load_claude_context_from_transcript_path(&non_jsonl.to_string_lossy())
+            .is_none()
+    );
+    #[cfg(unix)]
+    {
+        let link_jsonl = home.join("link.jsonl");
+        std::os::unix::fs::symlink(&real_jsonl, &link_jsonl)?;
+        assert!(
+            owo_mux_core::load_claude_context_from_transcript_path(&link_jsonl.to_string_lossy())
+                .is_none()
+        );
+    }
+    remove_claude_hook_telemetry_from_home(&home, 77);
+    let _ = fs::remove_dir_all(&home);
+
+    // `/clear` switches session_id and clears stale context & subagents.
+    assert!(state.apply_claude_lifecycle_hook_json(
+        "SessionStart",
+        &format!(r#"{{"session_id":"{sid_2}","transcript_path":"/tmp/{sid_2}.jsonl","source":"clear"}}"#),
+        1_500,
+    ));
+    assert_eq!(state.claude_session_id.as_deref(), Some(sid_2));
+    assert_eq!(state.active_subagents, 0);
+    assert!(state.context.is_none());
+
+    assert!(state.apply_claude_lifecycle_hook_json("Stop", "{}", 1_600));
+    assert_eq!(
+        state.lifecycle_program_status_state(),
+        Some(ProgramStatusState::Done)
+    );
+    Ok(())
+}
+
+#[test]
+fn remote_claude_context_script_passes_tmux_pane_id_and_inspects_ps_tree() {
+    use owo_mux_core::{DetectedAgentKind, build_remote_usage_cache_script_for_agent};
+
+    let script = build_remote_usage_cache_script_for_agent(
+        DetectedAgentKind::ClaudeCode,
+        Some("/workspace/repo"),
+        Some("%19"),
+        Some("owo-mux-test"),
+        false,
+        false,
+    );
+    assert!(script.contains("===CLAUDE_CONTEXT==="));
+    assert!(script.contains("'%19'"));
+    assert!(script.contains("'owo-mux-test'"));
+    assert!(script.contains("--session-id"));
+    assert!(script.contains("ps"));
 }

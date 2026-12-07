@@ -7,21 +7,29 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_mux_core::{
-    AgentRegistry, CoreError, ensure_private_directory, find_real_agent_binary,
-    resolve_harness_status_line_script, shell_single_quote,
+    AgentRegistry, CoreError, OWO_MUX_SESSION_ID_ENV, current_epoch_ms, ensure_private_directory,
+    find_real_agent_binary, format_uuid_v4, parse_owo_mux_session_id_env,
+    resolve_harness_status_line_script, shell_single_quote, update_claude_hook_telemetry_in_home,
 };
 
 /// Shim root relative to `$HOME`.
 pub(crate) const AGENT_SHIM_RELATIVE_PATH: &str = "Library/Application Support/owo/mux/shell";
 /// Hidden subcommand the `bin/<agent>` wrappers exec: `owo-mux agent-wrap <shim-bin-dir> <agent> [args…]`.
 pub const AGENT_WRAP_SUBCOMMAND: &str = "agent-wrap";
+/// Hidden subcommand invoked by injected Claude Code lifecycle hooks: `owo-mux claude-hook <event>`.
+pub const CLAUDE_HOOK_SUBCOMMAND: &str = "claude-hook";
+/// Hidden subcommand invoked by injected Claude Code `statusLine`: `owo-mux claude-statusline`.
+pub const CLAUDE_STATUSLINE_SUBCOMMAND: &str = "claude-statusline";
+/// Maximum stdin bytes read by `claude-hook` and `claude-statusline` (`RULE-027`).
+const MAX_CLAUDE_HOOK_STDIN_BYTES: u64 = 256 * 1024;
 /// Env var carrying the user's own `ZDOTDIR` (or `$HOME`) through the shim's zsh startup files.
 const USER_ZDOTDIR_ENV: &str = "OWO_MUX_USER_ZDOTDIR";
 /// Statusline command the one-click toast writes into settings, under the shim root.
@@ -207,8 +215,9 @@ pub(crate) fn zsh_shim_env(
     ]
 }
 
-/// `owo-mux agent-wrap <shim-bin-dir> <agent> [args…]`: execs the real agent with #340's `--settings` statusline
-/// added when nothing configures one. Only returns on failure.
+/// `owo-mux agent-wrap <shim-bin-dir> <agent> [args…]`: execs the real agent with #340/#484's `--settings`
+/// (lifecycle hooks + statusline when unset) and `--session-id <uuid>` (for typed `claude`) added.
+/// Only returns on failure.
 pub fn run_agent_wrapper(args: &[String]) -> io::Error {
     let [bin_dir, agent, agent_args @ ..] = args else {
         return io::Error::new(
@@ -223,9 +232,10 @@ pub fn run_agent_wrapper(args: &[String]) -> io::Error {
             format!("{agent}: command not found"),
         );
     };
+    let agents = AgentRegistry::builtin();
     let args = match std::env::var_os("HOME").filter(|raw| !raw.is_empty()) {
         Some(home) => apply_harness_status_line(
-            &AgentRegistry::builtin(),
+            &agents,
             agent,
             agent_args.to_vec(),
             Path::new(&home),
@@ -233,11 +243,34 @@ pub fn run_agent_wrapper(args: &[String]) -> io::Error {
         ),
         None => agent_args.to_vec(),
     };
-    std::process::Command::new(real).args(args).exec()
+    let args = apply_local_session_id(&agents, agent, args);
+    Command::new(real).args(args).exec()
 }
 
-/// Adds the newest harness statusline `--settings` to `args` per `AgentRegistry::apply_status_line_settings`;
-/// shared by OwO-launched agents (`#340`) and the typed-agent wrapper.
+/// Prepends a fresh `--session-id <uuid>` for a local launch of a profile that binds one (`claude`),
+/// so parallel panes in the same workspace read their own transcripts (`AgentRegistry::apply_session_id_flag`).
+pub(crate) fn apply_local_session_id(
+    agents: &AgentRegistry,
+    agent_id_or_cmd: &str,
+    args: Vec<String>,
+) -> Vec<String> {
+    let mut bytes = [0u8; 16];
+    let read = std::fs::File::open("/dev/urandom")
+        .and_then(|mut urandom| Read::read_exact(&mut urandom, &mut bytes));
+    match read {
+        Ok(()) => agents.apply_session_id_flag(agent_id_or_cmd, args, &format_uuid_v4(bytes)),
+        Err(err) => {
+            eprintln!(
+                "owo-mux could not read /dev/urandom for a session id, launching unbound: {err}"
+            );
+            args
+        }
+    }
+}
+
+/// Adds `--settings` for OwO-launched and typed local agents: for `claude`, injects lightweight
+/// lifecycle hooks (`claude-hook`) plus structured `statusLine` (`claude-statusline`, when no user/project
+/// settings file already declares one); for other hooked agents (`agy`), injects the harness `statusline.py`.
 pub(crate) fn apply_harness_status_line(
     agents: &AgentRegistry,
     agent: &str,
@@ -246,12 +279,112 @@ pub(crate) fn apply_harness_status_line(
     cwd: Option<&Path>,
 ) -> Vec<String> {
     let owo_home = std::env::var("OWO_HOME").ok();
-    let Some(script) = resolve_harness_status_line_script(home, owo_home.as_deref()) else {
+    let script = resolve_harness_status_line_script(home, owo_home.as_deref());
+    if let Ok(exe) = std::env::current_exe() {
+        return agents.apply_claude_telemetry_settings(
+            agent,
+            args,
+            &exe,
+            script.as_deref(),
+            home,
+            cwd,
+            |path: &Path| fs::read_to_string(path),
+        );
+    }
+    let Some(script) = script else {
         return args;
     };
     agents.apply_status_line_settings(agent, args, &script, home, cwd, |path: &Path| {
         fs::read_to_string(path)
     })
+}
+
+/// Reads bounded stdin bytes for Claude hook / statusLine subcommands (`RULE-027`).
+fn read_bounded_stdin() -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Err(err) = io::stdin()
+        .take(MAX_CLAUDE_HOOK_STDIN_BYTES)
+        .read_to_end(&mut buf)
+    {
+        eprintln!("owo-mux claude hook stdin read failed: {err}");
+    }
+    buf
+}
+
+/// Persists a Claude Code lifecycle hook event for `owo_session_id` under `home` using a locked
+/// read-modify-write so concurrent hooks never drop updates.
+pub(crate) fn handle_claude_hook_event(home: &Path, owo_session_id: u64, event: &str, stdin: &str) {
+    let now_ms = current_epoch_ms();
+    if let Err(err) = update_claude_hook_telemetry_in_home(home, owo_session_id, |state| {
+        state.apply_claude_lifecycle_hook_json(event, stdin, now_ms)
+    }) {
+        eprintln!("owo-mux claude-hook telemetry update failed: {err}");
+    }
+}
+
+/// `owo-mux claude-hook <event>`: records one Claude Code lifecycle hook event into the session's
+/// private telemetry JSON file, emitting nothing to stdout so Claude Code's hook protocol is untouched.
+pub fn run_claude_hook(args: &[String]) {
+    let Some(event) = args.first().map(String::as_str) else {
+        return;
+    };
+    let Some(session_id) = std::env::var(OWO_MUX_SESSION_ID_ENV)
+        .ok()
+        .and_then(|raw| parse_owo_mux_session_id_env(&raw))
+    else {
+        return;
+    };
+    let Some(home) = std::env::var_os("HOME").filter(|raw| !raw.is_empty()) else {
+        return;
+    };
+    let stdin_bytes = read_bounded_stdin();
+    let stdin_str = String::from_utf8_lossy(&stdin_bytes);
+    handle_claude_hook_event(Path::new(&home), session_id, event, &stdin_str);
+}
+
+/// `owo-mux claude-statusline`: captures structured Claude Code `statusLine` JSON into the session's
+/// private telemetry JSON file, then forwards the exact stdin payload to the harness `statusline.py`
+/// when installed so Claude Code's terminal status line renders normally.
+pub fn run_claude_statusline() {
+    let stdin_bytes = read_bounded_stdin();
+    let home = std::env::var_os("HOME").filter(|raw| !raw.is_empty());
+    if let (Some(home_os), Some(session_id)) = (
+        home.as_ref(),
+        std::env::var(OWO_MUX_SESSION_ID_ENV)
+            .ok()
+            .and_then(|raw| parse_owo_mux_session_id_env(&raw)),
+    ) {
+        let now_ms = current_epoch_ms();
+        let stdin_str = String::from_utf8_lossy(&stdin_bytes);
+        if let Err(err) =
+            update_claude_hook_telemetry_in_home(Path::new(home_os), session_id, |state| {
+                state.apply_claude_status_line_json(&stdin_str, now_ms)
+            })
+        {
+            eprintln!("owo-mux claude-statusline telemetry update failed: {err}");
+        }
+    }
+    if let Some(home_os) = home {
+        let owo_home = std::env::var("OWO_HOME").ok();
+        if let Some(script) =
+            resolve_harness_status_line_script(Path::new(&home_os), owo_home.as_deref())
+            && let Ok(mut child) = Command::new(script)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::null())
+                .spawn()
+        {
+            if let Some(mut child_stdin) = child.stdin.take()
+                && let Err(err) = child_stdin.write_all(&stdin_bytes)
+                && err.kind() != io::ErrorKind::BrokenPipe
+            {
+                eprintln!("owo-mux claude-statusline child write failed: {err}");
+            }
+            if let Err(err) = child.wait() {
+                eprintln!("owo-mux claude-statusline child wait failed: {err}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -439,5 +572,103 @@ mod tests {
         );
         fs::remove_dir_all(&home)?;
         Ok(())
+    }
+
+    #[test]
+    fn claude_telemetry_settings_injects_hooks_and_respects_existing_status_line() -> TestResult {
+        let agents = AgentRegistry::builtin();
+        let home = temp_home("claude-settings")?;
+        let exe = Path::new("/opt/owo-mux");
+
+        // No user settings: injects both `statusLine` and all 8 lifecycle `hooks`.
+        let injected = agents.apply_claude_telemetry_settings(
+            "claude",
+            vec!["fix bug".to_string()],
+            exe,
+            None,
+            &home,
+            None,
+            |p| fs::read_to_string(p),
+        );
+        assert_eq!(injected.first().map(String::as_str), Some("--settings"));
+        let settings_json = injected.get(1).ok_or("expected settings json")?;
+        assert!(settings_json.contains("claude-statusline"));
+        for event in owo_mux_core::CLAUDE_LIFECYCLE_HOOK_EVENTS {
+            assert!(
+                settings_json.contains(&format!("claude-hook {event}")),
+                "missing hook for {event}"
+            );
+        }
+
+        // Existing user statusLine: keeps user's statusLine (omits `statusLine` key) while still injecting `hooks`.
+        fs::create_dir_all(home.join(".claude"))?;
+        fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"statusLine":{"type":"command","command":"my-custom-statusline"}}"#,
+        )?;
+        let hooks_only = agents.apply_claude_telemetry_settings(
+            "claude",
+            vec![],
+            exe,
+            None,
+            &home,
+            None,
+            |p| fs::read_to_string(p),
+        );
+        assert_eq!(hooks_only.first().map(String::as_str), Some("--settings"));
+        let hooks_json = hooks_only.get(1).ok_or("expected hooks-only settings json")?;
+        assert!(!hooks_json.contains("statusLine"));
+        assert!(hooks_json.contains("claude-hook SessionStart"));
+
+        // Explicit --settings or passthrough subcommand is left untouched.
+        let explicit = agents.apply_claude_telemetry_settings(
+            "claude",
+            vec!["--settings".into(), "{}".into()],
+            exe,
+            None,
+            &home,
+            None,
+            |p| fs::read_to_string(p),
+        );
+        assert_eq!(explicit, vec!["--settings", "{}"]);
+
+        let mcp = agents.apply_claude_telemetry_settings(
+            "claude",
+            vec!["mcp".into(), "list".into()],
+            exe,
+            None,
+            &home,
+            None,
+            |p| fs::read_to_string(p),
+        );
+        assert_eq!(mcp, vec!["mcp", "list"]);
+
+        fs::remove_dir_all(&home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn apply_local_session_id_binds_typed_claude_unless_session_already_chosen() {
+        let agents = AgentRegistry::builtin();
+        let bound = apply_local_session_id(&agents, "claude", vec!["hello".into()]);
+        assert_eq!(bound.first().map(String::as_str), Some("--session-id"));
+        assert_eq!(bound.get(2).map(String::as_str), Some("hello"));
+        assert_eq!(bound.get(1).map(String::len), Some(36));
+
+        let resumed = apply_local_session_id(&agents, "claude", vec!["--resume".into()]);
+        assert_eq!(resumed, vec!["--resume"]);
+
+        let continued = apply_local_session_id(&agents, "claude", vec!["--continue".into()]);
+        assert_eq!(continued, vec!["--continue"]);
+
+        let explicit = apply_local_session_id(
+            &agents,
+            "claude",
+            vec!["--session-id".into(), "11111111-1111-4111-8111-111111111111".into()],
+        );
+        assert_eq!(
+            explicit,
+            vec!["--session-id", "11111111-1111-4111-8111-111111111111"]
+        );
     }
 }

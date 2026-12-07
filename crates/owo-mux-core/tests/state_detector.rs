@@ -1768,3 +1768,22 @@ fn runtime_settles_fresh_claude_code_session_at_placeholder_prompt_to_stopped()
     );
     Ok(())
 }
+
+#[test]
+fn claude_spinner_row_recognizes_multi_word_and_hyphenated_status_verbs() {
+    let active_rows = [
+        "✢ Embellishing… (2s · ↑ 1.2k tokens)",
+        "✢ Auto-compacting… (4s · thinking)",
+        "✽ Running tests… (12s)",
+        "✻ Pre-processing files… (1m 2s)",
+        "* Co-authoring patch… (3h 1m)",
+    ];
+    for row in active_rows {
+        let lines = vec![row.to_string(), "────────────────────".to_string(), "❯ ".to_string()];
+        assert_eq!(
+            SessionStateDetector::classify_viewport_activity(&lines),
+            ViewportActivity::ActiveWork,
+            "expected ActiveWork for Claude spinner row: {row}"
+        );
+    }
+}

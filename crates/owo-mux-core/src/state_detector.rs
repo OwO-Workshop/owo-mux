@@ -1947,17 +1947,23 @@ fn line_has_braille_spinner(trimmed: &str) -> bool {
     })
 }
 
-/// Returns `true` for Claude Code's live spinner row (`✢ Embellishing… (2s · …)`), the only work cue left once a
-/// queued draft in the input box hides the footer's `esc to interrupt`.
+/// Returns `true` for Claude Code's live spinner row (`✢ Embellishing… (2s · …)` or multi-word/hyphenated
+/// `✢ Auto-compacting… (4s · …)`), the only work cue left once a queued draft in the input box hides the footer's
+/// `esc to interrupt`.
 fn line_is_claude_spinner_row(trimmed: &str) -> bool {
     let Some(rest) = trimmed.strip_prefix(CLAUDE_SPINNER_GLYPHS) else {
         return false;
     };
-    let Some((verb, timer)) = rest.trim_start().split_once("\u{2026} (") else {
+    let Some((raw_verb, timer)) = rest.trim_start().split_once("\u{2026} (") else {
         return false;
     };
+    let verb = raw_verb.trim();
     !verb.is_empty()
-        && verb.chars().all(char::is_alphabetic)
+        && verb.len() <= 64
+        && verb.chars().any(char::is_alphabetic)
+        && verb
+            .chars()
+            .all(|ch| ch.is_alphabetic() || matches!(ch, ' ' | '-' | '\'' | '\u{2019}'))
         && timer.starts_with(|ch: char| ch.is_ascii_digit())
         && timer
             .trim_start_matches(|ch: char| ch.is_ascii_digit())

@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use crate::agent_detect::INTERACTIVE_SHELL_COMMANDS;
 use crate::agent_shim::{insert_status_line_into_settings, status_line_settings_value};
 use crate::error::CoreError;
+use crate::input::shell_single_quote;
 use crate::json::{JsonValue, parse_json};
 use crate::tickets::{
     array_brackets_balanced, parse_toml_key, parse_toml_string, parse_toml_string_array,
@@ -53,6 +54,19 @@ const CLAUDE_SUBCOMMANDS: [&str; 8] = [
     "migrate-installer",
 ];
 
+/// Claude Code lifecycle hook events injected via `--settings` to drive Layer-1 session state,
+/// exact `active_subagents`, and live `session_id` tracking across `/clear` and `/resume` (`#484`).
+pub const CLAUDE_LIFECYCLE_HOOK_EVENTS: [&str; 8] = [
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "SubagentStart",
+    "SubagentStop",
+    "Notification",
+    "Stop",
+];
+
 /// Process-wide immutable built-in `AgentRegistry` avoiding per-call allocations on hot helpers.
 static BUILTIN_AGENT_REGISTRY: LazyLock<AgentRegistry> = LazyLock::new(AgentRegistry::builtin);
 
@@ -88,6 +102,42 @@ pub struct StatusLineHook {
     pub project_settings_files: Vec<String>,
     /// Leading subcommands (e.g. `mcp`) that take no settings flag, so wrapped launches pass them through untouched.
     pub passthrough_subcommands: Vec<String>,
+}
+
+impl StatusLineHook {
+    /// Returns `true` when `args` start with a passthrough subcommand or already supply `settings_flag`.
+    fn is_blocked_by_args(&self, args: &[String]) -> bool {
+        let flag_with_value = format!("{}=", self.settings_flag);
+        let passthrough = args
+            .first()
+            .is_some_and(|first| self.passthrough_subcommands.contains(first));
+        passthrough
+            || args
+                .iter()
+                .any(|arg| arg == &self.settings_flag || arg.starts_with(&flag_with_value))
+    }
+
+    /// Returns `true` when any user or project settings file already declares a `statusLine` or cannot be read/parsed.
+    fn has_declared_or_unknown_status_line(
+        &self,
+        home: &Path,
+        cwd: Option<&Path>,
+        read_settings: impl Fn(&Path) -> io::Result<String>,
+    ) -> bool {
+        let user_files = self.user_settings_files.iter().map(|rel| home.join(rel));
+        let project_files = cwd.into_iter().flat_map(|dir| {
+            self.project_settings_files
+                .iter()
+                .map(move |rel| dir.join(rel))
+        });
+        user_files
+            .chain(project_files)
+            .any(|path| match read_settings(&path) {
+                Ok(raw) => settings_json_declares_status_line(&raw) != Some(false),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            })
+    }
 }
 
 /// Returns whether a settings JSON document declares a non-empty `statusLine.command`; `None` when it is not a JSON object.
@@ -369,35 +419,97 @@ impl AgentRegistry {
         let Some(hook) = self.status_line_hook(agent_id_or_cmd) else {
             return args;
         };
-        let flag_with_value = format!("{}=", hook.settings_flag);
-        let passthrough = args
-            .first()
-            .is_some_and(|first| hook.passthrough_subcommands.contains(first));
-        if passthrough
-            || args
-                .iter()
-                .any(|arg| arg == &hook.settings_flag || arg.starts_with(&flag_with_value))
+        if hook.is_blocked_by_args(&args)
+            || hook.has_declared_or_unknown_status_line(home, cwd, read_settings)
         {
             return args;
         }
-        let user_files = hook.user_settings_files.iter().map(|rel| home.join(rel));
-        let project_files = cwd.into_iter().flat_map(|dir| {
-            hook.project_settings_files
-                .iter()
-                .map(move |rel| dir.join(rel))
-        });
-        let declared_or_unknown =
-            user_files
-                .chain(project_files)
-                .any(|path| match read_settings(&path) {
-                    Ok(raw) => settings_json_declares_status_line(&raw) != Some(false),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-                    Err(_) => true,
-                });
-        if declared_or_unknown {
+        let settings = JsonValue::Object(BTreeMap::from([("statusLine".to_string(), status_line)]));
+        args.splice(
+            0..0,
+            [hook.settings_flag.clone(), settings.to_json_string()],
+        );
+        args
+    }
+
+    /// Prepends a single `--settings` JSON object for Claude Code injecting lightweight lifecycle hooks
+    /// (`CLAUDE_LIFECYCLE_HOOK_EVENTS`) pointing at `owo_mux_exe claude-hook <event>`, and also adding
+    /// `statusLine` (`owo_mux_exe claude-statusline`) when no user or project settings file already declares one.
+    ///
+    /// Skipped when `agent_id_or_cmd` does not resolve to `claude`, when `args` already include `--settings`,
+    /// or when `args` start with a passthrough subcommand (`mcp`, `config`, …). Non-`claude` profiles fall back
+    /// to `apply_status_line_settings` when `fallback_status_line_script` is provided.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_claude_telemetry_settings(
+        &self,
+        agent_id_or_cmd: &str,
+        mut args: Vec<String>,
+        owo_mux_exe: &Path,
+        fallback_status_line_script: Option<&Path>,
+        home: &Path,
+        cwd: Option<&Path>,
+        read_settings: impl Fn(&Path) -> io::Result<String>,
+    ) -> Vec<String> {
+        let Some(profile) = self.resolve_profile(agent_id_or_cmd) else {
+            return args;
+        };
+        if profile.id != "claude" {
+            return match fallback_status_line_script {
+                Some(script) => self.apply_status_line_settings(
+                    agent_id_or_cmd,
+                    args,
+                    script,
+                    home,
+                    cwd,
+                    read_settings,
+                ),
+                None => args,
+            };
+        }
+        let Some(hook) = profile.status_line.as_ref() else {
+            return args;
+        };
+        let Some(exe_str) = owo_mux_exe.to_str().filter(|s| !s.is_empty()) else {
+            return args;
+        };
+        if hook.is_blocked_by_args(&args) {
             return args;
         }
-        let settings = JsonValue::Object(BTreeMap::from([("statusLine".to_string(), status_line)]));
+        let declared_or_unknown =
+            hook.has_declared_or_unknown_status_line(home, cwd, read_settings);
+
+        let quoted_exe = shell_single_quote(exe_str);
+        let mut settings_map = BTreeMap::new();
+        if !declared_or_unknown {
+            settings_map.insert(
+                "statusLine".to_string(),
+                JsonValue::Object(BTreeMap::from([
+                    ("type".to_string(), JsonValue::String("command".to_string())),
+                    (
+                        "command".to_string(),
+                        JsonValue::String(format!("{quoted_exe} claude-statusline")),
+                    ),
+                ])),
+            );
+        }
+        let mut hooks_map = BTreeMap::new();
+        for event in CLAUDE_LIFECYCLE_HOOK_EVENTS {
+            let hook_cmd = JsonValue::Object(BTreeMap::from([
+                ("type".to_string(), JsonValue::String("command".to_string())),
+                (
+                    "command".to_string(),
+                    JsonValue::String(format!("{quoted_exe} claude-hook {event}")),
+                ),
+            ]));
+            let matcher_entry = JsonValue::Object(BTreeMap::from([(
+                "hooks".to_string(),
+                JsonValue::Array(vec![hook_cmd]),
+            )]));
+            hooks_map.insert(event.to_string(), JsonValue::Array(vec![matcher_entry]));
+        }
+        settings_map.insert("hooks".to_string(), JsonValue::Object(hooks_map));
+
+        let settings = JsonValue::Object(settings_map);
         args.splice(
             0..0,
             [hook.settings_flag.clone(), settings.to_json_string()],
