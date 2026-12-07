@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify-version-sync:
+    name: Verify Version Sync
+    uses: OwO-Workshop/.github/.github/workflows/verify-version-sync.yml@main
+    with:
+      cargo_toml: Cargo.toml
+      info_plist: packaging/Info.plist
+
+  privacy-leak-gate:
+    name: ADR-0002 Privacy & Secret Leak Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Scan tracked files for personal paths, CGNAT IPs, and secret prefixes
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Character classes prevent this workflow file from matching its own pattern.
+          LEAK_PATTERN='((^|[^A-Za-z0-9_./])/[U]sers/[A-Za-z0-9_-][A-Za-z0-9._-]*/|(^|[^A-Za-z0-9_./])/[V]olumes/[A-Za-z0-9_-][A-Za-z0-9._-]*/|(^|[^0-9])100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}([^0-9]|$)|[B]EGIN (.* )?PRIVATE KEY|[g]hp_[A-Za-z0-9]{20,}|[g]ho_[A-Za-z0-9]{20,}|[s]k-ant-[A-Za-z0-9_-]{10,}|[s]k-proj-[A-Za-z0-9_-]{10,}|[x]ox[baprs]-[A-Za-z0-9-]{10,})'
+          set +e
+          # .owo-spec/ is a verbatim mirror verified by check-owo-spec.yml.
+          matches="$(git grep -n -I -E "${LEAK_PATTERN}" -- ':!*.lock' ':!.owo-spec')"
+          rc=$?
+          set -e
+          if [ "${rc}" -gt 1 ]; then
+            echo "ADR-0002 privacy leak gate errored (git grep exit ${rc})." >&2
+            exit "${rc}"
+          fi
+          if [ "${rc}" -eq 0 ]; then
+            # Allow documented CIDR notation and synthetic placeholder fixtures (me/example/tester/Backup/Disk/Data and the synthetic CGNAT fixture IP).
+            set +e
+            filtered="$(printf '%s\n' "${matches}" | grep -vE '100\.64\.0\.0/10|/[U]sers/(me|example|tester)/|/[V]olumes/(Backup|Disk|Data)/|^crates/owo-mux-core/tests/cockpit_runtime\.rs:[0-9]+:[[:space:]]*"100\.64\.0\.10",?$')"
+            filter_rc=$?
+            set -e
+            if [ "${filter_rc}" -gt 1 ]; then
+              echo "ADR-0002 privacy leak gate filter errored (grep exit ${filter_rc})." >&2
+              exit "${filter_rc}"
+            fi
+            if [ -n "${filtered}" ]; then
+              printf '%s\n' "${filtered}" >&2
+              echo "ADR-0002 privacy leak gate failed: personal path, CGNAT IP, or secret prefix detected." >&2
+              exit 1
+            fi
+          fi
+          echo "ADR-0002 privacy leak gate passed (0 matches)."
+
+  audit:
+    name: Dependency Audit (cargo audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        with:
+          tool: cargo-audit@0.23.0
+
+      - name: Run cargo audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo audit
+
+  verify:
+    name: Verify (Apple Silicon macOS)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pinned Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Clippy and unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+      - name: Run packaging and workflow script tests
+        shell: bash
+        env:
+          OWO_MUX_TEST_TMP_ROOT: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          ./scripts/test-ship-and-update.sh
+          ./scripts/test-package-dmg.sh
+          ./scripts/test-release-workflow-and-wizard.sh

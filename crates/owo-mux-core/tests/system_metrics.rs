@@ -3211,12 +3211,11 @@ fn status_bar_folder_name_extracts_basename_and_respects_toggle() -> TestResult 
     };
 
     assert_eq!(
-        project_status_bar_folder_name(Some("/Volumes/Tabletop/Office/owo-mux"), true).as_deref(),
+        project_status_bar_folder_name(Some("/Volumes/Disk/Workspace/owo-mux"), true).as_deref(),
         Some("owo-mux")
     );
     assert_eq!(
-        project_status_bar_folder_name(Some("/Volumes/Tabletop/Office/owo-mux///"), true)
-            .as_deref(),
+        project_status_bar_folder_name(Some("/Volumes/Disk/Workspace/owo-mux///"), true).as_deref(),
         Some("owo-mux")
     );
     assert_eq!(
@@ -3240,7 +3239,7 @@ fn status_bar_folder_name_extracts_basename_and_respects_toggle() -> TestResult 
     assert_eq!(project_status_bar_folder_name(Some(""), true), None);
     assert_eq!(project_status_bar_folder_name(Some("   "), true), None);
     assert_eq!(
-        project_status_bar_folder_name(Some("/Volumes/Tabletop/Office/owo-mux"), false),
+        project_status_bar_folder_name(Some("/Volumes/Disk/Workspace/owo-mux"), false),
         None
     );
 
@@ -3264,7 +3263,7 @@ fn status_bar_folder_name_extracts_basename_and_respects_toggle() -> TestResult 
     assert_eq!(view.folder_name, None);
 
     view.folder_name =
-        project_status_bar_folder_name(Some("/Volumes/Tabletop/Office/owo-mux"), true);
+        project_status_bar_folder_name(Some("/Volumes/Disk/Workspace/owo-mux"), true);
     view.audit_pill = Some(StatusBarAuditPill {
         label: "Audit".into(),
         tooltip: "Daily audit due".into(),

@@ -1367,7 +1367,8 @@ mod tests {
         for env_key in ["USER", "HOME"] {
             if let Ok(value) = std::env::var(env_key) {
                 let needle = value.trim().to_ascii_lowercase();
-                if needle.len() >= 3 {
+                // Skip generic CI runner usernames (e.g. GitHub Actions `USER=runner`) that collide with prose.
+                if needle.len() >= 3 && !(env_key == "USER" && needle == "runner") {
                     assert!(
                         !serialized_lower.contains(&needle),
                         "showcase fixture must never embed runtime {env_key} value"

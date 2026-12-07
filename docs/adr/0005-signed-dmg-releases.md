@@ -4,7 +4,7 @@ status: accepted
 
 # Signed and Apple-notarized `.dmg` releases on `macos-15` GitHub Actions with ad-hoc local fallback
 
-OwO Mux ships tagged releases (`v*`) as Developer ID Application signed, Apple-notarized, and stapled Apple Silicon `.dmg` installers (`OwOMux-<tag>-arm64.dmg` plus `SHA256SUMS.txt`) built on GitHub Actions `macos-15` runners, while keeping an ad-hoc signed fallback in `scripts/package-dmg.sh` for fast local development builds.
+OwO Mux ships tagged releases (`v*`) as Developer ID Application signed, Apple-notarized, and stapled Apple Silicon `.dmg` installers (`OwO-Mux-<version>-arm64.dmg` plus `SHA256SUMS.txt` and offline `.sigstore.json` bundles) built on GitHub Actions `macos-15` runners, while keeping an ad-hoc signed fallback in `scripts/package-dmg.sh` for fast local development builds.
 
 This contrasts cleanly with `3-key-claude` ADR-0002 (`0002-ad-hoc-signed-dmg.md`), which ships an ad-hoc signed (not notarized) universal `.dmg` because `3kc` did not assume a paid Apple Developer account. Ad-hoc `.dmg` builds carry two recurring costs on macOS: Gatekeeper blocks first launch (forcing every user through System Settings → Privacy & Security → "Open Anyway"), and the ad-hoc CDHash changes on every build so macOS drops privacy/permission grants across updates. Because OwO Mux is a daily-driver desktop cockpit distributed via GitHub Releases, every `v*` tag runs `scripts/package-dmg.sh --require-signing` inside `.github/workflows/release-dmg.yml`, failing closed if any of the 6 signing/notarization secrets is missing.
 
@@ -18,7 +18,7 @@ Signing and notarization credentials live only in GitHub Actions repository secr
 
 ## Consequences
 
-- Every `v*` tag push produces a clean-room CI-verified, Developer-ID-signed, Apple-notarized, and stapled `OwOMux-<tag>-arm64.dmg` + `SHA256SUMS.txt` attached to the GitHub Release; Gatekeeper passes on first launch without "Open Anyway".
+- Every `v*` tag push produces a clean-room CI-verified, Developer-ID-signed, Apple-notarized, and stapled `OwO-Mux-<version>-arm64.dmg` + `SHA256SUMS.txt` + `.sigstore.json` bundles attached to the GitHub Release; Gatekeeper passes on first launch without "Open Anyway".
 - Tagged releases fail closed before compilation if any of the 6 signing/notarization secrets is missing; manual `workflow_dispatch` supports `allow_adhoc: true` for unsigned CI smoke runs without publishing a GitHub Release.
 - Local contributors and local/remote build workflows (`./scripts/ship.sh`, `./scripts/package-dmg.sh`) continue working with zero Apple credentials via ad-hoc signing.
 - Maintainers run `./scripts/setup-signing-wizard.sh` once (and `./scripts/setup-signing-wizard.sh --check` anytime) to keep all 6 GitHub Actions secrets in sync without ever exposing keys to agents or `.env` files.

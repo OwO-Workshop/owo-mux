@@ -10,6 +10,11 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() {
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        println!("macos_capture_headless: skipped on GitHub Actions VM (no hardware Metal display compositor)");
+        return;
+    }
+
     use std::io::Cursor;
 
     use gpui::{

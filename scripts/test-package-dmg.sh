@@ -96,7 +96,7 @@ cleanup_test_mount() {
 }
 
 test_gitignore_ignores_dist() {
-    git -C "${REPO_ROOT}" check-ignore -q dist/OwOMux-0.1.0-arm64.dmg
+    git -C "${REPO_ROOT}" check-ignore -q dist/OwO-Mux-0.1.0-arm64.dmg
     git -C "${REPO_ROOT}" check-ignore -q play-kit/owo-mux
 }
 
@@ -228,7 +228,7 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
             --out-dir "${out_dir}" >/dev/null
 
     local app="${out_dir}/OwO Mux.app"
-    local dmg="${out_dir}/OwOMux-v0.2.3-arm64.dmg"
+    local dmg="${out_dir}/OwO-Mux-0.2.3-arm64.dmg"
     local sums="${out_dir}/SHA256SUMS.txt"
 
     assert_file_exists "${app}/Contents/Info.plist"
@@ -400,14 +400,15 @@ EOF
         "codesign [--force] [--deep] [--options] [runtime] [--timestamp] [--sign] [Developer ID Application: Test (TEAM123)]"
         "codesign [--verify] [--deep] [--strict]"
         "codesign [-d] [--entitlements] [-] [--xml] [--]"
+        "xcrun [notarytool] [submit]"
+        "xcrun [stapler] [staple]"
+        "xcrun [stapler] [validate]"
+        "spctl [--assess] [--type] [execute] [--verbose=2]"
         "codesign [--force] [--timestamp] [--sign] [Developer ID Application: Test (TEAM123)]"
         "codesign [--verify] [--deep] [--strict]"
         "xcrun [notarytool] [submit]"
         "xcrun [stapler] [staple]"
-        "xcrun [stapler] [staple]"
         "xcrun [stapler] [validate]"
-        "xcrun [stapler] [validate]"
-        "spctl [--assess] [--type] [execute] [--verbose=2]"
         "spctl [--assess] [--type] [open] [--context] [context:primary-signature] [--verbose=2]"
     )
     local actual_lines=()
@@ -418,10 +419,13 @@ EOF
     for line_num in "${!expected_ordered[@]}"; do
         assert_contains "${actual_lines[${line_num}]}" "${expected_ordered[${line_num}]}" "ordered call #$((line_num + 1))"
     done
-    assert_contains "${actual_lines[5]}" "[--key] [${fake_key}] [--key-id] [KEY123] [--issuer] [ISSUER123] [--wait] [--output-format] [json]" "notarytool API key flags"
-    assert_contains "${actual_lines[6]}" "OwOMux-1.0.0-arm64.dmg]" "staple dmg"
-    assert_contains "${actual_lines[7]}" "OwO Mux.app]" "staple app"
-    assert_file_exists "${dir}/out1/OwOMux-1.0.0-arm64.dmg"
+    assert_contains "${actual_lines[3]}" "OwO Mux.app.zip]" "notarize app zip before DMG"
+    assert_contains "${actual_lines[3]}" "[--key] [${fake_key}] [--key-id] [KEY123] [--issuer] [ISSUER123] [--wait] [--output-format] [json]" "app notarytool API key flags"
+    assert_contains "${actual_lines[4]}" "OwO Mux.app]" "staple app before DMG"
+    assert_contains "${actual_lines[9]}" "OwO-Mux-1.0.0-arm64.dmg]" "notarize dmg"
+    assert_contains "${actual_lines[9]}" "[--key] [${fake_key}] [--key-id] [KEY123] [--issuer] [ISSUER123] [--wait] [--output-format] [json]" "dmg notarytool API key flags"
+    assert_contains "${actual_lines[10]}" "OwO-Mux-1.0.0-arm64.dmg]" "staple dmg"
+    assert_file_exists "${dir}/out1/OwO-Mux-1.0.0-arm64.dmg"
     (cd "${dir}/out1" && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
 
     # Case 2: Keychain profile auth omits API key flags
@@ -468,7 +472,7 @@ EOF
             --require-signing >/dev/null 2>"${reject_err}" || reject_status=$?
     assert_eq "${reject_status}" "1" "rejected notarization exit code"
     assert_contains "$(cat "${log_file}")" "xcrun [notarytool] [log] [sub-123]" "fetches notarytool log on rejection"
-    if [[ -e "${dir}/out3/OwOMux-1.0.2-arm64.dmg" ]]; then
+    if [[ -e "${dir}/out3/OwO-Mux-1.0.2-arm64.dmg" ]]; then
         echo "  expected no DMG published on rejected notarization" >&2
         return 1
     fi
@@ -504,10 +508,10 @@ EOF
 
     local expected_version
     expected_version="$(awk '/^\[workspace\.package\]/{f=1;next}/^\[/{f=0}f && /^version/{gsub(/.*=[[:space:]]*"/,"");gsub(/".*/,"");print;exit}' "${REPO_ROOT}/Cargo.toml")"
-    assert_file_exists "${dir}/out/OwOMux-${expected_version}-arm64.dmg"
+    assert_file_exists "${dir}/out/OwO-Mux-${expected_version}-arm64.dmg"
     local utility_pri
     utility_pri="$(taskpolicy -c utility sh -c 'ps -o pri= -p $$' | tr -d ' ')"
-    assert_contains "$(cat "${cargo_log}")" "cargo build --release --bin owo-mux|JOBS=4|PRI=${utility_pri}" "default build invoked cargo at utility QoS with a job cap"
+    assert_contains "$(cat "${cargo_log}")" "cargo build --release --locked --bin owo-mux|JOBS=4|PRI=${utility_pri}" "default build invoked cargo --locked at utility QoS with a job cap"
 
     # Reject invalid version, leading-dash version, empty option value, and regular-file --out-dir
     local dummy_bin="${dir}/owo-mux"
@@ -634,7 +638,7 @@ EOF
             --out-dir "${dir}/out-e2e1" >/dev/null 2>"${e2e_err}" || status=$?
     assert_eq "${status}" "1" "e2e package-dmg network.client exit code"
     assert_contains "$(cat "${e2e_err}")" "com.apple.security.network.client" "e2e network.client error message"
-    if [[ -e "${dir}/out-e2e1/OwOMux-0.2.4-arm64.dmg" ]]; then
+    if [[ -e "${dir}/out-e2e1/OwO-Mux-0.2.4-arm64.dmg" ]]; then
         echo "  expected no DMG published when entitlements lint fails" >&2
         return 1
     fi
@@ -653,7 +657,7 @@ EOF
             --out-dir "${dir}/out-e2e2" >/dev/null 2>"${dump_err}" || status=$?
     assert_eq "${status}" "1" "e2e codesign dump failure exit code"
     assert_contains "$(cat "${dump_err}")" "mock dump failure" "e2e codesign dump failure surfaces stderr"
-    if [[ -e "${dir}/out-e2e2/OwOMux-0.2.5-arm64.dmg" ]]; then
+    if [[ -e "${dir}/out-e2e2/OwO-Mux-0.2.5-arm64.dmg" ]]; then
         echo "  expected no DMG published when codesign dump fails" >&2
         return 1
     fi
