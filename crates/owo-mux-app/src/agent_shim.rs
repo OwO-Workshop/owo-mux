@@ -1,6 +1,6 @@
 //! OwO-owned `claude` / `agy` PATH wrappers for local zsh Session shells (`#371`).
 //!
-//! The app writes `~/Library/Application Support/owo-mux/shell/` at launch: `bin/<agent>` scripts that run
+//! The app writes `~/Library/Application Support/owo/mux/shell/` at launch: `bin/<agent>` scripts that run
 //! `owo-mux agent-wrap`, and zsh startup files that chain to the user's own and then put `bin/` first on PATH
 //! (after the user's rc files, which would otherwise push `~/.local/bin` ahead of it). Local default-zsh
 //! Sessions start with `ZDOTDIR` pointed at it; remote Hosts are untouched.
@@ -13,12 +13,12 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 use owo_mux_core::{
-    AgentRegistry, CoreError, find_real_agent_binary, resolve_harness_status_line_script,
-    shell_single_quote,
+    AgentRegistry, CoreError, ensure_private_directory, find_real_agent_binary,
+    resolve_harness_status_line_script, shell_single_quote,
 };
 
 /// Shim root relative to `$HOME`.
-pub(crate) const AGENT_SHIM_RELATIVE_PATH: &str = "Library/Application Support/owo-mux/shell";
+pub(crate) const AGENT_SHIM_RELATIVE_PATH: &str = "Library/Application Support/owo/mux/shell";
 /// Hidden subcommand the `bin/<agent>` wrappers exec: `owo-mux agent-wrap <shim-bin-dir> <agent> [args…]`.
 pub const AGENT_WRAP_SUBCOMMAND: &str = "agent-wrap";
 /// Env var carrying the user's own `ZDOTDIR` (or `$HOME`) through the shim's zsh startup files.
@@ -107,15 +107,15 @@ pub(crate) fn install_agent_shims(root: &Path, exe: &Path) -> Result<(), CoreErr
         .ok_or_else(|| CoreError::backend("install agent shims", "shim path is not UTF-8"))?;
     let files = WRAPPED_AGENTS
         .iter()
-        .map(|agent| (bin_dir.join(agent), wrapper_script(exe, bin, agent), 0o755))
+        .map(|agent| (bin_dir.join(agent), wrapper_script(exe, bin, agent), 0o700))
         .chain([
-            (zsh_dir.join(".zshenv"), zsh_chain(".zshenv"), 0o644),
-            (zsh_dir.join(".zprofile"), zsh_chain(".zprofile"), 0o644),
-            (zsh_dir.join(".zshrc"), zshrc(), 0o644),
+            (zsh_dir.join(".zshenv"), zsh_chain(".zshenv"), 0o600),
+            (zsh_dir.join(".zprofile"), zsh_chain(".zprofile"), 0o600),
+            (zsh_dir.join(".zshrc"), zshrc(), 0o600),
             (
                 root.join(STATUS_LINE_LAUNCHER),
                 STATUS_LINE_LAUNCHER_SCRIPT.to_string(),
-                0o755,
+                0o700,
             ),
         ]);
     for (path, body, mode) in files {
@@ -143,13 +143,26 @@ pub(crate) fn install_local_agent_shims() {
 
 /// Writes via a sibling temp file and `rename` so a shell starting mid-install never reads a half-written file.
 fn write_if_changed(path: &Path, body: &str, mode: u32) -> io::Result<()> {
-    if fs::read_to_string(path).is_ok_and(|current| current == body) {
-        return Ok(());
-    }
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "shim path has no parent"))?;
-    fs::create_dir_all(parent)?;
+    ensure_private_directory(parent).map_err(|(_, err)| err)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to overwrite symlink or non-regular shim file",
+            ));
+        }
+        Ok(meta) => {
+            let mode_matches = (meta.permissions().mode() & 0o777) == mode;
+            if mode_matches && fs::read_to_string(path).is_ok_and(|current| current == body) {
+                return Ok(());
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
     let tmp = path.with_extension(format!("owo-tmp-{}", std::process::id()));
     fs::write(&tmp, body)?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
@@ -366,6 +379,48 @@ mod tests {
             .env_remove("OWO_HOME")
             .output()?;
         assert_eq!(String::from_utf8(output.stdout)?, "0.2.3\n");
+        fs::remove_dir_all(&home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn install_agent_shims_uses_canonical_owo_mux_shell_and_enforces_0700_0600() -> TestResult {
+        assert_eq!(
+            AGENT_SHIM_RELATIVE_PATH,
+            "Library/Application Support/owo/mux/shell"
+        );
+        let home = temp_home("perms")?;
+        let root = home.join(AGENT_SHIM_RELATIVE_PATH);
+        install_agent_shims(&root, Path::new("/x/owo-mux"))?;
+
+        let owo_dir = home.join("Library/Application Support/owo");
+        let mux_dir = owo_dir.join("mux");
+        assert_eq!(
+            fs::symlink_metadata(&owo_dir)?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&mux_dir)?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&root)?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("zsh/.zshrc"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("bin/claude"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
         fs::remove_dir_all(&home)?;
         Ok(())
     }

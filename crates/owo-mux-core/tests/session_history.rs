@@ -74,7 +74,7 @@ fn default_history_path_sits_next_to_sessions_json() {
         Path::new("/home/user").join(DEFAULT_SESSION_HISTORY_RELATIVE_PATH)
     );
     assert!(
-        path.ends_with("Library/Application Support/owo-mux/session-history.json"),
+        path.ends_with("Library/Application Support/owo/mux/session-history.json"),
         "unexpected path: {}",
         path.display()
     );
